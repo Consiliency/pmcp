@@ -28,7 +28,7 @@ from pmcp.env_store import (
     resolve_scope_path,
     sanitized_subprocess_env,
 )
-from pmcp.auth_check import SpawnCredential, spawn_credential
+from pmcp.auth_check import SpawnEvidence, spawn_credential
 from pmcp.config.loader import consumer_source_kind, manifest_auth_check
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.manifest.environment import Platform
@@ -42,6 +42,7 @@ from pmcp.secret_registry import redact_registered
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from pmcp.manifest.loader import (
     ServerConfig,
+    auth_check_env_vars,
     credential_lookup_keys,
     requires_credential,
 )
@@ -178,9 +179,9 @@ class InstallJob:
     process: asyncio.subprocess.Process | None = None
     error: str | None = None
     command: str = ""  # The command used (e.g., "uvx", "npx")
-    # The exact credential the spawned server was given, and its provider
-    # check, kept until the handoff (Consiliency/pmcp#487 plan 3.8).
-    spawn_credential: SpawnCredential | None = field(default=None, repr=False)
+    # What the spawned server was really started with, for the provider check,
+    # kept until the handoff (Consiliency/pmcp#487 plan 3.8).
+    spawn_evidence: SpawnEvidence | None = field(default=None, repr=False)
     _monitor_task: asyncio.Task | None = field(default=None, repr=False)
     _handoff_deadline: asyncio.Task | None = field(default=None, repr=False)
 
@@ -258,7 +259,7 @@ class JobManager:
             # References resolved first, outside any lock, failing closed
             # before the spawn (Consiliency/pmcp#487 plan 3.5).
             secrets = await resolve_install_secrets(server_config, project_root)
-            captured: list[SpawnCredential] = []
+            captured: list[SpawnEvidence] = []
             child_env = build_install_child_env(
                 server_config, project_root, secrets=secrets, captured=captured
             )
@@ -274,7 +275,7 @@ class JobManager:
                 )
             )
             job.process = process
-            job.spawn_credential = captured[0] if captured else None
+            job.spawn_evidence = captured[0] if captured else None
             job.status = "installing"
             job.last_heartbeat = time.time()
 
@@ -303,7 +304,7 @@ class JobManager:
     def _handle_task_exception(self, task: asyncio.Task, job: InstallJob) -> None:
         """Handle exceptions from monitor task without crashing gateway."""
         if job.status not in ("server_ready", "adopting"):
-            job.spawn_credential = None  # nothing will be adopted
+            job.spawn_evidence = None  # nothing will be adopted
         try:
             exc = task.exception()
             if exc:
@@ -577,7 +578,7 @@ class JobManager:
                     kill_tree(job.process)
                     release(job.process)  # a flooded, paused pipe too (round 10)
                     job.process = None
-                    job.spawn_credential = None
+                    job.spawn_evidence = None
                     job.status = "failed"
                     job.error = (
                         "Server was not adopted in time"
@@ -677,7 +678,7 @@ class JobManager:
         # Ownership is taken before the first await (round 12, claude), as the
         # handoff does: nothing else acts on this process from here on.
         job.process = None
-        job.spawn_credential = None
+        job.spawn_evidence = None
         try:
             if process is not None and process.returncode is None:
                 logger.info(f"Cancelling install job {job_id}")
@@ -719,7 +720,7 @@ class JobManager:
         abandon_pending_spawns()
         for job in list(self._jobs.values()):
             process, job.process = job.process, None
-            job.spawn_credential = None
+            job.spawn_evidence = None
             if process is not None:
                 with contextlib.suppress(Exception):
                     kill_tree(process)
@@ -756,7 +757,7 @@ def build_install_child_env(
     project_root: Path | None = None,
     *,
     secrets: Mapping[str, str] | None = None,
-    captured: list[SpawnCredential] | None = None,
+    captured: list[SpawnEvidence] | None = None,
 ) -> dict[str, str]:
     """Build the subprocess environment for a server's install/run command.
 
@@ -803,11 +804,14 @@ def build_install_child_env(
     # then apply this server's own resolved credential.
     env = sanitized_subprocess_env(own_env, project_root)
     if captured is not None:
-        # ``captured`` (an out-parameter) receives the credential of exactly
-        # this environment, for the provider check after the handoff.
-        credential = spawn_credential(spawn.auth_check, env)
-        if credential is not None:
-            captured.append(credential)
+        # ``captured`` (an out-parameter) receives what exactly this
+        # environment holds, for the provider check after the handoff.
+        captured.append(
+            SpawnEvidence(
+                {name: env.get(name) for name in auth_check_env_vars()},
+                spawn_credential(spawn.auth_check, env),
+            )
+        )
     return env
 
 

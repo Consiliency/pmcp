@@ -252,6 +252,12 @@ def _spec_name(spec: str) -> str | None:
     return name
 
 
+def npx_package_name(args: list[str]) -> str | None:
+    """The name of the package in an `npx` argument list's package slot."""
+    slot = _package_slot(args)
+    return None if slot is None else _spec_name(slot)
+
+
 def _manifest_package_names(
     server_config: ServerConfig,
 ) -> tuple[list[str], str | None]:

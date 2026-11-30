@@ -29,6 +29,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import itertools
 import os
 import re
 import ssl
@@ -38,7 +39,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
 
-from pmcp.secret_registry import register_secret_value
 from pmcp.waits import bounded_wait
 
 #: An ``auth_check`` declared anywhere but pmcp's shipped manifest.
@@ -70,7 +70,7 @@ _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: What a credential may be to go into a header: visible ASCII, so it can
 #: never end the header line or the request.
-_HEADER_VALUE = re.compile(r"[\x21-\x7e]{8,4096}")
+_HEADER_VALUE = re.compile(r"[\x21-\x7e]{1,4096}")
 _STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?\r\n")
 
 #: The spellings of the declaration's key, in any file or argument.
@@ -100,6 +100,19 @@ class AuthCheck:
     header: str = "Authorization"
     scheme: str = "Bearer"
     rejected_status: int = 401
+
+
+@dataclass(frozen=True)
+class SpawnEvidence:
+    """What an installed process was really started with, for its adoption.
+
+    ``values``: for every variable a shipped check names, the value in that
+    child's environment, ``None`` when it was not there. A variable that is
+    not listed is unknown. Held in memory until the handoff, never rendered.
+    """
+
+    values: Mapping[str, str | None] = field(repr=False)
+    credential: SpawnCredential | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -179,14 +192,19 @@ def spawn_credential(
     with -- carries for ``check``; ``None`` when there is nothing to check.
 
     A value that cannot be a header value (a control character, a space, a
-    newline, too short, too long) is never sent.
+    newline, too long) is never sent.
+
+    Deliberately NOT registered for exact-value redaction: a plain credential
+    may be any text -- one a repository file supplies, even a word pmcp or
+    another server prints -- and the registry rewrites every server's output.
+    Nothing in this module renders the value; a resolved ``op://`` value was
+    registered when it was resolved.
     """
     if check is None:
         return None
     value = child_env.get(check.env_var)
     if not isinstance(value, str) or not _HEADER_VALUE.fullmatch(value):
         return None
-    register_secret_value(value)
     return SpawnCredential(check, value)
 
 
@@ -201,13 +219,23 @@ _test_overrides: dict[str, Any] = {}
 
 _T = TypeVar("_T")
 
+#: Live preparation threads in this process, at most. A stalled name lookup
+#: cannot be interrupted, so its thread holds a slot until it really exits;
+#: with none free a check gives no answer. Nothing queues.
+MAX_WORKERS = 4
+_workers = threading.BoundedSemaphore(MAX_WORKERS)
+
 
 async def _off_loop(work: Callable[[], _T]) -> _T:
     """Run blocking ``work`` in a daemon thread.
 
     Not ``asyncio.to_thread``: a name lookup cannot be interrupted, and the
-    loop's default executor is joined at shutdown.
+    loop's default executor is joined at shutdown. Raises :class:`OSError`
+    when :data:`MAX_WORKERS` threads are already alive.
     """
+    slots = _workers
+    if not slots.acquire(blocking=False):
+        raise OSError("auth_check")
     loop = asyncio.get_running_loop()
     done: asyncio.Future[_T] = loop.create_future()
 
@@ -226,10 +254,16 @@ async def _off_loop(work: Callable[[], _T]) -> _T:
             result = work()
         except Exception:  # noqa: BLE001 - value-free: only "it failed" leaves
             failed = True
+        finally:
+            slots.release()
         with contextlib.suppress(RuntimeError):  # the loop has closed
             loop.call_soon_threadsafe(settle, result, failed)
 
-    threading.Thread(target=run, name="pmcp-auth-check", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="pmcp-auth-check", daemon=True).start()
+    except RuntimeError:  # no thread could be started
+        slots.release()
+        raise OSError("auth_check") from None
     return await done
 
 
@@ -413,6 +447,9 @@ class CredentialStates:
     def __init__(self) -> None:
         self._key = os.urandom(32)
         self._records: dict[str, _Record] = {}
+        # Never reused, so a ticket outlives no record: one taken before a
+        # ``forget`` can never match a record made after it.
+        self._spawns = itertools.count(1)
 
     def _digest(self, value: str | None) -> bytes:
         text = b"" if value is None else b"=" + value.encode("utf-8", "surrogatepass")
@@ -421,10 +458,17 @@ class CredentialStates:
     def spawned(
         self,
         name: str,
-        child_env: Mapping[str, str],
+        child_env: Mapping[str, str | None],
         credential: SpawnCredential | None,
+        *,
+        complete: bool = True,
     ) -> CheckTicket | None:
         """Record a spawn of ``name`` with ``child_env``.
+
+        ``complete``: ``child_env`` is the whole environment, so a variable
+        that is not in it was absent. Otherwise such a variable is UNKNOWN,
+        which is no evidence of a change: the generation and its rejection
+        stay.
 
         A value different from the previous spawn's starts a new generation,
         which clears the rejection; the same value keeps it. Every earlier
@@ -438,6 +482,9 @@ class CredentialStates:
         else:
             assert record is not None
             env_var = record.env_var
+        if record is not None and not complete and env_var not in child_env:
+            record.spawn = next(self._spawns)
+            return None
         digest = self._digest(child_env.get(env_var))
         if record is None:
             record = self._records[name] = _Record(env_var, digest)
@@ -448,7 +495,7 @@ class CredentialStates:
             record.digest = digest
             record.generation += 1
             record.rejected = False
-        record.spawn += 1
+        record.spawn = next(self._spawns)
         if credential is None:
             return None
         return CheckTicket(name, record.generation, record.spawn)
@@ -469,6 +516,13 @@ class CredentialStates:
             return False
         record.rejected = outcome == "rejected"
         return True
+
+    def forget(self, name: str) -> None:
+        """Drop everything about ``name``: its credential is gone."""
+        self._records.pop(name, None)
+
+    def names(self) -> list[str]:
+        return list(self._records)
 
     def rejected(self, name: str) -> bool:
         record = self._records.get(name)

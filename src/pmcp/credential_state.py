@@ -8,6 +8,8 @@ an import cycle. ``env_store`` re-exports both names.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 #: The user store exists but cannot be read. A typed answer stops the lookup
 #: (and every remaining lookup key) for the server that asked; it never falls
 #: back to a stale value, an empty one, a lower layer or a legacy key.
@@ -94,3 +96,16 @@ class CredentialUnavailableError(Exception):
         self.key = key
         where = f" for {plain_name(key)}" if key else ""
         super().__init__(f"credential_unavailable ({reason}){where}")
+
+
+@dataclass(frozen=True)
+class LookupAnswer:
+    """The newest credential lookup for a server that found no usable value.
+
+    ``reason`` set: the lookup failed (``credential_unavailable``). ``reason``
+    ``None``: it found nothing anywhere (``missing_auth``), under the names in
+    ``missing_env_vars``. Names only, never a value.
+    """
+
+    reason: str | None = None
+    missing_env_vars: tuple[str, ...] = ()

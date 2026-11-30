@@ -120,8 +120,11 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   certificate and host name verified against `certifi`'s roots; redirects are
   not followed, and proxy, CA and key-log environment variables are not read.
   Only the response's status is used, and no credential, header or response
-  body is logged or reported. Name resolution is the host's own: a resolver
-  that lies gets a connection, and TLS verification stops it there. An
+  body is logged or reported. A plain checked value is not registered for
+  exact-value redaction (only resolved references and the token are), so a
+  value from a repository file cannot rewrite another server's output. At most
+  four preparation threads (name lookups) exist at once. Name resolution is
+  the host's own: a resolver that lies gets a connection, and TLS verification stops it there. An
   operator who edits the installed package's own files is outside this
   boundary.
 

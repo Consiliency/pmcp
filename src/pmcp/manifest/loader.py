@@ -104,6 +104,15 @@ def _shipped_manifest_entries() -> dict[str, dict[str, Any]]:
     }
 
 
+def auth_check_env_vars() -> frozenset[str]:
+    """The credential variables of the checks pmcp's SHIPPED manifest declares."""
+    return frozenset(
+        entry["env_var"]
+        for entry in _shipped_manifest_entries().values()
+        if declares_auth_check(entry) and isinstance(entry.get("env_var"), str)
+    )
+
+
 def entry_log_name(name: object, *, manifest_derived: bool) -> str:
     """How a log line names a server that may come from an overlay.
 

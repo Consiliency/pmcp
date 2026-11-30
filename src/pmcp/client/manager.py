@@ -56,6 +56,7 @@ from pmcp.credential_state import (
     OUTPUT_INVALID,
     REASONS,
     CredentialUnavailableError,
+    LookupAnswer,
 )
 from pmcp.env_store import bind_project_root, sanitized_subprocess_env
 from pmcp import auth_check as _auth_check
@@ -1683,9 +1684,12 @@ class ClientManager:
         # one check in flight per server (Consiliency/pmcp#487 plan 3.8).
         self._credential_states = _auth_check.CredentialStates()
         self._auth_check_tasks: dict[str, asyncio.Task[None]] = {}
-        # Names whose last spawn was refused for a typed lookup failure, until
-        # one succeeds: that state outranks a rejection.
-        self._lookup_failures: dict[str, str] = {}
+        # The newest credential lookup per name that found no usable value,
+        # with the sequence number of the attempt that answered: an attempt
+        # begun earlier never overwrites a newer one's answer.
+        self._lookups: dict[str, LookupAnswer] = {}
+        self._lookup_seq = itertools.count(1)
+        self._lookup_applied: dict[str, int] = {}
         # Set once by `abandon_all_now()` and never cleared: see
         # `_connect_server`.
         self._abandoned = False
@@ -1805,7 +1809,24 @@ class ClientManager:
         proceeds (#499 r2 A6, r3 R3-N3). Harmless: a token lost again fails
         this resolution with the same host reason, a config-intrinsic reason
         is never cleared, and the fingerprint does not include it.
+
+        Its answer is the newest lookup for the name (plan 3.8): a failure is
+        remembered, a success forgets an earlier failure -- unless an attempt
+        begun after this one has answered meanwhile.
         """
+        attempt = next(self._lookup_seq)
+        try:
+            secrets = await self._prepare_spawn(config)
+        except CredentialUnavailableError as exc:
+            self._settle_lookup(config.name, attempt, LookupAnswer(exc.reason))
+            raise
+        except Exception:
+            self._settle_lookup(config.name, attempt, LookupAnswer(OUTPUT_INVALID))
+            raise
+        self._settle_lookup(config.name, attempt, None)
+        return secrets
+
+    async def _prepare_spawn(self, config: ResolvedServerConfig) -> SpawnSecrets:
         generation = self._config_generations.get(config.name, 0)
         fingerprint = self._fingerprint(config)
         stored = config.credential_unavailable
@@ -1845,7 +1866,9 @@ class ClientManager:
             reason = OUTPUT_INVALID
         state = f"credential_unavailable ({reason})"
         message = f"Failed to connect to {name}: {state}"
-        self._lookup_failures[name] = reason
+        if reason == CONFIG_CHANGED:
+            # Not one preparation's answer: the attempt as a whole.
+            self.note_lookup(name, LookupAnswer(reason))
         status = self._servers.get(name)
         if status is None or status.status != ServerStatusEnum.ONLINE:
             if status is None:
@@ -1864,29 +1887,88 @@ class ClientManager:
         """Did the provider reject the credential ``name`` was last started with?"""
         return self._credential_states.rejected(name)
 
-    def lookup_failure(self, name: str) -> str | None:
-        """The typed reason ``name``'s last spawn was refused for, if it was."""
-        return self._lookup_failures.get(name)
+    def last_lookup(self, name: str) -> LookupAnswer | None:
+        """The newest lookup for ``name``, if it found no usable value."""
+        return self._lookups.get(name)
+
+    def lookup_names(self) -> list[str]:
+        return list(self._lookups)
+
+    def note_lookup(self, name: str, answer: LookupAnswer | None) -> None:
+        """Record a lookup made now (``None``: it found a value).
+
+        Kept only for a name the manager knows -- a status, a checked
+        credential, an earlier answer -- so a refused call for a server that
+        never ran leaves nothing behind.
+        """
+        if (
+            answer is not None
+            and name not in self._servers
+            and name not in self._lookups
+            and name not in self._credential_states.names()
+        ):
+            return
+        self._settle_lookup(name, next(self._lookup_seq), answer)
+
+    def _settle_lookup(
+        self, name: str, attempt: int, answer: LookupAnswer | None
+    ) -> None:
+        if attempt < self._lookup_applied.get(name, 0):
+            return
+        self._lookup_applied[name] = attempt
+        if answer is None:
+            self._lookups.pop(name, None)
+        else:
+            self._lookups[name] = answer
+
+    def forget_credential(self, name: str) -> None:
+        """The credential ``name`` was started with is gone: drop its
+        rejection and any check still in flight."""
+        self._cancel_auth_check(name)
+        self._credential_states.forget(name)
+
+    def _reset_credential_state(self, name: str) -> None:
+        self.forget_credential(name)
+        self._settle_lookup(name, next(self._lookup_seq), None)
+
+    def configured_names(self) -> set[str]:
+        """The names whose published config came from a config file."""
+        return {
+            name
+            for name, config in self._published_configs.items()
+            if config.source != "manifest"
+        }
+
+    def prune_credential_state(self, keep: Collection[str]) -> None:
+        """Reset every name that is neither in ``keep`` nor connected."""
+        for name in {*self._credential_states.names(), *self._lookups}:
+            if name not in keep and name not in self._clients:
+                self._reset_credential_state(name)
 
     def _start_auth_check(
         self,
         name: str,
-        child_env: Mapping[str, str],
+        child_env: Mapping[str, str | None],
         credential: _auth_check.SpawnCredential | None,
+        *,
+        complete: bool = True,
     ) -> None:
         """Record a successful spawn and check its credential in the background.
 
-        ``child_env`` is the environment the child was started with, and
-        ``credential`` the value taken from it: nothing is looked up again.
-        Synchronous, and a failure here never reaches the connect: the check runs in a task
-        of its own, outside the lifecycle lock, so it neither delays nor
-        aborts the connect. A check still in flight for an earlier spawn is
+        ``child_env`` is the environment the child was started with (unless
+        ``complete`` is false: as much of it as is known), and ``credential``
+        the value taken from it: nothing is looked up again. Synchronous, and
+        a failure here never reaches the connect: the check runs in a task of
+        its own, outside the lifecycle lock, so it neither delays nor aborts
+        the connect. A check still in flight for an earlier spawn is
         cancelled; its answer would not count.
         """
         self._cancel_auth_check(name)
-        self._lookup_failures.pop(name, None)
+        self._settle_lookup(name, next(self._lookup_seq), None)
         try:
-            ticket = self._credential_states.spawned(name, child_env, credential)
+            ticket = self._credential_states.spawned(
+                name, child_env, credential, complete=complete
+            )
         except Exception as exc:  # noqa: BLE001 - by type only: value-free
             logger.warning(f"[{name}] auth_check not started: {type(exc).__name__}")
             return
@@ -3977,6 +4059,8 @@ class ClientManager:
         """
         if managed.status.status == ServerStatusEnum.ONLINE:
             managed.status.status = ServerStatusEnum.OFFLINE
+        if self._clients.get(name) in (None, managed):
+            self._cancel_auth_check(name)  # not a replacement's
         for task in (
             managed.read_task,
             managed.stderr_task,
@@ -4271,6 +4355,9 @@ class ClientManager:
             )
 
             status.status = ServerStatusEnum.ONLINE
+            # Not a local child any more: nothing known about one's credential
+            # (or a lookup for one) describes this connection.
+            self._reset_credential_state(name)
             status.tool_count = indexed
             status.resource_count = resource_count
             status.prompt_count = prompt_count
@@ -5335,6 +5422,7 @@ class ClientManager:
                 await self._disconnect_server_locked(name, 0)
         else:
             await self._disconnect_all_unlocked()
+        self.prune_credential_state({config.name for config in configs})
         ready = [config for config in configs if config.name not in held]
         if any(_nonempty(secrets.get(config.name)) for config in ready):
             return await self._connect_all_unlocked(ready, secrets=secrets)
@@ -5346,7 +5434,7 @@ class ClientManager:
         process: asyncio.subprocess.Process,
         config: ResolvedServerConfig,
         *,
-        credential: _auth_check.SpawnCredential | None = None,
+        evidence: _auth_check.SpawnEvidence | None = None,
     ) -> None:
         """Adopt an already-running subprocess as a managed MCP client.
 
@@ -5357,9 +5445,10 @@ class ClientManager:
             name: Server name
             process: Running subprocess with stdin/stdout pipes
             config: Server configuration
-            credential: The exact credential the process was started with and
-                its provider check (Consiliency/pmcp#487 plan 3.8), captured
-                when it was spawned; never looked up again here
+            evidence: What the process was really started with (the variables
+                provider checks name, and the credential to check;
+                Consiliency/pmcp#487 plan 3.8), captured when it was spawned;
+                never looked up again here. ``None``: unknown
 
         Adoption registers a client, so it holds the lifecycle lock like
         every other path that registers or tears one down: it waits for a
@@ -5399,7 +5488,7 @@ class ClientManager:
             release(process)
             raise
         try:
-            await self._adopt_process_locked(name, process, config, credential)
+            await self._adopt_process_locked(name, process, config, evidence)
         finally:
             self._lifecycle_lock.release()
 
@@ -5438,7 +5527,7 @@ class ClientManager:
         name: str,
         process: asyncio.subprocess.Process,
         config: ResolvedServerConfig,
-        credential: _auth_check.SpawnCredential | None = None,
+        evidence: _auth_check.SpawnEvidence | None = None,
     ) -> None:
         """`adopt_process` with the lifecycle lock held."""
         # Re-checked under the lock (abandonment may have run while this
@@ -5507,10 +5596,11 @@ class ClientManager:
         self._watch_server_group(name, managed)
         self._start_auth_check(
             name,
-            {} if credential is None else {credential.check.env_var: credential.value},
-            credential,
+            {} if evidence is None else evidence.values,
+            None if evidence is None else evidence.credential,
+            complete=False,
         )
-        del credential
+        del evidence
 
         # Start reading stderr in background (if available)
         if process.stderr:

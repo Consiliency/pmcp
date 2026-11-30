@@ -1578,6 +1578,9 @@ it; a network that blocks the request sees no change.
 - `gateway.health` now reports the highest state when several hold. Before, an
   authentication challenge in a server's last error replaced
   `credential_unavailable` or `policy_denied`.
+- A failed `gateway.invoke` now carries `credential_reason` with
+  `credential_unavailable`, and every place that reports that state names its
+  reason and a next step.
 - An `auth_check` key in an overlay or a config file was ignored and still is,
   now with a warning and a `gateway.config_status` diagnostic. A gateway tool
   call with an `auth_check` argument is rejected; a downstream tool's own

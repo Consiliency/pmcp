@@ -1744,7 +1744,15 @@ resolved from `op://` -- in a header.
   `gateway.restart_server` and a failed `gateway.invoke` report it. The server
   is not stopped for it. Replace the key where it is kept, then
   `gateway.restart_server`: a new value clears the state, and the same value
-  keeps it until the provider accepts it.
+  keeps it until the provider accepts it, also when the server's command or
+  package changed: the evidence is about the value. A key re-enabled at the
+  provider with the same value is cleared by the next check that is answered
+  200 (`gateway.restart_server` makes one) or by a gateway restart.
+- It also ends when the credential does: a server stopped, or not running,
+  because its key is gone from every layer reports `missing_auth`. While an
+  instance still runs with the rejected key, it stays `credential_rejected`.
+  A remote server connected under the name, and a config entry removed at
+  `gateway.refresh` whose server no longer runs, reset it.
 - The answer arrives shortly after the connect, so the `gateway.connect_server`
   call that starts the server usually cannot report it yet; `gateway.health`
   does. A call to one of the server's tools never clears it.
@@ -1755,7 +1763,12 @@ resolved from `op://` -- in a header.
 - The check is made only for a credential pmcp looked up (your stores or
   environment), and only when the entry runs the shipped package with the
   shipped command. A value your own config puts in the server's `env` is not
-  checked. The checked value is also redacted from output, errors and logs.
+  checked. Nothing the check does prints the value. It is not added to the
+  exact-value redaction that resolved `op://` values get: a plain key may be
+  any text, and that redaction applies to every server's output.
+- `API_TOKEN` is a generic name. One set in the gateway's own environment is
+  used as Bright Data's key when no `BRIGHTDATA_API_TOKEN` is set, as before,
+  so it is given to that server and checked with Bright Data.
 - Only pmcp's shipped manifest may declare an `auth_check`: it decides where a
   credential is sent. One in a manifest overlay or a config file is refused --
   the entry loads without it, and `gateway.config_status` lists
@@ -1764,7 +1777,11 @@ resolved from `op://` -- in a header.
 
 When several states hold for one server, the first of these is reported:
 `policy_denied`, `credential_unavailable`, `credential_rejected`,
-`missing_auth`, `elicitation_required`, `insufficient_scope`, `unknown`.
+`missing_auth`, `elicitation_required`, `insufficient_scope`, `unknown`. The
+newest credential lookup describes a server only while no instance of it runs
+(a running one keeps the credential it was started with), except in the answer
+of the `gateway.connect_server` or `gateway.restart_server` call that failed on
+it.
 
 ### Policy File
 

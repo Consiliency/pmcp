@@ -35,12 +35,14 @@ from pmcp.auth_check import (
     AuthCheckRefusedError,
     CredentialStates,
     SpawnCredential,
+    SpawnEvidence,
     parse_auth_check,
     run_auth_check,
     spawn_credential,
     trusted_auth_check,
 )
 from pmcp.client.manager import ClientManager
+from pmcp.credential_state import LookupAnswer
 from pmcp.config.loader import load_configs, manifest_server_to_config
 from pmcp.manifest import installer
 from pmcp.manifest.loader import ServerConfig, load_manifest
@@ -372,9 +374,9 @@ def test_a_discovered_server_auth_check_is_refused(
     config = manifest_server_to_config(server, host.root)
     assert config.config.env == {"DISC_TOKEN": "discovered-value-1"}
     assert config.auth_check is None
-    captured: list[SpawnCredential] = []
+    captured: list[SpawnEvidence] = []
     installer.build_install_child_env(server, host.root, captured=captured)
-    assert captured == []
+    assert [evidence.credential for evidence in captured] == [None]
 
 
 def test_registration_refuses_an_auth_check_argument() -> None:
@@ -750,7 +752,6 @@ def test_at_most_the_cap_is_read(
 @pytest.mark.parametrize(
     "value",
     [
-        "short",
         "with space inside",
         "evil-value\r\nX-Injected: 1",
         "evil-value\n",
@@ -764,11 +765,12 @@ def test_a_value_that_cannot_be_a_header_is_never_sent(value: str) -> None:
     assert spawn_credential(CHECK, {"API_TOKEN": value}) is None
 
 
-def test_the_checked_value_is_registered_for_redaction_and_never_rendered() -> None:
+def test_the_checked_value_is_never_rendered_and_not_registered() -> None:
     credential = spawn_credential(CHECK, {"API_TOKEN": KEY})
     assert credential is not None and credential.value == KEY
     assert KEY not in repr(credential)
-    assert secret_registry.redact_registered(f"x {KEY} y") == "x [REDACTED] y"
+    assert KEY not in repr(SpawnEvidence({"API_TOKEN": KEY}, credential))
+    assert not secret_registry.has_registered_secrets()
 
 
 def test_a_failing_request_is_value_free_and_no_answer(
@@ -1312,20 +1314,24 @@ def test_a_failed_lookup_is_recorded_until_a_spawn_succeeds(
         tools = _tools(manager)
         await manager.connect_server(_brightdata(host), retry=False)
         await _settled(manager)
-        assert manager.lookup_failure("brightdata") is None
+        assert manager.last_lookup("brightdata") is None
         host.op.table({"*": {"exit": 1, "stderr": "[ERROR] 401: Unauthorized"}})
         ok, _, errors = await manager.restart_server(_brightdata(host))
         assert not ok
         assert manager.is_server_online("brightdata")
         assert manager.credential_rejected("brightdata")
-        reason = manager.lookup_failure("brightdata")
-        assert reason is not None and reason in errors[0]
+        answer = manager.last_lookup("brightdata")
+        assert answer is not None and answer.reason
+        assert answer.reason in errors[0]
         out = await tools.restart_server({"server_name": "brightdata"})
         assert out.auth_state == "credential_unavailable"
+        assert out.credential_reason == answer.reason
+        assert tools._audit_events[-1].auth_event == "credential_unavailable"
+        assert answer.reason in (out.next_step or "")
         host.op.table({"*": {"stdout": VALUE}})
         ok, _, errors = await manager.restart_server(_brightdata(host))
         assert ok, errors
-        assert manager.lookup_failure("brightdata") is None
+        assert manager.last_lookup("brightdata") is None
         await manager.disconnect_all()
 
     _run(scenario())
@@ -1371,7 +1377,7 @@ def test_an_adopted_install_is_checked_with_the_value_it_was_spawned_with(
         host.write_store(f"{NAMESPACED}=changed-before-the-handoff\n")
         out = await tools.provision_status({"job_id": job_id})
         assert out.status == "complete", out
-        assert job.spawn_credential is None
+        assert job.spawn_evidence is None
         await _settled(manager)
         assert manager.credential_rejected("brightdata")
         await manager.disconnect_all()
@@ -1400,12 +1406,12 @@ def test_a_cancelled_install_keeps_no_credential(
             job = jobs.get_job(job_id)
             assert job is not None
             await eventually(lambda: job.status == "server_ready")
-            assert job.spawn_credential is not None
+            assert job.spawn_evidence is not None
             if end == "cancel":
                 await jobs.cancel_job(job_id)
             else:
                 jobs.shutdown()
-            assert job.spawn_credential is None
+            assert job.spawn_evidence is None
 
     _run(scenario())
 
@@ -1426,7 +1432,7 @@ def test_a_failed_install_keeps_no_credential(
         job = jobs.get_job(await jobs.start_install(server, "linux", host.root))
         assert job is not None
         await eventually(lambda: job.status == "failed")
-        await eventually(lambda: job.spawn_credential is None)
+        await eventually(lambda: job.spawn_evidence is None)
 
     _run(scenario())
 
@@ -1469,13 +1475,19 @@ def test_the_event_of_the_state() -> None:
 
 class RejectingManager(MockClientManager):
     rejected = True
-    unavailable: str | None = None
+    lookup: LookupAnswer | None = None
 
     def credential_rejected(self, name: str) -> bool:
         return self.rejected
 
-    def lookup_failure(self, name: str) -> str | None:
-        return self.unavailable
+    def last_lookup(self, name: str) -> LookupAnswer | None:
+        return self.lookup
+
+    def note_lookup(self, name: str, answer: LookupAnswer | None) -> None:
+        self.lookup = answer
+
+    def forget_credential(self, name: str) -> None:
+        self.rejected = False
 
 
 def _tools(manager: Any) -> GatewayTools:
@@ -1561,7 +1573,7 @@ def test_health_without_a_rejection_is_as_before(error: str, expected: str) -> N
 
 def test_health_ranks_a_refused_spawn_over_the_rejection() -> None:
     manager = RejectingManager()
-    manager.unavailable = "auth_failed"
+    manager.lookup = LookupAnswer("auth_failed")
     _status(manager, error="credential_unavailable (auth_failed)")
     (info,) = [s for s in _run(_tools(manager).health()).servers if s.name == "svc"]
     assert info.auth_state == "credential_unavailable"
@@ -1631,7 +1643,7 @@ def test_lifecycle_outputs_and_audit_rank_the_rejection(
 
 def test_a_restart_refused_for_its_lookup_outranks_the_rejection() -> None:
     manager = RejectingManager()
-    manager.unavailable = "not_found"
+    manager.lookup = LookupAnswer("not_found")
     out = _tools(manager)._lifecycle_output(
         ok=False,
         server="svc",
@@ -1639,8 +1651,11 @@ def test_a_restart_refused_for_its_lookup_outranks_the_rejection() -> None:
         prior_status="online",
         message="m",
         errors=["Restart of svc refused: credential_unavailable (not_found)"],
+        attempted=True,
     )
     assert out.auth_state == "credential_unavailable"
+    assert out.credential_reason == "not_found"
+    assert "not_found" in (out.next_step or "")
 
 
 def test_a_rejected_server_whose_key_was_deleted_is_still_stopped(
@@ -1663,10 +1678,21 @@ def test_a_rejected_server_whose_key_was_deleted_is_still_stopped(
     assert not out.ok
     assert "stopped" in out.message
     assert LEGACY in out.missing_env_vars
+    # With the instance gone there is nothing left to be rejected (X3).
+    assert out.auth_state == "missing_auth"
+    assert "auth_connect" in (out.next_step or "")
+    audit = tools._audit_events[-1]
+    assert (audit.auth_state, audit.auth_event) == (
+        "missing_auth",
+        "missing_credential",
+    )
     assert any("disconnect" in str(event) for event in manager.events)
 
 
-@pytest.mark.parametrize("error", [ConnectionError("offline"), RuntimeError("boom")])
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("offline"), RuntimeError("boom"), TimeoutError()],
+)
 @pytest.mark.parametrize("rejected", [True, False])
 def test_a_failed_invoke_reports_the_rejection(
     error: Exception, rejected: bool

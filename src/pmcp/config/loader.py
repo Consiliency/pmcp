@@ -1728,16 +1728,11 @@ def _configured_auth_check(
 
 
 def _run_package(args: Sequence[str]) -> str | None:
-    """The package name a runner's argv runs: its first non-flag argument."""
-    from pmcp.validation import parse_package_spec
+    """The package name an ``npx`` argument list runs, read as provisioning
+    reads it (``provision_gate``): an argument pmcp cannot place hides it."""
+    from pmcp.provision_gate import npx_package_name
 
-    spec = next((arg for arg in args if not arg.startswith("-")), None)
-    if spec is None:
-        return None
-    try:
-        return parse_package_spec(spec)[0]
-    except ValueError:
-        return None
+    return npx_package_name(list(args))
 
 
 def consumer_source_kind(server: object, kind: str) -> str:

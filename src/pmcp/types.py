@@ -11,7 +11,6 @@ from typing import Annotated, Any, Literal
 from pydantic import (
     AliasChoices,
     BaseModel,
-    BeforeValidator,
     ConfigDict,
     Field,
     PrivateAttr,
@@ -333,11 +332,31 @@ class _DictLikeModel(BaseModel):
         return getattr(self, key, default)
 
 
-#: ``True`` when the key is there with any value but ``null``.
-_Declared = Annotated[bool, BeforeValidator(lambda value: value is not None)]
+class _RefusesAuthCheck(_DictLikeModel):
+    """A config-file entry, where an ``auth_check`` is always refused.
+
+    Only whether one was declared is kept (Consiliency/pmcp#487 plan 3.8),
+    under either spelling; the declaration itself never is.
+    """
+
+    auth_check_declared: bool = Field(
+        default=False, exclude=True, validation_alias=DECLARATION_KEYS[0]
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _note_auth_check(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        kept = {
+            key: value for key, value in data.items() if key not in DECLARATION_KEYS
+        }
+        if declares_auth_check(data):
+            kept[DECLARATION_KEYS[0]] = True
+        return kept
 
 
-class LocalMcpServerConfig(_DictLikeModel):
+class LocalMcpServerConfig(_RefusesAuthCheck):
     """Local process-backed MCP server configuration."""
 
     model_config = ConfigDict(extra="ignore")
@@ -356,17 +375,9 @@ class LocalMcpServerConfig(_DictLikeModel):
         exclude=True,
         validation_alias=AliasChoices("resolve_secret_refs", "resolveSecretRefs"),
     )
-    #: Whether the entry declared an ``auth_check`` (Consiliency/pmcp#487 plan
-    #: 3.8): always refused from a config file, so the value itself is never
-    #: kept. Not serialized.
-    auth_check_declared: _Declared = Field(
-        default=False,
-        exclude=True,
-        validation_alias=AliasChoices(*DECLARATION_KEYS),
-    )
 
 
-class RemoteMcpServerConfig(_DictLikeModel):
+class RemoteMcpServerConfig(_RefusesAuthCheck):
     """Remote MCP server configuration."""
 
     model_config = ConfigDict(extra="ignore")
@@ -381,12 +392,6 @@ class RemoteMcpServerConfig(_DictLikeModel):
     client_id_metadata_document_url: str | None = None
     declared_scopes: list[str] = Field(default_factory=list)
     supports_url_elicitation: bool = False
-    #: As on :class:`LocalMcpServerConfig`.
-    auth_check_declared: _Declared = Field(
-        default=False,
-        exclude=True,
-        validation_alias=AliasChoices(*DECLARATION_KEYS),
-    )
 
 
 McpServerConfig = Annotated[
@@ -1286,6 +1291,7 @@ class InvokeOutput(BaseModel):
     feedback_hint: str | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
+    credential_reason: str | None = None
     next_step: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
@@ -1377,8 +1383,11 @@ class LifecycleServerOutput(BaseModel):
     auth_challenge: AuthChallengeInfo | None = None
     url_elicitations: list[UrlElicitationInfo] | None = None
     #: What the credential lookup itself answered, before a higher state was
-    #: reported over it (Consiliency/pmcp#487 plan 3.8). Not serialized.
+    #: reported over it, with its step and the call's audit event
+    #: (Consiliency/pmcp#487 plan 3.8). Not serialized.
     _looked_up_state: str = PrivateAttr(default="none")
+    _looked_up_next_step: str | None = PrivateAttr(default=None)
+    _audit_event: GatewayAuditEvent | None = PrivateAttr(default=None)
 
 
 class ServerHealthInfo(BaseModel):
