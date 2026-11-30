@@ -384,6 +384,77 @@ def test_refresh_drops_the_rejection_of_a_server_it_stops_for_its_key(
     _run(scenario())
 
 
+async def _configured_rejected(host: Host, manager: ClientManager, path: Path) -> None:
+    (config,) = [
+        c
+        for c in load_configs(project_root=host.root, custom_config_path=path)
+        if c.name == "brightdata"
+    ]
+    assert await manager.connect_server(config, retry=False) == []
+    await _settled(manager)
+    assert manager.credential_rejected("brightdata")
+
+
+def test_a_refresh_that_cannot_stop_it_keeps_the_rejection(
+    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+    path = _config(host, {"brightdata": _BRIGHT})
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, path)
+        await _configured_rejected(host, manager, path)
+        host.write_store("UNRELATED=x\n")
+
+        async def refused(_name: str, force: bool = False) -> Any:
+            return (False, 0, "still there")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(manager, "disconnect_server", refused)
+            await tools.refresh({"reason": "test"})
+        assert manager.is_server_online("brightdata")
+        assert (await _health(tools)).auth_state == "credential_rejected"
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_stopped_configured_server_is_still_listed_as_missing(
+    host: Host, npx: Npx
+) -> None:
+    """Its lazy registration, and so its status, is dropped with the stop."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+    path = _config(host, {"brightdata": _BRIGHT})
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, path)
+        await _configured_rejected(host, manager, path)
+        host.write_store("UNRELATED=x\n")
+        _assert_missing(await tools.restart_server({"server_name": "brightdata"}))
+        assert manager.get_server_status("brightdata") is None
+        _assert_missing(await _health(tools))
+        entries = {e.name: e for e in (await tools.config_status()).entries}
+        assert entries["brightdata"].auth_state == "missing_auth"
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_ticket_from_before_a_reset_never_counts() -> None:
+    states = auth_check.CredentialStates()
+    old = states.spawned("s", {"API_TOKEN": KEY}, _credential(KEY))
+    states.forget("s")
+    assert states.spawned("s", {"API_TOKEN": KEY2}, _credential(KEY2)) is not None
+    assert old is not None and not states.answer(old, "rejected")
+    assert not states.rejected("s")
+
+
 # --------------------------------------------------------------------------- #
 # X4: another kind of server, or none, under the name
 # --------------------------------------------------------------------------- #
@@ -666,13 +737,18 @@ def test_stalled_lookups_are_bounded_until_they_exit(
             task.cancel()  # the thread cannot be: it keeps its slot
             await asyncio.wait({task})
         for _ in range(20):
-            assert await run_auth_check(_credential()) is None
+            # A hang guard, never a measurement: a check over the cap answers.
+            over = asyncio.ensure_future(run_auth_check(_credential()))
+            done, _ = await asyncio.wait({over}, timeout=10)
+            assert done and over.result() is None
         assert _live_workers() == cap and len(calls) == cap
         release.set()
         await eventually(lambda: _live_workers() == 0)
         # Nothing was queued, and the slots are free again.
         assert len(calls) == cap
-        assert await run_auth_check(_credential()) is None
+        last = asyncio.ensure_future(run_auth_check(_credential()))
+        done, _ = await asyncio.wait({last}, timeout=10)
+        assert done and last.result() is None
         assert len(calls) == cap + 1
 
     try:
@@ -690,7 +766,9 @@ def test_a_failing_preparation_frees_its_slot() -> None:
 
     async def scenario() -> None:
         for _ in range(auth_check.MAX_WORKERS * 3):
-            assert await run_auth_check(_credential()) is None
+            check = asyncio.ensure_future(run_auth_check(_credential()))
+            done, _ = await asyncio.wait({check}, timeout=10)
+            assert done and check.result() is None
             await eventually(lambda: _live_workers() == 0)
 
     _run(scenario())
