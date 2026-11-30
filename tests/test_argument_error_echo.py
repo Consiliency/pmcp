@@ -378,6 +378,14 @@ _VALIDATOR_RECIPES: dict[tuple[str, str, str], Any] = {
         "$.package: package must be a valid npm/pypi identifier",
     ),
 }
+#: The refusal every argument model inherits from ``GatewayArguments``
+#: (Consiliency/pmcp#487 plan 3.8): one recipe, whatever the model.
+_INHERITED_RECIPES: dict[str, Any] = {
+    "_refuse_auth_check": (
+        lambda s: {"auth_check": {"host": s}},
+        "$: auth_check is accepted only from pmcp's shipped manifest",
+    ),
+}
 
 
 def _validators(model: type[BaseModel]) -> list[tuple[str, str, str]]:
@@ -452,8 +460,11 @@ def _cases() -> list[_Case]:
             )
         for model in _reachable_models(models[name]):
             for key in _validators(model):
-                discovered.add(key)
-                recipe, expected = _VALIDATOR_RECIPES[key]
+                if key[1] in _INHERITED_RECIPES:
+                    recipe, expected = _INHERITED_RECIPES[key[1]]
+                else:
+                    discovered.add(key)
+                    recipe, expected = _VALIDATOR_RECIPES[key]
 
                 def build(s: str, tool=tool, recipe=recipe) -> dict:
                     return {**_decorated(tool, s), **recipe(s)}

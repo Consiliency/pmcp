@@ -74,6 +74,7 @@ CORRELATION_ID_CHARSET = "correlation_id_charset"
 SCOPED_CORRELATION_INCOMPLETE = "scoped_correlation_incomplete"
 PACKAGE_NAME_INVALID = "package_name_invalid"
 PACKAGE_PATTERN_VERSIONED = "package_pattern_versioned"
+AUTH_CHECK_ARGUMENT = "auth_check_not_allowed_here"
 
 _PMCP_MESSAGES: dict[str, str] = {
     CORRELATION_ID_CHARSET: "correlation IDs may contain only alphanumerics and ._:-",
@@ -88,6 +89,7 @@ _PMCP_MESSAGES: dict[str, str] = {
         "a package pattern names a version; package patterns match the "
         "package name only"
     ),
+    AUTH_CHECK_ARGUMENT: ("auth_check is accepted only from pmcp's shipped manifest"),
 }
 
 

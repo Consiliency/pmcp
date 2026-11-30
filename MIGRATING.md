@@ -1564,6 +1564,27 @@ you write one:
   Stop loading `pmcp.env` into the gateway's environment before writing
   references; `pmcp secrets set` refuses until then.
 
+### Bright Data's key is checked with the provider
+
+In releases after 3.0.3 (Consiliency/pmcp#487) pmcp makes one background
+request to `https://api.brightdata.com/zone/get_active_zones` each time it
+starts the shipped Bright Data server, with the key that server was given, and
+reports `auth_state` `credential_rejected` when Bright Data answers 401. See
+the README, "Rejected credentials". Nothing is stopped and no connect waits for
+it; a network that blocks the request sees no change.
+
+- A client that matches `auth_state` values exhaustively needs the new value;
+  the audit event `credential_rejected` is new too.
+- `gateway.health` now reports the highest state when several hold. Before, an
+  authentication challenge in a server's last error replaced
+  `credential_unavailable` or `policy_denied`.
+- An `auth_check` key in an overlay or a config file was ignored and still is,
+  now with a warning and a `gateway.config_status` diagnostic. A gateway tool
+  call with an `auth_check` argument is rejected; a downstream tool's own
+  arguments (`gateway.invoke`'s `arguments`) are not affected.
+- `certifi` is now a direct dependency (it was already installed through
+  `httpx`).
+
 ## Rolling back to 2.7.3
 
 Rolling back works, but do the first step **before** you reinstall 2.7.3:

@@ -2164,6 +2164,11 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "Consiliency/pmcp#372 round 34",
     ),
     ("cli.py", "run_server", "absorbs"): (1, "task root: logs, then the process exits"),
+    ("auth_check.py", "_connect", "reraises"): (
+        1,
+        "Consiliency/pmcp#487: cancels the connection attempt without waiting "
+        "(closed if it completes anyway), then re-raises",
+    ),
     ("waits.py", "bounded_wait", "reraises"): (
         2,
         "round 6: cancels the work without waiting, then re-raises the caller's "
