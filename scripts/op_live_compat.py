@@ -11,8 +11,9 @@ What it checks, with pmcp's own code paths (``pmcp.secret_refs``):
 
 1. the token is found where pmcp looks for it (plan 3.1), and its source;
 2. the ``op`` pmcp would execute passes the trust check (plan 3.4), and that
-   binary documents every flag pmcp passes (``op read --help``):
-   ``--no-newline``, ``--no-color``, ``--cache``, ``--config``;
+   binary documents every flag pmcp passes: ``--no-newline`` (in
+   ``op read --help``) and the global flags ``--no-color``, ``--cache`` and
+   ``--config`` (in ``op --help``, the only place ``op`` lists them);
 3. ``op read --no-newline --no-color --cache=false --config <dir> -- <ref>``
    resolves the given reference through pmcp's resolver (bounded, typed);
 4. ``--cache=false`` reads the CURRENT value after an item edit: the script
@@ -34,11 +35,16 @@ import argparse
 import asyncio
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import time
 
-REQUIRED_FLAGS = ("--no-newline", "--no-color", "--cache", "--config")
+#: Each help command, and the flags pmcp passes that it must document.
+REQUIRED_FLAGS = {
+    ("read", "--help"): ("--no-newline",),
+    ("--help",): ("--no-color", "--cache", "--config"),
+}
 
 
 def _digest(value: str) -> str:
@@ -114,17 +120,21 @@ def main() -> int:
         env={"PATH": secret_refs.OP_FIXED_PATH, "HOME": os.path.expanduser("~")},
     )
     print(f"       op --version: {version.stdout.strip()[:40]}")
-    help_text = subprocess.run(
-        [executable, "read", "--help"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        env={"PATH": secret_refs.OP_FIXED_PATH, "HOME": os.path.expanduser("~")},
-    ).stdout
-    missing = [flag for flag in REQUIRED_FLAGS if flag not in help_text]
+    missing = []
+    for help_args, flags in REQUIRED_FLAGS.items():
+        help_text = subprocess.run(
+            [executable, *help_args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={"PATH": secret_refs.OP_FIXED_PATH, "HOME": os.path.expanduser("~")},
+        ).stdout
+        missing += [
+            flag for flag in flags if not re.search(rf"{flag}(?![\w-])", help_text)
+        ]
     ok &= _result(
-        "op read documents pmcp's flags",
+        "op documents pmcp's flags",
         not missing,
         f"missing={missing}" if missing else "",
     )
