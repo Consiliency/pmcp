@@ -8,7 +8,9 @@ an import cycle. ``env_store`` re-exports both names.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from typing import Literal
 
 #: The user store exists but cannot be read. A typed answer stops the lookup
 #: (and every remaining lookup key) for the server that asked; it never falls
@@ -100,12 +102,100 @@ class CredentialUnavailableError(Exception):
 
 @dataclass(frozen=True)
 class LookupAnswer:
-    """The newest credential lookup for a server that found no usable value.
+    """What one credential lookup for a server answered. Never a value.
 
-    ``reason`` set: the lookup failed (``credential_unavailable``). ``reason``
-    ``None``: it found nothing anywhere (``missing_auth``), under the names in
-    ``missing_env_vars``. Names only, never a value.
+    ``found``: nothing about the credential stands in the way. ``missing``: no
+    layer has it, under any of ``missing_env_vars``. ``unavailable``: the
+    lookup failed with the typed ``reason``. (A lookup whose answer is unknown
+    -- a reference not resolved yet -- has no ``LookupAnswer``.)
     """
 
+    kind: Literal["found", "missing", "unavailable"]
     reason: str | None = None
     missing_env_vars: tuple[str, ...] = ()
+
+    @classmethod
+    def unavailable(cls, reason: str | None) -> LookupAnswer:
+        return cls(
+            "unavailable", reason=reason if reason in REASONS else OUTPUT_INVALID
+        )
+
+    @classmethod
+    def missing(cls, names: Iterable[str | None]) -> LookupAnswer:
+        return cls("missing", missing_env_vars=tuple(n for n in names if n))
+
+
+FOUND = LookupAnswer("found")
+
+
+@dataclass(frozen=True)
+class LookupRecord:
+    """The newest answer for a name (``None``: unknown) and its attempt."""
+
+    seq: int
+    answer: LookupAnswer | None
+
+
+class LookupRecords:
+    """THE answer to "what did the newest lookup say", per server name.
+
+    One record per name and one sequence for all of them. An attempt takes
+    its number when it BEGINS (a config load takes one for every name it
+    answers), so an answer that arrives late never replaces that of an attempt
+    begun after it. Nothing else remembers a lookup.
+    """
+
+    def __init__(self) -> None:
+        self._last = 0
+        self._records: dict[str, LookupRecord] = {}
+        self._retired: set[str] = set()
+
+    def begin(self) -> int:
+        self._last += 1
+        return self._last
+
+    def write(self, name: str, seq: int, answer: LookupAnswer | None) -> bool:
+        """Record ``answer`` (``None``: unknown); ``False`` if a newer attempt
+        has answered."""
+        current = self._records.get(name)
+        if current is not None and seq < current.seq:
+            return False
+        self._records[name] = LookupRecord(seq, answer)
+        return True
+
+    def get(self, name: str) -> LookupRecord | None:
+        return self._records.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._records)
+
+    def prune(self, keep: Collection[str], seq: int) -> None:
+        """Forget names no longer configured. An answer still on its way for
+        one is refused until the next prune, which drops the name entirely."""
+        self._retired.difference_update(keep)
+        for name in [n for n in self._records if n not in keep]:
+            if name in self._retired:
+                del self._records[name]
+                self._retired.discard(name)
+            elif self.write(name, seq, None):
+                self._retired.add(name)
+
+
+class SpawnErrors(list[str]):
+    """Error messages of one connect, with each name's own lookup failure."""
+
+    def __init__(self, messages: Iterable[str] = ()) -> None:
+        super().__init__(messages)
+        #: name -> typed reason, for THIS call's attempts only.
+        self.reasons: dict[str, str] = {}
+
+
+class LookupRefused(int):
+    """``False`` from a lazy start whose own lookup failed, with the reason."""
+
+    reason: str
+
+    def __new__(cls, reason: str) -> LookupRefused:
+        refused = super().__new__(cls, 0)
+        refused.reason = reason
+        return refused

@@ -55,8 +55,12 @@ from pmcp.credential_state import (
     CONFIG_CHANGED,
     OUTPUT_INVALID,
     REASONS,
+    FOUND,
     CredentialUnavailableError,
     LookupAnswer,
+    LookupRecords,
+    LookupRefused,
+    SpawnErrors,
 )
 from pmcp.env_store import bind_project_root, sanitized_subprocess_env
 from pmcp import auth_check as _auth_check
@@ -1684,12 +1688,8 @@ class ClientManager:
         # one check in flight per server (Consiliency/pmcp#487 plan 3.8).
         self._credential_states = _auth_check.CredentialStates()
         self._auth_check_tasks: dict[str, asyncio.Task[None]] = {}
-        # The newest credential lookup per name that found no usable value,
-        # with the sequence number of the attempt that answered: an attempt
-        # begun earlier never overwrites a newer one's answer.
-        self._lookups: dict[str, LookupAnswer] = {}
-        self._lookup_seq = itertools.count(1)
-        self._lookup_applied: dict[str, int] = {}
+        # What the newest credential lookup said, per name (the one record).
+        self.lookups = LookupRecords()
         # Set once by `abandon_all_now()` and never cleared: see
         # `_connect_server`.
         self._abandoned = False
@@ -1810,20 +1810,20 @@ class ClientManager:
         this resolution with the same host reason, a config-intrinsic reason
         is never cleared, and the fingerprint does not include it.
 
-        Its answer is the newest lookup for the name (plan 3.8): a failure is
-        remembered, a success forgets an earlier failure -- unless an attempt
-        begun after this one has answered meanwhile.
+        Its answer is recorded for the name (plan 3.8), as of when it began.
         """
-        attempt = next(self._lookup_seq)
+        attempt = self.lookups.begin()
         try:
             secrets = await self._prepare_spawn(config)
         except CredentialUnavailableError as exc:
-            self._settle_lookup(config.name, attempt, LookupAnswer(exc.reason))
+            answer = LookupAnswer.unavailable(exc.reason)
+            self.lookups.write(config.name, attempt, answer)
             raise
         except Exception:
-            self._settle_lookup(config.name, attempt, LookupAnswer(OUTPUT_INVALID))
+            answer = LookupAnswer.unavailable(OUTPUT_INVALID)
+            self.lookups.write(config.name, attempt, answer)
             raise
-        self._settle_lookup(config.name, attempt, None)
+        self.lookups.write(config.name, attempt, FOUND)
         return secrets
 
     async def _prepare_spawn(self, config: ResolvedServerConfig) -> SpawnSecrets:
@@ -1868,7 +1868,9 @@ class ClientManager:
         message = f"Failed to connect to {name}: {state}"
         if reason == CONFIG_CHANGED:
             # Not one preparation's answer: the attempt as a whole.
-            self.note_lookup(name, LookupAnswer(reason))
+            self.lookups.write(
+                name, self.lookups.begin(), LookupAnswer.unavailable(reason)
+            )
         status = self._servers.get(name)
         if status is None or status.status != ServerStatusEnum.ONLINE:
             if status is None:
@@ -1887,39 +1889,9 @@ class ClientManager:
         """Did the provider reject the credential ``name`` was last started with?"""
         return self._credential_states.rejected(name)
 
-    def last_lookup(self, name: str) -> LookupAnswer | None:
-        """The newest lookup for ``name``, if it found no usable value."""
-        return self._lookups.get(name)
-
-    def lookup_names(self) -> list[str]:
-        return list(self._lookups)
-
-    def note_lookup(self, name: str, answer: LookupAnswer | None) -> None:
-        """Record a lookup made now (``None``: it found a value).
-
-        Kept only for a name the manager knows -- a status, a checked
-        credential, an earlier answer -- so a refused call for a server that
-        never ran leaves nothing behind.
-        """
-        if (
-            answer is not None
-            and name not in self._servers
-            and name not in self._lookups
-            and name not in self._credential_states.names()
-        ):
-            return
-        self._settle_lookup(name, next(self._lookup_seq), answer)
-
-    def _settle_lookup(
-        self, name: str, attempt: int, answer: LookupAnswer | None
-    ) -> None:
-        if attempt < self._lookup_applied.get(name, 0):
-            return
-        self._lookup_applied[name] = attempt
-        if answer is None:
-            self._lookups.pop(name, None)
-        else:
-            self._lookups[name] = answer
+    def config_differs(self, config: ResolvedServerConfig) -> bool:
+        """Is a config other than ``config`` published for its name now?"""
+        return self._superseded(config)
 
     def forget_credential(self, name: str) -> None:
         """The credential ``name`` was started with is gone: drop its
@@ -1929,7 +1901,7 @@ class ClientManager:
 
     def _reset_credential_state(self, name: str) -> None:
         self.forget_credential(name)
-        self._settle_lookup(name, next(self._lookup_seq), None)
+        self.lookups.write(name, self.lookups.begin(), None)
 
     def configured_names(self) -> set[str]:
         """The names whose published config came from a config file."""
@@ -1939,11 +1911,20 @@ class ClientManager:
             if config.source != "manifest"
         }
 
-    def prune_credential_state(self, keep: Collection[str]) -> None:
-        """Reset every name that is neither in ``keep`` nor connected."""
-        for name in {*self._credential_states.names(), *self._lookups}:
-            if name not in keep and name not in self._clients:
-                self._reset_credential_state(name)
+    def prune_credential_state(
+        self, keep: Collection[str], removed: Collection[str], seq: int
+    ) -> None:
+        """Forget what is known of names not in ``keep``, and of ``removed``
+        ones (their config entry is gone, the name is not), unless connected.
+        ``seq``: the load that found them gone."""
+        running = set(self._clients)
+        for name in self._credential_states.names():
+            if (name not in keep or name in removed) and name not in running:
+                self.forget_credential(name)
+        for name in set(removed) - running:
+            if self.lookups.get(name) is not None:
+                self.lookups.write(name, seq, None)
+        self.lookups.prune({*keep, *running}, seq)
 
     def _start_auth_check(
         self,
@@ -1964,7 +1945,6 @@ class ClientManager:
         cancelled; its answer would not count.
         """
         self._cancel_auth_check(name)
-        self._settle_lookup(name, next(self._lookup_seq), None)
         try:
             ticket = self._credential_states.spawned(
                 name, child_env, credential, complete=complete
@@ -2104,7 +2084,7 @@ class ClientManager:
         body: Callable[[list[ResolvedServerConfig], dict[str, SpawnSecrets]], Any],
         *,
         prepared: dict[str, SpawnSecrets] | None = None,
-    ) -> list[str]:
+    ) -> SpawnErrors:
         """Publish ``configs``, resolve them outside the lock, then run ``body`` under it.
 
         A config not already resolved by the caller (``prepared``) is
@@ -2118,7 +2098,9 @@ class ClientManager:
         for config in configs:
             if prepared is None or config.name not in prepared:
                 self.publish_config(config)
-        secrets, errors, failed = await self._prepare_configs(configs, prepared)
+        secrets, messages, failed = await self._prepare_configs(configs, prepared)
+        errors = SpawnErrors(messages)
+        errors.reasons.update(failed)
         pending = [config for config in configs if config.name not in failed]
         for attempt in range(2):
             async with self._lifecycle_lock:
@@ -2130,12 +2112,15 @@ class ClientManager:
                 }
                 ready = [config for config in pending if config.name not in stale]
                 if ready or not stale:
-                    errors += await body(ready, secrets)
+                    added = await body(ready, secrets)
+                    errors += added
+                    errors.reasons.update(getattr(added, "reasons", {}))
             if not stale:
                 break
             if attempt == 1:
                 for name in sorted(stale):
                     errors.append(self._record_unavailable(name, CONFIG_CHANGED))
+                    errors.reasons[name] = CONFIG_CHANGED
                 break
             # Re-resolve against the config published NOW, never the
             # caller's superseded object.
@@ -2145,12 +2130,14 @@ class ClientManager:
                 current = self._current_config(name)
                 if current is None:
                     errors.append(self._record_unavailable(name, CONFIG_CHANGED))
+                    errors.reasons[name] = CONFIG_CHANGED
                 else:
                     replaced.append(current)
             pending = replaced
             more, more_errors, more_failed = await self._prepare_configs(pending)
             secrets.update(more)
             errors += more_errors
+            errors.reasons.update(more_failed)
             pending = [config for config in pending if config.name not in more_failed]
             if not pending:
                 break
@@ -2367,14 +2354,15 @@ class ClientManager:
             if status is not None and status.status == ServerStatusEnum.LAZY:
                 self._servers.pop(name, None)
 
-    async def ensure_connected(self, server_name: str) -> bool:
+    async def ensure_connected(self, server_name: str) -> bool | LookupRefused:
         """Ensure a server is connected, triggering lazy-start if needed.
 
         Args:
             server_name: Name of the server to ensure is connected
 
         Returns:
-            True if server is online, False if connection failed
+            True if server is online, False if connection failed (a
+            ``LookupRefused`` when this start's own credential lookup did)
 
         Raises:
             ValueError: If server is not registered (neither connected nor lazy)
@@ -2393,7 +2381,7 @@ class ClientManager:
                     secrets = await self.prepare_spawn(candidate)
                 except CredentialUnavailableError as exc:
                     self._record_unavailable(server_name, exc.reason)
-                    return False
+                    return LookupRefused(exc.reason)
             async with self._lifecycle_lock:
                 if self.is_server_online(server_name):
                     return True
@@ -2413,7 +2401,7 @@ class ClientManager:
                     if attempt == 0:
                         continue
                     self._record_unavailable(server_name, CONFIG_CHANGED)
-                    return False
+                    return LookupRefused(CONFIG_CHANGED)
                 logger.info(f"Lazy-starting server: {server_name}")
                 if task is None:
                     task = self._track_background_task(
@@ -2486,11 +2474,23 @@ class ClientManager:
                 self._revision_id = _generate_revision_id()
                 self._last_refresh_ts = time.time()
                 return []
+            except CredentialUnavailableError as e:
+                refused, described = e.reason, describe_exception(e)
             except Exception as e:
-                if config.name in self._servers:
-                    self._servers[config.name].status = ServerStatusEnum.ERROR
-                    self._servers[config.name].last_error = describe_exception(e)
-                return [f"Failed to connect to {config.name}: {describe_exception(e)}"]
+                refused, described = None, describe_exception(e)
+            if config.name in self._servers:
+                self._servers[config.name].status = ServerStatusEnum.ERROR
+                self._servers[config.name].last_error = described
+            failed = SpawnErrors([f"Failed to connect to {config.name}: {described}"])
+            if refused is not None:
+                # Refused at the spawn gate: this attempt's own failure.
+                failed.reasons[config.name] = refused
+                self.lookups.write(
+                    config.name,
+                    self.lookups.begin(),
+                    LookupAnswer.unavailable(refused),
+                )
+            return failed
 
         return await self._run_prepared(
             [config],
@@ -2709,7 +2709,9 @@ class ClientManager:
             reason = OUTPUT_INVALID
         message = f"Restart of {name} refused: credential_unavailable ({reason})"
         logger.warning(message)
-        return (False, 0, [message])
+        errors = SpawnErrors([message])
+        errors.reasons[name] = reason
+        return (False, 0, errors)
 
     def is_lazy_server(self, name: str) -> bool:
         """Check if server is registered for lazy start but not yet connected."""
@@ -5422,7 +5424,8 @@ class ClientManager:
                 await self._disconnect_server_locked(name, 0)
         else:
             await self._disconnect_all_unlocked()
-        self.prune_credential_state({config.name for config in configs})
+        names = {config.name for config in configs}
+        self.prune_credential_state(names, (), self.lookups.begin())
         ready = [config for config in configs if config.name not in held]
         if any(_nonempty(secrets.get(config.name)) for config in ready):
             return await self._connect_all_unlocked(ready, secrets=secrets)
@@ -5594,6 +5597,8 @@ class ClientManager:
         # meanwhile ran `abandon_all_now()` (round 12, codex F001).
         self._register_or_kill(name, managed)
         self._watch_server_group(name, managed)
+        # Nothing was looked up here: the process came with its credential.
+        self.lookups.write(name, self.lookups.begin(), FOUND)
         self._start_auth_check(
             name,
             {} if evidence is None else evidence.values,

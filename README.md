@@ -1778,10 +1778,14 @@ resolved from `op://` -- in a header.
 When several states hold for one server, the first of these is reported:
 `policy_denied`, `credential_unavailable`, `credential_rejected`,
 `missing_auth`, `elicitation_required`, `insufficient_scope`, `unknown`. The
-newest credential lookup describes a server only while no instance of it runs
-(a running one keeps the credential it was started with), except in the answer
-of the `gateway.connect_server` or `gateway.restart_server` call that failed on
-it.
+newest credential lookup -- a load at startup or `gateway.refresh`, a start, a
+refused call -- describes a server only while no instance of it runs (a running
+one keeps the credential it was started with), so `gateway.health` and
+`gateway.config_status` show `missing_auth` for any stopped or never started
+server whose required credential is missing, lazy ones included. A call that
+fails on its own lookup reports that lookup. A reference is looked up only when
+its server starts: loading the config neither confirms nor clears it, unless
+the reference itself changed.
 
 ### Policy File
 

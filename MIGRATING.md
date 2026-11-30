@@ -1578,6 +1578,13 @@ it; a network that blocks the request sees no change.
 - `gateway.health` now reports the highest state when several hold. Before, an
   authentication challenge in a server's last error replaced
   `credential_unavailable` or `policy_denied`.
+- A server that is not running and whose required credential is missing now
+  shows `missing_auth`, with every accepted variable name, in `gateway.health`,
+  `gateway.config_status` and `pmcp status` -- lazy servers too, which showed
+  `none` until something tried to start them. Nothing about starting them
+  changes. `gateway.config_status` entries have a `next_step`.
+- A lookup failure seen at startup or `gateway.refresh` is no longer shown for
+  a server that has since started, or whose credential was found since.
 - A failed `gateway.invoke` now carries `credential_reason` with
   `credential_unavailable`, and every place that reports that state names its
   reason and a next step.

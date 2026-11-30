@@ -670,8 +670,9 @@ def test_an_older_attempt_never_overwrites_a_newer_answer(
                     gates[index].set_result({LEGACY: VALUE})
                 await asyncio.wait({tasks[index]})
                 tasks[index].exception()
-            answer = manager.last_lookup("brightdata")
-            assert (answer is not None) is newer_fails
+            record = manager.lookups.get("brightdata")
+            assert record is not None and record.answer is not None
+            assert (record.answer.kind == "unavailable") is newer_fails
 
     _run(scenario())
 

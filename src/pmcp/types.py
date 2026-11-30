@@ -445,6 +445,7 @@ class EffectiveConfigEntry(BaseModel):
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
     credential_reason: str | None = None
+    next_step: str | None = None
     configured: bool = False
     manifest: bool = False
     provisioned: bool = False

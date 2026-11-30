@@ -58,7 +58,12 @@ from pmcp.config.loader import (
     set_startup_policy,
     summarize_startup_resolution,
 )
-from pmcp.credential_state import LookupAnswer
+from pmcp.credential_state import (
+    FOUND,
+    LookupAnswer,
+    LookupRecords,
+    LookupRefused,
+)
 from pmcp.errors import ErrorCode, GatewayException, make_error
 from pmcp.home_identity import home_path
 from pmcp.env_store import (
@@ -323,6 +328,11 @@ class _AuthView:
     next_step: str | None
     reason: str | None
     missing_env_vars: list[str]
+
+
+def _own_lookup_failure(errors: list[str], server_name: str) -> str | None:
+    """The typed lookup failure of the attempts ``errors`` came from, if any."""
+    return getattr(errors, "reasons", {}).get(server_name)
 
 
 def _refresh_config_unchanged(
@@ -991,6 +1001,9 @@ class GatewayTools:
             self._load_provisioned_registry()
         )
         self._startup_observations: StartupObservationSnapshot = {}
+        self._observations_seq = 0
+        # Used only with a client manager that keeps no record of its own.
+        self._own_lookups = LookupRecords()
         self._transport_diagnostics = GatewayDiagnosticsInfo(
             transport="gateway",
             audit_buffer_size=self._audit_events.maxlen or 0,
@@ -1037,10 +1050,87 @@ class GatewayTools:
         return detected_clis, detected_cli_infos
 
     def set_startup_observations(
-        self, observations: StartupObservationSnapshot
+        self, observations: StartupObservationSnapshot, *, seq: int | None = None
     ) -> None:
-        """Replace startup policy observations used by gateway.health."""
+        """Replace startup policy observations used by gateway.health.
+
+        ``seq``: the number of the load they come from; its lookups are
+        recorded with it (``record_credential_load``).
+        """
         self._startup_observations = dict(observations)
+        self._observations_seq = self._lookups.begin() if seq is None else seq
+
+    def begin_credential_load(self) -> int:
+        """The number of a config load that begins now (plan 3.8)."""
+        return self._lookups.begin()
+
+    def record_credential_load(
+        self,
+        resolution: Any,
+        seq: int,
+        manifest_servers: Mapping[str, ServerConfig],
+    ) -> None:
+        """Record what a load's lookups answered for every name it resolved.
+
+        Only definite answers: a reference that has not been resolved leaves
+        the earlier record, unless the config itself changed, when that record
+        describes nothing any more.
+        """
+        answer: LookupAnswer | None
+        for config in [*resolution.lazy_configs, *resolution.eager_configs]:
+            answer = self._loaded_answer(config, manifest_servers.get(config.name))
+            differs = getattr(self._client_manager, "config_differs", None)
+            if answer is not None:
+                self._settle_lookup(config.name, seq, answer)
+            elif callable(differs) and differs(config) is True:
+                self._settle_lookup(config.name, seq, None)
+        for skip in resolution.skipped:
+            if skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE:
+                answer = LookupAnswer.unavailable(skip.credential_reason)
+            elif skip.reason == StartupSkipReason.MISSING_AUTH:
+                names = skip.missing_env_vars or credential_lookup_keys(
+                    manifest_servers.get(skip.name)
+                )
+                answer = LookupAnswer.missing(names or [skip.env_var])
+            else:
+                continue
+            self._settle_lookup(skip.name, seq, answer)
+
+    def _loaded_answer(
+        self, config: ResolvedServerConfig, server: ServerConfig | None
+    ) -> LookupAnswer | None:
+        """What loading ``config`` answered about its credential (``None``: it
+        holds a reference, which only a spawn resolves)."""
+        if isinstance(config.config, RemoteMcpServerConfig):
+            reason = self._unavailable_remote_header_reason(config)
+            if reason is not None:
+                return LookupAnswer.unavailable(reason)
+            names = self._missing_remote_header_env_vars(config)
+            if names:
+                return LookupAnswer.missing(names)
+            gap = self._configured_duplicate_missing_credential(config.name, config)
+            if gap is None:
+                return FOUND
+            return (
+                LookupAnswer.missing(gap[1])
+                if gap[2] is None
+                else LookupAnswer.unavailable(gap[2])
+            )
+        env = config.config.env or {}
+        try:
+            if not spawn_plan(config).empty:
+                return None
+        except CredentialUnavailableError as exc:
+            return LookupAnswer.unavailable(exc.reason)
+        if server is not None and server.env_var:
+            # The load looked the credential up under every one of its keys
+            # and put what it found into the child's environment.
+            keys = credential_lookup_keys(server)
+            if requires_credential(server, child_env=env) and not any(
+                is_usable_credential_value(env.get(key)) for key in keys
+            ):
+                return LookupAnswer.missing(keys)
+        return FOUND
 
     def set_transport_diagnostics(self, diagnostics: GatewayDiagnosticsInfo) -> None:
         """Replace safe transport diagnostics surfaced by gateway.health."""
@@ -1170,16 +1260,49 @@ class GatewayTools:
         probe = getattr(self._client_manager, "credential_rejected", None)
         return callable(probe) and probe(server_name) is True
 
-    def _last_lookup(self, server_name: str) -> LookupAnswer | None:
-        """The newest lookup for the server, if it found no usable value."""
-        probe = getattr(self._client_manager, "last_lookup", None)
-        answer = probe(server_name) if callable(probe) else None
-        return answer if isinstance(answer, LookupAnswer) else None
+    @property
+    def _lookups(self) -> LookupRecords:
+        """The one record of lookup answers: the manager's."""
+        records = getattr(self._client_manager, "lookups", None)
+        return records if isinstance(records, LookupRecords) else self._own_lookups
 
-    def _note_lookup(self, server_name: str, answer: LookupAnswer | None) -> None:
-        note = getattr(self._client_manager, "note_lookup", None)
-        if callable(note):
-            note(server_name, answer)
+    def _newest_lookup(self, server_name: str) -> LookupAnswer | None:
+        """What the newest lookup for the server said (``None``: unknown): its
+        record, or a load's skip observation that is newer than the record."""
+        record = self._lookups.get(server_name)
+        observation = self._startup_observations.get(server_name)
+        reason = observation.startup_skip_reason if observation else None
+        if (
+            observation is not None
+            and reason
+            in (
+                StartupSkipReason.MISSING_AUTH.value,
+                StartupSkipReason.CREDENTIAL_UNAVAILABLE.value,
+            )
+            and (record is None or record.seq < self._observations_seq)
+        ):
+            if reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE.value:
+                return LookupAnswer.unavailable(observation.credential_reason)
+            return LookupAnswer.missing(
+                observation.missing_env_vars or [observation.startup_env_var]
+            )
+        return record.answer if record is not None else None
+
+    def _note_lookup(self, server_name: str, answer: LookupAnswer) -> None:
+        """Record the answer of a lookup this call just made itself."""
+        self._settle_lookup(server_name, self._lookups.begin(), answer)
+
+    def _settle_lookup(
+        self, server_name: str, seq: int, answer: LookupAnswer | None
+    ) -> None:
+        if (
+            self._lookups.write(server_name, seq, answer)
+            and answer is not None
+            and answer.kind == "missing"
+            and self._server_down(server_name)
+        ):
+            # The credential it ran with is gone: nothing left to be rejected.
+            self._forget_credential(server_name)
 
     def _forget_credential(self, server_name: str) -> None:
         forget = getattr(self._client_manager, "forget_credential", None)
@@ -1188,7 +1311,8 @@ class GatewayTools:
 
     def _server_down(self, server_name: str) -> bool:
         """No instance of the server runs (or is starting) now."""
-        status = self._client_manager.get_server_status(server_name)
+        probe = getattr(self._client_manager, "get_server_status", None)
+        status = probe(server_name) if callable(probe) else None
         return status is None or status.status not in (
             ServerStatusEnum.ONLINE,
             ServerStatusEnum.CONNECTING,
@@ -1203,56 +1327,52 @@ class GatewayTools:
         next_step: str | None = None,
         reason: str | None = None,
         missing_env_vars: list[str] | None = None,
-        attempted: bool = False,
+        own: bool = False,
     ) -> _AuthView:
         """THE auth state reported for a server: the caller's own ``state``
         (with its event, step, reason and names) ranked with what pmcp knows
         about the server's credential (Consiliency/pmcp#487 plan 3.8). Used by
         health, config status, lifecycle calls and failed invokes.
 
-        The "server is down" rule: the newest lookup -- a typed failure, or a
-        credential missing everywhere -- describes the server only while no
-        instance runs; a running one keeps the credential it was started with.
-        The exception is a lifecycle call that itself failed on the lookup
-        (``attempted``), which reports it whatever still runs.
+        The "server is down" rule: the newest lookup describes the server only
+        while no instance runs; a running one keeps the credential it was
+        started with. A call that made its own attempt (``own``) reports only
+        what that attempt answered, passed in as ``state``: never the shared
+        record, which another attempt may have written.
 
         A rejection describes the credential the server was last started with.
         It is not reported for a server that is down and whose newest lookup
         found no credential at all: there is nothing left to be rejected.
         """
         view = _AuthView(state, event, next_step, reason, list(missing_env_vars or []))
-        lookup = self._last_lookup(server_name)
-        down = lookup is not None and self._server_down(server_name)
-        missing = lookup is not None and lookup.reason is None
-        if lookup is not None and lookup.reason is not None and (down or attempted):
-            if view.state != "credential_unavailable" and (
-                highest_auth_state(view.state, "credential_unavailable")
-                == "credential_unavailable"
-            ):
-                view = _AuthView(
-                    "credential_unavailable",
-                    "credential_unavailable",
-                    None,
-                    lookup.reason,
-                    [],
-                )
-        elif lookup is not None and missing and down:
-            if view.state != "missing_auth" and (
-                highest_auth_state(view.state, "missing_auth") == "missing_auth"
-            ):
-                view = _AuthView(
-                    "missing_auth",
-                    "missing_credential",
-                    f"gateway.auth_connect(server_name='{server_name}')",
-                    None,
-                    list(lookup.missing_env_vars),
-                )
+        lookup = None
+        if not own and self._server_down(server_name):
+            lookup = self._newest_lookup(server_name)
+        missing = lookup is not None and lookup.kind == "missing"
+
+        def outranked_by(other: str) -> bool:
+            return view.state != other and (
+                highest_auth_state(view.state, other) == other
+            )
+
         if (
-            view.state != "credential_rejected"
+            lookup is not None
+            and lookup.kind == "unavailable"
+            and outranked_by("credential_unavailable")
+        ):
+            view = _AuthView("credential_unavailable", None, None, lookup.reason, [])
+        elif lookup is not None and missing and outranked_by("missing_auth"):
+            view = _AuthView(
+                "missing_auth",
+                "missing_credential",
+                f"gateway.auth_connect(server_name='{server_name}')",
+                None,
+                list(lookup.missing_env_vars),
+            )
+        if (
+            not missing
             and self._credential_rejected(server_name)
-            and not (missing and down)
-            and highest_auth_state(view.state, "credential_rejected")
-            == "credential_rejected"
+            and outranked_by("credential_rejected")
         ):
             view = _AuthView(
                 "credential_rejected",
@@ -1264,9 +1384,7 @@ class GatewayTools:
                 view.missing_env_vars,
             )
         if view.state == "credential_unavailable":
-            view.reason = (
-                view.reason or (lookup.reason if lookup else None) or "unknown"
-            )
+            view.reason = view.reason or "unknown"
             view.event = "credential_unavailable"
             view.next_step = view.next_step or self._credential_unavailable_next_step(
                 server_name, view.reason
@@ -1331,7 +1449,7 @@ class GatewayTools:
 
     # === Stale Version Indexer ===
 
-    async def _ensure_server_for_tool(self, tool_id: str) -> bool:
+    async def _ensure_server_for_tool(self, tool_id: str) -> bool | LookupRefused:
         """Ensure server is connected for a tool, triggering lazy-start if needed.
 
         Args:
@@ -1823,13 +1941,19 @@ class GatewayTools:
         if not tool_info:
             # Tool not in registry - check if it might be from a lazy server
             # that hasn't connected yet (no tools indexed)
+            attempted = False
+            refused: str | None = None
             if "::" in parsed.tool_id:
                 server_name = parsed.tool_id.split("::")[0]
                 if self._client_manager.is_lazy_server(server_name):
                     # Try to connect the lazy server first
+                    attempted = True
                     try:
                         connected = await self._ensure_server_for_tool(parsed.tool_id)
                     except MissingRemoteHeaderAuthError as e:
+                        self._note_lookup(
+                            server_name, LookupAnswer.missing(e.missing_env_vars)
+                        )
                         env_names = ", ".join(e.missing_env_vars)
                         error = make_error(
                             ErrorCode.E201_SERVER_OFFLINE,
@@ -1865,6 +1989,8 @@ class GatewayTools:
                             ),
                             feedback_hint=self._feedback_hint(),
                         )
+                    if isinstance(connected, LookupRefused):
+                        refused = connected.reason
                     if connected:
                         # Re-check for tool after connection
                         tool_info = self._client_manager.get_tool(parsed.tool_id)
@@ -1874,7 +2000,14 @@ class GatewayTools:
                     ErrorCode.E301_TOOL_NOT_FOUND,
                     tool_id=parsed.tool_id,
                 )
-                view = self._auth_view(parsed.tool_id.split("::", 1)[0])
+                # A start this call made answers for itself; otherwise it
+                # reads what is known of the server.
+                view = self._auth_view(
+                    parsed.tool_id.split("::", 1)[0],
+                    "none" if refused is None else "credential_unavailable",
+                    reason=refused,
+                    own=attempted,
+                )
                 self._audit(
                     method="gateway.invoke",
                     action="invoke",
@@ -2241,6 +2374,8 @@ class GatewayTools:
         active_tasks_cancelled = 0
 
         try:
+            # This load's lookups, as of now (plan 3.8).
+            load_seq = self.begin_credential_load()
             configs = load_configs(
                 project_root=self._project_root,
                 custom_config_path=self._custom_config_path,
@@ -2381,7 +2516,7 @@ class GatewayTools:
                     )
 
             self.set_startup_observations(
-                build_startup_observation_snapshot(resolution)
+                build_startup_observation_snapshot(resolution), seq=load_seq
             )
 
             # Diff-based refresh: leave servers whose resolved config is
@@ -2462,11 +2597,6 @@ class GatewayTools:
                 )
             ]
 
-            # This load found no static obstacle for these names: it is their
-            # newest lookup (plan 3.8). What fails below is recorded again.
-            for name in keep_by_name:
-                self._note_lookup(name, None)
-
             # Every config this refresh will connect has its secret references
             # resolved BEFORE the disconnect loop (Consiliency/pmcp#487 plan
             # 3.5). A server whose lookup fails is kept running -- nothing new
@@ -2534,6 +2664,9 @@ class GatewayTools:
             removed = set(published() if callable(published) else ()) - {
                 config.name for config in configs
             }
+            self._settle_refresh_credentials(
+                resolution, load_seq, manifest_servers, removed
+            )
             self._client_manager.register_lazy_configs(resolution.lazy_configs)
             # Reconcile the lazy set to the resolved keep-set: drop on-demand
             # entries for servers that are now removed / policy-denied /
@@ -2541,7 +2674,6 @@ class GatewayTools:
             # ones we just tore down) so they can no longer be lazily started via
             # ensure_connected().
             self._client_manager.prune_lazy_configs(set(keep_by_name))
-            self._settle_refresh_credentials(resolution, keep_by_name, removed)
 
             errors: list[str] = list(disconnect_errors)
             if to_connect:
@@ -2609,84 +2741,38 @@ class GatewayTools:
     def _settle_refresh_credentials(
         self,
         resolution: Any,
-        kept: dict[str, ResolvedServerConfig],
+        seq: int,
+        manifest_servers: Mapping[str, ServerConfig],
         removed: set[str],
     ) -> None:
-        """Record what this load's lookups answered, and reset the names whose
-        config entry is gone and that no longer run (plan 3.8)."""
-        keep = set(kept)
-        for name, config in kept.items():
-            # A lazy entry is kept without its credential and refused at its
-            # first start: the credential a stopped server ran with is gone.
-            if not (self._credential_rejected(name) and self._server_down(name)):
-                continue
-            gap = self._configured_duplicate_missing_credential(name, config)
-            if gap is not None and gap[2] is None:
-                self._note_lookup(name, LookupAnswer(missing_env_vars=tuple(gap[1])))
-                self._forget_credential(name)
-        for skip in resolution.skipped:
-            if skip.reason in (
-                StartupSkipReason.UNKNOWN_AUTO_START,
-                StartupSkipReason.UNKNOWN_PROVISIONED,
-            ):
-                continue  # not configured any more
-            keep.add(skip.name)
-            if skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE:
-                self._note_lookup(
-                    skip.name, LookupAnswer(skip.credential_reason or "unknown")
+        """Forget what is known of names that are gone, then record what this
+        load's lookups answered. Before anything it publishes: a config is
+        compared with the one published until now (plan 3.8)."""
+        known = {
+            *(c.name for c in resolution.lazy_configs),
+            *(c.name for c in resolution.eager_configs),
+            *self._discovered_server_configs,
+            *(
+                skip.name
+                for skip in resolution.skipped
+                if skip.reason
+                not in (
+                    StartupSkipReason.UNKNOWN_AUTO_START,
+                    StartupSkipReason.UNKNOWN_PROVISIONED,
                 )
-            elif skip.reason == StartupSkipReason.MISSING_AUTH:
-                names = skip.missing_env_vars or [skip.env_var]
-                self._note_lookup(
-                    skip.name,
-                    LookupAnswer(missing_env_vars=tuple(n for n in names if n)),
-                )
-                if self._server_down(skip.name):
-                    self._forget_credential(skip.name)
+            ),
+        }
         prune = getattr(self._client_manager, "prune_credential_state", None)
         if callable(prune):
-            prune(keep - removed)
-
-    @staticmethod
-    def _apply_credential_observation(info: ServerHealthInfo, observation: Any) -> None:
-        """Report a startup ``credential_unavailable`` skip on a health entry."""
-        if (
-            observation.startup_skip_reason
-            != StartupSkipReason.CREDENTIAL_UNAVAILABLE.value
-        ):
-            return
-        reason = getattr(observation, "credential_reason", None) or "unknown"
-        info.auth_state = "credential_unavailable"
-        info.credential_reason = reason
-        info.next_step = (
-            "Make ~/.config/pmcp/pmcp.env a readable regular file, then "
-            "gateway.refresh or gateway.connect_server."
-            if reason == "store_unreadable"
-            else None
-        )
+            prune(known, removed, seq)
+        self.record_credential_load(resolution, seq, manifest_servers)
 
     def _apply_credential_state(self, info: ServerHealthInfo) -> None:
         """Rank the runtime credential states into a health entry (plan 3.8)."""
-        if (
-            info.startup_skip_reason
-            in (
-                StartupSkipReason.MISSING_AUTH.value,
-                StartupSkipReason.CREDENTIAL_UNAVAILABLE.value,
-            )
-            and info.auth_challenge is None
-            and self._last_lookup(info.name) is not None
-            and self._server_down(info.name)
-        ):
-            # A lookup since startup (or the last refresh) supersedes theirs.
-            info.auth_state = "none"
-            info.next_step = info.credential_reason = None
-            info.missing_env_vars = []
         view = self._auth_view(
             info.name,
             info.auth_state,
             next_step=info.next_step,
-            reason=info.credential_reason,
-            missing_env_vars=info.missing_env_vars,
         )
         info.auth_state = cast(Any, view.state)
         info.next_step = view.next_step
@@ -2718,21 +2804,16 @@ class GatewayTools:
                 info.startup_source = observation.startup_source
                 info.startup_skip_reason = observation.startup_skip_reason
                 info.startup_env_var = observation.startup_env_var
-                info.missing_env_vars = observation.missing_env_vars or []
-                self._apply_credential_observation(info, observation)
-                if observation.startup_skip_reason in {
-                    StartupSkipReason.MISSING_AUTH.value,
-                    StartupSkipReason.POLICY_DENIED.value,
-                }:
-                    info.auth_state = cast(Any, observation.startup_skip_reason)
-                    if (
-                        observation.startup_skip_reason
-                        == StartupSkipReason.MISSING_AUTH.value
-                    ):
-                        info.auth_methods = self._auth_methods_for_server(status.name)
-                        info.next_step = (
-                            f"gateway.auth_connect(server_name='{status.name}')"
-                        )
+                if (
+                    observation.startup_skip_reason
+                    == StartupSkipReason.POLICY_DENIED.value
+                ):
+                    info.auth_state = "policy_denied"
+                elif (
+                    observation.startup_skip_reason
+                    == StartupSkipReason.MISSING_AUTH.value
+                ):
+                    info.auth_methods = self._auth_methods_for_server(status.name)
             if status.last_error:
                 auth_challenge = self._auth_challenge_from_message(status.last_error)
                 if auth_challenge:
@@ -2767,44 +2848,22 @@ class GatewayTools:
                 info.startup_source = observation.startup_source
                 info.startup_skip_reason = observation.startup_skip_reason
                 info.startup_env_var = observation.startup_env_var
-                info.missing_env_vars = observation.missing_env_vars or []
-                self._apply_credential_observation(info, observation)
-                if observation.startup_skip_reason in {
-                    StartupSkipReason.MISSING_AUTH.value,
-                    StartupSkipReason.POLICY_DENIED.value,
-                }:
-                    info.auth_state = cast(Any, observation.startup_skip_reason)
-                    if (
-                        observation.startup_skip_reason
-                        == StartupSkipReason.MISSING_AUTH.value
-                    ):
-                        info.auth_methods = self._auth_methods_for_server(prov_name)
-                        info.next_step = (
-                            f"gateway.auth_connect(server_name='{prov_name}')"
-                        )
+                if (
+                    observation.startup_skip_reason
+                    == StartupSkipReason.POLICY_DENIED.value
+                ):
+                    info.auth_state = "policy_denied"
+                elif (
+                    observation.startup_skip_reason
+                    == StartupSkipReason.MISSING_AUTH.value
+                ):
+                    info.auth_methods = self._auth_methods_for_server(prov_name)
             self._apply_credential_state(info)
             servers.append(info)
             known_names.add(prov_name)
 
         for name, observation in self._startup_observations.items():
             if name in known_names or observation.startup_policy != "skipped":
-                continue
-            if (
-                observation.startup_skip_reason
-                == StartupSkipReason.CREDENTIAL_UNAVAILABLE.value
-            ):
-                info = ServerHealthInfo(
-                    name=name,
-                    status="offline",
-                    tool_count=0,
-                    startup_policy=observation.startup_policy,
-                    startup_source=observation.startup_source,
-                    startup_skip_reason=observation.startup_skip_reason,
-                    startup_env_var=observation.startup_env_var,
-                )
-                self._apply_credential_observation(info, observation)
-                self._apply_credential_state(info)
-                servers.append(info)
                 continue
             info = ServerHealthInfo(
                 name=name,
@@ -2814,33 +2873,18 @@ class GatewayTools:
                 startup_source=observation.startup_source,
                 startup_skip_reason=observation.startup_skip_reason,
                 startup_env_var=observation.startup_env_var,
-                missing_env_vars=observation.missing_env_vars or [],
-                auth_state=cast(
-                    Any,
-                    observation.startup_skip_reason
-                    if observation.startup_skip_reason
-                    in {
-                        StartupSkipReason.MISSING_AUTH.value,
-                        StartupSkipReason.POLICY_DENIED.value,
-                    }
-                    else "none",
-                ),
-                next_step=(
-                    f"gateway.auth_connect(server_name='{name}')"
-                    if observation.startup_skip_reason
-                    == StartupSkipReason.MISSING_AUTH.value
-                    else None
-                ),
             )
+            if observation.startup_skip_reason == StartupSkipReason.POLICY_DENIED.value:
+                info.auth_state = "policy_denied"
             self._apply_credential_state(info)
             servers.append(info)
 
-        # A server whose last lookup found no usable credential and that
+        # A server whose newest lookup found no usable credential and that
         # nothing above lists (its lazy registration was dropped with it).
         listed = {server.name for server in servers}
-        names = getattr(self._client_manager, "lookup_names", None)
-        for name in names() if callable(names) else []:
-            if isinstance(name, str) and name not in listed:
+        for name in self._lookups.names():
+            answer = self._newest_lookup(name)
+            if name not in listed and answer is not None and answer.kind != "found":
                 info = ServerHealthInfo(name=name, status="offline", tool_count=0)
                 self._apply_credential_state(info)
                 servers.append(info)
@@ -2945,24 +2989,23 @@ class GatewayTools:
             health = health_by_name.get(name)
             source_name, source_path = source_paths.get(name, (None, None))
             diagnostics: list[str] = []
-            auth_state = health.auth_state if health else "none"
+            # Health's own view: this call's fresh load only classifies.
+            view = (
+                _AuthView(
+                    health.auth_state,
+                    None,
+                    health.next_step,
+                    health.credential_reason,
+                    health.missing_env_vars,
+                )
+                if health
+                else self._auth_view(name)
+            )
             status = health.status if health else "offline"
             startup_policy = observation.startup_policy if observation else "unknown"
             startup_source = observation.startup_source if observation else None
             skip_reason = observation.startup_skip_reason if observation else None
             env_var = observation.startup_env_var if observation else None
-            missing_env_vars = (
-                observation.missing_env_vars if observation else []
-            ) or []
-            if (
-                skip_reason == StartupSkipReason.MISSING_AUTH.value
-                and auth_state in ("credential_rejected", "credential_unavailable")
-                and self._server_down(name)
-            ):
-                # This call's own lookup is newer: nothing is left to reject.
-                auth_state = "missing_auth"
-            elif health is not None and not missing_env_vars:
-                missing_env_vars = health.missing_env_vars
             if skip_reason:
                 diagnostics.append(skip_reason)
             refused = refused_auth_checks.get(name)
@@ -2980,11 +3023,10 @@ class GatewayTools:
                     source_path=source_path,
                     startup_skip_reason=skip_reason,
                     startup_env_var=env_var,
-                    missing_env_vars=missing_env_vars,
-                    auth_state=auth_state,
-                    credential_reason=health.credential_reason
-                    if health and auth_state == "credential_unavailable"
-                    else None,
+                    missing_env_vars=view.missing_env_vars,
+                    auth_state=cast(Any, view.state),
+                    credential_reason=view.reason,
+                    next_step=view.next_step,
                     configured=any(config.name == name for config in configured),
                     manifest=name in manifest,
                     provisioned=name in provisioned,
@@ -3082,6 +3124,9 @@ class GatewayTools:
                 if auth_challenge.missing_scopes
                 else "missing_auth"
             )
+        reason = _own_lookup_failure(errors, server_name)
+        if reason is not None:
+            auth_state, auth_challenge = "credential_unavailable", None
         return self._lifecycle_output(
             ok=not errors,
             server=server_name,
@@ -3091,7 +3136,7 @@ class GatewayTools:
             if not errors
             else f"Server '{server_name}' could not be connected.",
             errors=errors or None,
-            attempted=True,
+            credential_reason=reason,
             auth_state=auth_state,
             auth_event=self._auth_event_for_challenge(auth_challenge),
             auth_challenge=auth_challenge,
@@ -3257,6 +3302,7 @@ class GatewayTools:
             config, force=force
         )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
+        reason = _own_lookup_failure(errors, server_name)
         return self._lifecycle_output(
             ok=ok,
             server=server_name,
@@ -3269,7 +3315,8 @@ class GatewayTools:
             if ok
             else f"Server '{server_name}' could not be restarted.",
             errors=errors or None,
-            attempted=True,
+            auth_state="none" if reason is None else "credential_unavailable",
+            credential_reason=reason,
         )
 
     def _check_api_key_available(self, env_var: str | None) -> bool:
@@ -3328,6 +3375,7 @@ class GatewayTools:
             "provision_failure",
             {"server": server_name, "reason": "credential_unavailable"},
         )
+        self._note_lookup(server_name, LookupAnswer.unavailable(reason))
         return ProvisionOutput(
             ok=False,
             server=server_name,
@@ -3367,6 +3415,8 @@ class GatewayTools:
         prior_status: str,
     ) -> LifecycleServerOutput:
         message = self._credential_unavailable_message(server_name, reason)
+        if action != "disconnect":
+            self._note_lookup(server_name, LookupAnswer.unavailable(reason))
         return self._lifecycle_output(
             ok=False,
             server=server_name,
@@ -3688,7 +3738,6 @@ class GatewayTools:
         auth_state: str = "none",
         auth_event: AuthEventKind | None = None,
         credential_reason: str | None = None,
-        attempted: bool = False,
         next_step: str | None = None,
         auth_methods: list[str] | None = None,
         auth_metadata: Any | None = None,
@@ -3701,14 +3750,8 @@ class GatewayTools:
         )
         if action != "disconnect":
             if auth_state == "missing_auth" and missing_env_vars:
-                # This call's own lookup is the newest one.
-                self._note_lookup(
-                    server, LookupAnswer(missing_env_vars=tuple(missing_env_vars))
-                )
-                if self._server_down(server):
-                    self._forget_credential(server)
-            elif auth_state == "credential_unavailable" and credential_reason:
-                self._note_lookup(server, LookupAnswer(credential_reason))
+                # This call's own lookup.
+                self._note_lookup(server, LookupAnswer.missing(missing_env_vars))
             view = self._auth_view(
                 server,
                 auth_state,
@@ -3716,7 +3759,7 @@ class GatewayTools:
                 next_step=next_step,
                 reason=credential_reason,
                 missing_env_vars=missing_env_vars,
-                attempted=attempted and not ok,
+                own=True,
             )
         audit_event = self._audit(
             method=f"gateway.{action}_server",
@@ -4987,6 +5030,7 @@ class GatewayTools:
             missing_env_vars = self._missing_remote_header_env_vars(configured)
             if missing_env_vars:
                 env_names = ", ".join(missing_env_vars)
+                self._note_lookup(server_name, LookupAnswer.missing(missing_env_vars))
                 return ProvisionOutput(
                     ok=False,
                     server=server_name,
@@ -5010,6 +5054,7 @@ class GatewayTools:
                     return self._credential_unavailable_provision_output(
                         server_name, gap_unavailable
                     )
+                self._note_lookup(server_name, LookupAnswer.missing(auth_env_options))
                 return ProvisionOutput(
                     ok=False,
                     server=server_name,
@@ -5151,6 +5196,7 @@ class GatewayTools:
                     server_name, unavailable
                 )
             if not self._check_any_api_key_available(auth_env_options):
+                self._note_lookup(server_name, LookupAnswer.missing(auth_env_options))
                 return ProvisionOutput(
                     ok=False,
                     server=server_name,
@@ -5187,6 +5233,9 @@ class GatewayTools:
                 missing_env_vars = self._missing_remote_header_env_vars(resolved_config)
                 if missing_env_vars:
                     env_names = ", ".join(missing_env_vars)
+                    self._note_lookup(
+                        server_name, LookupAnswer.missing(missing_env_vars)
+                    )
                     return ProvisionOutput(
                         ok=False,
                         server=server_name,
@@ -5283,6 +5332,7 @@ class GatewayTools:
 
             except MissingRemoteHeaderAuthError as e:
                 env_names = ", ".join(e.missing_env_vars)
+                self._note_lookup(server_name, LookupAnswer.missing(e.missing_env_vars))
                 return ProvisionOutput(
                     ok=False,
                     server=server_name,
@@ -5341,9 +5391,18 @@ class GatewayTools:
         job_manager = get_job_manager()
 
         try:
+            attempt = self._lookups.begin()
             job_id = await job_manager.start_install(
                 server_config, platform, self._project_root
             )
+            find_job = getattr(job_manager, "get_job", None)
+            job = find_job(job_id) if callable(find_job) else None
+            reason = getattr(job, "credential_reason", None)
+            if isinstance(reason, str):
+                # The job's own lookup failed: nothing was spawned.
+                self._settle_lookup(
+                    server_name, attempt, LookupAnswer.unavailable(reason)
+                )
 
             return ProvisionOutput(
                 ok=True,
@@ -5368,6 +5427,7 @@ class GatewayTools:
                     "env_var": e.env_var,
                 },
             )
+            self._note_lookup(server_name, LookupAnswer.missing([e.env_var]))
             return ProvisionOutput(
                 ok=False,
                 server=server_name,

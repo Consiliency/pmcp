@@ -2149,6 +2149,8 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("connect_server", "LifecycleServerOutput.server"): _LOOKUP,
     ("connect_server", "_lifecycle_output.server"): _LOOKUP,
     ("connect_server", "_lifecycle_output.message"): _LOOKUP,
+    # A typed reason constant of the attempt, found by the server name.
+    ("connect_server", "_lifecycle_output.credential_reason"): _DERIVED,
     ("disconnect_server", "LifecycleServerOutput.server"): _LOOKUP,
     ("disconnect_server", "_lifecycle_output.server"): _LOOKUP,
     ("disconnect_server", "_lifecycle_output.active_task_count"): _DERIVED,
