@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `tools/call` over HTTP is no longer cut at `--request-timeout` (60 seconds by default) with a truncated response stream and its downstream work left running. `gateway.invoke` now behaves over HTTP as it does over stdio: the call lasts as long as the downstream stays within `options.timeout_ms` of inactivity and `PMCP_REQUEST_CEILING_MS`, and reaching either returns the gateway's `E303` tool timeout. The HTTP cap fires 5 seconds after the configured value, so for a downstream call that began promptly that answer comes first; a call that began later in its request (after a slow lazy start, say) can reach the HTTP cap first. When the HTTP cap itself fires, the gateway cancels the handler, tells the downstream server to stop the call in flight (`notifications/cancelled`), and answers the request once with JSON-RPC error `-32001`, naming both settings, on the stream that is still open; the connection is closed without a terminal error only if the work has still not stopped 5 seconds later. A 2026-07-28 request that sends nothing before its result is treated as started once its handler runs, so a long call there succeeds too. Requests at 2025-11-25 and earlier are otherwise handled as before, including a dropped connection not cancelling the call (see Consiliency/pmcp#491).
 
+### Security
+
+- The locked `semver` is 3.2.0, past GHSA-3qgw-g8j9-rcg4 (slow regular expression in `bump_build()`). pmcp does not call that function, and the declared range (`semver>=3,<4`) is unchanged. semver 3.2.0 refuses version strings over 255 characters; 3.1.3 refuses them over 50, which would reject some npm snapshot versions, so it is not used.
+
 ## [3.1.0] - 2026-11-30
 
 ### Added
