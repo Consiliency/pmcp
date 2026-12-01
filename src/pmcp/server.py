@@ -903,9 +903,6 @@ class GatewayServer:
         else:
             logger.info("No pre-built descriptions cache found")
 
-        # The credential lookups of this load, as of now (plan 3.8).
-        load_seq = self._gateway_tools.begin_credential_load()
-
         # Load configs from .mcp.json files
         configs = load_configs(
             project_root=self._project_root,
@@ -950,10 +947,7 @@ class GatewayServer:
             project_root=self._project_root,
         )
         self._gateway_tools.set_startup_observations(
-            build_startup_observation_snapshot(resolution), seq=load_seq
-        )
-        self._gateway_tools.record_credential_load(
-            resolution, load_seq, manifest_servers
+            build_startup_observation_snapshot(resolution)
         )
 
         counts = summarize_startup_resolution(resolution)

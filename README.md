@@ -1741,18 +1741,20 @@ resolved from `op://` -- in a header.
   TLS failure, 403, 429, 5xx or any other answer changes nothing. Text a server
   prints never sets it.
 - `gateway.health`, `gateway.config_status`, `gateway.connect_server`,
-  `gateway.restart_server` and a failed `gateway.invoke` report it. The server
-  is not stopped for it. Replace the key where it is kept, then
+  `gateway.restart_server`, `gateway.provision` and a failed `gateway.invoke`
+  report it. The server is not stopped for it. Replace the key where it is kept, then
   `gateway.restart_server`: a new value clears the state, and the same value
   keeps it until the provider accepts it, also when the server's command or
   package changed: the evidence is about the value. A key re-enabled at the
   provider with the same value is cleared by the next check that is answered
   200 (`gateway.restart_server` makes one) or by a gateway restart.
-- It also ends when the credential does: a server stopped, or not running,
-  because its key is gone from every layer reports `missing_auth`. While an
-  instance still runs with the rejected key, it stays `credential_rejected`.
-  A remote server connected under the name, and a config entry removed at
-  `gateway.refresh` whose server no longer runs, reset it.
+- It also ends when the server is started without the key, and when the key is
+  gone from every layer and no instance runs, which `gateway.connect_server`,
+  `gateway.restart_server`, `gateway.provision` and `gateway.refresh` notice
+  (the first three then answer `missing_auth`, as without a rejection). While an
+  instance still runs with the rejected key, it stays. A remote server connected
+  under the name, and a config entry removed at `gateway.refresh` whose server no
+  longer runs, reset it.
 - The answer arrives shortly after the connect, so the `gateway.connect_server`
   call that starts the server usually cannot report it yet; `gateway.health`
   does. A call to one of the server's tools never clears it.
@@ -1775,17 +1777,12 @@ resolved from `op://` -- in a header.
   `auth_check_not_allowed_here` -- and a tool call that carries one is
   rejected.
 
-When several states hold for one server, the first of these is reported:
-`policy_denied`, `credential_unavailable`, `credential_rejected`,
-`missing_auth`, `elicitation_required`, `insufficient_scope`, `unknown`. The
-newest credential lookup -- a load at startup or `gateway.refresh`, a start, a
-refused call -- describes a server only while no instance of it runs (a running
-one keeps the credential it was started with), so `gateway.health` and
-`gateway.config_status` show `missing_auth` for any stopped or never started
-server whose required credential is missing, lazy ones included. A call that
-fails on its own lookup reports that lookup. A reference is looked up only when
-its server starts: loading the config neither confirms nor clears it, unless
-the reference itself changed.
+While a rejection is recorded, each answer reports the first of these that it
+found itself, with the rejection counted in: `policy_denied`,
+`credential_unavailable`, `credential_rejected`, `missing_auth`,
+`elicitation_required`, `insufficient_scope`, `unknown`. A server that is down
+because its credential lookup failed is reported as without a rejection. With no
+rejection recorded, nothing about these answers changes.
 
 ### Policy File
 

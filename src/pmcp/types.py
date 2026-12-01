@@ -445,7 +445,6 @@ class EffectiveConfigEntry(BaseModel):
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
     credential_reason: str | None = None
-    next_step: str | None = None
     configured: bool = False
     manifest: bool = False
     provisioned: bool = False
@@ -1292,7 +1291,6 @@ class InvokeOutput(BaseModel):
     feedback_hint: str | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
-    credential_reason: str | None = None
     next_step: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
@@ -1383,12 +1381,6 @@ class LifecycleServerOutput(BaseModel):
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
     url_elicitations: list[UrlElicitationInfo] | None = None
-    #: What the credential lookup itself answered, before a higher state was
-    #: reported over it, with its step and the call's audit event
-    #: (Consiliency/pmcp#487 plan 3.8). Not serialized.
-    _looked_up_state: str = PrivateAttr(default="none")
-    _looked_up_next_step: str | None = PrivateAttr(default=None)
-    _audit_event: GatewayAuditEvent | None = PrivateAttr(default=None)
 
 
 class ServerHealthInfo(BaseModel):

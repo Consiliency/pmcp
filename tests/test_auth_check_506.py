@@ -261,6 +261,59 @@ def test_adoption_with_unknown_evidence_keeps_the_rejection(
     _run(scenario())
 
 
+_OTHER_VARIABLE = """servers:
+  brightdata:
+    command: npx
+    args: ["-y", "other"]
+    install: {linux: ["npx", "-y", "other"]}
+    env_var: OTHER_TOKEN
+    secret_key: OTHER_TOKEN
+"""
+
+
+@pytest.mark.parametrize("ambient, kept", [(KEY, True), (KEY2, False)])
+def test_claude_n4_adoption_reads_the_child_s_whole_environment(
+    host: Host,
+    npx: Npx,
+    monkeypatch: pytest.MonkeyPatch,
+    ambient: str,
+    kept: bool,
+) -> None:
+    """A replaced entry declares another variable, but the child really
+    received ``API_TOKEN`` from the gateway's own environment."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+    (npx.directory / "announce").write_text("")
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        await manager.connect_server(_brightdata(host), retry=False)
+        await _settled(manager)
+        assert manager.credential_rejected("brightdata")
+        await manager.disconnect_server("brightdata")
+        overlay = host.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        overlay.write_text(_OTHER_VARIABLE)
+        host.write_store("OTHER_TOKEN=other-value-0001\n")
+        monkeypatch.setenv(LEGACY, ambient)
+        server = load_manifest(project_root=host.root).get_server("brightdata")
+        assert server is not None
+        jobs = installer.get_job_manager()
+        job_id = await jobs.start_install(server, "linux", host.root)
+        job = jobs.get_job(job_id)
+        assert job is not None
+        await eventually(lambda: job.status in ("server_ready", "failed"))
+        out = await tools.provision_status({"job_id": job_id})
+        assert out.status == "complete", out
+        assert npx.spawns()[-1] == ambient
+        assert manager.credential_rejected("brightdata") is kept
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
 # --------------------------------------------------------------------------- #
 # X3: the credential is gone
 # --------------------------------------------------------------------------- #
@@ -295,15 +348,13 @@ def test_a_deleted_key_is_missing_not_rejected(
         assert audit.auth_state == "missing_auth"
         assert audit.auth_event == "missing_credential"
         assert not manager.credential_rejected("brightdata")
-        _assert_missing(await _health(tools))
+        # Nothing of it is left anywhere: what main reports.
+        info = await _health(tools)
+        assert info is None or info.auth_state == "none"
         entries = {e.name: e for e in (await tools.config_status()).entries}
-        assert entries["brightdata"].auth_state == "missing_auth"
-        assert LEGACY in entries["brightdata"].missing_env_vars
+        assert entries["brightdata"].auth_state == "none"
         invoked = await tools.invoke({"tool_id": "brightdata::search", "arguments": {}})
-        assert not invoked.ok
-        _assert_missing(invoked)
-        assert tools._audit_events[-1].auth_event == "missing_credential"
-        # A later start is a newer lookup: nothing of it is left.
+        assert not invoked.ok and invoked.auth_state == "none"
         host.write_store(f"{NAMESPACED}={KEY2}\n")
         assert (await tools.connect_server({"server_name": "brightdata"})).ok
         await _settled(manager)
@@ -371,13 +422,6 @@ def test_refresh_drops_the_rejection_of_a_server_it_stops_for_its_key(
         assert out.ok, out
         assert not manager.is_server_online("brightdata")
         assert not manager.credential_rejected("brightdata")
-        assert (await _health(tools)).auth_state == "missing_auth"
-        entries = {e.name: e for e in (await tools.config_status()).entries}
-        assert entries["brightdata"].auth_state == "missing_auth"
-        # The key comes back: the next refresh's lookup is the newest one.
-        host.write_store(f"{NAMESPACED}={KEY2}\n")
-        out = await tools.refresh({"reason": "test"})
-        assert out.ok, out
         assert (await _health(tools)).auth_state == "none"
         await manager.disconnect_all()
 
@@ -422,25 +466,146 @@ def test_a_refresh_that_cannot_stop_it_keeps_the_rejection(
     _run(scenario())
 
 
-def test_a_stopped_configured_server_is_still_listed_as_missing(
-    host: Host, npx: Npx
-) -> None:
-    """Its lazy registration, and so its status, is dropped with the stop."""
+def test_provision_drops_the_rejection_of_a_missing_key(host: Host, npx: Npx) -> None:
+    """Claude p8, round 2: the gate that answers ``missing_auth``."""
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(401)
-    path = _config(host, {"brightdata": _BRIGHT})
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        await _rejected(host, manager)
+        # Still running: the plan's precedence, with its own step.
+        host.write_store("UNRELATED=x\n")
+        out = await tools.provision({"server_name": "brightdata"})
+        assert out.auth_state == "credential_rejected"
+        assert "restart_server" in (out.next_step or "")
+        assert manager.credential_rejected("brightdata")
+        await manager.disconnect_server("brightdata")
+        out = await tools.provision({"server_name": "brightdata"})
+        _assert_missing(out)
+        assert not manager.credential_rejected("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("entry", ["manifest", "configured"])
+def test_refresh_drops_the_rejection_of_a_stopped_server_without_a_key(
+    host: Host, npx: Npx, entry: str
+) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+    path = _config(host, {} if entry == "manifest" else {"brightdata": _BRIGHT})
 
     async def scenario() -> None:
         manager = ClientManager(project_root=host.root)
         tools = _tools(manager, host, path)
-        await _configured_rejected(host, manager, path)
+        await _rejected(host, manager)
+        await manager.disconnect_server("brightdata")
+        # The key is there: the rejection stays, whatever refresh does.
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert (await _health(tools)).auth_state == "credential_rejected"
         host.write_store("UNRELATED=x\n")
-        _assert_missing(await tools.restart_server({"server_name": "brightdata"}))
-        assert manager.get_server_status("brightdata") is None
-        _assert_missing(await _health(tools))
-        entries = {e.name: e for e in (await tools.config_status()).entries}
-        assert entries["brightdata"].auth_state == "missing_auth"
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert not manager.credential_rejected("brightdata")
+        assert (await _health(tools)).auth_state == "none"
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_key_that_cannot_be_looked_up_is_not_absent(host: Host, npx: Npx) -> None:
+    """The gate's typed failure is no evidence that the key is gone."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, _config(host, {"brightdata": _BRIGHT}))
+        await _rejected(host, manager)
+        await manager.disconnect_server("brightdata")
+        host.write_store(f"{NAMESPACED}=op://v/i\n")
+        await tools.refresh({"reason": "test"})
+        assert manager.credential_rejected("brightdata")
+        # Refused with its own state, which outranks a rejection.
+        out = await tools.connect_server({"server_name": "brightdata"})
+        assert out.auth_state == "credential_unavailable"
+        assert tools._audit_events[-1].auth_event == "credential_unavailable"
+        assert manager.credential_rejected("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_keyless_lazy_start_clears_the_rejection(host: Host, npx: Npx) -> None:
+    """A spawn with an absent value (S4)."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        await _rejected(host, manager)
+        await manager.disconnect_server("brightdata")
+        host.write_store("UNRELATED=x\n")
+        manager.register_lazy_configs([_brightdata(host)])
+        assert manager.credential_rejected("brightdata")
+        invoked = await tools.invoke({"tool_id": "brightdata::search", "arguments": {}})
+        assert invoked.ok and npx.spawns()[-1] is None
+        assert not manager.credential_rejected("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_an_unknown_tool_of_a_rejected_server_reports_it(host: Host, npx: Npx) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        await _rejected(host, manager)
+        invoked = await tools.invoke({"tool_id": "brightdata::nope", "arguments": {}})
+        assert invoked.auth_state == "credential_rejected"
+        assert tools._audit_events[-1].auth_event == "credential_rejected"
+        invoked = await tools.invoke({"tool_id": "brightdata::search", "arguments": {}})
+        assert invoked.ok and invoked.auth_state == "none"
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_concurrent_calls_amend_only_their_own_audit_event(
+    host: Host, npx: Npx
+) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(401)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        await _rejected(host, manager)
+        await asyncio.gather(
+            *(
+                tools.invoke({"tool_id": f"{name}::nope", "arguments": {}})
+                for name in ("brightdata", "other", "brightdata", "other")
+            )
+        )
+        events = [e for e in tools._audit_events if e.method == "gateway.invoke"]
+        assert sorted((e.tool_id, e.auth_state) for e in events) == [
+            ("brightdata::nope", "credential_rejected"),
+            ("brightdata::nope", "credential_rejected"),
+            ("other::nope", "none"),
+            ("other::nope", "none"),
+        ]
         await manager.disconnect_all()
 
     _run(scenario())
@@ -472,10 +637,7 @@ def test_a_remote_connect_resets_the_name(
         manager = ClientManager(project_root=host.root)
         tools = _tools(manager, host)
         await _rejected(host, manager)
-        host.op.table({"*": {"exit": 1, "stderr": "[ERROR] 401: Unauthorized"}})
         await manager.disconnect_server("brightdata")
-        assert await manager.connect_server(_brightdata(host), retry=False)
-        assert (await _health(tools)).auth_state == "credential_unavailable"
 
         async def owner(_n: Any, _t: Any, _c: Any, ready: Any, shutdown: Any) -> None:
             ready.set_result((None, None))
@@ -496,14 +658,9 @@ def test_a_remote_connect_resets_the_name(
             source="custom",
             config=RemoteMcpServerConfig(type="sse", url="https://mcp.example.com/sse"),
         )
-        # Straight to the connect, past a preparation that clears the lookup.
         await manager._connect_server(remote)
         assert manager.is_server_online("brightdata")
         assert not manager.credential_rejected("brightdata")
-        assert (await _health(tools)).auth_state == "none"
-        manager._servers["brightdata"].status = type(
-            manager._servers["brightdata"].status
-        ).ERROR  # down again: no older lookup comes back
         assert (await _health(tools)).auth_state == "none"
         await manager.disconnect_all()
 
@@ -511,9 +668,8 @@ def test_a_remote_connect_resets_the_name(
 
 
 @pytest.mark.parametrize("through", ["gateway.refresh", "manager.refresh"])
-@pytest.mark.parametrize("state", ["rejected", "lookup"])
 def test_a_name_removed_from_the_config_is_reset_at_refresh(
-    host: Host, npx: Npx, through: str, state: str
+    host: Host, npx: Npx, through: str
 ) -> None:
     host.write_token()
     host.write_store(f"{NAMESPACED}={REF}\n")
@@ -529,15 +685,10 @@ def test_a_name_removed_from_the_config_is_reset_at_refresh(
             for c in load_configs(project_root=host.root, custom_config_path=path)
             if c.name == "brightdata"
         ]
-        if state == "rejected":
-            assert await manager.connect_server(configured, retry=False) == []
-            await _settled(manager)
-            assert manager.credential_rejected("brightdata")
-            await manager.disconnect_server("brightdata")
-        else:
-            host.op.table({"*": {"exit": 1, "stderr": "[ERROR] 401: Unauthorized"}})
-            assert await manager.connect_server(configured, retry=False)
-            assert (await _health(tools)).auth_state == "credential_unavailable"
+        assert await manager.connect_server(configured, retry=False) == []
+        await _settled(manager)
+        assert manager.credential_rejected("brightdata")
+        await manager.disconnect_server("brightdata")
         if through == "gateway.refresh":
             _config(host, {})
             out = await tools.refresh({"reason": "test"})
@@ -577,130 +728,6 @@ def test_a_removed_entry_that_still_runs_keeps_its_rejection(
         assert manager.is_server_online("brightdata")
         assert (await _health(tools)).auth_state == "credential_rejected"
         await manager.disconnect_all()
-
-    _run(scenario())
-
-
-# --------------------------------------------------------------------------- #
-# X5: a lookup failure belongs to its attempt
-# --------------------------------------------------------------------------- #
-
-
-@pytest.mark.parametrize("later", ["enoent", "pending", "missing"])
-def test_a_later_different_failure_is_not_credential_unavailable(
-    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch, later: str
-) -> None:
-    host.write_token()
-    host.write_store(f"{NAMESPACED}={REF}\n")
-    _start(host)
-    _transport(200, 200)
-    monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
-
-    async def scenario() -> None:
-        manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host)
-        if later == "pending":
-            await manager.connect_server(_brightdata(host), retry=False)
-        host.op.table({"*": {"exit": 1, "stderr": "[ERROR] 401: Unauthorized"}})
-        failed = await tools.restart_server({"server_name": "brightdata"})
-        assert failed.auth_state == "credential_unavailable"
-        assert failed.credential_reason
-        assert failed.credential_reason in (failed.next_step or "")
-        assert tools._audit_events[-1].auth_event == "credential_unavailable"
-        host.op.table({"*": {"stdout": VALUE}})
-        if later == "enoent":
-            (npx.directory / "npx").unlink()
-            monkeypatch.setenv("PATH", str(npx.directory))
-            out = await tools.restart_server({"server_name": "brightdata"})
-            expected = "none"
-        elif later == "pending":
-            with monkeypatch.context() as patched:
-                patched.setattr(
-                    manager, "get_pending_requests", lambda _n=None: [object()]
-                )
-                out = await tools.restart_server({"server_name": "brightdata"})
-            expected = "none"
-        else:
-            host.write_store("UNRELATED=x\n")
-            out = await tools.restart_server({"server_name": "brightdata"})
-            expected = "missing_auth"
-        assert not out.ok
-        assert out.auth_state == expected
-        assert out.credential_reason is None
-        info = await _health(tools)
-        assert info.auth_state == expected
-        assert info.credential_reason is None
-        await manager.disconnect_all()
-
-    _run(scenario())
-
-
-def test_an_older_attempt_never_overwrites_a_newer_answer(
-    host: Host, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Older failure after a newer success, and the reverse."""
-    from pmcp import secret_refs
-    from pmcp.credential_state import CredentialUnavailableError
-
-    host.write_store(f"{NAMESPACED}={REF}\n")
-    host.write_token()
-    _start(host)
-    gates: list[asyncio.Future[dict[str, str]]] = []
-
-    async def resolving(_config: Any) -> dict[str, str]:
-        gate = asyncio.get_running_loop().create_future()
-        gates.append(gate)
-        return await gate
-
-    monkeypatch.setattr(secret_refs, "resolve_spawn_env", resolving)
-
-    async def scenario() -> None:
-        config = _brightdata(host)
-        for newer_fails in (False, True):
-            gates.clear()
-            manager = ClientManager(project_root=host.root)
-            tasks = []
-            for _ in range(2):
-                tasks.append(asyncio.ensure_future(manager.prepare_spawn(config)))
-                await eventually(lambda: len(gates) == len(tasks))
-            for index in (1, 0):
-                if (index == 1) is newer_fails:
-                    gates[index].set_exception(CredentialUnavailableError("timeout"))
-                else:
-                    gates[index].set_result({LEGACY: VALUE})
-                await asyncio.wait({tasks[index]})
-                tasks[index].exception()
-            record = manager.lookups.get("brightdata")
-            assert record is not None and record.answer is not None
-            assert (record.answer.kind == "unavailable") is newer_fails
-
-    _run(scenario())
-
-
-def test_every_reported_lookup_failure_agrees(host: Host, npx: Npx) -> None:
-    """Static and resolved failures; lifecycle, health and invoke."""
-    host.write_token()
-    host.write_store(f"{NAMESPACED}={REF}\n")
-    _start(host)
-
-    async def scenario() -> None:
-        manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host)
-        host.op.table({"*": {"exit": 1, "stderr": "[ERROR] 401: Unauthorized"}})
-        for reason in ("auth_failed", "reference_unsupported"):
-            if reason == "reference_unsupported":
-                host.write_store(f"{NAMESPACED}=op://v/i\n")
-            out = await tools.connect_server({"server_name": "brightdata"})
-            event = tools._audit_events[-1].auth_event
-            invoked = await tools.invoke(
-                {"tool_id": "brightdata::search", "arguments": {}}
-            )
-            assert tools._audit_events[-1].auth_event == "credential_unavailable"
-            assert event == "credential_unavailable"
-            for view in (out, invoked, await _health(tools)):
-                assert view.auth_state == "credential_unavailable"
-                assert view.credential_reason == reason
-                assert reason in (view.next_step or "")
 
     _run(scenario())
 

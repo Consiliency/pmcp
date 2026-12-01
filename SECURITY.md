@@ -124,9 +124,9 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   exact-value redaction (only resolved references and the token are), so a
   value from a repository file cannot rewrite another server's output. At most
   four preparation threads (name lookups) exist at once. Name resolution is
-  the host's own: a resolver that lies gets a connection, and TLS verification stops it there. An
-  operator who edits the installed package's own files is outside this
-  boundary.
+  the host's own: a resolver that lies gets a connection, and TLS verification
+  stops it there. An operator who edits the installed package's own files is
+  outside this boundary.
 
 - **The auth-URL host check filters IP literals only**: a public auth metadata
   or JWKS URL is rejected when its host is a non-public IP literal — private,

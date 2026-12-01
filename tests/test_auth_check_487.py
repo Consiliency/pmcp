@@ -42,7 +42,6 @@ from pmcp.auth_check import (
     trusted_auth_check,
 )
 from pmcp.client.manager import ClientManager
-from pmcp.credential_state import FOUND, LookupAnswer, LookupRecords
 from pmcp.config.loader import load_configs, manifest_server_to_config
 from pmcp.manifest import installer
 from pmcp.manifest.loader import ServerConfig, load_manifest
@@ -1298,45 +1297,6 @@ def test_the_whole_path_is_value_free(
         assert all(text not in rendered for rendered in out)
 
 
-@posix
-def test_a_failed_lookup_is_recorded_until_a_spawn_succeeds(
-    host: Host,
-    npx: Npx,
-) -> None:
-    """The running instance stays up; the lookup state outranks its rejection."""
-    host.write_token()
-    host.write_store(f"{NAMESPACED}={REF}\n")
-    _start(host)
-    _transport(401, 200)
-
-    async def scenario() -> None:
-        manager = ClientManager(project_root=host.root)
-        tools = _tools(manager)
-        await manager.connect_server(_brightdata(host), retry=False)
-        await _settled(manager)
-        assert manager.lookups.get("brightdata").answer is FOUND
-        host.op.table({"*": {"exit": 1, "stderr": "[ERROR] 401: Unauthorized"}})
-        ok, _, errors = await manager.restart_server(_brightdata(host))
-        assert not ok
-        assert manager.is_server_online("brightdata")
-        assert manager.credential_rejected("brightdata")
-        answer = manager.lookups.get("brightdata").answer
-        assert answer is not None and answer.reason
-        assert answer.reason in errors[0]
-        out = await tools.restart_server({"server_name": "brightdata"})
-        assert out.auth_state == "credential_unavailable"
-        assert out.credential_reason == answer.reason
-        assert tools._audit_events[-1].auth_event == "credential_unavailable"
-        assert answer.reason in (out.next_step or "")
-        host.op.table({"*": {"stdout": VALUE}})
-        ok, _, errors = await manager.restart_server(_brightdata(host))
-        assert ok, errors
-        assert manager.lookups.get("brightdata").answer is FOUND
-        await manager.disconnect_all()
-
-    _run(scenario())
-
-
 # --------------------------------------------------------------------------- #
 # Install and adopt
 # --------------------------------------------------------------------------- #
@@ -1476,10 +1436,6 @@ def test_the_event_of_the_state() -> None:
 class RejectingManager(MockClientManager):
     rejected = True
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.lookups = LookupRecords()
-
     def credential_rejected(self, name: str) -> bool:
         return self.rejected
 
@@ -1506,13 +1462,12 @@ def _status(
 
 
 @pytest.mark.parametrize(
-    "skip, online, down",
+    "skip, expected",
     [
-        (None, "credential_rejected", "credential_rejected"),
-        # A lookup describes a server only while it is down.
-        ("missing_auth", "credential_rejected", "missing_auth"),
-        ("credential_unavailable", "credential_rejected", "credential_unavailable"),
-        ("policy_denied", "policy_denied", "policy_denied"),
+        (None, "credential_rejected"),
+        ("missing_auth", "credential_rejected"),
+        ("credential_unavailable", "credential_unavailable"),
+        ("policy_denied", "policy_denied"),
     ],
 )
 @pytest.mark.parametrize(
@@ -1524,9 +1479,8 @@ def _status(
     ],
 )
 def test_health_ranks_the_rejection(
-    skip: str | None, online: str, down: str, error: str | None
+    skip: str | None, expected: str, error: str | None
 ) -> None:
-    expected = online if error is None else down
     from pmcp.config.loader import StartupObservation
 
     manager = RejectingManager()
@@ -1571,13 +1525,16 @@ def test_health_without_a_rejection_is_as_before(error: str, expected: str) -> N
     )
 
 
-def test_health_ranks_a_refused_spawn_over_the_rejection() -> None:
+def test_health_keeps_main_s_output_for_a_refused_spawn() -> None:
+    """Down for a failed lookup: that outranks a rejection, and is reported as
+    it always was (S3)."""
     manager = RejectingManager()
-    manager.lookups.write("svc", 1, LookupAnswer.unavailable("auth_failed"))
-    _status(manager, error="credential_unavailable (auth_failed)")
+    status = _status(manager, error="credential_unavailable (auth_failed)")
     (info,) = [s for s in _run(_tools(manager).health()).servers if s.name == "svc"]
-    assert info.auth_state == "credential_unavailable"
-    assert info.credential_reason == "auth_failed"
+    assert (info.auth_state, info.next_step) == ("none", None)
+    status.last_error = "credential_unavailable (not one of pmcp's reasons)"
+    (info,) = [s for s in _run(_tools(manager).health()).servers if s.name == "svc"]
+    assert info.auth_state == "credential_rejected"
 
 
 @pytest.mark.parametrize(
@@ -1624,38 +1581,24 @@ def test_lifecycle_outputs_and_audit_rank_the_rejection(
             auth_state=state,
             auth_event="missing_credential" if state == "missing_auth" else None,
         )
-        assert out.auth_state == expected
+        assert out.auth_state == state
         audit = tools._audit_events[-1]
+        tools._rank_rejection(out, audit)
+        assert out.auth_state == expected
         assert audit.auth_state == expected
         if expected == "credential_rejected":
             assert audit.auth_event == "credential_rejected"
             assert "restart_server" in (out.next_step or "")
-    out = tools._lifecycle_output(
-        ok=True,
-        server="svc",
-        action="disconnect",
-        prior_status="online",
-        message="m",
-        auth_state="none",
-    )
-    assert out.auth_state == "none"
 
 
-def test_a_restart_refused_for_its_lookup_outranks_the_rejection() -> None:
+def test_a_disconnect_reports_no_rejection() -> None:
     manager = RejectingManager()
-    out = _tools(manager)._lifecycle_output(
-        ok=False,
-        server="svc",
-        action="restart",
-        prior_status="online",
-        message="m",
-        errors=["Restart of svc refused: credential_unavailable (not_found)"],
-        auth_state="credential_unavailable",
-        credential_reason="not_found",
+    manager.get_server_status = lambda _name: ServerStatus(  # type: ignore[method-assign]
+        name="svc", status=ServerStatusEnum.ONLINE, tool_count=0
     )
-    assert out.auth_state == "credential_unavailable"
-    assert out.credential_reason == "not_found"
-    assert "not_found" in (out.next_step or "")
+    tools = _tools(manager)
+    out = _run(tools.disconnect_server({"server_name": "svc"}))
+    assert out.auth_state == "none"
 
 
 def test_a_rejected_server_whose_key_was_deleted_is_still_stopped(

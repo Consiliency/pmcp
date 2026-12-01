@@ -182,8 +182,6 @@ class InstallJob:
     # What the spawned server was really started with, for the provider check,
     # kept until the handoff (Consiliency/pmcp#487 plan 3.8).
     spawn_evidence: SpawnEvidence | None = field(default=None, repr=False)
-    # The typed reason its own credential lookup failed with, if it did.
-    credential_reason: str | None = None
     _monitor_task: asyncio.Task | None = field(default=None, repr=False)
     _handoff_deadline: asyncio.Task | None = field(default=None, repr=False)
 
@@ -294,12 +292,6 @@ class JobManager:
         except FileNotFoundError as e:
             job.status = "failed"
             job.error = f"Command not found: {exception_text(e)}"
-            logger.error(f"Install job {job_id} failed: {job.error}")
-
-        except CredentialUnavailableError as e:
-            job.status = "failed"
-            job.error = exception_text(e)[:300]
-            job.credential_reason = e.reason
             logger.error(f"Install job {job_id} failed: {job.error}")
 
         except Exception as e:
