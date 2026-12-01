@@ -280,7 +280,10 @@ Environment overrides:
         "--request-timeout",
         type=int,
         default=None,
-        help="HTTP request timeout in seconds (default: 60). Also read from PMCP_REQUEST_TIMEOUT.",
+        help="HTTP control timeout in seconds (default: 60): bounds reading a "
+        "request body and the wait for a request to start being served. A "
+        "started request is bounded by the larger of this and "
+        "PMCP_REQUEST_CEILING_MS. Also read from PMCP_REQUEST_TIMEOUT.",
     )
     parser.add_argument(
         "--auth-mode",

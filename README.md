@@ -2185,7 +2185,7 @@ Options for the gateway itself (`pmcp` with no subcommand):
 | `--auth-token-file` | — | — | Read the token from a file (whitespace stripped); cannot be combined with `--auth-token`. |
 | `--max-concurrent-spawns` | `PMCP_MAX_SPAWNS` | `8` | Child MCP server processes spawned at once. |
 | `--rate-limit` | `PMCP_RATE_LIMIT` | `0` (unlimited) | Requests per minute per client IP on `/mcp`. |
-| `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP request timeout, in seconds. |
+| `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP control timeout, in seconds: bounds reading a request body and the wait for a request to start being served. It does not cut a request that has started; that is bounded by the cap under [Downstream call tunables](#downstream-call-tunables). |
 
 The auth and OAuth flags are listed under [Security](#security). Precedence is
 not uniform: `PMCP_TRANSPORT`, `PMCP_HOST`, `PMCP_PORT` and `PMCP_LOG_LEVEL`
@@ -2257,11 +2257,39 @@ export PMCP_STDIO_READ_LIMIT=$((20 * 1024 * 1024))
 # `timeout_ms` is an INACTIVITY timeout — a call survives as long as the server
 # keeps producing output; this ceiling caps total wall-clock time for tool calls
 # so a chatty-but-never-completing call cannot hang forever.
+# On the HTTP transport it also sets the absolute cap for every other request
+# that has started (see below).
 export PMCP_REQUEST_CEILING_MS=600000
 ```
 
 The per-call inactivity timeout is `gateway.invoke`'s `options.timeout_ms`
 (default `30000`, range `1000`–`300000`).
+
+**HTTP request lifetimes.** On `--transport http` three limits apply to one
+request, and none overrides another:
+
+| Limit | Setting | Applies to |
+| --- | --- | --- |
+| Control timeout | `--request-timeout` / `PMCP_REQUEST_TIMEOUT`, seconds (default `60`) | Reading the request body, and the wait for the request to start being served. A request that has not started by then gets `504`. |
+| Inactivity timeout | `options.timeout_ms` on `gateway.invoke` | A downstream tool call that produces no output. |
+| Absolute cap | The larger of `PMCP_REQUEST_CEILING_MS` (milliseconds) and `--request-timeout` (seconds) | Every request that has started, except `subscriptions/listen`: downstream tool calls, gateway-local tools such as `gateway.provision`, and non-tool requests such as `tools/list` and `resources/read`. |
+
+A request has started once a gateway handler is running for it or the first
+response byte has been sent. `--request-timeout` used to cut every request at
+its value, started or not, so a healthy tool call over HTTP ended at 60 seconds
+with a truncated stream; it no longer does. Raising `--request-timeout` above
+the ceiling still raises the cap, so a request that completes today is never
+shortened.
+
+A downstream tool call that reaches `PMCP_REQUEST_CEILING_MS` is answered by
+the gateway's own tool timeout (`E303`, as a tool result). The HTTP cap waits
+5 seconds longer than the configured value so that answer is delivered first.
+When the HTTP cap itself fires — a gateway-local tool or another request ran
+too long, or a downstream call started late in its request — the gateway
+cancels the work, tells the downstream server to stop any call in flight, and
+answers once with JSON-RPC error `-32001` naming both settings. Only work that
+does not stop within a further 5 seconds has its connection closed.
+`subscriptions/listen` streams have no absolute cap.
 
 
 ## Deprecations

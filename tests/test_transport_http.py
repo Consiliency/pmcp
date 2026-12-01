@@ -479,7 +479,10 @@ class TestPayloadSizeLimit:
 
 
 class TestRequestTimeout:
-    """session_manager.handle_request must be cancelled after request_timeout seconds."""
+    """request_timeout bounds a request until it starts being served; a
+    started one runs to its absolute cap (Consiliency/pmcp#491, see
+    tests/test_mcp_lifetimes.py). Either expiry cancels
+    session_manager.handle_request, and neither sends a second response."""
 
     def _make_slow_app(
         self, request_timeout: float, handler_delay: float
@@ -514,8 +517,25 @@ class TestRequestTimeout:
         )
         assert r.status_code == 504
 
-    def test_timeout_after_response_start_does_not_double_send(self) -> None:
-        """A timeout after response start should not trigger a second Starlette response."""
+    def test_timeout_after_response_start_does_not_double_send(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A timeout after response start should not trigger a second Starlette response.
+
+        Changed for Consiliency/pmcp#491: a started response is no longer cut
+        at request_timeout (0.05 s here) but at the absolute cap, the larger
+        of PMCP_REQUEST_CEILING_MS and request_timeout, plus its margin and
+        grace -- shrunk below so the cut still happens well inside the
+        handler's 10 s sleep. The guarantee is the one this test always held:
+        the cut writes nothing after the response started, so the status the
+        handler sent stands and no 504 follows it.
+        """
+        from pmcp.transport import http as transport_http
+
+        monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", "50")
+        monkeypatch.setattr(transport_http, "HTTP_CAP_MARGIN_S", 0.05)
+        monkeypatch.setattr(transport_http, "HTTP_CUT_GRACE_S", 0.05)
+        cut: list[str] = []
         mcp_server = MagicMock()
         mcp_server.list_tools = AsyncMock(return_value=[])
 
@@ -537,7 +557,11 @@ class TestRequestTimeout:
                         "headers": [],
                     }
                 )
-                await asyncio.sleep(10.0)
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    cut.append("cancelled")
+                    raise
 
             instance.handle_request = started_then_slow_handler
 
@@ -549,6 +573,8 @@ class TestRequestTimeout:
             content=b'{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}',
         )
         assert r.status_code == 202
+        # The handler was cut, not left to finish its sleep.
+        assert cut == ["cancelled"]
 
     def test_fast_request_does_not_timeout(self) -> None:
         """Request that completes before timeout → not 504."""
