@@ -2282,10 +2282,13 @@ the ceiling still raises the cap, so a request that completes today is never
 shortened.
 
 A downstream tool call that reaches `PMCP_REQUEST_CEILING_MS` is answered by
-the gateway's own tool timeout (`E303`, as a tool result). The HTTP cap waits
-5 seconds longer than the configured value so that answer is delivered first.
+the gateway's own tool timeout (`E303`, as a tool result). The HTTP cap is
+timed from the request's arrival and waits 5 seconds longer than the
+configured value, so that answer is delivered first for a call that began
+within a few seconds of its request.
 When the HTTP cap itself fires — a gateway-local tool or another request ran
-too long, or a downstream call started late in its request — the gateway
+too long, or a downstream call started late in its request (after a slow lazy
+server start, for example) — the gateway
 cancels the work, tells the downstream server to stop any call in flight, and
 answers once with JSON-RPC error `-32001` naming both settings. Only work that
 does not stop within a further 5 seconds has its connection closed.

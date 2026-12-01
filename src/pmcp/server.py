@@ -157,7 +157,7 @@ def _described_errors(handler: Any) -> Any:
     from mcp.types import INVALID_PARAMS
     from pydantic import ValidationError
 
-    from pmcp.transport.http import within_request_lifetime
+    from pmcp.transport.lifetimes import within_request_lifetime
 
     if inspect.isasyncgenfunction(handler):
         return handler

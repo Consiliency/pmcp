@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -63,9 +64,9 @@ from sse_starlette.sse import AppStatus
 from pmcp.client import manager as client_manager
 from pmcp.client.manager import ClientManager, ManagedClient
 from pmcp.server import GatewayServer, _described_errors
-from pmcp.transport import http as transport_http
+from pmcp.transport import lifetimes
 from pmcp.transport.http import create_http_app
-from pmcp.types import ServerStatus, ServerStatusEnum
+from pmcp.types import RiskHint, ServerStatus, ServerStatusEnum, ToolInfo
 from tests._timing import eventually
 
 #: Hang guard for every wait in this module; never an assertion.
@@ -230,8 +231,8 @@ def short_cap(monkeypatch: pytest.MonkeyPatch) -> float:
     `--request-timeout`, so the ceiling is the larger of the two), the margin
     100 ms. Returns the ceiling in seconds."""
     monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", "400")
-    monkeypatch.setattr(transport_http, "HTTP_CAP_MARGIN_S", 0.1)
-    monkeypatch.setattr(transport_http, "HTTP_CUT_GRACE_S", 5.0)
+    monkeypatch.setattr(lifetimes, "HTTP_CAP_MARGIN_S", 0.1)
+    monkeypatch.setattr(lifetimes, "HTTP_CUT_GRACE_S", 5.0)
     return 0.4
 
 
@@ -263,7 +264,7 @@ def test_the_cap_is_the_larger_setting_in_seconds(
         monkeypatch.delenv("PMCP_REQUEST_CEILING_MS", raising=False)
     else:
         monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", ceiling_ms)
-    assert transport_http.http_request_cap_s(request_timeout_s) == expected_s
+    assert lifetimes.http_request_cap_s(request_timeout_s) == expected_s
 
 
 def test_the_cap_reads_the_manager_ceiling_helper(
@@ -271,7 +272,7 @@ def test_the_cap_reads_the_manager_ceiling_helper(
 ) -> None:
     """One helper decides both ceilings, so they cannot drift apart."""
     monkeypatch.setattr(client_manager, "_request_ceiling_ms", lambda: 42_000)
-    assert transport_http.http_request_cap_s(1) == 42.0
+    assert lifetimes.http_request_cap_s(1) == 42.0
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +360,7 @@ async def test_a_gateway_local_tool_outlives_the_request_timeout(
 
 def _assert_cap_error(code: int, message: str, cap_s: float) -> None:
     assert code == REQUEST_TIMEOUT, (code, message)
-    assert message == transport_http.request_cap_message(cap_s), message
+    assert message == lifetimes.request_cap_message(cap_s), message
     # The limit that fired, and both settings that raise it.
     assert "PMCP_REQUEST_CEILING_MS" in message
     assert "--request-timeout" in message
@@ -463,8 +464,8 @@ class _Downstream:
     """A real `ClientManager` request to a downstream that never answers,
     with every frame the gateway writes to it recorded."""
 
-    def __init__(self) -> None:
-        self.manager = ClientManager()
+    def __init__(self, manager: ClientManager | None = None) -> None:
+        self.manager = manager if manager is not None else ClientManager()
         self.frames: list[dict[str, Any]] = []
         self.sent = asyncio.Event()
         write_stream = MagicMock()
@@ -541,7 +542,7 @@ async def test_the_manager_ceiling_error_wins_over_the_http_cap(
     monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", "400")
     # How often the manager checks; the outcome does not depend on it.
     monkeypatch.setattr(client_manager, "IDLE_POLL_SLICE_S", 0.05)
-    assert transport_http.HTTP_CAP_MARGIN_S >= 5 * 1.0, (
+    assert lifetimes.HTTP_CAP_MARGIN_S >= 5 * 1.0, (
         "the margin must cover the manager's shipped 1-second check interval"
     )
     downstream = _Downstream()
@@ -554,6 +555,90 @@ async def test_the_manager_ceiling_error_wins_over_the_http_cap(
             timeout=_HANG_GUARD_S,
         )
     assert downstream.methods() == ["tools/call", "notifications/cancelled"]
+    assert downstream.managed.pending_requests == {}
+
+
+def _gateway_with_downstream() -> tuple[GatewayServer, _Downstream]:
+    """A real `GatewayServer` whose manager holds one online downstream
+    server with one tool, `downstream::never`, that never answers. Nothing is
+    spawned or connected: the downstream's wire is `_Downstream`'s recorder."""
+    gateway = GatewayServer()
+    gateway._create_server()
+    manager = gateway._client_manager
+    downstream = _Downstream(manager)
+    manager._clients["downstream"] = downstream.managed
+    manager._tools["downstream::never"] = ToolInfo(
+        tool_id="downstream::never",
+        server_name="downstream",
+        tool_name="never",
+        description="never answers",
+        short_description="never answers",
+        input_schema={"type": "object"},
+        tags=[],
+        risk_hint=RiskHint.LOW,
+    )
+    return gateway, downstream
+
+
+_INVOKE_NEVER = {
+    "tool_id": "downstream::never",
+    "arguments": {},
+    # The inactivity timeout at its maximum, as in the #491 report: far above
+    # every ceiling in these tests, so it is never what ends the call.
+    "options": {"timeout_ms": 300_000},
+}
+
+
+async def test_gateway_invoke_reports_the_manager_ceiling_as_e303(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The whole path of the #491 report: the SDK client, `tools/call`
+    `gateway.invoke` through the real `GatewayServer` handler, the real
+    manager request. A downstream call that reaches `PMCP_REQUEST_CEILING_MS`
+    is answered as it is over stdio, by the gateway's `E303` tool result,
+    because the HTTP cap waits its (shipped) margin beyond the same value."""
+    monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", "400")
+    monkeypatch.setattr(client_manager, "IDLE_POLL_SLICE_S", 0.05)
+    gateway, downstream = _gateway_with_downstream()
+    assert gateway._server is not None
+    async with _served(gateway._server) as url, _sdk_session(url) as session:
+        result = await asyncio.wait_for(
+            session.call_tool("gateway.invoke", _INVOKE_NEVER), _HANG_GUARD_S
+        )
+        await eventually(
+            lambda: "notifications/cancelled" in downstream.methods(),
+            timeout=_HANG_GUARD_S,
+        )
+    output = json.loads(_text(result))
+    assert output["ok"] is False, output
+    assert "E303" in json.dumps(output), output
+    assert downstream.methods() == ["tools/call", "notifications/cancelled"]
+    assert downstream.managed.pending_requests == {}
+
+
+async def test_gateway_invoke_cut_by_the_http_cap_stops_the_downstream_call(
+    short_cap: float,
+) -> None:
+    """The same path when the HTTP cap is what fires (the manager checks its
+    ceiling once a second; the cap is 500 ms away here): the caller gets the
+    cap's JSON-RPC error and the downstream is told to stop that request."""
+    gateway, downstream = _gateway_with_downstream()
+    assert gateway._server is not None
+    async with _served(gateway._server) as url, _sdk_session(url) as session:
+        with pytest.raises(MCPError) as caught:
+            await asyncio.wait_for(
+                session.call_tool("gateway.invoke", _INVOKE_NEVER), _HANG_GUARD_S
+            )
+        _assert_cap_error(caught.value.code, caught.value.message, short_cap)
+        await eventually(
+            lambda: "notifications/cancelled" in downstream.methods(),
+            timeout=_HANG_GUARD_S,
+            message=f"downstream was never told to stop: {downstream.frames}",
+        )
+    assert downstream.methods() == ["tools/call", "notifications/cancelled"]
+    request, cancelled = downstream.frames
+    assert request["params"]["name"] == "never"
+    assert cancelled["params"]["requestId"] == request["id"]
     assert downstream.managed.pending_requests == {}
 
 
@@ -755,6 +840,41 @@ async def test_a_request_that_never_starts_gets_504_at_the_request_timeout(
     assert outcome == ["cancelled"]
 
 
+async def test_a_handler_that_would_begin_after_the_cut_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No work begins for a request the transport already answered. On the
+    handshake-era path a handler runs in the session's task, which cutting
+    the POST does not cancel; the SDK starts it in the context of the POST
+    that carried its request, as done here. Such a handler is refused before
+    its body runs, so nothing is left running with nobody to answer."""
+    monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", "600000")
+    posted: list[contextvars.Context] = []
+    ran: list[str] = []
+
+    async def queued_forever(scope: Any, receive: Any, send: Any) -> None:
+        posted.append(contextvars.copy_context())
+        await asyncio.Event().wait()
+
+    async def handler() -> str:
+        ran.append("ran")
+        return "done"
+
+    wire = _Wire()
+    app = _app_over(queued_forever, request_timeout=_REQUEST_TIMEOUT_S)
+    await asyncio.wait_for(app(wire.scope, wire.receive, wire.send), _HANG_GUARD_S)
+    assert wire.statuses() == [504], wire.sent
+    late = posted[0].run(asyncio.ensure_future, _described_errors(handler)())
+    with pytest.raises(MCPError) as caught:
+        await asyncio.wait_for(late, _HANG_GUARD_S)
+    assert caught.value.code == REQUEST_TIMEOUT
+    assert caught.value.message == lifetimes.REQUEST_CUT_MESSAGE
+    assert caught.value.message == (
+        "Request was closed by the gateway before it was served."
+    )
+    assert ran == []
+
+
 async def test_a_started_request_that_will_not_stop_is_cut_without_a_second_send(
     short_cap: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -763,7 +883,7 @@ async def test_a_started_request_that_will_not_stop_is_cut_without_a_second_send
     later. The response had started, so nothing more is written: no second
     response start, no 504 on top, no error invented on a stream whose state
     the transport does not know."""
-    monkeypatch.setattr(transport_http, "HTTP_CUT_GRACE_S", 0.1)
+    monkeypatch.setattr(lifetimes, "HTTP_CUT_GRACE_S", 0.1)
     outcome: list[str] = []
 
     async def starts_then_hangs(scope: Any, receive: Any, send: Any) -> None:
@@ -792,7 +912,7 @@ async def test_a_listen_stream_is_exempt_from_every_http_timer(
 ) -> None:
     """`subscriptions/listen` keeps its exemption: a stream that outlives the
     request timeout, the cap, its margin and the grace is never cut."""
-    monkeypatch.setattr(transport_http, "HTTP_CUT_GRACE_S", 0.1)
+    monkeypatch.setattr(lifetimes, "HTTP_CUT_GRACE_S", 0.1)
     finish = asyncio.Event()
 
     async def listen(scope: Any, receive: Any, send: Any) -> None:
@@ -870,10 +990,10 @@ async def test_a_handler_outside_http_has_no_lifetime(
 def test_the_cap_message_is_fixed_text_and_a_number() -> None:
     """Redaction: the terminal error is pmcp's own sentence and the limit in
     seconds. Nothing of the request can be in it."""
-    assert transport_http.request_cap_message(600.0) == (
+    assert lifetimes.request_cap_message(600.0) == (
         "Request exceeded the HTTP request ceiling of 600 seconds. Raise "
         "PMCP_REQUEST_CEILING_MS (milliseconds) or --request-timeout / "
         "PMCP_REQUEST_TIMEOUT (seconds) to allow longer requests; the larger "
         "of the two applies."
     )
-    assert "0.4 seconds" in transport_http.request_cap_message(0.4)
+    assert "0.4 seconds" in lifetimes.request_cap_message(0.4)

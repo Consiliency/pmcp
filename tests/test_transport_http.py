@@ -530,11 +530,11 @@ class TestRequestTimeout:
         the cut writes nothing after the response started, so the status the
         handler sent stands and no 504 follows it.
         """
-        from pmcp.transport import http as transport_http
+        from pmcp.transport import lifetimes
 
         monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", "50")
-        monkeypatch.setattr(transport_http, "HTTP_CAP_MARGIN_S", 0.05)
-        monkeypatch.setattr(transport_http, "HTTP_CUT_GRACE_S", 0.05)
+        monkeypatch.setattr(lifetimes, "HTTP_CAP_MARGIN_S", 0.05)
+        monkeypatch.setattr(lifetimes, "HTTP_CUT_GRACE_S", 0.05)
         cut: list[str] = []
         mcp_server = MagicMock()
         mcp_server.list_tools = AsyncMock(return_value=[])

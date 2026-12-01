@@ -18,20 +18,16 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
-import contextvars
 import hmac
 import ipaddress
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Mapping, MutableMapping
-from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar
+from collections.abc import AsyncIterator, Mapping, MutableMapping
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlparse
 
-import anyio
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.shared.exceptions import MCPError
-from mcp.types import REQUEST_TIMEOUT
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -51,9 +47,13 @@ from pmcp.auth import (
     validate_resource_server_token,
 )
 from pmcp.argument_errors import exception_text
-from pmcp.client import manager as _client_manager
 from pmcp.parsing import load_json
 from pmcp.secret_refs import apply_health_capability
+from pmcp.transport.lifetimes import (
+    RequestLifetime,
+    http_request_cap_s,
+    serve_within_lifetime,
+)
 from pmcp.types import GatewayDiagnosticsInfo
 from pmcp.waits import bounded_wait
 
@@ -108,188 +108,6 @@ async def _read_body_capped(
             chunks.append(chunk)
         more_body = message.get("more_body", False)
     return b"".join(chunks), False
-
-
-# ---------------------------------------------------------------------------
-# Request lifetimes (Consiliency/pmcp#491)
-# ---------------------------------------------------------------------------
-#
-# Three limits apply to one POST, and they are kept apart:
-#
-# 1. ``request_timeout`` (``--request-timeout``, seconds) bounds the body read
-#    and the wait for the request to *start being served*.
-# 2. A request that started is bounded by an absolute cap: the larger of the
-#    manager's ``PMCP_REQUEST_CEILING_MS`` and ``request_timeout``.
-# 3. A downstream ``tools/call`` keeps its own inactivity timeout and ceiling
-#    in ``pmcp.client.manager``; nothing here replaces them.
-#
-# "Started" means a pmcp request handler has begun for the request, or the
-# first response byte has been sent, whichever comes first. Bytes alone are
-# not enough: a 2026-07-28 request whose handler is silent sends nothing
-# until its result (the SDK defers its SSE commit and then answers in plain
-# JSON), and a healthy long call there must not be mistaken for a request
-# that never got going.
-#
-# The cap is enforced where the handler runs. `within_request_lifetime`
-# (applied by ``pmcp.server._described_errors`` to every pmcp handler) puts
-# the handler under a deadline; when it fires the handler is cancelled the
-# way a client's ``notifications/cancelled`` cancels it, so a downstream call
-# in flight takes the manager's caller-cancel path and is told to stop, and
-# the request is answered once, by the SDK, with a JSON-RPC error on the
-# stream that is still open. The transport itself cuts a request only when
-# that did not end it: `HTTP_CUT_GRACE_S` after the deadline, and then it
-# writes nothing more to a response that had started.
-
-#: Seconds added to the cap before the handler deadline fires. The manager's
-#: ceiling for a downstream ``tools/call`` is the same setting, starts after
-#: the HTTP timer and is checked once per ``IDLE_POLL_SLICE_S`` (1 second), so
-#: without a margin the HTTP cap would always fire first. With it the
-#: manager's typed timeout (E303, as a tool result) is what the caller gets
-#: whenever the downstream call began within the margin of the request.
-HTTP_CAP_MARGIN_S: float = 5.0
-
-#: Seconds after the handler deadline before the transport cuts the request
-#: itself: time for the cancelled handler to unwind and for the terminal
-#: error to reach the wire.
-HTTP_CUT_GRACE_S: float = 5.0
-
-_T = TypeVar("_T")
-
-
-def http_request_cap_s(request_timeout: float) -> float:
-    """The absolute cap for a started request, in seconds.
-
-    The larger of ``PMCP_REQUEST_CEILING_MS`` (milliseconds; the manager's own
-    helper, so the two ceilings cannot drift) and ``request_timeout``
-    (seconds): raising ``--request-timeout`` never shortens a request.
-    """
-    return max(_client_manager._request_ceiling_ms() / 1000.0, float(request_timeout))
-
-
-def request_cap_message(cap_s: float) -> str:
-    """The terminal error's text: pmcp's own sentence and the limit."""
-    return (
-        f"Request exceeded the HTTP request ceiling of {cap_s:g} seconds. Raise "
-        "PMCP_REQUEST_CEILING_MS (milliseconds) or --request-timeout / "
-        "PMCP_REQUEST_TIMEOUT (seconds) to allow longer requests; the larger "
-        "of the two applies."
-    )
-
-
-class _RequestLifetime:
-    """One POST's lifetime: whether it started, and when it must end."""
-
-    __slots__ = ("cap_s", "closed", "deadline", "started")
-
-    def __init__(self, cap_s: float) -> None:
-        loop = asyncio.get_running_loop()
-        self.cap_s = cap_s
-        #: On the event loop's clock, which is also anyio's under asyncio.
-        self.deadline = loop.time() + cap_s + HTTP_CAP_MARGIN_S
-        self.started: asyncio.Future[None] = loop.create_future()
-        #: Set when the HTTP request is over. A handler that finds a closed
-        #: lifetime in its context inherited it from a finished request (the
-        #: task that serves a legacy session is created inside the POST that
-        #: opened it) and must not adopt that request's deadline.
-        self.closed = False
-
-    def mark_started(self) -> None:
-        if not self.started.done():
-            self.started.set_result(None)
-
-
-_REQUEST_LIFETIME: contextvars.ContextVar[_RequestLifetime | None] = (
-    contextvars.ContextVar("pmcp_http_request_lifetime", default=None)
-)
-
-
-async def within_request_lifetime(work: Awaitable[_T]) -> _T:
-    """Await a request handler's ``work`` inside its HTTP request's lifetime.
-
-    Outside an HTTP request (stdio) this is ``await work``. Inside one it
-    marks the request started and bounds the work by the request's deadline.
-    The SDK runs a handler in the context of the task that posted its
-    request, on the legacy and the 2026-07-28 paths alike, which is how the
-    lifetime set by `handle_mcp` is found here.
-
-    At the deadline the work is cancelled and `MCPError` (``REQUEST_TIMEOUT``)
-    is raised in its place. A result the work returned anyway wins, and a
-    cancellation from anywhere else (the client's own, shutdown) passes
-    through untouched.
-    """
-    lifetime = _REQUEST_LIFETIME.get()
-    if lifetime is None or lifetime.closed:
-        return await work
-    lifetime.mark_started()
-    with anyio.CancelScope(deadline=lifetime.deadline) as scope:
-        return await work
-    # Reached only when the scope absorbed the cancellation its own deadline
-    # delivered; any other exit returned or raised above.
-    assert scope.cancelled_caught
-    logger.warning(
-        "request reached the HTTP request ceiling (%ss); its handler was cancelled",
-        lifetime.cap_s,
-    )
-    raise MCPError(REQUEST_TIMEOUT, request_cap_message(lifetime.cap_s))
-
-
-def _discard_outcome(task: asyncio.Future[Any]) -> None:
-    """Retrieve a finished task's outcome so asyncio does not log it."""
-    if not task.cancelled():
-        task.exception()
-
-
-async def _serve_within_lifetime(
-    serve: Callable[[], Awaitable[None]],
-    lifetime: _RequestLifetime,
-    start_timeout: float,
-) -> None:
-    """Run ``serve()`` (the SDK's handling of one request) under the
-    transport's two waits, and raise `asyncio.TimeoutError` if either ends
-    it: ``start_timeout`` for the request to start, then the lifetime's
-    deadline plus `HTTP_CUT_GRACE_S`.
-
-    Expiry cancels the work and waits for it to unwind, and returns normally
-    if it finished anyway. A cancelled caller (in practice, server shutdown)
-    cancels the work and waits on nothing, as `pmcp.waits.bounded_wait` does
-    (Consiliency/pmcp#324); `asyncio.wait` never raises the work's own
-    outcome, so a `CancelledError` out of it is only ever the caller's.
-    """
-
-    async def run() -> None:
-        _REQUEST_LIFETIME.set(lifetime)
-        await serve()
-
-    loop = asyncio.get_running_loop()
-    task = asyncio.ensure_future(run())
-    try:
-        try:
-            await asyncio.wait(
-                {task, lifetime.started},
-                timeout=start_timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not task.done() and lifetime.started.done():
-                remaining = lifetime.deadline + HTTP_CUT_GRACE_S - loop.time()
-                await asyncio.wait({task}, timeout=max(remaining, 0.0))
-        except asyncio.CancelledError:
-            if not task.done():
-                task.cancel()
-            task.add_done_callback(_discard_outcome)
-            raise
-        if task.done():
-            return task.result()
-        task.cancel()
-        try:
-            await asyncio.wait({task})
-        except asyncio.CancelledError:
-            task.add_done_callback(_discard_outcome)
-            raise
-        if task.cancelled():
-            raise asyncio.TimeoutError
-        return task.result()
-    finally:
-        lifetime.closed = True
 
 
 # ---------------------------------------------------------------------------
@@ -1117,7 +935,7 @@ def create_http_app(
         held_body: list[bytes] = []
         # This request's lifetime, timed from here: the body is in (its read
         # was bounded above) and the SDK takes over.
-        lifetime = _RequestLifetime(http_request_cap_s(request_timeout))
+        lifetime = RequestLifetime(http_request_cap_s(request_timeout), request_id)
 
         async def tracking_send(message: MutableMapping[str, Any]) -> None:
             # A JSON response the SDK sends with an error status is held until
@@ -1181,20 +999,14 @@ def create_http_app(
                 # bounds only the wait for it to start; once started it runs
                 # to its lifetime's deadline, where its handler is cancelled
                 # and answers with a JSON-RPC error on the open stream (see
-                # "Request lifetimes" above). A cancelled request (in
+                # `pmcp.transport.lifetimes`). A cancelled request (in
                 # practice, server shutdown) does not wait for
                 # `handle_request` to unwind (Consiliency/pmcp#324).
-                await _serve_within_lifetime(serve, lifetime, request_timeout)
+                await serve_within_lifetime(serve, lifetime, request_timeout)
             except asyncio.TimeoutError:
-                if lifetime.started.done():
-                    # The handler deadline did not end it; the transport did.
-                    logger.warning(
-                        "handle_mcp [%s]: request did not stop at its %ss"
-                        " ceiling; closed by the transport",
-                        request_id,
-                        lifetime.cap_s,
-                    )
-                else:
+                # A started request the handler deadline did not end was cut
+                # at its ceiling, and `serve_within_lifetime` logged that.
+                if not lifetime.started.done():
                     logger.warning(
                         "handle_mcp [%s]: request timed out after %ss",
                         request_id,
