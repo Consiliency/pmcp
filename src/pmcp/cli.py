@@ -26,14 +26,19 @@ from pmcp.atomic_write import atomic_write, is_absent
 from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
 from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
+    collect_credential_sources,
+    collect_gateway_secret_refs,
     collect_token_diagnostics,
     collect_remote_header_diagnostics,
+    collect_resolution_diagnostics,
 )
 from pmcp.cli_commands.install import (
     detect_install_drift,
     detect_install_method,
 )
+from pmcp.cli_commands.migrate_op import run_secrets_migrate_op
 from pmcp.cli_commands.secrets import (
+    fetch_gateway_health,
     run_secrets_check,
     run_secrets_set,
     run_secrets_sync,
@@ -651,6 +656,14 @@ Environment overrides:
         help="HTTP health probe timeout in seconds (default: 3.0)",
     )
     doctor_parser.add_argument(
+        "--resolve",
+        action="store_true",
+        help=(
+            "Also look up every op:// reference pmcp would resolve, from this "
+            "command (uses 1Password reads; prints typed results, never values)"
+        ),
+    )
+    doctor_parser.add_argument(
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
@@ -765,6 +778,58 @@ Environment overrides:
         # for both flag positions, Consiliency/pmcp#372 round 14).
         default=argparse.SUPPRESS,
         help="Project root directory (for project scope)",
+    )
+
+    secrets_migrate_parser = secrets_subparsers.add_parser(
+        "migrate-op",
+        help="Replace user-store values with 1Password references (op://)",
+        description=(
+            "Resolve every reference, compare it with the current value, and "
+            "replace the values in the user store only if all of them match. "
+            "Prints names and match/mismatch, never a value."
+        ),
+    )
+    secrets_migrate_parser.add_argument(
+        "--map",
+        action="append",
+        default=[],
+        metavar="NAME=op://...",
+        help="A user-store name and the reference to replace its value with "
+        "(repeatable)",
+    )
+    secrets_migrate_parser.add_argument(
+        "--accept-mismatch",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Migrate NAME although the reference resolves to another value "
+        "(repeatable; a failed lookup is never accepted)",
+    )
+    secrets_migrate_mode = secrets_migrate_parser.add_mutually_exclusive_group(
+        required=True
+    )
+    secrets_migrate_mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Resolve and compare only; write nothing",
+    )
+    secrets_migrate_mode.add_argument(
+        "--backup",
+        action="store_true",
+        help="Copy the store to a new 0600 file beside it, then replace the values",
+    )
+    secrets_migrate_parser.add_argument(
+        "--scope",
+        choices=["user", "project"],
+        default="user",
+        help="Only the user store can hold references (default: user)",
+    )
+    secrets_migrate_parser.add_argument(
+        "--project",
+        type=Path,
+        # Only when given: the top-level --project then stands.
+        default=argparse.SUPPRESS,
+        help="Project whose MCP config is checked for remote servers' headers",
     )
 
     secrets_check_parser = secrets_subparsers.add_parser(
@@ -2369,6 +2434,23 @@ async def run_doctor(args: argparse.Namespace) -> None:
     # The 1Password service-account token (Consiliency/pmcp#487 plan 3.1).
     checks.extend(collect_token_diagnostics())
 
+    # What each server's credential is and where it comes from, what the
+    # serving gateway reports, and -- only when asked -- whether each
+    # reference resolves (plan 3.10). Without --resolve no `op` is started.
+    doctor_project = args.project if hasattr(args, "project") else None
+    checks.extend(collect_credential_sources(doctor_project))
+    checks.extend(
+        collect_gateway_secret_refs(
+            await fetch_gateway_health(args.timeout) if http_ok else None
+        )
+    )
+    if getattr(args, "resolve", False):
+        checks.extend(
+            await collect_resolution_diagnostics(
+                doctor_project, getattr(args, "config", None)
+            )
+        )
+
     drift = detect_install_drift()
     if drift.has_drift:
         checks.append(
@@ -3250,6 +3332,8 @@ async def _dispatch(args: argparse.Namespace) -> None:
             output = await run_secrets_sync(args)
         elif args.secrets_command == "check":
             output = await run_secrets_check(args)
+        elif args.secrets_command == "migrate-op":
+            output = await run_secrets_migrate_op(args)
         else:
             output = {
                 "ok": False,
@@ -3257,6 +3341,8 @@ async def _dispatch(args: argparse.Namespace) -> None:
                 "error": f"Unknown secrets subcommand: {args.secrets_command}",
             }
         print(json.dumps(output, indent=2))
+        if args.secrets_command == "migrate-op" and not output["ok"]:
+            sys.exit(1)
     elif args.command == "auth":
         if args.auth_command == "connect":
             await run_auth_connect(args)

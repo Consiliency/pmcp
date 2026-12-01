@@ -1,0 +1,494 @@
+"""``pmcp secrets migrate-op`` (Consiliency/pmcp#487 plan 3.10).
+
+Replaces plain values in the USER store with ``op://`` references, all or
+nothing: every reference is resolved and compared with the current value
+before anything is written, and any refusal changes nothing. Value-free: the
+output holds names, short reference fingerprints, match/mismatch and typed
+reasons -- never a value, a reference's text, ``op``'s output or an argument
+pmcp could not parse.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import hmac
+import re
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pmcp import credential_state as cs
+from pmcp import secret_refs
+from pmcp.argument_errors import exception_text
+from pmcp.config.loader import (
+    PROJECT_SOURCE_NOT_APPROVED,
+    load_config_sources,
+    load_configs,
+)
+from pmcp.credential_state import CredentialUnavailableError
+from pmcp.env_store import (
+    StoreRewriteError,
+    UserStoreSnapshot,
+    backup_user_store,
+    copy_allowed,
+    credential_layers,
+    current_store_values,
+    declared_credential_names,
+    ensure_startup_load,
+    environment_holds,
+    names_interpolated_by,
+    replace_store_values,
+    require_unchanged,
+    rewrite_user_store,
+    scope_write_lock,
+    store_entries,
+    user_store_snapshot,
+    validate_env_var_name,
+)
+from pmcp.manifest.loader import credential_lookup_keys, load_manifest
+from pmcp.remote_auth import collect_remote_header_env_vars
+from pmcp.secret_registry import register_secret_value
+from pmcp.store_lock import StoreLockError
+
+COMMAND = "secrets.migrate-op"
+
+#: A 1Password object id: 26 lower-case letters and digits.
+_OBJECT_ID = re.compile(r"[a-z0-9]{26}")
+
+
+@dataclass
+class _Mapping:
+    name: str
+    reference: str = field(repr=False)
+    result: str = "not_checked"
+    reason: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+    def report(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "name": self.name,
+            "reference_id": secret_refs.reference_fingerprint(self.reference),
+            "result": self.result,
+        }
+        if self.reason is not None:
+            out["reason"] = self.reason
+        if self.notes:
+            out["notes"] = list(self.notes)
+        return out
+
+
+class _Refused(Exception):
+    """Nothing is written: a typed reason and a fixed, value-free sentence."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.sentence = message
+
+
+def reference_is_id_based(reference: str) -> bool:
+    """Does the reference name its vault and item by 1Password id (one read
+    per lookup) rather than by name (about three; plan 3.9)?"""
+    parts = reference[len("op://") :].split("/")
+    return all(_OBJECT_ID.fullmatch(part) for part in parts[:2])
+
+
+def _parse_maps(raw: Iterable[str]) -> list[_Mapping]:
+    mappings: list[_Mapping] = []
+    for position, entry in enumerate(raw, 1):
+        # A malformed entry is named by its position, never quoted: it may
+        # be a value pasted in the wrong place.
+        name, equals, reference = entry.partition("=")
+        try:
+            if not equals:
+                raise ValueError
+            validate_env_var_name(name)
+        except ValueError:
+            raise _Refused(
+                "map_invalid",
+                f"--map entry {position} is not NAME=op://<vault>/<item>/<field>",
+            ) from None
+        mappings.append(_Mapping(name, reference))
+    if not mappings:
+        raise _Refused("map_invalid", "at least one --map NAME=op://... is required")
+    names = [mapping.name for mapping in mappings]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise _Refused(
+            "duplicate_name",
+            f"--map names {', '.join(duplicates)} more than once",
+        )
+    return mappings
+
+
+def _refuse(mapping: _Mapping, reason: str) -> None:
+    if mapping.result != "refused":
+        mapping.result = "refused"
+        mapping.reason = reason
+
+
+def _any_refused(mappings: Iterable[_Mapping]) -> bool:
+    return any(mapping.result == "refused" for mapping in mappings)
+
+
+def _refused_names(mappings: Iterable[_Mapping]) -> _Refused:
+    """The one refusal of a run whose mappings carry their own reasons."""
+    refused = [m for m in mappings if m.result == "refused"]
+    reason = refused[0].reason or "refused"
+    listed = "; ".join(f"{m.name}: {m.reason}" for m in refused)
+    return _Refused(reason, f"refused: {listed}; nothing was written")
+
+
+def _check_names(mappings: list[_Mapping]) -> None:
+    declared = declared_credential_names()
+    for mapping in mappings:
+        name = mapping.name
+        if (
+            name.upper().startswith("OP_")
+            or secret_refs.is_op_control_name(name)
+            or name.upper() in ("HOME", "USERPROFILE")
+        ):
+            _refuse(mapping, "name_never_loaded")
+        elif not copy_allowed(name, declared):
+            # The same rule `pmcp secrets set NAME op://...` applies: pmcp's
+            # own variables, proxies and code-loading names among them.
+            _refuse(mapping, "name_not_a_credential")
+        elif secret_refs.parse_reference(mapping.reference) is None:
+            _refuse(mapping, cs.REFERENCE_UNSUPPORTED)
+
+
+async def _check_gateway(mappings: list[_Mapping]) -> None:
+    """The gate of ``pmcp secrets set NAME op://...``, for every name."""
+    from pmcp.cli_commands import secrets as secrets_command
+
+    health = await secrets_command.fetch_gateway_health()
+    for mapping in mappings:
+        refusal = secrets_command.gateway_reference_refusal(health, mapping.name)
+        if refusal is None:
+            continue
+        reason, message = refusal
+        if reason != "name_shadowed":
+            raise _Refused(reason, message)
+        _refuse(mapping, reason)
+    for mapping in mappings:
+        # ``~/.env`` edited since the gateway started would shadow the store
+        # at its next start: this process read it just now.
+        if environment_holds(mapping.name) == "home_dotenv":
+            _refuse(mapping, "name_shadowed")
+
+
+def _remote_header_names(project: Path | None, custom: Path | None) -> set[str]:
+    """Every ``${NAME}`` a remote server's headers use, in every config
+    source and in the manifest. Names only.
+
+    A source that exists and cannot be read refuses the run: what its remote
+    servers use is unknown. (A project file that is not approved is not
+    served, and not read.)
+    """
+    sources = load_config_sources(project_root=project, custom_config_path=custom)
+    names: set[str] = set()
+    for source in sources:
+        if source.error and source.error != PROJECT_SOURCE_NOT_APPROVED:
+            if source.exists:
+                raise _Refused(
+                    "config_unreadable",
+                    f"a {source.source} MCP config cannot be read, so pmcp cannot "
+                    "tell which names remote servers use; nothing was written",
+                )
+            continue
+        if source.config is None:
+            continue
+        for entry in (source.config.mcpServers or {}).values():
+            names.update(collect_remote_header_env_vars(_headers(entry)))
+    try:
+        manifest = (
+            load_manifest() if project is None else load_manifest(project_root=project)
+        )
+    except Exception:  # noqa: BLE001 - its text can quote overlay input
+        raise _Refused(
+            "manifest_unreadable",
+            "the server manifest cannot be loaded, so pmcp cannot tell which "
+            "names remote servers use; nothing was written",
+        ) from None
+    for server in manifest.servers.values():
+        names.update(collect_remote_header_env_vars(_headers(server)))
+    # Also the configs as the gateway merges them; and this load records the
+    # operator's own ``op_path`` (plan 3.4).
+    for config in load_configs(project_root=project, custom_config_path=custom):
+        names.update(collect_remote_header_env_vars(_headers(config.config)))
+    return names
+
+
+def _headers(entry: object) -> Mapping[str, str] | None:
+    headers = getattr(entry, "headers", None)
+    return headers if isinstance(headers, Mapping) else None
+
+
+def _check_store(
+    mappings: list[_Mapping], snapshot: UserStoreSnapshot
+) -> dict[str, str]:
+    """Judge every name against the store; the CURRENT values, by name."""
+    raw = store_entries(snapshot.data)
+    expanded = current_store_values(snapshot.data)
+    users = names_interpolated_by(raw)
+    current: dict[str, str] = {}
+    for mapping in mappings:
+        name = mapping.name
+        value = expanded.get(name)
+        if raw.get(name) is None or value is None:
+            # Nothing to compare with: `pmcp secrets set` adds a reference.
+            _refuse(mapping, "absent_from_store")
+        elif secret_refs.is_reference_shaped(
+            raw[name]
+        ) or secret_refs.is_reference_shaped(value):
+            _refuse(mapping, "already_a_reference")
+        elif name in users:
+            # Another entry expands ${NAME}: it would expand to the
+            # reference's text.
+            _refuse(mapping, "used_by_another_entry")
+        else:
+            # Exact-value redaction for the rest of this process, in case
+            # anything below logs or raises with it.
+            register_secret_value(value)
+            current[name] = value
+    return current
+
+
+def _notes(mappings: list[_Mapping], project: Path | None) -> None:
+    """Advice, names only: a second key for the same credential, name-based
+    references."""
+    manifest = (
+        load_manifest() if project is None else load_manifest(project_root=project)
+    )
+    for mapping in mappings:
+        if not reference_is_id_based(mapping.reference):
+            mapping.notes.append(
+                "name_based_reference: an id-based reference costs fewer 1Password reads"
+            )
+        for server in manifest.servers.values():
+            keys = credential_lookup_keys(server)
+            if mapping.name not in keys:
+                continue
+            for other in keys:
+                if other == mapping.name:
+                    continue
+                layers = credential_layers(other, root=project)
+                if layers:
+                    note = (
+                        f"second_key: {other} also holds this credential "
+                        f"({', '.join(layers)}); migrating or deleting one does "
+                        "not revoke the other"
+                    )
+                    if note not in mapping.notes:
+                        mapping.notes.append(note)
+
+
+def _same(left: str, right: str) -> bool:
+    """Constant-time equality, whatever the lengths."""
+
+    def digest(value: str) -> bytes:
+        return hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
+
+    return hmac.compare_digest(digest(left), digest(right))
+
+
+def resolution_deadline(count: int) -> float:
+    """When ``count`` lookups must be done: each may use its full ``op``
+    budget, at the resolver's concurrency cap."""
+    rounds = -(-count // secret_refs.MAX_CONCURRENT_OP) + 1
+    return time.monotonic() + rounds * secret_refs.OP_TIMEOUT_SECONDS
+
+
+async def _compare(
+    mappings: list[_Mapping], current: Mapping[str, str], accepted: set[str]
+) -> None:
+    deadline = resolution_deadline(len(mappings))
+
+    async def one(mapping: _Mapping) -> None:
+        try:
+            value = await secret_refs.resolve_reference(mapping.reference, deadline)
+        except CredentialUnavailableError as exc:
+            mapping.result, mapping.reason = "failed", exc.reason
+            return
+        if _same(value, current[mapping.name]):
+            mapping.result = "match"
+        elif mapping.name in accepted:
+            mapping.result = "mismatch_accepted"
+        else:
+            mapping.result, mapping.reason = "mismatch", "mismatch"
+
+    # Every mapping, not the first failure: the operator sees all of them.
+    await asyncio.gather(*(one(mapping) for mapping in mappings))
+
+
+def _write(
+    snapshot: UserStoreSnapshot, data: bytes, outcome: dict[str, object]
+) -> None:
+    """Under the writer lock: identity again, backup, atomic replace."""
+    with scope_write_lock("user", snapshot.path) as lock:
+        assert lock is not None  # user scope
+        require_unchanged(snapshot)
+        outcome["backup"] = backup_user_store(snapshot, held=lock)
+        rewrite_user_store(snapshot, data, held=lock)
+
+
+def _store_state(snapshot: UserStoreSnapshot, data: bytes) -> str:
+    """What the store holds after a failed write, as far as can be read."""
+    try:
+        now = user_store_snapshot()
+    except CredentialUnavailableError:
+        return "unknown"
+    if now is None:
+        return "unknown"
+    if now.data == snapshot.data:
+        return "unchanged"
+    return "written" if now.data == data else "changed_by_another_writer"
+
+
+async def run_secrets_migrate_op(args: argparse.Namespace) -> dict[str, object]:
+    """Replace user-store values with ``op://`` references, or refuse it all."""
+    check = bool(getattr(args, "check", False))
+    backup = bool(getattr(args, "backup", False))
+    out: dict[str, object] = {
+        "ok": False,
+        "command": COMMAND,
+        "mode": "check" if check else "backup",
+        "written": False,
+    }
+    mappings: list[_Mapping] = []
+    try:
+        mappings = _parse_maps(getattr(args, "map", None) or [])
+        await _migrate(args, check, backup, mappings, out)
+        out["ok"] = True
+    except _Refused as refused:
+        out["reason"] = refused.reason
+        out["error"] = refused.sentence
+    if mappings:
+        out["mappings"] = [mapping.report() for mapping in mappings]
+    return out
+
+
+async def _migrate(
+    args: argparse.Namespace,
+    check: bool,
+    backup: bool,
+    mappings: list[_Mapping],
+    out: dict[str, object],
+) -> None:
+    project: Path | None = getattr(args, "project", None)
+    custom: Path | None = getattr(args, "config", None)
+    accepted = set(getattr(args, "accept_mismatch", None) or [])
+
+    if check == backup:
+        raise _Refused("mode_required", "exactly one of --check and --backup")
+    if getattr(args, "scope", "user") != "user":
+        raise _Refused(
+            "project_scope",
+            "a secret reference (op://...) is written only to the user store "
+            "(--scope user)",
+        )
+    if not secret_refs._platform_supported():
+        raise _Refused(
+            cs.PLATFORM_UNSUPPORTED, "secret references are supported on POSIX only"
+        )
+    if accepted - {mapping.name for mapping in mappings}:
+        raise _Refused(
+            "accept_mismatch_not_mapped", "--accept-mismatch names a NAME not in --map"
+        )
+
+    # The operator's environment, ``~/.env`` and the store as a start reads
+    # them: idempotent, and already run by the CLI's own main().
+    ensure_startup_load()
+    _check_names(mappings)
+    if _any_refused(mappings):
+        raise _refused_names(mappings)
+
+    await _check_gateway(mappings)
+    if _any_refused(mappings):
+        raise _refused_names(mappings)
+    try:
+        secret_refs.read_service_account_token()
+    except CredentialUnavailableError as exc:
+        raise _Refused(
+            exc.reason,
+            "this command cannot read the 1Password service-account token "
+            f"({exc.reason}); see `pmcp doctor`",
+        ) from None
+
+    remote = _remote_header_names(project, custom)
+    for mapping in mappings:
+        if mapping.name in remote:
+            _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
+    try:
+        snapshot = user_store_snapshot()
+        if snapshot is None:
+            raise _Refused("store_absent", "there is no user store to migrate")
+        current = _check_store(mappings, snapshot)
+    except CredentialUnavailableError as exc:
+        raise _Refused(exc.reason, "the user store cannot be read") from None
+    if _any_refused(mappings):
+        raise _refused_names(mappings)
+    try:
+        # Judged before anything is resolved, so a store that cannot be
+        # rewritten safely costs no 1Password read.
+        data = replace_store_values(
+            snapshot.data, {m.name: m.reference for m in mappings}
+        )
+    except StoreRewriteError as exc:
+        for mapping in mappings:
+            if mapping.name == exc.key:
+                _refuse(mapping, exc.reason)
+        if _any_refused(mappings):
+            raise _refused_names(mappings) from None
+        raise _Refused(
+            exc.reason, "the user store cannot be rewritten byte for byte"
+        ) from None
+    _notes(mappings, project)
+
+    await _compare(mappings, current, accepted)
+    bad = [m for m in mappings if m.result in ("failed", "mismatch")]
+    if bad:
+        listed = "; ".join(f"{m.name}: {m.reason}" for m in bad)
+        # A lookup failure outranks a mismatch: it cannot be accepted.
+        first = next((m for m in bad if m.result == "failed"), bad[0])
+        raise _Refused(
+            first.reason or "failed",
+            f"not every reference resolves to the current value ({listed}); "
+            "nothing was written",
+        )
+    if check:
+        return
+
+    failure: tuple[str, str] | None = None
+    try:
+        _write(snapshot, data, out)
+    except StoreLockError as exc:
+        failure = exc.reason, exception_text(exc)
+    except StoreRewriteError as exc:
+        failure = exc.reason, "it changed while the references were being checked"
+    except FileExistsError:
+        failure = "backup_exists", "the backup's name is taken; run the command again"
+    except (OSError, ValueError):
+        failure = "write_failed", "the write failed"
+    if failure is not None:
+        reason, what = failure
+        state = _store_state(snapshot, data)
+        out["store"] = state
+        out["written"] = state == "written"
+        raise _Refused(reason, f"pmcp.env was not migrated: {what} (store: {state})")
+    out["written"] = True
+    out["migrated"] = [mapping.name for mapping in mappings]
+    out["next_step"] = (
+        "restart the servers that use these names (gateway.restart_server); "
+        "restart the gateway to drop the plain values it loaded at startup"
+    )
+
+
+__all__ = [
+    "reference_is_id_based",
+    "resolution_deadline",
+    "run_secrets_migrate_op",
+]

@@ -542,6 +542,10 @@ CALL_SITES: dict[tuple[str, str, str], tuple[str, str]] = {
         "scope_confinement(scope, path)",
         "project store is repo-controlled -> project root; user store -> None",
     ),
+    ("env_store.py", "rewrite_user_store", "atomic_write"): (
+        "None",
+        "`pmcp secrets migrate-op`: the user store only, which follows its link",
+    ),
     ("cli_commands/secrets.py", "run_secrets_sync", "write_env_file"): (
         "scope_confinement(to_scope, target_path)",
         "the sync TARGET may be the repo-controlled project store",

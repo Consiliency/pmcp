@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from pmcp.auth import (
@@ -134,6 +136,21 @@ def collect_remote_header_diagnostics(
                 if raw_var not in resolution.missing_env_vars:
                     continue
                 var_name = plain_name(raw_var)
+                unavailable = resolution.unavailable_env_vars.get(raw_var)
+                if unavailable is not None:
+                    # Typed, not missing: a reference in a remote header is
+                    # refused (plan 3.2.7), as is an unreadable store.
+                    checks.append(
+                        (
+                            "remote",
+                            "fail",
+                            f"{server_name}: header '{header_name}' uses "
+                            f"{var_name}, which is refused "
+                            f"(credential_unavailable: {unavailable}); the server "
+                            "is not connected.",
+                        )
+                    )
+                    continue
                 checks.append(
                     (
                         "remote",
@@ -142,6 +159,19 @@ def collect_remote_header_diagnostics(
                         f"next=gateway.auth_connect(server_name='{server_name}'); "
                         f"header '{header_name}' references ${{{var_name}}}, but "
                         f"{var_name} is not set in the local environment or PMCP env stores.",
+                    )
+                )
+
+        for raw_header in sorted(string_headers):
+            if f"<header:{raw_header}>" in resolution.unavailable_env_vars:
+                checks.append(
+                    (
+                        "remote",
+                        "fail",
+                        f"{server_name}: header '{operator_safe(raw_header)}' holds "
+                        "an op:// reference, which is refused "
+                        "(credential_unavailable: remote_reference_unsupported); the "
+                        "server is not connected.",
                     )
                 )
 
@@ -159,10 +189,31 @@ def _reference_shaped(value: object) -> bool:
     )
 
 
+def _not_opt_in_able(value: object) -> str:
+    """A note for an own-env ``op://`` value outside pmcp's grammar (plan 3.3)."""
+    from pmcp.secret_refs import parse_reference
+
+    if not isinstance(value, str) or parse_reference(value) is not None:
+        return ""
+    return (
+        " It is not in the form pmcp resolves (reference_unsupported), so the "
+        "server could not opt in with it."
+    )
+
+
 def _manifest_name(name: object) -> str:
     from pmcp.manifest.loader import entry_log_name
 
     return entry_log_name(name, manifest_derived=True)
+
+
+def _overlay_opts_in(server: object) -> bool:
+    """Does this manifest entry opt in, as a spawn decides it (plan 3.2.4)?"""
+    from pmcp.config.loader import _OPERATOR_MANIFEST_ORIGINS
+
+    return bool(getattr(server, "resolve_secret_refs", False)) and (
+        getattr(server, "entry_origin", None) in _OPERATOR_MANIFEST_ORIGINS
+    )
 
 
 def collect_credential_diagnostics(
@@ -280,7 +331,8 @@ def collect_credential_diagnostics(
                             "resolves op:// values and refuses OP_* keys."
                             if opted_in
                             else "pmcp passes it to the server verbatim."
-                        ),
+                        )
+                        + (_not_opt_in_able(value) if _reference_shaped(value) else ""),
                     )
                 )
     for name, server in sorted(servers.items()):
@@ -298,8 +350,14 @@ def collect_credential_diagnostics(
                     "credentials",
                     "warn",
                     f"{_manifest_name(name)}: env {plain_name(key)} is {what} in "
-                    "the manifest or an overlay; pmcp passes it to the server "
-                    "verbatim.",
+                    "the manifest or an overlay; "
+                    + (
+                        "the server opts in (resolve_secret_refs), so pmcp "
+                        "resolves op:// values and refuses OP_* keys."
+                        if _overlay_opts_in(server)
+                        else "pmcp passes it to the server verbatim."
+                    )
+                    + (_not_opt_in_able(value) if _reference_shaped(value) else ""),
                 )
             )
 
@@ -466,6 +524,250 @@ def collect_token_diagnostics() -> list[tuple[str, str, str]]:
                     "1Password token: the systemd credential copy differs from the "
                     "credstore file; systemd copies it when the unit starts, so "
                     "restart the unit after editing the credstore file.",
+                )
+            )
+    return checks
+
+
+def _manifest_servers(project_root: Path | None) -> dict[str, Any]:
+    from pmcp.manifest.loader import load_manifest
+
+    try:
+        manifest = (
+            load_manifest()
+            if project_root is None
+            else load_manifest(project_root=project_root)
+        )
+    except Exception:  # noqa: BLE001 - collect_credential_diagnostics reports it
+        return {}
+    return dict(manifest.servers)
+
+
+#: What a lookup's answering layer is called here (``SourcedValue.source``).
+_SOURCE_LABELS = {
+    "environment": "environment (external)",
+    "home_dotenv": "environment (home_dotenv)",
+    "auth_connect_project": "environment (auth_connect_project)",
+    "user_store": "user store",
+    "interpolated": "user store (interpolated)",
+    "project_files": "project files",
+}
+
+
+def collect_credential_sources(
+    project_root: Path | None = None,
+) -> list[tuple[str, str, str]]:
+    """Per server: where its credential comes from and what it is (plan 3.10).
+
+    The layer that answers the lookup, and the class of what it holds -- a
+    plain value, an ``op://`` reference (and whether by id or by name), an
+    unsupported reference, or a typed refusal. Names only, never a value or a
+    reference's text. Servers whose credential is nowhere are not listed.
+    """
+    from pmcp.cli_commands.migrate_op import reference_is_id_based
+    from pmcp.env_store import (
+        CredentialUnavailableError,
+        credential_layers,
+        credential_value_sourced,
+    )
+    from pmcp.manifest.loader import credential_lookup_keys
+    from pmcp.secret_refs import parse_reference
+
+    checks: list[tuple[str, str, str]] = []
+    for name, server in sorted(_manifest_servers(project_root).items()):
+        for key in credential_lookup_keys(server):
+            try:
+                value = credential_value_sourced(key, root=project_root)
+            except CredentialUnavailableError as exc:
+                what = f"unavailable ({exc.reason})"
+                # Nothing answered: the first layer a server's lookup reads
+                # (a tenant's store answers only that tenant's headers).
+                where = next(
+                    (
+                        layer
+                        for layer in credential_layers(key, root=project_root)
+                        if layer != "tenant store"
+                    ),
+                    "user store" if exc.reason == "store_unreadable" else "unknown",
+                )
+            else:
+                if value is None:
+                    continue
+                where = _SOURCE_LABELS.get(value.source, "unknown")
+                if not _reference_shaped(value):
+                    what = "a plain value"
+                elif parse_reference(str(value)) is None:
+                    what = "an op:// reference (reference_unsupported)"
+                elif reference_is_id_based(str(value)):
+                    what = "an op:// reference (id-based)"
+                else:
+                    what = (
+                        "an op:// reference (name-based: about three 1Password "
+                        "reads per lookup; prefer vault and item ids)"
+                    )
+            checks.append(
+                (
+                    "credential-source",
+                    "ok",
+                    f"{_manifest_name(name)}: {plain_name(key)} from {where}: {what}.",
+                )
+            )
+            break
+    return checks
+
+
+_TOKEN_STATES = frozenset(
+    {"usable", "op_not_configured", "token_invalid", "platform_unsupported"}
+)
+_TOKEN_SOURCES = frozenset({"systemd_credential", "credstore", "pmcp_config"})
+
+
+def collect_gateway_secret_refs(
+    health: dict[str, Any] | None,
+) -> list[tuple[str, str, str]]:
+    """The serving gateway's ``secret_refs`` capability and token state.
+
+    From its ``/health`` answer (which pmcp does not authenticate): only known
+    enum values are shown, whatever the answer holds.
+    """
+    from pmcp.secret_refs import SECRET_REFS_CAPABILITY
+
+    diagnostics = (health or {}).get("gateway_diagnostics")
+    report = diagnostics.get("secret_refs") if isinstance(diagnostics, dict) else None
+    if not isinstance(diagnostics, dict) or not isinstance(report, dict):
+        return [
+            (
+                "secret_refs",
+                "ok",
+                "Gateway: no secret_refs report from /health (not reachable, or a "
+                "pmcp that does not resolve op:// references).",
+            )
+        ]
+    capabilities = diagnostics.get("capabilities")
+    capable = (
+        isinstance(capabilities, list)
+        and SECRET_REFS_CAPABILITY in capabilities
+        and report.get("capable") is True
+    )
+    state = report.get("token_state")
+    source = report.get("token_source")
+    shown_state = _enum(state, _TOKEN_STATES, "unknown")
+    shown_source = _enum(source, _TOKEN_SOURCES, "none")
+    detail = f"token {shown_state}, source {shown_source}"
+    loaded = report.get("store_names_from_environment")
+    if isinstance(loaded, int) and not isinstance(loaded, bool) and loaded > 0:
+        detail += (
+            f"; {loaded} user-store name(s) arrived through its environment "
+            "(EnvironmentFile= or a sourced file)"
+        )
+    return [
+        (
+            "secret_refs",
+            "ok",
+            "Gateway: "
+            + (
+                "reports secret_refs"
+                if capable
+                else "does not report secret_refs, so op:// references are not "
+                "written (pmcp secrets set, migrate-op)"
+            )
+            + f" ({detail}).",
+        )
+    ]
+
+
+def _enum(value: object, allowed: frozenset[str], other: str) -> str:
+    """``value`` when it is one of ``allowed``, else ``other``."""
+    return value if isinstance(value, str) and value in allowed else other
+
+
+async def collect_resolution_diagnostics(
+    project_root: Path | None = None, custom_config_path: Path | None = None
+) -> list[tuple[str, str, str]]:
+    """``pmcp doctor --resolve``: look up every reference pmcp would resolve.
+
+    What a spawn would resolve (``secret_refs.spawn_plan``) for every
+    configured server and every other manifest server, each distinct
+    reference once, through the resolver -- so at most its two ``op``
+    processes at a time, within a bounded total. Each result is ``resolved``
+    or a typed reason; the value is discarded at once and never shown.
+    """
+    from pmcp.cli_commands.migrate_op import resolution_deadline
+    from pmcp.config.loader import load_configs, manifest_server_to_config
+    from pmcp.secret_refs import (
+        CredentialUnavailableError,
+        read_service_account_token,
+        reference_fingerprint,
+        resolve_reference,
+        spawn_plan,
+    )
+
+    wanted: dict[str, list[str]] = {}
+
+    def add(label: str, config: Any) -> None:
+        try:
+            plan = spawn_plan(config)
+        except CredentialUnavailableError:
+            return  # a static refusal: plain `pmcp doctor` reports it
+        for key, reference in sorted(plan.to_resolve.items()):
+            wanted.setdefault(reference, []).append(f"{label}: {plain_name(key)}")
+
+    configured: set[str] = set()
+    for config in load_configs(
+        project_root=project_root, custom_config_path=custom_config_path
+    ):
+        configured.add(config.name)
+        add(operator_safe(config.name), config)
+    for name, server in sorted(_manifest_servers(project_root).items()):
+        if name in configured:
+            continue
+        try:
+            manifest_config = manifest_server_to_config(server, project_root)
+        except CredentialUnavailableError:
+            continue
+        except Exception:  # noqa: BLE001 - an unusable entry is not started either
+            continue
+        add(_manifest_name(name), manifest_config)
+
+    if not wanted:
+        return [("resolve", "ok", "No op:// reference pmcp would resolve.")]
+    try:
+        read_service_account_token()
+    except CredentialUnavailableError as exc:
+        # Static: no op process for any reference.
+        return [
+            (
+                "resolve",
+                "fail",
+                f"{len(wanted)} reference(s) not looked up: the 1Password token is "
+                f"not usable from this command ({exc.reason}).",
+            )
+        ]
+    deadline = resolution_deadline(len(wanted))
+
+    async def one(reference: str) -> str | None:
+        try:
+            await resolve_reference(reference, deadline)
+        except CredentialUnavailableError as exc:
+            return exc.reason
+        return None
+
+    references = list(wanted)
+    reasons = await asyncio.gather(*(one(reference) for reference in references))
+    checks: list[tuple[str, str, str]] = []
+    for reference, reason in zip(references, reasons):
+        shown = reference_fingerprint(reference)
+        for label in wanted[reference]:
+            checks.append(
+                (
+                    "resolve",
+                    "ok" if reason is None else "fail",
+                    f"{label}: reference {shown} "
+                    + (
+                        "resolved."
+                        if reason is None
+                        else f"failed (credential_unavailable: {reason})."
+                    ),
                 )
             )
     return checks

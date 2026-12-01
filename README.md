@@ -1726,6 +1726,60 @@ at the next restart of the server, without restarting the gateway.
   into its environment) and does not answer `NAME` from its environment or
   `~/.env`. `gateway.health` and `/health` report the token's state and
   source, never its value.
+- `pmcp doctor` also lists, per server, the layer its credential comes from and
+  what it is (a plain value, an id-based or name-based reference, a refusal),
+  and the serving gateway's `secret_refs` capability and token state. It starts
+  no `op`; `pmcp doctor --resolve` looks up each reference pmcp would resolve,
+  once, at most two at a time, and prints `resolved` or the typed reason.
+
+**Migrating values you already have.** `pmcp secrets migrate-op` replaces plain
+values in the user store with references, all of them or none:
+
+```bash
+# Resolve and compare only; writes nothing
+pmcp secrets migrate-op --check \
+  --map 'BRIGHTDATA_API_TOKEN=op://PMCP Gateway/BrightData/credential'
+
+# The same checks, then a 0600 backup beside the store, then the replacement
+pmcp secrets migrate-op --backup \
+  --map 'BRIGHTDATA_API_TOKEN=op://PMCP Gateway/BrightData/credential'
+```
+
+- Every reference is resolved and compared with the value the store holds now
+  before anything is written. A failed lookup refuses the whole run; so does a
+  mismatch, unless `--accept-mismatch NAME` names it. The JSON output holds
+  names, short reference ids, `match`/`mismatch` and typed reasons, never a value
+  or a reference, and the command exits 1 when it refused.
+- It uses the gate of `pmcp secrets set NAME op://...`: the running HTTP gateway
+  must report `secret_refs` and list its name origins, and this command must
+  find the token file. The gate believes whatever answers `/health` at the
+  gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
+  authenticate that answer (Consiliency/pmcp#501).
+- Refused: a name the gateway answers from its environment or `~/.env`; a name a
+  remote server's headers use (in your configs, the manifest, or the config
+  given with `pmcp -c FILE`: pass the one your gateway uses); a name another
+  store entry expands as `${NAME}`; `OP_*` and other names pmcp never loads, and
+  names that are not credentials; an unsupported reference; a name given twice;
+  a name that is not in the store, is there twice, or already holds a reference;
+  project scope; and Windows (`platform_unsupported`). Use `pmcp secrets set` to
+  add a reference for a name the store does not have.
+- Only the replaced values change: comments, order, quoting, line endings and
+  every other line keep their bytes, and the file is replaced atomically at mode
+  0600. The backup, `pmcp.env.backup-<time>-<id>`, is created beside the store,
+  never over an existing file, and holds the plain values: delete it once you
+  have verified the migration. After a crash the store is the old or the new
+  one, complete.
+- Afterwards restart the servers that use the names, and the gateway to drop
+  the plain values it loaded at startup.
+
+**Writer lock.** `pmcp secrets set`, `pmcp secrets sync`, `gateway.auth_connect`
+and `pmcp secrets migrate-op` hold one lock (`flock` on `pmcp.env.lock` beside the
+user store) while they read and rewrite it, so none overwrites another's change.
+They wait at most 10 seconds, then refuse with `store_locked` and write nothing.
+The lock file is private, empty and stays; do not delete it. Editors and scripts
+do not take the lock: `migrate-op` refuses (`store_changed`) when the file changed
+while it worked, but do not edit the store during another pmcp write. The
+project `.env.pmcp` is not locked. On Windows there is no lock.
 
 #### Rejected credentials (`credential_rejected`)
 

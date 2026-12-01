@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from dataclasses import dataclass
 import logging
@@ -14,7 +15,14 @@ import platform
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+)
 from contextvars import ContextVar
 from typing import Any, Literal, TypeVar, cast, NamedTuple
 
@@ -85,6 +93,7 @@ from pmcp.feedback_egress import (
     evaluate_feedback_egress,
     submit_feedback_issue,
 )
+from pmcp.store_lock import StoreLock, store_write_lock_async
 from pmcp.validation import (
     discovered_env_var_allowed,
     discovered_env_var_refusal_reason,
@@ -3357,9 +3366,23 @@ class GatewayTools:
             )
         return None
 
-    def _write_secret(self, scope: str, key: str, value: str) -> Path:
-        """Persist a secret in PMCP env storage."""
-        return set_env_value(scope, key, value, self._project_root)
+    def _write_secret(
+        self, scope: str, key: str, value: str, held: StoreLock | None = None
+    ) -> Path:
+        """Persist a secret in PMCP env storage (``held``: the writer lock)."""
+        return set_env_value(scope, key, value, self._project_root, held=held)
+
+    @contextlib.asynccontextmanager
+    async def _auth_connect_lock(self, scope: str) -> AsyncIterator[StoreLock | None]:
+        """The user store's writer lock, waited for without blocking the loop.
+
+        ``None`` for the project store (``env_store.scope_write_lock``).
+        """
+        if scope != "user":
+            yield None
+            return
+        async with store_write_lock_async(resolve_scope_path("user")) as lock:
+            yield lock
 
     def _normalize_token(self, value: str) -> str:
         """Normalize user query tokens for matching/discovery."""
@@ -5531,7 +5554,22 @@ class GatewayTools:
             )
 
         try:
-            path = self._write_secret(parsed.scope, env_var, parsed.credential)
+            # The user store's writer lock (Consiliency/pmcp#487 plan 3.10);
+            # nothing inside it awaits. The stored entry is judged again
+            # under it: `pmcp secrets set` or `migrate-op` may have written a
+            # reference there since the check above, and one is never
+            # overwritten. The environment write below is in the same step.
+            async with self._auth_connect_lock(parsed.scope) as lock:
+                reference_refusal = self._auth_connect_reference_refusal(
+                    parsed.scope, env_var, parsed.credential
+                )
+                if reference_refusal is None:
+                    path = self._write_secret(
+                        parsed.scope, env_var, parsed.credential, lock
+                    )
+                    shadowed = not publish_auth_connect_value(
+                        parsed.scope, env_var, parsed.credential
+                    )
         except (ValueError, OSError) as exc:
             # OSError: the store write failed or was refused -- a project
             # `.env.pmcp` that is a symlink leaving the project (pmcp.atomic_write),
@@ -5565,17 +5603,33 @@ class GatewayTools:
                 # Not echoed: the caller's rejected value (rev 12).
                 env_var=None,
             )
-        shadowed = not publish_auth_connect_value(
-            parsed.scope, env_var, parsed.credential
-        )
+        if reference_refusal is not None:
+            self._audit(
+                method="gateway.auth_connect",
+                action="auth_connect",
+                outcome="refused",
+                started_at=audit_started_at,
+                server_name=server_name,
+                auth_state="missing_auth",
+                auth_event="policy_denied",
+                error=reference_refusal,
+            )
+            return AuthConnectOutput(
+                ok=False,
+                server=server_name,
+                message=reference_refusal,
+                auth_state="missing_auth",
+                env_var=env_var,
+            )
         # Recorded in the SAME statement group as the write, with no await between:
         # no other task may observe the environment write without the record. Store
         # membership is not durable evidence: the entry can vanish while the variable
         # it planted stays here. NOT by the route this comment used to name -- a later
         # `auth_connect` whose read-modify-write silently drops the key is not
         # reproducible, because every unreadable-store shape raises rather than
-        # rewriting. By these instead: a concurrent writer in another process loses an
-        # update; an operator deletes the store; or a previous process wrote the key
+        # rewriting. By these instead: a writer that does not take the store's writer
+        # lock (an editor; a project-scope write in another process) loses an update;
+        # an operator deletes the store; or a previous process wrote the key
         # and this one never saw it. (`write_env_file`'s old truncate-then-write route
         # is closed -- it is now atomic, Consiliency/pmcp#248.) See
         # `env_store.record_pmcp_introduced_keys` (Consiliency/pmcp#230).

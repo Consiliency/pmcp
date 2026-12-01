@@ -1,0 +1,1094 @@
+"""``pmcp secrets migrate-op`` and ``pmcp doctor --resolve`` (plan 3.10, #487).
+
+A fake ``op`` executable and a fake gateway only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import http.server
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import textwrap
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pmcp import atomic_write, cli, env_store, secret_refs, store_lock
+from pmcp.cli_commands import migrate_op
+from pmcp.cli_commands.doctor import (
+    collect_credential_diagnostics,
+    collect_credential_sources,
+    collect_gateway_secret_refs,
+    collect_remote_header_diagnostics,
+    collect_resolution_diagnostics,
+)
+from pmcp.store_lock import lock_path, store_write_lock
+
+from tests.test_secret_refs_487 import (  # noqa: F401 - host is a fixture
+    LEGACY,
+    NAMESPACED,
+    REF,
+    TOKEN,
+    Host,
+    _health,
+    _patch_health,
+    _run,
+    _start,
+    host,
+)
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="secret references are POSIX-only"
+)
+
+REF2 = "op://abcdefghijklmnopqrstuvwxyz/zyxwvutsrqponmlkjihgfedcba/credential"
+PLAIN = "plain-current-value-1"
+PLAIN2 = "plain current # value 2"
+STORE = (
+    "# my store\n"
+    "\n"
+    f"export {NAMESPACED}={PLAIN}  # brightdata\n"
+    "UNRELATED='kept \"quoted\"'\r\n"
+    f'  EXA_API_KEY = "{PLAIN2}"#note\n'
+    "EMPTY_API_KEY=\n"
+    "broken line here = = \n"
+    "LAST=no-newline"
+)
+MIGRATED = (
+    "# my store\n"
+    "\n"
+    f'export {NAMESPACED}="{REF}"  # brightdata\n'
+    "UNRELATED='kept \"quoted\"'\r\n"
+    f'  EXA_API_KEY = "{REF2}"#note\n'
+    "EMPTY_API_KEY=\n"
+    "broken line here = = \n"
+    "LAST=no-newline"
+)
+MAPS = [f"{NAMESPACED}={REF}", f"EXA_API_KEY={REF2}"]
+SECRETS = (PLAIN, PLAIN2, TOKEN, REF, REF2)
+
+
+def _args(h: Host, maps: list[str], mode: str = "backup", **extra: Any) -> Any:
+    return argparse.Namespace(
+        **{
+            "map": maps,
+            "accept_mismatch": [],
+            "check": mode == "check",
+            "backup": mode == "backup",
+            "scope": "user",
+            "project": h.root,
+            "config": None,
+            **extra,
+        }
+    )
+
+
+def _migrate(h: Host, maps: list[str], mode: str = "backup", **extra: Any) -> Any:
+    return _run(migrate_op.run_secrets_migrate_op(_args(h, maps, mode, **extra)))
+
+
+def _tree(directory: Path) -> dict[str, tuple[Any, ...]]:
+    return {
+        path.name: (
+            path.read_bytes() if path.is_file() else None,
+            path.lstat().st_mode,
+            path.lstat().st_ino,
+            path.lstat().st_mtime_ns,
+            path.lstat().st_ctime_ns,
+        )
+        for path in directory.iterdir()
+    }
+
+
+def _results(out: dict[str, Any]) -> dict[str, str]:
+    return {m["name"]: m["result"] for m in out["mappings"]}
+
+
+def _reasons(out: dict[str, Any]) -> dict[str, str | None]:
+    return {m["name"]: m.get("reason") for m in out["mappings"]}
+
+
+def _value_free(text: str) -> None:
+    for secret in SECRETS:
+        assert secret not in text
+
+
+@pytest.fixture
+def ready(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:  # noqa: F811
+    """A migratable host: token, capable gateway, store, matching references."""
+    host.write_token()
+    host.write_store(STORE)
+    host.store.write_bytes(STORE.encode())
+    host.store.chmod(0o600)
+    host.op.table({REF: {"stdout": PLAIN}, REF2: {"stdout": PLAIN2}})
+    _patch_health(monkeypatch, _health())
+    _start(host)
+    return host
+
+
+def _unchanged(h: Host, before: dict[str, Any]) -> None:
+    assert _tree(h.store.parent) == before
+
+
+# --- success ---------------------------------------------------------------------
+
+
+def test_backup_migrates_and_keeps_every_other_byte(ready: Host) -> None:
+    out = _migrate(ready, MAPS)
+    assert out["ok"] is True, out
+    assert _results(out) == {NAMESPACED: "match", "EXA_API_KEY": "match"}
+    assert ready.store.read_bytes() == MIGRATED.encode()
+    assert stat.S_IMODE(ready.store.stat().st_mode) == 0o600
+    copy = ready.store.parent / out["backup"]
+    assert copy.read_bytes() == STORE.encode()
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o600
+    _value_free(json.dumps(out))
+    # The gateway's own lookup now sees the reference, from the user store.
+    value = env_store.credential_value_sourced(NAMESPACED, root=ready.root)
+    assert str(value) == REF and value is not None and value.source == "user_store"
+
+
+def test_check_resolves_and_compares_but_writes_nothing(ready: Host) -> None:
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS, "check")
+    assert out["ok"] is True and out["written"] is False and "backup" not in out
+    assert _results(out) == {NAMESPACED: "match", "EXA_API_KEY": "match"}
+    assert len(ready.op.calls()) == 2
+    _unchanged(ready, before)
+    assert not lock_path(ready.store).exists()
+    _value_free(json.dumps(out))
+
+
+def test_check_leaves_an_existing_lock_file_alone(ready: Host) -> None:
+    with store_write_lock(ready.store):
+        before = _tree(ready.store.parent)
+        assert _migrate(ready, MAPS, "check")["ok"] is True
+        _unchanged(ready, before)
+
+
+def test_a_symlinked_store_is_written_through_and_backed_up_beside_the_link(
+    ready: Host,
+) -> None:
+    dotfiles = ready.home / "dotfiles"
+    dotfiles.mkdir()
+    target = dotfiles / "pmcp.env"
+    ready.store.rename(target)
+    ready.store.symlink_to(target)
+    out = _migrate(ready, MAPS)
+    assert out["ok"] is True, out
+    assert ready.store.is_symlink()
+    assert target.read_bytes() == MIGRATED.encode()
+    assert [p.name for p in dotfiles.iterdir()] == ["pmcp.env"]
+    assert (ready.store.parent / out["backup"]).read_bytes() == STORE.encode()
+
+
+def test_notes_advise_ids_and_flag_a_second_key(ready: Host) -> None:
+    ready.store.write_text(f"{NAMESPACED}={PLAIN}\n{LEGACY}={PLAIN}\n")
+    out = _migrate(ready, MAPS[:1], "check")
+    notes = " ".join(out["mappings"][0]["notes"])
+    assert "name_based_reference" in notes
+    assert f"second_key: {LEGACY}" in notes
+    ready.store.write_text(f"EXA_API_KEY={PLAIN2!r}\n")
+    out = _migrate(ready, MAPS[1:], "check")
+    assert "notes" not in out["mappings"][0]
+
+
+# --- refusals: nothing is written, and nothing is resolved before them -------------
+
+
+@pytest.mark.parametrize(
+    ("maps", "reason"),
+    [
+        ([], "map_invalid"),
+        (["no-equals-sign"], "map_invalid"),
+        ([f"sk-secret value={REF}"], "map_invalid"),
+        ([MAPS[0], f"{NAMESPACED}={REF2}"], "duplicate_name"),
+        ([f"{NAMESPACED}=op://v/i"], "reference_unsupported"),
+        ([f"{NAMESPACED}= {REF}"], "reference_unsupported"),
+        ([f"{NAMESPACED}=plain"], "reference_unsupported"),
+        ([f"{NAMESPACED}={REF}?attribute=otp"], "reference_unsupported"),
+        ([f"OP_SERVICE_ACCOUNT_TOKEN={REF}"], "name_never_loaded"),
+        ([f"OP_SESSION_x={REF}"], "name_never_loaded"),
+        ([f"OP_ANYTHING_TOKEN={REF}"], "name_never_loaded"),
+        ([f"HOME={REF}"], "name_never_loaded"),
+        ([f"CREDENTIALS_DIRECTORY={REF}"], "name_never_loaded"),
+        ([f"PMCP_AUTH_TOKEN={REF}"], "name_not_a_credential"),
+        ([f"NODE_AUTH_TOKEN={REF}"], "name_not_a_credential"),
+        ([f"UNRELATED={REF}"], "name_not_a_credential"),
+        ([f"MISSING_API_KEY={REF}"], "absent_from_store"),
+        # One bad name refuses the good one with it.
+        ([MAPS[0], f"MISSING_API_KEY={REF2}"], "absent_from_store"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["check", "backup"])
+def test_a_bad_mapping_refuses_everything(
+    ready: Host, maps: list[str], reason: str, mode: str
+) -> None:
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, maps, mode)
+    assert out["ok"] is False and out["reason"] == reason, out
+    assert out["written"] is False
+    assert ready.op.calls() == []
+    _unchanged(ready, before)
+    _value_free(json.dumps(out))
+    assert "sk-secret" not in json.dumps(out)
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        (None, "gateway_not_capable"),
+        ({}, "gateway_not_capable"),
+        ({"gateway_diagnostics": ["hostile"]}, "gateway_not_capable"),
+        (
+            {"gateway_diagnostics": {"capabilities": "secret_refs"}},
+            "gateway_not_capable",
+        ),
+        (_health(capable=False), "gateway_not_capable"),
+        (_health(shadowed_names=None), "gateway_names_hidden"),
+        (_health(shadowed_names=[NAMESPACED]), "name_shadowed"),
+        (_health(store_names_from_environment_names=["EXA_API_KEY"]), "name_shadowed"),
+    ],
+)
+def test_the_serving_gateway_decides(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, payload: Any, reason: str
+) -> None:
+    _patch_health(monkeypatch, payload)
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS)
+    assert out["ok"] is False and out["reason"] == reason
+    assert ready.op.calls() == []
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize("text", [None, "not-a-token\n"])
+def test_the_cli_must_find_the_token(ready: Host, text: str | None) -> None:
+    token = ready.home / ".config" / "credstore" / secret_refs.TOKEN_FILE_NAME
+    token.unlink()
+    if text is not None:
+        ready.write_token(text)
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS)
+    assert out["reason"] == ("op_not_configured" if text is None else "token_invalid")
+    assert ready.op.calls() == []
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize("where", ["credstore", "pmcp_config"])
+def test_the_token_is_found_at_path_two_or_three(ready: Host, where: str) -> None:
+    token = ready.home / ".config" / "credstore" / secret_refs.TOKEN_FILE_NAME
+    token.unlink()
+    ready.write_token(where=where)
+    assert _migrate(ready, MAPS, "check")["ok"] is True
+
+
+def test_non_posix_is_typed(ready: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(secret_refs, "_platform_supported", lambda: False)
+    before = _tree(ready.store.parent)
+    assert _migrate(ready, MAPS)["reason"] == "platform_unsupported"
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize("line", [REF, "'x-plain-value'"])
+def test_a_name_home_dotenv_shadows_is_refused(ready: Host, line: str) -> None:
+    """Also when ``~/.env`` changed after the gateway's start."""
+    (ready.home / ".env").write_text(f"EXA_API_KEY={line}\n")
+    os.environ.pop("EXA_API_KEY", None)
+    env_store.reset_startup_load()
+    _start(ready)
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS)
+    assert out["reason"] == "name_shadowed"
+    assert _reasons(out)["EXA_API_KEY"] == "name_shadowed"
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize("where", ["user", "custom", "disabled-manifest-overlay"])
+def test_a_name_a_remote_header_uses_is_refused(ready: Host, where: str) -> None:
+    server = {
+        "mcpServers": {
+            "r": {
+                "type": "http",
+                "url": "https://example.invalid/mcp",
+                "headers": {"Authorization": "Bearer ${EXA_API_KEY}"},
+            }
+        }
+    }
+    extra: dict[str, Any] = {}
+    if where == "user":
+        (ready.home / ".mcp.json").write_text(json.dumps(server))
+    elif where == "custom":
+        path = ready.home / "custom.json"
+        path.write_text(json.dumps(server))
+        extra["config"] = path
+    else:
+        overlay = ready.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        overlay.write_text(
+            textwrap.dedent(
+                """
+                servers:
+                  over:
+                    description: d
+                    keywords: [x]
+                    transport: streamable-http
+                    url: https://example.invalid/mcp
+                    headers:
+                      Authorization: Bearer ${EXA_API_KEY}
+                """
+            )
+        )
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS, **extra)
+    assert out["reason"] == "remote_reference_unsupported", out
+    assert _reasons(out) == {
+        NAMESPACED: None,
+        "EXA_API_KEY": "remote_reference_unsupported",
+    }
+    assert ready.op.calls() == []
+    _unchanged(ready, before)
+
+
+def test_an_unreadable_config_refuses(ready: Host) -> None:
+    (ready.home / ".mcp.json").write_text("{not json")
+    before = _tree(ready.store.parent)
+    assert _migrate(ready, MAPS)["reason"] == "config_unreadable"
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (f"{NAMESPACED}={PLAIN}\n{NAMESPACED}={PLAIN}\n", "duplicate_in_store"),
+        (f"{NAMESPACED}={REF2}\n", "already_a_reference"),
+        (f"{NAMESPACED}\n", "absent_from_store"),
+        (
+            f"{NAMESPACED}={PLAIN}\nURL=https://x/${{{NAMESPACED}}}\n",
+            "used_by_another_entry",
+        ),
+        (
+            f"{NAMESPACED}={PLAIN}\nURL=${{{NAMESPACED}:-x}}\n",
+            "used_by_another_entry",
+        ),
+    ],
+)
+def test_a_store_that_cannot_be_migrated_safely_is_refused(
+    ready: Host, text: str, reason: str
+) -> None:
+    ready.store.write_text(text)
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS[:1])
+    assert out["reason"] == reason, out
+    assert ready.op.calls() == []
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize("shape", ["absent", "directory", "not-utf8"])
+def test_an_absent_or_unreadable_store_is_typed(ready: Host, shape: str) -> None:
+    ready.store.unlink()
+    if shape == "directory":
+        ready.store.mkdir()
+    elif shape == "not-utf8":
+        ready.store.write_bytes(b"A=\xff\xfe\n")
+    out = _migrate(ready, MAPS)
+    assert out["reason"] == (
+        "store_absent" if shape == "absent" else "store_unreadable"
+    )
+
+
+def test_exactly_one_mode_and_the_user_scope(ready: Host) -> None:
+    before = _tree(ready.store.parent)
+    assert _migrate(ready, MAPS, "neither")["reason"] == "mode_required"
+    assert _migrate(ready, MAPS, check=True)["reason"] == "mode_required"
+    assert _migrate(ready, MAPS, scope="project")["reason"] == "project_scope"
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--check", "--backup"],
+    ],
+)
+def test_the_parser_requires_exactly_one_mode(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.setattr(
+        sys, "argv", ["pmcp", "secrets", "migrate-op", "--map", MAPS[0], *argv]
+    )
+    with pytest.raises(SystemExit) as exited:
+        cli.parse_args()
+    assert exited.value.code == 2
+
+
+# --- comparison ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["check", "backup"])
+def test_one_mismatch_refuses_everything(ready: Host, mode: str) -> None:
+    ready.op.table({REF: {"stdout": PLAIN}, REF2: {"stdout": "another-value"}})
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS, mode)
+    assert out["ok"] is False and out["reason"] == "mismatch"
+    assert _results(out) == {NAMESPACED: "match", "EXA_API_KEY": "mismatch"}
+    _unchanged(ready, before)
+    _value_free(json.dumps(out))
+    assert "another-value" not in json.dumps(out)
+
+
+def test_an_accepted_mismatch_migrates(ready: Host) -> None:
+    ready.op.table({REF: {"stdout": PLAIN}, REF2: {"stdout": "another-value"}})
+    out = _migrate(ready, MAPS, accept_mismatch=["EXA_API_KEY"])
+    assert out["ok"] is True
+    assert _results(out)["EXA_API_KEY"] == "mismatch_accepted"
+    assert ready.store.read_bytes() == MIGRATED.encode()
+
+
+def test_accepting_one_name_never_accepts_another(ready: Host) -> None:
+    ready.op.table({REF: {"stdout": "different-1"}, REF2: {"stdout": "different-2"}})
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS, accept_mismatch=["EXA_API_KEY"])
+    assert out["ok"] is False and _results(out)[NAMESPACED] == "mismatch"
+    _unchanged(ready, before)
+
+
+def test_accept_mismatch_must_name_a_mapped_name(ready: Host) -> None:
+    out = _migrate(ready, MAPS, accept_mismatch=["OTHER_API_KEY"])
+    assert out["reason"] == "accept_mismatch_not_mapped"
+    assert ready.op.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [
+        ({"exit": 1, "stderr": "item not found"}, "not_found"),
+        ({"exit": 1, "stderr": "too many requests"}, "rate_limited"),
+        ({"exit": 1, "stderr": "401 unauthorized"}, "auth_failed"),
+        ({"stdout": ""}, "output_invalid"),
+        ({"stdout": "line\nline-two"}, "output_invalid"),
+        ({"stdout": REF}, "output_invalid"),
+    ],
+)
+def test_a_failed_lookup_is_never_accepted(
+    ready: Host, entry: dict[str, Any], reason: str
+) -> None:
+    ready.op.table({REF: {"stdout": PLAIN}, REF2: entry})
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS, accept_mismatch=["EXA_API_KEY"])
+    assert out["ok"] is False and out["reason"] == reason
+    assert _results(out)["EXA_API_KEY"] == "failed"
+    _unchanged(ready, before)
+    _value_free(json.dumps(out))
+
+
+def test_the_comparison_is_constant_time_and_of_digests(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hmac
+
+    seen: list[tuple[bytes, bytes]] = []
+    real = hmac.compare_digest
+
+    def spy(a: Any, b: Any) -> bool:
+        seen.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(migrate_op.hmac, "compare_digest", spy)
+    assert _migrate(ready, MAPS, "check")["ok"] is True
+    assert len(seen) == 2
+    assert all(len(a) == len(b) == 32 for a, b in seen)
+
+
+def test_the_interpolated_value_is_what_is_compared(ready: Host) -> None:
+    ready.store.write_text(f"BASE=plain-current\n{NAMESPACED}=${{BASE}}-value-1\n")
+    assert _migrate(ready, MAPS[:1], "check")["ok"] is True
+
+
+def test_nothing_reaches_the_child_but_the_reference(ready: Host) -> None:
+    _migrate(ready, MAPS, "check")
+    for call in ready.op.calls():
+        assert PLAIN not in json.dumps(call["argv"])
+        assert PLAIN not in json.dumps(call["env"])
+        assert TOKEN not in json.dumps(call["argv"])
+
+
+def test_logs_are_value_free(
+    ready: Host, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    _migrate(ready, MAPS)
+    ready.op.table({"*": {"exit": 1, "stderr": f"leak {PLAIN}"}})
+    ready.store.write_text(STORE)
+    _migrate(ready, MAPS)
+    captured = capsys.readouterr()
+    _value_free(caplog.text + captured.out + captured.err)
+
+
+# --- the write ---------------------------------------------------------------------
+
+
+def _backups(h: Host) -> list[Path]:
+    return [p for p in h.store.parent.iterdir() if ".backup-" in p.name]
+
+
+def _temporaries(h: Host) -> list[str]:
+    return [p.name for p in h.store.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_an_edit_while_resolving_is_refused(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = migrate_op._compare
+    edited = STORE.replace("LAST=no-newline", "LAST=edited-value")
+
+    async def edit_then_compare(*args: Any) -> None:
+        await real(*args)
+        ready.store.write_bytes(edited.encode())
+
+    monkeypatch.setattr(migrate_op, "_compare", edit_then_compare)
+    out = _migrate(ready, MAPS)
+    assert out["ok"] is False and out["reason"] == "store_changed"
+    assert ready.store.read_bytes() == edited.encode()
+    assert _backups(ready) == []
+
+
+@pytest.mark.parametrize("how", ["content", "replaced-same-bytes", "lock-replaced"])
+def test_a_change_after_the_backup_is_refused_before_the_rename(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The identity is checked again when the temporary is already durable."""
+    real = env_store.backup_user_store
+
+    def backup_then_change(snapshot: Any, *, held: Any) -> str:
+        name = real(snapshot, held=held)
+        if how == "content":
+            ready.store.write_bytes(b"EDITED=1\n")
+        elif how == "replaced-same-bytes":
+            other = ready.store.with_name("other")
+            other.write_bytes(STORE.encode())
+            os.replace(other, ready.store)
+        else:
+            lock_path(ready.store).unlink()
+            lock_path(ready.store).touch(mode=0o600)
+        return name
+
+    monkeypatch.setattr(migrate_op, "backup_user_store", backup_then_change)
+    out = _migrate(ready, MAPS)
+    assert out["ok"] is False and out["written"] is False
+    assert out["reason"] == (
+        "store_lock_refused" if how == "lock-replaced" else "store_changed"
+    )
+    assert REF2 not in ready.store.read_text()
+    assert _temporaries(ready) == []
+    assert (ready.store.parent / out["backup"]).read_bytes() == STORE.encode()
+
+
+def test_a_busy_lock_is_typed_and_changes_nothing(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(store_lock, "LOCK_TIMEOUT_SECONDS", 0.2)
+    with store_write_lock(ready.store):
+        before = _tree(ready.store.parent)
+        out = _migrate(ready, MAPS)
+        assert out["ok"] is False and out["reason"] == "store_locked"
+        assert out["store"] == "unchanged"
+        _unchanged(ready, before)
+
+
+def test_an_existing_backup_is_never_overwritten(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    taken = ready.store.parent / "pmcp.env.backup-taken"
+    taken.write_text("precious")
+    monkeypatch.setattr(env_store, "_backup_name", lambda _name: taken.name)
+    out = _migrate(ready, MAPS)
+    assert out["ok"] is False and out["reason"] == "backup_exists"
+    assert taken.read_text() == "precious"
+    assert ready.store.read_bytes() == STORE.encode()
+    # A dangling link at the name is not created through, either.
+    taken.unlink()
+    taken.symlink_to(ready.home / "elsewhere")
+    assert _migrate(ready, MAPS)["reason"] == "backup_exists"
+    assert not (ready.home / "elsewhere").exists()
+
+
+class _Boom(OSError):
+    pass
+
+
+#: Each syscall of the write, in order: backup create, write (fchmod stands
+#: for it), fsync, then the store's temporary, its fsync and the rename.
+STEPS = ["open-1", "fchmod-1", "fsync-1", "open-2", "fchmod-2", "fsync-2", "replace"]
+
+
+def _inject(monkeypatch: pytest.MonkeyPatch, step: str, act: Any) -> None:
+    """Fail one step of the write, counted from the moment the lock is held."""
+    name, _, nth = step.partition("-")
+    counts = {"n": 0}
+    real = getattr(os, name)
+
+    def patched(*args: Any, **kwargs: Any) -> Any:
+        if name == "open" and not (args[1] & os.O_CREAT):
+            return real(*args, **kwargs)  # only the files the write creates
+        if name == "fsync" and stat.S_ISDIR(os.fstat(args[0]).st_mode):
+            return real(*args, **kwargs)
+        counts["n"] += 1
+        if counts["n"] == int(nth or 1):
+            act()
+        return real(*args, **kwargs)
+
+    armed = {"done": False}
+    real_check = migrate_op.require_unchanged
+
+    def arm(snapshot: Any) -> None:
+        real_check(snapshot)
+        if not armed["done"]:
+            armed["done"] = True
+            monkeypatch.setattr(os, name, patched)
+
+    monkeypatch.setattr(migrate_op, "require_unchanged", arm)
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_a_failure_at_any_step_leaves_the_old_store(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    import errno
+
+    def boom() -> None:
+        raise OSError(errno.ENOSPC, f"no space for {PLAIN}")
+
+    _inject(monkeypatch, step, boom)
+    out = _migrate(ready, MAPS)
+    monkeypatch.undo()
+    assert out["ok"] is False and out["reason"] == "write_failed", out
+    assert out["store"] == "unchanged" and out["written"] is False
+    assert ready.store.read_bytes() == STORE.encode()
+    assert _temporaries(ready) == []
+    in_backup = step.endswith("-1")
+    assert len(_backups(ready)) == (0 if in_backup else 1)
+    if not in_backup:
+        assert _backups(ready)[0].read_bytes() == STORE.encode()
+        assert out["backup"] == _backups(ready)[0].name
+    _value_free(json.dumps(out))
+
+
+#: Runs one real write in a child and dies at a step with no cleanup at all.
+CRASH = textwrap.dedent(
+    """
+    import os, stat, sys
+    from pmcp import env_store
+    from pmcp.env_store import (backup_user_store, replace_store_values,
+        rewrite_user_store, scope_write_lock, user_store_snapshot)
+    step, name, reference = sys.argv[1:4]
+    snapshot = user_store_snapshot()
+    data = replace_store_values(snapshot.data, {name: reference})
+    syscall, _, nth = step.partition("-")
+    count = 0
+    real = getattr(os, syscall)
+    def patched(*args, **kwargs):
+        global count
+        if syscall == "open" and not (args[1] & os.O_CREAT):
+            return real(*args, **kwargs)
+        if syscall == "fsync" and stat.S_ISDIR(os.fstat(args[0]).st_mode):
+            return real(*args, **kwargs)
+        count += 1
+        if count == int(nth or 1):
+            if step == "replace-after":
+                real(*args, **kwargs)
+            os._exit(77)
+        return real(*args, **kwargs)
+    with scope_write_lock("user", snapshot.path) as lock:
+        if step == "replace-after":
+            nth = "1"
+        setattr(os, syscall, patched)
+        backup_user_store(snapshot, held=lock)
+        rewrite_user_store(snapshot, data, held=lock)
+    """
+)
+
+
+@pytest.mark.parametrize("step", ["fsync-1", "open-2", "replace", "replace-after"])
+def test_a_crash_leaves_one_complete_store_and_a_free_lock(
+    ready: Host, step: str
+) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", CRASH, step, "EXA_API_KEY", REF2],
+        env={**os.environ, "HOME": str(ready.home)},
+        cwd=ready.root,
+        timeout=120,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 77, result.stderr
+    old = STORE.encode()
+    new = old.replace(f'"{PLAIN2}"'.encode(), f'"{REF2}"'.encode())
+    assert ready.store.read_bytes() == (new if step == "replace-after" else old)
+    if step != "fsync-1":
+        assert [p.read_bytes() for p in _backups(ready)] == [old]
+    with store_write_lock(ready.store, timeout=30):
+        pass
+
+
+def test_a_precommit_that_raises_leaves_the_destination(tmp_path: Path) -> None:
+    target = tmp_path / "f"
+    target.write_bytes(b"old")
+
+    def refuse() -> None:
+        raise _Boom("no")
+
+    for dir_fd in (True, False):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                atomic_write,
+                "_DIR_FD_SUPPORTED",
+                dir_fd and atomic_write._DIR_FD_SUPPORTED,
+            )
+            for confine in (None, tmp_path):
+                with pytest.raises(_Boom):
+                    atomic_write.atomic_write(
+                        target, b"new", confine_to=confine, precommit=refuse
+                    )
+    assert target.read_bytes() == b"old"
+    assert [p.name for p in tmp_path.iterdir()] == ["f"]
+
+
+# --- the byte-level rewrite -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("K=v\n", "K=op://a/b/c\n"),
+        ("K=v", "K=op://a/b/c"),
+        ("K=v\r\nL=x\r\n", "K=op://a/b/c\r\nL=x\r\n"),
+        ("K='v'\n", "K='op://a/b/c'\n"),
+        ('K="a\\"b"  # c\n', 'K="op://a/b/c"  # c\n'),
+        ('K="two\nlines"\nL=1\n', 'K="op://a/b/c"\nL=1\n'),
+        ("K=v # c\n", "K=op://a/b/c # c\n"),
+        ("K=a b c   \n", "K=op://a/b/c   \n"),
+        ("K=v#not-a-comment\n", "K=op://a/b/c\n"),
+        ("K=\nL=1\n", "K=op://a/b/c\nL=1\n"),
+        ("\n\n  export  K = v\n# K=v\n", "\n\n  export  K = op://a/b/c\n# K=v\n"),
+        ("'K'=v\n", "'K'=op://a/b/c\n"),
+        ("KK=v\nK=v\nK_=v\n", "KK=v\nK=op://a/b/c\nK_=v\n"),
+        ("bad line\nK=v\n=oops\n", "bad line\nK=op://a/b/c\n=oops\n"),
+        ("L=é # ü\nK=v\n", "L=é # ü\nK=op://a/b/c\n"),
+    ],
+)
+def test_only_the_value_changes(before: str, after: str) -> None:
+    new = env_store.replace_store_values(before.encode(), {"K": "op://a/b/c"})
+    assert new == after.encode()
+
+
+def test_a_reference_with_spaces_is_quoted() -> None:
+    new = env_store.replace_store_values(b"K=v # c\n", {"K": "op://My Vault/i/f"})
+    assert new == b'K="op://My Vault/i/f" # c\n'
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b"", "absent_from_store"),
+        (b"K\n", "absent_from_store"),
+        (b"K=1\nK=2\n", "duplicate_in_store"),
+        (b"K=1\nK\n", "absent_from_store"),
+    ],
+)
+def test_the_rewrite_refuses(data: bytes, reason: str) -> None:
+    with pytest.raises(env_store.StoreRewriteError) as refused:
+        env_store.replace_store_values(data, {"K": "op://a/b/c"})
+    assert refused.value.reason == reason
+
+
+# --- the command line, against a real (fake) gateway over HTTP ------------------------
+
+
+@pytest.fixture
+def gateway(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
+    state: dict[str, Any] = {"payload": _health(), "paths": [], "headers": []}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            state["paths"].append(self.path)
+            state["headers"].append(dict(self.headers))
+            body = json.dumps(state["payload"]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv(
+        "PMCP_GATEWAY_URL", f"http://127.0.0.1:{server.server_address[1]}/mcp"
+    )
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(30)
+
+
+def _cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
+    monkeypatch.setattr(sys, "argv", ["pmcp", *argv])
+    try:
+        asyncio.run(cli.async_main(cli.parse_args()))
+    except SystemExit as exited:
+        return int(exited.code or 0)
+    return 0
+
+
+def test_the_command_end_to_end(
+    host: Host,  # noqa: F811
+    gateway: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host.write_token()
+    host.store.write_bytes(STORE.encode())
+    host.op.table({REF: {"stdout": PLAIN}, REF2: {"stdout": PLAIN2}})
+    _start(host)
+    argv = ["secrets", "migrate-op", "--map", MAPS[0], "--map", MAPS[1]]
+    gateway["payload"] = _health(capable=False)
+    assert _cli(monkeypatch, *argv, "--backup") == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["reason"] == "gateway_not_capable"
+    assert host.store.read_bytes() == STORE.encode()
+    gateway["payload"] = _health()
+    assert _cli(monkeypatch, *argv, "--check") == 0
+    capsys.readouterr()
+    assert host.store.read_bytes() == STORE.encode()
+    assert _cli(monkeypatch, *argv, "--backup") == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["written"] is True
+    _value_free(captured.out + captured.err)
+    assert host.store.read_bytes() == MIGRATED.encode()
+    assert set(gateway["paths"]) == {"/health"}
+    assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+# --- doctor -------------------------------------------------------------------------
+
+
+def _text(checks: list[tuple[str, str, str]]) -> str:
+    return "\n".join(f"{c} {level} {message}" for c, level, message in checks)
+
+
+def test_doctor_lists_source_and_class_per_server(ready: Host) -> None:
+    text = _text(collect_credential_sources(ready.root))
+    assert f"server 'brightdata': {NAMESPACED} from user store: a plain value." in text
+    ready.store.write_text(f"{NAMESPACED}={REF2}\n")
+    text = _text(collect_credential_sources(ready.root))
+    assert "from user store: an op:// reference (id-based)." in text
+    ready.store.write_text(f"{NAMESPACED}={REF}\n")
+    text = _text(collect_credential_sources(ready.root))
+    assert "name-based" in text
+    ready.store.write_text(f"{NAMESPACED}=op://v/i\n")
+    text = _text(collect_credential_sources(ready.root))
+    assert "reference_unsupported" in text
+    ready.store.write_bytes(b"A=\xff\n")
+    assert "unavailable (store_unreadable)" in _text(
+        collect_credential_sources(ready.root)
+    )
+    _value_free(text)
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (None, "no secret_refs report"),
+        ({"gateway_diagnostics": []}, "no secret_refs report"),
+        (
+            _health(token_source="credstore"),
+            "reports secret_refs (token usable, source credstore)",
+        ),
+        (
+            _health(capable=False, token_state="token_invalid", token_source=None),
+            "does not report secret_refs",
+        ),
+        (_health(store_names_from_environment=2), "2 user-store name(s)"),
+        (_health(token_state="\x1b[31mhostile", token_source=["x"]), "token unknown"),
+    ],
+)
+def test_doctor_reports_the_gateways_capability_by_enum_only(
+    payload: Any, expected: str
+) -> None:
+    text = _text(collect_gateway_secret_refs(payload))
+    assert expected in text
+    assert "hostile" not in text
+
+
+def test_doctor_resolve_is_typed_value_free_and_capped(ready: Host) -> None:
+    ready.store.write_text(
+        f"{NAMESPACED}={REF}\nEXA_API_KEY={REF2}\nBRAVE_API_KEY={REF}\n"
+        "TAVILY_API_KEY=op://v/i/third\nFIRECRAWL_API_KEY=op://v/i/fourth\n"
+    )
+    ready.op.table(
+        {
+            REF: {"stdout": PLAIN, "sleep": 0.2},
+            REF2: {"exit": 1, "stderr": "not found"},
+            "*": {"stdout": PLAIN2, "sleep": 0.2},
+        }
+    )
+    checks = _run(collect_resolution_diagnostics(ready.root))
+    text = _text(checks)
+    assert "ok server 'brightdata': API_TOKEN: reference" in text
+    assert "credential_unavailable: not_found" in text
+    _value_free(text)
+    calls = ready.op.calls()
+    # Each distinct reference once, never more than two at a time.
+    assert len(calls) == len({call["argv"][-1] for call in calls})
+    for call in calls:
+        overlapping = [
+            c for c in calls if c["start"] <= call["start"] and c["end"] > call["start"]
+        ]
+        assert len(overlapping) <= secret_refs.MAX_CONCURRENT_OP
+
+
+def test_doctor_resolve_without_a_token_calls_no_op(ready: Host) -> None:
+    ready.store.write_text(f"{NAMESPACED}={REF}\n")
+    (ready.home / ".config" / "credstore" / secret_refs.TOKEN_FILE_NAME).unlink()
+    text = _text(_run(collect_resolution_diagnostics(ready.root)))
+    assert "op_not_configured" in text and ready.op.calls() == []
+
+
+def test_doctor_resolve_never_looks_up_a_refused_reference(ready: Host) -> None:
+    ready.store.unlink()
+    (ready.root / ".env.pmcp").write_text(f"EXA_API_KEY={REF}\n")
+    env_store.reset_startup_load()
+    _start(ready)
+    text = _text(_run(collect_resolution_diagnostics(ready.root)))
+    assert "No op:// reference" in text and ready.op.calls() == []
+
+
+def test_doctor_resolves_an_opted_in_own_env(ready: Host) -> None:
+    ready.store.unlink()
+    entry = {"command": "true", "env": {"MY_KEY": REF}}
+    (ready.home / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "opted": {**entry, "resolve_secret_refs": True},
+                    "verbatim": {**entry, "env": {"MY_KEY": REF2}},
+                }
+            }
+        )
+    )
+    text = _text(_run(collect_resolution_diagnostics(ready.root)))
+    assert "opted: MY_KEY" in text and "verbatim" not in text
+    assert [call["argv"][-1] for call in ready.op.calls()] == [REF]
+
+
+def _doctor(h: Host, monkeypatch: pytest.MonkeyPatch, **extra: Any) -> None:
+    async def probe(_timeout: float) -> tuple[bool, str, int]:
+        return True, "reachable", 200
+
+    async def health(_timeout: float = 5.0) -> dict[str, Any]:
+        return _health(token_source="credstore")
+
+    monkeypatch.setattr(cli, "_probe_http_health", probe)
+    monkeypatch.setattr(cli, "fetch_gateway_health", health)
+    monkeypatch.setattr(cli, "_is_pmcp_system_service_active", lambda: False)
+    try:
+        _run(
+            cli.run_doctor(
+                argparse.Namespace(
+                    command="doctor",
+                    project=h.root,
+                    timeout=3.0,
+                    log_level="warn",
+                    config=None,
+                    **extra,
+                )
+            )
+        )
+    except SystemExit:
+        pass
+
+
+def test_plain_doctor_makes_no_op_call_and_resolve_does(
+    ready: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ready.store.write_text(f"{NAMESPACED}={REF}\n")
+    spawned: list[object] = []
+    real = secret_refs.run_op_read
+
+    async def spy(*args: Any) -> str:
+        spawned.append(args)
+        return await real(*args)
+
+    monkeypatch.setattr(secret_refs, "run_op_read", spy)
+    _doctor(ready, monkeypatch)
+    text = capsys.readouterr().out
+    assert spawned == [] and ready.op.calls() == []
+    assert "[OK] resolve" not in text
+    assert "Gateway: reports secret_refs" in text and "credential-source" in text
+    _doctor(ready, monkeypatch, resolve=True)
+    text = capsys.readouterr().out
+    assert len(ready.op.calls()) == 1
+    assert re.search(
+        r"\[OK\] resolve: server 'brightdata': API_TOKEN: reference \w+ resolved", text
+    )
+    _value_free(text)
+
+
+def test_doctor_reports_refused_remote_references(ready: Host) -> None:
+    ready.store.write_text(f"EXA_API_KEY={REF}\n")
+    config = {
+        "mcpServers": {
+            "lookup": {
+                "type": "http",
+                "url": "https://example.invalid/mcp",
+                "headers": {"Authorization": "Bearer ${EXA_API_KEY}"},
+            },
+            "literal": {
+                "type": "http",
+                "url": "https://example.invalid/mcp",
+                "headers": {"Authorization": f"Bearer {REF}"},
+            },
+        }
+    }
+    text = _text(collect_remote_header_diagnostics(config, ready.root))
+    assert "lookup: header 'Authorization' uses EXA_API_KEY, which is refused" in text
+    assert "literal: header 'Authorization' holds an op:// reference" in text
+    assert "missing_auth" not in text
+    _value_free(text)
+
+
+def test_doctor_notes_an_own_env_value_that_could_not_opt_in(ready: Host) -> None:
+    (ready.home / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "srv": {
+                        "command": "true",
+                        "env": {"A": "op://v/i", "B": REF},
+                    }
+                }
+            }
+        )
+    )
+    checks = [m for _c, _l, m in collect_credential_diagnostics(ready.root)]
+    (bad,) = [m for m in checks if "env A is" in m]
+    (good,) = [m for m in checks if "env B is" in m]
+    assert "reference_unsupported" in bad and "reference_unsupported" not in good

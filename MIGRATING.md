@@ -1563,6 +1563,17 @@ you write one:
   environment and are refused, and `/health` does not report `secret_refs`.
   Stop loading `pmcp.env` into the gateway's environment before writing
   references; `pmcp secrets set` refuses until then.
+- `pmcp secrets migrate-op` replaces values you already store with references,
+  all or none, after comparing each one with its current value: run it with
+  `--check` first, then with `--backup` (see the README). It refuses until the
+  running gateway reports `secret_refs`.
+- Every pmcp command that writes the user store now holds a lock on
+  `pmcp.env.lock` beside it, also when you use no references. A directory that
+  pmcp cannot create that file in (a read-only `~/.config/pmcp` whose `pmcp.env`
+  links elsewhere) makes `pmcp secrets set` and `pmcp secrets sync` to the user
+  store, and a user-scope `gateway.auth_connect`, refuse; they also refuse
+  (`store_locked`) when another pmcp process holds the lock for 10 seconds. The
+  project store and Windows are unchanged.
 
 ### Bright Data's key is checked with the provider
 
