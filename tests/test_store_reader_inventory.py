@@ -79,6 +79,14 @@ ENTRY_POINT_INTERNALS = frozenset(
         # The live read of the user store for a credential lookup
         # (Consiliency/pmcp#487): the strict counterpart of _read_user_text.
         ("pmcp.env_store", "_read_user_store_live"),
+        # The byte-level read and parse `pmcp secrets migrate-op` rewrites
+        # from (Consiliency/pmcp#487 plan 3.10): the user store only, behind
+        # _read_user_store_live's own judgement.
+        ("pmcp.env_store", "user_store_snapshot"),
+        ("pmcp.env_store", "store_entries"),
+        # The NAMES the operator's own ~/.env sets, for migrate-op's shadow
+        # refusal: the file load_discovered_dotenv loads, behind its judgement.
+        ("pmcp.env_store", "home_dotenv_names"),
     }
 )
 

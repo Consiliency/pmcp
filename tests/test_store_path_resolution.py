@@ -241,6 +241,31 @@ def _drive_write_env_file(home: Path, project: Path) -> Path:
     return unrelated
 
 
+def _drive_rewrite_user_store(home: Path, project: Path) -> Path:
+    from unittest.mock import MagicMock
+
+    from pmcp.env_store import UserStoreSnapshot, rewrite_user_store
+    from pmcp.store_lock import StoreLock, store_write_lock
+
+    store = _user_store(home)
+    unrelated = _plant(store)
+    # The lock refuses the target itself, and creates nothing.
+    with pytest.raises(OSError), store_write_lock(store):
+        pass
+    assert sorted(p.name for p in store.parent.iterdir()) == [
+        "pmcp.env",
+        "unrelated.x",
+    ]
+    # And so does the write, whatever lock it is handed.
+    with pytest.raises(OSError):
+        rewrite_user_store(
+            UserStoreSnapshot(store, (), b"A=1\n"),
+            b"A=2\n",
+            held=MagicMock(spec=StoreLock),
+        )
+    return unrelated
+
+
 def _drive_secrets_sync(home: Path, project: Path) -> Path:
     from pmcp.cli_commands.secrets import run_secrets_sync
 
@@ -319,6 +344,7 @@ def _drive_setup(home: Path, project: Path) -> Path:
 DRIVERS: dict[tuple[str, str], Callable[[Path, Path], Path]] = {
     ("env_store.py", "write_env_file"): _drive_write_env_file,
     ("env_store.py", "set_env_value"): _drive_set_env_value,
+    ("env_store.py", "rewrite_user_store"): _drive_rewrite_user_store,
     ("cli_commands/secrets.py", "run_secrets_sync"): _drive_secrets_sync,
     ("trust_store.py", "_write_store"): _drive_trust_store,
     ("package_approvals.py", "_write_store"): _drive_package_approvals,

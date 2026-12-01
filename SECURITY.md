@@ -110,6 +110,16 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   refused, not resolved. An agent-registered (discovered) server never
   receives a resolved reference, whatever store holds it; it receives plain
   values exactly as before, under the same gateway policy as today.
+  `pmcp secrets migrate-op` and `pmcp secrets set NAME op://...` ask the gateway
+  URL's `/health` whether the gateway resolves references, and do not
+  authenticate the answer: another process on that port can answer it
+  (Consiliency/pmcp#501). A wrong answer can make a name unusable until it is
+  restored; it does not disclose a value. While HTTP auth is off, `/health` also
+  lists the variable names (never values) remote servers use in headers. `migrate-op --backup` leaves a 0600
+  copy of the plain values for you to delete. The user store's writer lock
+  excludes pmcp's own writers only: an editor or another program that does not
+  take it is not covered, and a process of the same user can hold it (writers
+  then refuse with `store_locked`).
 
 - **Provider credential checks** (Consiliency/pmcp#487): for a server whose
   shipped manifest entry declares an `auth_check` (Bright Data), pmcp sends the

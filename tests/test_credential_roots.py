@@ -394,6 +394,15 @@ def _consumers(
             for _check, _status, message in collect_credential_diagnostics(p)
         )
 
+    def doctor_sources(p: Path | None) -> object:
+        from pmcp.cli_commands.doctor import collect_credential_sources
+
+        (roots["b"] / ".env.pmcp").write_text("BRAVE_API_KEY=op://v/item/field\n")
+        return any(
+            "BRAVE_API_KEY from project files: an op:// reference" in message
+            for _check, _status, message in collect_credential_sources(p)
+        )
+
     return {
         "install child": install_child,
         "provision gate": provision_gate,
@@ -409,6 +418,7 @@ def _consumers(
         "tenant headers": tenant_headers,
         "credential_lookup": lookup,
         "doctor credentials": doctor_credentials,
+        "doctor sources": doctor_sources,
     }
 
 
@@ -428,6 +438,7 @@ B_ANSWERS: dict[str, object] = {
     "tenant headers": "tenant-from-b",
     "credential_lookup": "from-b",
     "doctor credentials": True,
+    "doctor sources": True,
 }
 
 #: Consumers whose project is the one their caller names, never an implicit
@@ -535,6 +546,7 @@ GRID_COVERAGE = {
     "pmcp.tools.handlers:GatewayTools._check_any_api_key_available": "lifecycle connect",
     "pmcp.env_store:credential_unavailable_reason": "lifecycle connect",
     "pmcp.cli_commands.doctor:collect_credential_diagnostics": "doctor credentials",
+    "pmcp.cli_commands.doctor:collect_credential_sources": "doctor sources",
     "pmcp.server:GatewayServer.initialize": "gateway availability",
     "pmcp.cli:run_init": "init",
     "pmcp.cli_commands.secrets:run_secrets_check": "secrets check",
@@ -1361,6 +1373,9 @@ def _subcommands_taking_project() -> list[tuple[list[str], list[str]]]:
                 and not isinstance(a, ap._SubParsersAction)
                 and a.nargs not in ("?", "*")
             ]
+            for group in p._mutually_exclusive_groups:
+                if group.required:
+                    filler.append(group._group_actions[0].option_strings[0])
             found.append((path, filler))
         for action in p._actions:
             if isinstance(action, ap._SubParsersAction):

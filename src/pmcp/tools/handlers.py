@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from dataclasses import dataclass
 import logging
@@ -14,7 +15,14 @@ import platform
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+)
 from contextvars import ContextVar
 from typing import Any, Literal, TypeVar, cast, NamedTuple
 
@@ -48,6 +56,7 @@ from pmcp.config.loader import (
     StartupObservationSnapshot,
     StartupSkipReason,
     build_startup_observation_snapshot,
+    config_sources_usable,
     get_startup_policy,
     is_legacy_manifest_auto_start_enabled,
     load_config_sources,
@@ -65,6 +74,7 @@ from pmcp.home_identity import home_path
 from pmcp.env_store import (
     CredentialUnavailableError,
     bind_project_root,
+    check_store_write,
     child_process_env,
     credential_unavailable_reason,
     credential_value,
@@ -77,6 +87,7 @@ from pmcp.env_store import (
     scope_store_name,
     set_env_value,
     store_refusal,
+    validate_env_entry,
 )
 from pmcp.feedback_egress import (
     FeedbackProgress,
@@ -85,6 +96,7 @@ from pmcp.feedback_egress import (
     evaluate_feedback_egress,
     submit_feedback_issue,
 )
+from pmcp.store_lock import StoreLock, store_write_lock_async
 from pmcp.validation import (
     discovered_env_var_allowed,
     discovered_env_var_refusal_reason,
@@ -147,6 +159,7 @@ from pmcp.provision_gate import (
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
     build_remote_header_env_lookup,
+    collect_remote_header_env_vars,
     resolve_remote_headers,
 )
 from pmcp.types import (
@@ -1492,7 +1505,7 @@ class GatewayTools:
         scoped_advisor = self._policy_manager.scoped_advisor_active is True
         query = parsed.query.strip() if parsed.query else ""
         if query and not scoped_advisor:
-            manifest = _manifest_for(self._project_root)
+            manifest = self._read_manifest()
             detected_clis, detected_cli_infos = await self._resolve_cli_availability(
                 manifest
             )
@@ -1600,7 +1613,7 @@ class GatewayTools:
         if parsed.include_offline and parsed.query and not scoped_advisor:
             manifest_candidates = self._manifest_candidates_for_query(
                 parsed.query,
-                manifest=_manifest_for(self._project_root),
+                manifest=self._read_manifest(),
                 configured_servers=self._load_configured_servers(),
                 exclude_servers=represented_servers,
                 limit=min(5, parsed.limit),
@@ -2190,10 +2203,8 @@ class GatewayTools:
         active_tasks_cancelled = 0
 
         try:
-            configs = load_configs(
-                project_root=self._project_root,
-                custom_config_path=self._custom_config_path,
-            )
+            self.begin_config_generation()
+            configs = self._read_configs()
 
             # Filter out the gateway itself to prevent recursive connection
             # Uses command-based detection, not just name matching
@@ -2201,7 +2212,7 @@ class GatewayTools:
 
             manifest_servers = {}
             try:
-                manifest = _manifest_for(self._project_root)
+                manifest = self._read_manifest()
                 manifest_servers = manifest.servers
             except Exception as e:
                 # Class only: an error's text can quote overlay input
@@ -2746,11 +2757,8 @@ class GatewayTools:
 
     async def config_status(self) -> ConfigStatusOutput:
         """gateway.config_status - Read-only effective config administration."""
-        configured = load_configs(
-            project_root=self._project_root,
-            custom_config_path=self._custom_config_path,
-        )
-        manifest = _manifest_for(self._project_root).servers
+        configured = self._read_configs()
+        manifest = self._read_manifest().servers
         provisioned = self._load_provisioned_registry()
         discovered = self._discovered_server_configs
         enabled = load_enabled_auto_start(
@@ -2856,11 +2864,8 @@ class GatewayTools:
 
     async def get_startup_policy(self) -> StartupPolicyOutput:
         """gateway.get_startup_policy - Read persisted startup policy."""
-        configured = load_configs(
-            project_root=self._project_root,
-            custom_config_path=self._custom_config_path,
-        )
-        manifest = _manifest_for(self._project_root).servers
+        configured = self._read_configs()
+        manifest = self._read_manifest().servers
         known_names = {config.name for config in configured} | set(manifest)
         return get_startup_policy(
             project_root=self._project_root,
@@ -3235,7 +3240,7 @@ class GatewayTools:
         correct after a credential is migrated to the namespaced key.
         """
         options: list[str] = []
-        manifest_server = _manifest_for(self._project_root).get_server(server_name)
+        manifest_server = self._read_manifest().get_server(server_name)
         for key in credential_lookup_keys(manifest_server):
             if key not in options:
                 options.append(key)
@@ -3271,7 +3276,7 @@ class GatewayTools:
         found nothing, so a caller reports ``credential_unavailable`` and never
         collapses it into ``missing_auth`` (Consiliency/pmcp#489 round 1).
         """
-        manifest_server = _manifest_for(self._project_root).get_server(server_name)
+        manifest_server = self._read_manifest().get_server(server_name)
         if not manifest_server or not manifest_server.env_var:
             return None
 
@@ -3322,6 +3327,124 @@ class GatewayTools:
 
         return (manifest_server, auth_env_options, None)
 
+    #: The variables remote headers use, of every load of this config
+    #: generation, and which loads failed (:meth:`remote_header_names`).
+    #: Rebound, never mutated.
+    _header_names: frozenset[str] = frozenset()
+    _header_names_failed: frozenset[str] = frozenset()
+
+    def begin_config_generation(self) -> None:
+        """A startup or ``gateway.refresh`` load begins: what its remote
+        servers use in headers is collected anew (:meth:`remote_header_names`).
+
+        A config source that cannot be read in full makes the answer unknown
+        until the next generation.
+        """
+        self._header_names = frozenset()
+        failed, self._header_names_failed = self._header_names_failed, frozenset()
+        if not config_sources_usable(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
+        ):
+            self._header_names_failed = failed  # its warning was given
+            self.note_load_failed("config")
+
+    def note_load_failed(self, what: Literal["config", "manifest"]) -> None:
+        """A load failed: the names are unknown. One warning per failure."""
+        if what not in self._header_names_failed:
+            self._header_names_failed |= {what}
+            logger.warning(
+                f"A server {what} could not be loaded in full: the names remote "
+                "servers use in headers are not reported, so `pmcp secrets "
+                "migrate-op` refuses until a load succeeds"
+            )
+
+    def _note_headers(
+        self, what: Literal["config", "manifest"], entries: Callable[[], Iterable[Any]]
+    ) -> bool:
+        """Add the names the entries' headers use. An entry that cannot be
+        judged makes the names unknown; it never breaks the caller's load."""
+        try:
+            found = {
+                name
+                for entry in entries()
+                for name in collect_remote_header_env_vars(
+                    getattr(entry, "headers", None)
+                )
+            }
+        except Exception:  # noqa: BLE001 - unknown, never incomplete
+            self.note_load_failed(what)
+            return False
+        self._header_names = self._header_names.union(found)
+        return True
+
+    def note_configs(self, configs: Iterable[ResolvedServerConfig]) -> None:
+        """Every configured entry a load found, also one its policy skips."""
+        self._note_headers("config", lambda: [config.config for config in configs])
+
+    def note_manifest(self, manifest: Manifest) -> None:
+        """Every manifest entry a load found: any of them can be published."""
+        noted = self._note_headers("manifest", lambda: manifest.servers.values())
+        if not noted or getattr(manifest, "incomplete", False) is True:
+            self.note_load_failed("manifest")
+        else:
+            self._header_names_failed -= {"manifest"}
+
+    def _read_manifest(self) -> Manifest:
+        """THE manifest read of these tools: whatever it finds can be published
+        (provision, connect, restart, install), so it is noted first."""
+        try:
+            manifest = _manifest_for(self._project_root)
+        except Exception:
+            self.note_load_failed("manifest")
+            raise
+        self.note_manifest(manifest)
+        return manifest
+
+    def _read_configs(self) -> list[ResolvedServerConfig]:
+        """THE config read of these tools; see :meth:`_read_manifest`."""
+        try:
+            configs = load_configs(
+                project_root=self._project_root,
+                custom_config_path=self._custom_config_path,
+            )
+        except Exception:
+            self.note_load_failed("config")
+            raise
+        self.note_configs(configs)
+        return configs
+
+    def remote_header_names(self) -> list[str] | None:
+        """The variables remote servers' headers use: names, never values.
+
+        For the ``secret_refs`` report (Consiliency/pmcp#487 plan 3.2.7): a
+        reference under such a name would be refused in the header. ``None``
+        when a load failed, so the list would be incomplete.
+
+        One set that only grows within a config generation -- filled by every
+        config and manifest read, before anything of it is published -- plus
+        the manager's live configs (running, lazy, published) and the
+        registered servers. A server removed from its config stays listed
+        while the manager holds its config: until the gateway restarts.
+        """
+        if self._header_names_failed:
+            return None
+        names = set(self._header_names)
+        for live in (
+            self._client_manager.published_configs(),
+            self._client_manager.lazy_configs(),
+            self._client_manager.get_connected_configs(),
+        ):
+            for config in live.values():
+                names.update(
+                    collect_remote_header_env_vars(
+                        getattr(config.config, "headers", None)
+                    )
+                )
+        for server in self._discovered_server_configs.values():
+            names.update(collect_remote_header_env_vars(server.headers))
+        return sorted(names)
+
     def _auth_connect_reference_refusal(
         self, scope: str, key: str, value: str
     ) -> str | None:
@@ -3357,9 +3480,24 @@ class GatewayTools:
             )
         return None
 
-    def _write_secret(self, scope: str, key: str, value: str) -> Path:
-        """Persist a secret in PMCP env storage."""
-        return set_env_value(scope, key, value, self._project_root)
+    def _write_secret(
+        self, scope: str, key: str, value: str, held: StoreLock | None = None
+    ) -> Path:
+        """Persist a secret in PMCP env storage (``held``: the writer lock)."""
+        return set_env_value(scope, key, value, self._project_root, held=held)
+
+    @contextlib.asynccontextmanager
+    async def _auth_connect_lock(self, scope: str) -> AsyncIterator[StoreLock | None]:
+        """The user store's writer lock, waited for without blocking the loop.
+
+        ``None`` for the project store (``env_store.scope_write_lock``).
+        """
+        if scope != "user":
+            yield None
+            return
+        path = resolve_scope_path("user")
+        async with store_write_lock_async(path) as lock:
+            yield lock
 
     def _normalize_token(self, value: str) -> str:
         """Normalize user query tokens for matching/discovery."""
@@ -3486,10 +3624,7 @@ class GatewayTools:
 
     def _load_configured_servers(self) -> dict[str, ResolvedServerConfig]:
         """Load user/project-configured servers that are allowed by policy."""
-        configs = load_configs(
-            project_root=self._project_root,
-            custom_config_path=self._custom_config_path,
-        )
+        configs = self._read_configs()
         configs = filter_self_references(configs)
 
         configured: dict[str, ResolvedServerConfig] = {}
@@ -3500,11 +3635,9 @@ class GatewayTools:
 
     def _load_all_configured_servers(self) -> dict[str, ResolvedServerConfig]:
         """Load user/project-configured servers before policy filtering."""
-        configs = load_configs(
-            project_root=self._project_root,
-            custom_config_path=self._custom_config_path,
-        )
-        return {config.name: config for config in filter_self_references(configs)}
+        configs = self._read_configs()
+        configs = filter_self_references(configs)
+        return {config.name: config for config in configs}
 
     def _status_value(self, server_name: str) -> str:
         """Return a public status string for a server, or unknown."""
@@ -3763,7 +3896,7 @@ class GatewayTools:
                 )
             return (configured, None, "configured")
 
-        manifest = _manifest_for(self._project_root)
+        manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
         # As in `provision`: the gate's source is which lookup matched.
         source: ProvisionSource = "manifest"
@@ -4107,7 +4240,7 @@ class GatewayTools:
 
     def _get_server_config_for_update(self, server_name: str) -> ServerConfig | None:
         """Resolve server config from manifest or discovered candidates."""
-        manifest = _manifest_for(self._project_root)
+        manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
         if server_config:
             return server_config
@@ -4356,7 +4489,7 @@ class GatewayTools:
         self._record_feedback_event("capability_request", {"query": parsed.query})
 
         # Load manifest
-        manifest = _manifest_for(self._project_root)
+        manifest = self._read_manifest()
         configured_servers = self._load_configured_servers()
 
         merged_manifest = self._build_manifest_with_config_servers(
@@ -4911,7 +5044,7 @@ class GatewayTools:
             )
 
         # Load manifest
-        manifest = _manifest_for(self._project_root)
+        manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
         # The gate's `source` is WHICH LOOKUP found the config -- never a field
         # on it, since a discovered config is composed from agent input.
@@ -5370,7 +5503,7 @@ class GatewayTools:
                 auth_state="missing_auth",
             )
 
-        manifest = _manifest_for(self._project_root)
+        manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
         # Resolve the server's declared credential variable from both the
         # manifest and the discovered-server registry: discovered servers
@@ -5531,7 +5664,29 @@ class GatewayTools:
             )
 
         try:
-            path = self._write_secret(parsed.scope, env_var, parsed.credential)
+            # The user store's writer lock (Consiliency/pmcp#487 plan 3.10);
+            # nothing inside it awaits. The stored entry is judged again
+            # under it: `pmcp secrets set` or `migrate-op` may have written a
+            # reference there since the check above, and one is never
+            # overwritten. The environment write below is in the same step.
+            # Judged first, so a refused write creates no lock file.
+            validate_env_entry(env_var, parsed.credential)
+            check_store_write(
+                parsed.scope,
+                resolve_scope_path(parsed.scope, self._project_root),
+                {env_var: parsed.credential},
+            )
+            async with self._auth_connect_lock(parsed.scope) as lock:
+                reference_refusal = self._auth_connect_reference_refusal(
+                    parsed.scope, env_var, parsed.credential
+                )
+                if reference_refusal is None:
+                    path = self._write_secret(
+                        parsed.scope, env_var, parsed.credential, lock
+                    )
+                    shadowed = not publish_auth_connect_value(
+                        parsed.scope, env_var, parsed.credential
+                    )
         except (ValueError, OSError) as exc:
             # OSError: the store write failed or was refused -- a project
             # `.env.pmcp` that is a symlink leaving the project (pmcp.atomic_write),
@@ -5565,17 +5720,33 @@ class GatewayTools:
                 # Not echoed: the caller's rejected value (rev 12).
                 env_var=None,
             )
-        shadowed = not publish_auth_connect_value(
-            parsed.scope, env_var, parsed.credential
-        )
+        if reference_refusal is not None:
+            self._audit(
+                method="gateway.auth_connect",
+                action="auth_connect",
+                outcome="refused",
+                started_at=audit_started_at,
+                server_name=server_name,
+                auth_state="missing_auth",
+                auth_event="policy_denied",
+                error=reference_refusal,
+            )
+            return AuthConnectOutput(
+                ok=False,
+                server=server_name,
+                message=reference_refusal,
+                auth_state="missing_auth",
+                env_var=env_var,
+            )
         # Recorded in the SAME statement group as the write, with no await between:
         # no other task may observe the environment write without the record. Store
         # membership is not durable evidence: the entry can vanish while the variable
         # it planted stays here. NOT by the route this comment used to name -- a later
         # `auth_connect` whose read-modify-write silently drops the key is not
         # reproducible, because every unreadable-store shape raises rather than
-        # rewriting. By these instead: a concurrent writer in another process loses an
-        # update; an operator deletes the store; or a previous process wrote the key
+        # rewriting. By these instead: a writer that does not take the store's writer
+        # lock (an editor; a project-scope write in another process) loses an update;
+        # an operator deletes the store; or a previous process wrote the key
         # and this one never saw it. (`write_env_file`'s old truncate-then-write route
         # is closed -- it is now atomic, Consiliency/pmcp#248.) See
         # `env_store.record_pmcp_introduced_keys` (Consiliency/pmcp#230).
@@ -6758,7 +6929,7 @@ class GatewayTools:
             evidence = None
         try:
             # Build config from manifest
-            manifest = _manifest_for(self._project_root)
+            manifest = self._read_manifest()
             server_config = manifest.get_server(job_server_name)
             if not server_config:
                 raise ValueError(f"Server '{job_server_name}' not found in manifest")
@@ -6974,7 +7145,7 @@ class GatewayTools:
         else:
             platform = detect_platform()
 
-        manifest = _manifest_for(self._project_root)
+        manifest = self._read_manifest()
 
         # Use provided or probe CLIs
         if parsed.detected_clis:

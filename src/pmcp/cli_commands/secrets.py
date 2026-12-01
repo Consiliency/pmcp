@@ -10,6 +10,7 @@ from typing import Any
 from pmcp.config.loader import load_configs
 from pmcp.env_store import (
     CredentialUnavailableError,
+    check_store_write,
     copyable_from_repository,
     resolve_project_root,
     credential_lookup,
@@ -18,8 +19,10 @@ from pmcp.env_store import (
     resolve_scope_path,
     scope_confinement,
     scope_store_name,
+    scope_write_lock,
     store_refusal,
     set_env_value,
+    validate_env_entry,
     validate_env_var_name,
     write_env_file,
 )
@@ -247,7 +250,7 @@ async def _reference_write_refusal(scope: str, key: str, value: str) -> str | No
     through an untrusted source). Value-free.
     """
     from pmcp.env_store import copy_allowed, declared_credential_names
-    from pmcp.secret_refs import SECRET_REFS_CAPABILITY, parse_reference
+    from pmcp.secret_refs import parse_reference
 
     if scope != "user":
         return (
@@ -265,29 +268,53 @@ async def _reference_write_refusal(scope: str, key: str, value: str) -> str | No
         declared = frozenset()
     if not copy_allowed(key, declared):
         return f"{key} is not a credential name a reference may be written under"
-    health = await fetch_gateway_health()
-    diagnostics = (health or {}).get("gateway_diagnostics") or {}
-    capabilities = diagnostics.get("capabilities") or []
-    report = diagnostics.get("secret_refs") or {}
+    refusal = gateway_reference_refusal(await fetch_gateway_health(), key)
+    return None if refusal is None else refusal[1]
+
+
+def gateway_reference_refusal(
+    health: dict[str, Any] | None, key: str
+) -> tuple[str, str] | None:
+    """``(reason, message)``: why the SERVING gateway's report does not let a
+    reference be written under ``key``, or ``None``. The one gate of ``pmcp
+    secrets set NAME op://...`` and ``pmcp secrets migrate-op``. Value-free.
+
+    The limit of the gate (Consiliency/pmcp#501): the report is whatever
+    answers ``/health`` at the gateway URL; pmcp does not authenticate it.
+    """
+    from pmcp.secret_refs import SECRET_REFS_CAPABILITY
+
+    diagnostics = (health or {}).get("gateway_diagnostics")
+    if not isinstance(diagnostics, dict):
+        diagnostics = {}
+    capabilities = diagnostics.get("capabilities")
+    if not isinstance(capabilities, list):
+        capabilities = []
+    report = diagnostics.get("secret_refs")
+    if not isinstance(report, dict):
+        report = {}
     if SECRET_REFS_CAPABILITY not in capabilities or not report.get("capable"):
         return (
+            "gateway_not_capable",
             "the serving gateway does not report the secret_refs capability "
             "(it must run a pmcp that resolves references, have its "
             "service-account token, and not load pmcp.env into its "
-            "environment); nothing was written"
+            "environment); nothing was written",
         )
     shadowed = report.get("shadowed_names")
     from_environment = report.get("store_names_from_environment_names")
     if not isinstance(shadowed, list) or not isinstance(from_environment, list):
         return (
+            "gateway_names_hidden",
             "the serving gateway does not list name origins (its /health hides "
             "them while HTTP auth is on), so it cannot confirm that "
-            f"{key} is not shadowed; nothing was written"
+            f"{key} is not shadowed; nothing was written",
         )
     if key in shadowed or key in from_environment:
         return (
+            "name_shadowed",
             f"the serving gateway answers {key} from its environment or "
-            "~/.env, which outranks the user store; remove it there first"
+            "~/.env, which outranks the user store; remove it there first",
         )
     return None
 
@@ -330,10 +357,13 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
     try:
         # Resolving the project root can itself be refused (`missing/../x`).
         path = resolve_scope_path(args.scope, project)
-        values = read_store_for_update(args.scope, path)
-        existing_value = values.get(args.key)
-        changed = existing_value != args.value
-        path = set_env_value(args.scope, args.key, args.value, project)
+        validate_env_entry(args.key, args.value)
+        check_store_write(args.scope, path, {args.key: args.value})
+        with scope_write_lock(args.scope, path) as lock:
+            values = read_store_for_update(args.scope, path)
+            existing_value = values.get(args.key)
+            changed = existing_value != args.value
+            path = set_env_value(args.scope, args.key, args.value, project, held=lock)
     except (OSError, ValueError) as exc:
         return {
             "ok": False,
@@ -400,19 +430,6 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
             "to_scope": to_scope,
             "error": store_refusal(source_path, exc, verb="read"),
         }
-    try:
-        target_values = read_store_for_update(to_scope, target_path)
-        for key in target_values:
-            validate_env_var_name(key)
-    except (OSError, ValueError) as exc:
-        return {
-            "ok": False,
-            "command": "secrets.sync",
-            "from_scope": from_scope,
-            "to_scope": to_scope,
-            "error": store_refusal(target_path, exc),
-        }
-
     # Secret references and the 1Password control names never move between
     # stores (Consiliency/pmcp#487 plan 3.1, 3.2.5): a reference is written
     # only by `pmcp secrets set --scope user`, behind the gateway's gate.
@@ -426,36 +443,59 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
     for key in reference_refused:
         source_values.pop(key, None)
 
-    # A project store is the repository's; what it may hand to another store --
-    # the user store, which loads into pmcp's environment at every start -- is
-    # decided by the same rule a lookup uses (env_store.copyable_from_repository,
-    # Consiliency/pmcp#372 round 5). Refused names are reported, never copied.
-    refused: list[str] = []
-    if from_scope == "project":
-        source_values, refused = copyable_from_repository(
-            source_values, source_path.name
-        )
-
     added: list[str] = []
     updated: list[str] = []
     skipped: list[str] = []
+    refused: list[str] = []
 
-    for key, value in source_values.items():
-        if key not in target_values:
-            target_values[key] = value
-            added.append(key)
-        elif target_values[key] != value and args.overwrite:
-            target_values[key] = value
-            updated.append(key)
-        else:
-            skipped.append(key)
+    def read_target() -> dict[str, str]:
+        values = read_store_for_update(to_scope, target_path)
+        for key in values:
+            validate_env_var_name(key)
+        return values
+
+    def changes(values: dict[str, str]) -> dict[str, str]:
+        """The entries of the source this sync writes over ``values``."""
+        return {
+            key: value
+            for key, value in source_values.items()
+            if key not in values or (values[key] != value and args.overwrite)
+        }
 
     try:
-        write_env_file(
-            target_path,
-            target_values,
-            confine_to=scope_confinement(to_scope, target_path),
-        )
+        target_values = read_target()
+
+        # A project store is the repository's; what it may hand to another
+        # store -- the user store, which loads into pmcp's environment at every
+        # start -- is decided by the same rule a lookup uses
+        # (env_store.copyable_from_repository, Consiliency/pmcp#372 round 5).
+        # Refused names are reported, never copied.
+        if from_scope == "project":
+            source_values, refused = copyable_from_repository(
+                source_values, source_path.name
+            )
+
+        # The target's read-modify-write holds the user store's writer lock
+        # (Consiliency/pmcp#487 plan 3.10): what another writer stored in
+        # between is never overwritten from an older read.
+        check_store_write(to_scope, target_path, changes(target_values))
+        with scope_write_lock(to_scope, target_path) as lock:
+            target_values = read_target()
+            written = changes(target_values)
+            for key in source_values:
+                if key not in written:
+                    skipped.append(key)
+                elif key in target_values:
+                    updated.append(key)
+                else:
+                    added.append(key)
+            target_values.update(written)
+            write_env_file(
+                target_path,
+                target_values,
+                confine_to=scope_confinement(to_scope, target_path),
+                held=lock,
+            )
     except (OSError, ValueError) as exc:
         return {
             "ok": False,

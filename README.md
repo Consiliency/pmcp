@@ -1726,6 +1726,76 @@ at the next restart of the server, without restarting the gateway.
   into its environment) and does not answer `NAME` from its environment or
   `~/.env`. `gateway.health` and `/health` report the token's state and
   source, never its value.
+- `pmcp doctor` also lists, per server, the layer its credential comes from and
+  what it is (a plain value, an id-based or name-based reference, a refusal),
+  and the serving gateway's `secret_refs` capability and token state. It starts
+  no `op`; `pmcp doctor --resolve` looks up each reference pmcp would resolve,
+  once, at most two at a time, and prints `resolved` or the typed reason.
+
+**Migrating values you already have.** `pmcp secrets migrate-op` replaces plain
+values in the user store with references, all of them or none:
+
+```bash
+# Resolve and compare only; writes nothing
+pmcp secrets migrate-op --check \
+  --map 'BRIGHTDATA_API_TOKEN=op://PMCP Gateway/BrightData/credential'
+
+# The same checks, then a 0600 backup beside the store, then the replacement
+pmcp secrets migrate-op --backup \
+  --map 'BRIGHTDATA_API_TOKEN=op://PMCP Gateway/BrightData/credential'
+```
+
+- Every reference is resolved and compared with the value the store holds now
+  before anything is written. A failed lookup refuses the whole run; so does a
+  mismatch, unless `--accept-mismatch NAME` names it. The JSON output holds
+  names, short reference ids, `match`/`mismatch` and typed reasons, never a value
+  or a reference, and the command exits 1 when it refused.
+- It uses the gate of `pmcp secrets set NAME op://...`, asked first and again
+  immediately before the write: the running HTTP gateway must report
+  `secret_refs`, list its name origins and list the names its remote servers use
+  in headers, within 5 seconds (`gateway_unreachable`), and this command must find
+  the token file. A gateway whose config or manifest overlay could not be loaded
+  lists no such names, and one that dropped a remote server lists its names until
+  it restarts; `migrate-op` refuses in both cases. `/health` lists names
+  only while HTTP auth is off. The gate believes whatever answers `/health` at
+  the gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
+  authenticate that answer (Consiliency/pmcp#501).
+- Refused: a name the gateway answers from its environment or `~/.env`, or that
+  `~/.env` sets now; a name a remote server's headers use, by the gateway's own
+  report and by the configs and manifest this command reads (also pass the
+  `--project` and `pmcp -c FILE` your gateway uses; a config that is missing or
+  cannot be read refuses the run); a name another
+  store entry expands as `${NAME}`; `OP_*` and other names pmcp never loads, and
+  names that are not credentials; an unsupported reference; a name given twice;
+  a name that is not in the store, is there twice, or already holds a reference;
+  project scope; and Windows (`platform_unsupported`). Use `pmcp secrets set` to
+  add a reference for a name the store does not have.
+- Only the replaced values change: comments, order, quoting, line endings and
+  every other line keep their bytes, and the file is replaced atomically at mode
+  0600. The backup, `pmcp.env.backup-<time>-<id>`, is created beside the store,
+  never over an existing file, and holds the plain values: delete it once you
+  have verified the migration. It stays in `~/.config/pmcp` also when `pmcp.env`
+  links elsewhere, so plain values never land in a dotfiles repository; if that
+  directory is read-only, `--backup` refuses (`backup_failed`). After a crash the store is the old or the new
+  one, complete.
+- Afterwards restart the servers that use the names, and the gateway to drop
+  the plain values it loaded at startup.
+
+**Writer lock.** `pmcp secrets set`, `pmcp secrets sync`, `gateway.auth_connect`
+and `pmcp secrets migrate-op` hold one lock while they read and rewrite the user
+store, so none overwrites another's change: `flock` on an empty, private
+`pmcp.env.lock` beside the file that is rewritten. If `~/.config/pmcp/pmcp.env` is a
+link, that is the link's target, so the lock file can appear in a dotfiles
+repository (add it to that repository's ignore file). They wait at most 10 seconds,
+then refuse with `store_locked` and write nothing. Leave the lock file in place. A
+lock file that is a link, has a second name (a hard link), belongs to another user
+(as one created by `sudo pmcp` does) or cannot be opened is refused
+(`store_lock_refused`), and so are a filesystem without `flock`
+(`store_lock_unsupported`) and a `pmcp.env` link that is pointed elsewhere while
+pmcp waits or writes (`store_retargeted`; run the command again). Editors and scripts do
+not take the lock: `migrate-op` refuses (`store_changed`) when the file changed
+while it worked, but do not edit the store during another pmcp write. The
+project `.env.pmcp` is not locked. On Windows there is no lock.
 
 #### Rejected credentials (`credential_rejected`)
 

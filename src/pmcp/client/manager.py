@@ -6113,6 +6113,14 @@ class ClientManager:
         """
         return {name: managed.config for name, managed in self._clients.items()}
 
+    def published_configs(self) -> dict[str, ResolvedServerConfig]:
+        """The config last published for each name (a copy of the mapping)."""
+        return dict(self._published_configs)
+
+    def lazy_configs(self) -> dict[str, ResolvedServerConfig]:
+        """The configs registered for lazy start (a copy of the mapping)."""
+        return dict(self._lazy_configs)
+
     def get_connected_resolved_headers(self, name: str) -> dict[str, str] | None:
         """Return the remote auth headers a connected server was actually
         connected with (placeholders resolved at connect time), or None.

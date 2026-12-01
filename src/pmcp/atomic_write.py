@@ -72,8 +72,13 @@ import errno
 import os
 import secrets
 import stat
+from collections.abc import Callable
 from pathlib import Path, PurePath
 from typing import Any
+
+#: A caller's last check before the rename: ``(directory, name)`` of the file
+#: about to be replaced, the directory a held descriptor or a pathname.
+Precommit = Callable[["int | str", str], None]
 
 #: Same bound the kernel applies to one path resolution (Linux MAXSYMLINKS).
 _MAX_LINK_HOPS = 40
@@ -491,6 +496,7 @@ def atomic_write(
     mode: int = 0o600,
     prefix: str = ".pmcp-",
     suffix: str = ".tmp",
+    precommit: Precommit | None = None,
 ) -> Path:
     """Atomically replace the file at ``path`` (or its link target) with ``data``.
 
@@ -500,7 +506,13 @@ def atomic_write(
     ``confine_label`` names that root in a refusal. The file is created or
     replaced at ``mode``, ``fsync``-ed, renamed over the destination, and the
     directory ``fsync``-ed best effort. Returns the path actually written.
+
+    ``precommit`` runs once the temporary is durable, immediately before the
+    rename, with the directory it lands in; whatever it raises leaves the destination as it was and removes
+    the temporary (a caller's last check that it replaces the file it read).
     """
+    # Passed on only when given: the writers below keep their plain signature.
+    extra: dict[str, Any] = {} if precommit is None else {"precommit": precommit}
     if confine_to is None:
         if _DIR_FD_SUPPORTED:
             try:
@@ -514,7 +526,13 @@ def atomic_write(
             else:
                 try:
                     _write_in_dir(
-                        fd, name, data, mode=mode, prefix=prefix, suffix=suffix
+                        fd,
+                        name,
+                        data,
+                        mode=mode,
+                        prefix=prefix,
+                        suffix=suffix,
+                        **extra,
                     )
                     return Path(_where(fd, name, path))
                 finally:
@@ -529,13 +547,20 @@ def atomic_write(
             mode=mode,
             prefix=prefix,
             suffix=suffix,
+            **extra,
         )
         return Path(target)
     walk = _walk_confined(path, confine_to, confine_label)
     try:
         if isinstance(walk.at, int):
             _write_in_dir(
-                walk.at, walk.name, data, mode=mode, prefix=prefix, suffix=suffix
+                walk.at,
+                walk.name,
+                data,
+                mode=mode,
+                prefix=prefix,
+                suffix=suffix,
+                **extra,
             )
         else:
             _write_by_path(
@@ -544,6 +569,7 @@ def atomic_write(
                 mode=mode,
                 prefix=prefix,
                 suffix=suffix,
+                **extra,
             )
     finally:
         walk.close()
@@ -610,7 +636,13 @@ _DIR_FD_SUPPORTED = (
 
 
 def _write_by_path(
-    target: str, data: bytes, *, mode: int, prefix: str, suffix: str
+    target: str,
+    data: bytes,
+    *,
+    mode: int,
+    prefix: str,
+    suffix: str,
+    precommit: Precommit | None = None,
 ) -> None:
     """The confined write where ``dir_fd`` is unavailable: by name, unnormalised.
 
@@ -624,11 +656,19 @@ def _write_by_path(
         mode=mode,
         prefix=prefix,
         suffix=suffix,
+        precommit=precommit,
     )
 
 
 def _write_by_name(
-    parent: str, name: str, data: bytes, *, mode: int, prefix: str, suffix: str
+    parent: str,
+    name: str,
+    data: bytes,
+    *,
+    mode: int,
+    prefix: str,
+    suffix: str,
+    precommit: Precommit | None = None,
 ) -> None:
     """The no-``dir_fd`` form of :func:`_write_in_dir`: plain joins, never normalised."""
     tmp = os.path.join(parent, f"{prefix}{secrets.token_hex(8)}{suffix}")
@@ -650,6 +690,8 @@ def _write_by_name(
                 f"refusing to write {name}: its temporary file changed "
                 "before it could be committed"
             )
+        if precommit is not None:
+            precommit(parent, name)
         os.replace(tmp, os.path.join(parent, name))
         committed = True
     finally:
@@ -664,7 +706,14 @@ def _write_by_name(
 
 
 def _write_in_dir(
-    dir_fd: int, name: str, data: bytes, *, mode: int, prefix: str, suffix: str
+    dir_fd: int,
+    name: str,
+    data: bytes,
+    *,
+    mode: int,
+    prefix: str,
+    suffix: str,
+    precommit: Precommit | None = None,
 ) -> None:
     """Create, fsync and rename a temp onto ``name``, all relative to ``dir_fd``."""
     tmp_name = f"{prefix}{secrets.token_hex(8)}{suffix}"
@@ -691,6 +740,8 @@ def _write_in_dir(
                 f"refusing to write {name}: its temporary file changed "
                 "before it could be committed"
             )
+        if precommit is not None:
+            precommit(dir_fd, name)
         # rename(2) never follows the destination's final component: a link
         # planted there after the walk is replaced as an entry, in-root.
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
@@ -705,6 +756,53 @@ def _write_in_dir(
             except OSError:
                 pass
     _fsync_dir(dir_fd)
+
+
+def create_exclusive(directory: Path, name: str, data: bytes, mode: int) -> None:
+    """Create ``name`` in ``directory`` with ``data``, durable, never over a file.
+
+    ``O_CREAT|O_EXCL``: any existing name -- a link included -- is
+    ``FileExistsError``. The file is at ``mode`` from the start, written,
+    ``fsync``-ed, and its directory entry ``fsync``-ed best effort. A failure
+    partway removes only the file this call created.
+    """
+    path = os.path.join(os.fspath(directory), name)
+    fd = os.open(
+        path,
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+        mode,
+    )
+    created = os.fstat(fd)
+    complete = False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        complete = True
+    finally:
+        if not complete:
+            try:
+                if _same_file(os.lstat(path), created):
+                    os.unlink(path)
+            except OSError:
+                pass
+    if not _DIR_FD_SUPPORTED:
+        return
+    try:
+        dir_fd = open_directory(directory)
+    except OSError:
+        return  # search-only, without O_PATH: the file itself is durable
+    try:
+        _fsync_dir(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _fsync_dir(dir_fd: int) -> None:

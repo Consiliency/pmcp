@@ -659,6 +659,38 @@ def load_config_sources(
     return sources
 
 
+def config_source_unusable(source: LoadedConfigSource) -> bool:
+    """Is there a config here whose servers pmcp cannot know?
+
+    By the kernel's own answer: absent is fine for a file pmcp looks for, but
+    one the operator named (``-c``, ``PMCP_CONFIG``) must be there, and
+    anything that cannot be looked up (a link loop, no permission), read or
+    parsed is unusable. A project file that is not approved is not served.
+    """
+    try:
+        os.stat(source.path)
+    except (FileNotFoundError, NotADirectoryError):
+        return source.source == "custom"
+    except OSError:
+        return True
+    return source.error not in (None, PROJECT_SOURCE_NOT_APPROVED)
+
+
+def config_sources_usable(
+    project_root: Path | None = None, custom_config_path: Path | None = None
+) -> bool:
+    """Could every config source be read in full? Never raises."""
+    try:
+        return not any(
+            config_source_unusable(source)
+            for source in load_config_sources(
+                project_root=project_root, custom_config_path=custom_config_path
+            )
+        )
+    except Exception:  # noqa: BLE001 - unknown is "no"
+        return False
+
+
 def get_startup_policy(
     project_root: Path | None = None,
     user_config_paths: Sequence[Path] | None = None,

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import os
 import re
+import secrets
 import stat
 import sys
 import time
-from dataclasses import dataclass
-from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -19,6 +21,7 @@ from dotenv import dotenv_values
 from pmcp.atomic_write import (
     is_absent,
     atomic_write,
+    create_exclusive,
     make_store_dirs,
     read_confined,
 )
@@ -28,6 +31,7 @@ from pmcp.credential_state import (
     STORE_UNREADABLE as STORE_UNREADABLE,
     CredentialUnavailableError as CredentialUnavailableError,
 )
+from pmcp.store_lock import StoreLock, StoreLockError, store_write_lock
 
 if TYPE_CHECKING:
     from pmcp.home_identity import HomePin
@@ -1714,6 +1718,37 @@ def _operator_owned_directory(directory: Path) -> bool:
     return is_operator_owned(directory, store_directories=False)
 
 
+def home_dotenv_names() -> frozenset[str]:
+    """The names the operator's ``~/.env`` sets NOW: never their values.
+
+    Read from the file, not from this process's environment (whose external
+    values hide what the file sets): the file the startup load finds, when it
+    is the operator's, and ``~/.env`` itself, which a gateway installed
+    elsewhere may find. One that exists and cannot be read raises
+    :class:`CredentialUnavailableError` (``store_unreadable``).
+    """
+    from dotenv import find_dotenv
+
+    from pmcp.home_identity import optional_home_path
+
+    candidates = [Path(found)] if (found := find_dotenv()) else []
+    home = optional_home_path(".env")
+    if home is not None and home not in candidates:
+        candidates.append(home)
+    names: set[str] = set()
+    for path in candidates:
+        if not _operator_owned_directory(path.parent):
+            continue  # a repository's: never loaded into the environment
+        try:
+            text = read_env_text(path)
+        except (OSError, ValueError) as exc:
+            raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+        if text is not None:
+            parsed = dotenv_values(stream=io.StringIO(text), interpolate=False)
+            names.update(key for key in parsed if parsed[key] is not None)
+    return frozenset(names)
+
+
 def load_discovered_dotenv(path: Path) -> None:
     """Load the ``.env`` python-dotenv's startup walk found, by WHERE it is.
 
@@ -1971,6 +2006,9 @@ def store_refusal(
 
     if isinstance(exc, ConfinedWriteError):
         return exception_text(exc)
+    if isinstance(exc, StoreLockError):
+        # A fixed, value-free sentence naming the typed reason.
+        return f"{refusing(verb)} {store_path.name}: {exception_text(exc)}"
     if isinstance(exc, UnicodeDecodeError):
         return f"{refusing(verb)} {store_path.name}: it is not valid UTF-8"
     if isinstance(exc, ValueError):
@@ -1982,7 +2020,11 @@ def store_refusal(
 
 
 def write_env_file(
-    path: Path, values: dict[str, str], *, confine_to: Path | None
+    path: Path,
+    values: dict[str, str],
+    *,
+    confine_to: Path | None,
+    held: StoreLock | None = None,
 ) -> None:
     """Write key/value pairs to a .env file atomically, at mode 0600.
 
@@ -2004,6 +2046,9 @@ def write_env_file(
     project root for the project store, which pmcp never reads or writes through
     a symlink (one is refused with ``ConfinedWriteError``, never written through
     and never replaced), and ``None`` for the user store.
+
+    ``held`` is the user store's writer lock: verified immediately before the
+    rename, so a write never lands on another file than the locked one.
     """
     _validate_env_values(values)
 
@@ -2032,6 +2077,7 @@ def write_env_file(
         confine_to=confine_to,
         mode=0o600,
         prefix=".pmcp-env-",
+        precommit=None if held is None else held.verify_write,
     )
 
 
@@ -2325,15 +2371,300 @@ def sanitized_subprocess_env(
 
 
 def set_env_value(
-    scope: str, key: str, value: str, project: Path | None = None
+    scope: str,
+    key: str,
+    value: str,
+    project: Path | None = None,
+    *,
+    held: StoreLock | None = None,
 ) -> Path:
-    """Set one env value in user or project PMCP credential storage."""
+    """Set one env value in user or project PMCP credential storage.
+
+    A user-scope read-modify-write holds the store's writer lock
+    (``pmcp.store_lock``): taken here, or the caller's (``held``).
+    """
+    validate_env_entry(key, value)
+
+    path = resolve_scope_path(scope, project)
+    if held is None:
+        check_store_write(scope, path, {key: value})
+    with scope_write_lock(scope, path, held=held) as lock:
+        values = read_store_for_update(scope, path)
+        values[key] = value
+        write_env_file(
+            path, values, confine_to=scope_confinement(scope, path), held=lock
+        )
+    return path
+
+
+def validate_env_entry(key: str, value: str) -> None:
+    """Raise ``ValueError`` for a key or value no store can hold.
+
+    Judged by every writer BEFORE it takes the lock: a refused write leaves
+    nothing behind, not even a lock file.
+    """
     validate_env_var_name(key)
     if "\n" in value or "\r" in value:
         raise ValueError("Credential values must not contain newlines")
 
-    path = resolve_scope_path(scope, project)
-    values = read_store_for_update(scope, path)
-    values[key] = value
-    write_env_file(path, values, confine_to=scope_confinement(scope, path))
-    return path
+
+def check_store_write(scope: str, path: Path, new: Mapping[str, str]) -> None:
+    """Raise what a user-store write of ``new`` would be refused with, before
+    its lock file is created: a store that cannot be read, or a MERGED result
+    no writer writes. Only the result is judged, as the write judges it: a
+    stored value that ``new`` replaces may be one no store could be given now
+    (a newline), which is how it is repaired. The project store has no lock.
+    """
+    if scope == "user":
+        _validate_env_values({**read_store_for_update(scope, path), **new})
+
+
+@contextlib.contextmanager
+def scope_write_lock(
+    scope: str, path: Path, *, held: StoreLock | None = None
+) -> Iterator[StoreLock | None]:
+    """The writer lock of the store a ``scope`` write rewrites.
+
+    The user store's (``pmcp.store_lock``), taken here unless the caller
+    already holds it; callers run :func:`check_store_write` first, so a write
+    that would be refused leaves no lock file. ``None`` for the project store: it is the repository's,
+    and pmcp adds no file to a checkout.
+    """
+    if scope != "user":
+        yield None
+    elif held is not None:
+        held.require(path)
+        yield held
+    else:
+        with store_write_lock(path) as lock:
+            yield lock
+
+
+# --------------------------------------------------------------------------- #
+# Rewriting the user store's bytes (`pmcp secrets migrate-op`,
+# Consiliency/pmcp#487 plan 3.10): unlike write_env_file, every byte outside
+# the replaced values stays.
+# --------------------------------------------------------------------------- #
+
+
+class StoreRewriteError(OSError):
+    """The user store was not rewritten: ``reason`` and, when one, ``key``. Value-free."""
+
+    def __init__(self, reason: str, key: str | None = None) -> None:
+        super().__init__(errno.EINVAL, reason)
+        self.reason = reason
+        self.key = key
+
+    def __str__(self) -> str:
+        return self.reason
+
+
+@dataclass(frozen=True)
+class UserStoreSnapshot:
+    """The user store's bytes and the identity of the file they were read from."""
+
+    path: Path
+    identity: object
+    data: bytes = field(repr=False)
+
+
+def user_store_snapshot() -> UserStoreSnapshot | None:
+    """The user store's bytes NOW, or ``None`` when there is no store.
+
+    The lookup's own judgement first (:func:`_read_user_store_live`): an
+    unreadable store raises :class:`CredentialUnavailableError`
+    (``store_unreadable``), and one under a home a checkout controls is none.
+    """
+    if _read_user_store_live() is None:
+        return None
+    try:
+        path = resolve_scope_path("user")
+        link = os.lstat(path)
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        with os.fdopen(fd, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise CredentialUnavailableError(STORE_UNREADABLE)
+            data = handle.read()
+            after = os.fstat(handle.fileno())
+    except OSError as exc:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+    if _stat_identity(before) != _stat_identity(after):
+        raise CredentialUnavailableError(STORE_UNREADABLE)
+    identity = (os.fspath(path), _stat_identity(link), _stat_identity(after))
+    return UserStoreSnapshot(path, identity, data)
+
+
+def store_entries(data: bytes) -> dict[str, str | None]:
+    """The raw (uninterpolated) entries of a store's bytes."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from None
+    return dict(dotenv_values(stream=io.StringIO(text), interpolate=False))
+
+
+def current_store_values(data: bytes) -> dict[str, str | None]:
+    """The entries of a store's bytes, expanded as a lookup expands them."""
+    return _interpolated_store_values(store_entries(data))
+
+
+def names_interpolated_by(raw: Mapping[str, str | None]) -> dict[str, set[str]]:
+    """``name -> the OTHER entries whose value expands ${name}`` (names only)."""
+    from dotenv.variables import Variable, parse_variables
+
+    users: dict[str, set[str]] = {}
+    for key, value in raw.items():
+        for atom in parse_variables(value or ""):
+            if isinstance(atom, Variable) and atom.name != key:
+                users.setdefault(atom.name, set()).add(key)
+    return users
+
+
+#: Everything of one ``KEY=value`` binding before its value, as python-dotenv
+#: reads it: blank lines, indentation, ``export``, the key, ``=`` and the
+#: whitespace around it.
+_BINDING_HEAD = re.compile(
+    r"\s*(?:export[^\S\r\n]+)?(?:'[^']+'|[^=\#\s]+)[^\S\r\n]*=[^\S\r\n]*"
+)
+_QUOTED_VALUE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", re.DOTALL)
+_UNQUOTED_LINE = re.compile(r"[^\r\n]*")
+_INLINE_COMMENT = re.compile(r"\s+#")
+
+
+def _replace_binding_value(text: str, value: str) -> str | None:
+    """One binding's text with its value replaced, quoting style kept."""
+    head = _BINDING_HEAD.match(text)
+    if head is None:
+        return None
+    start = head.end()
+    quoted = _QUOTED_VALUE.match(text, start)
+    if quoted is not None:
+        mark = text[start]
+        return f"{text[:start]}{mark}{value}{mark}{text[quoted.end() :]}"
+    line = _UNQUOTED_LINE.match(text, start)
+    assert line is not None  # it matches the empty string
+    part = line.group()
+    comment = _INLINE_COMMENT.search(part)
+    kept = part if comment is None else part[: comment.start()]
+    end = start + len(kept.rstrip())
+    return f"{text[:start]}{_format_env_value(value)}{text[end:]}"
+
+
+def replace_store_values(data: bytes, replacements: Mapping[str, str]) -> bytes:
+    """``data`` with each named entry's value replaced and every other byte kept.
+
+    Comments, blank lines, order, indentation, line endings, ``export``,
+    inline comments and the quoting of other entries are untouched: only the
+    span of each replaced value changes. Refused (:class:`StoreRewriteError`)
+    when a name has no entry with a value (``absent_from_store``), more than
+    one (``duplicate_in_store``), or when parsing the result does not give
+    exactly the old entries with those values replaced (``rewrite_unsafe``).
+    """
+    from dotenv.parser import parse_stream
+
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from None
+    bindings = list(parse_stream(io.StringIO(text)))
+    joined = "".join(binding.original.string for binding in bindings)
+    if joined == text:
+        lead = ""
+    elif "\ufeff" + joined == text:
+        lead = "\ufeff"  # python-dotenv drops a byte order mark
+    else:
+        raise StoreRewriteError("rewrite_unsafe")
+    seen: dict[str, int] = {}
+    for binding in bindings:
+        if binding.key in replacements and binding.key is not None:
+            seen[binding.key] = seen.get(binding.key, 0) + 1
+    old = store_entries(data)
+    for key in replacements:
+        if old.get(key) is None:
+            raise StoreRewriteError("absent_from_store", key)
+        if seen.get(key) != 1:
+            raise StoreRewriteError("duplicate_in_store", key)
+    out: list[str] = [lead]
+    for binding in bindings:
+        original = binding.original.string
+        if binding.key is None or binding.key not in replacements:
+            out.append(original)
+            continue
+        replaced = _replace_binding_value(original, replacements[binding.key])
+        if replaced is None:
+            raise StoreRewriteError("rewrite_unsafe")
+        out.append(replaced)
+    new = "".join(out).encode("utf-8")
+    if list(store_entries(new).items()) != [
+        (entry, replacements.get(entry, value)) for entry, value in old.items()
+    ]:
+        raise StoreRewriteError("rewrite_unsafe")
+    return new
+
+
+def require_unchanged(snapshot: UserStoreSnapshot) -> None:
+    """The user store is still the file, and the bytes, ``snapshot`` read."""
+    try:
+        now = user_store_snapshot()
+    except CredentialUnavailableError:
+        raise StoreRewriteError("store_changed") from None
+    if (
+        now is None
+        or now.path != snapshot.path
+        or now.identity != snapshot.identity
+        or now.data != snapshot.data
+    ):
+        raise StoreRewriteError("store_changed")
+
+
+def backup_user_store(snapshot: UserStoreSnapshot, *, held: StoreLock) -> str:
+    """Copy ``snapshot`` beside the store; the new file's name.
+
+    0600, created exclusively (never over an existing file), ``fsync``-ed.
+    Beside the path as spelled, not beside a symlink's target: a plain-text
+    copy is not added to a dotfiles repository.
+    """
+    held.require(snapshot.path)
+    name = _backup_name(snapshot.path.name)
+    try:
+        create_exclusive(snapshot.path.parent, name, snapshot.data, 0o600)
+    except FileExistsError:
+        raise StoreRewriteError("backup_exists") from None
+    except OSError:
+        raise StoreRewriteError("backup_failed") from None
+    return name
+
+
+def _backup_name(store_name: str) -> str:
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return f"{store_name}.backup-{stamp}-{secrets.token_hex(4)}"
+
+
+def rewrite_user_store(
+    snapshot: UserStoreSnapshot, data: bytes, *, held: StoreLock
+) -> None:
+    """Replace the user store ``snapshot`` was read from with ``data``, atomically.
+
+    Under the writer lock; the file's identity and bytes are checked again
+    immediately before the rename, so an edit made since the snapshot --
+    by a writer that does not take the lock -- is refused
+    (``store_changed``), not overwritten.
+    """
+    held.require(snapshot.path)
+
+    def still_the_one(directory: int | str, name: str) -> None:
+        held.verify_write(directory, name)
+        require_unchanged(snapshot)
+
+    atomic_write(
+        snapshot.path,
+        data,
+        confine_to=None,
+        mode=0o600,
+        prefix=".pmcp-env-",
+        precommit=still_the_one,
+    )

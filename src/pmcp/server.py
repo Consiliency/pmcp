@@ -904,6 +904,7 @@ class GatewayServer:
             logger.info("No pre-built descriptions cache found")
 
         # Load configs from .mcp.json files
+        self._gateway_tools.begin_config_generation()
         configs = load_configs(
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
@@ -917,11 +918,15 @@ class GatewayServer:
         try:
             manifest = _manifest_for(self._project_root)
             manifest_servers = manifest.servers
+            self._gateway_tools.note_manifest(manifest)
         except Exception as e:
+            self._gateway_tools.note_load_failed("manifest")
             # Class only: an error's text can quote overlay input (Consiliency/pmcp#342).
             logger.warning(
                 f"Failed to load manifest startup configs: {type(e).__name__}"
             )
+
+        self._gateway_tools.note_configs(configs)
 
         enabled_auto_start = load_enabled_auto_start(
             project_root=self._project_root,
@@ -1112,6 +1117,7 @@ class GatewayServer:
                 resource_server_audience=self._resource_server_audience,
                 required_scopes=self._required_scopes,
                 allowed_origins=self._allowed_origins,
+                remote_header_names=self._gateway_tools.remote_header_names,
             )
             logger.info(
                 f"MCP Gateway server started (http://{self._host}:{self._port})"
