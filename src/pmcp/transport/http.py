@@ -51,6 +51,7 @@ from pmcp.parsing import load_json
 from pmcp.secret_refs import apply_health_capability
 from pmcp.transport.lifetimes import (
     RequestLifetime,
+    RequestNeverStarted,
     http_request_cap_s,
     serve_within_lifetime,
 )
@@ -934,13 +935,28 @@ def create_http_app(
         held_start: MutableMapping[str, Any] | None = None
         held_body: list[bytes] = []
         # This request's lifetime, timed from here: the body is in (its read
-        # was bounded above) and the SDK takes over.
-        lifetime = RequestLifetime(http_request_cap_s(request_timeout), request_id)
+        # was bounded above) and the SDK takes over. `subscriptions/listen`
+        # has none: it is exempt from every timer below.
+        lifetime: RequestLifetime | None = None
+        if body_method != "subscriptions/listen":
+            lifetime = RequestLifetime(
+                http_request_cap_s(request_timeout),
+                request_id,
+                # Without a session id the SDK may start a session's server
+                # task inside this request (see `RequestLifetime`).
+                may_open_session=not request.headers.get("mcp-session-id"),
+            )
 
         async def tracking_send(message: MutableMapping[str, Any]) -> None:
             # A JSON response the SDK sends with an error status is held until
             # complete and passed through `value_free_rejection` (rev 19).
             nonlocal response_started, held_start
+            if lifetime is not None and lifetime.closed:
+                # The request is over: it was answered, cut, or abandoned by
+                # its caller, and whatever is still running for it was left
+                # behind. Nothing it sends now may reach the connection -- no
+                # second response, no bytes after a cut.
+                return
             kind = message.get("type")
             if kind == "http.response.start":
                 headers = dict(message.get("headers") or [])
@@ -950,7 +966,8 @@ def create_http_app(
                     held_start = message
                     return
                 response_started = True
-                lifetime.mark_started()
+                if lifetime is not None:
+                    lifetime.mark_started()
             elif kind == "http.response.body" and held_start is not None:
                 held_body.append(message.get("body", b""))
                 if message.get("more_body", False):
@@ -964,7 +981,8 @@ def create_http_app(
                 ] + [(b"content-length", str(len(body)).encode())]
                 held_start = None
                 response_started = True
-                lifetime.mark_started()
+                if lifetime is not None:
+                    lifetime.mark_started()
                 await original_send(start)
                 await original_send(
                     {"type": "http.response.body", "body": body, "more_body": False}
@@ -983,7 +1001,7 @@ def create_http_app(
         # IF-0-P3B-3). ListenHandler's own concurrency and per-stream backlog
         # caps bound the exposure instead; the absolute-lifetime cap this
         # exemption removes is deliberately not replaced (CHANGELOG.md).
-        if body_method == "subscriptions/listen":
+        if lifetime is None:
             await session_manager.handle_request(
                 request.scope, request.receive, tracking_send
             )
@@ -1003,17 +1021,21 @@ def create_http_app(
                 # practice, server shutdown) does not wait for
                 # `handle_request` to unwind (Consiliency/pmcp#324).
                 await serve_within_lifetime(serve, lifetime, request_timeout)
-            except asyncio.TimeoutError:
-                # A started request the handler deadline did not end was cut
-                # at its ceiling, and `serve_within_lifetime` logged that.
-                if not lifetime.started.done():
+            except asyncio.TimeoutError as expired:
+                # The transport ended the request at one of its two waits;
+                # which one was decided once, in `serve_within_lifetime`. It
+                # logged a started request it cut at its ceiling; a request
+                # that never started is logged here.
+                if isinstance(expired, RequestNeverStarted):
                     logger.warning(
                         "handle_mcp [%s]: request timed out after %ss",
                         request_id,
                         request_timeout,
                     )
-                # Never a second response: once one has started nothing more
-                # is written, and the connection closes on a short body.
+                # From here `tracking_send` drops whatever the request's work
+                # still sends, so this is the only answer: nothing more once
+                # a response has started (the connection closes on a short
+                # body), otherwise one 504.
                 if response_started:
                     return _NullResponse()
                 return Response("Gateway Timeout", status_code=504)
