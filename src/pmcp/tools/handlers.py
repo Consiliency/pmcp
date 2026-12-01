@@ -1010,10 +1010,6 @@ class GatewayTools:
         self._detected_cli_infos: dict[str, CLIInfo] = {}
         self._platform: str | None = None
         self._discovered_server_configs: dict[str, ServerConfig] = {}
-        #: The variables remote headers use, of every load of this config
-        #: generation, and which loads failed (:meth:`remote_header_names`).
-        self._header_names: set[str] = set()
-        self._header_names_failed: set[str] = set()
         # The registry identity each discovered config was pinned to at
         # registration. Written only alongside its config, and only by
         # register_discovered_server; `provision` gates on it (#230).
@@ -3331,6 +3327,12 @@ class GatewayTools:
 
         return (manifest_server, auth_env_options, None)
 
+    #: The variables remote headers use, of every load of this config
+    #: generation, and which loads failed (:meth:`remote_header_names`).
+    #: Rebound, never mutated.
+    _header_names: frozenset[str] = frozenset()
+    _header_names_failed: frozenset[str] = frozenset()
+
     def begin_config_generation(self) -> None:
         """A startup or ``gateway.refresh`` load begins: what its remote
         servers use in headers is collected anew (:meth:`remote_header_names`).
@@ -3338,8 +3340,8 @@ class GatewayTools:
         A config source that cannot be read in full makes the answer unknown
         until the next generation.
         """
-        self._header_names.clear()
-        failed, self._header_names_failed = self._header_names_failed, set()
+        self._header_names = frozenset()
+        failed, self._header_names_failed = self._header_names_failed, frozenset()
         if not config_sources_usable(
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
@@ -3350,7 +3352,7 @@ class GatewayTools:
     def note_load_failed(self, what: Literal["config", "manifest"]) -> None:
         """A load failed: the names are unknown. One warning per failure."""
         if what not in self._header_names_failed:
-            self._header_names_failed.add(what)
+            self._header_names_failed |= {what}
             logger.warning(
                 f"A server {what} could not be loaded in full: the names remote "
                 "servers use in headers are not reported, so `pmcp secrets "
@@ -3360,7 +3362,7 @@ class GatewayTools:
     def note_configs(self, configs: Iterable[ResolvedServerConfig]) -> None:
         """Every configured entry a load found, also one its policy skips."""
         for config in configs:
-            self._header_names.update(
+            self._header_names = self._header_names.union(
                 collect_remote_header_env_vars(getattr(config.config, "headers", None))
             )
 
@@ -3369,9 +3371,9 @@ class GatewayTools:
         if getattr(manifest, "incomplete", False) is True:
             self.note_load_failed("manifest")
         else:
-            self._header_names_failed.discard("manifest")
+            self._header_names_failed -= {"manifest"}
         for server in manifest.servers.values():
-            self._header_names.update(
+            self._header_names = self._header_names.union(
                 collect_remote_header_env_vars(getattr(server, "headers", None))
             )
 
