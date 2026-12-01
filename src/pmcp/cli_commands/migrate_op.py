@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import os
 import re
 import time
 from collections.abc import Iterable, Mapping
@@ -38,20 +39,19 @@ from pmcp.env_store import (
     current_store_values,
     declared_credential_names,
     ensure_startup_load,
-    environment_holds,
+    home_dotenv_names,
     names_interpolated_by,
     replace_store_values,
     require_unchanged,
     rewrite_user_store,
-    scope_write_lock,
     store_entries,
     user_store_snapshot,
     validate_env_var_name,
 )
-from pmcp.manifest.loader import credential_lookup_keys, load_manifest
+from pmcp.manifest.loader import Manifest, credential_lookup_keys, load_manifest
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.secret_registry import register_secret_value
-from pmcp.store_lock import StoreLockError
+from pmcp.store_lock import StoreLockError, store_write_lock_async
 
 COMMAND = "secrets.migrate-op"
 
@@ -83,7 +83,7 @@ class _Mapping:
 class _Refused(Exception):
     """Nothing is written: a typed reason and a fixed, value-free sentence."""
 
-    def __init__(self, reason: str, message: str) -> None:
+    def __init__(self, reason: str, message: str = "nothing was written") -> None:
         super().__init__(reason)
         self.reason = reason
         self.sentence = message
@@ -161,7 +161,8 @@ def _check_names(mappings: list[_Mapping]) -> None:
 
 
 async def _check_gateway(mappings: list[_Mapping]) -> None:
-    """The gate of ``pmcp secrets set NAME op://...``, for every name."""
+    """The gate of ``pmcp secrets set NAME op://...``, for every name, and the
+    names the running gateway's remote servers use in headers."""
     from pmcp.cli_commands import secrets as secrets_command
 
     health = await secrets_command.fetch_gateway_health()
@@ -173,14 +174,74 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
         if reason != "name_shadowed":
             raise _Refused(reason, message)
         _refuse(mapping, reason)
+    remote = _gateway_remote_names(health)
+    if remote is None:
+        raise _Refused(
+            "gateway_names_hidden",
+            "the serving gateway does not list the names its remote servers use "
+            "in headers (an older pmcp, or its /health hides names while HTTP "
+            "auth is on); nothing was written",
+        )
     for mapping in mappings:
-        # ``~/.env`` edited since the gateway started would shadow the store
-        # at its next start: this process read it just now.
-        if environment_holds(mapping.name) == "home_dotenv":
+        if mapping.name in remote:
+            _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
+
+
+def _gateway_remote_names(health: object) -> set[str] | None:
+    """The gateway's ``remote_header_names``, or ``None`` when it lists none."""
+    node = health
+    for key in ("gateway_diagnostics", "secret_refs", "remote_header_names"):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    if not isinstance(node, list) or not all(isinstance(n, str) for n in node):
+        return None
+    return set(node)
+
+
+def _check_home_dotenv(mappings: list[_Mapping]) -> None:
+    """Refuse names ``~/.env`` sets, whatever this process's environment holds:
+    the file outranks the store at the gateway's next start."""
+    try:
+        names = home_dotenv_names()
+    except CredentialUnavailableError:
+        raise _Refused(
+            "home_dotenv_unreadable",
+            "~/.env exists and cannot be read, so pmcp cannot tell which names "
+            "it shadows; nothing was written",
+        ) from None
+    for mapping in mappings:
+        if mapping.name in names:
             _refuse(mapping, "name_shadowed")
 
 
-def _remote_header_names(project: Path | None, custom: Path | None) -> set[str]:
+def _config_unreadable() -> _Refused:
+    return _Refused(
+        "config_unreadable",
+        "an MCP config file is missing, cannot be read or is not valid, so pmcp "
+        "cannot tell which names remote servers use; nothing was written",
+    )
+
+
+def _usable_source(kind: str, path: Path) -> bool:
+    """Is there a file to judge at ``path``? By the kernel's own answer.
+
+    Absent is fine for a source pmcp looks for; a config the operator named
+    (``-c``, ``PMCP_CONFIG``) must be there. Anything else that cannot be
+    looked up (a link loop, no permission) is not "absent".
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return kind != "custom"
+    except OSError:
+        return False
+    return True
+
+
+def _remote_header_names(
+    project: Path | None, custom: Path | None, manifest: Manifest
+) -> set[str]:
     """Every ``${NAME}`` a remote server's headers use, in every config
     source and in the manifest. Names only.
 
@@ -188,23 +249,34 @@ def _remote_header_names(project: Path | None, custom: Path | None) -> set[str]:
     servers use is unknown. (A project file that is not approved is not
     served, and not read.)
     """
-    sources = load_config_sources(project_root=project, custom_config_path=custom)
     names: set[str] = set()
-    for source in sources:
-        if source.error and source.error != PROJECT_SOURCE_NOT_APPROVED:
-            if source.exists:
-                raise _Refused(
-                    "config_unreadable",
-                    f"a {source.source} MCP config cannot be read, so pmcp cannot "
-                    "tell which names remote servers use; nothing was written",
-                )
-            continue
-        if source.config is None:
-            continue
-        for entry in (source.config.mcpServers or {}).values():
-            names.update(collect_remote_header_env_vars(_headers(entry)))
+    entries: list[object] = list(manifest.servers.values())
     try:
-        manifest = (
+        for source in load_config_sources(
+            project_root=project, custom_config_path=custom
+        ):
+            if not _usable_source(source.source, source.path):
+                raise _config_unreadable()
+            if source.error not in (None, PROJECT_SOURCE_NOT_APPROVED):
+                raise _config_unreadable()
+            if source.config is not None:
+                entries.extend((source.config.mcpServers or {}).values())
+        # Also the configs as the gateway merges them; and this load records
+        # the operator's own ``op_path`` (plan 3.4).
+        entries.extend(
+            config.config
+            for config in load_configs(project_root=project, custom_config_path=custom)
+        )
+    except OSError:
+        raise _config_unreadable() from None
+    for entry in entries:
+        names.update(collect_remote_header_env_vars(_headers(entry)))
+    return names
+
+
+def _manifest(project: Path | None) -> Manifest:
+    try:
+        return (
             load_manifest() if project is None else load_manifest(project_root=project)
         )
     except Exception:  # noqa: BLE001 - its text can quote overlay input
@@ -213,13 +285,6 @@ def _remote_header_names(project: Path | None, custom: Path | None) -> set[str]:
             "the server manifest cannot be loaded, so pmcp cannot tell which "
             "names remote servers use; nothing was written",
         ) from None
-    for server in manifest.servers.values():
-        names.update(collect_remote_header_env_vars(_headers(server)))
-    # Also the configs as the gateway merges them; and this load records the
-    # operator's own ``op_path`` (plan 3.4).
-    for config in load_configs(project_root=project, custom_config_path=custom):
-        names.update(collect_remote_header_env_vars(_headers(config.config)))
-    return names
 
 
 def _headers(entry: object) -> Mapping[str, str] | None:
@@ -257,12 +322,9 @@ def _check_store(
     return current
 
 
-def _notes(mappings: list[_Mapping], project: Path | None) -> None:
+def _notes(mappings: list[_Mapping], project: Path | None, manifest: Manifest) -> None:
     """Advice, names only: a second key for the same credential, name-based
     references."""
-    manifest = (
-        load_manifest() if project is None else load_manifest(project_root=project)
-    )
     for mapping in mappings:
         if not reference_is_id_based(mapping.reference):
             mapping.notes.append(
@@ -324,12 +386,20 @@ async def _compare(
     await asyncio.gather(*(one(mapping) for mapping in mappings))
 
 
-def _write(
-    snapshot: UserStoreSnapshot, data: bytes, outcome: dict[str, object]
+async def _write(
+    snapshot: UserStoreSnapshot,
+    data: bytes,
+    mappings: list[_Mapping],
+    outcome: dict[str, object],
 ) -> None:
-    """Under the writer lock: identity again, backup, atomic replace."""
-    with scope_write_lock("user", snapshot.path) as lock:
-        assert lock is not None  # user scope
+    """Under the writer lock: the gateway's gate and ``~/.env`` once more, the
+    store's identity, backup, atomic replace."""
+    async with store_write_lock_async(snapshot.path) as lock:
+        # One bounded request (5 s), shorter than any writer's wait.
+        await _check_gateway(mappings)
+        _check_home_dotenv(mappings)
+        if _any_refused(mappings):
+            raise _refused_names(mappings)
         require_unchanged(snapshot)
         outcome["backup"] = backup_user_store(snapshot, held=lock)
         rewrite_user_store(snapshot, data, held=lock)
@@ -418,7 +488,12 @@ async def _migrate(
             f"({exc.reason}); see `pmcp doctor`",
         ) from None
 
-    remote = _remote_header_names(project, custom)
+    _check_home_dotenv(mappings)
+    if _any_refused(mappings):
+        raise _refused_names(mappings)
+
+    manifest = _manifest(project)
+    remote = _remote_header_names(project, custom, manifest)
     for mapping in mappings:
         if mapping.name in remote:
             _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
@@ -446,7 +521,7 @@ async def _migrate(
         raise _Refused(
             exc.reason, "the user store cannot be rewritten byte for byte"
         ) from None
-    _notes(mappings, project)
+    _notes(mappings, project, manifest)
 
     await _compare(mappings, current, accepted)
     bad = [m for m in mappings if m.result in ("failed", "mismatch")]
@@ -464,13 +539,11 @@ async def _migrate(
 
     failure: tuple[str, str] | None = None
     try:
-        _write(snapshot, data, out)
+        await _write(snapshot, data, mappings, out)
     except StoreLockError as exc:
         failure = exc.reason, exception_text(exc)
     except StoreRewriteError as exc:
-        failure = exc.reason, "it changed while the references were being checked"
-    except FileExistsError:
-        failure = "backup_exists", "the backup's name is taken; run the command again"
+        failure = exc.reason, _REWRITE_FAILURES.get(exc.reason, "the write failed")
     except (OSError, ValueError):
         failure = "write_failed", "the write failed"
     if failure is not None:
@@ -485,6 +558,13 @@ async def _migrate(
         "restart the servers that use these names (gateway.restart_server); "
         "restart the gateway to drop the plain values it loaded at startup"
     )
+
+
+_REWRITE_FAILURES = {
+    "store_changed": "it changed while the references were being checked",
+    "backup_exists": "the backup's name is taken; run the command again",
+    "backup_failed": "the backup could not be created beside it",
+}
 
 
 __all__ = [

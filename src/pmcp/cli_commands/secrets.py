@@ -21,6 +21,7 @@ from pmcp.env_store import (
     scope_write_lock,
     store_refusal,
     set_env_value,
+    validate_env_entry,
     validate_env_var_name,
     write_env_file,
 )
@@ -355,6 +356,7 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
     try:
         # Resolving the project root can itself be refused (`missing/../x`).
         path = resolve_scope_path(args.scope, project)
+        validate_env_entry(args.key, args.value)
         with scope_write_lock(args.scope, path) as lock:
             values = read_store_for_update(args.scope, path)
             existing_value = values.get(args.key)
@@ -448,7 +450,7 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
     # (Consiliency/pmcp#487 plan 3.10): what another writer stored in between
     # is never overwritten from an older read.
     try:
-        with scope_write_lock(to_scope, target_path):
+        with scope_write_lock(to_scope, target_path) as lock:
             target_values = read_store_for_update(to_scope, target_path)
             for key in target_values:
                 validate_env_var_name(key)
@@ -477,6 +479,7 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
                 target_path,
                 target_values,
                 confine_to=scope_confinement(to_scope, target_path),
+                held=lock,
             )
     except (OSError, ValueError) as exc:
         return {

@@ -114,7 +114,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   URL's `/health` whether the gateway resolves references, and do not
   authenticate the answer: another process on that port can answer it
   (Consiliency/pmcp#501). A wrong answer can make a name unusable until it is
-  restored; it does not disclose a value. `migrate-op --backup` leaves a 0600
+  restored; it does not disclose a value. While HTTP auth is off, `/health` also
+  lists the variable names (never values) remote servers use in headers. `migrate-op --backup` leaves a 0600
   copy of the plain values for you to delete. The user store's writer lock
   excludes pmcp's own writers only: an editor or another program that does not
   take it is not covered, and a process of the same user can hold it (writers

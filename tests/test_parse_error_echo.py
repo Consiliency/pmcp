@@ -120,6 +120,8 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     "env_store.py::store_entries": ("dotenv", "dotenv_values"),
     "env_store.py::names_interpolated_by": ("dotenv", "parse_variables"),
     "env_store.py::replace_store_values": ("dotenv", "parse_stream"),
+    # Names only, for migrate-op; `find_dotenv` locates the file.
+    "env_store.py::home_dotenv_names": ("dotenv", "dotenv_values, find_dotenv"),
     # `find_dotenv` locates the file; it reads none of it.
     "cli.py::load_startup_env": ("dotenv", "find_dotenv"),
     "manifest/version_checker.py::get_npm_version": ("response-decode", "aiohttp"),

@@ -31,7 +31,7 @@ from pmcp.cli_commands.doctor import (
     collect_remote_header_diagnostics,
     collect_resolution_diagnostics,
 )
-from pmcp.store_lock import lock_path, store_write_lock
+from pmcp.store_lock import store_write_lock
 
 from tests.test_secret_refs_487 import (  # noqa: F401 - host is a fixture
     LEGACY,
@@ -39,12 +39,13 @@ from tests.test_secret_refs_487 import (  # noqa: F401 - host is a fixture
     REF,
     TOKEN,
     Host,
-    _health,
     _patch_health,
     _run,
     _start,
     host,
 )
+from tests.test_secret_refs_487 import _health as _gate_health
+from tests.test_store_writer_lock_487 import lock_path
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="secret references are POSIX-only"
@@ -75,6 +76,39 @@ MIGRATED = (
 )
 MAPS = [f"{NAMESPACED}={REF}", f"EXA_API_KEY={REF2}"]
 SECRETS = (PLAIN, PLAIN2, TOKEN, REF, REF2)
+
+
+#: Names the startup load puts into ``os.environ`` in this file's tests.
+NAMES = (
+    NAMESPACED,
+    LEGACY,
+    "EXA_API_KEY",
+    "BRAVE_API_KEY",
+    "TAVILY_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "EMPTY_API_KEY",
+    "UNRELATED",
+    "LAST",
+    "BASE",
+    "URL",
+)
+
+
+def _forget_names() -> None:
+    for name in NAMES:
+        os.environ.pop(name, None)
+
+
+@pytest.fixture(autouse=True)
+def _no_leftover_names() -> Iterator[None]:
+    """A name one test loaded is never ``external`` to the next."""
+    _forget_names()
+    yield
+    _forget_names()
+
+
+def _health(**report: Any) -> dict[str, Any]:
+    return _gate_health(**{"remote_header_names": [], **report})
 
 
 def _args(h: Host, maps: list[str], mode: str = "backup", **extra: Any) -> Any:
@@ -187,7 +221,9 @@ def test_a_symlinked_store_is_written_through_and_backed_up_beside_the_link(
     assert out["ok"] is True, out
     assert ready.store.is_symlink()
     assert target.read_bytes() == MIGRATED.encode()
-    assert [p.name for p in dotfiles.iterdir()] == ["pmcp.env"]
+    # Only the empty lock file appears beside the target, never the backup.
+    assert sorted(p.name for p in dotfiles.iterdir()) == ["pmcp.env", "pmcp.env.lock"]
+    assert (dotfiles / "pmcp.env.lock").read_bytes() == b""
     assert (ready.store.parent / out["backup"]).read_bytes() == STORE.encode()
 
 
@@ -255,6 +291,11 @@ def test_a_bad_mapping_refuses_everything(
         ),
         (_health(capable=False), "gateway_not_capable"),
         (_health(shadowed_names=None), "gateway_names_hidden"),
+        (_gate_health(), "gateway_names_hidden"),
+        (_health(remote_header_names=None), "gateway_names_hidden"),
+        (_health(remote_header_names="EXA_API_KEY"), "gateway_names_hidden"),
+        (_health(remote_header_names=[1]), "gateway_names_hidden"),
+        (_health(remote_header_names=["EXA_API_KEY"]), "remote_reference_unsupported"),
         (_health(shadowed_names=[NAMESPACED]), "name_shadowed"),
         (_health(store_names_from_environment_names=["EXA_API_KEY"]), "name_shadowed"),
     ],
@@ -310,6 +351,108 @@ def test_a_name_home_dotenv_shadows_is_refused(ready: Host, line: str) -> None:
     assert out["reason"] == "name_shadowed"
     assert _reasons(out)["EXA_API_KEY"] == "name_shadowed"
     _unchanged(ready, before)
+
+
+def test_home_dotenv_is_read_directly_not_through_the_environment(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An external value in THIS process hides what ``~/.env`` sets."""
+    monkeypatch.setenv("EXA_API_KEY", "exported-in-this-shell")
+    env_store.reset_startup_load()
+    _start(ready)
+    (ready.home / ".env").write_text("export EXA_API_KEY='from-dotenv'\n")
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS)
+    assert _reasons(out)["EXA_API_KEY"] == "name_shadowed"
+    _unchanged(ready, before)
+    (ready.home / ".env").write_bytes(b"A=\xff\n")
+    assert _migrate(ready, MAPS)["reason"] == "home_dotenv_unreadable"
+    _unchanged(ready, before)
+
+
+@pytest.mark.parametrize("shape", ["missing", "loop", "directory", "no-permission"])
+@pytest.mark.parametrize("which", ["custom", "user"])
+def test_a_config_that_cannot_be_judged_refuses(
+    ready: Host, which: str, shape: str
+) -> None:
+    path = ready.home / ("c.json" if which == "custom" else ".mcp.json")
+    if shape == "missing" and which == "user":
+        pytest.skip("an absent user config is ordinary")
+    if shape == "no-permission" and os.geteuid() == 0:
+        pytest.skip("root ignores modes")
+    if shape == "loop":
+        path.symlink_to(path.name)
+    elif shape == "directory":
+        path.mkdir()
+    elif shape == "no-permission":
+        path.write_text('{"mcpServers": {}}')
+        path.chmod(0)
+    before = _tree(ready.store.parent)
+    out = _migrate(ready, MAPS, config=path if which == "custom" else None)
+    assert out["reason"] == "config_unreadable", out
+    assert ready.op.calls() == []
+    _unchanged(ready, before)
+
+
+def test_a_config_in_a_directory_that_cannot_be_searched_refuses(ready: Host) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root ignores modes")
+    directory = ready.home / "locked"
+    directory.mkdir()
+    (directory / "c.json").write_text('{"mcpServers": {}}')
+    directory.chmod(0)
+    try:
+        out = _migrate(ready, MAPS, config=directory / "c.json")
+    finally:
+        directory.chmod(0o700)
+    assert out["reason"] == "config_unreadable"
+
+
+def test_a_manifest_that_cannot_be_loaded_is_typed_and_value_free(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+    real = migrate_op.load_manifest
+
+    def once(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) > 1:
+            raise ValueError(f"overlay text {PLAIN}")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(migrate_op, "load_manifest", once)
+    assert _migrate(ready, MAPS, "check")["ok"] is True
+    assert calls == [1]
+    out = _migrate(ready, MAPS, "check")
+    assert out["reason"] == "manifest_unreadable"
+    _value_free(json.dumps(out))
+
+
+@pytest.mark.parametrize(
+    ("later", "reason"),
+    [
+        (None, "gateway_not_capable"),
+        (_health(capable=False), "gateway_not_capable"),
+        (_health(shadowed_names=["EXA_API_KEY"]), "name_shadowed"),
+        (_health(remote_header_names=["EXA_API_KEY"]), "remote_reference_unsupported"),
+    ],
+)
+def test_the_gateway_is_asked_again_immediately_before_the_write(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, later: Any, reason: str
+) -> None:
+    from pmcp.cli_commands import secrets
+
+    answers = [_health(), later]
+
+    async def fake(timeout_s: float = 5.0) -> Any:
+        return answers.pop(0)
+
+    monkeypatch.setattr(secrets, "fetch_gateway_health", fake)
+    out = _migrate(ready, MAPS)
+    assert out["ok"] is False and out["reason"] == reason
+    assert out["written"] is False and answers == []
+    assert ready.store.read_bytes() == STORE.encode()
+    assert _backups(ready) == []
 
 
 @pytest.mark.parametrize("where", ["user", "custom", "disabled-manifest-overlay"])
@@ -673,11 +816,12 @@ def test_a_failure_at_any_step_leaves_the_old_store(
     _inject(monkeypatch, step, boom)
     out = _migrate(ready, MAPS)
     monkeypatch.undo()
-    assert out["ok"] is False and out["reason"] == "write_failed", out
+    in_backup = step.endswith("-1")
+    assert out["ok"] is False, out
+    assert out["reason"] == ("backup_failed" if in_backup else "write_failed")
     assert out["store"] == "unchanged" and out["written"] is False
     assert ready.store.read_bytes() == STORE.encode()
     assert _temporaries(ready) == []
-    in_backup = step.endswith("-1")
     assert len(_backups(ready)) == (0 if in_backup else 1)
     if not in_backup:
         assert _backups(ready)[0].read_bytes() == STORE.encode()
@@ -892,6 +1036,25 @@ def _text(checks: list[tuple[str, str, str]]) -> str:
     return "\n".join(f"{c} {level} {message}" for c, level, message in checks)
 
 
+def test_doctor_reports_refused_references_as_refused_not_ok(ready: Host) -> None:
+    ready.store.write_text(f"{NAMESPACED}=op://v/i\n")
+    _forget_names()
+    (ready.root / ".env.pmcp").write_text(f"EXA_API_KEY={REF}\n")
+    env_store.reset_startup_load()
+    _start(ready)
+    lines = [line for line in _text(collect_credential_sources(ready.root)).split("\n")]
+    (grammar,) = [line for line in lines if NAMESPACED in line]
+    (untrusted,) = [line for line in lines if "EXA_API_KEY" in line]
+    assert grammar.startswith("credential-source fail ")
+    assert "refused (credential_unavailable: reference_unsupported)" in grammar
+    assert untrusted.startswith("credential-source fail ")
+    assert (
+        "refused there (credential_unavailable: reference_not_allowed_here)"
+        in untrusted
+    )
+    assert "id-based" not in untrusted and "name-based" not in untrusted
+
+
 def test_doctor_lists_source_and_class_per_server(ready: Host) -> None:
     text = _text(collect_credential_sources(ready.root))
     assert f"server 'brightdata': {NAMESPACED} from user store: a plain value." in text
@@ -905,7 +1068,7 @@ def test_doctor_lists_source_and_class_per_server(ready: Host) -> None:
     text = _text(collect_credential_sources(ready.root))
     assert "reference_unsupported" in text
     ready.store.write_bytes(b"A=\xff\n")
-    assert "unavailable (store_unreadable)" in _text(
+    assert "credential_unavailable (store_unreadable)" in _text(
         collect_credential_sources(ready.root)
     )
     _value_free(text)
@@ -914,8 +1077,8 @@ def test_doctor_lists_source_and_class_per_server(ready: Host) -> None:
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        (None, "no secret_refs report"),
-        ({"gateway_diagnostics": []}, "no secret_refs report"),
+        (None, "gave no secret_refs report"),
+        ({"gateway_diagnostics": []}, "gave no secret_refs report"),
         (
             _health(token_source="credstore"),
             "reports secret_refs (token usable, source credstore)",
@@ -1092,3 +1255,185 @@ def test_doctor_notes_an_own_env_value_that_could_not_opt_in(ready: Host) -> Non
     (bad,) = [m for m in checks if "env A is" in m]
     (good,) = [m for m in checks if "env B is" in m]
     assert "reference_unsupported" in bad and "reference_unsupported" not in good
+
+
+# --- the gateway's own report of its remote header names (#510 r1, Y2) ----------------
+
+
+def _remote(name: str, variable: str) -> Any:
+    from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig
+
+    return ResolvedServerConfig(
+        name=name,
+        source="custom",
+        config=RemoteMcpServerConfig(
+            type="http",
+            url="https://example.invalid/mcp",
+            headers={"Authorization": f"Bearer ${{{variable}}}"},
+        ),
+    )
+
+
+def _gateway_tools(h: Host) -> tuple[Any, Any]:
+    from pmcp.client.manager import ClientManager
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.tools.handlers import GatewayTools
+
+    manager = ClientManager(project_root=h.root)
+    tools = GatewayTools(
+        client_manager=manager, policy_manager=PolicyManager(), project_root=h.root
+    )
+    return manager, tools
+
+
+def test_the_report_follows_the_live_configs(ready: Host) -> None:
+    manager, tools = _gateway_tools(ready)
+    assert tools.remote_header_names() == []
+    # A configured entry, also one that startup skipped, and lazy ones.
+    published = _remote("published", "BEFORE_TOKEN")
+    tools.note_known_servers([_remote("skipped", "SKIPPED_TOKEN"), published], {})
+    manager.register_lazy_configs([_remote("lazy", "LAZY_TOKEN")])
+    manager.publish_config(_remote("published", "PUBLISHED_TOKEN"))
+    assert tools.remote_header_names() == [
+        "BEFORE_TOKEN",
+        "LAZY_TOKEN",
+        "PUBLISHED_TOKEN",
+        "SKIPPED_TOKEN",
+    ]
+    # The next load no longer knows them: only the lazy one is still live.
+    tools.note_known_servers([], {})
+    assert tools.remote_header_names() == ["LAZY_TOKEN"]
+
+
+def test_every_config_load_updates_the_report(ready: Host) -> None:
+    """An entry added after startup counts from the first call that loads it."""
+    _manager, tools = _gateway_tools(ready)
+    (ready.home / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "added": {
+                        "type": "http",
+                        "url": "https://example.invalid/mcp",
+                        "headers": {"X": "${ADDED_TOKEN}"},
+                    }
+                }
+            }
+        )
+    )
+    assert tools.remote_header_names() == []
+    tools._load_configured_servers()
+    assert tools.remote_header_names() == ["ADDED_TOKEN"]
+    (ready.home / ".mcp.json").unlink()
+    tools._load_all_configured_servers()
+    assert tools.remote_header_names() == []
+
+
+def test_the_report_covers_manifest_registered_and_running_servers(
+    ready: Host,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    manager, tools = _gateway_tools(ready)
+    remote: Any = SimpleNamespace(
+        name="m", headers={"Authorization": "Bearer ${MANIFEST_TOKEN}"}
+    )
+    tools.note_known_servers([], {"m": remote})
+    assert tools.remote_header_names() == ["MANIFEST_TOKEN"]
+    tools.note_known_servers([], {})
+    assert tools.remote_header_names() == []
+    tools._discovered_server_configs["found"] = remote
+    assert tools.remote_header_names() == ["MANIFEST_TOKEN"]
+    tools._discovered_server_configs.clear()
+    manager._clients["running"] = MagicMock(config=_remote("running", "RUNNING_TOKEN"))
+    assert tools.remote_header_names() == ["RUNNING_TOKEN"]
+
+
+@pytest.mark.parametrize("auth", [False, True])
+def test_health_lists_remote_names_only_while_names_are_visible(
+    ready: Host, auth: bool
+) -> None:
+    from unittest.mock import MagicMock
+
+    from starlette.testclient import TestClient
+
+    from pmcp.transport.http import create_http_app
+
+    names = ["FIRST_TOKEN"]
+    app = create_http_app(
+        MagicMock(),
+        auth_token="x" * 32 if auth else None,
+        remote_header_names=lambda: list(names),
+    )
+    with TestClient(app) as client:
+
+        def report() -> dict[str, Any]:
+            return client.get("/health").json()["gateway_diagnostics"]["secret_refs"]
+
+        if auth:
+            assert "remote_header_names" not in report()
+            return
+        assert report()["remote_header_names"] == ["FIRST_TOKEN"]
+        names.append("SECOND_TOKEN")  # per request
+        assert report()["remote_header_names"] == ["FIRST_TOKEN", "SECOND_TOKEN"]
+
+
+def test_a_gateway_that_cannot_say_omits_the_field() -> None:
+    def broken() -> list[str]:
+        raise RuntimeError("no")
+
+    report = secret_refs.secret_refs_health(
+        include_names=True, remote_header_names=broken
+    )
+    assert "remote_header_names" not in report
+    assert "remote_header_names" not in secret_refs.secret_refs_health(
+        include_names=True
+    )
+
+
+def test_the_http_gateway_wires_the_report() -> None:
+    import ast
+    import inspect
+
+    from pmcp import server
+
+    calls = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(server)))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "create_http_app"
+    ]
+    assert len(calls) == 1
+    assert "remote_header_names" in {keyword.arg for keyword in calls[0].keywords}
+
+
+def test_migrate_op_against_a_real_gateways_report(
+    host: Host,  # noqa: F811
+    gateway: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The gateway's -c config is not passed to the command: its own report
+    still refuses the name."""
+    host.write_token()
+    host.store.write_bytes(STORE.encode())
+    host.op.table({REF: {"stdout": PLAIN}, REF2: {"stdout": PLAIN2}})
+    _start(host)
+    manager, tools = _gateway_tools(host)
+    manager.register_lazy_configs([_remote("only-in-dash-c", "EXA_API_KEY")])
+    report = secret_refs.secret_refs_health(
+        include_names=True, remote_header_names=tools.remote_header_names
+    )
+    gateway["payload"] = {
+        "gateway_diagnostics": {
+            "capabilities": ["secret_refs"],
+            "secret_refs": {**report, "capable": True},
+        }
+    }
+    argv = ["secrets", "migrate-op", "--map", MAPS[1], "--backup"]
+    assert _cli(monkeypatch, *argv) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == (
+        "remote_reference_unsupported"
+    )
+    assert host.store.read_bytes() == STORE.encode()

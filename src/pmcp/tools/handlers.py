@@ -73,6 +73,7 @@ from pmcp.home_identity import home_path
 from pmcp.env_store import (
     CredentialUnavailableError,
     bind_project_root,
+    check_user_store_writable,
     child_process_env,
     credential_unavailable_reason,
     credential_value,
@@ -85,6 +86,7 @@ from pmcp.env_store import (
     scope_store_name,
     set_env_value,
     store_refusal,
+    validate_env_entry,
 )
 from pmcp.feedback_egress import (
     FeedbackProgress,
@@ -156,6 +158,7 @@ from pmcp.provision_gate import (
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
     build_remote_header_env_lookup,
+    collect_remote_header_env_vars,
     resolve_remote_headers,
 )
 from pmcp.types import (
@@ -1006,6 +1009,10 @@ class GatewayTools:
         self._detected_cli_infos: dict[str, CLIInfo] = {}
         self._platform: str | None = None
         self._discovered_server_configs: dict[str, ServerConfig] = {}
+        #: ``server -> variables its headers use`` of the last config load and
+        #: of the manifest it was merged with (:meth:`note_known_servers`).
+        self._configured_header_names: dict[str, list[str]] = {}
+        self._manifest_header_names: dict[str, list[str]] = {}
         # The registry identity each discovered config was pinned to at
         # registration. Written only alongside its config, and only by
         # register_discovered_server; `provision` gates on it (#230).
@@ -2219,6 +2226,8 @@ class GatewayTools:
                     f"Failed to load manifest startup configs: {type(e).__name__}"
                 )
 
+            self.note_known_servers(configs, manifest_servers)
+
             provisioned: dict[str, str | None] = {}
             try:
                 provisioned = self._load_provisioned_registry()
@@ -3331,6 +3340,68 @@ class GatewayTools:
 
         return (manifest_server, auth_env_options, None)
 
+    def note_known_servers(
+        self,
+        configs: Iterable[ResolvedServerConfig],
+        manifest_servers: Mapping[str, ServerConfig] | None = None,
+    ) -> None:
+        """Record what a config load found, for :meth:`remote_header_names`.
+
+        Every configured entry, also one the load's policy skips, and (when
+        given) every manifest entry, any of which can be provisioned. Names
+        only: the variables their headers use, by server.
+        """
+        self._configured_header_names = {
+            config.name: collect_remote_header_env_vars(
+                getattr(config.config, "headers", None)
+            )
+            for config in configs
+        }
+        if manifest_servers is not None:
+            self._manifest_header_names = {
+                name: collect_remote_header_env_vars(server.headers)
+                for name, server in manifest_servers.items()
+            }
+
+    def remote_header_names(self) -> list[str]:
+        """The variables remote servers' headers use NOW: names, never values.
+
+        For the ``secret_refs`` report (Consiliency/pmcp#487 plan 3.2.7): a
+        reference under such a name would be refused in the header. From the
+        manager's live configs (running, lazy, and published for a server
+        that still exists), the registered servers, and the last config load
+        (configured and manifest entries, provisioned ones among them).
+        """
+        running = self._client_manager.get_connected_configs()
+        lazy = self._client_manager.lazy_configs()
+        discovered = self._discovered_server_configs
+        existing = {
+            *running,
+            *lazy,
+            *discovered,
+            *self._configured_header_names,
+            *self._manifest_header_names,
+        }
+        live = [*running.values(), *lazy.values()]
+        live.extend(
+            config
+            for name, config in self._client_manager.published_configs().items()
+            if name in existing
+        )
+        names: set[str] = set()
+        for config in live:
+            names.update(
+                collect_remote_header_env_vars(getattr(config.config, "headers", None))
+            )
+        for server in discovered.values():
+            names.update(collect_remote_header_env_vars(server.headers))
+        for used in (
+            *self._configured_header_names.values(),
+            *self._manifest_header_names.values(),
+        ):
+            names.update(used)
+        return sorted(names)
+
     def _auth_connect_reference_refusal(
         self, scope: str, key: str, value: str
     ) -> str | None:
@@ -3381,7 +3452,10 @@ class GatewayTools:
         if scope != "user":
             yield None
             return
-        async with store_write_lock_async(resolve_scope_path("user")) as lock:
+        path = resolve_scope_path("user")
+        # A refused write creates no lock file: judged first.
+        check_user_store_writable(path)
+        async with store_write_lock_async(path) as lock:
             yield lock
 
     def _normalize_token(self, value: str) -> str:
@@ -3514,6 +3588,7 @@ class GatewayTools:
             custom_config_path=self._custom_config_path,
         )
         configs = filter_self_references(configs)
+        self.note_known_servers(configs)
 
         configured: dict[str, ResolvedServerConfig] = {}
         for config in configs:
@@ -3527,7 +3602,9 @@ class GatewayTools:
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
-        return {config.name: config for config in filter_self_references(configs)}
+        configs = filter_self_references(configs)
+        self.note_known_servers(configs)
+        return {config.name: config for config in configs}
 
     def _status_value(self, server_name: str) -> str:
         """Return a public status string for a server, or unknown."""
@@ -5559,6 +5636,7 @@ class GatewayTools:
             # under it: `pmcp secrets set` or `migrate-op` may have written a
             # reference there since the check above, and one is never
             # overwritten. The environment write below is in the same step.
+            validate_env_entry(env_var, parsed.credential)
             async with self._auth_connect_lock(parsed.scope) as lock:
                 reference_refusal = self._auth_connect_reference_refusal(
                     parsed.scope, env_var, parsed.credential

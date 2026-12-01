@@ -571,7 +571,7 @@ def collect_credential_sources(
         credential_value_sourced,
     )
     from pmcp.manifest.loader import credential_lookup_keys
-    from pmcp.secret_refs import parse_reference
+    from pmcp.secret_refs import parse_reference, source_is_trusted
 
     checks: list[tuple[str, str, str]] = []
     for name, server in sorted(_manifest_servers(project_root).items()):
@@ -579,7 +579,7 @@ def collect_credential_sources(
             try:
                 value = credential_value_sourced(key, root=project_root)
             except CredentialUnavailableError as exc:
-                what = f"unavailable ({exc.reason})"
+                level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads
                 # (a tenant's store answers only that tenant's headers).
                 where = next(
@@ -594,10 +594,21 @@ def collect_credential_sources(
                 if value is None:
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
+                level = "ok"
                 if not _reference_shaped(value):
                     what = "a plain value"
+                elif not source_is_trusted(value.source):
+                    level = "fail"
+                    what = (
+                        "an op:// reference, refused there "
+                        "(credential_unavailable: reference_not_allowed_here)"
+                    )
                 elif parse_reference(str(value)) is None:
-                    what = "an op:// reference (reference_unsupported)"
+                    level = "fail"
+                    what = (
+                        "an op:// reference, refused "
+                        "(credential_unavailable: reference_unsupported)"
+                    )
                 elif reference_is_id_based(str(value)):
                     what = "an op:// reference (id-based)"
                 else:
@@ -608,7 +619,7 @@ def collect_credential_sources(
             checks.append(
                 (
                     "credential-source",
-                    "ok",
+                    level,
                     f"{_manifest_name(name)}: {plain_name(key)} from {where}: {what}.",
                 )
             )
@@ -639,8 +650,8 @@ def collect_gateway_secret_refs(
             (
                 "secret_refs",
                 "ok",
-                "Gateway: no secret_refs report from /health (not reachable, or a "
-                "pmcp that does not resolve op:// references).",
+                "Gateway: /health gave no secret_refs report (no gateway answered "
+                "there, or it runs a pmcp without op:// references).",
             )
         ]
     capabilities = diagnostics.get("capabilities")
@@ -668,8 +679,8 @@ def collect_gateway_secret_refs(
             + (
                 "reports secret_refs"
                 if capable
-                else "does not report secret_refs, so op:// references are not "
-                "written (pmcp secrets set, migrate-op)"
+                else "does not report secret_refs, so `pmcp secrets set NAME op://...` "
+                "and `pmcp secrets migrate-op` refuse to write references"
             )
             + f" ({detail}).",
         )

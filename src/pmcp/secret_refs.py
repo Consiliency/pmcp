@@ -38,7 +38,7 @@ import stat
 import sys
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -1092,7 +1092,11 @@ def shadowing_credential_names() -> list[str]:
     return sorted(names)
 
 
-def secret_refs_health(*, include_names: bool) -> dict[str, Any]:
+def secret_refs_health(
+    *,
+    include_names: bool,
+    remote_header_names: Callable[[], list[str]] | None = None,
+) -> dict[str, Any]:
     """The capability report, evaluated now: enums and names, never values.
 
     ``capable`` when this process resolves references (POSIX), has a usable
@@ -1102,6 +1106,11 @@ def secret_refs_health(*, include_names: bool) -> dict[str, Any]:
     there would arrive through the untrusted environment). ``include_names``
     adds per-name origins (names only); the HTTP gateway passes ``False``
     while HTTP auth is on.
+
+    ``remote_header_names`` (same visibility) answers the variables the
+    gateway's remote servers use in headers now: a reference there is refused
+    (plan 3.2.7), so ``migrate-op`` leaves those names alone. Absent when the
+    gateway cannot say.
     """
     from pmcp.env_store import env_origin, startup_user_store_names
 
@@ -1122,12 +1131,24 @@ def secret_refs_health(*, include_names: bool) -> dict[str, Any]:
     if include_names:
         report["store_names_from_environment_names"] = external_store_names
         report["shadowed_names"] = shadowing_credential_names()
+        if remote_header_names is not None:
+            try:
+                report["remote_header_names"] = sorted(remote_header_names())
+            except Exception:  # noqa: BLE001 - absent: migrate-op refuses
+                logger.warning("secret_refs: remote header names unavailable")
     return report
 
 
-def apply_health_capability(diagnostics: Any, *, include_names: bool) -> Any:
+def apply_health_capability(
+    diagnostics: Any,
+    *,
+    include_names: bool,
+    remote_header_names: Callable[[], list[str]] | None = None,
+) -> Any:
     """A copy of ``diagnostics`` with ``secret_refs`` evaluated now (plan 3.10)."""
-    report = secret_refs_health(include_names=include_names)
+    report = secret_refs_health(
+        include_names=include_names, remote_header_names=remote_header_names
+    )
     updated = diagnostics.model_copy(deep=True)
     capabilities = [
         cap for cap in updated.capabilities if cap != SECRET_REFS_CAPABILITY

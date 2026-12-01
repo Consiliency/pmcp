@@ -1750,14 +1750,18 @@ pmcp secrets migrate-op --backup \
   mismatch, unless `--accept-mismatch NAME` names it. The JSON output holds
   names, short reference ids, `match`/`mismatch` and typed reasons, never a value
   or a reference, and the command exits 1 when it refused.
-- It uses the gate of `pmcp secrets set NAME op://...`: the running HTTP gateway
-  must report `secret_refs` and list its name origins, and this command must
-  find the token file. The gate believes whatever answers `/health` at the
-  gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
+- It uses the gate of `pmcp secrets set NAME op://...`, asked first and again
+  immediately before the write: the running HTTP gateway must report
+  `secret_refs`, list its name origins and list the names its remote servers use
+  in headers, and this command must find the token file. `/health` lists names
+  only while HTTP auth is off. The gate believes whatever answers `/health` at
+  the gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
   authenticate that answer (Consiliency/pmcp#501).
-- Refused: a name the gateway answers from its environment or `~/.env`; a name a
-  remote server's headers use (in your configs, the manifest, or the config
-  given with `pmcp -c FILE`: pass the one your gateway uses); a name another
+- Refused: a name the gateway answers from its environment or `~/.env`, or that
+  `~/.env` sets now; a name a remote server's headers use, by the gateway's own
+  report and by the configs and manifest this command reads (also pass the
+  `--project` and `pmcp -c FILE` your gateway uses; a config that is missing or
+  cannot be read refuses the run); a name another
   store entry expands as `${NAME}`; `OP_*` and other names pmcp never loads, and
   names that are not credentials; an unsupported reference; a name given twice;
   a name that is not in the store, is there twice, or already holds a reference;
@@ -1773,11 +1777,16 @@ pmcp secrets migrate-op --backup \
   the plain values it loaded at startup.
 
 **Writer lock.** `pmcp secrets set`, `pmcp secrets sync`, `gateway.auth_connect`
-and `pmcp secrets migrate-op` hold one lock (`flock` on `pmcp.env.lock` beside the
-user store) while they read and rewrite it, so none overwrites another's change.
-They wait at most 10 seconds, then refuse with `store_locked` and write nothing.
-The lock file is private, empty and stays; do not delete it. Editors and scripts
-do not take the lock: `migrate-op` refuses (`store_changed`) when the file changed
+and `pmcp secrets migrate-op` hold one lock while they read and rewrite the user
+store, so none overwrites another's change: `flock` on an empty, private
+`pmcp.env.lock` beside the file that is rewritten. If `~/.config/pmcp/pmcp.env` is a
+link, that is the link's target, so the lock file can appear in a dotfiles
+repository (add it to that repository's ignore file). They wait at most 10 seconds,
+then refuse with `store_locked` and write nothing. Leave the lock file in place. A
+lock file that is a link, has a second name (a hard link) or belongs to another
+user, as one created by `sudo pmcp` does, is refused (`store_lock_refused`), and so
+is a filesystem without `flock` (`store_lock_unsupported`). Editors and scripts do
+not take the lock: `migrate-op` refuses (`store_changed`) when the file changed
 while it worked, but do not edit the store during another pmcp write. The
 project `.env.pmcp` is not locked. On Windows there is no lock.
 

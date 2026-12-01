@@ -26,7 +26,6 @@ from pmcp.store_lock import (
     STORE_LOCK_REFUSED,
     STORE_LOCKED,
     StoreLockError,
-    lock_path,
     store_write_lock,
     store_write_lock_async,
 )
@@ -59,6 +58,12 @@ HOLDER = textwrap.dedent(
         sys.stdin.read()
     """
 )
+
+
+def lock_path(store: Path) -> Path:
+    """The lock file: a sibling of the file ``store`` leads to."""
+    target = store.resolve()
+    return target.with_name(target.name + ".lock")
 
 
 class Holder:
@@ -281,6 +286,269 @@ def test_a_lock_of_another_store_or_released_is_refused(store: Path) -> None:
             held.require(store.with_name("other.env"))
     with pytest.raises(RuntimeError):
         held.require(store)
+
+
+# --- the lock belongs to the file a write replaces (#510 r1) ---------------------
+
+
+def test_the_lock_is_a_sibling_of_the_resolved_target(store: Path) -> None:
+    dotfiles = store.parent.parent / "dotfiles"
+    dotfiles.mkdir()
+    (dotfiles / "real.env").write_text("A=1\n")
+    store.symlink_to(dotfiles / "real.env")
+    with store_write_lock(store):
+        assert (dotfiles / "real.env.lock").exists()
+    assert [p.name for p in store.parent.iterdir()] == ["pmcp.env"]
+
+
+def test_two_paths_to_one_store_share_the_lock(store: Path) -> None:
+    store.write_text("A=1\n")
+    other = store.parent.parent / "other.env"
+    other.symlink_to(store)
+    with (
+        store_write_lock(store),
+        pytest.raises(StoreLockError) as refused,
+        store_write_lock(other, timeout=0.2),
+    ):
+        pass
+    assert refused.value.reason == STORE_LOCKED
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+@pytest.mark.parametrize("exists", [True, False])
+def test_a_read_only_config_directory_linking_elsewhere_still_writes(
+    host: Host,  # noqa: F811
+    exists: bool,
+) -> None:
+    """The layout main could write (Astra F1, Claude N5.1)."""
+    dotfiles = host.home / "dotfiles"
+    dotfiles.mkdir()
+    target = dotfiles / "pmcp.env"
+    if exists:
+        target.write_text("KEEP_API_KEY=keep\n")
+    host.store.symlink_to(target)
+    _start(host)
+    host.store.parent.chmod(0o500)
+    try:
+        assert _run(_set(host))["ok"] is True
+        assert _run(_sync(host))["ok"] is True
+        assert _run(_auth_connect(host))["ok"] is True
+    finally:
+        host.store.parent.chmod(0o700)
+    values = env_store.read_env_file(target)
+    assert values["NEW_API_KEY"] == SECRET
+    assert values.get("KEEP_API_KEY") == ("keep" if exists else None)
+    assert sorted(p.name for p in dotfiles.iterdir()) == [
+        "pmcp.env",
+        "pmcp.env.lock",
+    ]
+
+
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_the_lock_works_by_descriptor_and_by_pathname(
+    store: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    from pmcp import atomic_write
+
+    if not dir_fd:
+        monkeypatch.setattr(atomic_write, "_DIR_FD_SUPPORTED", False)
+    target = store.with_name("real.env")
+    store.symlink_to("real.env")
+    with store_write_lock(store) as held:
+        held.verify()
+        assert target.with_name("real.env.lock").exists()
+
+
+def test_a_store_name_no_sibling_can_extend_is_still_locked(store: Path) -> None:
+    long = store.with_name("n" * 253)
+    long.write_text("A=1\n")
+    store.symlink_to(long)
+    with store_write_lock(store) as held:
+        held.verify()
+    names = {p.name for p in store.parent.iterdir()} - {"pmcp.env", long.name}
+    assert len(names) == 1 and names.pop().startswith(".pmcp-")
+
+
+def test_a_link_re_pointed_while_waiting_locks_the_new_target(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    for name in ("one", "two"):
+        store.with_name(name).write_text("A=1\n")
+    store.symlink_to("one")
+    real = fcntl.flock
+    moved: list[int] = []
+
+    def move_then_lock(fd: int, how: int) -> None:
+        if not moved and how != fcntl.LOCK_UN:
+            moved.append(fd)
+            store.unlink()
+            store.symlink_to("two")
+        real(fd, how)
+
+    monkeypatch.setattr(fcntl, "flock", move_then_lock)
+    with store_write_lock(store, timeout=30) as held:
+        held.verify()
+        monkeypatch.undo()
+        with (
+            pytest.raises(StoreLockError),
+            store_write_lock(store.with_name("two"), timeout=0.2),
+        ):
+            pass
+        with store_write_lock(store.with_name("one"), timeout=30):
+            pass
+
+
+def test_a_link_that_keeps_moving_is_typed(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    for name in ("one", "two"):
+        store.with_name(name).write_text("A=1\n")
+    store.symlink_to("one")
+    real = fcntl.flock
+
+    def move_then_lock(fd: int, how: int) -> None:
+        if how != fcntl.LOCK_UN:
+            to = "one" if os.readlink(store) == "two" else "two"
+            store.unlink()
+            store.symlink_to(to)
+        real(fd, how)
+
+    monkeypatch.setattr(fcntl, "flock", move_then_lock)
+    with pytest.raises(StoreLockError) as refused, store_write_lock(store, timeout=0.2):
+        pass
+    assert refused.value.reason == "store_retargeted"
+
+
+def test_a_write_never_lands_on_a_target_that_is_not_the_locked_one(
+    host: Host,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("one", "two"):
+        host.store.with_name(name).write_text("KEEP_API_KEY=keep\n")
+    host.store.symlink_to("one")
+    _start(host)
+    real = env_store.read_store_for_update
+    reads: list[int] = []
+
+    def move_after_the_locked_read(*args: Any, **kwargs: Any) -> Any:
+        values = real(*args, **kwargs)
+        reads.append(1)
+        if len(reads) == 2:  # the first is judged before the lock
+            host.store.unlink()
+            host.store.symlink_to("two")
+        return values
+
+    monkeypatch.setattr(env_store, "read_store_for_update", move_after_the_locked_read)
+    with pytest.raises(StoreLockError) as refused:
+        env_store.set_env_value("user", "NEW_API_KEY", SECRET)
+    assert refused.value.reason == "store_retargeted"
+    for name in ("one", "two"):
+        assert host.store.with_name(name).read_text() == "KEEP_API_KEY=keep\n"
+
+
+def _files(directory: Path) -> set[str]:
+    return {str(p.relative_to(directory)) for p in directory.rglob("*")}
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["to-directory", "dangling-directory", "fifo", "loop", "not-utf8", "bad-entry"],
+)
+@pytest.mark.parametrize("writer", ["set", "sync", "auth_connect"])
+def test_a_refused_target_leaves_no_lock_file(
+    host: Host,  # noqa: F811
+    shape: str,
+    writer: str,
+) -> None:
+    _start(host)
+    store = host.store
+    if shape == "to-directory":
+        store.with_name("d").mkdir()
+        store.symlink_to("d")
+    elif shape == "dangling-directory":
+        store.symlink_to("d/")
+    elif shape == "fifo":
+        os.mkfifo(store)
+    elif shape == "loop":
+        store.symlink_to("pmcp.env")
+    elif shape == "not-utf8":
+        store.write_bytes(b"A=\xff\n")
+    else:
+        store.write_text("bad-name=1\n")
+    before = _files(host.home)
+    out = _run(
+        {"set": _set, "sync": _sync, "auth_connect": _auth_connect}[writer](host)
+    )
+    assert out["ok"] is False
+    assert _files(host.home) == before
+
+
+@pytest.mark.parametrize(("key", "value"), [("bad-name", "v"), ("K_API_KEY", "a\nb")])
+def test_an_invalid_entry_is_refused_before_the_lock(
+    host: Host,  # noqa: F811
+    key: str,
+    value: str,
+) -> None:
+    host.store.parent.rmdir()
+    _start(host)
+    out = _run(secrets.run_secrets_set(_set_args(host, key, value)))
+    assert out["ok"] is False
+    with pytest.raises(ValueError):
+        env_store.set_env_value("user", key, value)
+    assert not host.store.parent.exists()
+
+
+def test_auth_connect_refuses_a_multi_line_value_before_the_lock(
+    host: Host,  # noqa: F811
+) -> None:
+    _start(host)
+    out = _run(
+        _tools(host).auth_connect(
+            {"server_name": "brightdata", "credential": "a\nb", "scope": "user"}
+        )
+    )
+    assert not out.ok and _files(host.store.parent) == set()
+
+
+def test_the_release_is_explicit_so_a_forked_child_does_not_keep_the_lock(
+    store: Path,
+) -> None:
+    """A fork shares the open file description; LOCK_UN releases it anyway."""
+    read_end, write_end = os.pipe()
+    with store_write_lock(store):
+        child = os.fork()
+        if child == 0:  # pragma: no cover - the child
+            os.close(write_end)
+            os.read(read_end, 1)  # until the parent closes its end
+            os._exit(0)
+    try:
+        with store_write_lock(store, timeout=30):
+            pass
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+        os.waitpid(child, 0)
+
+
+def test_a_hard_linked_lock_file_says_so(store: Path) -> None:
+    store.with_name("victim").touch()
+    os.link(store.with_name("victim"), lock_path(store))
+    with pytest.raises(StoreLockError, match="hard link"), store_write_lock(store):
+        pass
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens anything")
+def test_a_lock_file_this_user_cannot_open_is_typed(store: Path) -> None:
+    """As one ``sudo pmcp`` created: root's, 0600."""
+    lock_path(store).touch()
+    lock_path(store).chmod(0)
+    with pytest.raises(StoreLockError) as refused, store_write_lock(store):
+        pass
+    assert refused.value.reason == STORE_LOCK_REFUSED
 
 
 # --- every writer takes it -------------------------------------------------------

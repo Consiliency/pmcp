@@ -1567,13 +1567,23 @@ you write one:
   all or none, after comparing each one with its current value: run it with
   `--check` first, then with `--backup` (see the README). It refuses until the
   running gateway reports `secret_refs`.
-- Every pmcp command that writes the user store now holds a lock on
-  `pmcp.env.lock` beside it, also when you use no references. A directory that
-  pmcp cannot create that file in (a read-only `~/.config/pmcp` whose `pmcp.env`
-  links elsewhere) makes `pmcp secrets set` and `pmcp secrets sync` to the user
-  store, and a user-scope `gateway.auth_connect`, refuse; they also refuse
-  (`store_locked`) when another pmcp process holds the lock for 10 seconds. The
-  project store and Windows are unchanged.
+- Every pmcp command that writes the user store now holds a lock on an empty
+  `pmcp.env.lock` beside the file it rewrites, also when you use no references. If
+  `pmcp.env` is a link, the lock file appears beside the link's target (in a dotfiles
+  repository, add it to the ignore file). `pmcp secrets set` and `pmcp secrets sync`
+  to the user store, and a user-scope `gateway.auth_connect`, refuse in these cases
+  that worked before: another pmcp process holds the lock for 10 seconds
+  (`store_locked`); something else already has that name beside the store -- a
+  link, a directory, a hard-linked file -- or the lock file belongs to another user
+  (`store_lock_refused`); the filesystem has no `flock`
+  (`store_lock_unsupported`). Running `sudo pmcp` against your own home creates the
+  lock file as root: remove it, or give it back to yourself:
+
+```bash
+sudo chown "$(id -un)" ~/.config/pmcp/pmcp.env.lock
+```
+
+- The project store and Windows are unchanged.
 
 ### Bright Data's key is checked with the provider
 

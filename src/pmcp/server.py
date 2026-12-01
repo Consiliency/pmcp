@@ -923,6 +923,8 @@ class GatewayServer:
                 f"Failed to load manifest startup configs: {type(e).__name__}"
             )
 
+        self._gateway_tools.note_known_servers(configs, manifest_servers)
+
         enabled_auto_start = load_enabled_auto_start(
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
@@ -1112,6 +1114,7 @@ class GatewayServer:
                 resource_server_audience=self._resource_server_audience,
                 required_scopes=self._required_scopes,
                 allowed_origins=self._allowed_origins,
+                remote_header_names=self._gateway_tools.remote_header_names,
             )
             logger.info(
                 f"MCP Gateway server started (http://{self._host}:{self._port})"

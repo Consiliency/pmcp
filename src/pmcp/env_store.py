@@ -1718,6 +1718,37 @@ def _operator_owned_directory(directory: Path) -> bool:
     return is_operator_owned(directory, store_directories=False)
 
 
+def home_dotenv_names() -> frozenset[str]:
+    """The names the operator's ``~/.env`` sets NOW: never their values.
+
+    Read from the file, not from this process's environment (whose external
+    values hide what the file sets): the file the startup load finds, when it
+    is the operator's, and ``~/.env`` itself, which a gateway installed
+    elsewhere may find. One that exists and cannot be read raises
+    :class:`CredentialUnavailableError` (``store_unreadable``).
+    """
+    from dotenv import find_dotenv
+
+    from pmcp.home_identity import optional_home_path
+
+    candidates = [Path(found)] if (found := find_dotenv()) else []
+    home = optional_home_path(".env")
+    if home is not None and home not in candidates:
+        candidates.append(home)
+    names: set[str] = set()
+    for path in candidates:
+        if not _operator_owned_directory(path.parent):
+            continue  # a repository's: never loaded into the environment
+        try:
+            text = read_env_text(path)
+        except (OSError, ValueError) as exc:
+            raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+        if text is not None:
+            parsed = dotenv_values(stream=io.StringIO(text), interpolate=False)
+            names.update(key for key in parsed if parsed[key] is not None)
+    return frozenset(names)
+
+
 def load_discovered_dotenv(path: Path) -> None:
     """Load the ``.env`` python-dotenv's startup walk found, by WHERE it is.
 
@@ -1989,7 +2020,11 @@ def store_refusal(
 
 
 def write_env_file(
-    path: Path, values: dict[str, str], *, confine_to: Path | None
+    path: Path,
+    values: dict[str, str],
+    *,
+    confine_to: Path | None,
+    held: StoreLock | None = None,
 ) -> None:
     """Write key/value pairs to a .env file atomically, at mode 0600.
 
@@ -2011,6 +2046,9 @@ def write_env_file(
     project root for the project store, which pmcp never reads or writes through
     a symlink (one is refused with ``ConfinedWriteError``, never written through
     and never replaced), and ``None`` for the user store.
+
+    ``held`` is the user store's writer lock: verified immediately before the
+    rename, so a write never lands on another file than the locked one.
     """
     _validate_env_values(values)
 
@@ -2039,6 +2077,7 @@ def write_env_file(
         confine_to=confine_to,
         mode=0o600,
         prefix=".pmcp-env-",
+        precommit=None if held is None else held.verify,
     )
 
 
@@ -2344,16 +2383,34 @@ def set_env_value(
     A user-scope read-modify-write holds the store's writer lock
     (``pmcp.store_lock``): taken here, or the caller's (``held``).
     """
+    validate_env_entry(key, value)
+
+    path = resolve_scope_path(scope, project)
+    with scope_write_lock(scope, path, held=held) as lock:
+        values = read_store_for_update(scope, path)
+        values[key] = value
+        write_env_file(
+            path, values, confine_to=scope_confinement(scope, path), held=lock
+        )
+    return path
+
+
+def validate_env_entry(key: str, value: str) -> None:
+    """Raise ``ValueError`` for a key or value no store can hold.
+
+    Judged by every writer BEFORE it takes the lock: a refused write leaves
+    nothing behind, not even a lock file.
+    """
     validate_env_var_name(key)
     if "\n" in value or "\r" in value:
         raise ValueError("Credential values must not contain newlines")
 
-    path = resolve_scope_path(scope, project)
-    with scope_write_lock(scope, path, held=held):
-        values = read_store_for_update(scope, path)
-        values[key] = value
-        write_env_file(path, values, confine_to=scope_confinement(scope, path))
-    return path
+
+def check_user_store_writable(path: Path) -> None:
+    """Raise what a rewrite of the user store would be refused with, before
+    its lock file is created: a store that cannot be read, parsed or written
+    back (an entry no writer writes)."""
+    _validate_env_values(read_store_for_update("user", path))
 
 
 @contextlib.contextmanager
@@ -2372,6 +2429,7 @@ def scope_write_lock(
         held.require(path)
         yield held
     else:
+        check_user_store_writable(path)
         with store_write_lock(path) as lock:
             yield lock
 
@@ -2532,11 +2590,11 @@ def replace_store_values(data: bytes, replacements: Mapping[str, str]) -> bytes:
             continue
         replaced = _replace_binding_value(original, replacements[binding.key])
         if replaced is None:
-            raise StoreRewriteError("rewrite_unsafe", binding.key)
+            raise StoreRewriteError("rewrite_unsafe")
         out.append(replaced)
     new = "".join(out).encode("utf-8")
     if list(store_entries(new).items()) != [
-        (key, replacements.get(key, value)) for key, value in old.items()
+        (entry, replacements.get(entry, value)) for entry, value in old.items()
     ]:
         raise StoreRewriteError("rewrite_unsafe")
     return new
@@ -2566,7 +2624,12 @@ def backup_user_store(snapshot: UserStoreSnapshot, *, held: StoreLock) -> str:
     """
     held.require(snapshot.path)
     name = _backup_name(snapshot.path.name)
-    create_exclusive(snapshot.path.parent, name, snapshot.data, 0o600)
+    try:
+        create_exclusive(snapshot.path.parent, name, snapshot.data, 0o600)
+    except FileExistsError:
+        raise StoreRewriteError("backup_exists") from None
+    except OSError:
+        raise StoreRewriteError("backup_failed") from None
     return name
 
 

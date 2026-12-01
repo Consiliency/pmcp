@@ -242,13 +242,27 @@ def _drive_write_env_file(home: Path, project: Path) -> Path:
 
 
 def _drive_rewrite_user_store(home: Path, project: Path) -> Path:
+    from unittest.mock import MagicMock
+
     from pmcp.env_store import UserStoreSnapshot, rewrite_user_store
-    from pmcp.store_lock import store_write_lock
+    from pmcp.store_lock import StoreLock, store_write_lock
 
     store = _user_store(home)
     unrelated = _plant(store)
-    with store_write_lock(store) as held, pytest.raises(OSError):
-        rewrite_user_store(UserStoreSnapshot(store, (), b"A=1\n"), b"A=2\n", held=held)
+    # The lock refuses the target itself, and creates nothing.
+    with pytest.raises(OSError), store_write_lock(store):
+        pass
+    assert sorted(p.name for p in store.parent.iterdir()) == [
+        "pmcp.env",
+        "unrelated.x",
+    ]
+    # And so does the write, whatever lock it is handed.
+    with pytest.raises(OSError):
+        rewrite_user_store(
+            UserStoreSnapshot(store, (), b"A=1\n"),
+            b"A=2\n",
+            held=MagicMock(spec=StoreLock),
+        )
     return unrelated
 
 
