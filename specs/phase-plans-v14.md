@@ -222,7 +222,7 @@ Dynamic skills, directory discovery expanding approval, implicit tool grants or 
 
 **Key files**
 - `src/pmcp/skills/upstream.py`, `src/pmcp/skills/relay.py`, `src/pmcp/skills/policy.py` (new)
-- `src/pmcp/server.py`, `src/pmcp/client/manager.py`, `src/pmcp/resource_routing.py`
+- `src/pmcp/server.py`, `src/pmcp/client/manager.py`, `src/pmcp/resource_routing.py`, `src/pmcp/tools/handlers.py`
 - `src/pmcp/config/loader.py`, `src/pmcp/cli_commands/doctor.py`, `src/pmcp/types.py`, `src/pmcp/env_store.py`, `pyproject.toml`
 
 **Depends on**
