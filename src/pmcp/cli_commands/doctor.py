@@ -196,8 +196,8 @@ def _not_opt_in_able(value: object) -> str:
     if not isinstance(value, str) or parse_reference(value) is not None:
         return ""
     return (
-        " It is not in the form pmcp resolves (reference_unsupported), so the "
-        "server could not opt in with it."
+        " It is not in the form pmcp resolves: a server that opts in is refused "
+        "with it (reference_unsupported)."
     )
 
 
