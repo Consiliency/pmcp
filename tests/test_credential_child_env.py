@@ -39,7 +39,15 @@ class TestRealSymbolsRealArity:
 
     def test_build_install_child_env_arity(self) -> None:
         sig = inspect.signature(build_install_child_env)
-        assert list(sig.parameters) == ["server_config", "project_root", "secrets"]
+        assert list(sig.parameters) == [
+            "server_config",
+            "project_root",
+            "secrets",
+            "captured",
+        ]
+        # ``captured``: an out-parameter for the provider check (plan 3.8).
+        assert sig.parameters["captured"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert sig.parameters["captured"].default is None
         # ``secrets``: the values its op:// references resolved to, keyword-only
         # (Consiliency/pmcp#487 plan 3.5); omitted, a reference fails closed.
         assert sig.parameters["secrets"].kind is inspect.Parameter.KEYWORD_ONLY

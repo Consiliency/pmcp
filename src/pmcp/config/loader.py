@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pmcp.argument_errors import describe_value, exception_text
+from pmcp.auth_check import (
+    AUTH_CHECK_NOT_ALLOWED_HERE,
+    AuthCheck,
+    AuthCheckRefusedError,
+    trusted_auth_check,
+)
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.display import display_safe
 from pmcp.parsing import load_json
@@ -1284,11 +1290,18 @@ def load_configs(
             )
             if entry.credential_unavailable is None:
                 entry.credential_unavailable = _static_reference_failure(entry)
+            entry.auth_check_refused = _refused_auth_check(name, config)
+            entry.auth_check = _configured_auth_check(
+                manifest_servers.get(name) if manifest_servers else None,
+                local_merged,
+                merge_sources,
+            )
             return entry
         return ResolvedServerConfig(
             name=name,
             source=cast(Literal["project", "user", "custom", "manifest"], source),
             config=resolved_config,
+            auth_check_refused=_refused_auth_check(name, config),
         )
 
     # 1. Load project config (highest priority)
@@ -1616,6 +1629,7 @@ def _manifest_server_to_config(
     # with the runtime env_var as a legacy fallback, but is always injected into
     # the subprocess under the runtime env_var the downstream server reads.
     credential_sources: dict[str, str] = {}
+    looked_up = False
     opted_in = bool(getattr(server, "resolve_secret_refs", False)) and (
         getattr(server, "entry_origin", None) in _OPERATOR_MANIFEST_ORIGINS
     )
@@ -1633,6 +1647,7 @@ def _manifest_server_to_config(
                 credential_sources[server.env_var] = consumer_source_kind(
                     server, getattr(env_value, "source", "unknown")
                 )
+                looked_up = True
                 break
 
     resolved = ResolvedServerConfig(
@@ -1647,6 +1662,8 @@ def _manifest_server_to_config(
         credential_sources=credential_sources,
         resolve_secret_refs=opted_in,
     )
+    if looked_up:
+        resolved.auth_check = manifest_auth_check(server)
     # Static reference failures (grammar, source, token file) are known
     # without calling op, and are typed like an unreadable store
     # (Consiliency/pmcp#487 plan 3.5).
@@ -1661,6 +1678,61 @@ def _manifest_server_to_config(
         # server is resolved (plan 3.1, #499 r2 R2-N1).
         resolved.credential_unavailable = reason
     return resolved
+
+
+def manifest_auth_check(server: object) -> AuthCheck | None:
+    """The provider check of a manifest entry whose credential pmcp looked up.
+
+    ``None`` for an entry that may not have one (an overlay's, a discovered
+    server's): the refusal never stops the server (plan 3.8).
+    """
+    try:
+        return trusted_auth_check(server)
+    except AuthCheckRefusedError as refused:
+        logger.warning(f"Refused a server's auth_check: {refused.reason}")
+        return None
+
+
+def _refused_auth_check(name: str, config: object) -> str | None:
+    """The typed refusal of an ``auth_check`` in a config file, if it has one."""
+    if not getattr(config, "auth_check_declared", False):
+        return None
+    logger.warning(
+        f"Configured server '{display_safe(name)}': refused its auth_check "
+        f"({AUTH_CHECK_NOT_ALLOWED_HERE}); only pmcp's shipped manifest may "
+        "declare one"
+    )
+    return AUTH_CHECK_NOT_ALLOWED_HERE
+
+
+def _configured_auth_check(
+    manifest_server: "ManifestServerConfig | None",
+    merged: LocalMcpServerConfig,
+    merge_sources: Mapping[str, str],
+) -> AuthCheck | None:
+    """The provider check for a configured server that duplicates a shipped one.
+
+    Only when pmcp's own lookup supplied the credential (a value the entry
+    sets itself may belong to anything), and only when the entry runs the
+    package the shipped entry runs: a same-named server that runs something
+    else may use the credential with another provider.
+    """
+    if manifest_server is None or manifest_server.env_var not in merge_sources:
+        return None
+    if merged.command != manifest_server.command:
+        return None
+    package = _run_package(manifest_server.args)
+    if package is None or _run_package(merged.args) != package:
+        return None
+    return manifest_auth_check(manifest_server)
+
+
+def _run_package(args: Sequence[str]) -> str | None:
+    """The package name an ``npx`` argument list runs, read as provisioning
+    reads it (``provision_gate``): an argument pmcp cannot place hides it."""
+    from pmcp.provision_gate import npx_package_name
+
+    return npx_package_name(list(args))
 
 
 def consumer_source_kind(server: object, kind: str) -> str:

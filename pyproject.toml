@@ -76,6 +76,11 @@ dependencies = [
     # since httpx2.AsyncClient's own default is False. The floor matches
     # mcp 2.0.0's own `Requires-Dist: httpx2>=2.5.0`.
     "httpx2>=2.5.0,<3.0.0",
+    # certifi is auth_check.py's trust roots (Consiliency/pmcp#487): a provider
+    # check verifies TLS against a fixed bundle, never SSL_CERT_FILE or
+    # SSL_CERT_DIR. Declared directly rather than left transitive through
+    # httpx. The floor excludes CVE-2024-39689's removed roots.
+    "certifi>=2024.7.4",
     # jsonschema is for server.py's restored tool input-schema validation.
     # mcp 1.x's low-level Server did `jsonschema.validate(instance=arguments,
     # schema=tool.inputSchema)` inside its call_tool decorator; mcp 2.0.0's

@@ -16,7 +16,7 @@ import signal
 import string
 import time
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import NamedTuple, Any, Iterator, TypeVar
@@ -58,6 +58,7 @@ from pmcp.credential_state import (
     CredentialUnavailableError,
 )
 from pmcp.env_store import bind_project_root, sanitized_subprocess_env
+from pmcp import auth_check as _auth_check
 from pmcp import secret_refs as _secret_refs
 from pmcp.secret_refs import SpawnSecrets
 from pmcp.secret_registry import redact_registered, redact_registered_in
@@ -1678,6 +1679,10 @@ class ClientManager:
         self._config_generations: dict[str, int] = {}
         self._config_fingerprints: dict[str, str] = {}
         self._published_configs: dict[str, ResolvedServerConfig] = {}
+        # Which servers' current credential their provider rejected, and the
+        # one check in flight per server (Consiliency/pmcp#487 plan 3.8).
+        self._credential_states = _auth_check.CredentialStates()
+        self._auth_check_tasks: dict[str, asyncio.Task[None]] = {}
         # Set once by `abandon_all_now()` and never cleared: see
         # `_connect_server`.
         self._abandoned = False
@@ -1848,6 +1853,86 @@ class ClientManager:
             status.last_error = state
         logger.warning(message)
         return message
+
+    # --- Provider credential checks (plan 3.8) -------------------------------
+
+    def credential_rejected(self, name: str) -> bool:
+        """Did the provider reject the credential ``name`` was last started with?"""
+        return self._credential_states.rejected(name)
+
+    def rejected_names(self) -> list[str]:
+        return [
+            n for n in self._credential_states.names() if self.credential_rejected(n)
+        ]
+
+    def forget_credential(self, name: str) -> None:
+        """The credential ``name`` was started with is gone: drop its
+        rejection and any check still in flight."""
+        self._cancel_auth_check(name)
+        self._credential_states.forget(name)
+
+    def configured_names(self) -> set[str]:
+        """The names whose published config came from a config file."""
+        return {
+            name
+            for name, config in self._published_configs.items()
+            if config.source != "manifest"
+        }
+
+    def _start_auth_check(
+        self,
+        name: str,
+        child_env: Mapping[str, str | None],
+        credential: _auth_check.SpawnCredential | None,
+        *,
+        complete: bool = True,
+    ) -> None:
+        """Record a successful spawn and check its credential in the background.
+
+        ``child_env`` is the environment the child was started with (unless
+        ``complete`` is false: as much of it as is known), and ``credential``
+        the value taken from it: nothing is looked up again. Synchronous, and
+        a failure here never reaches the connect: the check runs in a task of
+        its own, outside the lifecycle lock, so it neither delays nor aborts
+        the connect. A check still in flight for an earlier spawn is
+        cancelled; its answer would not count.
+        """
+        self._cancel_auth_check(name)
+        try:
+            ticket = self._credential_states.spawned(
+                name, child_env, credential, complete=complete
+            )
+        except Exception as exc:  # noqa: BLE001 - by type only: value-free
+            logger.warning(f"[{name}] auth_check not started: {type(exc).__name__}")
+            return
+        if ticket is None or credential is None:
+            return
+        task = asyncio.create_task(
+            self._run_auth_check(ticket, credential), name=f"auth-check-{name}"
+        )
+        self._auth_check_tasks[name] = task
+        self._track_background_task(task, name)
+
+        def forget(done: asyncio.Task[None]) -> None:
+            if self._auth_check_tasks.get(name) is done:
+                self._auth_check_tasks.pop(name, None)
+
+        task.add_done_callback(forget)
+
+    def _cancel_auth_check(self, name: str) -> None:
+        _cancel_without_waiting(self._auth_check_tasks.pop(name, None))
+
+    async def _run_auth_check(
+        self,
+        ticket: _auth_check.CheckTicket,
+        credential: _auth_check.SpawnCredential,
+    ) -> None:
+        outcome = await _auth_check.run_auth_check(credential)
+        if self._credential_states.answer(ticket, outcome) and outcome == "rejected":
+            logger.warning(
+                f"[{ticket.name}] credential_rejected: the provider rejected the "
+                "credential this server was started with"
+            )
 
     async def _prepare_configs(
         self,
@@ -2407,6 +2492,7 @@ class ClientManager:
             # holding the lock). Cancel it either way, or its next attempt
             # spawns after this disconnect. (Its `_connect_singleflight`
             # drops the `_connect_tasks` entry as the cancel unwinds.)
+            self._cancel_auth_check(name)
             self._cancel_background_tasks_now(server_name=name)
             raise
         try:
@@ -2418,6 +2504,7 @@ class ClientManager:
         self, name: str, cancelled: int
     ) -> tuple[bool, int, str | None]:
         """`disconnect_server`'s teardown, with the lifecycle lock held."""
+        self._cancel_auth_check(name)
         managed = self._clients.get(name)
         # Re-cancel inside the lock: requests may have been queued in the
         # window between the pre-lock inspection above and acquiring the
@@ -3728,6 +3815,8 @@ class ClientManager:
             _secret_refs.apply_overlay(local_config.env, overlay), self._project_root
         )
         del overlay
+        # The exact value this child is given, for the provider check.
+        credential = _auth_check.spawn_credential(config.auth_check, env)
 
         # Spawn process (semaphore caps concurrent spawns to avoid FD exhaustion)
         async with self._spawn_semaphore:
@@ -3761,6 +3850,8 @@ class ClientManager:
         # checked (round 12).
         self._register_or_kill(name, managed)
         self._watch_server_group(name, managed)
+        self._start_auth_check(name, env, credential)
+        del credential
 
         # Start reading stderr in background
         if process.stderr:
@@ -3871,6 +3962,7 @@ class ClientManager:
         self._connect_tasks.clear()
         self._reconnect_tasks.clear()
         self._reconcile_tasks.clear()
+        self._auth_check_tasks.clear()
 
     def _abandon_client_io(self, name: str, managed: ManagedClient) -> None:
         """Everything a teardown must still do when its caller has been
@@ -3900,6 +3992,8 @@ class ClientManager:
         """
         if managed.status.status == ServerStatusEnum.ONLINE:
             managed.status.status = ServerStatusEnum.OFFLINE
+        if self._clients.get(name) in (None, managed):
+            self._cancel_auth_check(name)  # not a replacement's
         for task in (
             managed.read_task,
             managed.stderr_task,
@@ -4194,6 +4288,9 @@ class ClientManager:
             )
 
             status.status = ServerStatusEnum.ONLINE
+            # Not a local child any more: nothing known about one's credential
+            # describes this connection.
+            self.forget_credential(name)
             status.tool_count = indexed
             status.resource_count = resource_count
             status.prompt_count = prompt_count
@@ -5032,6 +5129,8 @@ class ClientManager:
         """Disconnect from all servers while caller owns the lifecycle boundary."""
         # Stop health monitor if running
         self.stop_health_monitor()
+        for name in list(self._auth_check_tasks):
+            self._cancel_auth_check(name)
 
         async def _shutdown_one(name: str, managed: ManagedClient) -> None:
             try:
@@ -5256,6 +5355,9 @@ class ClientManager:
                 await self._disconnect_server_locked(name, 0)
         else:
             await self._disconnect_all_unlocked()
+        for name in self._credential_states.names():
+            if name not in {c.name for c in configs} and name not in self._clients:
+                self.forget_credential(name)
         ready = [config for config in configs if config.name not in held]
         if any(_nonempty(secrets.get(config.name)) for config in ready):
             return await self._connect_all_unlocked(ready, secrets=secrets)
@@ -5266,6 +5368,8 @@ class ClientManager:
         name: str,
         process: asyncio.subprocess.Process,
         config: ResolvedServerConfig,
+        *,
+        evidence: _auth_check.SpawnEvidence | None = None,
     ) -> None:
         """Adopt an already-running subprocess as a managed MCP client.
 
@@ -5276,6 +5380,10 @@ class ClientManager:
             name: Server name
             process: Running subprocess with stdin/stdout pipes
             config: Server configuration
+            evidence: What the process was really started with (the variables
+                provider checks name, and the credential to check;
+                Consiliency/pmcp#487 plan 3.8), captured when it was spawned;
+                never looked up again here. ``None``: unknown
 
         Adoption registers a client, so it holds the lifecycle lock like
         every other path that registers or tears one down: it waits for a
@@ -5315,7 +5423,7 @@ class ClientManager:
             release(process)
             raise
         try:
-            await self._adopt_process_locked(name, process, config)
+            await self._adopt_process_locked(name, process, config, evidence)
         finally:
             self._lifecycle_lock.release()
 
@@ -5354,6 +5462,7 @@ class ClientManager:
         name: str,
         process: asyncio.subprocess.Process,
         config: ResolvedServerConfig,
+        evidence: _auth_check.SpawnEvidence | None = None,
     ) -> None:
         """`adopt_process` with the lifecycle lock held."""
         # Re-checked under the lock (abandonment may have run while this
@@ -5420,6 +5529,13 @@ class ClientManager:
         # meanwhile ran `abandon_all_now()` (round 12, codex F001).
         self._register_or_kill(name, managed)
         self._watch_server_group(name, managed)
+        self._start_auth_check(
+            name,
+            {} if evidence is None else evidence.values,
+            None if evidence is None else evidence.credential,
+            complete=False,
+        )
+        del evidence
 
         # Start reading stderr in background (if available)
         if process.stderr:

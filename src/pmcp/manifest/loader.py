@@ -18,6 +18,14 @@ from typing import Any, Literal, cast
 import yaml
 
 from pmcp.argument_errors import exception_text
+from pmcp.auth_check import (
+    AUTH_CHECK_INVALID,
+    AUTH_CHECK_NOT_ALLOWED_HERE,
+    AuthCheck,
+    AuthCheckRefusedError,
+    declares_auth_check,
+    parse_auth_check,
+)
 from pmcp.home_identity import optional_home_path, spelled_home
 
 from pmcp.manifest.attribution import attribution_pass, quiet_during_attribution
@@ -94,6 +102,15 @@ def _shipped_manifest_entries() -> dict[str, dict[str, Any]]:
         for name, entry in servers.items()
         if isinstance(name, str) and isinstance(entry, dict)
     }
+
+
+def auth_check_env_vars() -> frozenset[str]:
+    """The credential variables of the checks pmcp's SHIPPED manifest declares."""
+    return frozenset(
+        entry["env_var"]
+        for entry in _shipped_manifest_entries().values()
+        if declares_auth_check(entry) and isinstance(entry.get("env_var"), str)
+    )
 
 
 def entry_log_name(name: object, *, manifest_derived: bool) -> str:
@@ -307,6 +324,11 @@ class ServerConfig:
     # Per extra_env key, the source that set it (same kinds): an overlay's
     # server_env patch changes the source of the keys it patches.
     extra_env_sources: dict[str, str] = field(default_factory=dict)
+    # The provider check for this server's credential (Consiliency/pmcp#487
+    # plan 3.8). Set by the manifest build from pmcp's SHIPPED file only; a
+    # declaration in an overlay is refused (``auth_check_refused``).
+    auth_check: AuthCheck | None = None
+    auth_check_refused: str | None = None
 
 
 def credential_storage_key(server: Any) -> str | None:
@@ -1789,6 +1811,15 @@ def _parse_overlay_document(
                     f"overlay {path}: {_rejection_reason(exc)}"
                 )
                 continue
+            if declares_auth_check(server_data):
+                # The entry loads without it: it would choose where a
+                # credential is sent.
+                logger.warning(
+                    f"Refused the auth_check of an overlay entry "
+                    f"({_server_label(name)}) in {path}: "
+                    f"{AUTH_CHECK_NOT_ALLOWED_HERE}"
+                )
+                server = replace(server, auth_check_refused=AUTH_CHECK_NOT_ALLOWED_HERE)
             servers[name] = server
     elif raw_servers:
         logger.warning(f"Skipping 'servers' in overlay {path}: not a mapping")
@@ -2118,6 +2149,29 @@ def _with_origin(entry: ServerConfig, origin: str) -> ServerConfig:
     )
 
 
+def _with_auth_check(entry: ServerConfig, data: Any) -> ServerConfig:
+    """``entry`` with the ``auth_check`` its base-manifest ``data`` declares.
+
+    Honoured for pmcp's own shipped file, for a local server with a credential
+    variable; an explicit manifest path (``entry_origin`` ``unknown``) is
+    refused like an overlay. A refusal is recorded and never raised.
+    """
+    if not declares_auth_check(data):
+        return entry
+    try:
+        if entry.url:
+            raise AuthCheckRefusedError(AUTH_CHECK_INVALID)
+        check = parse_auth_check(
+            data.get("auth_check"), entry.env_var, origin=entry.entry_origin
+        )
+    except AuthCheckRefusedError as refused:
+        logger.warning(
+            f"Refused the auth_check of {_server_label(entry.name)}: {refused.reason}"
+        )
+        return replace(entry, auth_check_refused=refused.reason)
+    return replace(entry, auth_check=check)
+
+
 def _build_manifest(
     manifest_path: Path,
     base: bytes,
@@ -2143,8 +2197,9 @@ def _build_manifest(
     servers: dict[str, ServerConfig] = {}
     base_origin = "shipped_manifest" if trusted else "unknown"
     for name, server_data in data.get("servers", {}).items():
-        servers[name] = _with_origin(
-            _parse_server_config(name, server_data), base_origin
+        servers[name] = _with_auth_check(
+            _with_origin(_parse_server_config(name, server_data), base_origin),
+            server_data,
         )
 
     # Weights come from the base alone, before any overlay

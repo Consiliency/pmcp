@@ -642,6 +642,14 @@ servers:
     # PMCP persists/looks up the credential under a namespaced storage key.
     secret_key: "BRIGHTDATA_API_TOKEN"
     env_instructions: "Set API_TOKEN to your Bright Data API key (optional: WEB_UNLOCKER_ZONE, BROWSER_ZONE, PRO_MODE, GROUPS, TOOLS)"
+    # One GET with the key in a header; 401 is Bright Data's documented answer
+    # for a key that is not valid (observed 2026-11-08, Consiliency/pmcp#487).
+    auth_check:
+      host: api.brightdata.com
+      path: /zone/get_active_zones
+      header: Authorization
+      scheme: Bearer
+      rejected_status: 401
 
   # === AI & LLM ===
 

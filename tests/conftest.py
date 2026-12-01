@@ -309,6 +309,21 @@ def isolate_trust_store(
 
 
 @pytest.fixture(autouse=True)
+def no_live_auth_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test contacts a provider (Consiliency/pmcp#487 P3). **Autouse.**
+
+    Every provider check answers "nothing" unless a test points it at its own
+    local endpoint or transport.
+    """
+    from pmcp import auth_check
+
+    async def nothing(_credential: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_check, "_test_overrides", {"transport": nothing})
+
+
+@pytest.fixture(autouse=True)
 def isolate_cwd(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,

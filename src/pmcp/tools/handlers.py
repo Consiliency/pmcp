@@ -14,8 +14,9 @@ import platform
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Literal, cast, NamedTuple
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from contextvars import ContextVar
+from typing import Any, Literal, TypeVar, cast, NamedTuple
 
 import anyio
 from mcp.types import Tool
@@ -58,6 +59,7 @@ from pmcp.config.loader import (
     set_startup_policy,
     summarize_startup_resolution,
 )
+from pmcp.credential_state import REASONS
 from pmcp.errors import ErrorCode, GatewayException, make_error
 from pmcp.home_identity import home_path
 from pmcp.env_store import (
@@ -153,6 +155,7 @@ from pmcp.types import (
     AuthConnectInput,
     AuthConnectOutput,
     AuthEventKind,
+    highest_auth_state,
     CancelInput,
     CancelOutput,
     CapabilityCandidate,
@@ -231,6 +234,7 @@ from pmcp.manifest.loader import (
     requires_credential,
 )
 from pmcp.parsing import load_json, load_json_file
+from pmcp.auth_check import SpawnEvidence
 from pmcp.secret_refs import (
     apply_health_capability,
     apply_overlay,
@@ -309,6 +313,37 @@ def _package_refusal(
         f"Refused to {verb} {operator_safe(server_name)}: {summary} {decision.remedy}"
     )
     return message, ("policy_denied" if decision.reason == "denied" else "unknown")
+
+
+#: What the manager leaves in ``last_error`` of a server whose spawn it refused
+#: for a failed credential lookup.
+_LOOKUP_FAILED = re.compile(
+    rf"credential_unavailable \((?:{'|'.join(sorted(REASONS))})\)(?: for .*)?"
+)
+
+_OutputT = TypeVar("_OutputT")
+
+#: The audit event the current call emitted last. A context variable, so a
+#: concurrent call's event is never taken for this one's.
+_LAST_AUDIT: ContextVar[GatewayAuditEvent | None] = ContextVar(
+    "pmcp_last_audit", default=None
+)
+
+
+def _reports_rejection(
+    call: Callable[[Any, dict[str, Any]], Awaitable[_OutputT]],
+) -> Callable[[Any, dict[str, Any]], Coroutine[Any, Any, _OutputT]]:
+    """Rank a recorded ``credential_rejected`` into ``call``'s own answer
+    (Consiliency/pmcp#487 plan 3.8). With none recorded, nothing changes."""
+
+    @functools.wraps(call)
+    async def ranked(self: Any, input_data: dict[str, Any]) -> _OutputT:
+        _LAST_AUDIT.set(None)
+        output = await call(self, input_data)
+        self._rank_rejection(output, _LAST_AUDIT.get())
+        return output
+
+    return ranked
 
 
 def _refresh_config_unchanged(
@@ -1099,6 +1134,7 @@ class GatewayTools:
                 trace_present=trace_context is not None,
             )
         )
+        _LAST_AUDIT.set(self._audit_events[-1])
 
     @staticmethod
     def _sanitize_error(e: Exception) -> str:
@@ -1141,6 +1177,8 @@ class GatewayTools:
     def _auth_event_for_state(auth_state: str) -> AuthEventKind | None:
         if auth_state == "credential_unavailable":
             return "credential_unavailable"
+        if auth_state == "credential_rejected":
+            return "credential_rejected"
         if auth_state == "insufficient_scope":
             return "insufficient_scope"
         if auth_state == "elicitation_required":
@@ -1148,6 +1186,87 @@ class GatewayTools:
         if auth_state == "policy_denied":
             return "policy_denied"
         return None
+
+    def _credential_rejected(self, server_name: str) -> bool:
+        """Did the provider reject the credential the server was started with?"""
+        probe = getattr(self._client_manager, "credential_rejected", None)
+        return callable(probe) and probe(server_name) is True
+
+    def _server_down(self, server_name: str) -> bool:
+        """No instance of the server runs (or is starting) now."""
+        status = self._client_manager.get_server_status(server_name)
+        return status is None or status.status not in (
+            ServerStatusEnum.ONLINE,
+            ServerStatusEnum.CONNECTING,
+        )
+
+    def _rejection_outranks(self, server_name: str, *states: str) -> bool:
+        """Is ``credential_rejected`` what to report for the server, when the
+        reporting surface computed ``states`` itself (plan 3.8)?
+
+        Not for a server that is down because its credential lookup failed:
+        that outranks a rejection and is reported as it always was.
+        """
+        if not self._credential_rejected(server_name) or (
+            highest_auth_state("credential_rejected", *states) != "credential_rejected"
+        ):
+            return False
+        status = self._client_manager.get_server_status(server_name)
+        return not (
+            self._server_down(server_name)
+            and _LOOKUP_FAILED.fullmatch(getattr(status, "last_error", None) or "")
+        )
+
+    @staticmethod
+    def _credential_rejected_next_step(server_name: str) -> str:
+        return (
+            "The provider rejected this server's credential. Replace it where "
+            "it is kept (the user store, or the 1Password item it references), "
+            f"then gateway.restart_server(server_name='{server_name}')."
+        )
+
+    def _rank_rejection(self, output: Any, event: GatewayAuditEvent | None) -> None:
+        """Report a recorded rejection in ``output`` if it ranks highest there."""
+        invoked = isinstance(output, InvokeOutput)
+        name = output.tool_id.split("::", 1)[0] if invoked else output.server
+        if not self._credential_rejected(name):
+            return
+        if (
+            not invoked
+            and output.auth_state == "missing_auth"
+            and output.missing_env_vars
+            and self._server_down(name)
+        ):
+            # The credential is absent from every layer and nothing runs with
+            # it any more: there is nothing left to be rejected.
+            self._client_manager.forget_credential(name)
+            return
+        if (invoked and output.ok) or not self._rejection_outranks(
+            name, output.auth_state
+        ):
+            return
+        output.auth_state = "credential_rejected"
+        output.next_step = self._credential_rejected_next_step(name)
+        if event is not None:
+            event.auth_state = "credential_rejected"
+            event.auth_event = "credential_rejected"
+
+    def _drop_gone_rejections(self, resolution: Any, removed: set[str]) -> None:
+        """At a refresh: a rejection ends with its credential (absent by the
+        gate ``connect_server`` uses) or its config entry, unless an instance
+        still runs with it (plan 3.8)."""
+        kept = {c.name: c for c in resolution.lazy_configs + resolution.eager_configs}
+        skips = {skip.name: skip.reason for skip in resolution.skipped}
+        names = getattr(self._client_manager, "rejected_names", None)
+        for name in names() if callable(names) else []:
+            gone = name in removed or skips.get(name) == StartupSkipReason.MISSING_AUTH
+            if name in kept:
+                gap = self._configured_duplicate_missing_credential(name, kept[name])
+                gone = gone or (gap is not None and gap[2] is None)
+            elif name not in skips:
+                gone = True
+            if gone and self._server_down(name):
+                self._client_manager.forget_credential(name)
 
     @staticmethod
     def _auth_event_for_challenge(auth_challenge: Any | None) -> AuthEventKind | None:
@@ -1648,6 +1767,7 @@ class GatewayTools:
             feedback_hint=None,
         )
 
+    @_reports_rejection
     async def invoke(self, input_data: dict[str, Any]) -> InvokeOutput:
         """gateway.invoke - Call a downstream tool."""
         audit_started_at = time.monotonic()
@@ -2351,6 +2471,12 @@ class GatewayTools:
                         f"{error or 'unknown error'}"
                     )
 
+            # Names a config file defined until now and none does any more,
+            # read before the registration replaces their published config.
+            published = getattr(self._client_manager, "configured_names", None)
+            removed = set(published() if callable(published) else ()) - {
+                config.name for config in configs
+            }
             self._client_manager.register_lazy_configs(resolution.lazy_configs)
             # Reconcile the lazy set to the resolved keep-set: drop on-demand
             # entries for servers that are now removed / policy-denied /
@@ -2368,6 +2494,7 @@ class GatewayTools:
                     if prepared
                     else await self._client_manager.connect_all(to_connect)
                 )
+            self._drop_gone_rejections(resolution, removed)
             pending_remaining = len(self._client_manager.get_pending_requests())
 
             revision_id, _ = self._client_manager.get_registry_meta()
@@ -2480,6 +2607,7 @@ class GatewayTools:
                         info.next_step = (
                             f"gateway.auth_connect(server_name='{status.name}')"
                         )
+            observed, observed_step = info.auth_state, info.next_step
             if status.last_error:
                 auth_challenge = self._auth_challenge_from_message(status.last_error)
                 if auth_challenge:
@@ -2490,6 +2618,13 @@ class GatewayTools:
                         else "missing_auth"
                     )
                     info.next_step = "Resolve remote authorization out of band, then retry connection."
+            if self._rejection_outranks(status.name, observed, info.auth_state):
+                info.auth_state = "credential_rejected"
+                info.next_step = self._credential_rejected_next_step(status.name)
+            elif self._credential_rejected(status.name) and (
+                highest_auth_state(observed, info.auth_state) == observed
+            ):
+                info.auth_state, info.next_step = observed, observed_step
             servers.append(info)
 
         known_names = {s.name for s in servers}
@@ -2653,6 +2788,19 @@ class GatewayTools:
             | set(discovered)
             | set(observations)
         )
+        # A typed refusal of an ``auth_check`` outside the shipped manifest.
+        refused_auth_checks = {
+            **{
+                name: server.auth_check_refused
+                for name, server in manifest.items()
+                if getattr(server, "auth_check_refused", None)
+            },
+            **{
+                config.name: config.auth_check_refused
+                for config in configured
+                if config.auth_check_refused
+            },
+        }
         entries: list[EffectiveConfigEntry] = []
         for name in sorted(known_names):
             observation = observations.get(name)
@@ -2670,6 +2818,9 @@ class GatewayTools:
             ) or []
             if skip_reason:
                 diagnostics.append(skip_reason)
+            refused = refused_auth_checks.get(name)
+            if refused:
+                diagnostics.append(refused)
             if name in enabled and name in disabled:
                 diagnostics.append("auto_start_disabled_conflict")
             entries.append(
@@ -2728,6 +2879,7 @@ class GatewayTools:
             custom_config_path=self._custom_config_path,
         )
 
+    @_reports_rejection
     async def connect_server(self, input_data: dict[str, Any]) -> LifecycleServerOutput:
         """gateway.connect_server - Connect one known server."""
         parsed = ConnectServerInput.model_validate(input_data)
@@ -2845,6 +2997,7 @@ class GatewayTools:
             message=f"Server '{server_name}' disconnected.",
         )
 
+    @_reports_rejection
     async def restart_server(self, input_data: dict[str, Any]) -> LifecycleServerOutput:
         """gateway.restart_server - Restart one known server."""
         parsed = RestartServerInput.model_validate(input_data)
@@ -4588,6 +4741,7 @@ class GatewayTools:
             return None
         return self._use_cli_resolution(request.overlay_cli_match.hint)
 
+    @_reports_rejection
     async def provision(self, input_data: dict[str, Any]) -> ProvisionOutput:
         """gateway.provision - Start background installation of an MCP server."""
         parsed = ProvisionInput.model_validate(input_data)
@@ -6575,6 +6729,7 @@ class GatewayTools:
                 kill_tree(process)
                 release(process)
                 job.process = None
+            job.spawn_evidence = None
             job.status = "failed"
             job.error = "Server process exited before handoff"
             return ProvisionJobStatus(
@@ -6596,6 +6751,11 @@ class GatewayTools:
         # path kills only a process nothing tore down.
         job.status = "adopting"
         job.process = None
+        # What the process was really started with (plan 3.8).
+        evidence = getattr(job, "spawn_evidence", None)
+        job.spawn_evidence = None
+        if not isinstance(evidence, SpawnEvidence):
+            evidence = None
         try:
             # Build config from manifest
             manifest = _manifest_for(self._project_root)
@@ -6608,9 +6768,15 @@ class GatewayTools:
             )
 
             # Adopt the process into ClientManager
-            await self._client_manager.adopt_process(
-                job_server_name, process, resolved_config
-            )
+            if evidence is None:
+                await self._client_manager.adopt_process(
+                    job_server_name, process, resolved_config
+                )
+            else:
+                await self._client_manager.adopt_process(
+                    job_server_name, process, resolved_config, evidence=evidence
+                )
+            evidence = None
 
             # Mark job complete and clear process reference
             job.status = "complete"

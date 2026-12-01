@@ -19,12 +19,14 @@ from pydantic import (
 )
 
 from pmcp.argument_errors import (
+    AUTH_CHECK_ARGUMENT,
     CORRELATION_ID_CHARSET,
     PACKAGE_NAME_INVALID,
     SCOPED_CORRELATION_INCOMPLETE,
     PACKAGE_PATTERN_VERSIONED,
     argument_error,
 )
+from pmcp.auth_check import DECLARATION_KEYS, AuthCheck, declares_auth_check
 from pmcp.parsing import parse_timestamp
 from pmcp.validation import is_valid_package_name, version_separator_index
 
@@ -36,15 +38,39 @@ AuthState = Literal[
     "none",
     "missing_auth",
     "credential_unavailable",
+    "credential_rejected",
     "insufficient_scope",
     "elicitation_required",
     "policy_denied",
     "unknown",
 ]
 
+#: Highest first (Consiliency/pmcp#487 plan 3.8): when several states hold for
+#: one server, the first of these is the one reported.
+AUTH_STATE_PRECEDENCE: tuple[AuthState, ...] = (
+    "policy_denied",
+    "credential_unavailable",
+    "credential_rejected",
+    "missing_auth",
+    "elicitation_required",
+    "insufficient_scope",
+    "unknown",
+    "none",
+)
+
+
+def highest_auth_state(*states: str | None) -> AuthState:
+    """The state to report when all of ``states`` hold (``None``: no state)."""
+    for state in AUTH_STATE_PRECEDENCE:
+        if state in states:
+            return state
+    return "none"
+
+
 AuthEventKind = Literal[
     "missing_credential",
     "credential_unavailable",
+    "credential_rejected",
     "credential_stored",
     "remote_auth_challenge",
     "insufficient_scope",
@@ -86,6 +112,18 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
             "connect_server or restart_server."
         ),
         evidence_fields=["credential_reason", "errors", "next_step"],
+    ),
+    "credential_rejected": AuthStateSemanticsInfo(
+        meaning=(
+            "The provider answered its documented authentication failure for "
+            "the credential the server was last started with: it is revoked, "
+            "expired or wrong."
+        ),
+        primary_next_action=(
+            "Replace the credential where it is kept (the user store, or the "
+            "1Password item it references), then gateway.restart_server."
+        ),
+        evidence_fields=["next_step"],
     ),
     "insufficient_scope": AuthStateSemanticsInfo(
         meaning="A credential was present but lacks one or more required scopes.",
@@ -132,6 +170,14 @@ class GatewayArguments(BaseModel):
     that parse *downstream* data (McpTaskInfo, registry results, .mcp.json)
     must NOT use this base.
     """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_auth_check(cls, data: Any) -> Any:
+        """No tool argument declares a provider check (Consiliency/pmcp#487)."""
+        if declares_auth_check(data):
+            raise argument_error(AUTH_CHECK_ARGUMENT)
+        return data
 
 
 class TraceContextInfo(GatewayArguments):
@@ -286,7 +332,31 @@ class _DictLikeModel(BaseModel):
         return getattr(self, key, default)
 
 
-class LocalMcpServerConfig(_DictLikeModel):
+class _RefusesAuthCheck(_DictLikeModel):
+    """A config-file entry, where an ``auth_check`` is always refused.
+
+    Only whether one was declared is kept (Consiliency/pmcp#487 plan 3.8),
+    under either spelling; the declaration itself never is.
+    """
+
+    auth_check_declared: bool = Field(
+        default=False, exclude=True, validation_alias=DECLARATION_KEYS[0]
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _note_auth_check(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        kept = {
+            key: value for key, value in data.items() if key not in DECLARATION_KEYS
+        }
+        if declares_auth_check(data):
+            kept[DECLARATION_KEYS[0]] = True
+        return kept
+
+
+class LocalMcpServerConfig(_RefusesAuthCheck):
     """Local process-backed MCP server configuration."""
 
     model_config = ConfigDict(extra="ignore")
@@ -307,7 +377,7 @@ class LocalMcpServerConfig(_DictLikeModel):
     )
 
 
-class RemoteMcpServerConfig(_DictLikeModel):
+class RemoteMcpServerConfig(_RefusesAuthCheck):
     """Remote MCP server configuration."""
 
     model_config = ConfigDict(extra="ignore")
@@ -472,6 +542,13 @@ class ResolvedServerConfig(BaseModel):
     #: ``connect_server`` can report it, and is never started
     #: (Consiliency/pmcp#487, #342). Not serialized.
     credential_unavailable: str | None = Field(default=None, exclude=True)
+    #: The provider check for the credential pmcp's own lookup gave this
+    #: server (Consiliency/pmcp#487 plan 3.8): from pmcp's shipped manifest
+    #: only, never from a config file. Not serialized.
+    auth_check: AuthCheck | None = Field(default=None, exclude=True)
+    #: Why an ``auth_check`` in this entry's config file was refused (always
+    #: ``auth_check_not_allowed_here``). Not serialized.
+    auth_check_refused: str | None = Field(default=None, exclude=True)
     #: Where each env value pmcp may resolve came from (plan 3.2.3):
     #: ``env key -> source kind`` (``secret_refs.SOURCE_KINDS``). A credential
     #: lookup's key always has an entry; an opted-in server's own-env keys do

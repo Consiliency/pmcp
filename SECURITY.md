@@ -99,7 +99,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - **1Password secret references** (Consiliency/pmcp#487): the service-account
   token is read from a file with descriptor, owner and mode checks and is
   given only to pmcp's own `op` process; resolved values reach only the child
-  they were resolved for. This protects against secrets being inherited,
+  they were resolved for, and that server's own provider when pmcp's shipped
+  manifest declares an `auth_check` for it (next item). This protects against secrets being inherited,
   logged or returned, and against repository or agent inputs choosing vault
   items. It is **not** a sandbox against a hostile process running as the
   same user, which can read the token file directly. Exact-value redaction
@@ -109,6 +110,23 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   refused, not resolved. An agent-registered (discovered) server never
   receives a resolved reference, whatever store holds it; it receives plain
   values exactly as before, under the same gateway policy as today.
+
+- **Provider credential checks** (Consiliency/pmcp#487): for a server whose
+  shipped manifest entry declares an `auth_check` (Bright Data), pmcp sends the
+  credential that server was started with to the pinned HTTPS host and path, in
+  a header, after the spawn. Only pmcp's shipped manifest can declare one: an
+  overlay, a config file, an agent registration and a tool argument are refused
+  (`auth_check_not_allowed_here`). The request is a direct connection with the
+  certificate and host name verified against `certifi`'s roots; redirects are
+  not followed, and proxy, CA and key-log environment variables are not read.
+  Only the response's status is used, and no credential, header or response
+  body is logged or reported. A plain checked value is not registered for
+  exact-value redaction (only resolved references and the token are), so a
+  value from a repository file cannot rewrite another server's output. At most
+  four preparation threads (name lookups) exist at once. Name resolution is
+  the host's own: a resolver that lies gets a connection, and TLS verification
+  stops it there. An operator who edits the installed package's own files is
+  outside this boundary.
 
 - **The auth-URL host check filters IP literals only**: a public auth metadata
   or JWKS URL is rejected when its host is a non-public IP literal — private,

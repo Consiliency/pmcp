@@ -1201,6 +1201,10 @@ _NOT_HTTP_CLIENTS = frozenset(
         "secrets",
         "site",
         "socket",
+        # `auth_check` speaks TLS itself; every failure there is "no answer",
+        # never an exception that leaves the module (Consiliency/pmcp#487).
+        "ssl",
+        "certifi",
         "stat",
         "string",
         "subprocess",

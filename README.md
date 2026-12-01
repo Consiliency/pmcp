@@ -583,7 +583,8 @@ local transports cannot provide cross-user authorization isolation.
 
 PMCP reports downstream authorization as structured, non-secret state. Gateway
 outputs and health rows may include `auth_state` values of `none`,
-`missing_auth`, `insufficient_scope`, `elicitation_required`, `policy_denied`, or
+`missing_auth`, `credential_unavailable`, `credential_rejected`,
+`insufficient_scope`, `elicitation_required`, `policy_denied`, or
 `unknown`, plus optional `next_step`, `auth_methods`, scope names, sanitized
 metadata URLs, and URL-mode elicitation summaries.
 
@@ -951,7 +952,7 @@ Startup policy decisions are visible through `gateway.health` and live
 | `startup_source` | Resolver source such as `project`, `user`, `manifest`, `configured`, or `auto_start` |
 | `startup_skip_reason` | Machine-readable skip reason such as `policy_denied`, `missing_auth`, or `unknown_auto_start` |
 | `startup_env_var` | Required environment variable name for missing-auth skips |
-| `auth_state` | Machine-readable downstream auth state such as `missing_auth`, `insufficient_scope`, `elicitation_required`, or `policy_denied` |
+| `auth_state` | Machine-readable downstream auth state such as `missing_auth`, `credential_rejected`, `insufficient_scope`, `elicitation_required`, or `policy_denied` |
 | `next_step` | Non-secret suggested next action when an auth state needs operator action |
 
 For persistent administration, use the config tools:
@@ -1663,7 +1664,8 @@ pmcp secrets set BRIGHTDATA_API_TOKEN 'op://PMCP Gateway/BrightData/credential' 
 
 pmcp resolves it each time it starts the server that uses it (start, restart,
 reconnect, refresh, install and verify), with its own `op` process, and gives
-the value only to that server. Nothing resolved is written to a config, a
+the value only to that server (and, for a server with a shipped `auth_check`,
+to its own provider: see "Rejected credentials" below). Nothing resolved is written to a config, a
 store or pmcp's environment, and every resolved value (and the token) is
 redacted from tool output, errors and logs. A rotated 1Password item is used
 at the next restart of the server, without restarting the gateway.
@@ -1724,6 +1726,63 @@ at the next restart of the server, without restarting the gateway.
   into its environment) and does not answer `NAME` from its environment or
   `~/.env`. `gateway.health` and `/health` report the token's state and
   source, never its value.
+
+#### Rejected credentials (`credential_rejected`)
+
+A revoked or wrong key is often noticed only when a tool call fails. For a
+server whose entry in pmcp's shipped manifest has an `auth_check` (today: Bright
+Data), pmcp asks the provider itself (Consiliency/pmcp#487): after the server is
+spawned it makes one HTTPS `GET` to the pinned host and path, in the
+background, with exactly the key that process was given -- a plain value or one
+resolved from `op://` -- in a header.
+
+- The provider's documented authentication failure (Bright Data: 401) sets
+  `auth_state` `credential_rejected`; a 200 clears it. A timeout, a network or
+  TLS failure, 403, 429, 5xx or any other answer changes nothing. Text a server
+  prints never sets it.
+- `gateway.health`, `gateway.config_status`, `gateway.connect_server`,
+  `gateway.restart_server`, `gateway.provision` and a failed `gateway.invoke`
+  report it. The server is not stopped for it. Replace the key where it is kept, then
+  `gateway.restart_server`: a new value clears the state, and the same value
+  keeps it until the provider accepts it, also when the server's command or
+  package changed: the evidence is about the value. A key re-enabled at the
+  provider with the same value is cleared by the next check that is answered
+  200 (`gateway.restart_server` makes one) or by a gateway restart.
+- It also ends when the server is started without the key, and when the key is
+  gone from every layer and no instance runs, which `gateway.connect_server`,
+  `gateway.restart_server`, `gateway.provision` and `gateway.refresh` notice
+  (the first three then answer `missing_auth`, as without a rejection). While an
+  instance still runs with the rejected key, it stays. A remote server connected
+  under the name, and a config entry removed at `gateway.refresh` whose server no
+  longer runs, reset it.
+- The answer arrives shortly after the connect, so the `gateway.connect_server`
+  call that starts the server usually cannot report it yet; `gateway.health`
+  does. A call to one of the server's tools never clears it.
+- The request has no redirect, no proxy and no environment-supplied CA, is
+  limited to 5 seconds and 4 KiB, and neither delays nor fails the connect. On
+  a network that requires a proxy or intercepts TLS it gets no answer, which
+  changes nothing.
+- The check is made only for a credential pmcp looked up (your stores or
+  environment), and only when the entry runs the shipped package with the
+  shipped command. A value your own config puts in the server's `env` is not
+  checked. Nothing the check does prints the value. It is not added to the
+  exact-value redaction that resolved `op://` values get: a plain key may be
+  any text, and that redaction applies to every server's output.
+- `API_TOKEN` is a generic name. One set in the gateway's own environment is
+  used as Bright Data's key when no `BRIGHTDATA_API_TOKEN` is set, as before,
+  so it is given to that server and checked with Bright Data.
+- Only pmcp's shipped manifest may declare an `auth_check`: it decides where a
+  credential is sent. One in a manifest overlay or a config file is refused --
+  the entry loads without it, and `gateway.config_status` lists
+  `auth_check_not_allowed_here` -- and a tool call that carries one is
+  rejected.
+
+While a rejection is recorded, each answer reports the first of these that it
+found itself, with the rejection counted in: `policy_denied`,
+`credential_unavailable`, `credential_rejected`, `missing_auth`,
+`elicitation_required`, `insufficient_scope`, `unknown`. A server that is down
+because its credential lookup failed is reported as without a rejection. With no
+rejection recorded, nothing about these answers changes.
 
 ### Policy File
 
