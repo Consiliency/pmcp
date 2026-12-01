@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- The locked `semver` is 3.1.3, past GHSA-3qgw-g8j9-rcg4 (slow regular expression in `bump_build()`). pmcp does not call that function, and the declared range (`semver>=3,<4`) is unchanged.
+
 ## [3.1.0] - 2026-11-30
 
 ### Added
