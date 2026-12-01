@@ -493,7 +493,7 @@ check, a server's credential, `pmcp secrets check`, `pmcp doctor` -- reads
 the same values through the same lookup, so the diagnostics answer what the
 gateway will do. Project files are read per project: a lookup for one
 project never uses another project's `.env` or `.env.pmcp`, and a changed
-project file is read again on the next lookup. After 3.0.3 your user store is
+project file is read again on the next lookup. From 3.1.0 your user store is
 too: see [a rotated user-store key](#a-rotated-user-store-key-is-used-at-the-next-server-restart).
 The project is the one pmcp serves:
 `--project` when given, otherwise the project root found from the working
@@ -1481,7 +1481,7 @@ saying another gateway instance is running.
 
 ### A rotated user-store key is used at the next server restart
 
-In releases after 3.0.3 (Consiliency/pmcp#487), a credential lookup reads the **current**
+From 3.1.0 (Consiliency/pmcp#487), a credential lookup reads the **current**
 `~/.config/pmcp/pmcp.env` instead of the copy loaded at startup. A key you
 add, change or delete there takes effect the next time pmcp starts that
 server (`gateway.restart_server`, `gateway.connect_server`, `gateway.refresh`),
@@ -1532,7 +1532,7 @@ pmcp doctor
 
 ### 1Password secret references (optional)
 
-In releases after 3.0.3 a user-store credential may be an `op://` reference,
+From 3.1.0 a user-store credential may be an `op://` reference,
 resolved by pmcp with a 1Password service account whose token is read from a
 file (see the README, "1Password secret references"). Nothing changes until
 you write one:
@@ -1588,7 +1588,7 @@ sudo chown "$(id -un)" ~/.config/pmcp/pmcp.env.lock
 
 ### Bright Data's key is checked with the provider
 
-In releases after 3.0.3 (Consiliency/pmcp#487) pmcp makes one background
+From 3.1.0 (Consiliency/pmcp#487) pmcp makes one background
 request to `https://api.brightdata.com/zone/get_active_zones` each time it
 starts the shipped Bright Data server, with the key that server was given, and
 reports `auth_state` `credential_rejected` when Bright Data answers 401. See
