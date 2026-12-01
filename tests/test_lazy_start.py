@@ -333,6 +333,247 @@ class TestEnsureConnected:
         assert "lazy-server" not in manager._lazy_configs
 
 
+def _lazy_manager(name: str = "lazy-server"):  # type: ignore[no-untyped-def]
+    """A real manager with one lazy server, and that server's config."""
+    from pmcp.client.manager import ClientManager
+
+    manager = ClientManager()
+    config = ResolvedServerConfig(
+        name=name,
+        source="project",
+        config=LocalMcpServerConfig(command="echo"),
+    )
+    manager.register_lazy_configs([config])
+    return manager, config
+
+
+class _PendingStart:
+    """A start that waits for the test: how often it began, and whether it
+    was cancelled. Stands in for `_connect_with_retry`."""
+
+    def __init__(self, manager, *, fail: bool = False) -> None:  # type: ignore[no-untyped-def]
+        self.manager = manager
+        self.fail = fail
+        self.began = asyncio.Event()
+        self.release = asyncio.Event()
+        self.starts = 0
+        self.cancelled = 0
+        self.finished = 0
+
+    async def __call__(self, cfg: ResolvedServerConfig, *secrets: object) -> None:
+        self.starts += 1
+        self.began.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        self.finished += 1
+        if self.fail:
+            raise RuntimeError("Connection failed")
+        self.manager._servers[cfg.name].status = ServerStatusEnum.ONLINE
+
+
+async def _until(predicate, message: str) -> None:  # type: ignore[no-untyped-def]
+    from tests._timing import eventually
+
+    await eventually(predicate, timeout=30.0, message=message)
+
+
+def _waiting(task: "asyncio.Task[object]") -> bool:
+    """Whether ``task`` is parked on an await (so cancelling it now cancels
+    that await, not a task that has not run yet)."""
+    return getattr(task, "_fut_waiter", None) is not None
+
+
+class TestSharedLazyStartIsNotOwnedByAWaiter:
+    """One lazy start is shared by every caller waiting for that server, so
+    no caller may own it (Consiliency/pmcp#491, PR 515 round 2 F1): a waiter
+    that is cancelled -- at its HTTP request's cap, by its client -- leaves
+    the start running for the others.
+
+    When EVERY waiter has gone the start still finishes: it is bounded by its
+    own startup timeout and retry policy, it stays a tracked background task
+    of its server (so a disconnect or shutdown cancels it), and it records
+    its own outcome."""
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_waiter_does_not_cancel_the_shared_start(self) -> None:
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager)
+        with patch.object(manager, "_connect_with_retry", new=start):
+            leaving = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            staying = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await start.began.wait()
+            await _until(
+                lambda: _waiting(leaving) and _waiting(staying),
+                "the waiters never waited",
+            )
+            leaving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leaving
+            # The start is still the one in flight, and nobody cancelled it.
+            assert (start.starts, start.cancelled) == (1, 0)
+            assert "lazy-server" in manager._connect_tasks
+            assert not staying.done()
+            # No second start while one is live: a new caller joins it.
+            joining = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await _until(lambda: _waiting(joining), "the new caller never waited")
+            assert start.starts == 1
+            start.release.set()
+            assert await asyncio.wait_for(staying, 30.0) is True
+            assert await asyncio.wait_for(joining, 30.0) is True
+        assert (start.starts, start.cancelled, start.finished) == (1, 0, 1)
+        assert manager._connect_tasks == {}
+        assert "lazy-server" not in manager._lazy_configs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail", [False, True], ids=["succeeds", "fails"])
+    async def test_a_start_whose_every_waiter_left_still_finishes(
+        self, fail: bool
+    ) -> None:
+        """The decision for "every waiter is gone": the start may finish. It
+        is not cancelled, records its own outcome (nobody is left to), drops
+        its own registry entry, and until then is still a background task of
+        its server that a disconnect or shutdown cancels."""
+        import gc
+
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager, fail=fail)
+        unretrieved: list[dict[str, object]] = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+        try:
+            with patch.object(manager, "_connect_with_retry", new=start):
+                # Held in a list so the test can let go of both tasks below.
+                tasks = [asyncio.create_task(manager.ensure_connected("lazy-server"))]
+                await start.began.wait()
+                await _until(lambda: _waiting(tasks[0]), "the waiter never waited")
+                tasks[0].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await tasks[0]
+                assert (start.starts, start.cancelled) == (1, 0)
+                tasks.append(manager._connect_tasks["lazy-server"])
+                # Not out of reach: teardown still finds it.
+                assert tasks[1] in manager._background_tasks_for(
+                    server_name="lazy-server"
+                )
+                start.release.set()
+                await _until(lambda: tasks[1].done(), "the start never finished")
+                await _until(
+                    lambda: manager._connect_tasks == {},
+                    "the finished start was left registered",
+                )
+                if fail:
+                    status = manager._servers["lazy-server"]
+                    assert status.status == ServerStatusEnum.ERROR
+                    assert "Connection failed" in (status.last_error or "")
+                    # Nothing is stranded: the next caller starts again.
+                    start.fail = False
+                    assert await manager.ensure_connected("lazy-server") is True
+                    assert start.starts == 2
+                else:
+                    assert manager.is_server_online("lazy-server")
+                    assert "lazy-server" not in manager._lazy_configs
+                    assert await manager.ensure_connected("lazy-server") is True
+                    assert start.starts == 1
+            tasks.clear()
+            gc.collect()
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous)
+        # The failed start's exception was retrieved, not left for the loop
+        # to report when the task is collected.
+        assert unretrieved == []
+
+    @pytest.mark.asyncio
+    async def test_level_cancellation_does_not_strand_a_finished_start(self) -> None:
+        """A waiter inside a cancelled anyio scope is cancelled again at every
+        await, so cleanup that has to await (a lock) never runs there. The
+        registry entry must not depend on it: once the start is over a new
+        caller starts a new one instead of meeting the dead task forever."""
+        import anyio
+
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager, fail=True)
+        with patch.object(manager, "_connect_with_retry", new=start):
+            with anyio.move_on_after(0.05) as scope:
+                await manager.ensure_connected("lazy-server")
+            assert scope.cancelled_caught
+            assert (start.starts, start.cancelled) == (1, 0)
+            start.release.set()
+            await _until(
+                lambda: manager._connect_tasks == {},
+                "the finished start was left registered",
+            )
+            start.fail = False
+            assert await manager.ensure_connected("lazy-server") is True
+        assert start.starts == 2
+
+    @pytest.mark.asyncio
+    async def test_a_start_cancelled_by_teardown_is_a_failed_start_for_its_waiter(
+        self,
+    ) -> None:
+        """When the start itself is cancelled (its server is disconnected, the
+        manager shuts down) a waiter that was not cancelled gets "not
+        connected". It must not get a `CancelledError` of its own: inside a
+        request handler that ends the whole session's task group."""
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager)
+        with patch.object(manager, "_connect_with_retry", new=start):
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await start.began.wait()
+            await _until(lambda: _waiting(waiter), "the waiter never waited")
+            manager._connect_tasks["lazy-server"].cancel()
+            assert await asyncio.wait_for(waiter, 30.0) is False
+        assert (start.starts, start.cancelled) == (1, 1)
+        assert manager._connect_tasks == {}
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_joiner_of_a_singleflight_connect_leaves_it_running(
+        self,
+    ) -> None:
+        """`_connect_singleflight`: the caller that created the start owns it
+        (its cancellation is the start's, as a disconnect relies on); a
+        caller that joined one does not."""
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager)
+        with patch.object(manager, "_connect_with_retry", new=start):
+            owner = asyncio.create_task(manager._connect_singleflight(config))
+            await start.began.wait()
+            joiner = asyncio.create_task(manager._connect_singleflight(config))
+            await _until(lambda: _waiting(joiner), "the joiner never waited")
+            joiner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await joiner
+            assert (start.starts, start.cancelled) == (1, 0)
+            assert not owner.done()
+            start.release.set()
+            await asyncio.wait_for(owner, 30.0)
+        assert (start.starts, start.cancelled, start.finished) == (1, 0, 1)
+        assert manager._connect_tasks == {}
+
+    @pytest.mark.asyncio
+    async def test_the_owner_of_a_singleflight_connect_still_cancels_it(self) -> None:
+        """Unchanged: cancelling the caller that created the start cancels the
+        start, and the entry is gone once the start has unwound."""
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager)
+        with patch.object(manager, "_connect_with_retry", new=start):
+            owner = asyncio.create_task(manager._connect_singleflight(config))
+            await start.began.wait()
+            await _until(lambda: _waiting(owner), "the owner never waited")
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            await _until(
+                lambda: manager._connect_tasks == {},
+                "the cancelled start was left registered",
+            )
+        assert (start.starts, start.cancelled) == (1, 1)
+
+
 class TestGatewayServerInitializeLazy:
     """Test GatewayServer.initialize() separates auto-start from lazy configs."""
 
