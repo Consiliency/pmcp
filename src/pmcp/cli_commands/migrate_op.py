@@ -193,8 +193,9 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
         raise _Refused(
             "gateway_names_hidden",
             "the serving gateway does not list the names its remote servers use "
-            "in headers (an older pmcp, or its /health hides names while HTTP "
-            "auth is on); nothing was written",
+            "in headers (a config or manifest file it could not read, an older "
+            "pmcp, or its /health hides names while HTTP auth is on); nothing was "
+            "written",
         )
     for mapping in mappings:
         if mapping.name in remote:

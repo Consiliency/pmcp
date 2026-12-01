@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from pmcp import atomic_write, cli, env_store, secret_refs, store_lock
-from pmcp.cli_commands import migrate_op
+from pmcp.cli_commands import migrate_op, secrets
 from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
     collect_credential_sources,
@@ -79,6 +79,8 @@ MIGRATED = (
     "LAST=no-newline"
 )
 MAPS = [f"{NAMESPACED}={REF}", f"EXA_API_KEY={REF2}"]
+#: The real request, before any test stubs it.
+_FETCH_GATEWAY_HEALTH = secrets.fetch_gateway_health
 SECRETS = (PLAIN, PLAIN2, TOKEN, REF, REF2)
 
 
@@ -1572,8 +1574,6 @@ def test_a_trickling_gateway_is_bounded_in_total(
     """Each byte arrives within every per-read timeout; the whole never does."""
     import socket
 
-    from pmcp.cli_commands import secrets
-
     stop = threading.Event()
     answered: list[int] = []
     listener = socket.create_server(("127.0.0.1", 0))
@@ -1604,13 +1604,12 @@ def test_a_trickling_gateway_is_bounded_in_total(
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
-    monkeypatch.undo()
-    monkeypatch.setenv("HOME", str(ready.home))
-    monkeypatch.chdir(ready.root)
+    # Only the stubbed request is put back: undoing everything would also drop
+    # the host fixture's isolation (XDG_CONFIG_HOME).
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
     monkeypatch.setenv(
         "PMCP_GATEWAY_URL", f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
     )
-    assert secrets.fetch_gateway_health.__module__ == secrets.__name__
     monkeypatch.setattr(migrate_op, "GATEWAY_DEADLINE_SECONDS", 1.0)
     try:
         out = _migrate(ready, MAPS)
