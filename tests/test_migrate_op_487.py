@@ -45,7 +45,11 @@ from tests.test_secret_refs_487 import (  # noqa: F401 - host is a fixture
     host,
 )
 from tests.test_secret_refs_487 import _health as _gate_health
-from tests.test_store_writer_lock_487 import lock_path
+from tests.test_store_writer_lock_487 import (  # noqa: F401 - an autouse fixture
+    NAMES,
+    isolated_environment,
+    lock_path,
+)
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="secret references are POSIX-only"
@@ -78,33 +82,9 @@ MAPS = [f"{NAMESPACED}={REF}", f"EXA_API_KEY={REF2}"]
 SECRETS = (PLAIN, PLAIN2, TOKEN, REF, REF2)
 
 
-#: Names the startup load puts into ``os.environ`` in this file's tests.
-NAMES = (
-    NAMESPACED,
-    LEGACY,
-    "EXA_API_KEY",
-    "BRAVE_API_KEY",
-    "TAVILY_API_KEY",
-    "FIRECRAWL_API_KEY",
-    "EMPTY_API_KEY",
-    "UNRELATED",
-    "LAST",
-    "BASE",
-    "URL",
-)
-
-
 def _forget_names() -> None:
     for name in NAMES:
         os.environ.pop(name, None)
-
-
-@pytest.fixture(autouse=True)
-def _no_leftover_names() -> Iterator[None]:
-    """A name one test loaded is never ``external`` to the next."""
-    _forget_names()
-    yield
-    _forget_names()
 
 
 def _health(**report: Any) -> dict[str, Any]:
@@ -890,7 +870,7 @@ def test_a_precommit_that_raises_leaves_the_destination(tmp_path: Path) -> None:
     target = tmp_path / "f"
     target.write_bytes(b"old")
 
-    def refuse() -> None:
+    def refuse(_directory: int | str, _name: str) -> None:
         raise _Boom("no")
 
     for dir_fd in (True, False):
@@ -1286,27 +1266,55 @@ def _gateway_tools(h: Host) -> tuple[Any, Any]:
     return manager, tools
 
 
+def _server(variable: str, name: str = "m") -> Any:
+    from pmcp.manifest.loader import ServerConfig
+
+    return ServerConfig(
+        name=name,
+        description="d",
+        keywords=[],
+        install={},
+        command="",
+        args=[],
+        transport="streamable-http",
+        url="https://example.invalid/mcp",
+        headers={"Authorization": f"Bearer ${{{variable}}}"},
+    )
+
+
+def _fake_manifest(*servers: Any, incomplete: bool = False) -> Any:
+    from pmcp.manifest.loader import Manifest
+
+    return Manifest(
+        version="1",
+        cli_alternatives={},
+        servers={server.name: server for server in servers},
+        discovery_queue_path="",
+        incomplete=incomplete,
+    )
+
+
 def test_the_report_follows_the_live_configs(ready: Host) -> None:
+    from unittest.mock import MagicMock
+
     manager, tools = _gateway_tools(ready)
     assert tools.remote_header_names() == []
-    # A configured entry, also one that startup skipped, and lazy ones.
-    published = _remote("published", "BEFORE_TOKEN")
-    tools.note_known_servers([_remote("skipped", "SKIPPED_TOKEN"), published], {})
+    tools.note_configs([_remote("skipped", "SKIPPED_TOKEN")])
     manager.register_lazy_configs([_remote("lazy", "LAZY_TOKEN")])
     manager.publish_config(_remote("published", "PUBLISHED_TOKEN"))
-    assert tools.remote_header_names() == [
-        "BEFORE_TOKEN",
-        "LAZY_TOKEN",
-        "PUBLISHED_TOKEN",
-        "SKIPPED_TOKEN",
-    ]
-    # The next load no longer knows them: only the lazy one is still live.
-    tools.note_known_servers([], {})
-    assert tools.remote_header_names() == ["LAZY_TOKEN"]
+    manager._clients["running"] = MagicMock(config=_remote("running", "RUNNING_TOKEN"))
+    tools._discovered_server_configs["found"] = _server("FOUND_TOKEN")
+    live = ["FOUND_TOKEN", "LAZY_TOKEN", "PUBLISHED_TOKEN", "RUNNING_TOKEN"]
+    assert tools.remote_header_names() == [*live, "SKIPPED_TOKEN"]
+    # A new generation forgets what no load finds any more -- never what the
+    # manager still holds.
+    tools.begin_config_generation()
+    assert tools.remote_header_names() == live
 
 
 def test_every_config_load_updates_the_report(ready: Host) -> None:
-    """An entry added after startup counts from the first call that loads it."""
+    """An entry added after startup counts from the first call that loads it,
+    and the set never shrinks within a generation."""
     _manager, tools = _gateway_tools(ready)
     (ready.home / ".mcp.json").write_text(
         json.dumps(
@@ -1326,28 +1334,179 @@ def test_every_config_load_updates_the_report(ready: Host) -> None:
     assert tools.remote_header_names() == ["ADDED_TOKEN"]
     (ready.home / ".mcp.json").unlink()
     tools._load_all_configured_servers()
+    assert tools.remote_header_names() == ["ADDED_TOKEN"]
+    tools.begin_config_generation()
+    tools._load_all_configured_servers()
     assert tools.remote_header_names() == []
 
 
-def test_the_report_covers_manifest_registered_and_running_servers(
-    ready: Host,
+def _drive(tools: Any, entry: str) -> None:
+    """One call of a tool that can publish a server; its own outcome is not
+    the point (the fake manifest's server cannot be reached)."""
+    call = {
+        "provision": lambda: tools.provision({"server_name": "m"}),
+        "connect": lambda: tools.connect_server({"server_name": "m"}),
+        "restart": lambda: tools.restart_server({"server_name": "m"}),
+        "update": lambda: tools.update_server({"server_name": "m"}),
+        "refresh": lambda: tools.refresh({}),
+        "config_status": lambda: tools.config_status(),
+        "catalog": lambda: tools.catalog_search(
+            {"query": "m", "include_offline": True}
+        ),
+    }[entry]
+    try:
+        _run(call())
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "provision",
+        "connect",
+        "restart",
+        "update",
+        "refresh",
+        "config_status",
+        "catalog",
+    ],
+)
+def test_every_tool_that_reads_the_manifest_updates_the_report(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
+    from pmcp.tools import handlers
+
+    _manager, tools = _gateway_tools(ready)
+    monkeypatch.setattr(
+        handlers, "load_manifest", lambda **_: _fake_manifest(_server("OVER_TOKEN"))
+    )
+    _drive(tools, entry)
+    assert tools.remote_header_names() == ["OVER_TOKEN"]
+    # The manifest entry goes away (an overlay edited): still listed, as a
+    # disconnected provisioned server must be, until the next generation.
+    monkeypatch.setattr(handlers, "load_manifest", lambda **_: _fake_manifest())
+    tools._read_manifest()
+    assert tools.remote_header_names() == ["OVER_TOKEN"]
+
+
+def test_a_provisioned_server_stays_listed_after_its_disconnect(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.config.loader import manifest_server_to_config
+    from pmcp.tools import handlers
 
     manager, tools = _gateway_tools(ready)
-    remote: Any = SimpleNamespace(
-        name="m", headers={"Authorization": "Bearer ${MANIFEST_TOKEN}"}
-    )
-    tools.note_known_servers([], {"m": remote})
-    assert tools.remote_header_names() == ["MANIFEST_TOKEN"]
-    tools.note_known_servers([], {})
-    assert tools.remote_header_names() == []
-    tools._discovered_server_configs["found"] = remote
-    assert tools.remote_header_names() == ["MANIFEST_TOKEN"]
-    tools._discovered_server_configs.clear()
-    manager._clients["running"] = MagicMock(config=_remote("running", "RUNNING_TOKEN"))
-    assert tools.remote_header_names() == ["RUNNING_TOKEN"]
+    server = _server("PROV_TOKEN")
+    monkeypatch.setattr(handlers, "load_manifest", lambda **_: _fake_manifest(server))
+    tools._read_manifest()
+    manager.publish_config(manifest_server_to_config(server, ready.root))
+    _run(manager.disconnect_server("m"))
+    assert tools.remote_header_names() == ["PROV_TOKEN"]
+    # Also in a generation whose manifest no longer has it.
+    monkeypatch.setattr(handlers, "load_manifest", lambda **_: _fake_manifest())
+    _run(tools.refresh({}))
+    assert tools.remote_header_names() == ["PROV_TOKEN"]
+
+
+def test_the_tools_read_configs_and_the_manifest_only_through_the_noting_reads() -> (
+    None
+):
+    import ast
+    import inspect
+
+    from pmcp.tools import handlers
+
+    tree = ast.parse(inspect.getsource(handlers.GatewayTools))
+    readers = {
+        fn.name
+        for fn in ast.walk(tree)
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(node, ast.Call)
+            and getattr(node.func, "id", "")
+            in ("load_configs", "load_manifest", "_manifest_for")
+            for node in ast.walk(fn)
+        )
+    }
+    assert readers == {"_read_configs", "_read_manifest"}
+
+
+@pytest.mark.parametrize("what", ["manifest-raises", "manifest-incomplete", "config"])
+def test_a_failed_load_omits_the_field_with_one_warning(
+    ready: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    what: str,
+) -> None:
+    from pmcp.tools import handlers
+
+    manager, tools = _gateway_tools(ready)
+    manager.register_lazy_configs([_remote("lazy", "LAZY_TOKEN")])
+
+    def broken(**_kwargs: Any) -> Any:
+        if what == "manifest-raises":
+            raise ValueError(f"overlay text {PLAIN}")
+        return _fake_manifest(incomplete=True)
+
+    if what == "config":
+        (ready.home / ".mcp.json").write_text("{not json")
+    else:
+        monkeypatch.setattr(handlers, "load_manifest", broken)
+    _run(tools.refresh({}))
+    assert tools.remote_header_names() is None
+    for _ in range(3):
+        report = secret_refs.secret_refs_health(
+            include_names=True, remote_header_names=tools.remote_header_names
+        )
+        assert "remote_header_names" not in report and "shadowed_names" in report
+    if what == "config":
+        _run(tools.refresh({}))  # the same failure again
+    warnings = [r for r in caplog.records if "migrate-op" in r.getMessage()]
+    assert len(warnings) == 1
+    _value_free(caplog.text)
+    # Repaired, the next generation reports again.
+    (ready.home / ".mcp.json").unlink(missing_ok=True)
+    monkeypatch.setattr(handlers, "load_manifest", lambda **_: _fake_manifest())
+    _run(tools.refresh({}))
+    assert tools.remote_header_names() == ["LAZY_TOKEN"]
+
+
+def test_startup_collects_the_names_or_says_it_cannot(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GatewayServer.initialize: the configured entries and the manifest."""
+    import ast
+    import inspect
+
+    from pmcp.server import GatewayServer
+
+    called = [
+        node.func.attr
+        for node in ast.walk(
+            ast.parse(inspect.getsource(GatewayServer.initialize).lstrip())
+        )
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    ]
+    for name in (
+        "begin_config_generation",
+        "note_configs",
+        "note_manifest",
+        "note_load_failed",
+    ):
+        assert called.count(name) == 1, name
+
+
+def test_an_unparsable_overlay_marks_the_manifest_incomplete(ready: Host) -> None:
+    from pmcp.manifest.loader import load_manifest
+
+    assert load_manifest().incomplete is False
+    overlay = ready.home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    overlay.write_text("servers: [unclosed")
+    assert load_manifest().incomplete is True
+    out = _migrate(ready, MAPS)
+    assert out["reason"] == "manifest_unreadable" and ready.op.calls() == []
 
 
 @pytest.mark.parametrize("auth", [False, True])
@@ -1379,17 +1538,79 @@ def test_health_lists_remote_names_only_while_names_are_visible(
         assert report()["remote_header_names"] == ["FIRST_TOKEN", "SECOND_TOKEN"]
 
 
-def test_a_gateway_that_cannot_say_omits_the_field() -> None:
+def test_a_gateway_that_cannot_say_omits_the_field(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     def broken() -> list[str]:
         raise RuntimeError("no")
 
-    report = secret_refs.secret_refs_health(
-        include_names=True, remote_header_names=broken
+    for names in (broken, lambda: None, None):
+        report = secret_refs.secret_refs_health(
+            include_names=True, remote_header_names=names
+        )
+        assert "remote_header_names" not in report
+    assert caplog.records == []  # per request: never a log line
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_a_trickling_gateway_is_bounded_in_total(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, last: bool
+) -> None:
+    """Each byte arrives within every per-read timeout; the whole never does."""
+    import socket
+
+    from pmcp.cli_commands import secrets
+
+    stop = threading.Event()
+    answered: list[int] = []
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(0.1)
+
+    def serve() -> None:
+        while not stop.is_set():
+            try:
+                conn, _peer = listener.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.recv(65536)
+                if last and not answered:
+                    answered.append(1)
+                    body = json.dumps(_health()).encode()
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+                        + body
+                    )
+                    continue
+                try:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                    while not stop.wait(0.05):
+                        conn.sendall(b" ")
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(ready.home))
+    monkeypatch.chdir(ready.root)
+    monkeypatch.setenv(
+        "PMCP_GATEWAY_URL", f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
     )
-    assert "remote_header_names" not in report
-    assert "remote_header_names" not in secret_refs.secret_refs_health(
-        include_names=True
-    )
+    assert secrets.fetch_gateway_health.__module__ == secrets.__name__
+    monkeypatch.setattr(migrate_op, "GATEWAY_DEADLINE_SECONDS", 1.0)
+    try:
+        out = _migrate(ready, MAPS)
+    finally:
+        stop.set()
+        thread.join(30)
+        listener.close()
+    assert out["ok"] is False and out["reason"] == "gateway_unreachable", out
+    assert out["written"] is False and _backups(ready) == []
+    assert ready.store.read_bytes() == STORE.encode()
+    assert len(ready.op.calls()) == (2 if last else 0)
+    with store_write_lock(ready.store, timeout=30):  # released
+        pass
 
 
 def test_the_http_gateway_wires_the_report() -> None:

@@ -1095,7 +1095,7 @@ def shadowing_credential_names() -> list[str]:
 def secret_refs_health(
     *,
     include_names: bool,
-    remote_header_names: Callable[[], list[str]] | None = None,
+    remote_header_names: Callable[[], list[str] | None] | None = None,
 ) -> dict[str, Any]:
     """The capability report, evaluated now: enums and names, never values.
 
@@ -1133,9 +1133,11 @@ def secret_refs_health(
         report["shadowed_names"] = shadowing_credential_names()
         if remote_header_names is not None:
             try:
-                report["remote_header_names"] = sorted(remote_header_names())
+                names = remote_header_names()
             except Exception:  # noqa: BLE001 - absent: migrate-op refuses
-                logger.warning("secret_refs: remote header names unavailable")
+                names = None
+            if names is not None:
+                report["remote_header_names"] = sorted(names)
     return report
 
 
@@ -1143,7 +1145,7 @@ def apply_health_capability(
     diagnostics: Any,
     *,
     include_names: bool,
-    remote_header_names: Callable[[], list[str]] | None = None,
+    remote_header_names: Callable[[], list[str] | None] | None = None,
 ) -> Any:
     """A copy of ``diagnostics`` with ``secret_refs`` evaluated now (plan 3.10)."""
     report = secret_refs_health(

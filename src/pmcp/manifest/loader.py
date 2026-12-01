@@ -641,6 +641,10 @@ class Manifest:
     overlay_cli_names: frozenset[str] = field(
         default=frozenset(), compare=False, repr=False
     )
+    # An overlay file could not be read or parsed as a whole, so servers the
+    # operator declared there are missing: what those servers would use is
+    # unknown (``secret_refs``'s remote header names, Consiliency/pmcp#487).
+    incomplete: bool = field(default=False, compare=False, repr=False)
 
     def get_auto_start_servers(self) -> list[ServerConfig]:
         """Get servers configured for auto-start."""
@@ -2326,4 +2330,5 @@ def _build_manifest(
         f"{len(servers)} servers ({len(manifest.get_auto_start_servers())} auto-start)"
     )
 
+    manifest.incomplete = not cacheable
     return manifest, cacheable

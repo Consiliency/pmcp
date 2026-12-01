@@ -15,6 +15,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,45 @@ HOLDER = textwrap.dedent(
         sys.stdin.read()
     """
 )
+
+
+#: Names the startup load may put into ``os.environ`` in the two new files.
+NAMES = (
+    NAMESPACED,
+    "API_TOKEN",
+    "EXA_API_KEY",
+    "BRAVE_API_KEY",
+    "TAVILY_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "EMPTY_API_KEY",
+    "KEEP_API_KEY",
+    "NEW_API_KEY",
+    "UNRELATED",
+    "LAST",
+    "BASE",
+    "URL",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """No name a test (or the startup load it drives) sets outlives the test.
+
+    The load writes ``os.environ`` directly, and a later ``monkeypatch.setenv``
+    of the same name would restore what the load wrote AFTER this fixture ran
+    (``monkeypatch`` is torn down last): it is undone here first, then every
+    name that was not there before is removed. The dotenv provenance, the
+    startup-load state, the token cache, the ``op_path`` override, the op
+    seams and the redaction registry are process-wide too; conftest's autouse
+    fixtures reset them around every test.
+    """
+    before = set(os.environ)
+    for name in NAMES:
+        monkeypatch.delenv(name, raising=False)
+    yield
+    monkeypatch.undo()
+    for name in set(os.environ) - before:
+        del os.environ[name]
 
 
 def lock_path(store: Path) -> Path:
@@ -487,6 +527,104 @@ def test_a_refused_target_leaves_no_lock_file(
     assert _files(host.home) == before
 
 
+@pytest.mark.parametrize("writer", ["set", "sync", "auth_connect"])
+def test_a_stored_value_no_writer_accepts_can_be_replaced(
+    host: Host,  # noqa: F811
+    writer: str,
+) -> None:
+    """As on main: the MERGED result is judged, not the value it replaces."""
+    key = NAMESPACED if writer == "auth_connect" else "NEW_API_KEY"
+    host.store.write_text(f'KEEP_API_KEY=keep\n{key}="two\nlines"\n')
+    _start(host)
+
+    async def overwrite() -> dict[str, Any]:
+        (host.root / ".env.pmcp").write_text(f"NEW_API_KEY={SECRET}\n")
+        return await secrets.run_secrets_sync(
+            argparse.Namespace(
+                from_scope="project", to_scope="user", project=host.root, overwrite=True
+            )
+        )
+
+    run = {"set": lambda: _set(host), "sync": overwrite}.get(
+        writer, lambda: _auth_connect(host)
+    )
+    out = _run(run())
+    assert out["ok"] is True, out
+    assert env_store.read_env_file(host.store) == {"KEEP_API_KEY": "keep", key: SECRET}
+
+
+def test_another_entrys_multi_line_value_still_refuses_and_creates_nothing(
+    host: Host,  # noqa: F811
+) -> None:
+    host.store.write_text('OTHER="two\nlines"\n')
+    _start(host)
+    before = _files(host.home)
+    for writer in (_set, _sync, _auth_connect):
+        assert _run(writer(host))["ok"] is False
+    assert _files(host.home) == before
+
+
+def test_the_writers_own_directory_is_compared_with_the_locked_one(
+    store: Path,
+) -> None:
+    """Not only the path looked up again: the descriptor the rename uses."""
+    elsewhere = store.parent.parent / "elsewhere"
+    elsewhere.mkdir()
+    with store_write_lock(store) as held:
+        here = os.open(store.parent, os.O_RDONLY)
+        there = os.open(elsewhere, os.O_RDONLY)
+        try:
+            held.verify_write(here, "pmcp.env")
+            held.verify_write(os.fspath(store.parent), "pmcp.env")
+            for directory, name in (
+                (there, "pmcp.env"),
+                (os.fspath(elsewhere), "pmcp.env"),
+                (here, "other"),
+                ("/nonexistent-487", "pmcp.env"),
+            ):
+                with pytest.raises(StoreLockError) as refused:
+                    held.verify_write(directory, name)
+                assert refused.value.reason == "store_retargeted"
+        finally:
+            os.close(here)
+            os.close(there)
+
+
+def test_a_writer_that_opened_another_directory_writes_nothing(
+    host: Host,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The link moves while the writer resolves it, then moves back: the path
+    looks right again, the descriptor is not the locked directory."""
+    from pmcp import atomic_write
+
+    if not atomic_write._DIR_FD_SUPPORTED:
+        pytest.skip("descriptor walk")
+    for name in ("one", "two"):
+        (host.home / name).mkdir()
+        (host.home / name / "real.env").write_text("KEEP_API_KEY=keep\n")
+    host.store.symlink_to(host.home / "one" / "real.env")
+    _start(host)
+    real = atomic_write.open_final_directory
+
+    def swapped(path: Any) -> Any:
+        host.store.unlink()
+        host.store.symlink_to(host.home / "two" / "real.env")
+        try:
+            return real(path)
+        finally:
+            host.store.unlink()
+            host.store.symlink_to(host.home / "one" / "real.env")
+
+    # Only the writer's own resolution (store_lock imported its own name).
+    monkeypatch.setattr(atomic_write, "open_final_directory", swapped)
+    with pytest.raises(StoreLockError) as refused:
+        env_store.set_env_value("user", "NEW_API_KEY", SECRET)
+    assert refused.value.reason == "store_retargeted"
+    for name in ("one", "two"):
+        assert (host.home / name / "real.env").read_text() == "KEEP_API_KEY=keep\n"
+
+
 @pytest.mark.parametrize(("key", "value"), [("bad-name", "v"), ("K_API_KEY", "a\nb")])
 def test_an_invalid_entry_is_refused_before_the_lock(
     host: Host,  # noqa: F811
@@ -546,8 +684,9 @@ def test_a_lock_file_this_user_cannot_open_is_typed(store: Path) -> None:
     """As one ``sudo pmcp`` created: root's, 0600."""
     lock_path(store).touch()
     lock_path(store).chmod(0)
-    with pytest.raises(StoreLockError) as refused, store_write_lock(store):
-        pass
+    with pytest.raises(StoreLockError, match="owner or mode") as refused:
+        with store_write_lock(store):
+            pass
     assert refused.value.reason == STORE_LOCK_REFUSED
 
 

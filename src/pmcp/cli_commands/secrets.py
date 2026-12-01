@@ -10,6 +10,7 @@ from typing import Any
 from pmcp.config.loader import load_configs
 from pmcp.env_store import (
     CredentialUnavailableError,
+    check_store_write,
     copyable_from_repository,
     resolve_project_root,
     credential_lookup,
@@ -357,6 +358,7 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
         # Resolving the project root can itself be refused (`missing/../x`).
         path = resolve_scope_path(args.scope, project)
         validate_env_entry(args.key, args.value)
+        check_store_write(args.scope, path, {args.key: args.value})
         with scope_write_lock(args.scope, path) as lock:
             values = read_store_for_update(args.scope, path)
             existing_value = values.get(args.key)
@@ -446,35 +448,48 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
     skipped: list[str] = []
     refused: list[str] = []
 
-    # The target's read-modify-write holds the user store's writer lock
-    # (Consiliency/pmcp#487 plan 3.10): what another writer stored in between
-    # is never overwritten from an older read.
+    def read_target() -> dict[str, str]:
+        values = read_store_for_update(to_scope, target_path)
+        for key in values:
+            validate_env_var_name(key)
+        return values
+
+    def changes(values: dict[str, str]) -> dict[str, str]:
+        """The entries of the source this sync writes over ``values``."""
+        return {
+            key: value
+            for key, value in source_values.items()
+            if key not in values or (values[key] != value and args.overwrite)
+        }
+
     try:
+        target_values = read_target()
+
+        # A project store is the repository's; what it may hand to another
+        # store -- the user store, which loads into pmcp's environment at every
+        # start -- is decided by the same rule a lookup uses
+        # (env_store.copyable_from_repository, Consiliency/pmcp#372 round 5).
+        # Refused names are reported, never copied.
+        if from_scope == "project":
+            source_values, refused = copyable_from_repository(
+                source_values, source_path.name
+            )
+
+        # The target's read-modify-write holds the user store's writer lock
+        # (Consiliency/pmcp#487 plan 3.10): what another writer stored in
+        # between is never overwritten from an older read.
+        check_store_write(to_scope, target_path, changes(target_values))
         with scope_write_lock(to_scope, target_path) as lock:
-            target_values = read_store_for_update(to_scope, target_path)
-            for key in target_values:
-                validate_env_var_name(key)
-
-            # A project store is the repository's; what it may hand to another
-            # store -- the user store, which loads into pmcp's environment at
-            # every start -- is decided by the same rule a lookup uses
-            # (env_store.copyable_from_repository, Consiliency/pmcp#372 round
-            # 5). Refused names are reported, never copied.
-            if from_scope == "project":
-                source_values, refused = copyable_from_repository(
-                    source_values, source_path.name
-                )
-
-            for key, value in source_values.items():
-                if key not in target_values:
-                    target_values[key] = value
-                    added.append(key)
-                elif target_values[key] != value and args.overwrite:
-                    target_values[key] = value
+            target_values = read_target()
+            written = changes(target_values)
+            for key in source_values:
+                if key not in written:
+                    skipped.append(key)
+                elif key in target_values:
                     updated.append(key)
                 else:
-                    skipped.append(key)
-
+                    added.append(key)
+            target_values.update(written)
             write_env_file(
                 target_path,
                 target_values,

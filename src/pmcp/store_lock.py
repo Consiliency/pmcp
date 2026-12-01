@@ -70,7 +70,7 @@ STORE_LOCKED = "store_locked"
 #: The path led to another file while the lock was being taken or held.
 STORE_RETARGETED = "store_retargeted"
 #: The lock file is a link, has other names, is not a regular file, or is
-#: another user's (one ``sudo`` created, say).
+#: another user's (one ``sudo`` created, say) or unreadable to this one.
 STORE_LOCK_REFUSED = "store_lock_refused"
 #: The filesystem cannot lock the file.
 STORE_LOCK_UNSUPPORTED = "store_lock_unsupported"
@@ -86,7 +86,8 @@ _MESSAGES = {
     STORE_LOCK_REFUSED: (
         errno.EACCES,
         "the .lock file beside it is a link, has another name (a hard link), is "
-        "not a regular file, or belongs to another user (store_lock_refused); "
+        "not a regular file, belongs to another user, or cannot be opened by "
+        "this one (its owner or mode) (store_lock_refused); "
         "remove it when no pmcp process is writing",
     ),
     STORE_RETARGETED: (
@@ -227,6 +228,25 @@ class StoreLock:
             self._place.check_lock(self._fd)
         except OSError:
             raise StoreLockError(STORE_LOCK_REFUSED) from None
+
+    def verify_write(self, directory: int | str, name: str) -> None:
+        """:meth:`verify`, and the write lands exactly on the locked target:
+        ``directory`` is the one the WRITER opened (``atomic_write``'s
+        ``precommit``), not a path looked up again."""
+        self.verify()
+        if self._place is None:
+            return
+        try:
+            where = (
+                os.fstat(directory)
+                if isinstance(directory, int)
+                else os.stat(directory)
+            )
+            same = (where.st_dev, where.st_ino, name) == self._place.identity()
+        except OSError:
+            same = False
+        if not same:
+            raise StoreLockError(STORE_RETARGETED)
 
     def release(self) -> None:
         if not self._held:

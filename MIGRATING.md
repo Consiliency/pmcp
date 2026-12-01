@@ -1575,8 +1575,9 @@ you write one:
   that worked before: another pmcp process holds the lock for 10 seconds
   (`store_locked`); something else already has that name beside the store -- a
   link, a directory, a hard-linked file -- or the lock file belongs to another user
-  (`store_lock_refused`); the filesystem has no `flock`
-  (`store_lock_unsupported`). Running `sudo pmcp` against your own home creates the
+  or cannot be opened (`store_lock_refused`); the filesystem has no `flock`
+  (`store_lock_unsupported`); or the `pmcp.env` link is pointed elsewhere during the
+  write (`store_retargeted`). Running `sudo pmcp` against your own home creates the
   lock file as root: remove it, or give it back to yourself:
 
 ```bash

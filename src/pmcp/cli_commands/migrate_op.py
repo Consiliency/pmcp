@@ -14,7 +14,6 @@ import argparse
 import asyncio
 import hashlib
 import hmac
-import os
 import re
 import time
 from collections.abc import Iterable, Mapping
@@ -25,7 +24,7 @@ from pmcp import credential_state as cs
 from pmcp import secret_refs
 from pmcp.argument_errors import exception_text
 from pmcp.config.loader import (
-    PROJECT_SOURCE_NOT_APPROVED,
+    config_source_unusable,
     load_config_sources,
     load_configs,
 )
@@ -52,8 +51,13 @@ from pmcp.manifest.loader import Manifest, credential_lookup_keys, load_manifest
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.secret_registry import register_secret_value
 from pmcp.store_lock import StoreLockError, store_write_lock_async
+from pmcp.waits import bounded_wait
 
 COMMAND = "secrets.migrate-op"
+
+#: The total time one question to the gateway may take: shorter than any
+#: writer's wait for the lock the last one is asked under.
+GATEWAY_DEADLINE_SECONDS = 5.0
 
 #: A 1Password object id: 26 lower-case letters and digits.
 _OBJECT_ID = re.compile(r"[a-z0-9]{26}")
@@ -165,7 +169,17 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
     names the running gateway's remote servers use in headers."""
     from pmcp.cli_commands import secrets as secrets_command
 
-    health = await secrets_command.fetch_gateway_health()
+    try:
+        # The whole answer, not each of its reads: a gateway that trickles
+        # one cannot hold this command -- or the writer lock -- longer.
+        health = await bounded_wait(
+            secrets_command.fetch_gateway_health(), timeout=GATEWAY_DEADLINE_SECONDS
+        )
+    except asyncio.TimeoutError:
+        raise _Refused(
+            "gateway_unreachable",
+            "the serving gateway did not answer /health in time; nothing was written",
+        ) from None
     for mapping in mappings:
         refusal = secrets_command.gateway_reference_refusal(health, mapping.name)
         if refusal is None:
@@ -223,22 +237,6 @@ def _config_unreadable() -> _Refused:
     )
 
 
-def _usable_source(kind: str, path: Path) -> bool:
-    """Is there a file to judge at ``path``? By the kernel's own answer.
-
-    Absent is fine for a source pmcp looks for; a config the operator named
-    (``-c``, ``PMCP_CONFIG``) must be there. Anything else that cannot be
-    looked up (a link loop, no permission) is not "absent".
-    """
-    try:
-        os.stat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return kind != "custom"
-    except OSError:
-        return False
-    return True
-
-
 def _remote_header_names(
     project: Path | None, custom: Path | None, manifest: Manifest
 ) -> set[str]:
@@ -255,9 +253,7 @@ def _remote_header_names(
         for source in load_config_sources(
             project_root=project, custom_config_path=custom
         ):
-            if not _usable_source(source.source, source.path):
-                raise _config_unreadable()
-            if source.error not in (None, PROJECT_SOURCE_NOT_APPROVED):
+            if config_source_unusable(source):
                 raise _config_unreadable()
             if source.config is not None:
                 entries.extend((source.config.mcpServers or {}).values())
@@ -275,16 +271,20 @@ def _remote_header_names(
 
 
 def _manifest(project: Path | None) -> Manifest:
+    manifest: Manifest | None = None
     try:
-        return (
+        manifest = (
             load_manifest() if project is None else load_manifest(project_root=project)
         )
     except Exception:  # noqa: BLE001 - its text can quote overlay input
+        pass
+    if manifest is None or manifest.incomplete:
         raise _Refused(
             "manifest_unreadable",
-            "the server manifest cannot be loaded, so pmcp cannot tell which "
-            "names remote servers use; nothing was written",
-        ) from None
+            "the server manifest or an overlay of it cannot be loaded, so pmcp "
+            "cannot tell which names remote servers use; nothing was written",
+        )
+    return manifest
 
 
 def _headers(entry: object) -> Mapping[str, str] | None:

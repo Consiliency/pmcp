@@ -2077,7 +2077,7 @@ def write_env_file(
         confine_to=confine_to,
         mode=0o600,
         prefix=".pmcp-env-",
-        precommit=None if held is None else held.verify,
+        precommit=None if held is None else held.verify_write,
     )
 
 
@@ -2386,6 +2386,8 @@ def set_env_value(
     validate_env_entry(key, value)
 
     path = resolve_scope_path(scope, project)
+    if held is None:
+        check_store_write(scope, path, {key: value})
     with scope_write_lock(scope, path, held=held) as lock:
         values = read_store_for_update(scope, path)
         values[key] = value
@@ -2406,11 +2408,15 @@ def validate_env_entry(key: str, value: str) -> None:
         raise ValueError("Credential values must not contain newlines")
 
 
-def check_user_store_writable(path: Path) -> None:
-    """Raise what a rewrite of the user store would be refused with, before
-    its lock file is created: a store that cannot be read, parsed or written
-    back (an entry no writer writes)."""
-    _validate_env_values(read_store_for_update("user", path))
+def check_store_write(scope: str, path: Path, new: Mapping[str, str]) -> None:
+    """Raise what a user-store write of ``new`` would be refused with, before
+    its lock file is created: a store that cannot be read, or a MERGED result
+    no writer writes. Only the result is judged, as the write judges it: a
+    stored value that ``new`` replaces may be one no store could be given now
+    (a newline), which is how it is repaired. The project store has no lock.
+    """
+    if scope == "user":
+        _validate_env_values({**read_store_for_update(scope, path), **new})
 
 
 @contextlib.contextmanager
@@ -2420,7 +2426,8 @@ def scope_write_lock(
     """The writer lock of the store a ``scope`` write rewrites.
 
     The user store's (``pmcp.store_lock``), taken here unless the caller
-    already holds it. ``None`` for the project store: it is the repository's,
+    already holds it; callers run :func:`check_store_write` first, so a write
+    that would be refused leaves no lock file. ``None`` for the project store: it is the repository's,
     and pmcp adds no file to a checkout.
     """
     if scope != "user":
@@ -2429,7 +2436,6 @@ def scope_write_lock(
         held.require(path)
         yield held
     else:
-        check_user_store_writable(path)
         with store_write_lock(path) as lock:
             yield lock
 
@@ -2650,8 +2656,8 @@ def rewrite_user_store(
     """
     held.require(snapshot.path)
 
-    def still_the_one() -> None:
-        held.verify()
+    def still_the_one(directory: int | str, name: str) -> None:
+        held.verify_write(directory, name)
         require_unchanged(snapshot)
 
     atomic_write(

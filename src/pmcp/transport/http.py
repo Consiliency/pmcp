@@ -456,7 +456,7 @@ def create_http_app(
     resource_server_allowed_algorithms: tuple[str, ...] = ("RS256", "ES256"),
     required_scopes: list[str] | None = None,
     allowed_origins: list[str] | None = None,
-    remote_header_names: Callable[[], list[str]] | None = None,
+    remote_header_names: Callable[[], list[str] | None] | None = None,
 ) -> Starlette:
     """Create Starlette ASGI app with streamable-HTTP transport for MCP server.
 
@@ -465,7 +465,8 @@ def create_http_app(
         auth_token: If set, require ``Authorization: Bearer <token>`` on every /mcp request.
         rate_limit_rpm: If > 0, limit each client IP to this many requests per minute on /mcp.
         remote_header_names: The variables (names only) the gateway's remote
-            servers use in headers now, for the ``secret_refs`` report.
+            servers use in headers now, for the ``secret_refs`` report;
+            ``None`` when it cannot say.
 
     Returns:
         Starlette application with /mcp, /health, and /metrics endpoints.

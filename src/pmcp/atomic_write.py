@@ -76,6 +76,10 @@ from collections.abc import Callable
 from pathlib import Path, PurePath
 from typing import Any
 
+#: A caller's last check before the rename: ``(directory, name)`` of the file
+#: about to be replaced, the directory a held descriptor or a pathname.
+Precommit = Callable[["int | str", str], None]
+
 #: Same bound the kernel applies to one path resolution (Linux MAXSYMLINKS).
 _MAX_LINK_HOPS = 40
 
@@ -492,7 +496,7 @@ def atomic_write(
     mode: int = 0o600,
     prefix: str = ".pmcp-",
     suffix: str = ".tmp",
-    precommit: Callable[[], None] | None = None,
+    precommit: Precommit | None = None,
 ) -> Path:
     """Atomically replace the file at ``path`` (or its link target) with ``data``.
 
@@ -504,7 +508,7 @@ def atomic_write(
     directory ``fsync``-ed best effort. Returns the path actually written.
 
     ``precommit`` runs once the temporary is durable, immediately before the
-    rename; whatever it raises leaves the destination as it was and removes
+    rename, with the directory it lands in; whatever it raises leaves the destination as it was and removes
     the temporary (a caller's last check that it replaces the file it read).
     """
     # Passed on only when given: the writers below keep their plain signature.
@@ -638,7 +642,7 @@ def _write_by_path(
     mode: int,
     prefix: str,
     suffix: str,
-    precommit: Callable[[], None] | None = None,
+    precommit: Precommit | None = None,
 ) -> None:
     """The confined write where ``dir_fd`` is unavailable: by name, unnormalised.
 
@@ -664,7 +668,7 @@ def _write_by_name(
     mode: int,
     prefix: str,
     suffix: str,
-    precommit: Callable[[], None] | None = None,
+    precommit: Precommit | None = None,
 ) -> None:
     """The no-``dir_fd`` form of :func:`_write_in_dir`: plain joins, never normalised."""
     tmp = os.path.join(parent, f"{prefix}{secrets.token_hex(8)}{suffix}")
@@ -687,7 +691,7 @@ def _write_by_name(
                 "before it could be committed"
             )
         if precommit is not None:
-            precommit()
+            precommit(parent, name)
         os.replace(tmp, os.path.join(parent, name))
         committed = True
     finally:
@@ -709,7 +713,7 @@ def _write_in_dir(
     mode: int,
     prefix: str,
     suffix: str,
-    precommit: Callable[[], None] | None = None,
+    precommit: Precommit | None = None,
 ) -> None:
     """Create, fsync and rename a temp onto ``name``, all relative to ``dir_fd``."""
     tmp_name = f"{prefix}{secrets.token_hex(8)}{suffix}"
@@ -737,7 +741,7 @@ def _write_in_dir(
                 "before it could be committed"
             )
         if precommit is not None:
-            precommit()
+            precommit(dir_fd, name)
         # rename(2) never follows the destination's final component: a link
         # planted there after the walk is replaced as an entry, in-root.
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
