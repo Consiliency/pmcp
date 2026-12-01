@@ -79,8 +79,9 @@ dependencies = [
     # certifi is auth_check.py's trust roots (Consiliency/pmcp#487): a provider
     # check verifies TLS against a fixed bundle, never SSL_CERT_FILE or
     # SSL_CERT_DIR. Declared directly rather than left transitive through
-    # httpx. The floor excludes CVE-2024-39689's removed roots.
-    "certifi>=2024.7.4",
+    # httpx. The floor excludes PYSEC-2026-4320 (GHSA-6q48-6c7w-9gw2, a root
+    # with compromised intermediates), as the lock does, and CVE-2024-39689.
+    "certifi>=2026.10.19",
     # jsonschema is for server.py's restored tool input-schema validation.
     # mcp 1.x's low-level Server did `jsonschema.validate(instance=arguments,
     # schema=tool.inputSchema)` inside its call_tool decorator; mcp 2.0.0's

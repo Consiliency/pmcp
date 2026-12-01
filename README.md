@@ -1785,7 +1785,8 @@ pmcp secrets migrate-op --backup \
 and `pmcp secrets migrate-op` hold one lock while they read and rewrite the user
 store, so none overwrites another's change: `flock` on an empty, private
 `pmcp.env.lock` beside the file that is rewritten. If `~/.config/pmcp/pmcp.env` is a
-link, that is the link's target, so the lock file can appear in a dotfiles
+link, that is the link's target, and the lock file is named after it
+(`real.env.lock` for a target `real.env`), so it can appear in a dotfiles
 repository (add it to that repository's ignore file). They wait at most 10 seconds,
 then refuse with `store_locked` and write nothing. Leave the lock file in place. A
 lock file that is a link, has a second name (a hard link), belongs to another user

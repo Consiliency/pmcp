@@ -49,6 +49,10 @@ log is `~/.pmcp/logs/gateway.log`.
   [stop gateways first](#stop-every-running-gateway-before-upgrading) ·
   [known issues](#known-issues-in-300)
 - [Other things you may notice](#other-things-you-may-notice)
+- New in 3.1.0:
+  [user-store keys](#a-rotated-user-store-key-is-used-at-the-next-server-restart) ·
+  [1Password references](#1password-secret-references-optional) ·
+  [Bright Data's key check](#bright-datas-key-is-checked-with-the-provider)
 - [Rolling back to 2.7.3](#rolling-back-to-273)
 
 ## Upgrade checklist
@@ -1484,8 +1488,8 @@ saying another gateway instance is running.
 From 3.1.0 (Consiliency/pmcp#487), a credential lookup reads the **current**
 `~/.config/pmcp/pmcp.env` instead of the copy loaded at startup. A key you
 add, change or delete there takes effect the next time pmcp starts that
-server (`gateway.restart_server`, `gateway.connect_server`, `gateway.refresh`),
-without restarting the gateway. A deleted key falls back exactly as after a
+server (`gateway.restart_server`, `gateway.refresh`, or `gateway.connect_server`
+for a server that is not running), without restarting the gateway. A deleted key falls back exactly as after a
 restart: to the tenant store, the project `.env` and `.env.pmcp`, then the
 server's legacy key (for Bright Data, `API_TOKEN` after `BRIGHTDATA_API_TOKEN`).
 If the key is gone from every layer, `gateway.restart_server` and
@@ -1534,17 +1538,23 @@ pmcp doctor
 
 From 3.1.0 a user-store credential may be an `op://` reference,
 resolved by pmcp with a 1Password service account whose token is read from a
-file (see the README, "1Password secret references"). Nothing changes until
-you write one:
+file (see the README, "1Password secret references"). pmcp resolves nothing until
+you write one, but two of these changes apply to everyone: the `OP_*` and
+`CREDENTIALS_DIRECTORY` variables, and the lock on user-store writes.
 
 - `op://` values already in a server's own `env` block (for example an
   `op run` wrapper or a server given its own `OP_SERVICE_ACCOUNT_TOKEN`) are
   passed through unchanged unless that server's entry in your own config sets
-  `"resolve_secret_refs": true`. A project `.mcp.json` cannot opt in.
+  `"resolve_secret_refs": true`. A project `.mcp.json` cannot opt in. An
+  `op run` server that signed in with a token from the gateway's environment
+  must now name that variable in its own `env` (see below).
 - A reference reached by a credential lookup was previously passed to the
-  server as a literal key, which never worked; it is now resolved when it is
-  in your user store and refused otherwise (`credential_unavailable`,
-  `reference_not_allowed_here`).
+  server as a literal key, which worked only if the server's own command
+  resolved it (such as `op run`); it is now resolved when it is in your user
+  store and refused otherwise (`credential_unavailable`,
+  `reference_not_allowed_here`). To keep an `op run` server, put the reference
+  and its token in that server's own `env`, or move the reference to the user
+  store.
 - **pmcp never takes the service-account token, or any `OP_*` control
   variable, from the environment or a file it loads**:
   `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_CONNECT_HOST`,
@@ -1569,8 +1579,9 @@ you write one:
   running gateway reports `secret_refs`.
 - Every pmcp command that writes the user store now holds a lock on an empty
   `pmcp.env.lock` beside the file it rewrites, also when you use no references. If
-  `pmcp.env` is a link, the lock file appears beside the link's target (in a dotfiles
-  repository, add it to the ignore file). `pmcp secrets set` and `pmcp secrets sync`
+  `pmcp.env` is a link, the lock file appears beside the link's target and is named
+  after it (`real.env.lock` for a target `real.env`; in a dotfiles repository, add it
+  to the ignore file). `pmcp secrets set` and `pmcp secrets sync`
   to the user store, and a user-scope `gateway.auth_connect`, refuse in these cases
   that worked before: another pmcp process holds the lock for 10 seconds
   (`store_locked`); something else already has that name beside the store -- a
@@ -1578,7 +1589,8 @@ you write one:
   or cannot be opened (`store_lock_refused`); the filesystem has no `flock`
   (`store_lock_unsupported`); or the `pmcp.env` link is pointed elsewhere during the
   write (`store_retargeted`). Running `sudo pmcp` against your own home creates the
-  lock file as root: remove it, or give it back to yourself:
+  lock file as root: remove it, or give it back to yourself (for a linked store, use
+  the lock file beside the target):
 
 ```bash
 sudo chown "$(id -un)" ~/.config/pmcp/pmcp.env.lock
