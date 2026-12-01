@@ -30,7 +30,7 @@ No blanket SDK Client replacement, legacy removal, version-only migration, gener
 - Preserve secret redaction, truncation and audit guarantees, operator consent, package/provenance trust, narrowing-only project policy and per-request authorization. Neither server hints, session handles nor headers confer authority.
 - Never forward inbound bearer tokens downstream or replay mutations after uncertain outcomes. Unsupported results fail explicitly before success/audit conversion.
 - Each PR needs cross-vendor panel review before merge, with review evidence bound to its reviewed content and ECs. Resolve objections; no review by one vendor alone substitutes. This roadmap does not authorize GitHub writes or review agents now.
-- Each implementation PR includes focused regression evidence and any behavior documentation. Shared `CHANGELOG.md`/security documentation edits serialize with the merge queue; no concurrent shared-file editing.
+- Each implementation PR includes focused regressions, behavior documentation and a `CHANGELOG.md` migration entry for changed defaults: C1 timeout meaning, C2 effective limit/value, C5 subject-less refusal, C6 LOW filtering, C7 unsupported-result failures, C10 ambiguous-read refusal/blob delivery. State adjustment settings where available. Each lane owns its README/help updates; shared README, changelog and security edits acquire one serialized documentation slot before editing.
 - Each phase's closeout includes legacy compatibility and redaction/policy regressions. Unknown evidence stays unknown; SDK unit tests and an observational official harness do not certify PMCP.
 
 ## Top Interface-Freeze Gates
@@ -50,30 +50,34 @@ No blanket SDK Client replacement, legacy removal, version-only migration, gener
 Deliver C1, C2, C4–C7, C9 and C10 as independently reviewable repairs. Plan this phase first, starting with C1/#491. No lane waits for broad conformance, a new protocol adapter or a product decision.
 
 **Exit criteria**
-- [ ] EC-REPAIR-1 — C1: healthy response-started calls outlive the outer timeout; body/control, inactivity and absolute ceilings remain distinct and bounded; cancellation affects only its request; no orphan work; terminal errors are emitted only with a usable writer. Legacy calls and redaction remain intact.
-- [ ] EC-REPAIR-2 — C2: a named, documented finite event limit is passed only when the installed SDK signature supports it. SDK 2.2 remains callable and reports unsupported enforcement explicitly; 2.3 below/above-limit cases yield bounded typed failures, defined connection recovery and no hanging pending calls. Never silently select unlimited buffering.
-- [ ] EC-REPAIR-3 — C4: normal startup serves protected-resource metadata; a client follows the challenge through resource metadata to the issuer without hints. Issuer and metadata-document URL are distinct; correct scopes/challenges and the deprecated old configuration name remain supported. Extra metadata fields alone are not defects.
-- [ ] EC-REPAIR-4 — C5: resource-server mode bridges verified issuer/subject to SDK `AuthenticatedUser`; cross-principal sessions are denied, same-principal token rotation works and changed scopes reauthorize each request. Absent, non-string or empty subjects are refused by default unless the operator explicitly selects another verified principal claim; never create a shared `(issuer, None)`/empty owner or omit ownership. Two distinct subject-less tokens cannot share a session. Release notes explain this compatibility change. Shared-secret and unauthenticated modes retain defined behavior; no invented claims or token forwarding. Exploitability remains unverified.
-- [ ] EC-REPAIR-5 — C6: server, heuristic and operator provenance remain distinct; an untrusted read-only claim cannot lower policy risk or filtering. Destructive escalation persists; lowering risk requires explicit operator trust.
-- [ ] EC-REPAIR-6 — C7: actual package identity is sent; structured error decisions reject unsupported versions without modern-error-to-legacy retry. Missing discriminator retains legacy completion; unknown, input-required (including state-only) and unsupported task results never become successful/audited completion or trigger mutation replay.
+- [ ] EC-REPAIR-1 — C1: healthy response-started calls outlive the outer timeout; body/control, inactivity and absolute ceilings stay distinct; cancellation is request-isolated with eventual child cleanup; terminal errors require a usable writer. Keep `--request-timeout`/`PMCP_REQUEST_TIMEOUT`, default 60 seconds, for body/control; started tools use existing `options.timeout_ms` inactivity and `PMCP_REQUEST_CEILING_MS` absolute bound (default 600000 ms). No new required setting. README/help/release notes explain the changed hard-cap meaning. Preserve `subscriptions/listen`'s no-absolute-cap exemption, legacy calls and redaction.
+- [ ] EC-REPAIR-2 — C2: document a named finite event limit, default 1048576 bytes, passed only behind an SDK signature gate. This matches the already-effective SDK 2.3 default (1 MiB); omission is not unlimited. SDK 2.2 streamable and legacy HTTP+SSE on either version report unsupported caller-settable enforcement, never claim to be bounded. Valid below-limit responses succeed with content preserved; overflow, including large blobs, fails typed without truncating into success. Recovery leaves no hanging calls and permits a subsequent successful call without replay. Never configure `None`/unlimited silently.
+- [ ] EC-REPAIR-3 — C4: normal startup serves protected-resource metadata; a client follows challenge → metadata → issuer without hints. Keep issuer identities separate from document URLs and preserve the deprecated configuration name. In resource-server mode advertised issuers match the configured validating issuer set (currently one); reject disagreement at startup, not multiple entries as such. Compare exact validated issuer strings, including trailing slash, without URL normalization; preserve a consistently configured slash form. Require separate validation configuration for each supported issuer, not an unrelated advertised issuer. Test configured scopes in 401/403 challenges, omit `offline_access`, and try path-scoped metadata before root. Extra metadata fields alone are not defects.
+- [ ] EC-REPAIR-4 — C5: bridge verified principals to SDK `AuthenticatedUser`; deny cross-principal sessions indistinguishably from unknown sessions, allow same-principal rotation and reauthorize changed scopes each request. Default claim is `sub`; a startup-validated operator-selected claim replaces it for every token, never per-token fallback. Missing, non-string, empty/whitespace-only values fail with value-free `AuthMessage` responses; never absent/shared ownership. Encode `(validated issuer, claim name, original value)` unambiguously, preserving significant characters; test delimiter/cross-claim collisions and two subject-less tokens. Use validated issuer in `AccessToken.claims`, fixed gateway client identity and no raw bearer in `AccessToken.token`. Shared-secret/unauthenticated behavior stays defined. Release notes distinguish session binding from tenant isolation (OQ6); exploitability remains unverified.
+- [ ] EC-REPAIR-5 — C6: server, heuristic and operator provenance survives live inference, manifest persistence, search and describe. LOW inferred from server annotations or prose is never authoritative. Chosen safe default: effective filtering risk is at least MEDIUM for untrusted LOW, in both inference paths; destructive escalation persists and only explicit operator trust lowers it. `risk_max=low` therefore excludes formerly heuristic/hint-LOW tools: document this migration, show provenance, and explain explicit trust or broader discovery filters without relaxing invocation policy. OQ10 can reconsider this default, but does not block repair.
+- [ ] EC-REPAIR-6 — C7: send actual package identity; parse structured unsupported-version errors (`-32022`, `data.supported`) without leaking raw error data or modern-error-to-legacy retry. Classify `tools/call`, `resources/read` and `prompts/get` before success/audit conversion. Missing discriminator retains completion only for negotiated 2025-11-25 or earlier; DESIGN decides modern handling. Unknown, input-required (including state-only) and unsupported task results fail explicitly without mutation replay; supported legacy task tools remain intact.
 - [ ] EC-REPAIR-7 — C9: the invocation description accurately states required-key checking; network `$ref` causes no traffic, proved with a failing-on-network fixture. No general validator is introduced.
-- [ ] EC-REPAIR-8 — C10: qualified origins separate duplicate resource URIs; text/blob/MIME/security metadata round-trip under redaction/truncation policy. Authorized binary fixtures remain byte-identical; sensitive content remains protected. Host-only metadata never enters model text. Existing unambiguous legacy reads work; ambiguous reads cannot silently choose another origin.
+- [ ] EC-REPAIR-8 — C10: qualify duplicate URIs and stamp every returned item's origin from the serving connection; downstream URIs cannot impersonate another origin. Check policy against the resolved `resource_id`. Text follows redaction/truncation policy. Blobs have finite encoded/decoded size and scan-work limits, strict base64 decoding, and registered-secret scans over raw representation and decoded bytes. Any match, malformed encoding, exceeded limit or incomplete policy-required scan withholds the whole blob with a typed refusal, never partial rewriting or byte slicing. Clean authorized fixtures within every limit remain byte-identical. Include decoded-secret, scan-exhaustion and oversized fixtures. Preserve MIME/security metadata; host-only metadata stays outside model text. Unambiguous legacy reads work; ambiguous reads fail.
 
 **Scope notes**
-Eight PR-sized lanes. Paths below are relative to `src/pmcp/`; each owns a separate new `tests/test_mcp_<suffix>.py`. These are disjoint concurrent ownership sets, not a claim that all eight may edit simultaneously.
+Eight PR-sized lanes. Implementation paths are relative to `src/pmcp/`; each owns new `tests/test_mcp_<suffix>.py` plus its serialized documentation edits. Existing test edits join ownership: `tests/test_transport_http.py` follows the HTTP chain; `tests/test_client_manager.py` and `tests/test_tools.py` follow their manager/handler owners. Declare changed oracles, preserving their underlying guarantees.
 
 | Lane | Owned implementation files | Test suffix | Serialization |
 |---|---|---|---|
-| R1 C1 lifetimes | `transport/http.py` | `lifetimes` | First owner of HTTP file; ready immediately |
-| R2 C2 SSE bound | `client/manager.py`, new `client/sse_limits.py` | `sse_limits` | First manager owner; parallel R1 |
-| R3 C5 principal | `transport/http.py`, new `transport/principal.py` | `principal` | After R1 solely for file ownership |
-| R4 C4 discovery | `transport/http.py`, `server.py`, `auth.py` | `discovery` | After R3 and R8 release shared files |
-| R5 C6 annotations | `client/manager.py`, `types.py` | `annotation_trust` | After R2 and R8 release shared files |
-| R6 C7 guards | `client/manager.py`, `tools/handlers.py`, new `client/result_guard.py` | `result_guards` | After R5 and R7 release shared files |
-| R7 C9 schema scope | `tools/handlers.py`, `tools/schema.py` | `schema_scope` | Ready with R1/R2/R8 |
-| R8 C10 fidelity | `server.py`, `types.py`, new `resource_routing.py` | `resource_fidelity` | Ready with R1/R2/R7 |
+| R1 C1 lifetimes | `transport/http.py`, `cli.py`, `server.py` constructor/app wiring | `lifetimes` | Ready immediately; first HTTP/CLI/server owner |
+| R2 C2 SSE bound | `client/manager.py`, `env_store.py`, new `client/sse_limits.py` | `sse_limits` | First manager/env owner; parallel R1/R7 |
+| R3 C5 principal | `transport/http.py`, `server.py`, `cli.py`, `env_store.py`, `auth.py`, new `transport/principal.py` | `principal` | After R1, R2 and R8 release shared files |
+| R4 C4 discovery | `transport/http.py`, `server.py`, `auth.py`, `cli.py`, `env_store.py` | `discovery` | After R3 |
+| R5 C6 annotations | `client/manager.py`, `types.py` (cache model), `manifest/refresher.py` (cache read/write), `tools/handlers.py` | `annotation_trust` | After R2, R7 and R8 |
+| R6 C7 guards | `client/manager.py`, `tools/handlers.py`, new `client/result_guard.py` | `result_guards` | After R5 |
+| R7 C9 schema scope | `tools/handlers.py`, `tools/schema.py` | `schema_scope` | Ready with R1/R2 |
+| R8 C10 fidelity | `server.py`, `types.py`, new `resource_routing.py` | `resource_fidelity` | After R1 releases server; parallel R2/R7 |
 
-R1/R2/R7/R8 can be developed concurrently with disjoint files. These ordering edges are editing constraints, not semantic prerequisites; reordering nonoverlapping work is allowed. A required new shared-file edit must be declared and serialized before starting. C7 uses its own focused fixtures, never waits for C3. Configuration plumbing belongs to its owning PR; do not silently add a second `types.py` owner.
+R1/R2/R7 start concurrently; R8 follows R1 unless R1 releases `server.py` at detailed planning. These are editing constraints, not semantic dependencies. Each config PR owns CLI → constructor → app wiring, gateway-owned env names and README flags; R3 then R4 serialize these files. Declare and serialize any additional shared edit before starting. C7 uses focused fixtures, never waits for C3.
+
+R1 reuses manager inactivity/ceiling helpers without editing R2's file. Distinguish caller cancellation (prompt propagation, eventual cleanup) from expiry; preserve control-timeout and no-double-send assertions in `tests/test_transport_http.py`, including a real SDK path. R2/P3 preserve same-task transport ownership and HTTP-client cleanup (`waits.py:35`, manager transport-owner helpers).
+
+Current tool binary/image data is nested JSON text processed by `tools/handlers.py:1972` → `policy/policy.py:959` → `server.py:581`: string redaction/truncation, no decoded-byte scan. C10's new resource channel uses the stronger fail-closed rule above; it neither promises existing tool binary scanning nor changes that output contract. Record that limitation and a separate parity follow-up; never apply text truncation/redaction to accepted resource base64.
 
 **Non-goals**
 New deployment policy, strict schema enforcement, modern adapter implementation or Apps projection.
@@ -104,12 +108,12 @@ schema: `spec_delta_closeout.v1`; decision: `no_spec_delta`; target surfaces: im
 Deliver C3 and C8. Phase dependencies are completion gates: the locked-2.2 baseline starts immediately, concurrently with REPAIR; qualification waits only for C2, and the probe only for C7.
 
 **Exit criteria**
-- [ ] EC-PROVE-1 — C3 PMCP-owned fixtures record both gateway roles and protocol eras: discovery, handshake/header mismatch, private/zero cache defaults, shortened legacy idle expiry/404 and reinitialization. Supported cases pass; unsupported downstream cases remain explicit and never become claims of modern compliance.
-- [ ] EC-PROVE-2 — The same supported cases pass serially in prepared SDK 2.2 and 2.3 environments; C2 overflow/recovery and `get_tool_input_schema` compatibility with real gateway schemas are characterized before lock promotion. Keep floor/range coverage. The official harness is observational until its coverage is verified.
+- [ ] EC-PROVE-1 — C3 fixtures record both roles/eras: discovery, handshake/header mismatch, private/zero cache defaults, shortened legacy idle expiry/404 and reinitialization. Assert mismatch HTTP status/body, not diagnostics saying headers are accepted. Supported cases pass; unsupported downstream cases stay explicit, never modern-compliance claims.
+- [ ] EC-PROVE-2 — Supported cases pass serially in prepared SDK 2.2/2.3 environments; assert imported version before collection. Characterize C2 overflow/recovery before lock promotion. `get_tool_input_schema` is 2.3-only: leave it unset for qualification, record modern `Mcp-Param` validation with real gateway schemas and `tools/list` fallback's audit/policy effects. Any later hook wiring requires a signature gate and declared serialized `server.py` ownership. Keep floor/range coverage; official harness remains observational.
 - [ ] EC-PROVE-3 — C8 doctor probes report observed versions and unknowns; dual-era claims require evidence for both. Probes use separate bounded connections/processes, close on timeout and leave live connections untouched; never run at startup. Diagnostics redact secrets; legacy stdio behavior stays intact.
 
 **Scope notes**
-Three PR-sized lanes with disjoint files: P1 owns new `tests/mcp2x/test_wire_baseline.py` and `tests/fixtures/mcp_wire/`; P2 owns new `tests/mcp2x/test_sdk_qualification.py` and, only after evidence, `uv.lock` (retain the declared range); P3 owns `src/pmcp/cli_commands/doctor.py`, new `src/pmcp/client/probe.py` and `tests/test_mcp_probe.py`. P2 consumes P1 fixtures and IF-0-REPAIR-1; P3 consumes IF-0-REPAIR-2. P3 must not edit `client/manager.py` concurrently with REPAIR. Necessary wiring waits for its owner. Existing tests and oracles remain required, not replaced by these new files.
+Three PR-sized lanes: P1 owns new `tests/mcp2x/test_wire_baseline.py` and `tests/fixtures/mcp_wire/`; P2 owns new `tests/mcp2x/test_sdk_qualification.py`, `.github/workflows/test.yml` (one serial qualification job; serialize workflow edits), and `uv.lock` only after evidence, retaining the range. P3 owns `src/pmcp/cli.py` after R4, `src/pmcp/cli_commands/doctor.py`, new `src/pmcp/client/probe.py` and `tests/test_mcp_probe.py`; prove doctor command-entry reachability. P2 consumes P1 and IF-0-REPAIR-1; P3 consumes IF-0-REPAIR-2 and never edits manager concurrently. Existing regression oracles remain required. Workflow changes require guard tests off dev0.
 
 **Non-goals**
 Automatic lock promotion, universal conformance claims or startup probing.
@@ -170,13 +174,14 @@ These are gated register entries, not phases. OQ references point to the single 
 
 | ID / status | Trigger and prerequisites | Acceptance retained at promotion | Owner question |
 |---|---|---|---|
-| C12 Apps / LATER | C10, named host, approved native projection/artifact policy; independent of C11 for compatible peers | #316 direct-host/gateway control; explicit downstream UI negotiation, rendering, app-only tools hidden, cross-server calls denied, redaction safe | OQ2 |
+| C12 Apps / LATER, BLOCKED on OQ2 | C10, named host, approved native projection/artifact policy; independent of C11 for compatible peers; #316 control/design preparation allowed now | Direct-host/gateway control; explicit UI negotiation/rendering, app-only tools hidden, cross-server calls denied, redaction safe | OQ2 |
 | C13 deduplication / LATER | Explicit presentation contract and measured caller benefit | Opt-in; exactly one equal JSON text block; faithful retrieval; default byte-identical; unequal/multiple blocks untouched | OQ3 only for default change |
 | C14 MRTR / WATCH | Named server/modern host, C5 and implemented C11 | Origin/principal/operation binding, exact state, new IDs, expiry/replay/cross-user rejection, decline/cancel, no duplicate effects | OQ4 |
 | C15 Tasks / LATER | Named consumer, C5/C11; C14 only for advertised interaction | Preserve old tools; versioned opt-in, durable registry listing/ownership, terminal errors, no unsolicited tasks; cancellation acknowledgement is not stopped work | OQ5 |
 | C16 OAuth / LATER | Actual service, C5, verified #487 storage, protected discovery/redirect/DNS egress | Issuer-pinned client credentials first; renewal/isolation/hostile-endpoint tests; no inbound-token forwarding; interactive consent separately gated | OQ6 |
-| C17 baggage / LATER | Scheduled privacy-hardening PR with migration notice; no protocol dependency | Per-server remote stripping default, explicit opt-in, forwarding and audit-leakage checks; no demonstrated leak claimed | None for engineering opt-in policy |
+| C17 baggage / LATER | No external gate; schedule after REPAIR or sooner on an operator report of remote baggage | Per-server stripping default, opt-in/migration notice, forwarding/audit-leakage checks; no demonstrated leak claimed | None |
 | C18 watch/exclusions | Pinned requirements plus named consumers before promotion | Evidence ledger for Skills, Events, files, Server Cards, CIMD, progressive discovery/draft; maintain Non-Goals | OQ7 |
+| Structured gateway output / LATER | Named caller needing typed output; separate design | Scalar/null/redaction/truncation contract; no outer structured copy by default | OQ9 |
 
 ## Coverage and issue accounting
 
@@ -210,13 +215,15 @@ No answer blocks REPAIR or PROVE.
 | OQ5 | Which Tasks consumer and durable-state policy justify exposure? |
 | OQ6 | Which service/issuer; single-principal or shared-service policy; what interactive consent? Review operation authorization before shared-service support. |
 | OQ7 | Which named consumer justifies a watched direction? |
-| OQ8 | When should a release be prepared and dispatched? Separate owner-approved phases later. |
+| OQ8 | When should release preparation/dispatch occur, and do C5/C6/C10 default changes require a major version? Separate owner-approved phases. |
+| OQ9 | May validation become strict, or the gateway emit structured output? Separate compatibility decisions. |
+| OQ10 | Change C6's recommended safe default (untrusted LOW filters as MEDIUM)? Proceed with explicit migration notes unless a later approved compatibility decision changes it. |
 
 ## Execution Notes
 
 Next phase: **REPAIR — Independent correctness repairs**, R1 first. Next command: `codex-plan-phase specs/phase-plans-v14.md REPAIR`. P1 and design drafting may proceed concurrently as described; no agents are authorized by this document alone.
 
-Fable's final `fable-signoff.md` was read before closeout. Its sole OBJECT, missing/invalid-subject ownership in C5, is accepted in EC-REPAIR-4: `auth.py:1187` permits absent/non-string subjects today. No objections are disputed. This explicit security refusal is documented rather than silently weakening principal isolation for compatibility.
+Fable's sign-off objection is accepted in EC-REPAIR-4: `auth.py:1187` permits absent/non-string/empty subjects today. All nine panel reports were reviewed against source; per-finding decisions are in the review directory's `panel-disposition.md`. No runtime security certification is claimed.
 
 Downstream plans reference EC IDs and provide machine-checkable commands plus an effective `automation.suite_command`. Store metadata-only run receipts, JUnit, logs, matrix and panel verdicts under `.dev-skills/evidence/v14/<ALIAS>/<run>/`, outside scratch. Operational host controls need an explicit evidence artifact and runner-stamped amendment; proxy evidence needs a roadmap amendment before becoming a gate verdict.
 
@@ -224,23 +231,28 @@ Downstream plans reference EC IDs and provide machine-checkable commands plus an
 
 Planning closeout runs only `phase-loop validate-roadmap specs/phase-plans-v14.md`. The commands below are future implementation verification, not executed during roadmap creation. New test files must exist before selection; retain existing affected selectors/oracles in detailed plans.
 
-Before every run check `free -h`, `/proc/loadavg`, `nproc`, `/proc/pressure/memory` and effective cgroup limits/usage. Defer on unavailable headroom, <6 GiB available, load at/above cores, mostly used swap or pressure. On dev0 use only a few known-small files, serial batches, at most `-n 2`; never broad/full suites, workflow-guard/shell-parser tests, mutation tests or live-oracle batteries, even split into batches. Set isolated process HOME before imports/collection for configuration-reading suites using the prepared-runner mechanism; do not repurpose the shell's HOME.
+Before every run check `free -h`, `/proc/loadavg`, `nproc`, `/proc/pressure/memory` and effective cgroup limits/usage. Defer on unavailable headroom, <6 GiB available, load at/above cores, mostly used swap or pressure. On dev0 run only known-small files serially, at most two workers for measured batches; never broad/full suites, workflow-guard/shell-parser tests, mutation tests or live-oracle batteries, even split into batches. The scratch runner does not isolate HOME: configuration-reading suites need a unique private process HOME/XDG directory created before imports/collection, passed with `env HOME="$PMCP_TEST_HOME" XDG_CONFIG_HOME="$PMCP_TEST_HOME/xdg"` before the prepared interpreter; never reassign shell HOME. Detailed plans own its cleanup after all children exit.
 
 ```bash
-uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_lifetimes.py -q -n 2
-uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_sse_limits.py tests/test_mcp_result_guards.py -q -n 2
-uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_principal.py tests/test_mcp_discovery.py -q -n 2
-uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_annotation_trust.py tests/test_mcp_schema_scope.py -q -n 2
-uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_resource_fidelity.py -q -n 2
-uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_probe.py -q -n 2
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_lifetimes.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_sse_limits.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_principal.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_discovery.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_annotation_trust.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_result_guards.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_schema_scope.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_resource_fidelity.py -q
+uv run --locked python scripts/pytest_temp.py -- tests/test_mcp_probe.py -q
 ```
 
 Wire/SDK qualification runs one prepared SDK version at a time in hosted CI; measure footprint before any dev0 use:
 
 ```bash
 uv run --locked python scripts/pytest_temp.py -- tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py -q -n 2
+"$PMCP_SDK23_PYTHON" -c 'import importlib.metadata as m; assert m.version("mcp").startswith("2.3."), m.version("mcp")'
+"$PMCP_SDK23_PYTHON" scripts/pytest_temp.py -- tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py -q -n 2
 ```
 
-Use independently prepared locks/environments for each SDK version so `--locked` cannot accidentally turn a 2.3 qualification run into 2.2; record the effective imported SDK version. Required full suites run in hosted CI with capped inner workers, existing coverage and reporting gates retained. `ai` is only an authorized alternative with an AI-Stack booking, capacity check and project-wide exclusive admission; never assume access. At most one heavy run per project/host; track owner, capped command, PID/job, durable log and exit status. Do not copy historical `-n auto`/`-n 8` examples. No environment installs here.
+`PMCP_SDK23_PYTHON` names an already prepared independent 2.3 interpreter; record its effective imported version, and assert locked baseline 2.2 before collection too. Required heavy/full and workflow-guard suites run on authorized `ai` with AI-Stack booking, capacity check and project-wide exclusive admission; hosted CI may run the serial SDK qualification job with capped workers. No access assumed. Retain coverage/reporting gates. Track owner, command, PID/job, durable log and exit status; one heavy run per project/host. No installs here.
 
 The scratch runner owns cleanup; never supply fixed `--basetemp`. Evidence destinations must be explicit; retained scratch requires advance `--keep-temp`, owner/purpose/deadline and later liveness checks. Interrupted evidence is unverified; investigate the cause, never loop/relaunch on dev0 or label assertions as infrastructure failures.
