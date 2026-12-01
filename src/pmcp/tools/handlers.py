@@ -3359,23 +3359,36 @@ class GatewayTools:
                 "migrate-op` refuses until a load succeeds"
             )
 
+    def _note_headers(
+        self, what: Literal["config", "manifest"], entries: Callable[[], Iterable[Any]]
+    ) -> bool:
+        """Add the names the entries' headers use. An entry that cannot be
+        judged makes the names unknown; it never breaks the caller's load."""
+        try:
+            found = {
+                name
+                for entry in entries()
+                for name in collect_remote_header_env_vars(
+                    getattr(entry, "headers", None)
+                )
+            }
+        except Exception:  # noqa: BLE001 - unknown, never incomplete
+            self.note_load_failed(what)
+            return False
+        self._header_names = self._header_names.union(found)
+        return True
+
     def note_configs(self, configs: Iterable[ResolvedServerConfig]) -> None:
         """Every configured entry a load found, also one its policy skips."""
-        for config in configs:
-            self._header_names = self._header_names.union(
-                collect_remote_header_env_vars(getattr(config.config, "headers", None))
-            )
+        self._note_headers("config", lambda: [config.config for config in configs])
 
     def note_manifest(self, manifest: Manifest) -> None:
         """Every manifest entry a load found: any of them can be published."""
-        if getattr(manifest, "incomplete", False) is True:
+        noted = self._note_headers("manifest", lambda: manifest.servers.values())
+        if not noted or getattr(manifest, "incomplete", False) is True:
             self.note_load_failed("manifest")
         else:
             self._header_names_failed -= {"manifest"}
-        for server in manifest.servers.values():
-            self._header_names = self._header_names.union(
-                collect_remote_header_env_vars(getattr(server, "headers", None))
-            )
 
     def _read_manifest(self) -> Manifest:
         """THE manifest read of these tools: whatever it finds can be published

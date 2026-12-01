@@ -1472,6 +1472,19 @@ def test_a_failed_load_omits_the_field_with_one_warning(
     assert tools.remote_header_names() == ["LAZY_TOKEN"]
 
 
+def test_an_entry_that_cannot_be_judged_makes_the_names_unknown(ready: Host) -> None:
+    from types import SimpleNamespace
+
+    _manager, tools = _gateway_tools(ready)
+    broken: Any = SimpleNamespace()  # no servers at all
+    tools.note_manifest(broken)
+    assert tools.remote_header_names() is None
+    tools.note_manifest(_fake_manifest(_server("OK_TOKEN")))
+    assert tools.remote_header_names() == ["OK_TOKEN"]
+    tools.note_configs([broken])
+    assert tools.remote_header_names() is None
+
+
 def test_startup_collects_the_names_or_says_it_cannot(
     ready: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
