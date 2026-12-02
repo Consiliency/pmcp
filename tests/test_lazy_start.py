@@ -637,6 +637,91 @@ async def _settle(*tasks: "asyncio.Task[object]") -> None:
     assert not pending, f"{len(pending)} caller(s) never finished: a deadlock"
 
 
+def _queued_start(manager, name: str = "lazy-server"):  # type: ignore[no-untyped-def]
+    """``name``'s lazy start, if it is parked in the lifecycle lock's queue:
+    registered, not yet run, and not the task that holds the lock."""
+    task = manager._lazy_starts.get(name)
+    return task if _queued_for_the_lock(manager, task) else None
+
+
+def _queued_for_the_lock(manager, task) -> bool:  # type: ignore[no-untyped-def]
+    waiter = getattr(task, "_fut_waiter", None)
+    waiters = getattr(manager._lifecycle_lock, "_waiters", None) or ()
+    return waiter is not None and any(waiter is queued for queued in waiters)
+
+
+def _observing(manager, method: str, seen: list):  # type: ignore[no-untyped-def,type-arg]
+    """Patch ``manager.<method>`` -- one that runs with the lifecycle lock
+    held -- to record first, from inside the lock holder, the lazy start that
+    is queued behind it (or ``None``)."""
+    real = getattr(manager, method)
+
+    async def observed(*args: object, **kwargs: object) -> object:
+        seen.append(_queued_start(manager))
+        return await real(*args, **kwargs)
+
+    return patch.object(manager, method, new=observed)
+
+
+async def _queue_behind(manager, holder, *, holder_first: bool = False):  # type: ignore[no-untyped-def]
+    """Run an `ensure_connected` for the lazy server and ``holder()`` so that
+    the lazy start is queued for the lifecycle lock BEHIND the holder: the
+    holder then runs with the lock held while that start waits. Returns the
+    two finished tasks, ``(lazy, holder)``.
+
+    `ensure_connected` takes the lock once to register its start, and the
+    start queues again, at the back. So a holder that takes the lock once is
+    queued second; one that takes it twice (`refresh`: once to validate, once
+    to tear down and connect) is queued first. The order is the lock's own
+    queue, never a sleep; each test asserts it from inside its holder."""
+
+    def lazy_start() -> object:
+        return manager.ensure_connected("lazy-server")
+
+    calls = [holder, lazy_start] if holder_first else [lazy_start, holder]
+    tasks: list[asyncio.Task[object]] = []
+    await manager._lifecycle_lock.acquire()
+    try:
+        for call in calls:
+            tasks.append(asyncio.create_task(call()))
+            await _until(
+                lambda: _lock_waiters(manager) == len(tasks),
+                "a caller never queued for the lock",
+            )
+    finally:
+        manager._lifecycle_lock.release()
+    await _settle(*tasks)
+    if holder_first:
+        tasks.reverse()
+    return tasks[0], tasks[1]
+
+
+def _held_online_server(manager):  # type: ignore[no-untyped-def]
+    """A second server, ``kept``: online, and its references cannot be
+    resolved, so a `refresh` holds it and keeps it running (its ``keep`` set
+    is then not empty). Returns its config and the patch that fails its
+    resolution."""
+    from pmcp.credential_state import STORE_UNREADABLE, CredentialUnavailableError
+    from pmcp.types import ServerStatus
+
+    kept = ResolvedServerConfig(
+        name="kept",
+        source="project",
+        config=LocalMcpServerConfig(command="echo"),
+    )
+    manager._servers["kept"] = ServerStatus(
+        name="kept", status=ServerStatusEnum.ONLINE, tool_count=0
+    )
+    real = manager.prepare_spawn
+
+    async def prepare(config: ResolvedServerConfig) -> object:
+        if config.name == "kept":
+            raise CredentialUnavailableError(STORE_UNREADABLE)
+        return await real(config)
+
+    return kept, patch.object(manager, "prepare_spawn", new=prepare)
+
+
 class TestALockHolderNeverWaitsOnALazyStart:
     """A lazy start takes the lifecycle lock itself, so a caller that holds
     that lock must never wait for one (Consiliency/pmcp#491, PR 515 round 3
@@ -865,6 +950,303 @@ class TestALockHolderNeverWaitsOnALazyStart:
         assert status.status == ServerStatusEnum.ERROR
         assert "config_changed" in (status.last_error or "")
         assert manager._connect_tasks == {} and manager._lazy_starts == {}
+
+
+class TestAQueuedStartDoesNotOutliveItsServer:
+    """A lazy start waits for the lifecycle lock like any other caller, so
+    the caller ahead of it can take its server away: disconnect it, prune its
+    lazy registration, or refresh without it (Consiliency/pmcp#491, PR 515
+    round 4 H1). The start must then spawn nothing. Each of those callers
+    cancels the start it finds queued; the start also checks for itself,
+    once it holds the lock, that its server is still registered for lazy
+    start.
+
+    In every case: zero connects, the caller that was waiting for the start
+    gets "not connected" (never a `CancelledError` of its own), and both
+    start registries are empty."""
+
+    @pytest.mark.asyncio
+    async def test_a_disconnect_cancels_the_lazy_start_queued_behind_it(self) -> None:
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        seen: list[asyncio.Task[None] | None] = []
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            _observing(manager, "_disconnect_server_locked", seen),
+        ):
+            lazy, disconnecting = await _queue_behind(
+                manager, lambda: manager.disconnect_server("lazy-server")
+            )
+            (queued,) = seen
+            assert queued is not None, "the lazy start was not queued behind"
+            assert disconnecting.result() == (True, 0, None)
+            assert lazy.result() is False
+            assert queued.cancelled()
+            assert start.starts == 0
+            assert manager._connect_tasks == {} and manager._lazy_starts == {}
+            assert not manager._lifecycle_lock.locked()
+            # Still registered for lazy start: a later, deliberate request
+            # starts the server.
+            assert manager.is_lazy_server("lazy-server")
+            assert manager._servers["lazy-server"].status == ServerStatusEnum.LAZY
+            assert (
+                await asyncio.wait_for(
+                    manager.ensure_connected("lazy-server"), _LOCK_HANG_GUARD_S
+                )
+                is True
+            )
+        assert start.starts == 1
+
+    @pytest.mark.asyncio
+    async def test_a_disconnect_cancels_the_reconnect_queued_behind_it(self) -> None:
+        """The same for a reconnect whose server has no client (an earlier
+        attempt cleaned the crashed one up and failed): it too waits for the
+        lock, and respawned the server after the disconnect."""
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        real_sleep = asyncio.sleep
+
+        async def no_backoff(delay: float, *args: object) -> None:
+            # The reconnect loop's 5-second back-off, and nothing else.
+            await real_sleep(0 if delay >= 5.0 else delay)
+
+        seen: list[bool] = []
+        real_locked = manager._disconnect_server_locked
+
+        async def observed(*args: object) -> object:
+            seen.append(
+                _queued_for_the_lock(manager, manager._reconnect_tasks.get(config.name))
+            )
+            return await real_locked(*args)
+
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            patch.object(manager, "_disconnect_server_locked", new=observed),
+            patch("asyncio.sleep", new=no_backoff),
+        ):
+            await manager._lifecycle_lock.acquire()
+            try:
+                disconnecting = asyncio.create_task(
+                    manager.disconnect_server("lazy-server")
+                )
+                await _until(
+                    lambda: _lock_waiters(manager) == 1,
+                    "the disconnect never queued for the lock",
+                )
+                manager._schedule_reconnect(config.name, config)
+                reconnect = manager._reconnect_tasks[config.name]
+                await _until(
+                    lambda: _lock_waiters(manager) == 2,
+                    "the reconnect never queued for the lock",
+                )
+            finally:
+                manager._lifecycle_lock.release()
+            await _settle(disconnecting, reconnect)
+        assert seen == [True], "the reconnect was not queued behind"
+        assert disconnecting.result() == (True, 0, None)
+        assert reconnect.cancelled()
+        assert start.starts == 0
+        assert manager._reconnect_tasks == {} and manager._connect_tasks == {}
+        assert not manager.is_server_online("lazy-server")
+        assert not manager._lifecycle_lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_a_prune_cancels_the_lazy_start_queued_for_the_lock(self) -> None:
+        """`prune_lazy_configs` is synchronous and its callers do not hold
+        the lock, so the start it meets is queued behind whoever does."""
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        seen: list[asyncio.Task[None] | None] = []
+
+        async def prune_while_holding_the_lock() -> None:
+            async with manager._lifecycle_lock:
+                seen.append(_queued_start(manager))
+                manager.prune_lazy_configs(set())
+
+        with patch.object(manager, "_connect_with_retry", new=start):
+            lazy, pruning = await _queue_behind(manager, prune_while_holding_the_lock)
+            (queued,) = seen
+            assert queued is not None, "the lazy start was not queued behind"
+            assert pruning.result() is None
+            assert lazy.result() is False
+            await _until(queued.done, "the pruned start never ended")
+        assert queued.cancelled()
+        assert start.starts == 0
+        assert manager._connect_tasks == {} and manager._lazy_starts == {}
+        assert "lazy-server" not in manager._lazy_configs
+        assert "lazy-server" not in manager._servers
+        assert not manager._lifecycle_lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_a_prune_cancels_a_lazy_start_that_is_connecting(self) -> None:
+        """The other state a prune can meet: the start holds the lock and is
+        connecting. It is cancelled too, like a connect in flight when its
+        server is disconnected."""
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager)
+        with patch.object(manager, "_connect_with_retry", new=start):
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await asyncio.wait_for(start.began.wait(), _LOCK_HANG_GUARD_S)
+            manager.prune_lazy_configs(set())
+            assert manager._lazy_starts == {}
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
+            await _until(
+                lambda: manager._connect_tasks == {}
+                and not manager._lifecycle_lock.locked(),
+                "the cancelled start never unwound",
+            )
+        assert (start.starts, start.cancelled, start.finished) == (1, 1, 0)
+        assert "lazy-server" not in manager._lazy_configs
+        assert "lazy-server" not in manager._servers
+
+    @pytest.mark.asyncio
+    async def test_a_prune_leaves_the_start_of_a_kept_server_alone(self) -> None:
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager)
+        with patch.object(manager, "_connect_with_retry", new=start):
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await asyncio.wait_for(start.began.wait(), _LOCK_HANG_GUARD_S)
+            manager.prune_lazy_configs({"lazy-server"})
+            assert "lazy-server" in manager._lazy_starts
+            start.release.set()
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is True
+        assert (start.starts, start.cancelled, start.finished) == (1, 0, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_refresh_that_keeps_a_server_cancels_the_other_queued_lazy_start(
+        self,
+    ) -> None:
+        """A `refresh` that keeps a held server running tears the others down
+        one by one instead of all at once. The lazy server is not in the
+        refreshed set and has no client, so nothing tore its queued start
+        down, and it spawned a server the refresh had just dropped."""
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        kept, unresolvable = _held_online_server(manager)
+        seen: list[asyncio.Task[None] | None] = []
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            unresolvable,
+            _observing(manager, "_refresh_locked", seen),
+        ):
+            lazy, refreshing = await _queue_behind(
+                manager, lambda: manager.refresh([kept]), holder_first=True
+            )
+        (queued,) = seen
+        assert queued is not None, "the lazy start was not queued behind"
+        (held_error,) = refreshing.result()
+        assert "kept" in held_error and "store_unreadable" in held_error
+        assert lazy.result() is False
+        assert queued.cancelled()
+        assert start.starts == 0
+        assert manager._connect_tasks == {} and manager._lazy_starts == {}
+        assert manager.is_server_online("kept")
+        assert not manager.is_server_online("lazy-server")
+        assert not manager._lifecycle_lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_a_refresh_that_keeps_a_server_cancels_the_other_queued_reconnect(
+        self,
+    ) -> None:
+        """The same for a reconnect with no client. `refresh` takes the lock
+        twice, so a caller of the test's own is queued between its two turns
+        and schedules the reconnect from there: the reconnect is then queued
+        behind the refresh's teardown."""
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        kept, unresolvable = _held_online_server(manager)
+        real_sleep = asyncio.sleep
+
+        async def no_backoff(delay: float, *args: object) -> None:
+            await real_sleep(0 if delay >= 5.0 else delay)
+
+        reconnects: list[asyncio.Task[None]] = []
+
+        async def schedule_between_the_two_turns() -> None:
+            async with manager._lifecycle_lock:
+                manager._schedule_reconnect(config.name, config)
+                reconnects.append(manager._reconnect_tasks[config.name])
+                # The refresh's second turn, then the reconnect.
+                await _until(
+                    lambda: _lock_waiters(manager) == 2,
+                    "the reconnect never queued for the lock",
+                )
+
+        seen: list[bool] = []
+        real_locked = manager._refresh_locked
+
+        async def observed(*args: object) -> object:
+            seen.append(
+                _queued_for_the_lock(manager, manager._reconnect_tasks.get(config.name))
+            )
+            return await real_locked(*args)
+
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            unresolvable,
+            patch.object(manager, "_refresh_locked", new=observed),
+            patch("asyncio.sleep", new=no_backoff),
+        ):
+            await manager._lifecycle_lock.acquire()
+            try:
+                refreshing = asyncio.create_task(manager.refresh([kept]))
+                await _until(
+                    lambda: _lock_waiters(manager) == 1,
+                    "refresh never queued for the lock",
+                )
+                scheduling = asyncio.create_task(schedule_between_the_two_turns())
+                await _until(
+                    lambda: _lock_waiters(manager) == 2,
+                    "the scheduler never queued for the lock",
+                )
+            finally:
+                manager._lifecycle_lock.release()
+            await _settle(refreshing, scheduling)
+            await _settle(*reconnects)
+        assert seen == [True], "the reconnect was not queued behind"
+        assert len(refreshing.result()) == 1
+        assert reconnects[0].cancelled()
+        assert start.starts == 0
+        assert manager._reconnect_tasks == {} and manager._connect_tasks == {}
+        assert manager.is_server_online("kept")
+        assert not manager.is_server_online("lazy-server")
+        assert not manager._lifecycle_lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_a_lazy_start_whose_registration_was_withdrawn_spawns_nothing(
+        self,
+    ) -> None:
+        """The start's own check, for a lazy registration withdrawn by a
+        caller that did not cancel it: once it holds the lock and finds its
+        server neither online nor registered for lazy start, it spawns
+        nothing and fails with the typed ``config_changed``. A plain return
+        would tell its waiter the server is connected."""
+        from pmcp.credential_state import CONFIG_CHANGED, CredentialUnavailableError
+
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        seen: list[asyncio.Task[None] | None] = []
+
+        async def withdraw_while_holding_the_lock() -> None:
+            async with manager._lifecycle_lock:
+                seen.append(_queued_start(manager))
+                manager._lazy_configs.pop("lazy-server")
+
+        with patch.object(manager, "_connect_with_retry", new=start):
+            lazy, withdrawing = await _queue_behind(
+                manager, withdraw_while_holding_the_lock
+            )
+        (queued,) = seen
+        assert queued is not None, "the lazy start was not queued behind"
+        assert withdrawing.result() is None
+        assert lazy.result() is False
+        failure = queued.exception()
+        assert isinstance(failure, CredentialUnavailableError)
+        assert failure.reason == CONFIG_CHANGED
+        assert start.starts == 0
+        assert manager._connect_tasks == {} and manager._lazy_starts == {}
+        assert not manager.is_server_online("lazy-server")
+        assert not manager._lifecycle_lock.locked()
 
 
 class TestGatewayServerInitializeLazy:

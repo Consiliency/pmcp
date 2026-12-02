@@ -2365,10 +2365,17 @@ class ClientManager:
         missing-auth can no longer be lazily started via ``ensure_connected()``.
         Also clears its lingering ``LAZY`` status entry. Connected servers are
         untouched (they are reconciled by the refresh diff, not here).
+
+        A lazy start in flight for a dropped name is cancelled, without
+        waiting (this is synchronous, and its callers do not hold the
+        lifecycle lock): whether it is queued for the lock or already
+        connecting, it must not bring up a server that was just dropped
+        (Consiliency/pmcp#491, PR 515 round 4 H1).
         """
-        for name in list(self._lazy_configs):
+        for name in [*self._lazy_configs, *self._lazy_starts]:
             if name in keep_names:
                 continue
+            _cancel_without_waiting(self._lazy_starts.pop(name, None))
             self._lazy_configs.pop(name, None)
             status = self._servers.get(name)
             if status is not None and status.status == ServerStatusEnum.LAZY:
@@ -2483,6 +2490,11 @@ class ClientManager:
         * one that published a different config for the name: this start
           spawns nothing, and fails with the typed, retryable
           ``config_changed`` (the rule of #499 r1 G1);
+        * one that withdrew the server's lazy registration (it was removed,
+          pruned or denied by policy): the same typed failure, and nothing
+          is spawned (round 4 H1). The callers that withdraw one cancel this
+          start themselves -- `disconnect_server`, `prune_lazy_configs`,
+          `refresh` -- so this check is the start's own backstop;
         * otherwise it connects, through `_connect_singleflight`, so that it
           joins a connect still in flight rather than starting a second.
 
@@ -2495,6 +2507,10 @@ class ClientManager:
                 if self.is_server_online(name):
                     self._lazy_configs.pop(name, None)
                     return
+                if name not in self._lazy_configs:
+                    # Whoever withdrew the registration owns the server's
+                    # status (it may be gone): nothing is recorded here.
+                    raise CredentialUnavailableError(CONFIG_CHANGED)
                 if self._superseded(config) or (
                     secrets is not None and self._stale(config, secrets)
                 ):
@@ -2637,17 +2653,31 @@ class ClientManager:
         if managed is not None and managed.pending_requests:
             cancelled += self.cancel_pending_requests(name)
         if not managed:
-            status = self._servers.get(name)
-            if status is not None:
-                status.status = (
-                    ServerStatusEnum.LAZY
-                    if name in self._lazy_configs
-                    else ServerStatusEnum.OFFLINE
-                )
-                status.tool_count = 0
-                status.resource_count = 0
-                status.prompt_count = 0
-                status.pending_request_count = 0
+            # Nothing is connected, but a start may be in flight for the
+            # name: a lazy start or a reconnect queued for the lock this
+            # caller holds, which would spawn the server once the lock is
+            # released (Consiliency/pmcp#491, PR 515 round 4 H1). Cancel and
+            # wait them out first. One parked on `Lock.acquire` ends at the
+            # cancel, without the lock. The lazy config stays, so a later,
+            # deliberate request starts the server.
+            try:
+                await self._cancel_background_tasks(server_name=name)
+            finally:
+                # Synchronous, so a cancelled caller runs it too
+                # (Consiliency/pmcp#324): every start was already cancelled
+                # before the wait began.
+                self._forget_starts(name)
+                status = self._servers.get(name)
+                if status is not None:
+                    status.status = (
+                        ServerStatusEnum.LAZY
+                        if name in self._lazy_configs
+                        else ServerStatusEnum.OFFLINE
+                    )
+                    status.tool_count = 0
+                    status.resource_count = 0
+                    status.prompt_count = 0
+                    status.pending_request_count = 0
             return (True, cancelled, None)
 
         config = managed.config
@@ -2705,12 +2735,17 @@ class ClientManager:
             return described
         return None
 
-    def _forget_disconnected(self, name: str, config: Any) -> None:
-        """`disconnect_server`'s registry bookkeeping. Synchronous, so the
-        cancelled path runs it too (Consiliency/pmcp#324)."""
+    def _forget_starts(self, name: str) -> None:
+        """Drop ``name`` from the start registries, once its starts have
+        been cancelled."""
         self._connect_tasks.pop(name, None)
         self._lazy_starts.pop(name, None)
         self._reconnect_tasks.pop(name, None)
+
+    def _forget_disconnected(self, name: str, config: Any) -> None:
+        """`disconnect_server`'s registry bookkeeping. Synchronous, so the
+        cancelled path runs it too (Consiliency/pmcp#324)."""
+        self._forget_starts(name)
         # A reconcile cancelled before it ever started never runs its own
         # `finally`, so clear its bookkeeping here too. The catalog removal
         # below supersedes whatever it would have published.
@@ -5479,7 +5514,18 @@ class ClientManager:
         """
         keep = {name for name in held if self.is_server_online(name)}
         if keep:
-            for name in [n for n in list(self._clients) if n not in keep]:
+            # Every other server with a client, and every other one with
+            # only a start in flight -- a lazy start or a reconnect queued
+            # for this lock (Consiliency/pmcp#491, PR 515 round 4 H1):
+            # `_disconnect_all_unlocked` below cancels those too.
+            starting = [
+                name
+                for registry in (self._lazy_starts, self._reconnect_tasks)
+                for name, task in registry.items()
+                if _live(task) is not None
+            ]
+            torn_down = dict.fromkeys([*self._clients, *starting])
+            for name in [n for n in torn_down if n not in keep]:
                 await self._disconnect_server_locked(name, 0)
         else:
             await self._disconnect_all_unlocked()
