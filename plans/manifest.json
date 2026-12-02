@@ -1527,10 +1527,7 @@
         "IF-0-REPAIR-1",
         "IF-0-REPAIR-2",
         "IF-0-REPAIR-3",
-        "IF-0-REPAIR-4",
-        "IF-0-REPAIR-5",
-        "IF-0-REPAIR-6",
-        "IF-0-VC-2"
+        "IF-0-REPAIR-4"
       ],
       "lanes": [
         "SL-0",
@@ -1548,9 +1545,9 @@
       },
       "slug": "phase-plan-v14-REPAIR",
       "status": "committed",
-      "task_summary": "Plan eight serialized MCP repair packets, including Files result guards, authorized unlisted resources and R1 merge ownership.",
+      "task_summary": "Plan eight serialized MCP repairs: consume merged R1, ship safe resource metadata before R6, and guard task payloads with wired audit evidence.",
       "type": "phase",
-      "updated_at": "2026-12-02T02:11:32.799335+00:00"
+      "updated_at": "2026-12-02T02:35:28.054064+00:00"
     }
   ],
   "schema_version": 1
