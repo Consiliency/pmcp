@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -601,11 +603,15 @@ class _CountedStart:
         self.live = 0
         self.most_live = 0
         self.configs: list[ResolvedServerConfig] = []
+        #: Called as each start begins, inside the caller that connects.
+        self.on_start: Callable[[], object] | None = None
 
     async def __call__(self, cfg: ResolvedServerConfig, *secrets: object) -> None:
         from pmcp.types import ServerStatus
 
         self.starts += 1
+        if self.on_start is not None:
+            self.on_start()
         self.configs.append(cfg)
         self.live += 1
         self.most_live = max(self.most_live, self.live)
@@ -726,64 +732,98 @@ class TestALockHolderNeverWaitsOnALazyStart:
     """A lazy start takes the lifecycle lock itself, so a caller that holds
     that lock must never wait for one (Consiliency/pmcp#491, PR 515 round 3
     G1): `connect_server`, `connect_all`, `refresh` and the reconnect loop
-    all connect with the lock held. Each is queued for the lock behind an
-    `ensure_connected`, whose lazy start is then queued behind it.
+    all connect with the lock held. Each is queued for the lock so that it
+    runs with the lazy start of an `ensure_connected` queued behind it.
 
-    The order is fixed by the lock's own queue, never by a sleep."""
+    The order is fixed by the lock's own queue, never by a sleep, and each
+    case asserts it from inside its lock holder (round 4 H2)."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "path", ["connect_server", "connect_all", "reconnect", "refresh"]
+        ("path", "joined"),
+        [
+            ("connect_server", True),
+            ("connect_all", True),
+            ("reconnect", True),
+            # A refresh tears down before it connects, and that cancels the
+            # queued start: to its waiter a start cancelled by a teardown
+            # did not connect. The refresh then connects the server itself.
+            ("refresh", False),
+            ("refresh_keeping", False),
+        ],
+        ids=[
+            "connect_server",
+            "connect_all",
+            "reconnect",
+            "refresh",
+            "refresh_keeping",
+        ],
     )
     async def test_a_lazy_start_queued_behind_a_lock_holder_does_not_deadlock(
-        self, path: str
+        self, path: str, joined: bool
     ) -> None:
         manager, config = _lazy_manager()
         start = _CountedStart(manager)
         real_sleep = asyncio.sleep
+        # What each lock holder saw, with the lock held: the lazy start
+        # queued behind it (or None).
+        seen: list[asyncio.Task[None] | None] = []
+        start.on_start = lambda: seen.append(_queued_start(manager))
 
         async def no_backoff(delay: float, *args: object) -> None:
             # The reconnect loop's 5-second back-off, and nothing else.
             await real_sleep(0 if delay >= 5.0 else delay)
 
-        def other() -> "asyncio.Task[object]":
-            if path == "connect_server":
-                return asyncio.create_task(manager.connect_server(config))
-            if path == "connect_all":
-                return asyncio.create_task(manager.connect_all([config]))
-            if path == "refresh":
-                return asyncio.create_task(manager.refresh([config]))
-            return asyncio.create_task(manager._reconnect_loop(config.name, config))
-
-        with (
+        refreshed = [config]
+        patches: list[contextlib.AbstractContextManager[object]] = [
             patch.object(manager, "_connect_with_retry", new=start),
             patch("asyncio.sleep", new=no_backoff),
-        ):
-            await manager._lifecycle_lock.acquire()
-            try:
-                lazy = asyncio.create_task(manager.ensure_connected("lazy-server"))
-                await _until(
-                    lambda: _lock_waiters(manager) == 1,
-                    "ensure_connected never queued for the lock",
-                )
-                holder = other()
-                await _until(
-                    lambda: _lock_waiters(manager) == 2,
-                    f"{path} never queued for the lock",
-                )
-            finally:
-                manager._lifecycle_lock.release()
-            await _settle(lazy, holder)
-        # The waiter succeeds whoever connected the server first.
-        assert lazy.result() is True
-        assert holder.result() in ([], None)
+        ]
+        if path.startswith("refresh"):
+            # Observed where the refresh takes the lock to tear down and
+            # connect: by the time it connects it has cancelled the start.
+            start.on_start = None
+            patches.append(_observing(manager, "_refresh_locked", seen))
+        if path == "refresh_keeping":
+            # The teardown that keeps a held server (`keep` is not empty).
+            kept, unresolvable = _held_online_server(manager)
+            refreshed = [kept, config]
+            patches.append(unresolvable)
+
+        def other() -> object:
+            if path == "connect_server":
+                return manager.connect_server(config)
+            if path == "connect_all":
+                return manager.connect_all([config])
+            if path.startswith("refresh"):
+                return manager.refresh(refreshed)
+            return manager._reconnect_loop(config.name, config)
+
+        with contextlib.ExitStack() as stack:
+            for patched in patches:
+                stack.enter_context(patched)
+            lazy, holder = await _queue_behind(
+                manager, other, holder_first=path.startswith("refresh")
+            )
+        # The holder ran, with the lock held, while the lazy start was still
+        # queued for it: the order in which waiting for that start deadlocks.
+        (queued,) = seen
+        assert queued is not None, f"the lazy start was not queued behind {path}"
+        assert lazy.result() is joined
+        assert queued.cancelled() is not joined
+        if path == "refresh_keeping":
+            (held_error,) = holder.result()
+            assert "kept" in held_error and "store_unreadable" in held_error
+            assert manager.is_server_online("kept")
+        else:
+            assert holder.result() in ([], None)
         assert manager.is_server_online("lazy-server")
-        assert "lazy-server" not in manager._lazy_configs
-        # At most one connect for the server at any moment; and where nothing
-        # tore it down in between, one connect in all.
-        assert start.most_live == 1
-        if path != "refresh":
-            assert start.starts == 1
+        if path != "refresh_keeping":
+            # (A refresh that keeps a server connects the others without
+            # dropping their lazy registration, queued start or not.)
+            assert "lazy-server" not in manager._lazy_configs
+        # One connect for the server, and so never two at once.
+        assert (start.starts, start.most_live) == (1, 1)
         assert manager._connect_tasks == {} and manager._lazy_starts == {}
         assert not manager._lifecycle_lock.locked()
 
