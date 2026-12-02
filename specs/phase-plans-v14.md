@@ -4,7 +4,7 @@
 
 Decisions are stated here in full; review packet `pmcp-mcp-spec-20261201` is archived evidence, not required authority. C1–C10 repairs and OQ10 are active; new features are scheduled by the owner's OQ1 answer of 2026-12-01, each behind its own gates. Research inspected PMCP 3.1.0 at e5e1451, SDK 2.2.0 locked, `>=2.2.0,<3.0.0` admitted: observations, not future commit requirements. Runtime interoperability, SSE overflow/idle-404 recovery and host rendering remain unverified.
 
-Adopt C1–C10 repairs now; OQ10 settled C6's default off on 2026-12-01. On 2026-12-01 the owner answered OQ1: MODERN, SKILLS, ELICIT and TASKS are scheduled in roadmap order (OQ1a, OQ1b and OQ1c all yes). Each still starts only when its listed gates are met, and pilot endpoints still need OQ11. Unscheduled feature qualification does not block REPAIR/PROVE/DESIGN. No tests, builds, installations or external writes accompany roadmap creation.
+Adopt C1–C10 repairs now; OQ10 settled C6's default off on 2026-12-01. On 2026-12-01 the owner answered OQ1: MODERN, SKILLS, ELICIT and TASKS are scheduled in roadmap order (OQ1a, OQ1b and OQ1c all yes). Each still starts only when its listed gates are met, and pilot endpoints still need OQ11. Feature qualification does not block REPAIR/PROVE/DESIGN. No tests, builds, installations or external writes accompany roadmap creation.
 
 ## First Working Outcome
 
@@ -23,7 +23,7 @@ Keep the gateway's two roles distinct: upstream SDK-owned protocol behavior and 
 
 ## Non-Goals
 
-No blanket SDK replacement, legacy removal, version-only migration, generalized validator, outer structured-content copy, default deduplication, authorization-server/DPoP implementation, blind capability union, generalized roots/sampling/logging relay or universal scopes retrofit. The four new feature implementations require OQ1 and detailed plans; release preparation/dispatch remain separately authorized.
+No blanket SDK replacement, legacy removal, version-only migration, generalized validator, outer structured-content copy, default deduplication, authorization-server/DPoP implementation, blind capability union, generalized roots/sampling/logging relay or universal scopes retrofit. The four new feature implementations are scheduled by OQ1 (answered 2026-12-01) and still require detailed plans; release preparation/dispatch remain separately authorized.
 
 ## Cross-Cutting Principles
 
@@ -116,7 +116,7 @@ Deliver C3 and C8. Phase dependencies are completion gates: the locked-2.2 basel
 
 **Exit criteria**
 - [ ] EC-PROVE-1 — C3 fixtures record both roles/eras: discovery, handshake/header mismatch, private/zero cache defaults, shortened legacy idle expiry/404 and reinitialization. Assert mismatch HTTP status/body, not diagnostics saying headers are accepted. Supported cases pass; unsupported downstream cases stay explicit, never modern-compliance claims.
-- [ ] EC-PROVE-2 — Supported cases pass serially in prepared SDK 2.2/2.3 environments; assert imported version before collection. Characterize C2 overflow/recovery before lock promotion. `get_tool_input_schema` is 2.3-only: leave it unset for qualification, record modern `Mcp-Param` validation with real gateway schemas and `tools/list` fallback's audit/policy effects. Any later hook wiring requires a signature gate and declared serialized `server.py` ownership. Retain Python 3.10 resolution/runtime and SDK floor/range coverage. If OQ1b schedules S0, P2 qualifies custom handlers, extension declarations and upstream discovery across released supported SDKs, at least the asserted 2.2 floor and 2.3 lock. Missing APIs disable S0 at startup with typed status while existing handlers start unchanged, proven by an S0-owned floor-environment fixture. This gates S0, not PROVE closeout. E2/T2 reuse this qualification pattern for their upstream APIs. No unreleased main, automatic floor increase or lock promotion. Official harness remains observational.
+- [ ] EC-PROVE-2 — Supported cases pass serially in prepared SDK 2.2/2.3 environments; assert imported version before collection. Characterize C2 overflow/recovery before lock promotion. `get_tool_input_schema` is 2.3-only: leave it unset for qualification, record modern `Mcp-Param` validation with real gateway schemas and `tools/list` fallback's audit/policy effects. Any later hook wiring requires a signature gate and declared serialized `server.py` ownership. Retain Python 3.10 resolution/runtime and SDK floor/range coverage. Because OQ1b scheduled S0 (2026-12-01), P2 qualifies custom handlers, extension declarations and upstream discovery across released supported SDKs, at least the asserted 2.2 floor and 2.3 lock. Missing APIs disable S0 at startup with typed status while existing handlers start unchanged, proven by an S0-owned floor-environment fixture. This gates S0, not PROVE closeout. E2/T2 reuse this qualification pattern for their upstream APIs. No unreleased main, automatic floor increase or lock promotion. Official harness remains observational.
 - [ ] EC-PROVE-3 — C8 doctor probes report observed versions and unknowns; dual-era claims require evidence for both. Probes use separate bounded connections/processes, close on timeout and leave live connections untouched; never run at startup. Diagnostics redact secrets; legacy stdio behavior stays intact.
 
 **Scope notes**
@@ -149,11 +149,11 @@ Complete C11 design now; do not build the adapter. Draft alongside earlier phase
 **Exit criteria**
 - [ ] EC-DESIGN-1 — A reviewed decision compares incremental plumbing with a bounded SDK-backed seam against malformed-peer, timeout/cancellation and output-schema-violation fixtures; preserves tolerated legacy behavior and secrets/policy boundaries. Engineering chooses the smaller compatible seam.
 - [ ] EC-DESIGN-2 — Design specifies one opted-in HTTP peer, complete request metadata, header annotation validation/mirroring, request-isolated cancellation and no replay. Schema ingestion honors dialect/default 2020-12, is offline and bounded. Modern/legacy coexistence is explicit; stdio waits for probe/cancellation coverage.
-- [ ] EC-DESIGN-3 — Design requires bounded subscriptions before claiming catalog change propagation, stale refresh on access and no TTL polling; principal-bound state consumes C5. OQ1a scheduling approval gates MODERN; exact pilot endpoint evidence remains an acceptance gate, never inferred fleet support.
-- [ ] EC-DESIGN-4 — Pin extension revisions and route declarations; unknown revisions stay disabled. The extension ledger and Files threat note are unconditional. Skills, continuation and Tasks contracts are required only for matching OQ1 approvals; otherwise DESIGN closes without them. Files transfer needs an accepted pinned contract or separately owner-approved experimental pilot, exact host/server support, executor-schema mapping and storage/egress policy; ELICIT only for the selected continuation flow.
+- [ ] EC-DESIGN-3 — Design requires bounded subscriptions before claiming catalog change propagation, stale refresh on access and no TTL polling; principal-bound state consumes C5. OQ1a (approved 2026-12-01) scheduled MODERN; exact pilot endpoint evidence remains an acceptance gate, never inferred fleet support.
+- [ ] EC-DESIGN-4 — Pin extension revisions and route declarations; unknown revisions stay disabled. The extension ledger and Files threat note are unconditional. Skills, continuation and Tasks contracts are all required: OQ1a, OQ1b and OQ1c were approved on 2026-12-01. Files transfer needs an accepted pinned contract or separately owner-approved experimental pilot, exact host/server support, executor-schema mapping and storage/egress policy; ELICIT only for the selected continuation flow.
 
 **Scope notes**
-D1 owns `specs/mcp-downstream-adapter.md` and, when scheduled, `specs/mcp-skills.md`, `specs/mcp-continuations.md`, `specs/mcp-tasks.md`. The Skills contract has an independent panel-reviewed ratification after R8/P2 freeze, then passes to S0. Remaining contracts pass to their feature owners at DESIGN closeout; if OQ1b or OQ1c is approved after DESIGN closes, its contract is drafted and panel-ratified before S0, S1, E1 or T1 implementation begins. C2/C3/C7/C8/C9 and C5 constrain full ratification, not the early Skills gate or drafting. Structured output remains a separate scalar/null/redaction/truncation design.
+D1 owns `specs/mcp-downstream-adapter.md` and, as scheduled by OQ1, `specs/mcp-skills.md`, `specs/mcp-continuations.md`, `specs/mcp-tasks.md`. The Skills contract has an independent panel-reviewed ratification after R8/P2 freeze, then passes to S0. Remaining contracts pass to their feature owners at DESIGN closeout; each contract is drafted and panel-ratified before S0, S1, E1 or T1 implementation begins. C2/C3/C7/C8/C9 and C5 constrain full ratification, not the early Skills gate or drafting. Structured output remains a separate scalar/null/redaction/truncation design.
 
 **Non-goals**
 Adapter code, release dispatch or any deferred capability implementation.
@@ -374,7 +374,7 @@ The prior principal-binding review objection is accepted in EC-REPAIR-4: `auth.p
 
 Downstream plans reference EC IDs and provide machine-checkable commands plus an effective `automation.suite_command`. Store metadata-only run receipts, JUnit, logs, matrix and panel verdicts under `.dev-skills/evidence/v14/<ALIAS>/<run>/`, outside scratch. Operational host controls need an explicit evidence artifact and runner-stamped amendment; proxy evidence needs a roadmap amendment before becoming a gate verdict.
 
-Use the DAG’s early contract gate and file-admission rules; record each OQ1 approval before feature work. External working-group contact requires separate authorization.
+Use the DAG’s early contract gate and file-admission rules; the OQ1 approvals are recorded (2026-12-01); record each remaining gate answer (OQ4, OQ5, OQ11) before its feature work. External working-group contact requires separate authorization.
 
 ## Verification
 
