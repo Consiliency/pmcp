@@ -783,6 +783,115 @@ async def test_a_genuine_cancellation_is_never_turned_into_an_answer(
     assert (probe.calls, probe.completed, probe.cancelled) == (1, 0, 1)
 
 
+@pytest.mark.parametrize("timer", ["not-yet-fired", "fired"])
+async def test_a_stray_cancellation_at_the_deadline_is_answered_as_the_timeout(
+    monkeypatch: pytest.MonkeyPatch, timer: str
+) -> None:
+    """The deadline boundary of the guard (PR 515 round 3, G6). The work
+    awaited something another party cancelled, and that `CancelledError`
+    arrives at or after the request's deadline: the transport did not cut
+    the request, nothing cancelled the handler's task, no scope around the
+    request is cancelled. It is answered with the request-timeout error. It
+    must never leave the handler as a cancellation: the SDK would take that
+    for the session shutting down and cancel every other request on it.
+
+    Both orders are driven without a sleep. ``not-yet-fired``: the event
+    loop was busy past the deadline, so the deadline scope's own timer has
+    not run when the cancellation arrives. ``fired``: the timer ran in the
+    same loop pass as the cancellation, and anyio delivers nothing of its
+    own to a task that is already being woken, so the scope is cancelled but
+    the error in hand is not one it will absorb."""
+    monkeypatch.setattr(lifetimes, "HTTP_CAP_MARGIN_S", 0.0)
+    scopes: list[anyio.CancelScope] = []
+    real_scope = anyio.CancelScope
+
+    def recording(*args: Any, **kwargs: Any) -> anyio.CancelScope:
+        scope = real_scope(*args, **kwargs)
+        scopes.append(scope)
+        return scope
+
+    monkeypatch.setattr(lifetimes.anyio, "CancelScope", recording)
+    cap_s = 0.02
+    lifetime = lifetimes.RequestLifetime(cap_s)
+    timer_had_fired: list[bool] = []
+
+    async def stray_at_the_deadline(arguments: dict[str, Any]) -> str:
+        loop = asyncio.get_running_loop()
+        gone: asyncio.Future[str] = loop.create_future()
+        if timer == "fired":
+            # Runs in the next loop pass, ahead of the timer that is due.
+            loop.call_soon(gone.cancel)
+        else:
+            gone.cancel()
+        while loop.time() < lifetime.deadline:
+            pass  # hold the loop: no timer can run before the await below
+        try:
+            return await gone
+        except asyncio.CancelledError:
+            (own,) = [s for s in scopes if s.deadline == lifetime.deadline]
+            timer_had_fired.append(own.cancel_called)
+            raise
+
+    with pytest.raises(MCPError) as caught:
+        await asyncio.wait_for(_joined(lifetime, stray_at_the_deadline), _HANG_GUARD_S)
+    _assert_cap_error(caught.value.code, caught.value.message, cap_s)
+    assert timer_had_fired == [timer == "fired"]
+    assert not lifetime.cut
+
+
+async def test_a_spawn_abandoned_at_shutdown_is_answered_as_an_interruption() -> None:
+    """Current behaviour, written down rather than changed (PR 515 round 3,
+    G6). At shutdown `pmcp.child_output.abandon_pending_spawns` marks every
+    spawn in flight abandoned, and `spawn_owned` then raises a bare
+    `CancelledError` in whoever was waiting for that spawn. When that is a
+    request handler (a lazy start inside `gateway.invoke`), nothing has
+    cancelled the request itself yet -- no scope, no cut, no `cancel()` of
+    its task -- so the guard cannot tell it from any other cancellation that
+    is not the request's own, and answers `INTERNAL_ERROR`. The request then
+    ends with the rest of the shutdown. The guard is deliberately not
+    widened to recognise shutdown."""
+    lifetime = lifetimes.RequestLifetime(600.0)
+
+    async def waited_for_an_abandoned_spawn(arguments: dict[str, Any]) -> str:
+        # What `spawn_owned` does once its spawn was abandoned.
+        raise asyncio.CancelledError
+
+    with pytest.raises(MCPError) as caught:
+        await asyncio.wait_for(
+            _joined(lifetime, waited_for_an_abandoned_spawn), _HANG_GUARD_S
+        )
+    assert caught.value.code == INTERNAL_ERROR
+    assert caught.value.message == lifetimes.REQUEST_INTERRUPTED_MESSAGE
+
+
+@pytest.mark.skipif(
+    sys.version_info >= (3, 11),
+    reason="from Python 3.11 a task knows it is being cancelled (Task.cancelling)"
+    " and the cancellation propagates: the `task` case above",
+)
+async def test_before_python_3_11_a_direct_task_cancel_is_answered() -> None:
+    """Current behaviour on Python 3.10, written down rather than changed
+    (PR 515 round 3, G6). Before `Task.cancelling` a task cannot tell that
+    its own `cancel()` was called. A handler whose task is cancelled
+    directly -- not through an anyio scope, and not by the transport, which
+    marks the request cut first -- therefore looks like work that awaited
+    something another party cancelled: the work is cancelled, and the
+    handler answers `INTERNAL_ERROR` instead of ending cancelled. Nothing in
+    this transport cancels a handler's task that way (the SDK and the
+    handler's own deadline use scopes; `serve_within_lifetime` cuts first),
+    and the guard is deliberately not widened for it."""
+    probe = _Probe()
+    lifetime = lifetimes.RequestLifetime(600.0)
+    handler = asyncio.create_task(_joined(lifetime, probe.wait_for_release))
+    await asyncio.wait_for(probe.entered.wait(), _HANG_GUARD_S)
+    handler.cancel()
+    with pytest.raises(MCPError) as caught:
+        await asyncio.wait_for(handler, _HANG_GUARD_S)
+    assert caught.value.code == INTERNAL_ERROR
+    assert caught.value.message == lifetimes.REQUEST_INTERRUPTED_MESSAGE
+    assert (probe.calls, probe.completed, probe.cancelled) == (1, 0, 1)
+
+
 # ---------------------------------------------------------------------------
 # No orphan downstream work, and the manager's ceiling error comes first
 # ---------------------------------------------------------------------------

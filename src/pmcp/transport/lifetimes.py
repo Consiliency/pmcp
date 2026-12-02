@@ -210,10 +210,11 @@ def _cancelled_as_task_or_scope() -> bool:
 
     ``Task.cancelling`` exists from Python 3.11. Before that a task cannot
     tell that it was cancelled directly; `within_request_lifetime` then
-    relies on the two things that cancel a handler's task in this transport
-    being visible another way: an anyio cancel scope (the SDK's, a task
-    group's, its own deadline) and `serve_within_lifetime`, which marks the
-    request cut first.
+    relies on the things that cancel a handler's task in this transport
+    being visible another way: an anyio cancel scope around the handler (the
+    SDK's, a task group's) and `serve_within_lifetime`, which marks the
+    request cut first. The handler's own deadline scope is not asked about:
+    `within_request_lifetime` asks after leaving it.
     """
     task = asyncio.current_task()
     cancelling = getattr(task, "cancelling", None)
@@ -253,9 +254,11 @@ async def within_request_lifetime(work: Awaitable[_T]) -> _T:
     Cancellation of the request passes through untouched: the client's own,
     the session's or the server's shutdown, the transport's cut. A
     `CancelledError` that is none of those -- the work awaited something that
-    another party cancelled -- is answered as an error instead. A handler
-    task that ends cancelled is, to the SDK's task group, the session being
-    torn down: it would cancel every other request on that session.
+    another party cancelled -- is answered as an error instead: the
+    request-timeout error when the deadline has passed by then (even if the
+    deadline's own timer has not run yet), an internal error before it. A
+    handler task that ends cancelled is, to the SDK's task group, the session
+    being torn down: it would cancel every other request on that session.
     """
     lifetime = _REQUEST_LIFETIME.get()
     if lifetime is None:
@@ -280,29 +283,33 @@ async def within_request_lifetime(work: Awaitable[_T]) -> _T:
             REQUEST_TIMEOUT, request_cap_message(lifetime.cap_s, lifetime.margin_s)
         )
     lifetime.mark_started()
-    interrupted = False
     joined = _JOINED.set(lifetime)
     try:
-        with anyio.CancelScope(deadline=lifetime.deadline) as scope:
-            try:
+        try:
+            with anyio.CancelScope(deadline=lifetime.deadline):
                 return await work
-            except asyncio.CancelledError:
-                # Asked inside the scope, so its own deadline counts.
-                if lifetime.cut or _cancelled_as_task_or_scope():
-                    raise
-                interrupted = True
+        except asyncio.CancelledError:
+            # A cancellation the deadline scope did not absorb, so not the
+            # one that scope delivered. Asked out here, where that scope's
+            # own deadline no longer counts: only the request's own
+            # cancellation may leave as one.
+            if lifetime.cut or _cancelled_as_task_or_scope():
+                raise
     finally:
         _JOINED.reset(joined)
-    if interrupted:
+    # Two ways here. The scope absorbed the cancellation its own deadline
+    # delivered: the request timed out. Or the work raised a `CancelledError`
+    # that was nobody's cancellation of this request: an interruption --
+    # unless the deadline has passed by now, in which case the request has
+    # timed out as well, whether or not the scope's timer had run yet, and
+    # is answered as that. Any other exit returned or raised above.
+    if asyncio.get_running_loop().time() < lifetime.deadline:
         logger.warning(
             "request [%s]: its work was cancelled from outside the request;"
             " answered with an error",
             lifetime.label,
         )
         raise MCPError(INTERNAL_ERROR, REQUEST_INTERRUPTED_MESSAGE)
-    # Otherwise the scope absorbed the cancellation its own deadline
-    # delivered; any other exit returned or raised above.
-    assert scope.cancelled_caught
     logger.warning(
         "request [%s] reached its %ss limit (the %ss HTTP request ceiling and"
         " its margin); its handler was cancelled",
