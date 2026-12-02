@@ -2,9 +2,9 @@
 
 ## Context
 
-Decisions are stated here in full; review packet `pmcp-mcp-spec-20261201` is archived evidence, not required authority. C1–C10 repairs and OQ10 are active; new features await the individual OQ1 scheduling decisions. Research inspected PMCP 3.1.0 at e5e1451, SDK 2.2.0 locked, `>=2.2.0,<3.0.0` admitted: observations, not future commit requirements. Runtime interoperability, SSE overflow/idle-404 recovery and host rendering remain unverified.
+Decisions are stated here in full; review packet `pmcp-mcp-spec-20261201` is archived evidence, not required authority. C1–C10 repairs and OQ10 are active; new features are scheduled by the owner's OQ1 answer of 2026-12-01, each behind its own gates. Research inspected PMCP 3.1.0 at e5e1451, SDK 2.2.0 locked, `>=2.2.0,<3.0.0` admitted: observations, not future commit requirements. Runtime interoperability, SSE overflow/idle-404 recovery and host rendering remain unverified.
 
-Adopt C1–C10 repairs now; OQ10 settled C6's default off on 2026-12-01. MODERN, SKILLS, ELICIT and TASKS are planned but not started: OQ1 asks whether to schedule them. Unscheduled feature qualification does not block REPAIR/PROVE/DESIGN. No tests, builds, installations or external writes accompany roadmap creation.
+Adopt C1–C10 repairs now; OQ10 settled C6's default off on 2026-12-01. On 2026-12-01 the owner answered OQ1: MODERN, SKILLS, ELICIT and TASKS are scheduled in roadmap order (OQ1a, OQ1b and OQ1c all yes). Each still starts only when its listed gates are met, and pilot endpoints still need OQ11. Unscheduled feature qualification does not block REPAIR/PROVE/DESIGN. No tests, builds, installations or external writes accompany roadmap creation.
 
 ## First Working Outcome
 
@@ -308,7 +308,7 @@ Shared-file admission serializes actual scheduled owners, never creates optional
 
 ## Deferred
 
-Reviewed 2026-12-01. These gated entries are not phases; C14/C15/C19 now have planned phases, awaiting OQ1 scheduling. OQ references use the owner table.
+Reviewed 2026-12-01. These gated entries are not phases; C14/C15/C19 now have phases, scheduled by the owner's OQ1 answer of 2026-12-01. OQ references use the owner table.
 
 | ID / status | Trigger and prerequisites | Acceptance retained at promotion | Owner question |
 |---|---|---|---|
@@ -339,21 +339,21 @@ C12 includes Apps v2's host/native-projection gate. Track [2027-03-30 release ch
 | C8 | PROVE P3, EC-PROVE-3 |
 | C9 | REPAIR R7, EC-REPAIR-7 |
 | C10 | REPAIR R8, EC-REPAIR-8 |
-| C11 | DESIGN EC-DESIGN-1…4; MODERN EC-MODERN-1…3, pending OQ1a/OQ11 |
-| C14 | ELICIT EC-ELICIT-1…3, pending OQ1c/OQ4 |
-| C15 | TASKS EC-TASKS-1…3, pending OQ1c/OQ5 |
-| C19 Skills | SKILLS EC-SKILLS-1…4, pending OQ1b (S0), OQ1c (relay), OQ11; C19 never denotes Events |
+| C11 | DESIGN EC-DESIGN-1…4; MODERN EC-MODERN-1…3, scheduled (OQ1a); pilot endpoint pending OQ11 |
+| C14 | ELICIT EC-ELICIT-1…3, scheduled (OQ1c); pending OQ4 |
+| C15 | TASKS EC-TASKS-1…3, scheduled (OQ1c); pending OQ5 |
+| C19 Skills | SKILLS EC-SKILLS-1…4, scheduled (OQ1b S0, OQ1c relay); pending OQ11; C19 never denotes Events |
 | C12/C13/C16/C17/C18 | Individually gated Deferred rows above |
 
 Issues track work, not closure: #316 spans C10/C12 and needs host evidence; verify #487 storage before C16. Coordinate #503 replay-safe recovery's manager ownership. #368 naming/#294 package drift remain separate; retain #413/#414 compatibility, #290 redaction, #236 schema drift, #349/#354 task-list semantics and #302 diagnostics. New Skills/Tasks work does not close these automatically or invent modern task-list support. Credential lifecycle #496–#509 and #334/#350/#353 remain separate. New phase issue IDs are unassigned; create/link only when authorized.
 
 ## Owner questions
 
-No answer blocks REPAIR, PROVE or DESIGN. OQ1 is unanswered: all four new phases remain planned but not started.
+No answer blocks REPAIR, PROVE or DESIGN. OQ1 was answered on 2026-12-01: all four new phases are scheduled in order, each behind its own gates.
 
 | ID | Decision needed only at its gate (answered where noted) |
 |---|---|
-| OQ1 | Separate recorded decisions: **a** schedule MODERN; **b** schedule S0 after R8/P2/Skills contract without MODERN; **c** schedule S1/S2, ELICIT and TASKS after MODERN (approve each separately; S1/S2 presuppose **b**). Each enables only named lanes, waiving no gate. |
+| OQ1 | Separate recorded decisions: **a** schedule MODERN; **b** schedule S0 after R8/P2/Skills contract without MODERN; **c** schedule S1/S2, ELICIT and TASKS after MODERN (approve each separately; S1/S2 presuppose **b**). Each enables only named lanes, waiving no gate. Answered by the owner 2026-12-01: **a**, **b** and **c** all yes, in roadmap order. |
 | OQ2 | Which Apps host, selected native tools and artifact policy are approved? |
 | OQ3 | May deduplication ever change defaults, given measured caller compatibility? |
 | OQ4 | Which exact interaction host/server and approval UX qualify ELICIT? |
