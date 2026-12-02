@@ -375,6 +375,17 @@ class MockClientManager(TaskReplyDouble):
                     if not (s.name == name and s.status == ServerStatusEnum.LAZY)
                 ]
 
+    def drop_lazy_config(self, name: str) -> None:
+        self.events.append(f"drop_lazy:{name}")
+        self.lazy_configs = [c for c in self.lazy_configs if c.name != name]
+        if name in self._lazy_servers:
+            self._lazy_servers.discard(name)
+            self._server_statuses = [
+                s
+                for s in self._server_statuses
+                if not (s.name == name and s.status == ServerStatusEnum.LAZY)
+            ]
+
     async def connect_all(self, configs: list[Any], retry: bool = True) -> list[str]:
         self.events.append("connect")
         self.connected_configs.extend(configs)

@@ -1289,6 +1289,145 @@ class TestAQueuedStartDoesNotOutliveItsServer:
         assert not manager._lifecycle_lock.locked()
 
 
+class TestWithdrawingOneServerLeavesTheOthersStarts:
+    """Dropping one server's lazy registration must not touch another
+    server's start (Consiliency/pmcp#491, PR 515 round 5 I2). Round 4 made
+    `prune_lazy_configs` cancel the start of every name outside its keep
+    set, and `_stop_without_credential` passed "every lazy name but this
+    one": a server that `gateway.connect_server` had just brought ONLINE is
+    no longer a lazy name, so the start still queued for it was cancelled
+    and its waiter told the running server had not started."""
+
+    @staticmethod
+    async def _queue(manager, *calls):  # type: ignore[no-untyped-def]
+        """Queue ``calls`` for the lifecycle lock in order; the tasks."""
+        tasks: list[asyncio.Task[object]] = []
+        await manager._lifecycle_lock.acquire()
+        try:
+            for call in calls:
+                tasks.append(asyncio.create_task(call()))
+                await _until(
+                    lambda: _lock_waiters(manager) == len(tasks),
+                    "a caller never queued for the lock",
+                )
+        finally:
+            manager._lifecycle_lock.release()
+        await _settle(*tasks)
+        return tasks
+
+    @pytest.mark.asyncio
+    async def test_a_prune_leaves_the_queued_start_of_a_connected_server(self) -> None:
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        seen: list[tuple[asyncio.Task[None] | None, bool, bool]] = []
+
+        async def prune_every_lazy_name_but_another() -> None:
+            async with manager._lifecycle_lock:
+                seen.append(
+                    (
+                        _queued_start(manager),
+                        manager.is_server_online("lazy-server"),
+                        manager.is_lazy_server("lazy-server"),
+                    )
+                )
+                manager.prune_lazy_configs(
+                    set(manager.get_lazy_server_names()) - {"another"}
+                )
+
+        with patch.object(manager, "_connect_with_retry", new=start):
+            lazy, connecting, pruning = await self._queue(
+                manager,
+                lambda: manager.ensure_connected("lazy-server"),
+                lambda: manager.connect_server(config),
+                prune_every_lazy_name_but_another,
+            )
+        ((queued, online, still_lazy),) = seen
+        # The state the prune met: the server connected by another caller
+        # (so not a lazy name any more), its lazy start still queued.
+        assert queued is not None, "the lazy start was not queued behind"
+        assert (online, still_lazy) == (True, False)
+        assert connecting.result() == [] and pruning.result() is None
+        assert not queued.cancelled()
+        assert lazy.result() is True
+        assert manager.is_server_online("lazy-server")
+        assert start.starts == 1
+        assert manager._connect_tasks == {} and manager._lazy_starts == {}
+
+    @pytest.mark.asyncio
+    async def test_stopping_a_server_without_its_credential_leaves_another_start(
+        self,
+    ) -> None:
+        """The interleaving through the handler: `connect_server` brings
+        ``lazy-server`` ONLINE with its lazy start still queued, and
+        `_stop_without_credential` then stops ``keyless`` -- whose
+        disconnect is ahead of that start in the lock's queue, so the start
+        has not run when the registration is dropped."""
+        from pmcp.policy.policy import PolicyManager
+        from pmcp.tools.handlers import GatewayTools
+        from pmcp.types import ServerStatus
+
+        manager, config = _lazy_manager()
+        keyless = ResolvedServerConfig(
+            name="keyless",
+            source="project",
+            config=LocalMcpServerConfig(command="echo"),
+        )
+        manager.register_lazy_configs([keyless])
+        # Running, as far as its status says (no client is needed to stop it).
+        manager._servers["keyless"] = ServerStatus(
+            name="keyless", status=ServerStatusEnum.ONLINE, tool_count=0
+        )
+        tools = GatewayTools(client_manager=manager, policy_manager=PolicyManager())
+        failure = tools._lifecycle_output(
+            ok=False,
+            server="keyless",
+            action="connect",
+            prior_status="online",
+            message="Server 'keyless' requires a credential.",
+            auth_state="missing_auth",
+        )
+        start = _CountedStart(manager)
+        seen: list[asyncio.Task[None] | None] = []
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            _observing(manager, "_disconnect_server_locked", seen),
+        ):
+            lazy, connecting, stopping = await self._queue(
+                manager,
+                lambda: manager.ensure_connected("lazy-server"),
+                lambda: manager.connect_server(config),
+                lambda: tools._stop_without_credential("keyless", failure, force=False),
+            )
+        (queued,) = seen
+        assert queued is not None, "the lazy start was not queued behind the stop"
+        stopped = stopping.result()
+        assert "running instance was stopped" in stopped.message
+        assert not manager.is_lazy_server("keyless")
+        assert "keyless" not in manager._servers
+        assert connecting.result() == []
+        assert not queued.cancelled()
+        assert lazy.result() is True
+        assert manager.is_server_online("lazy-server")
+        assert start.starts == 1
+        assert manager._connect_tasks == {} and manager._lazy_starts == {}
+
+    def test_drop_lazy_config_withdraws_one_name(self) -> None:
+        manager, config = _lazy_manager()
+        other = ResolvedServerConfig(
+            name="another",
+            source="project",
+            config=LocalMcpServerConfig(command="echo"),
+        )
+        manager.register_lazy_configs([other])
+        manager.drop_lazy_config("lazy-server")
+        assert manager.get_lazy_server_names() == ["another"]
+        assert "lazy-server" not in manager._servers
+        assert manager._servers["another"].status == ServerStatusEnum.LAZY
+        manager.drop_lazy_config("lazy-server")  # not registered: a no-op
+        manager.drop_lazy_config("never-heard-of")
+        assert manager.get_lazy_server_names() == ["another"]
+
+
 class TestGatewayServerInitializeLazy:
     """Test GatewayServer.initialize() separates auto-start from lazy configs."""
 

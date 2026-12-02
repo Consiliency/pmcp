@@ -2366,20 +2366,39 @@ class ClientManager:
         Also clears its lingering ``LAZY`` status entry. Connected servers are
         untouched (they are reconciled by the refresh diff, not here).
 
-        A lazy start in flight for a dropped name is cancelled, without
-        waiting (this is synchronous, and its callers do not hold the
-        lifecycle lock): whether it is queued for the lock or already
-        connecting, it must not bring up a server that was just dropped
-        (Consiliency/pmcp#491, PR 515 round 4 H1).
+        Only a name that IS registered for lazy start is withdrawn
+        (`drop_lazy_config`). A lazy start whose server is no longer a lazy
+        name -- another caller connected it meanwhile -- is not this call's
+        to cancel, whatever ``keep_names`` says (Consiliency/pmcp#491, PR 515
+        round 5 I2).
         """
-        for name in [*self._lazy_configs, *self._lazy_starts]:
-            if name in keep_names:
-                continue
+        for name in list(self._lazy_configs):
+            if name not in keep_names:
+                self.drop_lazy_config(name)
+
+    def drop_lazy_config(self, name: str) -> None:
+        """Withdraw ONE server's lazy registration, and its lingering
+        ``LAZY`` status entry: it can no longer be started on demand. A name
+        that is not registered for lazy start is left alone.
+
+        The lazy start in flight for it must not bring up the server that
+        was just withdrawn (Consiliency/pmcp#491, PR 515 round 4 H1). This
+        is synchronous and its callers do not hold the lifecycle lock, so
+        that start is in one of three states:
+
+        * queued for the lock, or connecting: it is cancelled, without
+          waiting;
+        * its server is already ONLINE: it is not cancelled (round 5 I2).
+          Another caller connected the server: the start ends as a success
+          once it has the lock, and the server is that caller's.
+        """
+        if self._lazy_configs.pop(name, None) is None:
+            return
+        if not self.is_server_online(name):
             _cancel_without_waiting(self._lazy_starts.pop(name, None))
-            self._lazy_configs.pop(name, None)
-            status = self._servers.get(name)
-            if status is not None and status.status == ServerStatusEnum.LAZY:
-                self._servers.pop(name, None)
+        status = self._servers.get(name)
+        if status is not None and status.status == ServerStatusEnum.LAZY:
+            self._servers.pop(name, None)
 
     async def ensure_connected(self, server_name: str) -> bool:
         """Ensure a server is connected, triggering lazy-start if needed.

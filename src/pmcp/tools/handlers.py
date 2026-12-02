@@ -3064,9 +3064,10 @@ class GatewayTools:
             server_name, force=force
         )
         if disconnected:
-            self._client_manager.prune_lazy_configs(
-                set(self._client_manager.get_lazy_server_names()) - {server_name}
-            )
+            # This server's registration only: pruning to "every other lazy
+            # name" also reached the start of a server that is no longer a
+            # lazy name (Consiliency/pmcp#491, PR 515 round 5 I2).
+            self._client_manager.drop_lazy_config(server_name)
             failure.message = (
                 f"{failure.message} The running instance was stopped: its "
                 "credential is no longer available."
