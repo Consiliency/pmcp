@@ -1545,9 +1545,9 @@
       },
       "slug": "phase-plan-v14-REPAIR",
       "status": "committed",
-      "task_summary": "Plan eight serialized MCP repairs: consume merged R1, ship safe resource metadata before R6, and guard task payloads with wired audit evidence.",
+      "task_summary": "Plan eight serialized MCP repairs: consume merged R1, reserve resource provenance, bound cached scans off the event loop, and sanitize reconciled catalogs and task payloads with cycle-free audit wiring.",
       "type": "phase",
-      "updated_at": "2026-12-02T02:35:28.054064+00:00"
+      "updated_at": "2026-12-02T02:51:40+00:00"
     }
   ],
   "schema_version": 1
