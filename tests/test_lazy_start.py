@@ -1289,6 +1289,359 @@ class TestAQueuedStartDoesNotOutliveItsServer:
         assert not manager._lifecycle_lock.locked()
 
 
+class _FakeStdio:
+    """The production connect path -- `_connect_with_retry`,
+    `_connect_server`, `_connect_stdio` -- with nothing real below it: the
+    spawn hands back a fake process, and the handshake is the test's. So the
+    status entry, the client registration and the teardown are the
+    manager's own, never a stub's.
+
+    ``spawn_gate`` parks the spawn (it then fails once released, having made
+    nothing); ``handshake_gate`` parks `initialize`. ``killed`` is every
+    fake process the manager killed synchronously."""
+
+    def __init__(self, manager) -> None:  # type: ignore[no-untyped-def]
+        self.manager = manager
+        self.process = MagicMock()
+        self.process.returncode = None
+        self.process.stderr = None
+        self.spawn_gate: asyncio.Event | None = None
+        self.spawning = asyncio.Event()
+        self.handshake_gate: asyncio.Event | None = None
+        self.handshaking = asyncio.Event()
+        self.spawns = 0
+        self.killed: list[object] = []
+        self._stack = contextlib.ExitStack()
+
+    async def _spawn(self, *args: object, **kwargs: object) -> object:
+        self.spawns += 1
+        self.spawning.set()
+        if self.spawn_gate is not None:
+            await self.spawn_gate.wait()
+            raise OSError("the spawn made nothing")
+        return self.process
+
+    async def _read_stdout(self, name: str, managed: object) -> None:
+        await asyncio.Event().wait()
+
+    async def _send_initialize(self, managed: object) -> None:
+        self.handshaking.set()
+        if self.handshake_gate is not None:
+            await self.handshake_gate.wait()
+
+    async def _index_capabilities(self, managed) -> tuple[int, int, int]:  # type: ignore[no-untyped-def]
+        # One indexed tool, so "its indexes are gone" is not vacuous.
+        tool = MagicMock()
+        tool.server_name = managed.config.name
+        self.manager._tools[f"{managed.config.name}::tool"] = tool
+        return (1, 0, 0)
+
+    def _kill(self, process: object, **kwargs: object) -> None:
+        self.killed.append(process)
+
+    def __enter__(self) -> "_FakeStdio":
+        manager = self.manager
+        for patched in (
+            patch("asyncio.create_subprocess_exec", new=self._spawn),
+            patch.object(manager, "_read_stdout", new=self._read_stdout),
+            patch.object(manager, "_send_initialize", new=self._send_initialize),
+            patch.object(manager, "_index_capabilities", new=self._index_capabilities),
+            patch("pmcp.client.manager._kill_process_tree_now", new=self._kill),
+            patch("pmcp.client.manager._terminate_process_tree", new=AsyncMock()),
+        ):
+            self._stack.enter_context(patched)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._stack.close()
+
+    async def drain(self) -> None:
+        """Let a parked spawn end (it is shielded from its caller's
+        cancellation), and end what the manager still runs."""
+        from pmcp import child_output
+
+        if self.spawn_gate is not None:
+            self.spawn_gate.set()
+        await _until(
+            lambda: not child_output._PENDING_SPAWNS, "a fake spawn never ended"
+        )
+        pending = [t for t in self.manager._background_tasks if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=_LOCK_HANG_GUARD_S)
+
+
+def _nothing_left(manager, name: str = "lazy-server") -> dict[str, object]:  # type: ignore[no-untyped-def]
+    """What a withdrawn server may still have: nothing."""
+    return {
+        "client": manager._clients.get(name),
+        "status": manager._servers.get(name),
+        "lazy": manager._lazy_configs.get(name),
+        "tools": [t for t in manager._tools.values() if t.server_name == name],
+        "starts": (dict(manager._connect_tasks), dict(manager._lazy_starts)),
+        "locked": manager._lifecycle_lock.locked(),
+    }
+
+
+_NOTHING = {
+    "client": None,
+    "status": None,
+    "lazy": None,
+    "tools": [],
+    "starts": ({}, {}),
+    "locked": False,
+}
+
+
+class TestAWithdrawnStartLeavesNothingBehind:
+    """A lazy start that holds the lifecycle lock and is connecting when its
+    server's lazy registration is withdrawn (Consiliency/pmcp#491, PR 515
+    round 5 I1). `prune_lazy_configs` is synchronous and takes no lock, so
+    it can run at any point of that connect:
+
+    * before the child is registered (the spawn), or during the handshake:
+      the connect is cancelled, and used to leave the pruned name with a
+      CONNECTING or ERROR status entry for good;
+    * after the connect finished -- the client registered, the server
+      ONLINE -- but before the start itself ran again: the removed server
+      used to stay ONLINE, with a live process.
+
+    Every case runs the manager's own connect path (`_FakeStdio`)."""
+
+    @pytest.mark.asyncio
+    async def test_a_prune_during_the_spawn_leaves_no_status(self) -> None:
+        manager, config = _lazy_manager()
+        stdio = _FakeStdio(manager)
+        stdio.spawn_gate = asyncio.Event()
+        with stdio:
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await asyncio.wait_for(stdio.spawning.wait(), _LOCK_HANG_GUARD_S)
+            # The production path wrote this, and registered no client yet.
+            assert manager._servers["lazy-server"].status == (
+                ServerStatusEnum.CONNECTING
+            )
+            assert "lazy-server" not in manager._clients
+            manager.prune_lazy_configs(set())
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
+            await _until(
+                lambda: manager._connect_tasks == {}
+                and not manager._lifecycle_lock.locked(),
+                "the cancelled start never unwound",
+            )
+            await stdio.drain()
+        assert _nothing_left(manager) == _NOTHING
+        assert stdio.spawns == 1
+
+    @pytest.mark.asyncio
+    async def test_a_prune_during_the_handshake_leaves_no_status(self) -> None:
+        manager, config = _lazy_manager()
+        stdio = _FakeStdio(manager)
+        stdio.handshake_gate = asyncio.Event()
+        with stdio:
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await asyncio.wait_for(stdio.handshaking.wait(), _LOCK_HANG_GUARD_S)
+            assert manager._servers["lazy-server"].status == (
+                ServerStatusEnum.CONNECTING
+            )
+            assert manager._clients["lazy-server"].process is stdio.process
+            manager.prune_lazy_configs(set())
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
+            await _until(
+                lambda: manager._connect_tasks == {}
+                and not manager._lifecycle_lock.locked(),
+                "the cancelled start never unwound",
+            )
+            await stdio.drain()
+        assert _nothing_left(manager) == _NOTHING
+        assert stdio.killed == [stdio.process]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "also_cancelled", [False, True], ids=["pruned", "cancelled"]
+    )
+    async def test_a_prune_as_the_connect_finishes_tears_the_server_down(
+        self, also_cancelled: bool
+    ) -> None:
+        """The ready-queue race: the connect has finished (the client is
+        registered, the server ONLINE) and the start that awaits it is
+        scheduled but has not run. The prune runs first, from a callback
+        queued ahead of that wake-up.
+
+        ``cancelled``: the start is cancelled in that same callback as well
+        (a teardown racing the prune), so it resumes with the cancellation
+        rather than with the connect's result."""
+        manager, config = _lazy_manager()
+        stdio = _FakeStdio(manager)
+        real_connect = manager._connect_with_retry
+        at_prune: list[tuple[bool, bool, bool]] = []
+        starts: list[asyncio.Task[None]] = []
+
+        def prune_before_the_start_resumes() -> None:
+            start = manager._lazy_starts["lazy-server"]
+            starts.append(start)
+            at_prune.append(
+                (
+                    manager.is_server_online("lazy-server"),
+                    manager._clients["lazy-server"].process is stdio.process,
+                    start.done(),
+                )
+            )
+            manager.prune_lazy_configs(set())
+            if also_cancelled:
+                start.cancel()
+
+        async def connect_then_prune(
+            cfg: ResolvedServerConfig, *secrets: object
+        ) -> None:
+            await real_connect(cfg, *secrets)
+            # Queued now, while this connect task is still running: it is
+            # ahead of the wake-up the task's end schedules for the start.
+            asyncio.get_running_loop().call_soon(prune_before_the_start_resumes)
+
+        with (
+            stdio,
+            patch.object(manager, "_connect_with_retry", new=connect_then_prune),
+        ):
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
+            await _until(
+                lambda: manager._connect_tasks == {}
+                and not manager._lifecycle_lock.locked(),
+                "the start never unwound",
+            )
+            await stdio.drain()
+        # The window: connected, and the start had not run again.
+        assert at_prune == [(True, True, False)]
+        assert starts[0].cancelled() is also_cancelled
+        assert _nothing_left(manager) == _NOTHING
+        assert stdio.killed == [stdio.process]
+        assert not manager.is_server_online("lazy-server")
+
+    @pytest.mark.asyncio
+    async def test_a_start_cancelled_without_a_withdrawal_keeps_its_registration(
+        self,
+    ) -> None:
+        """Only a WITHDRAWN server is cleared. A start that is cancelled
+        while its server is still registered for lazy start (a teardown, a
+        shutdown) keeps the registration and its recorded outcome, and the
+        next request starts the server."""
+        manager, config = _lazy_manager()
+        stdio = _FakeStdio(manager)
+        stdio.handshake_gate = asyncio.Event()
+        with stdio:
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await asyncio.wait_for(stdio.handshaking.wait(), _LOCK_HANG_GUARD_S)
+            manager._lazy_starts["lazy-server"].cancel()
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
+            await _until(
+                lambda: manager._connect_tasks == {}
+                and not manager._lifecycle_lock.locked(),
+                "the cancelled start never unwound",
+            )
+            assert manager._lazy_configs["lazy-server"] is config
+            status = manager._servers["lazy-server"]
+            assert status.status == ServerStatusEnum.ERROR
+            assert status.last_error == "Connection cancelled"
+            assert "lazy-server" not in manager._clients
+            stdio.handshake_gate.set()
+            assert (
+                await asyncio.wait_for(
+                    manager.ensure_connected("lazy-server"), _LOCK_HANG_GUARD_S
+                )
+                is True
+            )
+            assert manager.is_server_online("lazy-server")
+            await stdio.drain()
+        assert stdio.spawns == 2
+
+    @pytest.mark.asyncio
+    async def test_a_registration_made_after_the_prune_is_not_removed(self) -> None:
+        """The server is pruned and then registered for lazy start again
+        (with another config) before the cancelled start has run again: as
+        its connect drops its own client. That registration and its LAZY
+        status are the new one's, and the cancelled start removes neither."""
+        manager, config = _lazy_manager()
+        replacement = ResolvedServerConfig(
+            name=config.name,
+            source="project",
+            config=LocalMcpServerConfig(command="echo", args=["replaced"]),
+        )
+        stdio = _FakeStdio(manager)
+        stdio.handshake_gate = asyncio.Event()
+        real_drop = manager._drop_client
+        registered: list[tuple[object, bool]] = []
+
+        def drop_then_register(name: str, managed: object) -> None:
+            real_drop(name, managed)
+            # Inside the cancelled connect, so before the start resumes.
+            manager.register_lazy_configs([replacement])
+            registered.append(
+                (manager._servers[name], manager._lifecycle_lock.locked())
+            )
+
+        with stdio, patch.object(manager, "_drop_client", new=drop_then_register):
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await asyncio.wait_for(stdio.handshaking.wait(), _LOCK_HANG_GUARD_S)
+            manager.prune_lazy_configs(set())
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
+            await _until(
+                lambda: manager._connect_tasks == {}
+                and not manager._lifecycle_lock.locked(),
+                "the cancelled start never unwound",
+            )
+            await stdio.drain()
+        ((status, start_held_the_lock),) = registered
+        assert start_held_the_lock
+        assert manager._lazy_configs["lazy-server"] is replacement
+        assert manager._servers["lazy-server"] is status
+        assert status.status == ServerStatusEnum.LAZY
+
+    @pytest.mark.asyncio
+    async def test_a_client_the_start_did_not_register_is_not_torn_down(self) -> None:
+        """Identity, not name: a withdrawn start removes the client it
+        registered for its own config. One registered under the name for
+        another config is somebody else's connection."""
+        from pmcp.client.manager import ManagedClient
+        from pmcp.types import ServerStatus
+
+        manager, config = _lazy_manager()
+        start = _PendingStart(manager)
+        other = ResolvedServerConfig(
+            name=config.name,
+            source="project",
+            config=LocalMcpServerConfig(command="echo", args=["another"]),
+        )
+        status = ServerStatus(
+            name=config.name, status=ServerStatusEnum.ONLINE, tool_count=0
+        )
+        foreign = ManagedClient(config=other, process=MagicMock(), status=status)
+        killed: list[object] = []
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            patch(
+                "pmcp.client.manager._kill_process_tree_now",
+                new=lambda process, **_k: killed.append(process),
+            ),
+        ):
+            waiter = asyncio.create_task(manager.ensure_connected("lazy-server"))
+            await asyncio.wait_for(start.began.wait(), _LOCK_HANG_GUARD_S)
+            manager._lazy_configs.pop("lazy-server")
+            manager._clients["lazy-server"] = foreign
+            manager._servers["lazy-server"] = status
+            manager._lazy_starts["lazy-server"].cancel()
+            assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
+            await _until(
+                lambda: manager._connect_tasks == {}
+                and not manager._lifecycle_lock.locked(),
+                "the cancelled start never unwound",
+            )
+        assert manager._clients["lazy-server"] is foreign
+        assert manager._servers["lazy-server"] is status
+        assert status.status == ServerStatusEnum.ONLINE
+        assert killed == []
+
+
 class TestWithdrawingOneServerLeavesTheOthersStarts:
     """Dropping one server's lazy registration must not touch another
     server's start (Consiliency/pmcp#491, PR 515 round 5 I2). Round 4 made

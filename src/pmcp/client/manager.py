@@ -2387,10 +2387,14 @@ class ClientManager:
         that start is in one of three states:
 
         * queued for the lock, or connecting: it is cancelled, without
-          waiting;
+          waiting. One that was connecting clears what its connect left
+          (`_connect_with_lifecycle_lock`);
         * its server is already ONLINE: it is not cancelled (round 5 I2).
-          Another caller connected the server: the start ends as a success
-          once it has the lock, and the server is that caller's.
+          If it is the start that connected the server and has not run
+          again yet, it finds the registration gone when it does, and tears
+          down the server it just started. If another caller connected the
+          server, the start ends as a success once it has the lock, and the
+          server is that caller's.
         """
         if self._lazy_configs.pop(name, None) is None:
             return
@@ -2512,10 +2516,17 @@ class ClientManager:
         * one that withdrew the server's lazy registration (it was removed,
           pruned or denied by policy): the same typed failure, and nothing
           is spawned (round 4 H1). The callers that withdraw one cancel this
-          start themselves -- `disconnect_server`, `prune_lazy_configs`,
+          start themselves -- `disconnect_server`, `drop_lazy_config`,
           `refresh` -- so this check is the start's own backstop;
         * otherwise it connects, through `_connect_singleflight`, so that it
           joins a connect still in flight rather than starting a second.
+
+        The registration can also be withdrawn WHILE this start connects:
+        `drop_lazy_config` is synchronous and takes no lock (round 5 I1).
+        However the connect then ends -- cancelled before its child was
+        registered or during the handshake, failed, or finished with the
+        server ONLINE and this start not yet run again -- nothing of the
+        withdrawn server is left: see `_forget_withdrawn_start`.
 
         Its own entry is dropped before the lock is released, so the caller
         that release wakes never meets a finished start.
@@ -2535,18 +2546,84 @@ class ClientManager:
                 ):
                     self._record_unavailable(name, CONFIG_CHANGED)
                     raise CredentialUnavailableError(CONFIG_CHANGED)
+                # What the name had before this start connected: anything
+                # else found afterwards is this start's own.
+                before = (self._clients.get(name), self._servers.get(name))
                 try:
                     await self._connect_singleflight(config, secrets=_nonempty(secrets))
-                except Exception as e:
-                    status = self._servers.get(name)
-                    if status is not None:
-                        status.status = ServerStatusEnum.ERROR
-                        status.last_error = describe_exception(e)
+                    if name not in self._lazy_configs:
+                        # Withdrawn after the connect finished and before
+                        # this start ran again: the handler below takes the
+                        # server down, and the waiter is told it did not
+                        # start.
+                        raise CredentialUnavailableError(CONFIG_CHANGED)
+                except BaseException as e:
+                    # Synchronous, with the lock still held: the cancelled
+                    # path runs it too (Consiliency/pmcp#324).
+                    if name not in self._lazy_configs:
+                        if self._forget_withdrawn_start(config, *before):
+                            self._forget_client(name)
+                    elif isinstance(e, Exception):
+                        status = self._servers.get(name)
+                        if status is not None:
+                            status.status = ServerStatusEnum.ERROR
+                            status.last_error = describe_exception(e)
                     raise
                 self._lazy_configs.pop(name, None)
             finally:
                 if self._lazy_starts.get(name) is asyncio.current_task():
                     self._lazy_starts.pop(name, None)
+
+    def _forget_withdrawn_start(
+        self,
+        config: ResolvedServerConfig,
+        client_before: ManagedClient | None,
+        status_before: ServerStatus | None,
+    ) -> bool:
+        """A lazy start ended -- cancelled, failed, or connected -- and its
+        server's lazy registration was withdrawn while it connected
+        (Consiliency/pmcp#491, PR 515 round 5 I1). Abandon what that connect
+        left, synchronously, with the lifecycle lock held; ``True`` when the
+        caller must still forget the client (`_forget_client`: the client,
+        its status entry and its indexes).
+
+        By identity, never by name, so nothing that is not this start's is
+        touched. Every path that registers a client holds the lifecycle
+        lock, which this start has held since ``client_before`` and
+        ``status_before`` were read; the checks do not rely on that alone:
+
+        * a client is this start's only if it was registered since, for
+          this start's own config. It is abandoned as a cancelled teardown
+          abandons one (its provider check and its reader cancelled, its
+          process tree killed or its transport owner abandoned). The lazy
+          registration is NOT restored, as a disconnect would;
+        * with no client, the status entry is this start's only if its
+          connect replaced the one that was there (CONNECTING, or the ERROR
+          of a cancelled or failed handshake).
+
+        The name is not registered for lazy start, so a registration made
+        after the withdrawal never reaches here.
+        """
+        name = config.name
+        managed = self._clients.get(name)
+        if managed is None:
+            status = self._servers.get(name)
+            if status is not None and status is not status_before:
+                self._servers.pop(name, None)
+            return False
+        if managed is client_before or managed.config is not config:
+            return False
+        self._abandon_client_io(name, managed)
+        # Whatever else runs for the name: its provider check, a reconcile
+        # its first notification started. (This start is the running task,
+        # which the sweep never cancels.)
+        self._cancel_background_tasks_now(server_name=name)
+        self._reconcile_tasks.pop(name, None)
+        self._reconcile_reruns.discard(name)
+        self._catalog_suppressed.pop(name, None)
+        self._revision_id = _generate_revision_id()
+        self._last_refresh_ts = time.time()
+        return True
 
     async def connect_server(
         self,

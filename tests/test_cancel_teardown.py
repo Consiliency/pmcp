@@ -2246,6 +2246,17 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "re-raise",
     ),
     ("client/manager.py", "ClientManager._send_request", "reraises"): (1, "re-raise"),
+    (
+        "client/manager.py",
+        "ClientManager._connect_with_lifecycle_lock",
+        "reraises",
+    ): (
+        1,
+        "a lazy start whose connect ended any way at all (cancelled "
+        "included): if its server's lazy registration was withdrawn "
+        "meanwhile it abandons what the connect left, synchronously, then "
+        "re-raises (Consiliency/pmcp#491, PR 515 round 5 I1)",
+    ),
     ("transport/lifetimes.py", "within_request_lifetime", "reraises"): (
         1,
         "re-raises the request's own cancellation (its deadline, a scope "
@@ -2385,6 +2396,9 @@ _TEARDOWN_ENTRIES = {
     "ClientManager._disconnect_server_locked": "_abandon_client_io",
     "ClientManager.disconnect_all": "abandon_all_now",
     "ClientManager._cleanup_client": "_abandon_client_io",
+    # Consiliency/pmcp#491 (PR 515 round 5 I1): the helper abandons the
+    # client the withdrawn start registered (`_abandon_client_io`).
+    "ClientManager._connect_with_lifecycle_lock": "_forget_withdrawn_start",
     "ClientManager._disconnect_all_unlocked._shutdown_one": "_abandon_client_io",
     "ClientManager._disconnect_all_unlocked": "_abandon_client_io",
     "_terminate_process_tree": "_kill_process_tree_now",
