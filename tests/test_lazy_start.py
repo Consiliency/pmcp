@@ -818,10 +818,9 @@ class TestALockHolderNeverWaitsOnALazyStart:
         else:
             assert holder.result() in ([], None)
         assert manager.is_server_online("lazy-server")
-        if path != "refresh_keeping":
-            # (A refresh that keeps a server connects the others without
-            # dropping their lazy registration, queued start or not.)
-            assert "lazy-server" not in manager._lazy_configs
+        # Online, so no longer registered for lazy start -- on every path,
+        # a refresh that keeps a held server included (round 5 I3).
+        assert "lazy-server" not in manager._lazy_configs
         # One connect for the server, and so never two at once.
         assert (start.starts, start.most_live) == (1, 1)
         assert manager._connect_tasks == {} and manager._lazy_starts == {}
@@ -1779,6 +1778,90 @@ class TestWithdrawingOneServerLeavesTheOthersStarts:
         manager.drop_lazy_config("lazy-server")  # not registered: a no-op
         manager.drop_lazy_config("never-heard-of")
         assert manager.get_lazy_server_names() == ["another"]
+
+
+class TestARefreshThatKeepsAServerDropsTheOthers:
+    """`refresh` with a held server that is running keeps that server and
+    tears the others down one by one (Consiliency/pmcp#491, PR 515 round 5
+    I3). That path left behind what the all-at-once teardown clears: the
+    lazy registration (and LAZY status) of every other server, including
+    the one each teardown re-registers. So a server the refresh dropped was
+    respawned by the next request for it, and a server it reconnected ended
+    ONLINE and still registered for lazy start."""
+
+    @staticmethod
+    def _connected(manager, config):  # type: ignore[no-untyped-def]
+        """Give ``config``'s server a client, as if it were running."""
+        from pmcp.client.manager import ManagedClient
+        from pmcp.types import ServerStatus
+
+        process = MagicMock()
+        process.returncode = None
+        status = ServerStatus(
+            name=config.name, status=ServerStatusEnum.ONLINE, tool_count=0
+        )
+        manager._lazy_configs.pop(config.name, None)
+        manager._servers[config.name] = status
+        manager._clients[config.name] = ManagedClient(
+            config=config, process=process, status=status
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("running", [False, True], ids=["lazy", "running"])
+    async def test_a_server_the_refresh_dropped_is_not_respawned(
+        self, running: bool
+    ) -> None:
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        kept, unresolvable = _held_online_server(manager)
+        if running:
+            self._connected(manager, config)
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            patch("pmcp.client.manager._terminate_process_tree", new=AsyncMock()),
+            unresolvable,
+        ):
+            (held_error,) = await asyncio.wait_for(
+                manager.refresh([kept]), _LOCK_HANG_GUARD_S
+            )
+            assert "kept" in held_error and "store_unreadable" in held_error
+            assert manager.is_server_online("kept")
+            assert "lazy-server" not in manager._clients
+            assert manager.get_lazy_server_names() == []
+            assert "lazy-server" not in manager._servers
+            # The next request for it is for a server nobody knows: nothing
+            # is spawned.
+            with pytest.raises(ValueError, match="Unknown server"):
+                await manager.ensure_connected("lazy-server")
+        assert start.starts == 0
+        assert not manager._lifecycle_lock.locked()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("running", [False, True], ids=["lazy", "running"])
+    async def test_a_server_the_refresh_reconnected_is_not_left_lazy(
+        self, running: bool
+    ) -> None:
+        manager, config = _lazy_manager()
+        start = _CountedStart(manager)
+        kept, unresolvable = _held_online_server(manager)
+        # A kept server may itself have been registered for lazy start.
+        manager._lazy_configs["kept"] = kept
+        if running:
+            self._connected(manager, config)
+        with (
+            patch.object(manager, "_connect_with_retry", new=start),
+            patch("pmcp.client.manager._terminate_process_tree", new=AsyncMock()),
+            unresolvable,
+        ):
+            (held_error,) = await asyncio.wait_for(
+                manager.refresh([kept, config]), _LOCK_HANG_GUARD_S
+            )
+        assert "kept" in held_error
+        assert manager.is_server_online("kept")
+        assert manager.is_server_online("lazy-server")
+        assert start.starts == 1
+        assert manager.get_lazy_server_names() == []
+        assert not manager._lifecycle_lock.locked()
 
 
 class TestGatewayServerInitializeLazy:

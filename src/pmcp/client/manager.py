@@ -5621,8 +5621,23 @@ class ClientManager:
                 if _live(task) is not None
             ]
             torn_down = dict.fromkeys([*self._clients, *starting])
-            for name in [n for n in torn_down if n not in keep]:
-                await self._disconnect_server_locked(name, 0)
+            try:
+                for name in [n for n in torn_down if n not in keep]:
+                    await self._disconnect_server_locked(name, 0)
+            finally:
+                # What `_disconnect_all_unlocked` clears, for every server
+                # but the kept ones (round 5 I3): each teardown above
+                # registers its server for lazy start again, and a server
+                # that was only registered was not touched at all. Left in
+                # place, a server this refresh dropped was respawned by the
+                # next request for it, and one it reconnects below ended
+                # ONLINE and still lazy. A kept server is running, so it is
+                # not a lazy server either. Synchronous, so a cancelled
+                # caller runs it too (Consiliency/pmcp#324).
+                self._lazy_configs.clear()
+                for name in [n for n in self._servers if n not in keep]:
+                    if name not in self._clients:
+                        self._servers.pop(name, None)
         else:
             await self._disconnect_all_unlocked()
         for name in self._credential_states.names():
