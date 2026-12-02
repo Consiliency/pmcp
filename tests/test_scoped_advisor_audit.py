@@ -19,7 +19,7 @@ import pytest
 from mcp.server.connection import Connection
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
-from mcp.types import CallToolRequestParams, PaginatedRequestParams
+from mcp.types import REQUEST_TIMEOUT, CallToolRequestParams, PaginatedRequestParams
 from pydantic import ValidationError
 
 from pmcp.auth import AuthMessage
@@ -1522,6 +1522,8 @@ _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
     "YAMLParseError": ("YAML", "stub handler failed"),
     "JSONParseError": ("JSON", "stub handler failed"),
     "TimestampParseError": ("timestamp", "stub handler failed"),
+    # The SDK's JSON-RPC error (Consiliency/pmcp#491): (code, message).
+    "MCPError": (REQUEST_TIMEOUT, "stub handler failed"),
 }
 
 
