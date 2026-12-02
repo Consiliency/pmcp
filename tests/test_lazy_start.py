@@ -11,7 +11,12 @@ import pytest
 
 from pmcp.manifest.loader import Manifest, ServerConfig
 from pmcp.client.manager import TaskReply
-from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig, ServerStatusEnum
+from pmcp.types import (
+    LocalMcpServerConfig,
+    McpTaskInfo,
+    ResolvedServerConfig,
+    ServerStatusEnum,
+)
 
 
 class TestServerStatusEnumLazy:
@@ -1378,6 +1383,7 @@ def _nothing_left(manager, name: str = "lazy-server") -> dict[str, object]:  # t
         "status": manager._servers.get(name),
         "lazy": manager._lazy_configs.get(name),
         "tools": [t for t in manager._tools.values() if t.server_name == name],
+        "tasks": manager.get_tracked_tasks(name),
         "starts": (dict(manager._connect_tasks), dict(manager._lazy_starts)),
         "locked": manager._lifecycle_lock.locked(),
     }
@@ -1388,6 +1394,7 @@ _NOTHING = {
     "status": None,
     "lazy": None,
     "tools": [],
+    "tasks": [],
     "starts": ({}, {}),
     "locked": False,
 }
@@ -1469,21 +1476,31 @@ class TestAWithdrawnStartLeavesNothingBehind:
 
         ``cancelled``: the start is cancelled in that same callback as well
         (a teardown racing the prune), so it resumes with the cancellation
-        rather than with the connect's result."""
+        rather than with the connect's result.
+
+        The server was ONLINE in that window, so a request may have had it
+        track a task: the record is that connection's, and goes with it."""
         manager, config = _lazy_manager()
         stdio = _FakeStdio(manager)
         real_connect = manager._connect_with_retry
-        at_prune: list[tuple[bool, bool, bool]] = []
+        at_prune: list[tuple[bool, bool, bool, bool]] = []
         starts: list[asyncio.Task[None]] = []
 
         def prune_before_the_start_resumes() -> None:
             start = manager._lazy_starts["lazy-server"]
             starts.append(start)
+            record = manager._record_task(
+                "lazy-server",
+                McpTaskInfo(task_id="t", status="working"),
+                requestor_context=None,
+                connection=manager._clients["lazy-server"],
+            )
             at_prune.append(
                 (
                     manager.is_server_online("lazy-server"),
                     manager._clients["lazy-server"].process is stdio.process,
                     start.done(),
+                    manager.get_task_record("lazy-server", "t") is record,
                 )
             )
             manager.prune_lazy_configs(set())
@@ -1511,7 +1528,7 @@ class TestAWithdrawnStartLeavesNothingBehind:
             )
             await stdio.drain()
         # The window: connected, and the start had not run again.
-        assert at_prune == [(True, True, False)]
+        assert at_prune == [(True, True, False, True)]
         assert starts[0].cancelled() is also_cancelled
         assert _nothing_left(manager) == _NOTHING
         assert stdio.killed == [stdio.process]
@@ -1600,7 +1617,8 @@ class TestAWithdrawnStartLeavesNothingBehind:
     async def test_a_client_the_start_did_not_register_is_not_torn_down(self) -> None:
         """Identity, not name: a withdrawn start removes the client it
         registered for its own config. One registered under the name for
-        another config is somebody else's connection."""
+        another config is somebody else's connection, and so are the task
+        records under the name."""
         from pmcp.client.manager import ManagedClient
         from pmcp.types import ServerStatus
 
@@ -1628,6 +1646,12 @@ class TestAWithdrawnStartLeavesNothingBehind:
             manager._lazy_configs.pop("lazy-server")
             manager._clients["lazy-server"] = foreign
             manager._servers["lazy-server"] = status
+            record = manager._record_task(
+                "lazy-server",
+                McpTaskInfo(task_id="t", status="working"),
+                requestor_context=None,
+                connection=foreign,
+            )
             manager._lazy_starts["lazy-server"].cancel()
             assert await asyncio.wait_for(waiter, _LOCK_HANG_GUARD_S) is False
             await _until(
@@ -1639,6 +1663,7 @@ class TestAWithdrawnStartLeavesNothingBehind:
         assert manager._servers["lazy-server"] is status
         assert status.status == ServerStatusEnum.ONLINE
         assert killed == []
+        assert manager.get_tracked_tasks("lazy-server") == [record]
 
 
 class TestWithdrawingOneServerLeavesTheOthersStarts:

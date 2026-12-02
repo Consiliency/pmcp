@@ -2123,6 +2123,21 @@ READ_AFTER_AWAIT: dict[str, str] = {
     # Consiliency/pmcp#324's split of disconnect_server and adopt_process
     "client/manager.py:_disconnect_server_locked": "drops the server's records",
     "client/manager.py:_adopt_process_locked": "drops the name's records",
+    # Consiliency/pmcp#491 (PR 515 round 5 I1): a lazy start whose
+    # registration was withdrawn while it connected. Same kind as the
+    # entries above: a drop (`_forget_client`), never a lookup. It cannot
+    # be taken before the await, because what it drops is what the awaited
+    # connect registered.
+    "client/manager.py:_connect_with_lifecycle_lock": (
+        "drops the name's records, and only after `_forget_withdrawn_start` "
+        "found, by identity, that the name's client is the one this start "
+        "registered: so the records under the name are that connection's "
+        "(a registration drops the name's records first, and only the "
+        "name's current connection stores any). Synchronous, with the "
+        "lifecycle lock held since before the connect; no record is read, "
+        "kept or used (tests/test_lazy_start.py: "
+        "TestAWithdrawnStartLeavesNothingBehind)"
+    ),
     # re-reads by key, after checking the connection is still the snapshot's
     "client/manager.py:_cancel_tracked_for_teardown": (
         "each entry's binding is checked first, so the record under the key is "
