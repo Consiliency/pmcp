@@ -1469,6 +1469,78 @@ async def test_work_that_will_not_stop_is_left_behind_and_never_writes_again(
     assert unretrieved == []
 
 
+@pytest.mark.parametrize("phase", ["not-started", "started"])
+async def test_work_that_sends_while_it_unwinds_from_the_cut_writes_nothing(
+    short_waits: float, phase: str
+) -> None:
+    """The request is over at the moment the transport cuts it, not when the
+    wait for its cancelled work ends (PR 515 round 3, G2). Work that sends
+    from inside its cancellation unwind -- an `except CancelledError` that
+    writes a last event, a `finally` that closes its stream -- writes
+    nothing: a request that never started is answered by exactly one 504
+    (not by the response its work began while unwinding), and a started one
+    gets no bytes after the cut."""
+    unwound: list[str] = []
+
+    async def sends_as_it_unwinds(scope: Any, receive: Any, send: Any) -> None:
+        if phase == "started":
+            await send(_START)
+            await send({"type": "http.response.body", "body": b"x", "more_body": True})
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if phase == "not-started":
+                await send(_START)
+            await send(
+                {"type": "http.response.body", "body": b"late", "more_body": False}
+            )
+            unwound.append("sent")
+            raise
+
+    wire = _Wire()
+    app = _app_over(sends_as_it_unwinds, request_timeout=_REQUEST_TIMEOUT_S)
+    await asyncio.wait_for(app(wire.scope, wire.receive, wire.send), _HANG_GUARD_S)
+    assert unwound == ["sent"]
+    bodies = [m.get("body") for m in wire.sent if m["type"] == "http.response.body"]
+    if phase == "started":
+        assert wire.kinds() == ["http.response.start", "http.response.body"], wire.sent
+        assert wire.statuses() == [200]
+        assert bodies == [b"x"]
+    else:
+        assert wire.statuses() == [504], wire.sent
+        assert b"late" not in bodies
+    assert not lifetimes._DETACHED
+
+
+@pytest.mark.parametrize(
+    ("session_header", "may_open"),
+    [(None, True), ("", True), ("session-1", False)],
+    ids=["absent", "empty", "present"],
+)
+async def test_only_a_request_without_a_session_id_may_open_a_session(
+    created: list[lifetimes.RequestLifetime],
+    session_header: str | None,
+    may_open: bool,
+) -> None:
+    """`RequestLifetime.may_open_session` is decided from whether the request
+    carries a session id, and an EMPTY ``mcp-session-id`` header counts as
+    none (PR 515 round 3, G4: the decision is written as a comparison, and
+    this is the semantics it keeps)."""
+
+    async def answered(scope: Any, receive: Any, send: Any) -> None:
+        await send(_START)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    headers = {"content-type": "application/json"}
+    if session_header is not None:
+        headers["mcp-session-id"] = session_header
+    wire = _Wire(headers=headers)
+    app = _app_over(answered, request_timeout=_REQUEST_TIMEOUT_S)
+    await asyncio.wait_for(app(wire.scope, wire.receive, wire.send), _HANG_GUARD_S)
+    assert wire.statuses() == [200], wire.sent
+    assert [lifetime.may_open_session for lifetime in created] == [may_open]
+
+
 @pytest.mark.parametrize("kind", ["resistant", "shielded"])
 @pytest.mark.parametrize("framing", ["json", "sse"])
 async def test_a_modern_handler_that_will_not_stop_does_not_hold_its_request(

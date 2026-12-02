@@ -38,9 +38,10 @@ The transport itself (`serve_within_lifetime`) cuts a request only when that
 did not end it: `HTTP_CUT_GRACE_S` after the deadline, and then the caller
 writes nothing more to a response that had started. A request the transport
 cut, at either wait, is marked, and a handler that would begin for it
-afterwards is refused instead of running with nobody to answer. Work that
-ignores the cut is waited for `HTTP_UNWIND_WAIT_S` and then left behind: the
-request ends, and nothing that work sends later is written.
+afterwards is refused instead of running with nobody to answer. From the cut
+on nothing the request's work sends is written, including what it sends
+while it unwinds from the cancellation. Work that ignores the cut is waited
+for `HTTP_UNWIND_WAIT_S` and then left behind: the request ends without it.
 
 The whole bound on one request is therefore, in order: ``request_timeout``
 for the body; then the cap, `HTTP_CAP_MARGIN_S`, `HTTP_CUT_GRACE_S` and
@@ -351,7 +352,7 @@ async def serve_within_lifetime(
     then the lifetime's deadline plus `HTTP_CUT_GRACE_S`. Returns normally
     only when the work finished inside them.
 
-    Expiry marks the request cut, cancels the work and waits
+    Expiry marks the request cut and closed, cancels the work and waits
     `HTTP_UNWIND_WAIT_S` for it to unwind. Which wait expired is decided
     once, there, and logged once: here for a started request, by the caller
     for `RequestNeverStarted`. Whether or not the work unwound, and however
@@ -361,8 +362,10 @@ async def serve_within_lifetime(
     (Consiliency/pmcp#324); `asyncio.wait` never raises the work's own
     outcome, so a `CancelledError` out of it is only ever the caller's.
 
-    On every exit ``lifetime.closed`` is set, and the caller's writer checks
-    it: nothing is written for a request that is over.
+    ``lifetime.closed`` is set at the cut -- before the wait for the work to
+    unwind, so nothing it sends while unwinding is written -- and on every
+    other exit. The caller's writer checks it: nothing is written for a
+    request that is over.
     """
 
     async def run() -> None:
@@ -385,7 +388,11 @@ async def serve_within_lifetime(
                 return task.result()
             # Cut first: a handler that begins from here on is refused, and
             # one that is running can tell this cancellation is its own.
+            # Closed at the same moment, before the wait below: what the
+            # work sends while it unwinds from the cancellation is not
+            # written either.
             lifetime.cut = True
+            lifetime.closed = True
             expired: asyncio.TimeoutError
             if lifetime.started.done():
                 # The handler deadline did not end it; the transport does.
@@ -402,6 +409,7 @@ async def serve_within_lifetime(
             await asyncio.wait({task}, timeout=HTTP_UNWIND_WAIT_S)
         except asyncio.CancelledError:
             lifetime.cut = True
+            lifetime.closed = True
             if not task.done():
                 task.cancel()
             _leave_behind(task)
