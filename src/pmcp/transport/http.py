@@ -943,8 +943,11 @@ def create_http_app(
                 http_request_cap_s(request_timeout),
                 request_id,
                 # Without a session id the SDK may start a session's server
-                # task inside this request (see `RequestLifetime`).
-                may_open_session=not request.headers.get("mcp-session-id"),
+                # task inside this request (see `RequestLifetime`). An empty
+                # header counts as none, as it always has. Written as a
+                # comparison: only the decision leaves the request, never
+                # the header's value.
+                may_open_session=request.headers.get("mcp-session-id", "") == "",
             )
 
         async def tracking_send(message: MutableMapping[str, Any]) -> None:
