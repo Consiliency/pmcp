@@ -159,7 +159,7 @@ D1 owns `specs/mcp-downstream-adapter.md` and, as scheduled by OQ1, `specs/mcp-s
 Adapter code, release dispatch or any deferred capability implementation.
 
 **Key files**
-- `specs/mcp-downstream-adapter.md`, `specs/mcp-skills.md`, `specs/mcp-continuations.md`, `specs/mcp-tasks.md` (new, conditional as above)
+- `specs/mcp-downstream-adapter.md`, `specs/mcp-skills.md`, `specs/mcp-continuations.md`, `specs/mcp-tasks.md` (new)
 
 **Depends on**
 - REPAIR
@@ -169,12 +169,12 @@ Adapter code, release dispatch or any deferred capability implementation.
 - IF-0-DESIGN-1
 
 **Spec closeout policy**
-schema: `spec_delta_closeout.v1`; decision: `canonical_spec_update`; target surfaces: the four D1 contracts above, only where scheduled; evidence paths: `.dev-skills/evidence/v14/DESIGN/`; `redaction_posture: metadata_only`; missing/malformed evidence: non-human `blocker_class=contract_bug`. Approval of this design grants no implementation or release authority.
+schema: `spec_delta_closeout.v1`; decision: `canonical_spec_update`; target surfaces: the four D1 contracts above; evidence paths: `.dev-skills/evidence/v14/DESIGN/`; `redaction_posture: metadata_only`; missing/malformed evidence: non-human `blocker_class=contract_bug`. Approval of this design grants no implementation or release authority.
 
 ### Phase 4 — Modern downstream implementation (MODERN)
 
 **Objective**
-Build C11 after OQ1a and REPAIR/PROVE/DESIGN freeze; qualify the OQ11 HTTP endpoint.
+Build C11 (scheduled by OQ1a, 2026-12-01) after REPAIR/PROVE/DESIGN freeze; qualify the OQ11 HTTP endpoint.
 
 **Exit criteria**
 - [ ] EC-MODERN-1 — Discovery, full metadata, header validation/mirroring and bounded offline schemas honor dialect/default 2020-12; malformed peers fail safely.
@@ -206,7 +206,7 @@ schema: `spec_delta_closeout.v1`; decision: `canonical_spec_update`; target: `sp
 ### Phase 5 — Qualified Skills delivery (SKILLS)
 
 **Objective**
-Deliver C19. After OQ1b, S0 starts with R8, P2 and a ratified Skills contract, without downstream MODERN. S1/S2 require OQ1c, MODERN and S0; relay exposure also requires S2 policy. OQ1b alone delivers S0 and leaves SKILLS open on EC-SKILLS-2…4.
+Deliver C19. Under OQ1b (approved 2026-12-01), S0 starts with R8, P2 and a ratified Skills contract, without downstream MODERN. S1/S2 (OQ1c, approved 2026-12-01) require MODERN and S0; relay exposure also requires S2 policy. Completing S0 alone leaves SKILLS open on EC-SKILLS-2…4.
 
 **Exit criteria**
 - [ ] EC-SKILLS-1 — S0 host control qualifies upstream declarations/handlers, discovery, approval modes and actual gateway-tool invocation. Its enabling setting is independent of S2. Version alone proves nothing; headless/Agent SDK availability remains unqualified. Applicable EC-SKILLS-2/3 integrity controls gate S0 exposure too.
@@ -240,11 +240,11 @@ schema: `spec_delta_closeout.v1`; decision: `canonical_spec_update`; target: `sp
 ### Phase 6 — Bound interaction continuations (ELICIT)
 
 **Objective**
-Deliver C14 (INTERACT alias in research). Start after OQ1c, MODERN, R3/C5 and OQ4 interaction UX selection; qualify one form round first.
+Deliver C14 (INTERACT alias in research; scheduled by OQ1c, 2026-12-01). Start after MODERN, R3/C5 and OQ4 interaction UX selection; qualify one form round first.
 
 **Exit criteria**
 - [ ] EC-ELICIT-1 — One qualified [non-credential form](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation) roundtrip identifies verified downstream origin in gateway-authored, non-spoofable text, supports review/edit, decline/cancel and preserves legacy calls. Per-origin operator opt-in is required. Refuse password/API-key/token/payment-credential collection and URL workflows; fixture credential requests and origin spoofing without claiming semantic detection of disguised requests. Answers never enter model text, audit or logs.
-- [ ] EC-ELICIT-2 — Gateway handles are independent CSPRNG values of at least 128 bits, single-use, never downstream IDs or state; downstream state is a bearer secret kept out of upstream output, audit and logs; without a verified principal ELICIT stays off except for explicitly single-owner local stdio, where a record binds to that gateway process’s local owner and dies with it. These rules hold whether or not TASKS is scheduled; EC-TASKS-3 states the same for task handles. Keep downstream state byte-identical in principal/origin/method/arguments-bound records with finite count/byte limits, expiry and cleanup. New request IDs, single-use handles and current authorization distinguish an authorized [MRTR continuation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) from uncertain mutation replay. Declare downstream form support only if that upstream request declares it; return actual upstream `InputRequiredResult`, never JSON-text wrapping. The upstream `InputRequiredResult` always carries the gateway handle as its `requestState`, never downstream state. The record keeps whether downstream sent `requestState`; the downstream retry omits it when none was sent, distinct from empty. Negative controls: another principal’s handle, a reused handle and an expired handle are refused. First slice refuses a second round, non-form/undeclared sampling/roots requests, and input requests outside tools/call, resources/read or prompts/get.
+- [ ] EC-ELICIT-2 — Gateway handles are independent CSPRNG values of at least 128 bits, single-use, never downstream IDs or state; downstream state is a bearer secret kept out of upstream output, audit and logs; without a verified principal ELICIT stays off except for explicitly single-owner local stdio, where a record binds to that gateway process’s local owner and dies with it. These rules hold independently of TASKS; EC-TASKS-3 states the same for task handles. Keep downstream state byte-identical in principal/origin/method/arguments-bound records with finite count/byte limits, expiry and cleanup. New request IDs, single-use handles and current authorization distinguish an authorized [MRTR continuation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) from uncertain mutation replay. Declare downstream form support only if that upstream request declares it; return actual upstream `InputRequiredResult`, never JSON-text wrapping. The upstream `InputRequiredResult` always carries the gateway handle as its `requestState`, never downstream state. The record keeps whether downstream sent `requestState`; the downstream retry omits it when none was sent, distinct from empty. Negative controls: another principal’s handle, a reused handle and an expired handle are refused. First slice refuses a second round, non-form/undeclared sampling/roots requests, and input requests outside tools/call, resources/read or prompts/get.
 - [ ] EC-ELICIT-3 — Decline/cancel and interrupted exchanges have no duplicate effects or mutation replay; cancellation cleanup is evidenced.
 
 **Scope notes**
@@ -271,7 +271,7 @@ schema: `spec_delta_closeout.v1`; decision: `canonical_spec_update`; target: `sp
 ### Phase 7 — Durable modern Tasks (TASKS)
 
 **Objective**
-Deliver C15 after OQ1c, MODERN, R3/C5 and OQ5 consumer/retention policy. Noninteractive T1 has no ELICIT dependency. Interactive tasks require its gate.
+Deliver C15 (scheduled by OQ1c, 2026-12-01) after MODERN, R3/C5 and OQ5 consumer/retention policy. Noninteractive T1 has no ELICIT dependency. Interactive tasks require its gate.
 
 **Exit criteria**
 - [ ] EC-TASKS-1 — T1 brokers noninteractive jobs with per-request opt-in; `resultType:"task"` creation is valid only for tools/call. Modern get/update/cancel use `ttlMs`/`pollIntervalMs`, terminal result/error on get, and input responses on update; no modern list/result or legacy `params.task`. HTTP `Mcp-Name` equals taskId. Completed `isError:true` stays a tool result; failed carries a JSON-RPC error. Cancel sends only taskId, never force or notifications/cancelled. Apply C7/Files guards and redaction to result/error/statusMessage. Bound polling even for null TTL; input_required ends T1 typed with one downstream cancel. Before any cancellable await after creation, bind record/handle to verified principal, immutable definition/origin and operation, never caller requestor_context. Reauthorize get/update/cancel/delivery; prove cross-user/origin refusal, rotation, scope changes and invisibility through legacy list/get. Return a gateway handle promptly; do not hold the original HTTP call open beyond R1’s ceiling. The owner polls, cancels and collects only by that handle, through a handle-keyed route that reauthorizes principal, origin and operation (the detailed plan names the tools that carry it). Broker records never appear in, and are never addressable through, the legacy `server_name`/downstream-task-ID list, get, result or cancel paths, for any caller including the owner. Cancellation in the creation window retains downstream cleanup custody.
@@ -304,7 +304,7 @@ schema: `spec_delta_closeout.v1`; decision: `canonical_spec_update`; target: `sp
 Completion DAG: `REPAIR → PROVE → DESIGN → MODERN → SKILLS`; REPAIR also gates DESIGN/MODERN/ELICIT/TASKS, PROVE gates MODERN/SKILLS, DESIGN gates SKILLS; `MODERN → ELICIT` and `MODERN → TASKS`.
 Execution: R1/R2/R7/P1 independent; R1 + R2 → R8; R8 + R7 → R5; R5 → R3 → R4 and R5 → R6; R2 + P1 → P2; R6 → P3 modules; modules + R4 → P3 CLI. Full frozen evidence → D1 ratification. OQ1b: R8 + P2 → early Skills contract → S0. OQ1a: DESIGN → M2 → M1 → M3. OQ1c: MODERN + S0 → S2 → S1 exposure; MODERN → E1 → E2 and MODERN → T1 → T2. ELICIT gates only interactive Tasks.
 
-Shared-file admission serializes actual scheduled owners, never creates optional product prerequisites. Repairs have priority. S0 may take server/env slots after R8/P2 and any active R5 env owner only if it finishes before R3 claims them; otherwise it waits through R4, never delaying repairs. Thereafter preferred order is M2/M1 → S2/S1 → E1/E2 → T1/T2 for overlapping manager, server, types, loader, env, CLI, handlers and doctor edits; skip unstarted optional lanes and append later arrivals after the current owner. `result_guard.py` follows R6 → M1 → E1 → T1 with the same optional-lane rule; each changes only its route-gated result class and declares changed `tests/test_mcp_result_guards.py` oracles, preserving default refusal. Documentation uses one shared slot. Record the selected acyclic order before integration.
+Shared-file admission serializes actual scheduled owners, never creates optional product prerequisites. Repairs have priority. S0 may take server/env slots after R8/P2 and any active R5 env owner only if it finishes before R3 claims them; otherwise it waits through R4, never delaying repairs. Thereafter preferred order is M2/M1 → S2/S1 → E1/E2 → T1/T2 for overlapping manager, server, types, loader, env, CLI, handlers and doctor edits; skip unstarted gated lanes and append later arrivals after the current owner. `result_guard.py` follows R6 → M1 → E1 → T1 with the same gated-lane rule; each changes only its route-gated result class and declares changed `tests/test_mcp_result_guards.py` oracles, preserving default refusal. Documentation uses one shared slot. Record the selected acyclic order before integration.
 
 ## Deferred
 
