@@ -157,6 +157,8 @@ def _described_errors(handler: Any) -> Any:
     from mcp.types import INVALID_PARAMS
     from pydantic import ValidationError
 
+    from pmcp.transport.lifetimes import within_request_lifetime
+
     if inspect.isasyncgenfunction(handler):
         return handler
 
@@ -164,7 +166,10 @@ def _described_errors(handler: Any) -> Any:
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         replacement: Exception | None = None
         try:
-            return await handler(*args, **kwargs)
+            # Over HTTP the handler joins its request's lifetime: it marks
+            # the request started and is cancelled at the request's absolute
+            # cap (Consiliency/pmcp#491). On stdio this is a plain await.
+            return await within_request_lifetime(handler(*args, **kwargs))
         except Exception as error:
             # pmcp's handler's own error: the SDK-side rewrite
             # (`pmcp.sdk_rejections`) passes it unchanged (rev 20).

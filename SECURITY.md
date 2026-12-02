@@ -64,10 +64,34 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - Request floods via per-source-IP sliding-window rate limiting (`--rate-limit`
   / `PMCP_RATE_LIMIT`) on `/mcp`
 - Oversized payloads causing OOM (`Content-Length > 10 MB → 413`)
-- Hanging downstream tools consuming connections indefinitely (60 s request
-  timeout, `--request-timeout` / `PMCP_REQUEST_TIMEOUT`) — applies to every
-  `/mcp` POST **except** `subscriptions/listen`, which is a long-lived stream
-  by design; see "Known limitations" below for what bounds it instead.
+- Hanging downstream tools consuming connections indefinitely. Every `/mcp`
+  POST **except** `subscriptions/listen` is bounded by two timers, and they are
+  different numbers:
+  - The **control timeout** (`--request-timeout` / `PMCP_REQUEST_TIMEOUT`,
+    default 60 s) bounds reading the request body and then, timed from the end
+    of that read, the wait for the request to start being served. A request
+    that has not started by then gets `504`. It does **not** end a request that
+    has started.
+  - The **absolute cap** bounds a request that has started: the larger of
+    `PMCP_REQUEST_CEILING_MS` (default 600 s) and the control timeout, timed
+    from the end of the body read. 5 s after the cap the request's handler is
+    cancelled and the request is answered with a JSON-RPC error; 5 s after
+    that the gateway closes the connection if the request is still open; and
+    it waits at most 5 s more for work that ignores its cancellation before
+    it stops waiting for it.
+
+  With the defaults one request therefore holds its connection for at most
+  60 s of body read plus 600 + 5 + 5 + 5 = 615 s, where it used to be 60 s
+  plus 60 s. Two cases are held for that longer time and used to end at 60 s:
+  a request whose answer never reaches it (for example a handshake-era request
+  whose JSON-RPC id a later request on the same session reuses while it is in
+  flight) and a client that stops reading its response. A handshake-era
+  request answered over SSE counts as started at once, because its response
+  headers are sent before it is dispatched, so the control timeout never ends
+  one. An operator who needs a tight bound on how long a request can hold a
+  connection lowers `PMCP_REQUEST_CEILING_MS`; the cap is never lower than
+  `--request-timeout`. `subscriptions/listen` is a long-lived stream by
+  design; see "Known limitations" below for what bounds it instead.
 - Unbounded long-lived streams on `/mcp` (`PMCP_MAX_LISTEN_STREAMS`, default
   64, bounds concurrent `subscriptions/listen` subscriptions; retired GET's
   pre-session keep-alive concurrency cap is this guard's one-for-one
@@ -249,11 +273,14 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   operations, `server/discover`, and `subscriptions/listen` remain out of
   scope until PMCP explicitly claims them.
 - **`subscriptions/listen` has no absolute-lifetime cap, deliberately**: it is
-  exempt from the `request_timeout` wrapper that bounds every other `/mcp`
-  POST, because that wrapper silently truncated every subscription stream at
-  `request_timeout` seconds (60s by default) with no graceful close frame —
-  the defect this exemption fixes, not a property worth preserving for a
-  connection that is long-lived by design. What bounds exposure instead:
+  exempt from both timers that bound every other `/mcp` POST once its body is
+  read (the control timeout and the absolute cap described under "Hanging
+  downstream tools" above; its body read is still bounded by
+  `--request-timeout`). When one `request_timeout` wrapper covered every POST
+  it silently truncated every subscription stream at `request_timeout` seconds
+  (60s by default) with no graceful close frame — the defect this exemption
+  fixes, not a property worth preserving for a connection that is long-lived
+  by design. What bounds exposure instead:
   `PMCP_MAX_LISTEN_STREAMS` caps concurrent subscriptions (default 64, same
   as the retired pre-session keep-alive's concurrency cap), the SDK's own
   per-stream event-backlog cap bounds a single subscription's memory, and

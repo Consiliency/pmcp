@@ -350,6 +350,12 @@ def _nonempty(secrets: SpawnSecrets | None) -> SpawnSecrets | None:
     return secrets if secrets is not None and secrets.overlay else None
 
 
+def _live(task: asyncio.Task[None] | None) -> asyncio.Task[None] | None:
+    """``task`` while it is still running, else ``None``: a registered start
+    that is over is not a start in flight, and is never joined."""
+    return task if task is not None and not task.done() else None
+
+
 def _handshake_error(exc: BaseException) -> str:
     """`last_error` for a failed handshake. A cancellation renders as an
     empty string through `describe_exception`, so name it."""
@@ -950,26 +956,36 @@ def _stdio_read_limit() -> int:
 # never-completing call cannot hang forever. Override via PMCP_REQUEST_CEILING_MS.
 DEFAULT_REQUEST_CEILING_MS = 600000  # 10 minutes
 
+# The unusable PMCP_REQUEST_CEILING_MS value last warned about. The setting is
+# read for every downstream call and every HTTP request, so the warning is
+# given when a value is first seen, not each time it is read.
+_ceiling_warned_for: str | None = None
+
 
 def _request_ceiling_ms() -> int:
+    global _ceiling_warned_for
     raw = os.environ.get("PMCP_REQUEST_CEILING_MS")
     if not raw:
         return DEFAULT_REQUEST_CEILING_MS
     try:
         value = int(raw)
     except ValueError:
-        logger.warning(
-            "PMCP_REQUEST_CEILING_MS=%r is not an integer; using default %d",
-            raw,
-            DEFAULT_REQUEST_CEILING_MS,
-        )
+        if raw != _ceiling_warned_for:
+            _ceiling_warned_for = raw
+            logger.warning(
+                "PMCP_REQUEST_CEILING_MS=%r is not an integer; using default %d",
+                raw,
+                DEFAULT_REQUEST_CEILING_MS,
+            )
         return DEFAULT_REQUEST_CEILING_MS
     if value <= 0:
-        logger.warning(
-            "PMCP_REQUEST_CEILING_MS=%d must be positive; using default %d",
-            value,
-            DEFAULT_REQUEST_CEILING_MS,
-        )
+        if raw != _ceiling_warned_for:
+            _ceiling_warned_for = raw
+            logger.warning(
+                "PMCP_REQUEST_CEILING_MS=%d must be positive; using default %d",
+                value,
+                DEFAULT_REQUEST_CEILING_MS,
+            )
         return DEFAULT_REQUEST_CEILING_MS
     return value
 
@@ -1686,7 +1702,15 @@ class ClientManager:
         # Set once by `abandon_all_now()` and never cleared: see
         # `_connect_server`.
         self._abandoned = False
+        # The one start in flight per server, in two registries that are
+        # never mixed (Consiliency/pmcp#491, PR 515 round 3 G1):
+        # `_connect_tasks` holds connects that need no lock -- whoever
+        # created one holds the lifecycle lock and awaits it, and so may any
+        # other lock holder. `_lazy_starts` holds the starts
+        # `ensure_connected` shares; each takes the lifecycle lock itself,
+        # so only a caller that does NOT hold the lock may wait for one.
         self._connect_tasks: dict[str, asyncio.Task[None]] = {}
+        self._lazy_starts: dict[str, asyncio.Task[None]] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._background_task_servers: dict[asyncio.Task[Any], str | None] = {}
         self._reconnect_tasks: dict[str, asyncio.Task[None]] = {}
@@ -2152,30 +2176,79 @@ class ClientManager:
         if status is not None and status.status == ServerStatusEnum.ONLINE:
             return
 
-        task = self._connect_tasks.get(name)
-        if task is None:
-            # ``secrets`` only when a resolution exists: the one-argument
-            # call is unchanged for every config without references.
-            if retry:
-                task = asyncio.create_task(
-                    self._connect_with_retry(config)
-                    if secrets is None
-                    else self._connect_with_retry(config, secrets)
-                )
-            else:
-                task = asyncio.create_task(
-                    self._connect_server(config)
-                    if secrets is None
-                    else self._connect_server(config, secrets)
-                )
-            task = self._track_background_task(task, name)
-            self._connect_tasks[name] = task
+        # Only `_connect_tasks`: every caller holds the lifecycle lock, and
+        # a lazy start (`_lazy_starts`) is waiting for that lock. It finds
+        # the server online when its turn comes.
+        task = _live(self._connect_tasks.get(name))
+        if task is not None:
+            # Joined a start another caller created: wait for it without
+            # owning it (see `_register_start`).
+            await asyncio.wait({task})
+            if task.cancelled():
+                raise ConnectionError(f"The connection attempt to {name} was cancelled")
+            return task.result()
 
-        try:
-            await task
-        finally:
-            if self._connect_tasks.get(name) is task:
-                self._connect_tasks.pop(name, None)
+        # ``secrets`` only when a resolution exists: the one-argument
+        # call is unchanged for every config without references.
+        if retry:
+            task = asyncio.create_task(
+                self._connect_with_retry(config)
+                if secrets is None
+                else self._connect_with_retry(config, secrets)
+            )
+        else:
+            task = asyncio.create_task(
+                self._connect_server(config)
+                if secrets is None
+                else self._connect_server(config, secrets)
+            )
+        task = self._register_start(
+            self._connect_tasks, name, self._track_background_task(task, name)
+        )
+        # The caller that created the start owns it: cancelling this caller
+        # (a cancelled refresh or reconnect, a disconnect) cancels the start.
+        await task
+
+    def _register_start(
+        self,
+        registry: dict[str, asyncio.Task[None]],
+        name: str,
+        task: asyncio.Task[None],
+    ) -> asyncio.Task[None]:
+        """Publish ``task`` in ``registry`` (`_connect_tasks` or
+        `_lazy_starts`) as the one start in flight for ``name``.
+
+        The task drops its own entry, when it is done and only if it is
+        still the registered one. No waiter does: a waiter can be cancelled
+        (at every await, inside a cancelled scope) while the start lives on,
+        and would either strand a finished task here, so that every later
+        caller meets it, or drop a live one, so that a second start begins
+        beside it. The outcome is retrieved here too, for a start whose
+        every waiter has gone.
+
+        A done-callback runs one loop pass after the task ended, and the
+        caller the task woke by releasing the lifecycle lock runs first. So
+        nobody joins an entry whose task is done (`_live`), and a lazy start
+        also drops its own entry before it releases the lock
+        (`_connect_with_lifecycle_lock`); the callback is the fallback for a
+        start that ended any other way.
+
+        Whoever waits for a start it did not create waits with
+        ``asyncio.wait``, which neither cancels the start when the waiter is
+        cancelled nor raises the start's outcome: a ``CancelledError`` out of
+        it is only ever the waiter's own, and ``task.cancelled()`` afterwards
+        means the start itself was cancelled.
+        """
+        registry[name] = task
+
+        def forget(done: asyncio.Task[None]) -> None:
+            if registry.get(name) is done:
+                registry.pop(name, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(forget)
+        return task
 
     def _watch_server_group(self, name: str, managed: ManagedClient) -> None:
         """Forget a stdio server's group -- spawned or adopted -- the moment
@@ -2248,6 +2321,7 @@ class ClientManager:
                 or self._background_task_servers.get(task) == server_name
                 or task is self._reconnect_tasks.get(server_name)
                 or task is self._connect_tasks.get(server_name)
+                or task is self._lazy_starts.get(server_name)
             )
         ]
 
@@ -2291,14 +2365,44 @@ class ClientManager:
         missing-auth can no longer be lazily started via ``ensure_connected()``.
         Also clears its lingering ``LAZY`` status entry. Connected servers are
         untouched (they are reconciled by the refresh diff, not here).
+
+        Only a name that IS registered for lazy start is withdrawn
+        (`drop_lazy_config`). A lazy start whose server is no longer a lazy
+        name -- another caller connected it meanwhile -- is not this call's
+        to cancel, whatever ``keep_names`` says (Consiliency/pmcp#491, PR 515
+        round 5 I2).
         """
         for name in list(self._lazy_configs):
-            if name in keep_names:
-                continue
-            self._lazy_configs.pop(name, None)
-            status = self._servers.get(name)
-            if status is not None and status.status == ServerStatusEnum.LAZY:
-                self._servers.pop(name, None)
+            if name not in keep_names:
+                self.drop_lazy_config(name)
+
+    def drop_lazy_config(self, name: str) -> None:
+        """Withdraw ONE server's lazy registration, and its lingering
+        ``LAZY`` status entry: it can no longer be started on demand. A name
+        that is not registered for lazy start is left alone.
+
+        The lazy start in flight for it must not bring up the server that
+        was just withdrawn (Consiliency/pmcp#491, PR 515 round 4 H1). This
+        is synchronous and its callers do not hold the lifecycle lock, so
+        that start is in one of three states:
+
+        * queued for the lock, or connecting: it is cancelled, without
+          waiting. One that was connecting clears what its connect left
+          (`_connect_with_lifecycle_lock`);
+        * its server is already ONLINE: it is not cancelled (round 5 I2).
+          If it is the start that connected the server and has not run
+          again yet, it finds the registration gone when it does, and tears
+          down the server it just started. If another caller connected the
+          server, the start ends as a success once it has the lock, and the
+          server is that caller's.
+        """
+        if self._lazy_configs.pop(name, None) is None:
+            return
+        if not self.is_server_online(name):
+            _cancel_without_waiting(self._lazy_starts.pop(name, None))
+        status = self._servers.get(name)
+        if status is not None and status.status == ServerStatusEnum.LAZY:
+            self._servers.pop(name, None)
 
     async def ensure_connected(self, server_name: str) -> bool:
         """Ensure a server is connected, triggering lazy-start if needed.
@@ -2320,7 +2424,7 @@ class ClientManager:
             if (
                 candidate is not None
                 and not self.is_server_online(server_name)
-                and server_name not in self._connect_tasks
+                and _live(self._lazy_starts.get(server_name)) is None
             ):
                 try:
                     secrets = await self.prepare_spawn(candidate)
@@ -2337,7 +2441,9 @@ class ClientManager:
                     return False
 
                 config = self._lazy_configs[server_name]
-                task = self._connect_tasks.get(server_name)
+                # A finished start is not one to join: it failed, and its
+                # done-callback has not run yet.
+                task = _live(self._lazy_starts.get(server_name))
                 if task is None and (
                     secrets is None
                     or config is not candidate
@@ -2349,44 +2455,175 @@ class ClientManager:
                     return False
                 logger.info(f"Lazy-starting server: {server_name}")
                 if task is None:
-                    task = self._track_background_task(
-                        asyncio.create_task(
-                            self._connect_with_lifecycle_lock(
-                                config, _nonempty(secrets)
-                            )
-                        ),
+                    task = self._register_start(
+                        self._lazy_starts,
                         server_name,
+                        self._track_background_task(
+                            asyncio.create_task(
+                                self._connect_with_lifecycle_lock(config, secrets)
+                            ),
+                            server_name,
+                        ),
                     )
-                    self._connect_tasks[server_name] = task
                 break
         else:  # pragma: no cover - the second attempt always returns or breaks
             return False
 
-        try:
-            await task
-            async with self._lifecycle_lock:
-                self._lazy_configs.pop(server_name, None)
-            return True
-        except Exception as e:
-            logger.error(f"Failed to lazy-start {server_name}: {describe_exception(e)}")
-            async with self._lifecycle_lock:
-                if server_name in self._servers:
-                    self._servers[server_name].status = ServerStatusEnum.ERROR
-                    self._servers[server_name].last_error = describe_exception(e)
+        # The start is shared by every caller waiting for this server, so no
+        # caller owns it (Consiliency/pmcp#491): one that is cancelled -- at
+        # its HTTP request's cap, by its client -- leaves it running for the
+        # others. When every caller has gone the start still finishes; it is
+        # bounded by its own startup timeout and retries, stays a background
+        # task of its server (a disconnect or shutdown cancels it), records
+        # its own outcome and drops its own entry (`_register_start`).
+        #
+        # Waited for with the lifecycle lock released: the start takes that
+        # lock itself (`_connect_with_lifecycle_lock`).
+        await asyncio.wait({task})
+        if task.cancelled():
+            # The start itself was cancelled: its server was disconnected, or
+            # the manager is shutting down. To this caller that is a start
+            # that did not connect, never a `CancelledError` of its own.
+            logger.info(f"Lazy start of {server_name} was cancelled")
             return False
-        finally:
-            async with self._lifecycle_lock:
-                if self._connect_tasks.get(server_name) is task:
-                    self._connect_tasks.pop(server_name, None)
+        # The start recorded its own outcome, under the lock. Nothing is
+        # written here: by now another caller may have connected the server,
+        # and a second ERROR would overwrite its ONLINE.
+        failure = task.exception()
+        if failure is not None:
+            logger.error(
+                f"Failed to lazy-start {server_name}: {describe_exception(failure)}"
+            )
+            return False
+        return True
 
     async def _connect_with_lifecycle_lock(
         self, config: ResolvedServerConfig, secrets: SpawnSecrets | None = None
     ) -> None:
+        """A lazy start, as the task `ensure_connected` shares
+        (`_lazy_starts`). It records its own outcome under the lock, and
+        nobody else does: every waiter may have been cancelled by the time
+        it ends.
+
+        It waits for the lifecycle lock like any other caller, so another
+        one can be served first (Consiliency/pmcp#491, PR 515 round 3 G1):
+
+        * one that connected the server: this start succeeds without
+          connecting again;
+        * one that published a different config for the name: this start
+          spawns nothing, and fails with the typed, retryable
+          ``config_changed`` (the rule of #499 r1 G1);
+        * one that withdrew the server's lazy registration (it was removed,
+          pruned or denied by policy): the same typed failure, and nothing
+          is spawned (round 4 H1). The callers that withdraw one cancel this
+          start themselves -- `disconnect_server`, `drop_lazy_config`,
+          `refresh` -- so this check is the start's own backstop;
+        * otherwise it connects, through `_connect_singleflight`, so that it
+          joins a connect still in flight rather than starting a second.
+
+        The registration can also be withdrawn WHILE this start connects:
+        `drop_lazy_config` is synchronous and takes no lock (round 5 I1).
+        However the connect then ends -- cancelled before its child was
+        registered or during the handshake, failed, or finished with the
+        server ONLINE and this start not yet run again -- nothing of the
+        withdrawn server is left: see `_forget_withdrawn_start`.
+
+        Its own entry is dropped before the lock is released, so the caller
+        that release wakes never meets a finished start.
+        """
+        name = config.name
         async with self._lifecycle_lock:
-            if secrets is None:
-                await self._connect_with_retry(config)
-            else:
-                await self._connect_with_retry(config, secrets)
+            try:
+                if self.is_server_online(name):
+                    self._lazy_configs.pop(name, None)
+                    return
+                if name not in self._lazy_configs:
+                    # Whoever withdrew the registration owns the server's
+                    # status (it may be gone): nothing is recorded here.
+                    raise CredentialUnavailableError(CONFIG_CHANGED)
+                if self._superseded(config) or (
+                    secrets is not None and self._stale(config, secrets)
+                ):
+                    self._record_unavailable(name, CONFIG_CHANGED)
+                    raise CredentialUnavailableError(CONFIG_CHANGED)
+                # What the name had before this start connected: anything
+                # else found afterwards is this start's own.
+                before = (self._clients.get(name), self._servers.get(name))
+                try:
+                    await self._connect_singleflight(config, secrets=_nonempty(secrets))
+                    if name not in self._lazy_configs:
+                        # Withdrawn after the connect finished and before
+                        # this start ran again: the handler below takes the
+                        # server down, and the waiter is told it did not
+                        # start.
+                        raise CredentialUnavailableError(CONFIG_CHANGED)
+                except BaseException as e:
+                    # Synchronous, with the lock still held: the cancelled
+                    # path runs it too (Consiliency/pmcp#324).
+                    if name not in self._lazy_configs:
+                        if self._forget_withdrawn_start(config, *before):
+                            self._forget_client(name)
+                    elif isinstance(e, Exception):
+                        status = self._servers.get(name)
+                        if status is not None:
+                            status.status = ServerStatusEnum.ERROR
+                            status.last_error = describe_exception(e)
+                    raise
+                self._lazy_configs.pop(name, None)
+            finally:
+                if self._lazy_starts.get(name) is asyncio.current_task():
+                    self._lazy_starts.pop(name, None)
+
+    def _forget_withdrawn_start(
+        self,
+        config: ResolvedServerConfig,
+        client_before: ManagedClient | None,
+        status_before: ServerStatus | None,
+    ) -> bool:
+        """A lazy start ended -- cancelled, failed, or connected -- and its
+        server's lazy registration was withdrawn while it connected
+        (Consiliency/pmcp#491, PR 515 round 5 I1). Abandon what that connect
+        left, synchronously, with the lifecycle lock held; ``True`` when the
+        caller must still forget the client (`_forget_client`: the client,
+        its status entry and its indexes).
+
+        By identity, never by name, so nothing that is not this start's is
+        touched. Every path that registers a client holds the lifecycle
+        lock, which this start has held since ``client_before`` and
+        ``status_before`` were read; the checks do not rely on that alone:
+
+        * a client is this start's only if it was registered since, for
+          this start's own config. It is abandoned as a cancelled teardown
+          abandons one (its provider check and its reader cancelled, its
+          process tree killed or its transport owner abandoned). The lazy
+          registration is NOT restored, as a disconnect would;
+        * with no client, the status entry is this start's only if its
+          connect replaced the one that was there (CONNECTING, or the ERROR
+          of a cancelled or failed handshake).
+
+        The name is not registered for lazy start, so a registration made
+        after the withdrawal never reaches here.
+        """
+        name = config.name
+        managed = self._clients.get(name)
+        if managed is None:
+            status = self._servers.get(name)
+            if status is not None and status is not status_before:
+                self._servers.pop(name, None)
+            return False
+        if managed is client_before or managed.config is not config:
+            return False
+        self._abandon_client_io(name, managed)
+        # Whatever else runs for the name: its provider check, a reconcile
+        # its first notification started. (This start is the running task,
+        # which the sweep never cancels.)
+        self._cancel_background_tasks_now(server_name=name)
+        self._reconcile_tasks.pop(name, None)
+        self._reconcile_reruns.discard(name)
+        self._catalog_suppressed.pop(name, None)
+        self._revision_id = _generate_revision_id()
+        self._last_refresh_ts = time.time()
+        return True
 
     async def connect_server(
         self,
@@ -2490,8 +2727,8 @@ class ClientManager:
             # Outside the `if`: a connect for this server may be in flight
             # with no client registered yet (e.g. in its retry backoff,
             # holding the lock). Cancel it either way, or its next attempt
-            # spawns after this disconnect. (Its `_connect_singleflight`
-            # drops the `_connect_tasks` entry as the cancel unwinds.)
+            # spawns after this disconnect. (The start drops its own
+            # registry entry when it ends: `_register_start`.)
             self._cancel_auth_check(name)
             self._cancel_background_tasks_now(server_name=name)
             raise
@@ -2512,17 +2749,31 @@ class ClientManager:
         if managed is not None and managed.pending_requests:
             cancelled += self.cancel_pending_requests(name)
         if not managed:
-            status = self._servers.get(name)
-            if status is not None:
-                status.status = (
-                    ServerStatusEnum.LAZY
-                    if name in self._lazy_configs
-                    else ServerStatusEnum.OFFLINE
-                )
-                status.tool_count = 0
-                status.resource_count = 0
-                status.prompt_count = 0
-                status.pending_request_count = 0
+            # Nothing is connected, but a start may be in flight for the
+            # name: a lazy start or a reconnect queued for the lock this
+            # caller holds, which would spawn the server once the lock is
+            # released (Consiliency/pmcp#491, PR 515 round 4 H1). Cancel and
+            # wait them out first. One parked on `Lock.acquire` ends at the
+            # cancel, without the lock. The lazy config stays, so a later,
+            # deliberate request starts the server.
+            try:
+                await self._cancel_background_tasks(server_name=name)
+            finally:
+                # Synchronous, so a cancelled caller runs it too
+                # (Consiliency/pmcp#324): every start was already cancelled
+                # before the wait began.
+                self._forget_starts(name)
+                status = self._servers.get(name)
+                if status is not None:
+                    status.status = (
+                        ServerStatusEnum.LAZY
+                        if name in self._lazy_configs
+                        else ServerStatusEnum.OFFLINE
+                    )
+                    status.tool_count = 0
+                    status.resource_count = 0
+                    status.prompt_count = 0
+                    status.pending_request_count = 0
             return (True, cancelled, None)
 
         config = managed.config
@@ -2580,11 +2831,17 @@ class ClientManager:
             return described
         return None
 
+    def _forget_starts(self, name: str) -> None:
+        """Drop ``name`` from the start registries, once its starts have
+        been cancelled."""
+        self._connect_tasks.pop(name, None)
+        self._lazy_starts.pop(name, None)
+        self._reconnect_tasks.pop(name, None)
+
     def _forget_disconnected(self, name: str, config: Any) -> None:
         """`disconnect_server`'s registry bookkeeping. Synchronous, so the
         cancelled path runs it too (Consiliency/pmcp#324)."""
-        self._connect_tasks.pop(name, None)
-        self._reconnect_tasks.pop(name, None)
+        self._forget_starts(name)
         # A reconcile cancelled before it ever started never runs its own
         # `finally`, so clear its bookkeeping here too. The catalog removal
         # below supersedes whatever it would have published.
@@ -3960,6 +4217,7 @@ class ClientManager:
         self._cancel_background_tasks_now()
         self._clients.clear()
         self._connect_tasks.clear()
+        self._lazy_starts.clear()
         self._reconnect_tasks.clear()
         self._reconcile_tasks.clear()
         self._auth_check_tasks.clear()
@@ -5211,6 +5469,7 @@ class ClientManager:
             # the lifecycle lock, which this method's callers hold throughout
             # (Consiliency/pmcp#324, rounds 5-6). So `clients` is all of them.
             self._connect_tasks.clear()
+            self._lazy_starts.clear()
             self._reconnect_tasks.clear()
             self._reconcile_tasks.clear()
             self._reconcile_reruns.clear()
@@ -5351,8 +5610,34 @@ class ClientManager:
         """
         keep = {name for name in held if self.is_server_online(name)}
         if keep:
-            for name in [n for n in list(self._clients) if n not in keep]:
-                await self._disconnect_server_locked(name, 0)
+            # Every other server with a client, and every other one with
+            # only a start in flight -- a lazy start or a reconnect queued
+            # for this lock (Consiliency/pmcp#491, PR 515 round 4 H1):
+            # `_disconnect_all_unlocked` below cancels those too.
+            starting = [
+                name
+                for registry in (self._lazy_starts, self._reconnect_tasks)
+                for name, task in registry.items()
+                if _live(task) is not None
+            ]
+            torn_down = dict.fromkeys([*self._clients, *starting])
+            try:
+                for name in [n for n in torn_down if n not in keep]:
+                    await self._disconnect_server_locked(name, 0)
+            finally:
+                # What `_disconnect_all_unlocked` clears, for every server
+                # but the kept ones (round 5 I3): each teardown above
+                # registers its server for lazy start again, and a server
+                # that was only registered was not touched at all. Left in
+                # place, a server this refresh dropped was respawned by the
+                # next request for it, and one it reconnects below ended
+                # ONLINE and still lazy. A kept server is running, so it is
+                # not a lazy server either. Synchronous, so a cancelled
+                # caller runs it too (Consiliency/pmcp#324).
+                self._lazy_configs.clear()
+                for name in [n for n in self._servers if n not in keep]:
+                    if name not in self._clients:
+                        self._servers.pop(name, None)
         else:
             await self._disconnect_all_unlocked()
         for name in self._credential_states.names():

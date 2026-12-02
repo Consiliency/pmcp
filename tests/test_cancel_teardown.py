@@ -2246,6 +2246,30 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "re-raise",
     ),
     ("client/manager.py", "ClientManager._send_request", "reraises"): (1, "re-raise"),
+    (
+        "client/manager.py",
+        "ClientManager._connect_with_lifecycle_lock",
+        "reraises",
+    ): (
+        1,
+        "a lazy start whose connect ended any way at all (cancelled "
+        "included): if its server's lazy registration was withdrawn "
+        "meanwhile it abandons what the connect left, synchronously, then "
+        "re-raises (Consiliency/pmcp#491, PR 515 round 5 I1)",
+    ),
+    ("transport/lifetimes.py", "within_request_lifetime", "reraises"): (
+        1,
+        "re-raises the request's own cancellation (its deadline, a scope "
+        "around the handler, the transport's cut, the task's own cancel); "
+        "only a cancellation that is none of those is answered as an error, "
+        "after the handler, with no await (Consiliency/pmcp#491)",
+    ),
+    ("transport/lifetimes.py", "serve_within_lifetime", "reraises"): (
+        1,
+        "the caller's own cancellation: marks the request cut, cancels the "
+        "work, keeps it referenced until it ends, then re-raises without "
+        "waiting for it (Consiliency/pmcp#491, as `bounded_wait` in #324)",
+    ),
     ("manifest/installer.py", "JobManager._handle_task_exception", "absorbs"): (
         1,
         "sync done-callback reading a finished task's result; no await",
@@ -2372,6 +2396,9 @@ _TEARDOWN_ENTRIES = {
     "ClientManager._disconnect_server_locked": "_abandon_client_io",
     "ClientManager.disconnect_all": "abandon_all_now",
     "ClientManager._cleanup_client": "_abandon_client_io",
+    # Consiliency/pmcp#491 (PR 515 round 5 I1): the helper abandons the
+    # client the withdrawn start registered (`_abandon_client_io`).
+    "ClientManager._connect_with_lifecycle_lock": "_forget_withdrawn_start",
     "ClientManager._disconnect_all_unlocked._shutdown_one": "_abandon_client_io",
     "ClientManager._disconnect_all_unlocked": "_abandon_client_io",
     "_terminate_process_tree": "_kill_process_tree_now",
