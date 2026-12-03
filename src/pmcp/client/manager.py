@@ -75,6 +75,7 @@ from pmcp.client.sse_limits import (
     enforcement_report,
     is_overflow_error_frame,
     is_overflow_exception,
+    sent_error_members,
     sse_limit_bytes,
     streamable_limit_kwargs,
 )
@@ -2758,22 +2759,33 @@ class ClientManager:
             self._lifecycle_lock.release()
 
     async def _disconnect_server_locked(
-        self, name: str, cancelled: int, *, after_overflow: bool = False
+        self, name: str, cancelled: int, *, overflow_reason: str | None = None
     ) -> tuple[bool, int, str | None]:
         """`disconnect_server`'s teardown, with the lifecycle lock held.
 
-        ``after_overflow`` is the teardown of a connection whose reader
-        stopped at an oversized SSE event (`_close_after_sse_overflow`).
+        ``overflow_reason`` is given by the teardown of a connection whose
+        reader stopped at an oversized SSE event
+        (`_close_after_sse_overflow`): the text for the server's status.
         That connection is finished whatever its close does, and its server
-        was not disconnected on purpose, so two things differ:
+        was not disconnected on purpose, so three things differ:
 
         * a transport whose exit raises is forgotten all the same, where a
           deliberate disconnect keeps the client and reports the failure
           (the result is still ``False`` with the described failure);
+        * the registries are written only while the name's client is still
+          this connection. A deliberate disconnect that was cancelled while
+          it waited for this teardown has removed the client by then, and
+          whoever called it may have withdrawn the server since: nothing is
+          registered, restored or recorded under the name after that, on
+          the cancelled path or the other;
         * the server stays startable on demand whatever its config's source
-          (`_keep_startable`), on the cancelled path too. Only while the
-          name's client is still this connection: whatever removed or
-          replaced it meanwhile decides what the name is.
+          (`_keep_startable`), on the cancelled path too, and its status
+          carries the reason. Unless another config has been published for
+          the name: the replaced one is then not registered again, for any
+          source.
+
+        A deliberate disconnect (no ``overflow_reason``) does none of this:
+        its bookkeeping is `_forget_disconnected`, always.
         """
         self._cancel_auth_check(name)
         managed = self._clients.get(name)
@@ -2823,7 +2835,7 @@ class ClientManager:
             # `_cleanup_client` holds (Consiliency/pmcp#287).
             await self._teardown_outbound(managed, timeout=1.0)
             closed = await self._close_or_terminate(name, managed)
-            if closed is not None and not after_overflow:
+            if closed is not None and overflow_reason is None:
                 return (False, cancelled, closed)
             await self._cancel_background_tasks(server_name=name)
         except asyncio.CancelledError:
@@ -2833,15 +2845,21 @@ class ClientManager:
             # without awaiting.
             self._abandon_client_io(name, managed)
             self._cancel_background_tasks_now(server_name=name)
-            ours = self._clients.get(name) is managed
-            self._forget_disconnected(name, config)
-            if after_overflow and ours:
-                self._keep_startable(name, config)
+            if overflow_reason is None:
+                self._forget_disconnected(name, config)
+            elif self._clients.get(name) is managed:
+                kept = None if self._superseded(config) else config
+                self._forget_disconnected(name, kept)
+                self._keep_startable(name, kept)
+                self._servers[name].last_error = overflow_reason
             raise
-        ours = self._clients.get(name) is managed
-        self._forget_disconnected(name, config)
-        if after_overflow and ours:
-            self._keep_startable(name, config)
+        if overflow_reason is None:
+            self._forget_disconnected(name, config)
+        elif self._clients.get(name) is managed:
+            kept = None if self._superseded(config) else config
+            self._forget_disconnected(name, kept)
+            self._keep_startable(name, kept)
+            self._servers[name].last_error = overflow_reason
         return (closed is None, cancelled, closed)
 
     async def _close_or_terminate(
@@ -2919,15 +2937,13 @@ class ClientManager:
         allow. Nothing is started here.
 
         Not when another config has been published for the name since: a
-        replaced config is never started again (#499 r1 G1). And a server
-        that was withdrawn is not brought back by this: whoever withdraws a
-        connected server disconnects it under the lifecycle lock first and
-        drops its lazy registration afterwards (`drop_lazy_config`,
-        `prune_lazy_configs`), which removes what is registered here.
+        replaced config is never started again (#499 r1 G1), so the caller
+        passes ``None`` for one, here and to `_forget_disconnected`. And not
+        for a connection that is no longer the name's client: the caller
+        checks that before either call (`_disconnect_server_locked`), since
+        a server that was withdrawn meanwhile must not be brought back.
         """
         if config is None or name in self._clients or name in self._lazy_configs:
-            return
-        if self._superseded(config):
             return
         self._lazy_configs[name] = config
         status = self._servers.get(name)
@@ -3776,6 +3792,17 @@ class ClientManager:
     async def _index_capabilities(self, managed: ManagedClient) -> tuple[int, int, int]:
         name = managed.config.name
         listings = await self._fetch_server_listings(managed)
+        if managed.sse_overflow_limit is not None:
+            # An SSE event passed the size limit while the listings were
+            # read (`_fail_sse_overflow`). The request it answered has
+            # failed, but a failed `resources/list` or `prompts/list` does
+            # not fail a connect by itself, and `tools/list` may have been
+            # answered before it. This connection's reader has stopped, so
+            # the connect fails here, before anything is indexed or
+            # published: a tool left in the catalog would be found by
+            # `gateway.invoke`, which would then not start the server.
+            # Nothing is awaited from here to the caller's ONLINE.
+            raise SseEventLimitExceeded(managed.sse_overflow_limit)
 
         indexed = self._index_tools(name, listings["tools"] or [])
 
@@ -4642,17 +4669,11 @@ class ClientManager:
 
             await self._send_initialize(managed)
 
+            # Fails with `SseEventLimitExceeded`, before it indexes anything,
+            # when an SSE event passed the size limit during the handshake.
             indexed, resource_count, prompt_count = await self._index_capabilities(
                 managed
             )
-            if managed.sse_overflow_limit is not None:
-                # An SSE event passed the size limit during the handshake.
-                # The request it answered has failed, but a failed
-                # `resources/list` or `prompts/list` does not fail a connect
-                # by itself, and this connection's reader has stopped: it
-                # must not go ONLINE. Nothing is awaited between this check
-                # and the status below.
-                raise SseEventLimitExceeded(managed.sse_overflow_limit)
 
             status.status = ServerStatusEnum.ONLINE
             # Not a local child any more: nothing known about one's credential
@@ -4673,7 +4694,11 @@ class ClientManager:
             status.status = ServerStatusEnum.ERROR
             status.last_error = _handshake_error(e)
             self._abandon_client_io(name, managed)
+            # With whatever was indexed for it: see the arm below.
+            ours = self._clients.get(name) is managed
             self._drop_client(name, managed)
+            if ours:
+                self._remove_server_indexes(name)
             raise
         except Exception as e:
             status.status = ServerStatusEnum.ERROR
@@ -4685,8 +4710,16 @@ class ClientManager:
                 raise
             finally:
                 # Drop the stale ERROR client so it can't be found as a live
-                # connection on the next connect attempt.
+                # connection on the next connect attempt, and with it
+                # whatever was indexed for it. A tool left in the catalog
+                # for a server that is not connected is found by
+                # `gateway.invoke`, which then does not start the server.
+                # By identity, like the drop: the catalog under the name is
+                # this connection's only while the name's client is.
+                ours = self._clients.get(name) is managed
                 self._drop_client(name, managed)
+                if ours:
+                    self._remove_server_indexes(name)
             raise
 
     async def _abort_remote_handshake(self, name: str, managed: ManagedClient) -> None:
@@ -5128,9 +5161,11 @@ class ClientManager:
                     )
                     continue
                 # SDK 2.3 reports a response stream that passed the limit as
-                # a JSON-RPC error for that request, not as an exception.
+                # a JSON-RPC error for that request, not as an exception. The
+                # message goes with its dump: the dump leaves out a member
+                # that is `None`, sent or not, and the message knows which.
                 if limit is not None and self._is_sse_overflow_report(
-                    managed, payload, limit
+                    managed, message.message, payload, limit
                 ):
                     raise SseEventLimitExceeded(limit)
                 # Same dispatcher as the stdio path, so the two cannot drift.
@@ -5172,11 +5207,12 @@ class ClientManager:
 
     @staticmethod
     def _is_sse_overflow_report(
-        managed: ManagedClient, frame: Any, limit_bytes: int
+        managed: ManagedClient, message: Any, frame: Any, limit_bytes: int
     ) -> bool:
         """Is ``frame`` SDK 2.3's report that a response stream of this
         connection passed ``limit_bytes``? Asked only for a connection whose
-        transport was given that limit.
+        transport was given that limit. ``message`` is the SDK's model that
+        ``frame`` was dumped from.
 
         The SDK writes the report as the answer to the request whose
         response stream overflowed, so it counts only as that:
@@ -5189,7 +5225,11 @@ class ClientManager:
           ``GET`` stream, a late answer to a call that was given up) names
           no response stream of ours;
         * whose error is the SDK's, whole: the code, the exact text for
-          this limit, and no other member (`is_overflow_error_frame`).
+          this limit, and no other member (`is_overflow_error_frame`);
+        * and was given a code and a message and nothing else
+          (`sent_error_members`). An error a peer sent with ``"data":
+          null`` has the same dump as the SDK's own, since the dump leaves
+          out what is ``None``, but the member was sent.
 
         Anything else goes on to the dispatcher as the ordinary frame it is.
         What is left is a server, or a proxy, that answers a waiting request
@@ -5199,6 +5239,7 @@ class ClientManager:
             jsonrpc_envelope_problem(frame) is None
             and frame.get("id") in managed.pending_requests
             and is_overflow_error_frame(frame, limit_bytes)
+            and sent_error_members(message) == {"code", "message"}
         )
 
     def _fail_sse_overflow(
@@ -5251,24 +5292,32 @@ class ClientManager:
         client, and the server goes back to being startable on demand, so
         the next request for it opens a new connection. That holds for every
         config source, the manifest included, which a deliberate disconnect
-        leaves offline (``after_overflow``, see `_disconnect_server_locked`):
+        leaves offline (``overflow_reason``, see `_disconnect_server_locked`):
         `gateway.invoke` starts a server it has no tool for only when the
         manager says it is startable. A config that was replaced meanwhile
-        is not put back. No reconnect is scheduled and nothing is replayed.
+        is not put back, whatever its source. No reconnect is scheduled and
+        nothing is replayed.
 
-        By identity: a connection that something else already replaced or
-        removed while this task waited for the lock is not touched. A
-        cancellation is handled by the teardown itself, synchronously, and
-        so is a transport whose exit raises (logged there): the connection
-        is unusable either way, so it is not kept.
+        By identity, before the teardown and again after it: a connection
+        that something else replaced or removed while this task waited for
+        the lock is not touched, and one that was removed while its
+        transport was closing leaves the name as whoever removed it left it
+        (`_disconnect_server_locked`). A cancellation is handled by the
+        teardown itself, synchronously, and so is a transport whose exit
+        raises (logged there): the connection is unusable either way, so it
+        is not kept.
+
+        A deliberate disconnect that waits for the lock behind this teardown
+        and is not cancelled finds no client when it has the lock, and
+        leaves the server as it is then: startable, a manifest server
+        included. Whoever withdraws a server drops its on-demand
+        registration after disconnecting it (`drop_lazy_config`,
+        `prune_lazy_configs`), and that takes this one too.
         """
         async with self._lifecycle_lock:
             if self._clients.get(name) is not managed:
                 return
-            await self._disconnect_server_locked(name, 0, after_overflow=True)
-            status = self._servers.get(name)
-            if status is not None and name not in self._clients:
-                status.last_error = reason
+            await self._disconnect_server_locked(name, 0, overflow_reason=reason)
 
     async def _send_message_to_downstream(
         self, managed: ManagedClient, payload: dict[str, Any]

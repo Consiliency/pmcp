@@ -32,7 +32,12 @@ How an oversized event reaches pmcp, as read from SDK 2.3.0 and httpx2:
   configured number, and no other member (`is_overflow_error_frame`; the
   manager checks the envelope and the waiting request). The same code and
   text for an id nothing waits for (a frame on the standalone ``GET`` stream,
-  say) or with ``data`` is an ordinary downstream error.
+  say) or with ``data`` is an ordinary downstream error. That includes
+  ``"data": null``: the SDK builds its report from a code and a message
+  alone, and its model of a frame records which members the frame gave
+  (`sent_error_members`), so a ``data`` that was sent is seen whatever its
+  value. A member the SDK's error model does not have is dropped when the
+  SDK parses the frame and is not seen by pmcp at all.
 * Accepted limitation: a server, or a proxy in front of it, that answers a
   waiting request with exactly that frame is indistinguishable from the SDK
   and is treated as an overflow; the effect is limited to that server's own
@@ -218,9 +223,12 @@ def is_overflow_error_frame(frame: Any, limit_bytes: int) -> bool:
     message, or has any other member (``data``, whatever its value) is an
     ordinary downstream error.
 
-    This looks at the error only. Whether the frame is a JSON-RPC 2.0 error
-    response, and whether a request is waiting for it, is the caller's to
-    check: it holds the connection (`ClientManager._is_sse_overflow_report`).
+    This looks at the error only, and at its dump: a member whose value is
+    ``None`` is not in a dump that leaves ``None`` out, so whether ``data``
+    was sent as ``null`` is asked of the message (`sent_error_members`).
+    Whether the frame is a JSON-RPC 2.0 error response, and whether a request
+    is waiting for it, is the caller's to check as well: it holds the
+    connection (`ClientManager._is_sse_overflow_report`).
     """
     if not isinstance(frame, Mapping):
         return False
@@ -237,6 +245,26 @@ def is_overflow_error_frame(frame: Any, limit_bytes: int) -> bool:
         return False
     matched = _OVERFLOW_TEXT.fullmatch(message[len(_FRAME_PREFIX) :])
     return matched is not None and int(matched.group(1)) == limit_bytes
+
+
+def sent_error_members(message: Any) -> frozenset[str] | None:
+    """The names of the members ``message``'s error object was given.
+
+    ``message`` is the SDK's model of one frame, as it is on the read stream.
+    A pydantic model records the fields it was built from
+    (``model_fields_set``), whatever their values: an error a peer sent with
+    ``"data": null`` has ``data`` among them, and the error SDK 2.3 builds
+    for its own overflow report (``ErrorData(code=..., message=...)``) has a
+    code and a message only. On both, ``data`` is ``None``.
+
+    ``None`` when ``message`` has no error object, or one that does not
+    record this: nothing is known about what was sent then, and the caller
+    does not take the frame for the SDK's report.
+    """
+    members = getattr(getattr(message, "error", None), "model_fields_set", None)
+    if not isinstance(members, (set, frozenset)):
+        return None
+    return frozenset(members)
 
 
 def is_overflow_exception(exc: BaseException, limit_bytes: int) -> bool:

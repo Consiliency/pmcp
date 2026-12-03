@@ -29,6 +29,7 @@ What is real and what is a double here, since the two are different evidence:
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import inspect
 import json
@@ -37,6 +38,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -164,6 +166,11 @@ class _Downstream(httpx2.AsyncBaseTransport):
         self.release = asyncio.Event()
         # {method: counted size}: answer that listing with one event this big.
         self.oversized_listing: dict[str, int] = {}
+        # When set, an oversized listing is not answered until this is.
+        self.oversized_after: asyncio.Event | None = None
+        # {"resources" | "prompts": entries}: answer that kind's listing with
+        # these. A kind that is not here is not implemented by the server.
+        self.listings: dict[str, list[dict[str, Any]]] = {}
 
     def control_reply(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         """The reply to everything that is not a ``tools/call``."""
@@ -183,6 +190,9 @@ class _Downstream(httpx2.AsyncBaseTransport):
                     for name in sorted(self.tools)
                 ]
             }
+        elif method in {f"{kind}/list" for kind in self.listings}:
+            kind = method.split("/")[0]
+            result = {kind: self.listings[kind]}
         else:
             return {
                 "jsonrpc": "2.0",
@@ -208,6 +218,8 @@ class _Downstream(httpx2.AsyncBaseTransport):
                 return httpx2.Response(202, request=request)
             reply = control
             if method in self.oversized_listing:
+                if self.oversized_after is not None:
+                    await self.oversized_after.wait()
                 filler = text_filling(payload["id"], self.oversized_listing[method])
                 reply = _Body([sse_event(text_result(payload["id"], filler))])
         if isinstance(reply, dict):
@@ -305,17 +317,26 @@ class _Raise:
 
 class _RawFrame:
     """A message whose dump is exactly ``frame``: for a frame the SDK's own
-    models would refuse to build or would normalise."""
+    models would refuse to build or would normalise.
 
-    def __init__(self, frame: dict[str, Any]) -> None:
+    Like the SDK's model of an error response, it has an ``error`` that
+    records the members it was given (pydantic's ``model_fields_set``): here
+    exactly the keys of the frame's error object. ``members=False`` leaves
+    that record out.
+    """
+
+    def __init__(self, frame: dict[str, Any], members: bool = True) -> None:
         self._frame = frame
+        error = frame.get("error")
+        if members and isinstance(error, dict):
+            self.error = SimpleNamespace(model_fields_set=set(error))
 
     def model_dump(self, **kwargs: Any) -> dict[str, Any]:
         return json.loads(json.dumps(self._frame))
 
 
-def _raw(frame: dict[str, Any]) -> SessionMessage:
-    return SessionMessage(_RawFrame(frame))  # type: ignore[arg-type]
+def _raw(frame: dict[str, Any], members: bool = True) -> SessionMessage:
+    return SessionMessage(_RawFrame(frame, members))  # type: ignore[arg-type]
 
 
 class _RaisingReader:
@@ -856,11 +877,22 @@ async def test_invalid_limit_is_value_free(
             errors = await asyncio.wait_for(
                 manager.connect_server(config, retry=False), WAIT
             )
-            assert len(errors) == 1, errors
-            assert SETTING in errors[0]
-            assert _SECRET_LOOKING not in errors[0]
-            for status in manager.get_all_server_statuses():
-                assert SETTING in (status.last_error or ""), status
+            assert errors == [f"Failed to connect to {NAME}: {fixed}"]
+            # Refused before the connect made anything: no status entry, no
+            # client, and nothing startable.
+            assert manager.get_all_server_statuses() == []
+            assert NAME not in manager._clients
+            assert not manager.is_lazy_server(NAME)
+
+            # A server the manager already knows, started as `gateway.invoke`
+            # starts one: the refusal is what its status shows, and that is
+            # the fixed text, whatever the value was.
+            manager.register_lazy_configs([config])
+            assert await asyncio.wait_for(manager.ensure_connected(NAME), WAIT) is False
+            (status,) = manager.get_all_server_statuses()
+            assert status.name == NAME
+            assert status.status == ServerStatusEnum.ERROR
+            assert status.last_error == fixed
             assert NAME not in manager._clients
     assert opened == []
     assert _SECRET_LOOKING not in caplog.text
@@ -1892,8 +1924,11 @@ async def test_report_is_an_overflow_only_for_a_waiting_request(
     exact = _sdk_overflow_text(limit)
 
     # 1. With `data`, through the transport under test, for the request
-    # that is waiting for it. `0`, `False` and empty values are data too.
+    # that is waiting for it. `0`, `False` and empty values are data too, and
+    # so is an explicit `null`: the member was sent, which the SDK's own
+    # report never does.
     data_values: dict[str, Any] = {
+        "data_null": None,
         "data_object": {"detail": 1},
         "data_text": "more",
         "data_zero": 0,
@@ -1917,12 +1952,14 @@ async def test_report_is_an_overflow_only_for_a_waiting_request(
     bystander = limited.call("hang")
     await _pending(managed, 1)
     for tool, data in data_values.items():
-        with pytest.raises(DownstreamError) as raised:
-            await asyncio.wait_for(limited.call(tool), WAIT)
+        outcome = await asyncio.wait_for(
+            asyncio.gather(limited.call(tool), return_exceptions=True), WAIT
+        )
+        assert type(outcome[0]) is DownstreamError, (tool, outcome)
         usual = manager_module._downstream_error(
             {"code": closed, "message": exact, "data": data}
         )
-        assert (raised.value.code, raised.value.message) == (
+        assert (outcome[0].code, outcome[0].message) == (
             usual.code,
             usual.message,
         ), tool
@@ -1996,26 +2033,66 @@ async def test_report_is_an_overflow_only_for_a_waiting_request(
     assert limited.manager._clients[NAME] is managed
     assert limited.reconnects == []
 
-    # With `data`, for the waiting request: its own ordinary error.
-    await double.read_writer.send(
-        _raw({"jsonrpc": "2.0", "id": waiting_id, "error": {**error, "data": {}}})
-    )
-    outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), WAIT)
-    assert type(outcome[0]) is DownstreamError, outcome
-    assert managed.status.status == ServerStatusEnum.ONLINE
-    assert managed.sse_overflow_limit is None
+    # With `data`, for the waiting request: its own ordinary error. As the
+    # SDK's model of the frame a peer sent, with `data` given as `null` and
+    # as a value, and as a frame whose message does not record which members
+    # its error was given.
+    null_data, some_data = {**error, "data": None}, {**error, "data": {}}
+    not_the_sdks: dict[str, tuple[Callable[..., SessionMessage], Any]] = {
+        "null data, as the SDK parses it": (_frame_message, null_data),
+        "null data": (_raw, null_data),
+        "data": (_raw, some_data),
+        "members unknown": (functools.partial(_raw, members=False), error),
+    }
+    for what, (as_sent, sent_error) in not_the_sdks.items():
+        message = as_sent({"jsonrpc": "2.0", "id": waiting_id, "error": sent_error})
+        members = sse_limits.sent_error_members(message.message)
+        assert members == (None if what == "members unknown" else set(sent_error))
+        await double.read_writer.send(message)
+        outcome = await asyncio.wait_for(
+            asyncio.gather(call, return_exceptions=True), WAIT
+        )
+        assert type(outcome[0]) is DownstreamError, (what, outcome)
+        assert managed.status.status == ServerStatusEnum.ONLINE, what
+        assert managed.sse_overflow_limit is None, what
+        assert not managed.read_task.done(), what
+        call = limited.call("hang")
+        await _pending(managed, 1)
+        (waiting_id,) = managed.pending_requests
 
     # 3. The accepted remainder: the exact frame for a waiting request is
     # the report, whoever wrote it. A server that sends it closes its own
-    # connection and nothing else.
-    call = limited.call("hang")
-    await _pending(managed, 1)
-    (waiting_id,) = managed.pending_requests
-    await double.read_writer.send(_raw(_overflow_report(waiting_id, limit)))
+    # connection and nothing else. Built here the way SDK 2.3 builds its
+    # own: an error given a code and a message, and nothing for `data`.
+    built = mcp_types.JSONRPCError(
+        jsonrpc="2.0",
+        id=waiting_id,
+        error=mcp_types.ErrorData(code=closed, message=exact),
+    )
+    assert sse_limits.sent_error_members(built) == {"code", "message"}
+    await double.read_writer.send(SessionMessage(built))
     outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), WAIT)
     assert type(outcome[0]) is SseEventLimitExceeded, outcome
     await limited.settle(managed)
     assert limited.reconnects == []
+
+    # The same as a peer sends it and the SDK parses it, and as a frame put
+    # on the stream as it is.
+    for as_sent in (_frame_message, _raw):
+        double = _LimitStreamDouble(limited.server)
+        monkeypatch.setattr(manager_module, "streamable_http_client", double)
+        assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+        managed = limited.manager._clients[NAME]
+        call = limited.call("hang")
+        await _pending(managed, 1)
+        (waiting_id,) = managed.pending_requests
+        await double.read_writer.send(as_sent(_overflow_report(waiting_id, limit)))
+        outcome = await asyncio.wait_for(
+            asyncio.gather(call, return_exceptions=True), WAIT
+        )
+        assert type(outcome[0]) is SseEventLimitExceeded, (as_sent, outcome)
+        await limited.settle(managed)
+        assert limited.reconnects == []
 
     # 4. A transport that was not given the limit: the same frame for a
     # waiting request is an ordinary error there.
@@ -2181,3 +2258,416 @@ async def test_limit_is_read_once_per_connection(
         await asyncio.wait_for(limited.call("big"), WAIT)
     assert raised.value.limit_bytes == 4096
     await limited.settle(managed)
+
+
+# --- review round 2 ----------------------------------------------------------
+
+
+def _overflow_teardowns(limited: _Fixture) -> list[asyncio.Task[Any]]:
+    return [
+        task
+        for task in limited.manager._background_tasks
+        if getattr(task.get_coro(), "__name__", "") == "_close_after_sse_overflow"
+    ]
+
+
+async def _closing(connection: Any) -> None:
+    """Wait until a connection's teardown has asked its transport to close."""
+    await asyncio.wait_for(connection.transport_shutdown.wait(), WAIT)
+
+
+_SOURCES = ["manifest", "project", "user", "custom"]
+
+
+@pytest.mark.parametrize("source", _SOURCES)
+async def test_withdrawn_server_is_not_restarted_after_overflow(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A server that is disconnected and withdrawn while its overflow
+    teardown is closing the transport stays withdrawn, whatever its config
+    came from: the teardown, cancelled by that disconnect, finds the
+    connection already removed and registers nothing, so the next request
+    for the server does not start it."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.config.source = source  # type: ignore[assignment]
+    limited.tool("big", _overflow_tool(limit))
+    released = _hold_exit(monkeypatch)
+    managed = await limited.connect()
+    try:
+        with pytest.raises(SseEventLimitExceeded):
+            await asyncio.wait_for(limited.call("big"), WAIT)
+        await _closing(managed)
+        (teardown,) = _overflow_teardowns(limited)
+        assert limited.manager._lifecycle_lock.locked()
+        waiting = asyncio.Event()
+
+        async def disconnect_and_withdraw() -> None:
+            # What a removal does: disconnect, then withdraw the on-demand
+            # registration, also when the disconnect itself is cancelled.
+            waiting.set()
+            try:
+                await limited.manager.disconnect_server(NAME, force=True)
+            finally:
+                limited.manager.drop_lazy_config(NAME)
+
+        disconnect = asyncio.ensure_future(disconnect_and_withdraw())
+        await asyncio.wait_for(waiting.wait(), WAIT)
+        await asyncio.sleep(0.05)
+        assert not disconnect.done() and limited.manager._clients[NAME] is managed
+        disconnect.cancel()
+        await asyncio.wait_for(asyncio.wait({disconnect, teardown}), WAIT)
+        assert disconnect.cancelled() and teardown.cancelled()
+
+        assert NAME not in limited.manager._clients
+        assert not limited.manager.is_lazy_server(NAME)
+        assert NAME not in limited.manager._lazy_configs
+        # The next request for it. A server from a config file is not known
+        # to the manager at all once it is withdrawn; a manifest server is
+        # known and offline. Neither is started.
+        try:
+            started = await asyncio.wait_for(
+                limited.manager.ensure_connected(NAME), WAIT
+            )
+        except ValueError:
+            assert source != "manifest"
+            assert limited.manager.get_server_status(NAME) is None
+            started = False
+        assert started is False
+        assert NAME not in limited.manager._clients
+        assert len(limited.opened) == 1
+        assert limited.server.calls.count("initialize") == 1
+        assert limited.reconnects == []
+        assert not limited.manager._lifecycle_lock.locked()
+    finally:
+        released.set()
+        await asyncio.wait_for(asyncio.wait({managed.transport_owner_task}), WAIT)
+
+
+@pytest.mark.parametrize("source", _SOURCES)
+async def test_overflow_does_not_put_back_a_replaced_config(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A config that was replaced while its connection was up is not made
+    startable again by the overflow teardown, whatever it came from: not by
+    the bookkeeping an ordinary disconnect does for a config file's server,
+    and not by what the teardown adds for a manifest server. Also when the
+    teardown is cancelled."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.config.source = source  # type: ignore[assignment]
+    limited.tool("big", _overflow_tool(limit))
+    replacement = ResolvedServerConfig(
+        name=NAME,
+        source=source,  # type: ignore[arg-type]
+        config=RemoteMcpServerConfig(type="http", url=URL + "/replacement"),
+    )
+
+    def replaced_and_not_startable() -> None:
+        assert NAME not in limited.manager._clients
+        assert limited.manager._lazy_configs.get(NAME) is not limited.config
+        assert NAME not in limited.manager._lazy_configs
+        assert not limited.manager.is_lazy_server(NAME)
+        status = _status(limited)
+        assert status.status == ServerStatusEnum.OFFLINE
+        assert str(limit) in (status.last_error or "")
+        assert limited.reconnects == []
+
+    # The teardown runs to its end.
+    managed = await limited.connect()
+    limited.manager.publish_config(replacement)
+    with pytest.raises(SseEventLimitExceeded):
+        await asyncio.wait_for(limited.call("big"), WAIT)
+    await limited.settle(managed)
+    replaced_and_not_startable()
+    assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT) is False
+    assert len(limited.opened) == 1
+
+    # The teardown is cancelled while the transport is closing.
+    limited.manager.publish_config(limited.config)
+    released = _hold_exit(monkeypatch)
+    managed = await limited.connect()
+    limited.manager.publish_config(replacement)
+    try:
+        with pytest.raises(SseEventLimitExceeded):
+            await asyncio.wait_for(limited.call("big"), WAIT)
+        await _closing(managed)
+        (teardown,) = _overflow_teardowns(limited)
+        teardown.cancel()
+        await asyncio.wait_for(asyncio.wait({teardown}), WAIT)
+        assert teardown.cancelled()
+        replaced_and_not_startable()
+    finally:
+        released.set()
+        await asyncio.wait_for(asyncio.wait({managed.transport_owner_task}), WAIT)
+
+
+@pytest.mark.parametrize("source", _SOURCES)
+@pytest.mark.parametrize("now", ["removed", "replaced"])
+async def test_overflow_teardown_leaves_a_name_it_no_longer_owns(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch, source: str, now: str
+) -> None:
+    """A teardown that finishes after the name's client stopped being its
+    connection writes nothing under the name: no on-demand registration, no
+    status, no error text, and it does not remove the connection that took
+    the name."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.config.source = source  # type: ignore[assignment]
+    limited.tool("big", _overflow_tool(limit))
+    released = _hold_exit(monkeypatch)
+    managed = await limited.connect()
+    manager = limited.manager
+    try:
+        with pytest.raises(SseEventLimitExceeded):
+            await asyncio.wait_for(limited.call("big"), WAIT)
+        await _closing(managed)
+        (teardown,) = _overflow_teardowns(limited)
+
+        # Something else decided what the name is while the transport closed.
+        theirs = manager_module.ServerStatus(
+            name=NAME, status=ServerStatusEnum.OFFLINE, tool_count=0
+        )
+        manager._servers[NAME] = theirs
+        successor = copy.copy(managed)
+        if now == "removed":
+            del manager._clients[NAME]
+        else:
+            manager._clients[NAME] = successor
+        revision = manager._revision_id
+
+        released.set()
+        await asyncio.wait_for(asyncio.wait({teardown}), WAIT)
+        assert teardown.exception() is None
+
+        assert manager._clients.get(NAME) is (successor if now == "replaced" else None)
+        assert NAME not in manager._lazy_configs
+        assert manager._servers[NAME] is theirs
+        assert theirs.status == ServerStatusEnum.OFFLINE and theirs.last_error is None
+        assert manager._revision_id == revision
+        assert limited.reconnects == []
+    finally:
+        released.set()
+        manager._clients.pop(NAME, None)
+        await asyncio.wait_for(asyncio.wait({managed.transport_owner_task}), WAIT)
+
+
+class _Events:
+    """A catalog event sink that records what it was told."""
+
+    def __init__(self) -> None:
+        self.noted: list[str] = []
+
+    def note_tools_changed(self) -> None:
+        self.noted.append("tools")
+
+    def note_resources_changed(self) -> None:
+        self.noted.append("resources")
+
+    def note_prompts_changed(self) -> None:
+        self.noted.append("prompts")
+
+    async def flush(self) -> None:
+        return None
+
+
+def _indexed(limited: _Fixture) -> dict[str, list[str]]:
+    """What the catalog holds for the server, by kind."""
+    manager = limited.manager
+    return {
+        "tools": [t.tool_id for t in manager.get_all_tools() if t.server_name == NAME],
+        "resources": [
+            r.resource_id for r in manager.get_all_resources() if r.server_name == NAME
+        ],
+        "prompts": [
+            p.prompt_id for p in manager.get_all_prompts() if p.server_name == NAME
+        ],
+    }
+
+
+_NOTHING: dict[str, list[str]] = {"tools": [], "resources": [], "prompts": []}
+
+
+def _serve_all_three_kinds(limited: _Fixture) -> None:
+    limited.tool("small", lambda request_id, params: text_result_frame(request_id))
+    limited.server.listings = {
+        "resources": [{"uri": "file:///limit-fixture.txt", "name": "fixture"}],
+        "prompts": [{"name": "fixture-prompt"}],
+    }
+
+
+@pytest.mark.parametrize("overflowing", ["resources/list", "prompts/list"])
+async def test_handshake_overflow_indexes_and_publishes_nothing(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch, overflowing: str
+) -> None:
+    """An oversized answer to `resources/list` or `prompts/list` during the
+    handshake, after the other listings were answered, leaves nothing of the
+    server in the catalog and publishes no catalog event. So the next
+    `gateway.invoke` for one of its tools does not find a tool of a server
+    that is not connected: it starts the server, and succeeds once the
+    listing fits."""
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.tools.handlers import GatewayTools
+
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    _serve_all_three_kinds(limited)
+    manager = limited.manager
+    events = _Events()
+    monkeypatch.setattr(manager, "_catalog_events", events)
+
+    # The oversized listing is answered last: the other two are read first.
+    others_read = asyncio.Event()
+    limited.server.oversized_after = others_read
+    read: set[str] = set()
+    fetch_pages = manager._fetch_listing_pages
+
+    async def fetch_and_note(managed: Any, kind: str) -> Any:
+        try:
+            return await fetch_pages(managed, kind)
+        finally:
+            read.add(f"{kind}/list")
+            if read >= {"tools/list", "resources/list", "prompts/list"} - {overflowing}:
+                others_read.set()
+
+    monkeypatch.setattr(manager, "_fetch_listing_pages", fetch_and_note)
+    limited.server.oversized_listing = {overflowing: limit + 1}
+    overflow_text = str(SseEventLimitExceeded(limit))
+
+    # A connect.
+    errors = await asyncio.wait_for(
+        manager.connect_server(limited.config, retry=False), WAIT
+    )
+    assert errors == [f"Failed to connect to {NAME}: {overflow_text}"]
+    assert read == {"tools/list", "resources/list", "prompts/list"}
+    assert _indexed(limited) == _NOTHING
+    assert events.noted == []
+    assert NAME not in manager._clients and not manager.is_server_online(NAME)
+
+    # `gateway.invoke` for a server that is startable on demand.
+    tools = GatewayTools(client_manager=manager, policy_manager=PolicyManager())
+    manager.register_lazy_configs([limited.config])
+    read.clear()
+    others_read.clear()
+    refused = await asyncio.wait_for(
+        tools.invoke({"tool_id": f"{NAME}::small", "arguments": {}}), WAIT
+    )
+    assert refused.ok is False
+    assert _indexed(limited) == _NOTHING
+    assert events.noted == []
+    assert manager.is_lazy_server(NAME)
+    assert _status(limited).status == ServerStatusEnum.ERROR
+    assert _status(limited).last_error == overflow_text
+    assert limited.server.calls.count("tools/call:small") == 0
+
+    # The listing fits now: the same invoke starts the server and is served.
+    limited.server.oversized_listing = {}
+    starts = limited.server.calls.count("initialize")
+    served = await asyncio.wait_for(
+        tools.invoke({"tool_id": f"{NAME}::small", "arguments": {}}), WAIT
+    )
+    assert served.ok is True, served.errors
+    assert limited.server.calls.count("initialize") == starts + 1
+    assert limited.server.calls.count("tools/call:small") == 1
+    assert manager.is_server_online(NAME)
+    assert _indexed(limited) == {
+        "tools": [f"{NAME}::small"],
+        "resources": [f"{NAME}::file:///limit-fixture.txt"],
+        "prompts": [f"{NAME}::fixture-prompt"],
+    }
+    assert limited.reconnects == []
+
+
+async def test_failed_handshake_leaves_nothing_indexed(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A handshake that fails, or is cancelled, after part of the server's
+    catalog was indexed takes that part out again with the client."""
+    _serve_all_three_kinds(limited)
+    manager = limited.manager
+    events = _Events()
+    monkeypatch.setattr(manager, "_catalog_events", events)
+
+    # Fails: the last of the three kinds cannot be indexed.
+    def unindexable(*args: Any, **kwargs: Any) -> int:
+        assert _indexed(limited)["tools"] and _indexed(limited)["resources"]
+        raise _Refused()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager, "_index_prompts", unindexable)
+        errors = await asyncio.wait_for(
+            manager.connect_server(limited.config, retry=False), WAIT
+        )
+    assert len(errors) == 1, errors
+    assert _indexed(limited) == _NOTHING
+    assert NAME not in manager._clients
+    # What was published as added was published as removed.
+    assert sorted(events.noted) == ["resources", "resources", "tools", "tools"]
+
+    # Cancelled: after everything was indexed, before the connect returned.
+    events.noted.clear()
+    indexed = asyncio.Event()
+    index_capabilities = manager._index_capabilities
+
+    async def index_and_wait(managed: Any) -> Any:
+        await index_capabilities(managed)
+        indexed.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager, "_index_capabilities", index_and_wait)
+        connect = asyncio.ensure_future(
+            manager.connect_server(limited.config, retry=False)
+        )
+        await asyncio.wait_for(indexed.wait(), WAIT)
+        assert all(_indexed(limited).values())
+        connect.cancel()
+        await asyncio.wait_for(asyncio.wait({connect}), WAIT)
+    assert connect.cancelled()
+    assert _indexed(limited) == _NOTHING
+    assert NAME not in manager._clients
+    assert sorted(events.noted) == sorted(["tools", "resources", "prompts"] * 2)
+
+    # By identity: a failed handshake whose connection is no longer the
+    # name's client leaves the catalog under the name to the one that is.
+    successors: list[Any] = []
+
+    def taken_over(*args: Any, **kwargs: Any) -> int:
+        successors.append(copy.copy(manager._clients[NAME]))
+        manager._clients[NAME] = successors[0]
+        raise _Refused()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager, "_index_prompts", taken_over)
+        errors = await asyncio.wait_for(
+            manager.connect_server(limited.config, retry=False), WAIT
+        )
+    assert len(errors) == 1, errors
+    assert manager._clients.pop(NAME) is successors[0]
+    assert _indexed(limited)["tools"] and _indexed(limited)["resources"]
+
+    successors.clear()
+    indexed.clear()
+
+    async def index_and_be_taken_over(managed: Any) -> Any:
+        await index_capabilities(managed)
+        successors.append(copy.copy(managed))
+        manager._clients[NAME] = successors[0]
+        indexed.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(manager, "_index_capabilities", index_and_be_taken_over)
+        connect = asyncio.ensure_future(
+            manager.connect_server(limited.config, retry=False)
+        )
+        await asyncio.wait_for(indexed.wait(), WAIT)
+        connect.cancel()
+        await asyncio.wait_for(asyncio.wait({connect}), WAIT)
+    assert connect.cancelled()
+    assert manager._clients.pop(NAME) is successors[0]
+    assert all(_indexed(limited).values())
+
+    # And a handshake that succeeds keeps what it indexed.
+    await limited.connect()
+    assert all(_indexed(limited).values())
