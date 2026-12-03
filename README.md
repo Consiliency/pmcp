@@ -1872,6 +1872,54 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 **Important**: Don't add `pmcp` itself to this file. PMCP is configured
 in your MCP client config, not in the downstream server list.
 
+#### Modern downstream peer (operator opt-in, configuration only)
+
+PMCP is preparing an adapter for one downstream streamable HTTP server at the
+`2026-07-28` protocol revision ([adapter contract](specs/mcp-downstream-adapter.md)).
+This release accepts and validates the operator's definition. It does not
+yet send any modern request. Default configuration selects no modern peer,
+declares nothing new and writes no state.
+
+To select the peer, add a `modern` block to one `type: "http"` (or
+`"streamable-http"`) entry in your own config: a user-scope `.mcp.json` or
+the `-c`/`PMCP_CONFIG` file.
+
+```json
+{
+  "mcpServers": {
+    "peer": {
+      "type": "http",
+      "url": "https://peer.example/mcp",
+      "modern": {
+        "origin": "https://peer.example",
+        "revision": "2026-07-28",
+        "route_allowlist": ["tools/call"],
+        "credential_ref": "PEER_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
+
+- `origin` must be exactly `scheme://host[:port]` of `url`: lowercase, no
+  path, no trailing slash and no default port. It must use `https`; `http` is
+  allowed only for a loopback host.
+- `revision` must be `2026-07-28`.
+- `route_allowlist` is a non-empty list without duplicates. Each entry must be
+  `tools/call`, `resources/read` or `prompts/get`.
+- `credential_ref` is optional. It is the name of the environment variable
+  that holds the downstream credential, not the credential itself.
+- Only one entry may opt in. A second opt-in from any operator source refuses
+  both, even when one of them is invalid. An invalid block refuses only the
+  opt-in, and the server entry still loads as a legacy peer.
+- A project `.mcp.json` cannot opt in. A project entry with the same name
+  shadows your entry and removes the opt-in. Manifests, peers and gateway
+  tool arguments cannot opt in either.
+- `gateway.refresh` applies a change. If downstream requests are pending, it
+  needs `force=true`. Removing or shadowing the definition disables the peer.
+  `pmcp config status` shows the effective definition (`modern_peer`) or the
+  fixed refusal reasons (`modern_peer_refused`).
+
 #### Tenant Code-Mode Server Registration
 
 PMCP can broker a separate tenant code-mode MCP server as a normal downstream

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 import math
@@ -373,6 +374,12 @@ class _RefusesAuthCheck(_DictLikeModel):
             kept[DECLARATION_KEYS[0]] = True
         return kept
 
+    #: The raw ``modern`` block of this entry: an operator's opt-in to the
+    #: modern downstream adapter (``pmcp.config.modern``). Any shape is kept
+    #: so a malformed block refuses only the opt-in, never the whole file;
+    #: the loader honours it only from an operator source. Not serialized.
+    modern: Any = Field(default=None, exclude=True)
+
 
 class LocalMcpServerConfig(_RefusesAuthCheck):
     """Local process-backed MCP server configuration."""
@@ -440,6 +447,28 @@ class McpConfigFile(BaseModel):
 
 
 ConfigSourceName = Literal["project", "user", "custom"]
+
+
+@dataclass(frozen=True)
+class ModernPeerConfig:
+    """The effective operator definition of the one modern downstream peer.
+
+    Immutable. Built only by ``pmcp.config.modern`` from an operator source
+    (user-scope config or ``-c``), never from a project file, manifest, peer
+    or incoming request. The first five fields are the IF-M2 freeze;
+    ``server_name`` and ``endpoint`` bind it to its configured entry.
+    ``credential_ref`` names the operator environment variable holding the
+    downstream credential, never the value. ``definition_id`` is a digest of
+    every other field, so any change to the definition changes it.
+    """
+
+    origin: str
+    revision: str
+    route_allowlist: frozenset[str]
+    credential_ref: str | None
+    definition_id: str
+    server_name: str
+    endpoint: str
 
 
 class ConfigSourceInfo(BaseModel):
@@ -582,6 +611,13 @@ class ResolvedServerConfig(BaseModel):
     resolve_secret_refs: bool = Field(default=False, exclude=True)
     # Loader-derived authority bound to this effective operator definition.
     trust_tool_hints: bool = Field(default=False, exclude=True, strict=True)
+    #: This entry's modern-peer opt-in, parsed by the loader from an operator
+    #: source only (``pmcp.config.modern``). Not serialized.
+    modern_definition: ModernPeerConfig | None = Field(default=None, exclude=True)
+    #: The fixed reason an operator source's ``modern`` block on this entry
+    #: was refused. A refused block still counts as an opt-in claim, so it
+    #: can never leave a sibling definition enabled. Not serialized.
+    modern_refusal: str | None = Field(default=None, exclude=True)
 
 
 # === Registry Types ===

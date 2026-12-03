@@ -59,6 +59,7 @@ from pmcp.client.manager import (
     parse_request_id,
 )
 from pmcp.config.guidance import GuidanceConfig
+from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
     startup_skip_message,
     registry_allow_private_from_config,
@@ -274,6 +275,12 @@ from pmcp.secret_registry import (
 from pmcp.waits import bounded_wait
 
 logger = logging.getLogger(__name__)
+
+#: Fixed refresh error when the client manager could not apply a modern-peer
+#: definition change (no consumer detail is echoed).
+MODERN_CHANGE_NOT_APPLIED = (
+    "Modern downstream peer configuration change was not applied"
+)
 
 
 def _has_references(config: ResolvedServerConfig) -> bool:
@@ -1038,6 +1045,10 @@ class GatewayTools:
             self._load_provisioned_registry()
         )
         self._startup_observations: StartupObservationSnapshot = {}
+        # The modern-peer definition last delivered to the client manager's
+        # ``on_modern_config_changed`` (IF-M2); ``None`` until an accepted
+        # refresh delivers one.
+        self._modern_config: ModernPeerConfig | None = None
         self._transport_diagnostics = GatewayDiagnosticsInfo(
             transport="gateway",
             audit_buffer_size=self._audit_events.maxlen or 0,
@@ -2336,6 +2347,9 @@ class GatewayTools:
             # Filter out the gateway itself to prevent recursive connection
             # Uses command-based detection, not just name matching
             configs = filter_self_references(configs)
+            # The operator's effective modern-peer definition, from this same
+            # read; delivered below only if the refresh is accepted.
+            modern_current = effective_modern_peer(configs)
 
             manifest_servers = {}
             try:
@@ -2466,6 +2480,8 @@ class GatewayTools:
                             self._client_manager.get_active_tasks()
                         ),
                     )
+
+            modern_errors = await self._deliver_modern_config(modern_current)
 
             self.set_startup_observations(
                 build_startup_observation_snapshot(resolution)
@@ -2622,7 +2638,7 @@ class GatewayTools:
             # fails before a new connection can be attempted.
             self._client_manager.prune_lazy_configs(set(keep_by_name))
 
-            errors: list[str] = list(disconnect_errors)
+            errors: list[str] = modern_errors + disconnect_errors
             if to_connect:
                 errors += (
                     await self._client_manager.connect_all(
@@ -2685,6 +2701,30 @@ class GatewayTools:
                 mcp_tasks_seen=active_tasks_seen,
                 mcp_tasks_cancelled=active_tasks_cancelled,
             )
+
+    async def _deliver_modern_config(
+        self, current: ModernPeerConfig | None
+    ) -> list[str]:
+        """Deliver a modern-peer definition change of an accepted refresh.
+
+        Awaits the client manager's ``on_modern_config_changed(previous,
+        current)`` once when the effective definition changed; removal and
+        project shadowing deliver ``current=None``. A consumer failure leaves
+        the last delivered value in place, so the next accepted refresh
+        delivers the change again, and is reported as a fixed error.
+        """
+        previous = self._modern_config
+        if current == previous:
+            return []
+        consumer = getattr(self._client_manager, "on_modern_config_changed", None)
+        if consumer is not None:
+            try:
+                await consumer(previous, current)
+            except Exception:
+                logger.warning(MODERN_CHANGE_NOT_APPLIED)
+                return [MODERN_CHANGE_NOT_APPLIED]
+        self._modern_config = current
+        return []
 
     @staticmethod
     def _apply_credential_observation(info: ServerHealthInfo, observation: Any) -> None:

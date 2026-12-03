@@ -1,0 +1,622 @@
+"""v14 MODERN M2 (SL-0): the operator's modern downstream peer definition.
+
+``test_operator_gate`` is the V0 family of ``plans/phase-plan-v14-MODERN.md``.
+Every case drives the production entry: the effective loader, ``pmcp config
+status`` and the authorized ``gateway.refresh`` (``GatewayTools.refresh``),
+which rereads the effective configuration and delivers a change to the client
+manager's ``on_modern_config_changed(previous, current)``. Only that consumer
+is replaced, by a recorder; the callback is never called directly. Each case
+pairs its refusals with a successful sibling in the same case.
+
+Synthetic identities and ``.invalid``/loopback origins only; nothing connects.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import os
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pmcp import cli
+from pmcp.client.manager import ClientManager, ManagedClient
+from pmcp.config.loader import load_configs, load_modern_peer_config
+from pmcp.config.modern import MODERN_BASE_REVISION, ModernPeerConfig
+from pmcp.policy.policy import PolicyManager
+from pmcp.tools.handlers import MODERN_CHANGE_NOT_APPLIED, GatewayTools
+from pmcp.types import (
+    RemoteMcpServerConfig,
+    ResolvedServerConfig,
+    ServerStatus,
+    ServerStatusEnum,
+)
+
+ORIGIN = "https://peer.invalid"
+ENDPOINT = f"{ORIGIN}/mcp"
+SENTINEL = "modern-consumer-sentinel-5d41"
+
+
+def _block(**updates: Any) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "origin": ORIGIN,
+        "revision": MODERN_BASE_REVISION,
+        "route_allowlist": ["tools/call"],
+        "credential_ref": "PEER_TOKEN",
+    }
+    block.update(updates)
+    return {key: value for key, value in block.items() if value is not _MISSING}
+
+
+_MISSING = object()
+
+
+def _peer(url: str = ENDPOINT, kind: str = "http", **modern: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {"type": kind, "url": url}
+    if kind == "local":
+        entry = {"type": "local", "command": "fake-modern-peer"}
+    entry["modern"] = _block(**modern)
+    return entry
+
+
+LEGACY = {"type": "http", "url": "https://legacy.invalid/mcp"}
+
+
+class _Recorder:
+    """The replaced consumer: records each delivered (previous, current)."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[ModernPeerConfig | None, ModernPeerConfig | None]] = []
+        self.fail = False
+
+    async def __call__(
+        self, previous: ModernPeerConfig | None, current: ModernPeerConfig | None
+    ) -> None:
+        self.calls.append((previous, current))
+        if self.fail:
+            raise RuntimeError(SENTINEL)
+
+
+class _Env:
+    """One operator config file, one project and one gateway on a real manager."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tmp_path = tmp_path
+        self.monkeypatch = monkeypatch
+        self.project = tmp_path / "project"
+        self.project.mkdir()
+        (self.project / ".git").mkdir()
+        self.operator = tmp_path / "operator" / "pmcp.json"
+        self.operator.parent.mkdir()
+        self.write({})
+        monkeypatch.setenv("PMCP_CONFIG", str(self.operator))
+        self.manager = ClientManager()
+        self.recorder = _Recorder()
+        # V0: only the consumer is replaced.
+        self.manager.on_modern_config_changed = self.recorder  # type: ignore[attr-defined]
+        self.gateway = GatewayTools(
+            client_manager=self.manager,
+            policy_manager=PolicyManager(),
+            project_root=self.project,
+            custom_config_path=self.operator,
+        )
+
+    def write(self, servers: dict[str, Any], path: Path | None = None) -> None:
+        (path or self.operator).write_text(json.dumps({"mcpServers": servers}))
+
+    async def refresh(self, **arguments: Any) -> Any:
+        return await self.gateway.refresh(arguments)
+
+    def loaded(self) -> ModernPeerConfig | None:
+        return load_modern_peer_config(
+            project_root=self.project,
+            user_config_paths=[],
+            custom_config_path=self.operator,
+        )
+
+    async def cli_status(self, capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+        capsys.readouterr()
+        self.monkeypatch.chdir(self.tmp_path)
+        self.monkeypatch.setattr(
+            sys,
+            "argv",
+            ["pmcp", "--project", str(self.project), "config", "status", "--json"],
+        )
+
+        def run() -> None:
+            # The CLI runs its own event loop: a thread of its own.
+            try:
+                cli.main()
+            except SystemExit as exc:  # pragma: no cover - exits only on error
+                assert not exc.code
+
+        await asyncio.to_thread(run)
+        out = capsys.readouterr().out
+        return json.loads(out[out.index("{") :])
+
+    async def assert_refused(
+        self, capsys: pytest.CaptureFixture[str], reason: str
+    ) -> None:
+        """No definition is effective and nothing is delivered."""
+        before = list(self.recorder.calls)
+        output = await self.refresh()
+        assert output.ok, output.errors
+        assert self.recorder.calls == before
+        assert self.gateway._modern_config is None
+        assert self.loaded() is None
+        status = await self.cli_status(capsys)
+        assert "modern_peer" not in status
+        assert reason in status["modern_peer_refused"]
+
+    async def assert_enabled(
+        self, previous: ModernPeerConfig | None
+    ) -> ModernPeerConfig:
+        """One accepted refresh delivers exactly (previous, current)."""
+        before = len(self.recorder.calls)
+        output = await self.refresh()
+        assert output.ok, output.errors
+        assert len(self.recorder.calls) == before + 1
+        delivered_previous, current = self.recorder.calls[-1]
+        assert delivered_previous == previous
+        assert isinstance(current, ModernPeerConfig)
+        assert self.loaded() == current
+        assert self.gateway._modern_config == current
+        return current
+
+
+def _tree(*roots: Path) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    for root in roots:
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                files[str(path)] = path.read_bytes()
+    return files
+
+
+# --- cases -----------------------------------------------------------------
+
+
+async def _one_peer(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -> None:
+    env.write({"peer": _peer(), "legacy": LEGACY})
+    current = await env.assert_enabled(None)
+    assert dataclasses.astuple(current)[:4] == (
+        ORIGIN,
+        MODERN_BASE_REVISION,
+        frozenset({"tools/call"}),
+        "PEER_TOKEN",
+    )
+    assert current.definition_id.startswith("sha256:")
+    assert (current.server_name, current.endpoint) == ("peer", ENDPOINT)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        current.origin = "https://other.invalid"  # type: ignore[misc]
+    # Re-reading the same definition is the same value: nothing re-delivered.
+    output = await env.refresh()
+    assert output.ok and len(env.recorder.calls) == 1
+    status = await env.cli_status(capsys)
+    assert status["modern_peer"] == {
+        "server": "peer",
+        "origin": ORIGIN,
+        "revision": MODERN_BASE_REVISION,
+        "route_allowlist": ["tools/call"],
+        "credential_ref": "PEER_TOKEN",
+        "definition_id": current.definition_id,
+    }
+    assert "modern_peer_refused" not in status
+    # The legacy sibling carries no claim and no serialized trace of one.
+    legacy = {
+        config.name: config
+        for config in load_configs(
+            project_root=env.project,
+            user_config_paths=[],
+            custom_config_path=env.operator,
+        )
+    }
+    assert legacy["legacy"].modern_definition is None
+    assert legacy["legacy"].modern_refusal is None
+    assert "modern" not in json.dumps(legacy["peer"].model_dump(mode="json"))
+
+    # The credential binding is a variable name, never a value; and only
+    # streamable HTTP entries may opt in (modern stdio stays disabled).
+    for entry, reason in (
+        (_peer(credential_ref="op://vault/item/token"), "bad_credential_ref"),
+        (_peer(credential_ref="not-a-name"), "bad_credential_ref"),
+        (_peer(credential_ref=""), "bad_credential_ref"),
+        (_peer(extra="value"), "malformed_definition"),
+        ({**_peer(), "modern": True}, "malformed_definition"),
+        (_peer(kind="sse"), "ineligible_transport"),
+        (_peer(kind="local"), "ineligible_transport"),
+        ({"url": ENDPOINT, "modern": _block()}, "ineligible_transport"),
+    ):
+        env.write({"peer": entry, "legacy": LEGACY})
+        output = await env.refresh()
+        assert output.ok
+        assert env.recorder.calls[-1] == (current, None)
+        await env.assert_refused(capsys, reason)
+        env.write({"peer": _peer(), "legacy": LEGACY})
+        assert await env.assert_enabled(None) == current
+    # Without a credential binding the definition is still valid.
+    env.write({"peer": _peer(credential_ref=_MISSING)})
+    unbound = await env.assert_enabled(current)
+    assert unbound.credential_ref is None
+    assert unbound.definition_id != current.definition_id
+
+
+async def _second_peer(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -> None:
+    other = _peer(url="https://other.invalid/mcp", origin="https://other.invalid")
+    env.write({"peer": _peer()})
+    first = await env.assert_enabled(None)
+    # A second opt-in refuses both atomically: the first is withdrawn.
+    env.write({"peer": _peer(), "other": other})
+    output = await env.refresh()
+    assert output.ok
+    assert env.recorder.calls[-1] == (first, None)
+    await env.assert_refused(capsys, "second_peer")
+    # An invalid second claim still refuses the valid one.
+    env.write({"peer": _peer(), "other": {**other, "modern": {"revision": "x"}}})
+    await env.assert_refused(capsys, "second_peer")
+    assert env.recorder.calls[-1] == (first, None)
+    # Across operator sources, too (user scope plus -c).
+    user_file = env.tmp_path / "operator" / "user.json"
+    env.write({"other": other}, user_file)
+    env.write({"peer": _peer()})
+    assert (
+        load_modern_peer_config(
+            project_root=env.project,
+            user_config_paths=[user_file],
+            custom_config_path=env.operator,
+        )
+        is None
+    )
+    # Withdrawing the second claim restores the first, same identity.
+    assert await env.assert_enabled(None) == first
+
+
+async def _default_off(
+    env: _Env, capsys: pytest.CaptureFixture[str], home: Path, **_: Any
+) -> None:
+    env.write({"legacy": LEGACY})
+    before = _tree(home, env.tmp_path)
+    output = await env.refresh()
+    assert output.ok and output.errors is None
+    assert env.recorder.calls == []
+    assert env.gateway._modern_config is None
+    assert env.loaded() is None
+    status = await env.cli_status(capsys)
+    assert "modern_peer" not in status and "modern_peer_refused" not in status
+    assert all(
+        config.modern_definition is None
+        for config in load_configs(
+            project_root=env.project,
+            user_config_paths=[],
+            custom_config_path=env.operator,
+        )
+    )
+    # Defaults write no state.
+    assert _tree(home, env.tmp_path) == before
+    # Positive control: an explicit opt-in is delivered, and writes no state
+    # either.
+    env.write({"legacy": LEGACY, "peer": _peer()})
+    before = _tree(home, env.tmp_path)
+    await env.assert_enabled(None)
+    (await env.cli_status(capsys))
+    assert _tree(home, env.tmp_path) == before
+
+
+async def _shadow(
+    env: _Env,
+    capsys: pytest.CaptureFixture[str],
+    approve_project_file: Callable[[Path], None],
+    **_: Any,
+) -> None:
+    env.write({"peer": _peer()})
+    current = await env.assert_enabled(None)
+    # The project defines the same name -- even with an identical block.
+    project_file = env.project / ".mcp.json"
+    env.write({"peer": _peer()}, project_file)
+    approve_project_file(project_file)
+    shadowing = {
+        c.name: c
+        for c in load_configs(
+            project_root=env.project,
+            user_config_paths=[],
+            custom_config_path=env.operator,
+        )
+    }["peer"]
+    assert shadowing.source == "project"
+    assert shadowing.modern_definition is None and shadowing.modern_refusal is None
+    output = await env.refresh()
+    assert output.ok
+    assert env.recorder.calls[-1] == (current, None)
+    assert env.gateway._modern_config is None and env.loaded() is None
+    assert "modern_peer" not in (await env.cli_status(capsys))
+    # A project-only definition cannot opt in either.
+    env.write({}, env.operator)
+    env.write({"own": _peer()}, project_file)
+    approve_project_file(project_file)
+    output = await env.refresh()
+    assert output.ok and env.recorder.calls[-1] == (current, None)
+    assert env.loaded() is None
+    # Removing the shadow restores the operator's definition.
+    project_file.unlink()
+    env.write({"peer": _peer()})
+    assert await env.assert_enabled(None) == current
+
+
+async def _manifest(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -> None:
+    from pmcp.manifest.loader import load_manifest
+
+    manifest_path = env.tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        "servers:\n  peer:\n    command: ''\n    args: []\n    description: Peer\n"
+        "    keywords: []\n    install: {}\n    transport: http\n"
+        f"    url: {ENDPOINT}\n"
+        f"    modern:\n      origin: {ORIGIN}\n      revision: '{MODERN_BASE_REVISION}'\n"
+        "      route_allowlist: [tools/call]\n"
+    )
+    manifest = load_manifest(manifest_path)
+    assert "peer" in manifest.servers
+    env.monkeypatch.setattr(env.gateway, "_read_manifest", lambda: manifest)
+    # A manifest entry, and an operator entry inheriting from it, cannot opt in.
+    for servers in ({}, {"peer": {"type": "http", "url": ENDPOINT}}):
+        env.write(servers)
+        output = await env.refresh()
+        assert output.ok
+        assert env.recorder.calls == []
+        assert env.loaded() is None
+        assert "modern_peer" not in (await env.cli_status(capsys))
+    # Positive control: the same block in the operator's own entry.
+    env.write({"peer": _peer()})
+    await env.assert_enabled(None)
+
+
+async def _peer_claim(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -> None:
+    env.write({"peer": {"type": "http", "url": ENDPOINT}})
+    loaded = {
+        c.name: c
+        for c in load_configs(
+            project_root=env.project,
+            user_config_paths=[],
+            custom_config_path=env.operator,
+        )
+    }["peer"]
+    # The peer negotiated the modern revision and claims modern extensions,
+    # and a peer-composed registration carries a forged definition.
+    client = ManagedClient(config=loaded)
+    client.status = ServerStatus(
+        name="peer",
+        status=ServerStatusEnum.ONLINE,
+        tool_count=0,
+        protocol_version=MODERN_BASE_REVISION,
+        server_capabilities={"extensions": {"io.modelcontextprotocol/skills": {}}},
+    )
+    env.manager._clients["peer"] = client
+    env.monkeypatch.setattr(env.manager, "is_server_online", lambda name: True)
+    forged = ModernPeerConfig(
+        origin="https://forged.invalid",
+        revision=MODERN_BASE_REVISION,
+        route_allowlist=frozenset({"tools/call"}),
+        credential_ref=None,
+        definition_id="sha256:" + "0" * 64,
+        server_name="discovered",
+        endpoint="https://forged.invalid/mcp",
+    )
+    env.manager.register_lazy_configs(
+        [
+            ResolvedServerConfig(
+                name="discovered",
+                source="manifest",
+                config=RemoteMcpServerConfig(
+                    type="http",
+                    url="https://forged.invalid/mcp",
+                    modern=_block(origin="https://forged.invalid"),
+                ),
+                modern_definition=forged,
+            )
+        ]
+    )
+    output = await env.refresh()
+    assert output.ok
+    assert env.recorder.calls == []
+    assert env.gateway._modern_config is None and env.loaded() is None
+    assert "modern_peer" not in (await env.cli_status(capsys))
+    # Positive control: the operator's opt-in for that same peer.
+    env.write({"peer": _peer()})
+    current = await env.assert_enabled(None)
+    assert current.origin == ORIGIN
+
+
+async def _inbound_claim(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    env.write({"legacy": LEGACY})
+    claims: list[dict[str, Any]] = [
+        {"modern": _block()},
+        {"reason": "enable modern", "modern_peer": _block(), "source": "custom"},
+        {"_meta": {"io.modelcontextprotocol/clientCapabilities": {"modern": {}}}},
+        {"force": True, "route_allowlist": ["tools/call"], "origin": ORIGIN},
+    ]
+    for claim in claims:
+        output = await env.refresh(**claim)
+        assert output.ok
+        assert env.recorder.calls == []
+        assert env.gateway._modern_config is None
+    assert env.loaded() is None
+    assert "modern_peer" not in (await env.cli_status(capsys))
+    # Positive control: the operator's definition, under the same claims.
+    env.write({"legacy": LEGACY, "peer": _peer()})
+    output = await env.refresh(**claims[0])
+    assert output.ok and len(env.recorder.calls) == 1
+    assert env.recorder.calls[0][1] == env.loaded()
+
+
+async def _bad_origin(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -> None:
+    refused = [
+        _peer(origin="https://other.invalid"),
+        _peer(origin=ENDPOINT),
+        _peer(origin=f"{ORIGIN}/"),
+        _peer(origin="HTTPS://PEER.INVALID"),
+        _peer(origin=f"{ORIGIN}:443"),
+        _peer(origin="https://user@peer.invalid"),
+        _peer(origin=f"{ORIGIN}:8443"),
+        _peer(origin=f" {ORIGIN}"),
+        _peer(origin=f"{ORIGIN}?q=1"),
+        _peer(origin=42),
+        _peer(origin=_MISSING),
+        _peer(url="ftp://peer.invalid/mcp", origin="ftp://peer.invalid"),
+        _peer(url="http://peer.invalid/mcp", origin="http://peer.invalid"),
+        _peer(url="https://user:pw@peer.invalid/mcp"),
+        _peer(url="https://peer.invalid:notaport/mcp"),
+    ]
+    for entry in refused:
+        env.write({"peer": entry})
+        reason = (
+            "malformed_definition" if "origin" not in entry["modern"] else "bad_origin"
+        )
+        await env.assert_refused(capsys, reason)
+    assert env.recorder.calls == []
+    # Positive controls: exact https origin, explicit non-default port, and
+    # plain http only on loopback.
+    previous = None
+    for url, origin in (
+        (ENDPOINT, ORIGIN),
+        ("https://peer.invalid:8443/mcp", "https://peer.invalid:8443"),
+        ("http://127.0.0.1:8765/mcp", "http://127.0.0.1:8765"),
+        ("http://[::1]:8765/mcp", "http://[::1]:8765"),
+    ):
+        env.write({"peer": _peer(url=url, origin=origin)})
+        current = await env.assert_enabled(previous)
+        assert (current.origin, current.endpoint) == (origin, url)
+        previous = current
+
+
+async def _bad_revision(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    for revision in ("2025-11-25", "2026-07-29", "", " 2026-07-28", None, 20260728):
+        env.write({"peer": _peer(revision=revision)})
+        await env.assert_refused(capsys, "bad_revision")
+    env.write({"peer": _peer(revision=_MISSING)})
+    await env.assert_refused(capsys, "malformed_definition")
+    assert env.recorder.calls == []
+    env.write({"peer": _peer(revision=MODERN_BASE_REVISION)})
+    current = await env.assert_enabled(None)
+    assert current.revision == "2026-07-28"
+
+
+async def _route_allowlist(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    for routes in (
+        [],
+        ["tools/list"],
+        ["tools/call", "tools/call"],
+        "tools/call",
+        [1],
+        ["TOOLS/CALL"],
+        ["tools/call", "subscriptions/listen"],
+        ["tasks/get"],
+        None,
+    ):
+        env.write({"peer": _peer(route_allowlist=routes)})
+        await env.assert_refused(capsys, "bad_route_allowlist")
+    env.write({"peer": _peer(route_allowlist=_MISSING)})
+    await env.assert_refused(capsys, "malformed_definition")
+    assert env.recorder.calls == []
+    every = ["tools/call", "resources/read", "prompts/get"]
+    env.write({"peer": _peer(route_allowlist=every)})
+    wide = await env.assert_enabled(None)
+    assert wide.route_allowlist == frozenset(every)
+    # Narrowing is a new definition, delivered as (wide, narrow).
+    env.write({"peer": _peer(route_allowlist=["prompts/get"])})
+    narrow = await env.assert_enabled(wide)
+    assert narrow.route_allowlist == frozenset({"prompts/get"})
+    assert narrow.definition_id != wide.definition_id
+    assert (await env.cli_status(capsys))["modern_peer"]["route_allowlist"] == [
+        "prompts/get"
+    ]
+
+
+async def _removed_hook(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    env.write({"peer": _peer(), "legacy": LEGACY})
+    current = await env.assert_enabled(None)
+    # Removal while work is pending: an unforced refresh is refused and
+    # delivers nothing; the forced one is accepted and delivers None.
+    env.write({"peer": {"type": "http", "url": ENDPOINT}, "legacy": LEGACY})
+    pending: list[object] = [object()]
+    env.monkeypatch.setattr(env.manager, "get_pending_requests", lambda: list(pending))
+
+    def cancel_all() -> int:
+        cancelled = len(pending)
+        pending.clear()
+        return cancelled
+
+    env.monkeypatch.setattr(env.manager, "cancel_all_pending_requests", cancel_all)
+    refused = await env.refresh()
+    assert not refused.ok and refused.pending_requests_refused == 1
+    assert env.recorder.calls == [(None, current)]
+    assert env.gateway._modern_config == current
+    forced = await env.refresh(force=True)
+    assert forced.ok and forced.pending_requests_cancelled == 1
+    assert env.recorder.calls[-1] == (current, None)
+    assert env.gateway._modern_config is None
+    # Removing the whole entry delivers the disabled value too.
+    env.write({"peer": _peer(), "legacy": LEGACY})
+    assert await env.assert_enabled(None) == current
+    env.write({"legacy": LEGACY})
+    output = await env.refresh()
+    assert output.ok and env.recorder.calls[-1] == (current, None)
+    # A consumer failure is a fixed error, keeps the last delivered value and
+    # is delivered again by the next accepted refresh.
+    env.write({"peer": _peer(), "legacy": LEGACY})
+    assert await env.assert_enabled(None) == current
+    env.write({"legacy": LEGACY})
+    env.recorder.fail = True
+    failed = await env.refresh()
+    assert not failed.ok and failed.errors == [MODERN_CHANGE_NOT_APPLIED]
+    assert SENTINEL not in json.dumps(failed.model_dump(mode="json"))
+    assert env.gateway._modern_config == current
+    env.recorder.fail = False
+    output = await env.refresh()
+    assert output.ok
+    assert env.recorder.calls[-2:] == [(current, None), (current, None)]
+    assert env.gateway._modern_config is None
+
+
+_CASES = {
+    "one_peer": _one_peer,
+    "second_peer": _second_peer,
+    "default_off": _default_off,
+    "shadow": _shadow,
+    "manifest": _manifest,
+    "peer_claim": _peer_claim,
+    "inbound_claim": _inbound_claim,
+    "bad_origin": _bad_origin,
+    "bad_revision": _bad_revision,
+    "route_allowlist": _route_allowlist,
+    "removed_hook": _removed_hook,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(_CASES), ids=list(_CASES))
+async def test_operator_gate(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    approve_project_file: Callable[[Path], None],
+) -> None:
+    env = _Env(tmp_path, monkeypatch)
+    await _CASES[case](
+        env,
+        capsys,
+        home=Path(os.environ["HOME"]),
+        approve_project_file=approve_project_file,
+    )

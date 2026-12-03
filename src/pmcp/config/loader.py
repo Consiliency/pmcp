@@ -30,6 +30,7 @@ from pmcp.types import (
     LocalMcpServerConfig,
     McpConfigFile,
     McpServerConfig,
+    ModernPeerConfig,
     RemoteMcpServerConfig,
     ResolvedServerConfig,
     StartupPolicyDiagnostic,
@@ -1393,6 +1394,7 @@ def load_configs(
                         user_path.parent,
                     )
                     if resolved:
+                        _note_modern_claim(resolved, config)
                         configs.append(resolved)
                         seen_servers.add(name)
                 else:
@@ -1423,6 +1425,7 @@ def load_configs(
                         resolved_custom_path.parent,
                     )
                     if resolved:
+                        _note_modern_claim(resolved, config)
                         configs.append(resolved)
                         seen_servers.add(name)
 
@@ -1451,6 +1454,45 @@ def load_configs(
         f"Loaded {len(configs)} server configs from {len(seen_servers)} unique servers"
     )
     return configs
+
+
+def _note_modern_claim(resolved: ResolvedServerConfig, config: McpServerConfig) -> None:
+    """Record an operator entry's modern-peer opt-in claim on ``resolved``.
+
+    Called only for operator sources (user scope, ``-c``): a project entry's
+    ``modern`` block is never parsed, and a project entry of the same name
+    shadows the operator's, so the opt-in is lost with it.
+    """
+    if config.modern is None:
+        return
+    from pmcp.config.modern import parse_modern_definition
+
+    parsed = parse_modern_definition(resolved.name, resolved.source, config)
+    if isinstance(parsed, str):
+        resolved.modern_refusal = parsed
+    else:
+        resolved.modern_definition = parsed
+
+
+def load_modern_peer_config(
+    project_root: Path | None = None,
+    user_config_paths: Sequence[Path] | None = None,
+    custom_config_path: Path | None = None,
+) -> ModernPeerConfig | None:
+    """The effective operator modern-peer definition, or ``None``.
+
+    Reads the effective configuration exactly as :func:`load_configs` does;
+    see ``pmcp.config.modern``. Writes nothing.
+    """
+    from pmcp.config.modern import effective_modern_peer
+
+    return effective_modern_peer(
+        load_configs(
+            project_root=project_root,
+            user_config_paths=user_config_paths,
+            custom_config_path=custom_config_path,
+        )
+    )
 
 
 def load_disabled_auto_start(
