@@ -199,6 +199,7 @@ async def test_three_method_result_guard_before_success(
     redact.assert_not_called()
     (event,) = gateway._audit_events
     assert event.method == method and event.action == "result_guard"
+    assert event.server_name == SERVER
     assert event.outcome == "refused"
     if payload.get("resultType") in ("input_required", "upload_required"):
         assert event.result_guard_reason == "interaction_required"
@@ -566,6 +567,7 @@ async def test_tasks_result_decoded_files_metadata_removed(wired, encodings, cap
     events = list(gateway._audit_events)
     assert [event.action for event in events] == ["result_guard", "tasks_result"]
     assert events[0].dropped_meta_count == 1
+    assert events[0].server_name == SERVER
     assert events[0].dropped_meta_key == FILES_META_KEY
     assert _LAST_AUDIT.get().action == "tasks_result"
     rendered = (

@@ -2247,8 +2247,11 @@ def test_every_downstream_request_method_is_classified() -> None:
                 ):
                     tasks_constants.add((func.name, n.value))
     assert sends == SEND_METHODS
-    # every `tasks/*` string in src/pmcp is the method of a bound send
-    assert tasks_constants == {(func, method) for func, method in TASK_SENDS}
+    # Task literals identify bound sends, plus the decoded-payload guard's
+    # fixed audit observation. SEND_METHODS still permits no additional send.
+    assert tasks_constants == {(func, method) for func, method in TASK_SENDS} | {
+        ("tasks_result", "tasks/result"),
+    }
 
 
 @pytest.mark.asyncio
