@@ -149,6 +149,11 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     # to see duplicate keys at any depth, which `load_json` does not take.
     # Any failure is only "malformed claim"; no parser message is kept.
     "config/modern.py::operator_claim_names": ("json", "loads"),
+    # The modern downstream adapter's bounded parser (v14 MODERN M1) needs
+    # object_pairs_hook (duplicate members) and parse_constant (non-finite),
+    # which `load_json` does not take. Bytes and depth are bounded before it
+    # runs; any failure is the fixed `malformed_peer`, no parser text kept.
+    "client/modern_adapter.py::parse_bounded_json": ("json", "loads"),
 }
 
 _DOTENV = frozenset({"dotenv_values", "load_dotenv"})
@@ -1813,6 +1818,25 @@ async def _drive_remote(transport: str, port: int) -> Any:
     return errors, [status.last_error for status in manager.get_all_server_statuses()]
 
 
+async def _drive_modern(port: int) -> Any:
+    from pmcp.client.modern_adapter import ModernAdapter
+    from pmcp.types import ModernPeerConfig
+
+    origin = _GRID_URL[0].rsplit("/", 1)[0]
+    adapter = ModernAdapter(
+        ModernPeerConfig(
+            origin=origin,
+            revision="2026-07-28",
+            route_allowlist=frozenset({"tools/call"}),
+            credential_ref=None,
+            definition_id="grid",
+            server_name="probe",
+            endpoint=_GRID_URL[0],
+        )
+    )
+    return await asyncio.wait_for(adapter.discover(), 30)
+
+
 async def _drive_wire_probe(transport: str, port: int) -> Any:
     from pmcp.client.probe import probe_server
     from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig
@@ -1861,6 +1885,7 @@ _HTTP_SITE_DRIVERS: dict[str, list[Any]] = {
         functools.partial(_drive_remote, "http")
     ],
     "client/manager.py::_connect_sse": [functools.partial(_drive_remote, "sse")],
+    "client/modern_adapter.py::_exchange": [_drive_modern],
 }
 
 

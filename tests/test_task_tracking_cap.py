@@ -967,6 +967,10 @@ SNAPSHOT_SITES: dict[str, str] = {
     "client/manager.py:_cancel_tracked_for_teardown": "re-reads each; gone = cancel from custody",
     # the user-facing calls: read before the await, record the reply after
     "client/manager.py:get_task": "context read before the await",
+    # v14 MODERN M1: the modern peer's catalog is withdrawn before any await
+    # (task custody kept, drop_tasks=False); after it, only a legacy client of
+    # the same entry is disconnected, through disconnect_server's own teardown
+    "client/manager.py:on_modern_config_changed": "via disconnect_server",
     "client/manager.py:get_task_result_with_task": "context read once, before any await",
     "client/manager.py:cancel_task": "record read before the await",
     # the handlers: counts, or a read with no await before its use

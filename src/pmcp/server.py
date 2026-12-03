@@ -1110,6 +1110,10 @@ class GatewayServer:
             )
 
         self._gateway_tools.note_configs(configs)
+        # The startup modern-peer definition is the first delivered value
+        # (IF-M2), before any legacy registration: its entry never takes the
+        # legacy route while opted in.
+        await self._gateway_tools.seed_modern_config(configs)
 
         enabled_auto_start = load_enabled_auto_start(
             project_root=self._project_root,
@@ -1251,6 +1255,9 @@ class GatewayServer:
             raise RuntimeError("Another gateway instance is already running")
 
         try:
+            # One local owner over stdio: the only upstream binding the modern
+            # downstream adapter is qualified for in this slice.
+            self._client_manager.set_modern_upstream_binding("local_stdio")
             await self.initialize()
 
             if self._server is None:

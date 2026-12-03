@@ -68,7 +68,11 @@ from pmcp.credential_state import (
     REASONS,
     CredentialUnavailableError,
 )
-from pmcp.env_store import bind_project_root, sanitized_subprocess_env
+from pmcp.env_store import (
+    bind_project_root,
+    credential_value,
+    sanitized_subprocess_env,
+)
 from pmcp import auth_check as _auth_check
 from pmcp import secret_refs as _secret_refs
 from pmcp.secret_refs import SpawnSecrets
@@ -100,10 +104,20 @@ from pmcp.resource_routing import (
     with_safe_meta,
 )
 from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_terminal
+from pmcp.client.modern_adapter import (
+    DEFAULT_LIMITS as MODERN_DEFAULT_LIMITS,
+    AdapterLimits,
+    AdapterRefused,
+    ModernAdapter,
+    ModernPeerError,
+    admit_tool_schema,
+    allowed_listings,
+)
 from pmcp.subscriptions import CatalogEventSink
 from pmcp.validation import normalized_executable_name
 from pmcp.types import (
     LocalMcpServerConfig,
+    ModernPeerConfig,
     UNUSABLE_TASK_VALUE,
     task_duration_from_wire,
     task_hint_is_usable,
@@ -667,6 +681,16 @@ def _reserved_name(name: str) -> bool:
     from pmcp.skills.upstream import is_reserved_server_name
 
     return is_reserved_server_name(name) and first_party_skills_switch_on()
+
+
+#: The gateway's own inbound credential names: a modern definition may not
+#: send them downstream.
+_GATEWAY_INBOUND_CREDENTIALS = frozenset({"PMCP_AUTH_TOKEN"})
+#: Fixed refusal of such a definition (no value echoed).
+MODERN_CREDENTIAL_REFUSED = (
+    "Modern downstream peer refused: its credential_ref names the gateway's "
+    "own inbound credential"
+)
 
 
 def _without_reserved_names(
@@ -1782,6 +1806,14 @@ class ClientManager:
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._result_guard_sink: Callable[[ResultGuardObservation], None] | None = None
         self._clients: dict[str, ManagedClient] = {}
+        # The modern downstream peer (v14 MODERN, M1): its adapter while the
+        # operator definition is effective, the upstream binding the gateway
+        # serves (only ``local_stdio`` is qualified in this slice) and the
+        # names of its tools whose schemas were refused at ingestion.
+        self._modern: ModernAdapter | None = None
+        self._modern_binding: str | None = None
+        self._modern_limits: AdapterLimits = MODERN_DEFAULT_LIMITS
+        self._modern_excluded: frozenset[str] = frozenset()
         self._tools: dict[str, ToolInfo] = {}
         #: Keyed by `(server_name, uri)`, the pair itself -- never by the
         #: `server_name::uri` policy ID, which two different pairs can spell
@@ -2140,6 +2172,7 @@ class ClientManager:
         """
         kept, refused = _without_reserved_names(configs)
         reserved = {config.name for config in configs} - {c.name for c in kept}
+        kept = self._without_modern_entry(kept)
         if publish:
             for config in kept:
                 self.publish_config(config)
@@ -2201,6 +2234,7 @@ class ClientManager:
         still current and their resolutions, and returns error messages.
         """
         configs, errors = _without_reserved_names(configs)
+        configs = self._without_modern_entry(configs)
         for config in configs:
             if prepared is None or config.name not in prepared:
                 self.publish_config(config)
@@ -2478,6 +2512,7 @@ class ClientManager:
             configs: List of server configurations to register for lazy start
         """
         configs, _refused = _without_reserved_names(configs)
+        configs = self._without_modern_entry(configs)
         for config in configs:
             name = config.name
             # Publish the resolved definition even if a failed disconnect
@@ -6436,6 +6471,192 @@ class ClientManager:
             raise UnsupportedResult(reason)
         return result
 
+    # --- Modern downstream peer (v14 MODERN, M1) ----------------------------
+
+    def set_modern_upstream_binding(self, binding: str | None) -> None:
+        """Record the upstream binding the gateway serves.
+
+        Only ``local_stdio`` -- one local owner over stdio, process-scoped --
+        is qualified in this slice: its adapter descriptors and catalog die
+        with the process. Under any other binding (HTTP upstream, where
+        descriptors must be partitioned by verified principal or kept
+        request-local) the modern peer is never contacted and every modern
+        dispatch refuses ``unqualified_route``."""
+        self._modern_binding = binding
+
+    def modern_server_name(self) -> str | None:
+        """The server entry the modern peer occupies, while it is effective."""
+        adapter = self._modern
+        return adapter.config.server_name if adapter is not None else None
+
+    def modern_excluded_refusal(self, tool_id: str) -> str | None:
+        """``schema_unsupported`` for a modern tool excluded at ingestion."""
+        return "schema_unsupported" if tool_id in self._modern_excluded else None
+
+    def _modern_adapter_for(self, server_name: str) -> ModernAdapter | None:
+        adapter = self._modern
+        if adapter is not None and adapter.config.server_name == server_name:
+            return adapter
+        return None
+
+    def _without_modern_entry(
+        self, configs: list[ResolvedServerConfig]
+    ) -> list[ResolvedServerConfig]:
+        """``configs`` without the entry the modern peer occupies: it never
+        takes the legacy initialize/initialized route while opted in."""
+        name = self.modern_server_name()
+        if name is None:
+            return configs
+        return [config for config in configs if config.name != name]
+
+    def _modern_pending(self, server: str | None) -> list[PendingRequest]:
+        adapter = self._modern
+        if adapter is None or (server and server != adapter.config.server_name):
+            return []
+        return [
+            PendingRequest(
+                request_id=entry.request_id,
+                server_name=adapter.config.server_name,
+                tool_id=entry.label,
+                started_at=entry.started_at,
+                last_heartbeat=entry.started_at,
+                timeout_ms=int(entry.timeout_s * 1000),
+                future=entry.task,
+                method=entry.method,
+            )
+            for entry in adapter.pending_entries()
+            if entry.task is not None
+        ]
+
+    def _note_modern_drops(self, method: str, count: int) -> None:
+        if self._result_guard_sink is None or method not in (
+            "tools/call",
+            "resources/read",
+            "prompts/get",
+        ):
+            return
+        adapter = self._modern
+        self._result_guard_sink(
+            ResultGuardObservation(
+                method=method,  # type: ignore[arg-type]
+                protocol_version=None,
+                dropped_meta_count=count,
+                server_name=adapter.config.server_name if adapter else None,
+                dropped_meta_key=FILES_META_KEY,
+            )
+        )
+
+    async def on_modern_config_changed(
+        self,
+        previous: ModernPeerConfig | None,
+        current: ModernPeerConfig | None,
+    ) -> None:
+        """Apply an effective modern-peer definition change (IF-M2).
+
+        Disablement first: new dispatch refuses, pending requests are
+        cancelled and drained, the descriptor is dropped and the peer's
+        catalog entries are withdrawn. Durable task custody is never deleted
+        (``drop_tasks=False``) and nothing is replayed. An enabled definition
+        then gets a fresh adapter; under the qualified ``local_stdio`` binding
+        it discovers the peer and publishes its bounded catalog atomically.
+
+        Raises (and so leaves the last delivered value in place) for a
+        definition whose ``credential_ref`` names the gateway's own inbound
+        credential.
+        """
+        if current is not None and current.credential_ref is not None:
+            if current.credential_ref.upper() in _GATEWAY_INBOUND_CREDENTIALS:
+                raise ValueError(MODERN_CREDENTIAL_REFUSED)
+        old = self._modern
+        if old is not None:
+            # Withdraw first (descriptors and catalog entries; task custody
+            # kept), then cancel and drain what is pending.
+            self._modern = None
+            self._modern_excluded = frozenset()
+            self._remove_server_indexes(old.config.server_name, drop_tasks=False)
+            await old.disable()
+        if current is None:
+            return
+        name = current.server_name
+        if name in self._clients:
+            # The same entry connected on the legacy route before it was
+            # opted in: it leaves that route.
+            await self.disconnect_server(name, force=True)
+        if name not in self._clients:
+            self._lazy_configs.pop(name, None)
+            self._servers.pop(name, None)
+        credential = (
+            credential_value(current.credential_ref, root=self._project_root)
+            if current.credential_ref is not None
+            else None
+        )
+        adapter = ModernAdapter(
+            current,
+            credential=credential,
+            limits=self._modern_limits,
+            drop_sink=self._note_modern_drops,
+            clock=self._clock,
+        )
+        self._modern = adapter
+        if self._modern_binding != "local_stdio":
+            return
+        await self._modern_populate(adapter)
+
+    async def _modern_populate(self, adapter: ModernAdapter) -> None:
+        """Discover the peer and publish its catalog, all or nothing.
+
+        A failed discovery or listing publishes nothing; the peer stays
+        effective with an empty catalog, so a direct call refuses."""
+        try:
+            await adapter.discover()
+            listings: dict[str, list[dict[str, Any]]] = {}
+            for method in allowed_listings(adapter.config.route_allowlist):
+                listings[method] = await adapter.list_catalog(method)
+        except AdapterRefused as refusal:
+            logger.warning(
+                "Modern downstream peer catalog not published: %s", refusal.reason
+            )
+            return
+        except ModernPeerError:
+            logger.warning("Modern downstream peer catalog not published: peer_error")
+            return
+        if self._modern is not adapter:
+            return
+        name = adapter.config.server_name
+        tools = listings.get("tools/list", [])
+        admitted: list[dict[str, Any]] = []
+        excluded: set[str] = set()
+        for tool in tools:
+            tool_name = tool.get("name")
+            if not isinstance(tool_name, str):
+                continue
+            if admit_tool_schema(tool.get("inputSchema"), adapter.limits) is None:
+                admitted.append(tool)
+            else:
+                excluded.add(make_tool_id(name, tool_name))
+        self._modern_excluded = frozenset(excluded)
+        if admitted:
+            self._index_tools(name, admitted)
+        if listings.get("resources/list"):
+            self._index_resources(name, listings["resources/list"])
+        if listings.get("prompts/list"):
+            self._index_prompts(name, listings["prompts/list"])
+
+    async def _modern_dispatch(
+        self,
+        adapter: ModernAdapter,
+        method: str,
+        params: dict[str, Any],
+        timeout_ms: int,
+        *,
+        label: str = "",
+    ) -> dict[str, Any]:
+        if self._modern_binding != "local_stdio":
+            raise AdapterRefused("unqualified_route")
+        return await adapter.call(
+            method, params, timeout_s=timeout_ms / 1000, label=label
+        )
+
     async def call_tool(
         self,
         tool_id: str,
@@ -6462,11 +6683,27 @@ class ClientManager:
     ) -> TaskReply:
         """Call a tool on a downstream server: the reply, and the task record
         built from it when a task was requested (rev 6)."""
+        if self.modern_excluded_refusal(tool_id) is not None:
+            raise AdapterRefused("schema_unsupported")
         tool_info = self._tools.get(tool_id)
         if not tool_info:
             raise ValueError(f"Unknown tool: {tool_id}")
 
         managed = self._clients.get(tool_info.server_name)
+        adapter = self._modern_adapter_for(tool_info.server_name)
+        if adapter is not None:
+            if task is not None:
+                # The Tasks route is disabled in this slice: no dispatch.
+                raise AdapterRefused("unqualified_route")
+            result = await self._modern_dispatch(
+                adapter,
+                "tools/call",
+                {"name": tool_info.tool_name, "arguments": args},
+                timeout_ms,
+                label=tool_id,
+            )
+            return TaskReply(result, None)
+
         if (
             not managed
             or (not managed.is_remote and managed.process is None)
@@ -6934,6 +7171,14 @@ class ClientManager:
             ):
                 raise UnknownResource("Unknown resource")
 
+        adapter = self._modern_adapter_for(server_name)
+        if adapter is not None:
+            result = await self._modern_dispatch(
+                adapter, "resources/read", {"uri": uri}, timeout_ms
+            )
+            await admit_resource_contents(result)
+            return redact_resource_result(result)
+
         # Liveness and identity are read here, at dispatch, whatever the
         # caller saw earlier.
         managed = self._online_resource_connection(server_name)
@@ -6963,6 +7208,16 @@ class ClientManager:
         prompt_info = self._prompts.get(prompt_id)
         if not prompt_info:
             raise ValueError(f"Unknown prompt: {prompt_id}")
+
+        adapter = self._modern_adapter_for(prompt_info.server_name)
+        if adapter is not None:
+            modern_params: dict[str, Any] = {"name": prompt_info.name}
+            if arguments:
+                modern_params["arguments"] = arguments
+            result = await self._modern_dispatch(
+                adapter, "prompts/get", modern_params, timeout_ms
+            )
+            return redact_registered_in(result)
 
         managed = self._clients.get(prompt_info.server_name)
         if (
@@ -7190,6 +7445,7 @@ class ClientManager:
             if server and name != server:
                 continue
             result.extend(list(managed.pending_requests.values()))
+        result.extend(self._modern_pending(server))
         return sorted(
             result, key=lambda pending: (pending.server_name, pending.request_id)
         )
@@ -7204,6 +7460,10 @@ class ClientManager:
                     cancelled += 1
                 managed.pending_requests.pop(request_id, None)
             managed.status.pending_request_count = len(managed.pending_requests)
+        for pending in self._modern_pending(None):
+            if not pending.future.done():
+                pending.future.cancel()
+                cancelled += 1
         if cancelled:
             logger.warning(f"Force-cancelled {cancelled} pending requests")
         return cancelled
