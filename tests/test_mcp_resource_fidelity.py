@@ -1255,6 +1255,15 @@ async def test_result_level_meta_withheld_through_manager(
     assert result["_meta"] == clean
     assert "REDACTED" not in json.dumps(result)
 
+    # The gateway's own `resources/read` result forwards the contents only:
+    # the result's `_meta`, safe or not, is not sent on to a client.
+    served = await gw.server._handle_read_resource(
+        _make_ctx(), ReadResourceRequestParams(uri=uri)
+    )
+    assert served.meta is None
+    assert [item.text for item in served.contents] == ["report body"]
+    assert "example.invalid/keep" not in served.model_dump_json(by_alias=True)
+
 
 async def test_files_key_dropped_before_r6(
     tmp_path: Path,
@@ -2208,6 +2217,84 @@ def test_matcher_storage_with_fixed_headers_fits_ceiling(
             [registered.encode()[:-1] + b"y"], **LIMITS
         )
         assert near.verdict == "clean", registered
+
+
+def _traced_build(patterns: list[bytes]) -> tuple[Any, int, int]:
+    """Build a matcher under a line trace of the registry module.
+
+    Returns the matcher, the most flat-array storage that was live at any
+    traced line, and how many of those lines ran once the matcher object
+    existed. What is live is what the build's frames can reach: their locals,
+    and the slots of a matcher among them -- the constructor's ``self``
+    included, so its own allocations are counted while the build's arrays are
+    still held by the caller's frame.
+    """
+    live: list[int] = []
+    finalizing: list[int] = []
+
+    def trace(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code.co_filename != registry.__file__:
+            return None
+        held: dict[int, int] = {}
+        matchers = 0
+        current = frame
+        while current is not None and current.f_code.co_filename == registry.__file__:
+            for value in list(current.f_locals.values()):
+                if isinstance(value, registry._ByteMatcher):
+                    matchers += 1
+                    value = [getattr(value, name, None) for name in value.__slots__]
+                else:
+                    value = [value]
+                for item in value:
+                    if isinstance(item, (array, bytearray)):
+                        held[id(item)] = sys.getsizeof(item)
+            if current.f_code.co_name == "_build_matcher":
+                break
+            current = current.f_back
+        live.append(sum(held.values()))
+        if matchers:
+            finalizing.append(live[-1])
+        return trace
+
+    # Coverage may own the trace function: it gets it back afterwards.
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        matcher = registry._build_matcher(
+            patterns, sum(len(pattern) for pattern in patterns), 1, None
+        )
+    finally:
+        sys.settrace(previous)
+    assert live, "the build was never traced"
+    return matcher, max(live), len(finalizing)
+
+
+@pytest.mark.parametrize(
+    "patterns",
+    [
+        # The tightest build there is: any array beyond the planned ones shows.
+        pytest.param([b"abcdefgh"], id="minimum-registrable"),
+        pytest.param([b"abcdefgh", b"abcdefgi"], id="two-values-one-root"),
+        pytest.param([b"abcdefgh", b"0-other-", b"1-other-"], id="with-root-table"),
+        pytest.param([b"abcdefgh" + b"z" * 247], id="two-byte-indexes"),
+    ],
+)
+def test_matcher_reported_peak_covers_construction_through_finalization(
+    patterns: list[bytes],
+) -> None:
+    """The reported peak covers every flat array live at any line of the
+    build, fixed headers included -- the lines after its last checkpoint too,
+    where the matcher object is made and takes over the arrays."""
+    pattern_bytes = sum(len(pattern) for pattern in patterns)
+    matcher, measured_peak, finalizing = _traced_build(patterns)
+    assert matcher is not None
+    assert finalizing, "the trace never saw the matcher being finalized"
+    resident = _flat_storage(getattr(matcher, name) for name in matcher.__slots__)
+    assert resident == matcher.storage_bytes
+    assert resident <= measured_peak
+    assert measured_peak <= matcher.peak_storage_bytes <= 64 * pattern_bytes
+    assert registry._scan_payload(matcher, b"--" + patterns[-1], None, [0, 0])
+    assert not registry._scan_payload(matcher, patterns[-1][:-1], None, [0, 0])
 
 
 def test_matcher_below_the_storage_floor_is_incomplete(

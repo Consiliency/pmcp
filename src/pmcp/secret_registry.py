@@ -348,7 +348,13 @@ class _ByteMatcher:
         "storage_bytes",
     )
 
-    def __init__(self, generation: int, pattern_bytes: int) -> None:
+    def __init__(
+        self,
+        generation: int,
+        pattern_bytes: int,
+        ints: array[int],
+        data: bytearray,
+    ) -> None:
         self.generation = generation
         self.pattern_bytes = pattern_bytes
         self.states = 0
@@ -357,8 +363,11 @@ class _ByteMatcher:
         self.fail_at = 0
         self.out_at = 0
         self.root_byte = 0
-        self.ints = array("B")
-        self.data = bytearray()
+        # The built arrays are handed in. An empty placeholder here would be a
+        # second array, with its own fixed header, live beside the real one
+        # and outside the planned peak.
+        self.ints = ints
+        self.data = data
         self.skip: bytearray | None = None
 
 
@@ -375,7 +384,8 @@ def _build_matcher(
     array is allocated once at its upper bound: the peak is known, fixed
     object headers included, before anything is allocated, and nothing grows
     by reallocation. Two arrays hold everything while the build runs -- one of
-    indexes (its width chosen by the largest index) and one of bytes. The
+    indexes (its width chosen by the largest index) and one of bytes -- and
+    the matcher is handed those two, so no other array is live beside them. The
     256-byte root table is allocated only after the index array has given its
     construction sections back, and not at all when a single byte leaves the
     root; with the narrow index widths, that keeps every set of values that
@@ -464,10 +474,9 @@ def _build_matcher(
 
     # The construction sections go back before the root table is allocated.
     del ints[lo_at:]
-    matcher = _ByteMatcher(generation, pattern_bytes)
+    # The matcher takes over the two arrays; it allocates none of its own.
+    matcher = _ByteMatcher(generation, pattern_bytes, ints, data)
     matcher.states = states
-    matcher.ints = ints
-    matcher.data = data
     matcher.fail_at = fail_at
     matcher.out_at = out_at
     # What the kept arrays really occupy, headers and any slack included.
