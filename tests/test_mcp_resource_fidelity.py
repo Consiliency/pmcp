@@ -2446,14 +2446,33 @@ def test_maximum_blob_with_maximum_forms_fits_scan_budget(
         )
 
 
+def _lower_registry_bounds(
+    monkeypatch: pytest.MonkeyPatch, max_forms: int, max_form_bytes: int
+) -> None:
+    """Admit the manager's reads under lowered registry bounds. The shipped
+    bounds are fixed constants, taken by admission as its defaults; a test
+    reaches them at a small size only by argument."""
+    real = manager_module.admit_resource_contents
+
+    async def lowered(result: Any) -> None:
+        await real(result, max_forms=max_forms, max_form_bytes=max_form_bytes)
+
+    monkeypatch.setattr(manager_module, "admit_resource_contents", lowered)
+
+
 @pytest.mark.parametrize(
-    ("forms", "pattern_bytes", "encoded_bytes"),
+    ("forms", "pattern_bytes", "encoded_bytes", "at_bounds"),
     [
-        pytest.param(64, 16384, 1048576, id="small"),
+        pytest.param(64, 16384, 1048576, False, id="small"),
+        # The maximum case at lowered bounds: the same sequence, with the
+        # registered set at exactly both registry bounds, at a size the
+        # default selection can run.
+        pytest.param(64, 16384, 1048576, True, id="at-lowered-bounds"),
         pytest.param(
             MAX_RESOURCE_SECRET_FORMS,
             MAX_RESOURCE_SECRET_FORM_BYTES,
             MAX_RESOURCE_BLOB_ENCODED_BYTES,
+            True,
             id="maximum",
             marks=pytest.mark.slow,
         ),
@@ -2466,12 +2485,23 @@ async def test_scan_off_loop_and_matcher_reused(
     forms: int,
     pattern_bytes: int,
     encoded_bytes: int,
+    at_bounds: bool,
 ) -> None:
     uri = "file:///large.bin"
     gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(uri)]})
+    shipped = (MAX_RESOURCE_SECRET_FORMS, MAX_RESOURCE_SECRET_FORM_BYTES)
+    if at_bounds and (forms, pattern_bytes) != shipped:
+        _lower_registry_bounds(monkeypatch, forms, pattern_bytes)
     encoded = _blob_of_encoded_length(encoded_bytes)
     gw.replies[("A", uri)] = {"contents": [{"uri": uri, "blob": encoded}]}
-    _inject_forms(_budget_forms(forms, pattern_bytes))
+    # `forms` and `pattern_bytes` are the registered set at its largest, after
+    # the registration below has added SECRET's forms: the injected set leaves
+    # exactly that much room. A set injected at both bounds would be put over
+    # them by that registration, and the read after it rightly refused
+    # (`scan_limit`).
+    added = registry._forms(SECRET)
+    injected_bytes = pattern_bytes - sum(len(form.encode()) for form in added)
+    _inject_forms(_budget_forms(forms - len(added), injected_bytes))
 
     # Trace the flat-array storage of every matcher build, construction
     # arrays included, at its peak.
@@ -2525,13 +2555,13 @@ async def test_scan_off_loop_and_matcher_reused(
         assert ticks[0] >= checkpoints[0]
         first = scans[-1]
         assert (first.verdict, first.compiled) == ("clean", 1)
-        assert first.pattern_bytes == pattern_bytes
-        assert first.states <= pattern_bytes + 1
-        assert first.storage_bytes <= first.peak_storage_bytes <= 64 * pattern_bytes
+        assert first.pattern_bytes == injected_bytes
+        assert first.states <= injected_bytes + 1
+        assert first.storage_bytes <= first.peak_storage_bytes <= 64 * injected_bytes
         assert len(builds) == 1
         # The traced peak of the build is within the same bound.
-        assert builds[0][0] == pattern_bytes
-        assert builds[0][1] <= 64 * pattern_bytes, builds
+        assert builds[0][0] == injected_bytes
+        assert builds[0][1] <= 64 * injected_bytes, builds
 
         # Generation unchanged: concurrent readers share the one matcher.
         await asyncio.gather(gw.read(uri), gw.read(uri), gw.read(uri))
@@ -2542,12 +2572,35 @@ async def test_scan_off_loop_and_matcher_reused(
         await gw.read(uri)
         assert scans[-1].compiled == 0 and len(builds) == 1
 
-        # A registration that changes the set invalidates it, once.
+        # A registration that changes the set invalidates it, once. The set
+        # is now `forms` forms of `pattern_bytes` bytes -- in the maximum
+        # case, exactly both registry bounds -- and is still admitted, with
+        # the loop ticking through the scan and the rebuild inside its bound.
         registry.register_secret_value(SECRET)
+        assert len(registry._values) == forms
+        before = checkpoints[0]
         await gw.read(uri)
         await gw.read(uri)
         assert [scan.compiled for scan in scans[-2:]] == [1, 0]
+        assert {scan.pattern_bytes for scan in scans[-2:]} == {pattern_bytes}
+        assert checkpoints[0] >= before + 4
+        assert ticks[0] >= checkpoints[0]
+        rebuilt = scans[-2]
+        assert rebuilt.states <= pattern_bytes + 1
+        assert rebuilt.storage_bytes <= rebuilt.peak_storage_bytes <= 64 * pattern_bytes
         assert len(builds) == 2
+        assert builds[1][0] == pattern_bytes
+        assert builds[1][1] <= 64 * pattern_bytes, builds
+
+        if at_bounds:
+            # At the bounds, one form more is over them: the read is refused,
+            # not served by the previous generation's matcher, and nothing is
+            # built for it.
+            _inject_forms({"one-form-too-many"})
+            assert (await gw.refused(uri)).reason == "scan_limit"
+            assert (scans[-1].verdict, scans[-1].compiled) == ("limit", 0)
+            assert scans[-1].bytes_scanned == 0
+            assert len(builds) == 2
 
         # So does a reset that removes something; with nothing registered
         # there is no matcher at all.
