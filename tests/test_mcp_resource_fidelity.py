@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
 import logging
 import random
+import sys
 import threading
 import tracemalloc
+from array import array
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -50,11 +53,15 @@ from pmcp.resource_routing import (
     ResourceReadRefused,
     UnknownResource,
     admit_resource_contents,
+    content_resource_uri,
     drop_files_meta,
+    listed_resource_uris,
     qualify_resource_uri,
+    redact_resource_result,
     resolve_resource_uri,
+    safe_resource_meta,
 )
-from pmcp.server import GatewayServer
+from pmcp.server import GatewayServer, _described_errors
 from pmcp.types import (
     GatewayPolicy,
     ResourceInfo,
@@ -204,6 +211,17 @@ class Gateway:
         with pytest.raises(ResourceReadRefused) as caught:
             await self.read(uri)
         return caught.value
+
+    async def read_as_registered(self, uri: str) -> list[Any]:
+        """A read through the wrapper the server registers its request
+        handlers under, so what escapes is what the SDK would put on the wire."""
+        handler = _described_errors(self.server._handle_read_resource)
+        result = await handler(_make_ctx(), ReadResourceRequestParams(uri=uri))
+        return list(result.contents)
+
+    async def list_as_registered(self) -> list[Any]:
+        handler = _described_errors(self.server._handle_list_resources)
+        return list((await handler(_make_ctx(), None)).resources)
 
 
 def _entry(uri: str, **extra: Any) -> dict[str, Any]:
@@ -398,6 +416,77 @@ async def test_duplicate_uri_qualified_and_legacy_ambiguous(
         await gw.read(qualify_resource_uri(server, uri))
         assert gw.calls == [(server, "resources/read", uri)]
     assert gw.connects == []
+
+
+@pytest.mark.parametrize("order", [("A::urn", "B", "A"), ("A", "B", "A::urn")])
+async def test_colliding_policy_ids_keep_every_catalog_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...]
+) -> None:
+    """Two different (server, URI) pairs can spell the same `server::uri`
+    policy ID. Neither may replace the other in the catalog: a lost entry
+    would hide an origin from the collision check, and a legacy read would be
+    dispatched to the survivor instead of refused."""
+    shared = "urn:shared"
+    listings = {
+        "A::urn": [_entry(shared)],
+        "B": [_entry(shared)],
+        "A": [_entry("urn::urn:shared")],
+    }
+    gw = Gateway(tmp_path, monkeypatch, {name: listings[name] for name in order})
+    pairs = {
+        ("A::urn", shared),
+        ("B", shared),
+        ("A", "urn::urn:shared"),
+    }
+    catalog = gw.manager.get_all_resources()
+    assert sorted((r.server_name, r.uri) for r in catalog) == sorted(pairs)
+    # The policy ID keeps its established format, and two entries share one.
+    assert sorted(r.resource_id for r in catalog) == [
+        "A::urn::urn:shared",
+        "A::urn::urn:shared",
+        f"B::{shared}",
+    ]
+
+    a_urn_shared = qualify_resource_uri("A::urn", shared)
+    b_shared = qualify_resource_uri("B", shared)
+    assert sorted(await gw.list_uris()) == sorted(
+        [a_urn_shared, b_shared, "urn::urn:shared", GUIDANCE_RESOURCE_URI]
+    )
+
+    # Two origins list the legacy URI: refused, never the first match.
+    assert (await gw.refused(shared)).reason == "ambiguous_uri"
+    assert gw.calls == []
+    for server, uri, read_as in (
+        ("A::urn", shared, a_urn_shared),
+        ("B", shared, b_shared),
+        ("A", "urn::urn:shared", "urn::urn:shared"),
+    ):
+        gw.calls.clear()
+        contents = await gw.read(read_as)
+        assert gw.calls == [(server, "resources/read", uri)]
+        assert contents[0].uri == read_as
+
+    # A catalog ID two entries share names no single resource: the manager
+    # refuses it rather than reading whichever it finds first.
+    gw.calls.clear()
+    assert gw.manager.get_resource("A::urn::urn:shared") is None
+    with pytest.raises(ResourceReadRefused) as caught:
+        await gw.manager.read_resource("A::urn::urn:shared")
+    assert caught.value.reason == "ambiguous_uri"
+    assert gw.calls == []
+    info = gw.manager.get_resource(f"B::{shared}")
+    assert info is not None and (info.server_name, info.uri) == ("B", shared)
+
+    # Removing one server's entries leaves the other server's entry that
+    # shares the ID, and the ID then names exactly that one.
+    gw.manager._remove_server_indexes("A", drop_tasks=False, kinds=("resources",))
+    assert sorted((r.server_name, r.uri) for r in gw.manager.get_all_resources()) == (
+        sorted(pairs - {("A", "urn::urn:shared")})
+    )
+    info = gw.manager.get_resource("A::urn::urn:shared")
+    assert info is not None and (info.server_name, info.uri) == ("A::urn", shared)
+    await gw.manager.read_resource("A::urn::urn:shared")
+    assert gw.calls == [("A::urn", "resources/read", shared)]
 
 
 @pytest.mark.parametrize(("lister", "target"), [("A", "B"), ("B", "A")])
@@ -785,6 +874,105 @@ async def test_unlisted_offline_never_starts_or_reconnects(
     assert gw.calls == [] and gw.connects == []
 
 
+#: Text with no UTF-8 encoding: a lone surrogate, which JSON can carry.
+_LONE = "\ud800"
+
+
+@pytest.mark.parametrize("where", ["uri", "server"])
+async def test_unencodable_identity_is_never_indexed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    where: str,
+) -> None:
+    """A URI or a server name that has no UTF-8 encoding has no qualified
+    form. Its entries are skipped at indexing, on the initial and the
+    reconcile path alike, and never reach a listing or a read."""
+    ok = "file:///ok.txt"
+    bad_uri = f"file:///bad-{_LONE}.txt" if where == "uri" else "file:///b.txt"
+    bad_server = "A" if where == "uri" else f"bad-{_LONE}"
+    with caplog.at_level(logging.WARNING):
+        gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(ok)]})
+        assert gw.manager._index_resources(bad_server, [_entry(bad_uri)]) == 0
+        gw.add_server("B", [_entry(bad_uri)] if where == "uri" else [])
+    assert _parse_resource_entries(bad_server, [_entry(bad_uri)]) == []
+    assert [(r.server_name, r.uri) for r in gw.manager.get_all_resources()] == [
+        ("A", ok)
+    ]
+    assert "Skipping unparseable resource" in caplog.text
+    # The log line is plain ASCII-safe text: the raw surrogate is not in it.
+    assert _LONE not in caplog.text
+    caplog.text.encode("utf-8")
+
+    assert sorted(r.uri for r in await gw.list_as_registered()) == sorted(
+        [ok, GUIDANCE_RESOURCE_URI]
+    )
+
+
+@pytest.mark.parametrize("shape", ["legacy", "pmcp-scheme", "qualified-prefix"])
+async def test_unencodable_read_uri_refused_through_registered_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """A read URI with no UTF-8 encoding is `invalid_uri` -- a fixed refusal,
+    never a `UnicodeEncodeError` and never an echo of the URI -- even when a
+    catalog entry (placed here past the indexing filter) carries that URI."""
+    uri = {
+        "legacy": f"file:///bad-{_LONE}.txt",
+        "pmcp-scheme": f"pmcp://other/{_LONE}",
+        "qualified-prefix": f"pmcp://resource/QQ/{_LONE}",
+    }[shape]
+    gw = Gateway(tmp_path, monkeypatch, {"A": [_entry("file:///ok.txt")]})
+    gw.manager._resources[("A", uri)] = ResourceInfo(
+        resource_id=f"A::{uri}", server_name="A", uri=uri
+    )
+    with pytest.raises(ResourceReadRefused) as caught:
+        await gw.read_as_registered(uri)
+    assert caught.value.reason == "invalid_uri"
+    assert str(caught.value) == "Resource read refused: invalid_uri"
+    assert gw.calls == [] and gw.connects == []
+    # The listing skips the pair rather than failing.
+    assert uri not in [r.uri for r in await gw.list_as_registered()]
+
+    # The pure functions agree, for the caller's URI and for a stamped one.
+    with pytest.raises(ResourceReadRefused) as direct:
+        resolve_resource_uri(
+            uri, gw.manager.get_all_resources(), known_server_names={"A"}
+        )
+    assert direct.value.reason == "invalid_uri"
+    listed = listed_resource_uris(gw.manager.get_all_resources())
+    assert ("A", uri) not in listed
+    for server, downstream in (("A", uri), (f"bad-{_LONE}", "file:///ok.txt")):
+        with pytest.raises(ResourceReadRefused) as stamped:
+            content_resource_uri(server, downstream, listed)
+        assert stamped.value.reason == "invalid_uri"
+
+
+async def test_unencodable_claimed_content_uri_refused_through_registered_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A served item whose own URI has no UTF-8 encoding cannot be stamped:
+    the read is refused `invalid_uri`, whole, rather than failing in the
+    encoder."""
+    uri = "file:///ok.txt"
+    gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(uri)]})
+    gw.replies[("A", uri)] = {
+        "contents": [
+            {"uri": uri, "text": "a clean item"},
+            {"uri": f"file:///claimed-{_LONE}.txt", "text": "an unstampable item"},
+        ]
+    }
+    with pytest.raises(ResourceReadRefused) as caught:
+        await gw.read_as_registered(uri)
+    assert caught.value.reason == "invalid_uri"
+    assert str(caught.value) == "Resource read refused: invalid_uri"
+    assert gw.calls == [("A", "resources/read", uri)]
+
+    # The control: the same read with stampable items is served.
+    gw.replies[("A", uri)] = {"contents": [{"uri": uri, "text": "a clean item"}]}
+    (item,) = await gw.read_as_registered(uri)
+    assert (item.uri, item.text) == (uri, "a clean item")
+
+
 # --- metadata -----------------------------------------------------------------
 
 _SECURITY_META = {
@@ -924,6 +1112,148 @@ async def test_host_metadata_never_becomes_model_text(
     assert entry.description == "A panel"
     assert entry.name == "panel.html"
     assert entry.meta == _SECURITY_META
+
+
+def _nest_lists(depth: int) -> Any:
+    value: Any = "leaf"
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_safe_resource_meta_withholds_whole_and_never_rewrites() -> None:
+    """`safe_resource_meta` on its own, with no earlier pass to lean on: an
+    entry is forwarded exactly as given or it is absent."""
+    registry.register_secret_value(SECRET)
+    kept: dict[str, Any] = {
+        **_SECURITY_META,
+        "flag": True,
+        "number": 1.5,
+        "nothing": None,
+        "list": [1, "two", {"three": 3}],
+        # The deepest containers the walk still reads, as a mapping and a list.
+        "at-bound": _nest(routing._MAX_META_DEPTH),
+        "at-bound-list": _nest_lists(routing._MAX_META_DEPTH),
+    }
+    withheld: dict[Any, Any] = {
+        FILES_META_KEY: _FILES_META,
+        # The Files key below any key, not only directly inside a `_meta`.
+        "files-under-key": {"inner": {FILES_META_KEY: _FILES_META}},
+        "files-under-list": [{"deeper": [{FILES_META_KEY: {}}]}],
+        "files-under-meta": {"_meta": {FILES_META_KEY: _FILES_META}},
+        # One level past the walk bound: never forwarded cut short, and never
+        # forwarded unread either.
+        "past-bound": _nest(routing._MAX_META_DEPTH + 1),
+        "past-bound-list": _nest_lists(routing._MAX_META_DEPTH + 1),
+        "past-bound-secret": {"a": [_nest(routing._MAX_META_DEPTH + 30)], "s": SECRET},
+        "tainted-value": {"allow": f"https://{SECRET}.example.invalid"},
+        "tainted-key": {SECRET: 1},
+        # Not JSON: `json.dumps` would write these as bare NaN/Infinity.
+        "nan": float("nan"),
+        "infinity": {"limits": [1, float("inf")]},
+        "minus-infinity": float("-inf"),
+        "not-data": {"value": {1, 2}},
+        7: "a key that is not a string",
+    }
+    meta = {**kept, **withheld}
+    snapshot = repr(meta)
+    safe = safe_resource_meta(meta)
+    assert safe is not None
+    assert set(safe) == set(kept)
+    for key in kept:
+        assert safe[key] is meta[key], key
+    assert repr(meta) == snapshot, "the input was modified"
+    rendered = json.dumps(safe)
+    assert SECRET not in rendered and "REDACTED" not in rendered
+    assert FILES_META_KEY not in rendered
+    for sentinel in _FILES_SENTINELS:
+        assert sentinel not in rendered
+
+    # Each withheld entry is withheld on its own, with nothing else present.
+    for key, value in withheld.items():
+        assert safe_resource_meta({key: value}) is None, key
+        assert safe_resource_meta({key: value, "ok": 1}) == {"ok": 1}, key
+    for not_a_mapping in (None, "text", ["list"], 5):
+        assert safe_resource_meta(not_a_mapping) is None
+    assert safe_resource_meta({}) is None
+
+
+def test_redact_resource_result_withholds_tainted_meta_at_every_level() -> None:
+    """`redact_resource_result` on its own: the result's `_meta` and each
+    item's `_meta` lose their tainted entries whole (never a rewritten value);
+    everything else is redacted in place; a blob is put back untouched."""
+    registry.register_secret_value(SECRET)
+    blob = _b64(b"\x00binary\xff" + SECRET.encode())
+    clean = {"example.invalid/keep": {"a": [1, 2]}}
+    tainted = {
+        "tainted": {"allow": f"https://{SECRET}.example.invalid"},
+        "files-under-key": {"inner": {FILES_META_KEY: _FILES_META}},
+        "past-bound": _nest(routing._MAX_META_DEPTH + 1),
+        "nan": float("nan"),
+        FILES_META_KEY: _FILES_META,
+    }
+    result = {
+        "_meta": {**clean, **tainted},
+        "note": f"holds {SECRET}",
+        "contents": [
+            {
+                "uri": f"file:///{SECRET}.txt",
+                "text": f"text with {SECRET}",
+                "_meta": {**clean, **tainted},
+            },
+            {
+                "uri": "file:///b.bin",
+                "mimeType": "application/octet-stream",
+                "blob": blob,
+                "_meta": dict(tainted),
+            },
+        ],
+    }
+    snapshot = repr(result)
+    out = redact_resource_result(result)
+    assert repr(result) == snapshot, "the input was modified"
+    assert out == {
+        "_meta": clean,
+        "note": "holds [REDACTED]",
+        "contents": [
+            {
+                "uri": "file:///[REDACTED].txt",
+                "text": "text with [REDACTED]",
+                "_meta": clean,
+            },
+            {
+                "uri": "file:///b.bin",
+                "mimeType": "application/octet-stream",
+                "blob": blob,
+            },
+        ],
+    }
+    assert out["contents"][1]["blob"] is blob
+
+    # A result whose every metadata entry is tainted has no `_meta` left.
+    only_tainted = redact_resource_result({"_meta": dict(tainted), "contents": []})
+    assert only_tainted == {"contents": []}
+    # A result that is not a contents mapping is redacted as plain data.
+    assert redact_resource_result(f"bare {SECRET}") == "bare [REDACTED]"
+    assert redact_resource_result({"contents": f"bare {SECRET}"}) == {
+        "contents": "bare [REDACTED]"
+    }
+
+
+async def test_result_level_meta_withheld_through_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry.register_secret_value(SECRET)
+    uri = "file:///report.txt"
+    clean = {"example.invalid/keep": True}
+    gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(uri)]})
+    gw.replies[("A", uri)] = {
+        "_meta": {**clean, "tainted": {"token": SECRET}},
+        "contents": [{"uri": uri, "text": "report body"}],
+    }
+    result = await gw.manager.read_resource(f"A::{uri}")
+    assert result["_meta"] == clean
+    assert "REDACTED" not in json.dumps(result)
 
 
 async def test_files_key_dropped_before_r6(
@@ -1144,6 +1474,103 @@ async def test_text_policy_redaction_and_truncation(
     assert "OUTPUT TRUNCATED" in straddling.text
 
 
+#: Text every built-in rule of the optional tool-output redaction rewrites:
+#: the default patterns and the redactor's fixed credential rules alike.
+_BUILT_IN_RULE_TEXT = (
+    "Each token costs money; the bearer of this note agrees. "
+    "password: example-pass-word api_key=example-key-value"
+)
+
+
+@pytest.mark.parametrize("scope", ["user", "project", "both"])
+async def test_text_operator_patterns_apply_and_built_in_rules_do_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    """Resource text honours the redaction patterns a policy file configures
+    and none of the built-in ones, whichever policy configures them."""
+    registry.register_secret_value(SECRET)
+    uri = "file:///notes.txt"
+    user = ["ACME_PRIVATE_[A-Z0-9]+"]
+    project = ["acme_ticket[\\s]*[:=][\\s]*[A-Z]+-[0-9]+"]
+    policy: dict[str, Any] = {}
+    if scope in ("user", "both"):
+        policy = {"redaction": {"patterns": user}}
+    gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(uri)]}, policy=policy)
+    manager = gw.server._policy_manager
+    if scope in ("project", "both"):
+        manager._project_policy = GatewayPolicy.model_validate(
+            {"redaction": {"patterns": project}}
+        )
+        manager._compile_redaction_patterns()
+    # The tool-output redaction of this manager applies its built-in rules
+    # (here even the defaults, for the policy that configured no pattern).
+    assert manager.redact_secrets(_BUILT_IN_RULE_TEXT) != _BUILT_IN_RULE_TEXT
+
+    classified = "classification ACME_PRIVATE_12345678"
+    ticket = "acme_ticket: OPS-4411 is open"
+    gw.replies[("A", uri)] = {
+        "contents": [
+            {"uri": uri, "text": classified},
+            {"uri": uri, "text": ticket},
+            {"uri": uri, "text": _BUILT_IN_RULE_TEXT},
+            {"uri": uri, "text": f"{classified}; {ticket}; value {SECRET}"},
+        ]
+    }
+    first, second, built_in, mixed = await gw.read(uri)
+    user_on = scope in ("user", "both")
+    project_on = scope in ("project", "both")
+    masked_classified = "classification [REDACTED]" if user_on else classified
+    masked_ticket = "acme_ticket: [REDACTED] is open" if project_on else ticket
+    assert first.text == masked_classified
+    assert second.text == masked_ticket
+    # Ordinary prose and built-in pattern shapes come through unchanged.
+    assert built_in.text == _BUILT_IN_RULE_TEXT
+    # The registered value is redacted whatever the patterns are.
+    assert mixed.text == f"{masked_classified}; {masked_ticket}; value [REDACTED]"
+    if scope == "user":
+        # With only operator patterns in force, a match is replaced exactly as
+        # tool output replaces it.
+        assert first.text == manager.process_output(classified, redact=True)["result"]
+
+
+async def test_text_default_patterns_never_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no pattern configured the effective tool-output patterns are the
+    built-in defaults. None of them is applied to resource text; a pattern an
+    operator writes out is, even when it is spelled like a default."""
+    from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS
+
+    uri = "file:///notes.txt"
+    text = "the key sk-example-0123456789 and password: example-pass-word"
+    for patterns, expected in (
+        ([], text),
+        (
+            [DEFAULT_REDACTION_PATTERNS[4]],
+            "the key [REDACTED] and password: example-pass-word",
+        ),
+    ):
+        root = tmp_path / str(len(patterns))
+        root.mkdir()
+        gw = Gateway(
+            root,
+            monkeypatch,
+            {"A": [_entry(uri)]},
+            policy={"redaction": {"patterns": patterns}},
+        )
+        manager = gw.server._policy_manager
+        assert manager.redact_secrets(text) != text
+        gw.replies[("A", uri)] = {"contents": [{"uri": uri, "text": text}]}
+        (item,) = await gw.read(uri)
+        assert item.text == expected, patterns
+        # The same switch on the policy manager itself.
+        processed = manager.process_output(
+            text, redact=True, configured_patterns_only=True
+        )
+        assert processed["result"] == expected
+        assert manager.process_output(text)["result"] == text
+
+
 def _secret_cases() -> list[Any]:
     escaped = json.dumps(ESCAPED_SECRET)[1:-1]
     return [
@@ -1325,10 +1752,15 @@ async def test_oversize_refused_before_whole_scan(
     lengths: list[int],
     reason: str | None,
 ) -> None:
-    """No secret is registered, so an admitted maximum-size blob costs one
-    decode and no scan; the refused ones cost neither."""
+    """A refused response is refused on its declared lengths alone, with a
+    secret registered: nothing is decoded or scanned first. (The admitted
+    maximum-size cases register nothing, so they cost one decode and no
+    scan here; their scan is the `slow` budget tests'.)"""
     uri = "file:///large.bin"
     gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(uri)]})
+    if reason is not None:
+        registry.register_secret_value(SECRET)
+        assert registry.has_registered_secrets()
     blobs = [_blob_of_encoded_length(length) for length in lengths]
     gw.replies[("A", uri)] = {
         "contents": [{"uri": uri, "blob": blob} for blob in blobs]
@@ -1419,26 +1851,43 @@ async def test_scan_exhaustion_refused_before_whole_scan(
     monkeypatch.setattr(registry, "_scan_payload", counting)
 
     # (a) Registry-bound exhaustion, at the shipped limits, through the real
-    # handlers: one form too many, then one pattern byte too many.
-    _inject_forms({f"form-{i:08d}" for i in range(MAX_RESOURCE_SECRET_FORMS)})
+    # handlers: one form too many, then one pattern byte too many. A real
+    # registration is present throughout, so the unrestricted scanner has
+    # something to look for -- and is still never handed the blob.
+    def register_real_secret() -> int:
+        registry.reset_registered_secrets()
+        registry.register_secret_value(SECRET)
+        assert registry._values == {SECRET}
+        return len(SECRET.encode())
+
+    register_real_secret()
+    _inject_forms({f"form-{i:08d}" for i in range(MAX_RESOURCE_SECRET_FORMS - 1)})
+    assert len(registry._values) == MAX_RESOURCE_SECRET_FORMS
     assert (await gw.read(uri))[0].blob == _b64(payload)
+    assert whole_scan_trap, "the unrestricted scanner never ran"
     passes.clear()
     _inject_forms({"form-one-too-many"})
     assert (await gw.refused(uri)).reason == "scan_limit"
     assert scans[-1].verdict == "limit"
 
-    registry.reset_registered_secrets()
-    _inject_forms({"p" * MAX_RESOURCE_SECRET_FORM_BYTES})
+    room = MAX_RESOURCE_SECRET_FORM_BYTES - register_real_secret()
+    _inject_forms({"p" * room})
     assert (await gw.read(uri))[0].blob == _b64(payload)
+    assert scans[-1].pattern_bytes == MAX_RESOURCE_SECRET_FORM_BYTES
     passes.clear()
-    registry.reset_registered_secrets()
-    _inject_forms({"p" * (MAX_RESOURCE_SECRET_FORM_BYTES - 8), "q" * 9})
+    room = MAX_RESOURCE_SECRET_FORM_BYTES - register_real_secret()
+    _inject_forms({"p" * (room - 8), "q" * 9})
     assert (await gw.refused(uri)).reason == "scan_limit"
     # A multi-byte form is over the byte bound by its UTF-8 size, though its
     # length in code points is under it.
-    registry.reset_registered_secrets()
+    register_real_secret()
     _inject_forms({"é" * (MAX_RESOURCE_SECRET_FORM_BYTES // 2 + 1)})
     assert (await gw.refused(uri)).reason == "scan_limit"
+    # The registered value in the blob itself changes nothing: the registry
+    # bound refuses before the blob is looked at.
+    gw.replies[("A", uri)] = {"contents": [_blob_item(payload + SECRET.encode())]}
+    assert (await gw.refused(uri)).reason == "scan_limit"
+    gw.replies[("A", uri)] = {"contents": [_blob_item(payload)]}
     # Refused before any payload byte was scanned. (The whole-result trap
     # fails the read itself if the unrestricted scanner is handed a blob.)
     assert passes == []
@@ -1674,6 +2123,175 @@ def test_registry_bounds_and_concurrent_registration(
     assert (scan.verdict, scan.attempts) == ("clean", 2)
 
 
+def _flat_storage(values: Any) -> int:
+    """Bytes the flat arrays among ``values`` really occupy, each with its
+    fixed object header."""
+    return sum(
+        sys.getsizeof(value)
+        for value in values
+        if isinstance(value, (array, bytearray, bytes))
+    )
+
+
+class _BuildProbe(threading.Event):
+    """A cancellation flag that, each time the matcher build looks at it,
+    measures the flat arrays live in the build's frame."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.live: list[int] = []
+
+    def is_set(self) -> bool:
+        frame = sys._getframe(1)
+        if frame.f_code.co_name == "_build_matcher":
+            self.live.append(_flat_storage(list(frame.f_locals.values())))
+        return False
+
+
+@pytest.mark.parametrize(
+    ("first", "others"),
+    [
+        # One value: a single byte leaves the root, so there is no root table.
+        pytest.param(registry._MIN_LENGTH, 0, id="minimum-registrable"),
+        pytest.param(9, 0, id="minimum-plus-one"),
+        pytest.param(254, 0, id="one-byte-indexes"),
+        pytest.param(255, 0, id="two-byte-indexes"),
+        pytest.param(65534, 0, id="two-byte-indexes-last"),
+        pytest.param(65535, 0, id="four-byte-indexes"),
+        # Several values with different first bytes: the root table is kept.
+        pytest.param(8, 1, id="minimum-two-values"),
+        pytest.param(8, 5, id="six-minimum-values"),
+        pytest.param(4096, 3, id="two-byte-indexes-with-table"),
+        pytest.param(65535, 2, id="four-byte-indexes-with-table"),
+    ],
+)
+def test_matcher_storage_with_fixed_headers_fits_ceiling(
+    first: int, others: int
+) -> None:
+    """The storage ceiling holds for what the matcher's flat arrays really
+    occupy, object headers included, while it is built and once it is kept --
+    down to the smallest value, and the smallest values, that can be
+    registered at all."""
+    value = "abcdefgh" + "z" * (first - 8)
+    values = {value, *(f"{index}-other-" for index in range(others))}
+    for registered in values:
+        assert len(registered) >= registry._MIN_LENGTH
+        registry.register_secret_value(registered)
+    assert registry._values == values
+    pattern_bytes = sum(len(registered) for registered in values)
+    budget = 64 * pattern_bytes
+    probe = _BuildProbe()
+    clean = b"abcdefg" + b"zabcdefg" * 3 + b"0-other"
+    scan = registry.scan_registered_bytes([clean], cancel=probe, **LIMITS)
+    assert (scan.verdict, scan.compiled) == ("clean", 1)
+    assert scan.pattern_bytes == pattern_bytes
+    assert scan.states == pattern_bytes + 1
+
+    matcher = registry._matcher_cache
+    assert matcher is not None
+    assert (matcher.skip is None) is (others == 0)
+    resident = _flat_storage(getattr(matcher, name) for name in matcher.__slots__)
+    assert probe.live, "the build never reached a checkpoint"
+    measured_peak = max(*probe.live, resident)
+    # What is reported is what is really held, and all of it is in budget.
+    assert resident == scan.storage_bytes
+    assert measured_peak <= scan.peak_storage_bytes
+    assert scan.storage_bytes <= scan.peak_storage_bytes <= budget
+
+    # The compact matcher still matches: at the end, across a failure link.
+    for registered in sorted(values):
+        hit = registry.scan_registered_bytes(
+            [b"abcdefg" + registered.encode()], **LIMITS
+        )
+        assert (hit.verdict, hit.compiled) == ("match", 0), registered
+        near = registry.scan_registered_bytes(
+            [registered.encode()[:-1] + b"y"], **LIMITS
+        )
+        assert near.verdict == "clean", registered
+
+
+def test_matcher_below_the_storage_floor_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A build whose real storage would pass the ceiling is refused before
+    anything is allocated: never a matcher over its bound, never `clean`."""
+    registry.register_secret_value("abcdefgh")
+    allocated: list[int] = []
+    real_array = registry.array
+
+    def recording_array(*args: Any) -> Any:
+        allocated.append(1)
+        return real_array(*args)
+
+    monkeypatch.setattr(registry, "array", recording_array)
+    # One byte per pattern byte less than the smallest matcher needs.
+    needed = registry.scan_registered_bytes([b"clean"], **LIMITS).peak_storage_bytes
+    assert allocated, "the control build allocated no array"
+    registry._matcher_cache = None
+    allocated.clear()
+    monkeypatch.setattr(registry, "_MATCHER_BYTES_PER_PATTERN_BYTE", (needed - 1) // 8)
+    scan = registry.scan_registered_bytes([b"clean"], **LIMITS)
+    assert (scan.verdict, scan.compiled) == ("incomplete", 0)
+    assert allocated == []
+    assert registry._matcher_cache is None
+
+
+def test_rebuild_releases_previous_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the registered set changes, the old matcher is gone before the new
+    one is built: two generations are never resident together."""
+
+    def resident() -> list[tuple[int, int]]:
+        gc.collect()
+        return [
+            (obj.generation, obj.pattern_bytes)
+            for obj in gc.get_objects()
+            if isinstance(obj, registry._ByteMatcher)
+        ]
+
+    registry.register_secret_value("X" * 4096)
+    first = registry.scan_registered_bytes([b"clean"], **LIMITS)
+    assert (first.verdict, first.compiled) == ("clean", 1)
+    old_generation = registry._generation
+    assert resident() == [(old_generation, 4096)]
+
+    held_at_build: list[list[tuple[int, int]]] = []
+    real_build = registry._build_matcher
+
+    def observed(*args: Any) -> Any:
+        held_at_build.append(resident())
+        return real_build(*args)
+
+    monkeypatch.setattr(registry, "_build_matcher", observed)
+
+    # A registration, then a reset to a smaller set: each rebuild starts with
+    # no matcher alive.
+    registry.register_secret_value("abcdefgh")
+    scan = registry.scan_registered_bytes([b"clean"], **LIMITS)
+    assert (scan.verdict, scan.compiled) == ("clean", 1)
+    registry.reset_registered_secrets()
+    registry.register_secret_value("abcdefgh")
+    scan = registry.scan_registered_bytes([b"clean"], **LIMITS)
+    assert (scan.verdict, scan.compiled, scan.pattern_bytes) == ("clean", 1, 8)
+    assert held_at_build == [[], []]
+    assert resident() == [(registry._generation, 8)]
+
+    # The retry after a mid-scan change releases the first attempt's matcher
+    # (current when the scan began) before it builds the second.
+    held_at_build.clear()
+    events = [lambda: registry.register_secret_value("a-second-registered-value")]
+
+    def at_checkpoint() -> None:
+        if events:
+            events.pop(0)()
+
+    monkeypatch.setattr(registry, "_scan_checkpoint_hook", at_checkpoint)
+    scan = registry.scan_registered_bytes([b"clean"], **LIMITS)
+    assert (scan.verdict, scan.compiled, scan.attempts) == ("clean", 1, 2)
+    assert held_at_build == [[]]
+
+
 async def _heartbeat(ticks: list[int], stop: asyncio.Event) -> None:
     while not stop.is_set():
         ticks[0] += 1
@@ -1860,11 +2478,17 @@ async def test_scan_off_loop_and_matcher_reused(
 
 
 def _inject_noop() -> None:
-    known = next(iter(registry._values))
+    """Registrations and a reset that change nothing, through the public
+    entry points: a known value again, one too short to register, and (when
+    nothing is registered) a reset of nothing."""
     generation = registry._generation
-    with registry._lock:
-        registry._values.update({known})
+    known = sorted(registry._values)
+    for value in known[:3]:
+        registry.register_secret_value(value)
     registry.register_secret_value("short")
+    if not known:
+        registry.reset_registered_secrets()
+    assert sorted(registry._values) == known
     assert registry._generation == generation
 
 

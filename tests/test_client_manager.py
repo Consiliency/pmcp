@@ -574,10 +574,10 @@ class TestClientManager:
             tags=[],
             risk_hint=RiskHint.LOW,
         )
-        manager._resources["z::file:///z"] = ResourceInfo(
+        manager._resources[("z", "file:///z")] = ResourceInfo(
             resource_id="z::file:///z", server_name="z", uri="file:///z"
         )
-        manager._resources["a::file:///a"] = ResourceInfo(
+        manager._resources[("a", "file:///a")] = ResourceInfo(
             resource_id="a::file:///a", server_name="a", uri="file:///a"
         )
         manager._prompts["z::beta"] = PromptInfo(
@@ -1046,7 +1046,7 @@ class TestTargetServerLifecycle:
             tags=[],
             risk_hint=RiskHint.LOW,
         )
-        manager._resources[f"{name}::resource"] = ResourceInfo(
+        manager._resources[(name, "resource")] = ResourceInfo(
             resource_id=f"{name}::resource",
             server_name=name,
             uri=f"{name}:resource",
@@ -1091,10 +1091,10 @@ class TestTargetServerLifecycle:
         assert "other" in manager._clients
         assert manager._clients["other"] is other
         assert "target::tool" not in manager._tools
-        assert "target::resource" not in manager._resources
+        assert ("target", "resource") not in manager._resources
         assert "target::prompt" not in manager._prompts
         assert "other::tool" in manager._tools
-        assert "other::resource" in manager._resources
+        assert ("other", "resource") in manager._resources
         assert "other::prompt" in manager._prompts
 
     @pytest.mark.asyncio
@@ -2083,7 +2083,7 @@ class TestResourcesAndPrompts:
             description="A test file",
             mime_type="text/plain",
         )
-        manager._resources["test::file:///test.txt"] = resource
+        manager._resources[("test", "file:///test.txt")] = resource
 
         return manager
 
@@ -2728,7 +2728,7 @@ class TestParallelConnections:
             tags=[],
             risk_hint=RiskHint.LOW,
         )
-        manager._resources["server::resource"] = ResourceInfo(
+        manager._resources[("server", "resource")] = ResourceInfo(
             resource_id="server::resource",
             server_name="server",
             uri="resource",
@@ -5127,7 +5127,7 @@ class TestDownstreamNotificationBehaviouralGuarantees:
         )
         await self._drain(manager)
 
-        assert "srv::mem://r2" in manager._resources
+        assert ("srv", "mem://r2") in manager._resources
         assert (sink.tools, sink.resources, sink.prompts) == (0, 1, 0)
 
     @pytest.mark.asyncio
@@ -5463,7 +5463,7 @@ class TestReconcileMalformedEntryResilience:
         )
         await self._drain(manager)
 
-        assert set(manager._resources) == {"srv::mem://good"}
+        assert set(manager._resources) == {("srv", "mem://good")}
         assert set(manager._prompts) == {"srv::good"}
 
     def test_index_tools_guard_is_per_entry_not_per_call(self) -> None:
@@ -5574,7 +5574,7 @@ class TestReconcileMalformedEntryResilience:
         await self._drain(manager)
 
         assert set(manager._tools) == {"srv::alpha"}
-        assert set(manager._resources) == {"srv::mem://new"}
+        assert set(manager._resources) == {("srv", "mem://new")}
 
     @pytest.mark.asyncio
     async def test_explicitly_empty_relist_still_clears_and_publishes(self) -> None:
@@ -6073,7 +6073,7 @@ class TestUnreadableListingIsNotAnEmptyOne:
         )
         prompts, _, _ = await self._prime_and_relist("prompts", [{"name": "p1"}], {})
 
-        assert set(resources._resources) == {"srv::mem://r1"}
+        assert set(resources._resources) == {("srv", "mem://r1")}
         assert set(prompts._prompts) == {"srv::p1"}
 
     # ---- G3: a non-list where a list is expected ------------------------
@@ -6156,7 +6156,7 @@ class TestUnreadableListingIsNotAnEmptyOne:
         await self._drain(manager)
 
         assert set(manager._tools) == {"srv::alpha"}
-        assert set(manager._resources) == {"srv::mem://new"}, (
+        assert set(manager._resources) == {("srv", "mem://new")}, (
             "an unreadable tools listing swallowed an honest resources answer"
         )
 
@@ -6164,16 +6164,26 @@ class TestUnreadableListingIsNotAnEmptyOne:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("kind", "primed", "store_attr", "primed_id"),
+        ("kind", "primed", "store_attr", "primed_id", "bogus_id"),
         [
+            # Resources are keyed by the `(server, uri)` pair itself.
             pytest.param(
-                "resources", [{"uri": "mem://r1"}], "_resources", "srv::mem://r1"
+                "resources",
+                [{"uri": "mem://r1"}],
+                "_resources",
+                ("srv", "mem://r1"),
+                ("srv", ""),
             ),
-            pytest.param("prompts", [{"name": "p1"}], "_prompts", "srv::p1"),
+            pytest.param("prompts", [{"name": "p1"}], "_prompts", "srv::p1", "srv::"),
         ],
     )
     async def test_empty_entry_objects_do_not_invent_an_identity(
-        self, kind: str, primed: list[dict[str, Any]], store_attr: str, primed_id: str
+        self,
+        kind: str,
+        primed: list[dict[str, Any]],
+        store_attr: str,
+        primed_id: Any,
+        bogus_id: Any,
     ) -> None:
         """`resource.get("uri", "")` and `prompt.get("name", "")` made `{}`
         parse successfully as an entry whose identity is `srv::`. It then
@@ -6188,9 +6198,10 @@ class TestUnreadableListingIsNotAnEmptyOne:
             kind, primed, {kind: [{}]}
         )
 
-        store = cast(dict[str, Any], getattr(manager, store_attr))
+        store = cast(dict[Any, Any], getattr(manager, store_attr))
         assert set(store) == {primed_id}
-        assert f"srv::{''}" not in store, "synthesized a bogus `srv::` identity"
+        assert bogus_id not in store, "synthesized a bogus `srv::` identity"
+        assert all(entry.server_name == "srv" for entry in store.values())
         assert getattr(sink, kind) == primed_publishes
 
     @pytest.mark.asyncio
@@ -6222,7 +6233,7 @@ class TestUnreadableListingIsNotAnEmptyOne:
             {"resources": [{}, {"uri": "mem://r2"}]},
         )
 
-        assert set(manager._resources) == {"srv::mem://r2"}
+        assert set(manager._resources) == {("srv", "mem://r2")}
         assert sink.resources == primed_publishes + 1
 
     @pytest.mark.asyncio
@@ -6353,9 +6364,12 @@ class TestDuplicateIdentitiesAreNotDoubleCounted:
             ],
         )
 
-        assert set(manager._resources) == {"srv::mem://dup", "srv::mem://solo"}
+        assert set(manager._resources) == {
+            ("srv", "mem://dup"),
+            ("srv", "mem://solo"),
+        }
         assert indexed == len(manager._resources) == 2
-        assert manager._resources["srv::mem://dup"].name == "second"
+        assert manager._resources[("srv", "mem://dup")].name == "second"
 
     def test_duplicate_prompts_are_counted_once(self) -> None:
         manager = ClientManager()

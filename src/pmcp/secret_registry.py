@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import re
+import sys
 import threading
 from array import array
 from collections.abc import Callable, Sequence
@@ -261,9 +262,21 @@ SCAN_INCOMPLETE = "incomplete"
 #: The worker looks at its cancellation flag at least this often (bytes).
 _SCAN_CHECKPOINT_BYTES = 262144
 
-#: Flat-array storage a matcher may use, construction arrays included, per
-#: admitted UTF-8 pattern byte. A build that would exceed it is `incomplete`.
+#: Storage a matcher's flat arrays may use, per admitted UTF-8 pattern byte:
+#: every array live while it is built and every array kept afterwards, each
+#: counted with its fixed object header. A build that would exceed it is
+#: `incomplete`.
 _MATCHER_BYTES_PER_PATTERN_BYTE = 64
+
+#: What an ``array`` and a ``bytearray`` occupy beyond their items (the object
+#: header, and a ``bytearray``'s terminator), measured on this interpreter.
+_ARRAY_FIXED_BYTES = sys.getsizeof(array("B", [0])) - 1
+_BYTEARRAY_FIXED_BYTES = sys.getsizeof(bytearray(1)) - 1
+
+#: Unsigned index types, narrowest first, with the item size of each. A
+#: matcher uses the narrowest that holds its largest index, which is what
+#: lets the smallest registrable value fit the storage ceiling.
+_INDEX_TYPES = tuple((code, array(code).itemsize) for code in "BHIQ")
 
 #: **Test-only seam**: called at every scan checkpoint, on the worker.
 _scan_checkpoint_hook: Callable[[], None] | None = None
@@ -290,7 +303,8 @@ class RegisteredByteScan:
     transitions: int = 0
     #: States of the matcher used, at most ``pattern_bytes + 1``.
     states: int = 0
-    #: Flat-array bytes of the matcher used: resident, and at its build peak.
+    #: Flat-array bytes of the matcher used, object headers included:
+    #: resident, and at its build peak.
     storage_bytes: int = 0
     peak_storage_bytes: int = 0
     #: Matchers compiled by this call (0 when the cached one was reused).
@@ -304,23 +318,31 @@ class _ScanCancelled(Exception):
 
 
 class _ByteMatcher:
-    """A compiled multi-pattern byte matcher in flat arrays.
+    """A compiled multi-pattern byte matcher in at most three flat arrays.
 
     States are numbered breadth-first, so the children of a state are a
-    contiguous run and no per-edge target is stored: ``labels[k]`` is the byte
-    on the edge INTO state ``k + 1``, and state ``s`` owns
-    ``labels[edges[s]:edges[s + 1]]``. ``fail`` is the failure link and
-    ``out`` whether a pattern ends at the state or along its failure chain.
+    contiguous run and no per-edge target is stored. With ``n`` the admitted
+    pattern bytes (a trie over them has at most ``n + 1`` states):
+
+    - ``data[k]`` for ``k < n`` is the byte on the edge INTO state ``k + 1``,
+      and ``data[out_at + s]`` whether a pattern ends at state ``s`` or along
+      its failure chain;
+    - ``ints[s]`` and ``ints[s + 1]`` bound the edges state ``s`` owns in
+      ``data``, and ``ints[fail_at + s]`` is its failure link;
+    - ``skip[b]`` is 1 when byte ``b`` leaves the root. When exactly one byte
+      does -- always so for a single pattern -- there is no table: ``skip`` is
+      ``None`` and ``root_byte`` is that byte.
     """
 
     __slots__ = (
-        "edges",
-        "fail",
+        "data",
+        "fail_at",
         "generation",
-        "labels",
-        "out",
+        "ints",
+        "out_at",
         "pattern_bytes",
         "peak_storage_bytes",
+        "root_byte",
         "skip",
         "states",
         "storage_bytes",
@@ -332,11 +354,12 @@ class _ByteMatcher:
         self.states = 0
         self.storage_bytes = 0
         self.peak_storage_bytes = 0
-        self.labels = bytearray()
-        self.edges = array("i")
-        self.fail = array("i")
-        self.out = bytearray()
-        self.skip = bytes(256)
+        self.fail_at = 0
+        self.out_at = 0
+        self.root_byte = 0
+        self.ints = array("B")
+        self.data = bytearray()
+        self.skip: bytearray | None = None
 
 
 def _build_matcher(
@@ -348,38 +371,64 @@ def _build_matcher(
     """Compile ``patterns`` (``pattern_bytes`` bytes in total), or ``None``
     when the state or storage bound would be exceeded.
 
-    Every array is allocated once at its upper bound -- a trie over ``n``
-    pattern bytes has at most ``n + 1`` states -- so the peak is known before
-    anything is allocated and nothing grows by reallocation. The build is one
-    breadth-first pass over the sorted patterns: a state is a range of them
-    sharing a prefix, its children the runs of that range by next byte.
+    A trie over ``n`` pattern bytes has at most ``n + 1`` states, so each
+    array is allocated once at its upper bound: the peak is known, fixed
+    object headers included, before anything is allocated, and nothing grows
+    by reallocation. Two arrays hold everything while the build runs -- one of
+    indexes (its width chosen by the largest index) and one of bytes. The
+    256-byte root table is allocated only after the index array has given its
+    construction sections back, and not at all when a single byte leaves the
+    root; with the narrow index widths, that keeps every set of values that
+    can be registered inside the ceiling, the smallest single value included.
+    The build is one breadth-first pass over the sorted patterns: a state is
+    a range of them sharing a prefix, its children the runs of that range by
+    next byte.
     """
     capacity = pattern_bytes + 1
-    item = array("i").itemsize
-    # lo, hi, depth, fail: `capacity` entries each; edges: one more; out: one
-    # byte per state; labels: one byte per edge; skip: 256 bytes.
-    planned = 4 * item * capacity + item * (capacity + 1) + capacity + pattern_bytes
-    planned += 256
-    if planned > _MATCHER_BYTES_PER_PATTERN_BYTE * pattern_bytes:
+    budget = _MATCHER_BYTES_PER_PATTERN_BYTE * pattern_bytes
+    typecode, item = next(
+        ((code, size) for code, size in _INDEX_TYPES if capacity < 1 << (8 * size)),
+        (None, 0),
+    )
+    if typecode is None:
+        return None
+    # `ints` sections: edges (one more than the states), fail, then the three
+    # construction sections lo, hi and depth. `data`: labels, then out.
+    kept_ints = 2 * capacity + 1
+    data_bytes = _BYTEARRAY_FIXED_BYTES + pattern_bytes + capacity
+    building = _ARRAY_FIXED_BYTES + item * (kept_ints + 3 * capacity) + data_bytes
+    # Shrinking an array may leave it a sixteenth, plus a few items, of slack.
+    resident = (
+        _ARRAY_FIXED_BYTES + item * (kept_ints + (kept_ints >> 4) + 8) + data_bytes
+    )
+    root_bytes = len({pattern[0] for pattern in patterns if pattern})
+    if root_bytes != 1:
+        resident += _BYTEARRAY_FIXED_BYTES + 256
+    planned = max(building, resident)
+    if planned > budget:
         return None
     ordered = sorted(pattern for pattern in patterns if pattern)
-    lo = array("i", [0]) * capacity
-    hi = array("i", [0]) * capacity
-    depth = array("i", [0]) * capacity
-    fail = array("i", [0]) * capacity
-    edges = array("i", [0]) * (capacity + 1)
-    out = bytearray(capacity)
-    labels = bytearray(pattern_bytes)
-    find = labels.find
+    fail_at = capacity + 1
+    lo_at = fail_at + capacity
+    hi_at = lo_at + capacity
+    depth_at = hi_at + capacity
+    out_at = pattern_bytes
+    ints = array(typecode, [0]) * (depth_at + capacity)
+    data = bytearray(pattern_bytes + capacity)
+    find = data.find
 
     states = 1
-    hi[0] = len(ordered)
+    ints[hi_at] = len(ordered)
     state = 0
     while state < states:
         if cancel is not None and not state & 0xFFF and cancel.is_set():
             raise _ScanCancelled
-        first, last, level = lo[state], hi[state], depth[state]
-        edges[state] = states - 1
+        first, last, level = (
+            ints[lo_at + state],
+            ints[hi_at + state],
+            ints[depth_at + state],
+        )
+        ints[state] = states - 1
         while first < last and len(ordered[first]) == level:
             first += 1
         while first < last:
@@ -391,47 +440,49 @@ def _build_matcher(
                 return None
             child = states
             states += 1
-            labels[child - 1] = byte
-            lo[child] = first
-            hi[child] = run
-            depth[child] = level + 1
+            data[child - 1] = byte
+            ints[lo_at + child] = first
+            ints[hi_at + child] = run
+            ints[depth_at + child] = level + 1
             link = 0
             if state:
-                link = fail[state]
+                link = ints[fail_at + state]
                 while True:
-                    edge = find(byte, edges[link], edges[link + 1])
+                    edge = find(byte, ints[link], ints[link + 1])
                     if edge >= 0:
                         link = edge + 1
                         break
                     if not link:
                         break
-                    link = fail[link]
-            fail[child] = link
-            if len(ordered[first]) == level + 1 or out[link]:
-                out[child] = 1
+                    link = ints[fail_at + link]
+            ints[fail_at + child] = link
+            if len(ordered[first]) == level + 1 or data[out_at + link]:
+                data[out_at + child] = 1
             first = run
         state += 1
-    edges[states] = states - 1
+    ints[states] = states - 1
 
+    # The construction sections go back before the root table is allocated.
+    del ints[lo_at:]
     matcher = _ByteMatcher(generation, pattern_bytes)
-    del lo, hi, depth
-    del fail[states:]
-    del edges[states + 1 :]
-    del out[states:]
-    del labels[states - 1 :]
-    skip = bytearray(256)
-    for byte in labels[: edges[1]]:
-        skip[byte] = 1
     matcher.states = states
-    matcher.labels = labels
-    matcher.edges = edges
-    matcher.fail = fail
-    matcher.out = out
-    matcher.skip = bytes(skip)
-    matcher.peak_storage_bytes = planned
-    matcher.storage_bytes = (
-        item * (len(fail) + len(edges)) + len(out) + len(labels) + len(matcher.skip)
-    )
+    matcher.ints = ints
+    matcher.data = data
+    matcher.fail_at = fail_at
+    matcher.out_at = out_at
+    # What the kept arrays really occupy, headers and any slack included.
+    matcher.storage_bytes = sys.getsizeof(ints) + sys.getsizeof(data)
+    if root_bytes == 1:
+        matcher.root_byte = data[0]
+    else:
+        skip = bytearray(256)
+        for edge in range(ints[1]):
+            skip[data[edge]] = 1
+        matcher.skip = skip
+        matcher.storage_bytes += sys.getsizeof(skip)
+    matcher.peak_storage_bytes = max(planned, matcher.storage_bytes)
+    if matcher.peak_storage_bytes > budget:
+        return None
     return matcher
 
 
@@ -445,15 +496,18 @@ def _scan_payload(
 
     ``counts`` accumulates ``[bytes passed over, transitions taken]``. At the
     root a byte that starts no pattern cannot leave it, so those are passed
-    over with one C-level search of a translated copy of the chunk; every
+    over with one C-level search -- of the chunk itself for the one byte that
+    leaves the root, else of a copy translated through the root table; every
     other byte takes one goto attempt plus the failure links it falls back
     through, which over a whole payload number at most its length.
     """
-    labels_find = matcher.labels.find
-    edges = matcher.edges
-    fail = matcher.fail
-    out = matcher.out
+    data_find = matcher.data.find
+    flags = matcher.data
+    ints = matcher.ints
+    fail_at = matcher.fail_at
+    out_at = matcher.out_at
     skip = matcher.skip
+    root_byte = matcher.root_byte
     state = 0
     transitions = 0
     position = 0
@@ -466,23 +520,26 @@ def _scan_payload(
             if cancel is not None and cancel.is_set():
                 raise _ScanCancelled
             chunk = data[position : position + _SCAN_CHECKPOINT_BYTES]
-            marks_find = chunk.translate(skip).find
+            if skip is None:
+                root_find, mark = chunk.find, root_byte
+            else:
+                root_find, mark = chunk.translate(skip).find, 1
             length = len(chunk)
             index = 0
             while index < length:
                 if not state:
-                    index = marks_find(1, index)
+                    index = root_find(mark, index)
                     if index < 0:
                         break
                 byte = chunk[index]
-                edge = labels_find(byte, edges[state], edges[state + 1])
+                edge = data_find(byte, ints[state], ints[state + 1])
                 transitions += 1
                 while edge < 0 and state:
-                    state = fail[state]
+                    state = ints[fail_at + state]
                     transitions += 1
-                    edge = labels_find(byte, edges[state], edges[state + 1])
+                    edge = data_find(byte, ints[state], ints[state + 1])
                 state = edge + 1
-                if out[state]:
+                if flags[out_at + state]:
                     counts[0] += index + 1
                     return True
                 index += 1
@@ -602,6 +659,10 @@ def _scan_serialized(
             if cached is not None and cached.generation == generation:
                 matcher = cached
                 pattern_bytes = cached.pattern_bytes
+            # Not kept past this point: a stale matcher must be free to go
+            # the moment the cache lets go of it, before the next is built.
+            cached = None
+            if matcher is not None:
                 if pattern_bytes > max_form_bytes:
                     return result(SCAN_LIMIT, attempt)
             else:
@@ -619,7 +680,8 @@ def _scan_serialized(
                 return result(SCAN_LIMIT, attempt)
             if matcher is None:
                 # The stale matcher is released before the new one is built,
-                # so two generations are never resident together.
+                # so two generations are never resident together: this was
+                # its last reference (`cached` is already dropped).
                 _matcher_cache = None
                 matcher = _build_matcher(patterns, pattern_bytes, generation, cancel)
                 del patterns

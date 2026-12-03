@@ -2257,6 +2257,12 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "meanwhile it abandons what the connect left, synchronously, then "
         "re-raises (Consiliency/pmcp#491, PR 515 round 5 I1)",
     ),
+    ("secret_registry.py", "run_scan_job", "reraises"): (
+        1,
+        "v14 REPAIR R8: sets the scan worker's cancellation flag (a "
+        "`threading.Event`, synchronous), so the blob scan stops at its next "
+        "checkpoint, then re-raises; the cancelled job's result is discarded",
+    ),
     ("transport/lifetimes.py", "within_request_lifetime", "reraises"): (
         1,
         "re-raises the request's own cancellation (its deadline, a scope "

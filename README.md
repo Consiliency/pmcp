@@ -1237,17 +1237,54 @@ them.
   server that actually served it. Whatever origin a server claims in the URIs
   it returns is treated as that server's own data.
 
+**What authorizes a read is policy, not the listing.** With the default policy
+(empty `servers` and `resources` allow and deny lists) a qualified URI can name
+*any* URI at any server the gateway knows that is online, whether or not that
+server lists it. A resource being absent from `resources/list` does not stop
+it being read; the server decides what it returns for the URI. To restrict
+resource reads, deny the server in `servers`, or give `resources` an allowlist
+of exact `server::uri` IDs.
+
+Resource allow and deny patterns are globs matched against the `server::uri`
+text exactly as the read spells the URI. The gateway does not normalize a URI
+before matching it. So:
+
+- a denylist entry for one spelling does not cover another spelling the
+  server treats as the same resource. With `A::file:///secret.txt` denied,
+  `file:///./secret.txt`, `file:////secret.txt`, `file://localhost/secret.txt`
+  and `file:///%73ecret.txt` can still be read from `A` through a qualified
+  URI;
+- a `*` in an allowlist entry also matches `..` segments:
+  `A::file:///public/*` admits `file:///public/../private.txt`.
+
+Denying the server, or allowlisting exact IDs without a wildcard, are the
+reliable controls.
+
 **What is preserved.** A listed resource keeps its `title`, `mimeType`,
 declared `size`, `icons`, `annotations` and `_meta`; a returned content item
 keeps its `mimeType` and `_meta`. Metadata stays structured metadata and is
 never written into the text. The `_meta["io.modelcontextprotocol/files"]`
-entry is always removed, and a `_meta` entry that a registered secret value
-occurs in is withheld whole rather than rewritten. Listing these fields does
-not mean the gateway implements any further resource method.
+entry is always removed. A `_meta` entry is forwarded exactly as the server
+gave it or withheld whole, never rewritten: it is withheld when a registered
+secret value occurs in it, when it holds the Files key at any level, when it
+is nested too deep to check (past roughly 60 levels), or when it is not plain
+JSON data (a `NaN` or an infinity included).
+
+**What is not provided.** The gateway proxies `resources/list` and
+`resources/read`. Carrying these fields does not mean it implements any
+further resource method: resource directory methods are not provided. Nor is
+text delivered byte-exact, as Skills files need: text follows the rules
+below, so only a blob is guaranteed to arrive byte-identical.
 
 **Text.** Registered secret values are redacted, and the text is capped at
 the policy's `limits.max_output_bytes` with the same truncation marker as tool
-output. The optional pattern-based redaction is not applied to resource text.
+output. The patterns listed under the policy's `redaction.patterns` (in the
+user policy or an approved project policy) are applied to it, each match
+replaced as it is in tool output. The built-in rules of tool-output redaction
+are not applied to resource text: neither the default patterns that stand in
+for an empty `redaction.patterns`, nor the redactor's fixed credential rules.
+Those rewrite ordinary prose, and a resource read has no option to turn them
+off. With no pattern configured, only registered secret values are redacted.
 
 **Binary (`blob`) contents.** A blob is forwarded byte-identical or the whole
 response is refused; it is never truncated or rewritten. Before it is
@@ -1260,17 +1297,41 @@ detect). The limits are fixed constants, not settings:
 | Content items in one response | 64 |
 | Base64 text, per blob and in total | 8 MiB |
 | Decoded bytes, per blob and in total | 6 MiB |
+| Scan work for one response | 64 MiB |
+| Registered secret forms | 4096 |
+| UTF-8 bytes of registered secret forms | 1 MiB |
 
-A transport limit can refuse a large blob before these apply.
+A *form* is one spelling of a registered secret value: the value itself and
+its JSON-escaped spellings. Scan work is charged before it is done: the UTF-8
+bytes of the registered forms once, then each blob's base64 text and its
+decoded bytes once each. The largest response the size limits admit therefore
+costs 15 MiB (1 MiB of forms, 8 MiB of base64 text, 6 MiB of decoded bytes),
+so the 64 MiB work limit is a backstop the other limits reach first. When
+more forms, or more bytes of them, are registered than the limits allow,
+every read that returns a blob is refused (`scan_limit`); text-only reads are
+not affected.
+
+A transport limit applies before any of these (see
+[Downstream call tunables](#downstream-call-tunables)):
+
+- A remote (HTTP) server returns a read as one SSE event, bounded by
+  `PMCP_MAX_SSE_EVENT_SIZE_BYTES`: 1 MiB by default, far below the 8 MiB blob
+  limit. Where that limit is enforced, a larger response fails with the
+  limit's own error and the connection to that server is closed. Raise the
+  setting to read larger blobs from a remote server.
+- A stdio server's response line longer than `PMCP_STDIO_READ_LIMIT` (10 MiB
+  by default) is dropped and the read fails with a transport error.
+
+Neither is a `Resource read refused` reason.
 
 **Refusals.** A refused read fails with the message
-`Resource read refused: <reason>`. The message never contains the URI, the
+`Resource read refused: <reason>`. That message never contains the URI, the
 content or a secret value.
 
 | Reason | Meaning |
 |---|---|
 | `ambiguous_uri` | More than one server lists the unqualified URI. |
-| `invalid_uri` | A `pmcp:` URI that is neither the guidance URI nor a canonical qualified URI. |
+| `invalid_uri` | A `pmcp:` URI that is neither the guidance URI nor a canonical qualified URI; or a URI (the one read, or one a server returned on a content item) that is not valid Unicode text and so has no UTF-8 encoding. |
 | `not_connected` | The server is not online. |
 | `invalid_blob` | A blob is not canonical padded standard base64, an item has both `text` and `blob`, or the result is malformed. |
 | `blob_limit` | The response exceeds one of the limits above. |
@@ -1278,9 +1339,13 @@ content or a secret value.
 | `scan_limit` | The scan would exceed its work bound, or more than 4096 secret forms or 1 MiB of them are registered. |
 | `scan_incomplete` | The scan could not be completed. |
 
-One refused blob refuses the whole response, including its text items. A URI
-no server lists fails with `Unknown resource`, and one that policy denies
-with `Resource blocked by policy`.
+One refused blob refuses the whole response, including its text items.
+
+Two failures are not `Resource read refused` reasons. A URI no server lists,
+or a qualified URI naming a server the gateway does not know, fails with
+`Unknown resource: <uri>`: that message repeats the URI the caller sent, and
+nothing else. A read that policy denies fails with the fixed text
+`Resource blocked by policy`.
 
 ## Available Servers
 

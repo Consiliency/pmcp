@@ -897,14 +897,16 @@ class GatewayServer:
                         )
                     )
                 elif "text" in c:
-                    # Text follows the output policy as plain tool output
-                    # does: exact-value redaction of registered secrets
-                    # (unconditional) and the policy size cap. The optional
-                    # pattern redaction stays off, as it is for a tool call
-                    # that does not ask for it: its rules rewrite ordinary
-                    # prose, and a resource read has no option to request it.
+                    # Text follows the output policy: exact-value redaction
+                    # of registered secrets (unconditional), the policy size
+                    # cap, and the redaction patterns a policy file
+                    # configures. The built-in rules of the optional
+                    # tool-output redaction -- the default patterns and the
+                    # redactor's fixed credential rules -- are not applied:
+                    # they rewrite ordinary prose, and a resource read has no
+                    # option to turn them off.
                     processed = self._policy_manager.process_output(
-                        c["text"], redact=False
+                        c["text"], redact=True, configured_patterns_only=True
                     )
                     converted.append(
                         TextResourceContents(

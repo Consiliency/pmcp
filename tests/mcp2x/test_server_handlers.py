@@ -168,7 +168,7 @@ class TestListResources:
         self, server: GatewayServer
     ) -> None:
         server._client_manager._resources = {
-            "test::file:///readme.md": ResourceInfo(
+            ("test", "file:///readme.md"): ResourceInfo(
                 resource_id="test::file:///readme.md",
                 server_name="test",
                 uri="file:///readme.md",

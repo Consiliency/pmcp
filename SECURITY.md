@@ -45,15 +45,26 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   server or to the gateway's guidance resource; returned content is stamped
   with the server that served it. Both the `servers` and the `resources`
   policy are checked on the resolved origin before any read is dispatched,
-  and a read never starts or reconnects a server.
+  and a read never starts or reconnects a server. `resources/list` omits
+  every resource of a server the `servers` policy denies. A URI that exactly
+  one server lists, outside the `pmcp:` scheme, is listed and returned on its
+  content unchanged, so clients that hold such a URI keep working.
 - Registered secrets in binary resources: a blob is forwarded byte-identical
   or the whole response is refused with a fixed reason code, after a bounded
-  scan (fixed size, item, work and pattern limits) that runs off the event
-  loop. Refusal text carries no URI, content or secret value.
+  scan that runs off the event loop. The limits are constants: 64 content
+  items, 8 MiB of base64 text, 6 MiB of decoded bytes, 64 MiB of scan work,
+  4096 registered secret forms and 1 MiB of them. The largest response the
+  size limits admit costs 15 MiB of scan work, so the work limit is a
+  backstop. A transport limit applies before these: a remote server's
+  response over `PMCP_MAX_SSE_EVENT_SIZE_BYTES` (1 MiB by default), or a
+  stdio response line over `PMCP_STDIO_READ_LIMIT` (10 MiB by default), fails
+  as a transport error. The `Resource read refused: <reason>` text carries no
+  URI, content or secret value.
 - File-transfer metadata on resources: the
   `_meta["io.modelcontextprotocol/files"]` entry is removed from listed
   resources, read results and content items before redaction, logging or
-  forwarding.
+  forwarding. Any other `_meta` entry is forwarded as given or withheld
+  whole, never rewritten.
 - Unauthenticated tool invocations via Bearer token guard on `/mcp`
 - AS-issued access tokens in `resource-server` mode via JWKS signature,
   issuer, expiry, not-before, and audience validation. The audience is bound to
@@ -150,14 +161,36 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   not applied to blobs at all. Binary data returned by a *tool call* (image
   and other content inside `gateway.invoke` output) is not scanned in decoded
   form; it keeps the string redaction and truncation of tool output.
-- **Resource text** gets exact-value redaction of registered secrets and the
-  output size cap, not the pattern-based redaction: a secret that is not a
-  registered value passes through a text resource unchanged.
+- **Unlisted resources can be read**: a server-qualified URI is authorized by
+  policy, not by `resources/list`. With the default policy (empty `servers`
+  and `resources` lists) it can name any URI at any known server that is
+  online, listed or not, so a resource missing from the listing is not
+  protected from being read. Deny the server, or allowlist exact
+  `server::uri` IDs, to restrict reads.
+- **Resource policy matches URI text**: `resources` allow and deny patterns
+  are globs over the `server::uri` text as the read spells it. URIs are not
+  normalized, so denying one spelling does not deny another spelling the
+  server treats as the same resource (`file:///./x`, `file:////x`,
+  `file://localhost/x`, a percent-encoded character), and a `*` in an
+  allowlist entry also matches `..` segments. Such a spelling can be read
+  through a qualified URI. Denying the server, or allowlisting exact IDs
+  without a wildcard, are the reliable controls.
+- **Resource text** gets exact-value redaction of registered secrets, the
+  output size cap and the patterns the policy's `redaction.patterns` lists.
+  The built-in redaction rules of tool output (the default patterns and the
+  fixed credential rules) are not applied to it: with no pattern configured,
+  a secret that is not a registered value passes through a text resource
+  unchanged. Text is not delivered byte-exact, and resource directory methods
+  are not provided.
+- **`Unknown resource: <uri>`** repeats the URI the caller sent. It is the one
+  resource failure that carries a URI: the caller's own, never one a server
+  supplied.
 - **Resource metadata** (`_meta`, `icons`, `annotations`, `size`) is forwarded
-  as the server declared it, apart from the removed Files entry and entries
-  withheld because a registered value occurs in them. The gateway does not
-  validate what a host does with it (for example a UI resource's
-  content-security metadata).
+  as the server declared it, apart from the removed Files entry and `_meta`
+  entries withheld whole (a registered value occurs in one, it holds the
+  Files key at any level, it is nested too deep to check, or it is not plain
+  JSON data). The gateway does not validate what a host does with it (for
+  example a UI resource's content-security metadata).
 
 - **1Password secret references** (Consiliency/pmcp#487): the service-account
   token is read from a file with descriptor, owner and mode checks and is

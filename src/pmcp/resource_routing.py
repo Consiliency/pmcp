@@ -154,11 +154,25 @@ def _decode_segment(segment: str) -> str | None:
     return text if _encode_segment(text) == segment else None
 
 
+def has_utf8_encoding(text: str) -> bool:
+    """Whether ``text`` can be encoded as UTF-8. Text holding a lone surrogate
+    cannot (JSON can carry one); it has no qualified form and cannot be
+    written to the wire."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def qualify_resource_uri(server_name: str, downstream_uri: str) -> str:
     """The server-qualified URI of ``downstream_uri`` served by ``server_name``.
 
     Raises ``UnicodeEncodeError`` for text that has no UTF-8 encoding (a lone
-    surrogate); such a pair has no qualified form.
+    surrogate); such a pair has no qualified form. The gateway's own callers
+    never let that escape: such a pair is skipped at indexing and in
+    :func:`listed_resource_uris`, and refused ``invalid_uri`` by
+    :func:`resolve_resource_uri` and :func:`content_resource_uri`.
     """
     return (
         f"{QUALIFIED_RESOURCE_PREFIX}{_encode_segment(server_name)}"
@@ -184,6 +198,9 @@ def resolve_resource_uri(
     - Any other URI in the ``pmcp:`` scheme, in any case, is ``invalid_uri``.
       The exact gateway-owned guidance URI is the caller's to handle BEFORE
       calling this; it never names a downstream resource.
+    - A URI that has no UTF-8 encoding (a lone surrogate) is ``invalid_uri``
+      before any lookup, whatever the catalog holds: it has no qualified form
+      and could not be written back to the caller.
     - Anything else is a legacy unqualified URI: it resolves only when exactly
       one origin lists it. More than one is ``ambiguous_uri`` -- never the
       first match.
@@ -191,7 +208,7 @@ def resolve_resource_uri(
     Raises :class:`ResourceReadRefused` (``invalid_uri``, ``ambiguous_uri``)
     or :class:`UnknownResource`.
     """
-    if not isinstance(uri, str):
+    if not isinstance(uri, str) or not has_utf8_encoding(uri):
         raise ResourceReadRefused("invalid_uri")
     if uri.startswith(QUALIFIED_RESOURCE_PREFIX):
         segments = uri[len(QUALIFIED_RESOURCE_PREFIX) :].split("/")
@@ -221,6 +238,10 @@ def resolve_resource_uri(
     if len(origins) > 1:
         raise ResourceReadRefused("ambiguous_uri")
     (server_name,) = origins
+    if not has_utf8_encoding(server_name):
+        # The one origin has no qualified form, so its content could not be
+        # stamped. (Indexing never admits such an entry.)
+        raise ResourceReadRefused("invalid_uri")
     return ResolvedResource(
         server_name=server_name,
         uri=uri,
@@ -264,11 +285,19 @@ def content_resource_uri(
 ) -> str:
     """The URI a returned content item carries, for the connection that served
     it: the form ``resources/list`` gives that pair, else qualified with the
-    serving connection. What the server claims about origin is never read."""
+    serving connection. What the server claims about origin is never read.
+
+    Raises :class:`ResourceReadRefused` (``invalid_uri``) for a pair that has
+    no qualified form -- a server name or a URI without a UTF-8 encoding --
+    never ``UnicodeEncodeError``.
+    """
     known = listed.get((server_name, downstream_uri))
     if known is not None:
         return known
-    return qualify_resource_uri(server_name, downstream_uri)
+    try:
+        return qualify_resource_uri(server_name, downstream_uri)
+    except UnicodeEncodeError:
+        raise ResourceReadRefused("invalid_uri") from None
 
 
 # --- protocol metadata --------------------------------------------------------
@@ -328,14 +357,41 @@ def _drop_files_from_meta(
     return kept
 
 
+def _is_walkable_meta(value: Any, depth: int) -> bool:
+    """Whether ``value`` can be read to its leaves within the walk bound and
+    holds no Files key under any key, at any level. Mappings and sequences
+    only: a string is opaque and is never parsed."""
+    if isinstance(value, dict):
+        if depth > _MAX_META_DEPTH:
+            return False
+        for key, item in value.items():
+            if key == FILES_META_KEY or not _is_walkable_meta(item, depth + 1):
+                return False
+        return True
+    if isinstance(value, (list, tuple)):
+        if depth > _MAX_META_DEPTH:
+            return False
+        return all(_is_walkable_meta(item, depth + 1) for item in value)
+    return True
+
+
 def safe_resource_meta(meta: Any) -> dict[str, Any] | None:
     """The entries of a resource ``_meta`` that can be forwarded structurally.
 
-    The Files entry is always dropped. An entry that cannot be scanned (not
-    plain JSON data, or nested past the walk bound), or that a registered
-    secret occurs in, is withheld whole: a host reads security metadata as a
-    capability, so a rewritten value must never stand in for the real one.
-    Returns ``None`` when nothing is left.
+    An entry is forwarded exactly as given or it is withheld whole: a host
+    reads security metadata as a capability, so neither a rewritten nor a
+    cut-short value may stand in for the real one. Withheld are:
+
+    - the Files entry, and any entry holding the Files key under any key at
+      any level;
+    - an entry nested past the walk bound (``_MAX_META_DEPTH`` containers
+      below the entry's key) -- it is not forwarded unread;
+    - an entry that is not plain JSON data, including a ``NaN`` or an
+      infinity (JSON has no spelling for them), or whose key is not a string;
+    - an entry a registered secret occurs in, in a value or in a key.
+
+    This relies on no earlier pass. Returns ``None`` when nothing is left;
+    ``meta`` itself is not modified.
     """
     if not isinstance(meta, dict):
         return None
@@ -343,13 +399,15 @@ def safe_resource_meta(meta: Any) -> dict[str, Any] | None:
     for key, item in meta.items():
         if not isinstance(key, str) or key == FILES_META_KEY:
             continue
+        # Bounded first: nothing below reads deeper than this walk allowed.
+        if not _is_walkable_meta(item, 1):
+            continue
         entry = {key: item}
         try:
-            json.dumps(entry)
+            json.dumps(entry, allow_nan=False)
         except (TypeError, ValueError, RecursionError):
             continue
-        sanitized, dropped = drop_files_meta(entry)
-        if dropped or secret_registry.redact_registered_in(sanitized) != sanitized:
+        if secret_registry.redact_registered_in(entry) != entry:
             continue
         kept[key] = item
     return kept or None
@@ -497,14 +555,18 @@ def redact_resource_result(result: Any) -> Any:
     """Registered-secret redaction of a read result, blobs excepted.
 
     Every admitted blob is held out and put back unchanged: accepted base64 is
-    never rewritten. Each item's ``_meta`` is reduced to its safe entries
-    first (:func:`safe_resource_meta`); everything else -- text, URIs, MIME
-    types, remaining metadata -- gets the unconditional exact-value redaction.
-    Call :func:`admit_resource_contents` first: this is not a blob check.
+    never rewritten. The result's own ``_meta`` and each item's ``_meta`` are
+    reduced to their safe entries first (:func:`safe_resource_meta`): a
+    tainted entry is withheld whole, never rewritten. Everything else -- text,
+    URIs, MIME types, the metadata that is left -- gets the unconditional
+    exact-value redaction. Call :func:`admit_resource_contents` first: this is
+    not a blob check.
     """
-    if not isinstance(result, dict) or not isinstance(result.get("contents"), list):
+    if not isinstance(result, dict):
         return secret_registry.redact_registered_in(result)
-    contents = result["contents"]
+    contents = result.get("contents")
+    if not isinstance(contents, list):
+        return secret_registry.redact_registered_in(with_safe_meta(result))
     held: dict[int, str] = {}
     stripped_items: list[Any] = []
     for index, item in enumerate(contents):
@@ -512,7 +574,9 @@ def redact_resource_result(result: Any) -> Any:
             held[index] = item["blob"]
             item = {key: value for key, value in item.items() if key != "blob"}
         stripped_items.append(with_safe_meta(item))
-    stripped = {key: value for key, value in result.items() if key != "contents"}
+    stripped = with_safe_meta(
+        {key: value for key, value in result.items() if key != "contents"}
+    )
     redacted = secret_registry.redact_registered_in(stripped)
     redacted_items = secret_registry.redact_registered_in(stripped_items)
     if not isinstance(redacted, dict) or not isinstance(redacted_items, list):
