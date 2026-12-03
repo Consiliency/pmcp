@@ -1110,16 +1110,15 @@ def _declaring(handler: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
         result = await handler(ctx, params)
         if not is_qualified_route(ctx):
             return result
-        capabilities = result.capabilities
-        extensions = dict(capabilities.extensions or {})
+        # Rebuild through validation rather than ``model_copy(update=...)``,
+        # which would skip it (tests/test_task_units.py guards that pattern).
+        dumped = result.model_dump(by_alias=True, exclude_unset=True)
+        capabilities = dict(dumped.get("capabilities") or {})
+        extensions = dict(capabilities.get("extensions") or {})
         extensions[SKILLS_EXTENSION] = {}
-        return result.model_copy(
-            update={
-                "capabilities": capabilities.model_copy(
-                    update={"extensions": extensions}
-                )
-            }
-        )
+        capabilities["extensions"] = extensions
+        dumped["capabilities"] = capabilities
+        return type(result).model_validate(dumped)
 
     return discover
 
