@@ -718,6 +718,7 @@ PROVENANCE_GATED_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_POLICY",
         "PMCP_FEEDBACK_REPO",
         "PMCP_FEEDBACK_TOKEN",
+        "PMCP_STRICT_TOOL_HINTS",
     }
 )
 
@@ -2241,6 +2242,33 @@ def env_key_is_operator_supplied(key: str) -> bool:
     if key not in os.environ:
         return False
     return key not in _DOTENV_SOURCED_KEYS and key not in _PMCP_INTRODUCED_KEYS
+
+
+_STRICT_TOOL_HINTS_WARNED = False
+
+
+def strict_tool_hints_enabled() -> bool:
+    """Operator-only discovery filtering, off unless explicitly exported as 1."""
+    import logging
+
+    global _STRICT_TOOL_HINTS_WARNED
+    value = os.environ.get("PMCP_STRICT_TOOL_HINTS")
+    if value is None:
+        return False
+    # Direct store/dotenv readers record the newer origin registry even when
+    # the CLI wrapper has not populated the legacy introduced-key registries.
+    if not env_key_is_operator_supplied("PMCP_STRICT_TOOL_HINTS") or env_origin(
+        "PMCP_STRICT_TOOL_HINTS"
+    ) not in (None, "external"):
+        if not _STRICT_TOOL_HINTS_WARNED:
+            logging.getLogger(__name__).warning(
+                "Ignoring PMCP_STRICT_TOOL_HINTS from a nonoperator source"
+            )
+            _STRICT_TOOL_HINTS_WARNED = True
+        return False
+    if value not in ("0", "1"):
+        raise ValueError("PMCP_STRICT_TOOL_HINTS must be 0 or 1")
+    return value == "1"
 
 
 def describe_ignored_trust_env_var(variable: str, path: str) -> str:

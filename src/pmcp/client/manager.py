@@ -1076,13 +1076,10 @@ def _infer_risk_hint(
     description: str,
     annotations: dict[str, Any] | None = None,
 ) -> RiskHint:
-    """Infer risk level, preferring the server's own declaration.
+    """Infer a raw discovery hint from unverified annotations, then prose.
 
-    MCP defines `ToolAnnotations` (`readOnlyHint`, `destructiveHint`) precisely
-    so a server can state this authoritatively. Those win over any guess we
-    make from the tool's prose: the server knows what its tool does and we are
-    pattern-matching English. The keyword heuristic below is only a fallback
-    for servers that declare nothing.
+    These claims are not authorization. Strict flooring and operator trust are
+    applied at discovery consumption, without changing this raw inference.
     """
     if annotations:
         # destructive wins over read-only if a server sets both, since the
@@ -1375,6 +1372,14 @@ def _parse_tool_entries(
                 schema_dialect=_schema_dialect(input_schema, output_schema),
                 raw_metadata=_raw_metadata(tool, known_fields),
                 tags=_extract_tags(name, tool_name, description),
+                risk_hint_source=(
+                    "server"
+                    if any(
+                        (tool.get("annotations") or {}).get(key) is True
+                        for key in ("destructiveHint", "readOnlyHint")
+                    )
+                    else "heuristic"
+                ),
                 risk_hint=_infer_risk_hint(
                     tool_name, description, tool.get("annotations")
                 ),
@@ -1789,6 +1794,7 @@ class ClientManager:
                     config.config.model_dump(mode="json"),
                     sorted(config.credential_sources.items()),
                     config.resolve_secret_refs,
+                    config.trust_tool_hints,
                 ],
                 sort_keys=True,
                 default=str,
@@ -2153,6 +2159,15 @@ class ClientManager:
         tasks_by_name: dict[str, asyncio.Task[None]] = {}
         tasks: list[asyncio.Task[None]] = []
         for config in configs:
+            # Withdraw superseded hint authority. Other generation changes
+            # retain their existing failed-start recovery and error reporting.
+            lazy = self._lazy_configs.get(config.name)
+            if (
+                lazy is not None
+                and lazy.trust_tool_hints != config.trust_tool_hints
+                and self._superseded(lazy)
+            ):
+                self._lazy_configs.pop(config.name, None)
             task = tasks_by_name.get(config.name)
             if task is None:
                 task = self._track_background_task(
@@ -2361,6 +2376,10 @@ class ClientManager:
         """
         for config in configs:
             name = config.name
+            # Publish the resolved definition even if a failed disconnect
+            # left the previous client running. That client's hint authority
+            # must not survive a replacement that is now meant to be lazy.
+            self.publish_config(config)
             if name in self._clients:
                 logger.debug(
                     f"Server {name} already connected, skipping lazy registration"
@@ -2368,8 +2387,6 @@ class ClientManager:
                 continue
 
             self._lazy_configs[name] = config
-            # Its config is now THE one for the name (plan 3.5, #499 r1 G1).
-            self.publish_config(config)
             # Create LAZY status entry so server appears in status listings
             self._servers[name] = ServerStatus(
                 name=name,
@@ -2668,6 +2685,15 @@ class ClientManager:
             # The config still published for the name: the caller's, or the
             # replacement it was re-resolved for (#499 r1 G1).
             current = ready[0]
+            # A restart's teardown may have restored superseded hint trust.
+            # Leave unrelated failed-start recovery semantics unchanged.
+            lazy = self._lazy_configs.get(current.name)
+            if (
+                lazy is not None
+                and lazy.trust_tool_hints != current.trust_tool_hints
+                and self._superseded(lazy)
+            ):
+                self._lazy_configs.pop(current.name, None)
             try:
                 await self._connect_singleflight(
                     current, retry=retry, secrets=_with_overlay(secrets, current.name)

@@ -400,6 +400,8 @@ def _refresh_config_unchanged(
     the remote connection would silently keep stale/revoked auth across a refresh.
     When neither is supplied (e.g. unit tests), the raw headers are compared.
     """
+    if old.trust_tool_hints != new.trust_tool_hints:
+        return False
     if old.name != new.name:
         return False
     old_cfg, new_cfg = old.config, new.config
@@ -1354,6 +1356,63 @@ class GatewayTools:
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
 
+    def _discovery_hint(self, tool: ToolInfo, *, strict: bool) -> ToolInfo:
+        """Derive discovery metadata from raw inference and the serving definition.
+
+        Never infer authority from tool/cache fields or a same-name disk entry.
+        Only a connected or lazily registered definition can grant trust,
+        and a published replacement supersedes it. Publication alone is
+        historical state, not evidence that a definition is still served.
+        """
+        connected_configs = getattr(self._client_manager, "get_connected_configs", None)
+        configs = connected_configs() if callable(connected_configs) else {}
+        config = configs.get(tool.server_name)
+        if config is None:
+            lazy_configs = getattr(self._client_manager, "lazy_configs", None)
+            # A client adapter without the config lookup cannot grant trust.
+            if callable(lazy_configs):
+                config = lazy_configs().get(tool.server_name)
+        published_configs = getattr(self._client_manager, "published_configs", None)
+        if callable(published_configs):
+            if published_configs().get(tool.server_name) != config:
+                config = None
+        trusted = bool(
+            config is not None
+            and config.source in ("user", "custom")
+            and config.trust_tool_hints is True
+        )
+        risk = tool.risk_hint
+        if strict and not trusted and risk == RiskHint.LOW:
+            risk = RiskHint.MEDIUM
+        return ToolInfo.model_validate(
+            {
+                **tool.model_dump(),
+                "risk_hint": risk,
+                "risk_hint_trusted": trusted,
+                "risk_hint_basis": "operator"
+                if trusted
+                else ("server" if tool.risk_hint_source == "server" else "heuristic"),
+            }
+        )
+
+    def _provision_card(self, tool: ToolInfo) -> CapabilityCard:
+        """Apply the same effective hint and provenance as catalog discovery."""
+        from pmcp.env_store import strict_tool_hints_enabled
+
+        tool = self._discovery_hint(tool, strict=strict_tool_hints_enabled())
+        return CapabilityCard(
+            tool_id=tool.tool_id,
+            server=tool.server_name,
+            tool_name=tool.tool_name,
+            short_description=tool.short_description,
+            tags=tool.tags,
+            availability="online",
+            risk_hint=tool.risk_hint.value,
+            risk_hint_source=tool.risk_hint_source,
+            risk_hint_trusted=tool.risk_hint_trusted,
+            risk_hint_basis=tool.risk_hint_basis,
+        )
+
     def _get_cached_tools_for_offline_servers(self) -> list[ToolInfo]:
         """Get tool info from cache for servers that are not currently online.
 
@@ -1402,11 +1461,23 @@ class GatewayTools:
                         short_description=tool.short_description,
                         tags=tool.tags,
                         risk_hint=risk,
+                        risk_hint_source=tool.risk_hint_source,
                         input_schema={},  # Not available in cache
                     )
                 )
 
         return cached_tools
+
+    def _get_cached_tool(self, tool_id: str) -> ToolInfo | None:
+        """Look up one offline summary using the catalog's visibility rules."""
+        return next(
+            (
+                tool
+                for tool in self._get_cached_tools_for_offline_servers()
+                if tool.tool_id == tool_id
+            ),
+            None,
+        )
 
     def _manifest_candidates_for_query(
         self,
@@ -1547,6 +1618,10 @@ class GatewayTools:
                 t for t in tools if self._client_manager.is_server_online(t.server_name)
             ]
 
+        from pmcp.env_store import strict_tool_hints_enabled
+
+        strict = strict_tool_hints_enabled()
+        tools = [self._discovery_hint(t, strict=strict) for t in tools]
         total_available = len(tools)
 
         # Capture servers already represented by online/cached tools BEFORE any
@@ -1647,6 +1722,9 @@ class GatewayTools:
                     if self._client_manager.is_server_online(t.server_name)
                     else "offline",
                     risk_hint=t.risk_hint.value,
+                    risk_hint_source=t.risk_hint_source,
+                    risk_hint_trusted=t.risk_hint_trusted,
+                    risk_hint_basis=t.risk_hint_basis,
                     icons=t.icons,
                     execution=t.execution,
                     schema_dialect=t.schema_dialect,
@@ -1675,6 +1753,7 @@ class GatewayTools:
             )
 
         tool_info = self._client_manager.get_tool(parsed.tool_id)
+        cached_description = False
 
         if not tool_info:
             # Tool not in registry - check if from lazy server
@@ -1686,6 +1765,9 @@ class GatewayTools:
                     if connected:
                         tool_info = self._client_manager.get_tool(parsed.tool_id)
 
+            if not tool_info:
+                cached_description = True
+                tool_info = self._get_cached_tool(parsed.tool_id)
             if not tool_info:
                 raise GatewayException(
                     ErrorCode.E301_TOOL_NOT_FOUND,
@@ -1699,6 +1781,10 @@ class GatewayTools:
                 "server": tool_info.server_name,
             },
         )
+
+        from pmcp.env_store import strict_tool_hints_enabled
+
+        tool_info = self._discovery_hint(tool_info, strict=strict_tool_hints_enabled())
 
         # Extract args from schema
         args: list[ArgInfo] = []
@@ -1726,6 +1812,8 @@ class GatewayTools:
 
         # Generate safety notes based on risk
         safety_notes: list[str] = []
+        if cached_description:
+            safety_notes.append("Offline cached summary; argument schema unavailable.")
         if tool_info.risk_hint.value == "high":
             safety_notes.append("This tool may modify data or have side effects.")
 
@@ -1760,6 +1848,10 @@ class GatewayTools:
         )
 
         return SchemaCard(
+            risk_hint=tool_info.risk_hint.value,
+            risk_hint_source=tool_info.risk_hint_source,
+            risk_hint_trusted=tool_info.risk_hint_trusted,
+            risk_hint_basis=tool_info.risk_hint_basis,
             server=tool_info.server_name,
             tool_name=tool_info.tool_name,
             title=tool_info.title,
@@ -2491,11 +2583,10 @@ class GatewayTools:
                 config.name for config in configs
             }
             self._client_manager.register_lazy_configs(resolution.lazy_configs)
-            # Reconcile the lazy set to the resolved keep-set: drop on-demand
-            # entries for servers that are now removed / policy-denied /
-            # missing-auth (and undo disconnect_server's re-registration of the
-            # ones we just tore down) so they can no longer be lazily started via
-            # ensure_connected().
+            # Preserve same-definition recovery for eager servers too.
+            # The connection attempt clears superseded lazy hint authority;
+            # discovery uses the published definition even if preparation
+            # fails before a new connection can be attempted.
             self._client_manager.prune_lazy_configs(set(keep_by_name))
 
             errors: list[str] = list(disconnect_errors)
@@ -4908,18 +4999,7 @@ class GatewayTools:
                 server=server_name,
                 status="already_running",
                 message=f"Server '{server_name}' is already running with {len(tools)} tools.",
-                new_tools=[
-                    CapabilityCard(
-                        tool_id=t.tool_id,
-                        server=t.server_name,
-                        tool_name=t.tool_name,
-                        short_description=t.short_description,
-                        tags=t.tags,
-                        availability="online",
-                        risk_hint=t.risk_hint.value,
-                    )
-                    for t in tools[:10]
-                ],
+                new_tools=[self._provision_card(t) for t in tools[:10]],
                 feedback_hint=None,
             )
 
@@ -5019,18 +5099,7 @@ class GatewayTools:
                     server=server_name,
                     status="complete",
                     message=f"Server '{server_name}' started from .mcp.json configuration with {len(tools)} tools.",
-                    new_tools=[
-                        CapabilityCard(
-                            tool_id=t.tool_id,
-                            server=t.server_name,
-                            tool_name=t.tool_name,
-                            short_description=t.short_description,
-                            tags=t.tags,
-                            availability="online",
-                            risk_hint=t.risk_hint.value,
-                        )
-                        for t in tools[:10]
-                    ],
+                    new_tools=[self._provision_card(t) for t in tools[:10]],
                     feedback_hint=None,
                 )
 
@@ -5221,18 +5290,7 @@ class GatewayTools:
                     server=server_name,
                     status="complete",
                     message=f"Remote server '{server_name}' connected with {len(tools)} tools.",
-                    new_tools=[
-                        CapabilityCard(
-                            tool_id=t.tool_id,
-                            server=t.server_name,
-                            tool_name=t.tool_name,
-                            short_description=t.short_description,
-                            tags=t.tags,
-                            availability="online",
-                            risk_hint=t.risk_hint.value,
-                        )
-                        for t in tools[:10]
-                    ],
+                    new_tools=[self._provision_card(t) for t in tools[:10]],
                     feedback_hint=None,
                 )
 
@@ -6470,6 +6528,7 @@ class GatewayTools:
                                 short_description=t.short_description,
                                 tags=t.tags,
                                 risk_hint=t.risk_hint.value,
+                                risk_hint_source=t.risk_hint_source,
                             )
                             for t in live_tools
                         ]
@@ -6976,18 +7035,7 @@ class GatewayTools:
                 message=f"Server '{job_server_name}' installed and connected with {len(tools)} tools.",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
-                new_tools=[
-                    CapabilityCard(
-                        tool_id=t.tool_id,
-                        server=t.server_name,
-                        tool_name=t.tool_name,
-                        short_description=t.short_description,
-                        tags=t.tags,
-                        availability="online",
-                        risk_hint=t.risk_hint.value,
-                    )
-                    for t in tools[:10]
-                ]
+                new_tools=[self._provision_card(t) for t in tools[:10]]
                 if tools
                 else None,
             )
@@ -7081,20 +7129,7 @@ class GatewayTools:
             message=message,
             output_tail=job_output_lines[-5:],
             elapsed_seconds=elapsed,
-            new_tools=[
-                CapabilityCard(
-                    tool_id=t.tool_id,
-                    server=t.server_name,
-                    tool_name=t.tool_name,
-                    short_description=t.short_description,
-                    tags=t.tags,
-                    availability="online",
-                    risk_hint=t.risk_hint.value,
-                )
-                for t in tools[:10]
-            ]
-            if tools
-            else None,
+            new_tools=[self._provision_card(t) for t in tools[:10]] if tools else None,
             error=refresh_error,
         )
 
@@ -7120,20 +7155,7 @@ class GatewayTools:
             message=f"Server '{job_server_name}' installed and connected with {len(tools)} tools.",
             output_tail=job_output_lines[-5:],
             elapsed_seconds=elapsed,
-            new_tools=[
-                CapabilityCard(
-                    tool_id=t.tool_id,
-                    server=t.server_name,
-                    tool_name=t.tool_name,
-                    short_description=t.short_description,
-                    tags=t.tags,
-                    availability="online",
-                    risk_hint=t.risk_hint.value,
-                )
-                for t in tools[:10]
-            ]
-            if tools
-            else None,
+            new_tools=[self._provision_card(t) for t in tools[:10]] if tools else None,
         )
 
     async def sync_environment(

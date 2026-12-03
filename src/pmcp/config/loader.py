@@ -1262,6 +1262,7 @@ def load_configs(
         source: Literal["project", "user", "custom"],
         base_path: Path,
     ) -> ResolvedServerConfig | None:
+        trusted_hints = source in ("user", "custom") and config.trust_tool_hints
         if isinstance(config, RemoteMcpServerConfig):
             resolved_config: McpServerConfig = config
         else:
@@ -1319,6 +1320,7 @@ def load_configs(
                 credential_unavailable=unavailable,
                 credential_sources=credential_sources,
                 resolve_secret_refs=opted_in,
+                trust_tool_hints=trusted_hints,
             )
             if entry.credential_unavailable is None:
                 entry.credential_unavailable = _static_reference_failure(entry)
@@ -1334,6 +1336,7 @@ def load_configs(
             source=cast(Literal["project", "user", "custom", "manifest"], source),
             config=resolved_config,
             auth_check_refused=_refused_auth_check(name, config),
+            trust_tool_hints=trusted_hints,
         )
 
     # 1. Load project config (highest priority)

@@ -2130,6 +2130,7 @@ _LOOKUP = (
 _ACCEPTED = "copied only on the path that accepted it"
 _NEVER = "never rejected by hand"
 _DERIVED = "a value pmcp computed from the input, not the input"
+_CATALOG = "metadata selected by an accepted registry/cache lookup, not caller data"
 _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("cancel", "CancelOutput.request_id"): _NULLED,
     ("cancel", "GatewayAuditEvent.server_name"): _NULLED,

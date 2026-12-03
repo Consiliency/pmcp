@@ -759,6 +759,25 @@ Returns:
 
 ### Step 2: Search Available Tools
 
+Risk hints describe discovery, not authorization. Inferred LOW is unverified by
+default. Export `PMCP_STRICT_TOOL_HINTS=1` to floor untrusted LOW to MEDIUM in
+`gateway.catalog_search` (including `filters.risk_max`) and `gateway.describe`.
+Strict mode defaults off; unset it or export `PMCP_STRICT_TOOL_HINTS=0` to restore
+the default filtering. Only the operator's process export is honored, with
+exactly `0` or `1`; values loaded by PMCP from stores or dotenv files are ignored.
+
+An operator may set `"trust_tool_hints": true` on a user/custom server definition;
+project overrides do not inherit that trust. A manifest-only server can regain
+LOW under strict mode only through an operator definition. Apply definition
+changes with `gateway.refresh`. Destructive annotations still produce HIGH.
+Search and describe expose `risk_hint_source` (`server`, `heuristic`, or `unknown`),
+`risk_hint_trusted`, and `risk_hint_basis` (`server`, `heuristic`, or `operator`).
+Operator trust changes the basis without erasing the inference source. Old
+caches have unknown, unverified provenance; caches store raw inference, never
+operator authority or a strict-mode floor. Describe can use offline cached
+summaries when no live tool is available; cached summaries have no argument schema.
+
+
 ```
 gateway.catalog_search({ query: "documentation" })
 ```
@@ -779,7 +798,10 @@ Returns:
     "short_description": "List issues in a repository",
     "tags": ["github", "git", "search"],
     "availability": "online",
-    "risk_hint": "low"
+    "risk_hint": "low",
+    "risk_hint_source": "server",
+    "risk_hint_trusted": false,
+    "risk_hint_basis": "server"
   }],
   "total_available": 3,
   "truncated": false,
@@ -2208,6 +2230,7 @@ Other environment variables:
 | --- | --- |
 | `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
+| `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
 | `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
 | `PMCP_REGISTRY_ALLOW_PRIVATE`, `PMCP_REGISTRY_PRIVATE_ENDPOINT` | [Private registry](#private-registry-debugging-opt-in). |

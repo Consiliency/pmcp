@@ -361,6 +361,8 @@ class LocalMcpServerConfig(_RefusesAuthCheck):
 
     model_config = ConfigDict(extra="ignore")
 
+    trust_tool_hints: bool = Field(default=False, strict=True)
+
     type: Literal["local"] = "local"
     command: str = ""
     args: list[str] = Field(default_factory=list)
@@ -381,6 +383,8 @@ class RemoteMcpServerConfig(_RefusesAuthCheck):
     """Remote MCP server configuration."""
 
     model_config = ConfigDict(extra="ignore")
+
+    trust_tool_hints: bool = Field(default=False, strict=True)
 
     type: Literal["remote", "sse", "http", "streamable-http"] = "remote"
     url: str
@@ -558,6 +562,8 @@ class ResolvedServerConfig(BaseModel):
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)
+    # Loader-derived authority bound to this effective operator definition.
+    trust_tool_hints: bool = Field(default=False, exclude=True, strict=True)
 
 
 # === Registry Types ===
@@ -620,7 +626,10 @@ class ToolInfo(BaseModel):
     schema_dialect: str = "https://json-schema.org/draft/2020-12/schema"
     raw_metadata: dict[str, Any] | None = None
     tags: list[str]
-    risk_hint: RiskHint
+    risk_hint: RiskHint  # Raw inference; flooring happens only at discovery.
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+    risk_hint_trusted: bool = False
+    risk_hint_basis: Literal["server", "heuristic", "operator"] = "heuristic"
 
 
 class ResourceInfo(BaseModel):
@@ -1091,6 +1100,9 @@ class CapabilityCard(BaseModel):
     tags: list[str]
     availability: Literal["online", "offline"]
     risk_hint: str
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+    risk_hint_trusted: bool = False
+    risk_hint_basis: Literal["server", "heuristic", "operator"] = "heuristic"
     icons: list[dict[str, Any]] | None = None
     execution: dict[str, Any] | None = None
     schema_dialect: str | None = None
@@ -1160,6 +1172,11 @@ class InvokeTemplate(BaseModel):
 
 class SchemaCard(BaseModel):
     """Detailed tool information for describe output."""
+
+    risk_hint: str = "unknown"
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+    risk_hint_trusted: bool = False
+    risk_hint_basis: Literal["server", "heuristic", "operator"] = "heuristic"
 
     server: str
     tool_name: str
@@ -2018,7 +2035,15 @@ class PrebuiltToolInfo(BaseModel):
     description: str
     short_description: str
     tags: list[str]
-    risk_hint: str  # "low", "medium", "high"
+    risk_hint: str  # Raw "low", "medium", "high"; never persist a strict floor.
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+
+    @field_validator("risk_hint_source", mode="before")
+    @classmethod
+    def _inference_source_only(cls, value: Any) -> str:
+        # Cache files cannot manufacture operator authority. Old/forged sources
+        # remain usable as unverified inference instead of dropping the cache.
+        return value if value in ("server", "heuristic") else "unknown"
 
 
 class GeneratedServerDescriptions(BaseModel):
