@@ -759,6 +759,25 @@ Returns:
 
 ### Step 2: Search Available Tools
 
+Risk hints describe discovery, not authorization. Inferred LOW is unverified by
+default. Export `PMCP_STRICT_TOOL_HINTS=1` to floor untrusted LOW to MEDIUM in
+`gateway.catalog_search` (including `filters.risk_max`) and `gateway.describe`.
+Strict mode defaults off; unset it or export `PMCP_STRICT_TOOL_HINTS=0` to restore
+the default filtering. Only the operator's process export is honored, with
+exactly `0` or `1`; values loaded by PMCP from stores or dotenv files are ignored.
+
+An operator may set `"trust_tool_hints": true` on a user/custom server definition;
+project overrides do not inherit that trust. A manifest-only server can regain
+LOW under strict mode only through an operator definition. Apply definition
+changes with `gateway.refresh`. Destructive annotations still produce HIGH.
+Search and describe expose `risk_hint_source` (`server`, `heuristic`, or `unknown`),
+`risk_hint_trusted`, and `risk_hint_basis` (`server`, `heuristic`, or `operator`).
+Operator trust changes the basis without erasing the inference source. Old
+caches have unknown, unverified provenance; caches store raw inference, never
+operator authority or a strict-mode floor. Describe can use offline cached
+summaries when no live tool is available; cached summaries have no argument schema.
+
+
 ```
 gateway.catalog_search({ query: "documentation" })
 ```
@@ -779,7 +798,10 @@ Returns:
     "short_description": "List issues in a repository",
     "tags": ["github", "git", "search"],
     "availability": "online",
-    "risk_hint": "low"
+    "risk_hint": "low",
+    "risk_hint_source": "server",
+    "risk_hint_trusted": false,
+    "risk_hint_basis": "server"
   }],
   "total_available": 3,
   "truncated": false,

@@ -191,6 +191,7 @@ def save_descriptions_cache(
                         "short_description": tool.short_description,
                         "tags": list(tool.tags),
                         "risk_hint": tool.risk_hint,
+                        "risk_hint_source": tool.risk_hint_source,
                     }
                     for tool in desc.tools
                 ],
@@ -474,6 +475,7 @@ async def refresh_server(
                                         short_description=short_desc,
                                         tags=_extract_tags(name, description),
                                         risk_hint=_infer_risk(name, description),
+                                        risk_hint_source="heuristic",
                                     )
                                 )
 

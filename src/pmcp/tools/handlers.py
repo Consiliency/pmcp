@@ -400,6 +400,8 @@ def _refresh_config_unchanged(
     the remote connection would silently keep stale/revoked auth across a refresh.
     When neither is supplied (e.g. unit tests), the raw headers are compared.
     """
+    if old.trust_tool_hints != new.trust_tool_hints:
+        return False
     if old.name != new.name:
         return False
     old_cfg, new_cfg = old.config, new.config
@@ -1354,6 +1356,39 @@ class GatewayTools:
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
 
+    def _discovery_hint(self, tool: ToolInfo, *, strict: bool) -> ToolInfo:
+        """Derive discovery metadata from raw inference and the serving definition.
+
+        Never infer authority from tool/cache fields or a same-name disk entry.
+        The manager retains the effective connected or lazy definition. Refresh
+        replaces it when trust changes, even if command and transport do not.
+        """
+        connected_configs = getattr(self._client_manager, "get_connected_configs", None)
+        configs = connected_configs() if callable(connected_configs) else {}
+        config = configs.get(tool.server_name)
+        if config is None:
+            lazy_configs = getattr(self._client_manager, "lazy_configs", None)
+            # A client adapter without the config lookup cannot grant trust.
+            if callable(lazy_configs):
+                config = lazy_configs().get(tool.server_name)
+        trusted = bool(
+            config is not None
+            and config.source in ("user", "custom")
+            and config.trust_tool_hints is True
+        )
+        risk = tool.risk_hint
+        if strict and not trusted and risk == RiskHint.LOW:
+            risk = RiskHint.MEDIUM
+        return tool.model_copy(
+            update={
+                "risk_hint": risk,
+                "risk_hint_trusted": trusted,
+                "risk_hint_basis": "operator"
+                if trusted
+                else ("server" if tool.risk_hint_source == "server" else "heuristic"),
+            }
+        )
+
     def _get_cached_tools_for_offline_servers(self) -> list[ToolInfo]:
         """Get tool info from cache for servers that are not currently online.
 
@@ -1402,6 +1437,7 @@ class GatewayTools:
                         short_description=tool.short_description,
                         tags=tool.tags,
                         risk_hint=risk,
+                        risk_hint_source=tool.risk_hint_source,
                         input_schema={},  # Not available in cache
                     )
                 )
@@ -1547,6 +1583,10 @@ class GatewayTools:
                 t for t in tools if self._client_manager.is_server_online(t.server_name)
             ]
 
+        from pmcp.env_store import strict_tool_hints_enabled
+
+        strict = strict_tool_hints_enabled()
+        tools = [self._discovery_hint(t, strict=strict) for t in tools]
         total_available = len(tools)
 
         # Capture servers already represented by online/cached tools BEFORE any
@@ -1647,6 +1687,9 @@ class GatewayTools:
                     if self._client_manager.is_server_online(t.server_name)
                     else "offline",
                     risk_hint=t.risk_hint.value,
+                    risk_hint_source=t.risk_hint_source,
+                    risk_hint_trusted=t.risk_hint_trusted,
+                    risk_hint_basis=t.risk_hint_basis,
                     icons=t.icons,
                     execution=t.execution,
                     schema_dialect=t.schema_dialect,
@@ -1675,6 +1718,7 @@ class GatewayTools:
             )
 
         tool_info = self._client_manager.get_tool(parsed.tool_id)
+        cached_description = False
 
         if not tool_info:
             # Tool not in registry - check if from lazy server
@@ -1686,6 +1730,16 @@ class GatewayTools:
                     if connected:
                         tool_info = self._client_manager.get_tool(parsed.tool_id)
 
+            if not tool_info:
+                cached_description = True
+                tool_info = next(
+                    (
+                        t
+                        for t in self._get_cached_tools_for_offline_servers()
+                        if t.tool_id == parsed.tool_id
+                    ),
+                    None,
+                )
             if not tool_info:
                 raise GatewayException(
                     ErrorCode.E301_TOOL_NOT_FOUND,
@@ -1699,6 +1753,10 @@ class GatewayTools:
                 "server": tool_info.server_name,
             },
         )
+
+        from pmcp.env_store import strict_tool_hints_enabled
+
+        tool_info = self._discovery_hint(tool_info, strict=strict_tool_hints_enabled())
 
         # Extract args from schema
         args: list[ArgInfo] = []
@@ -1726,6 +1784,8 @@ class GatewayTools:
 
         # Generate safety notes based on risk
         safety_notes: list[str] = []
+        if cached_description:
+            safety_notes.append("Offline cached summary; argument schema unavailable.")
         if tool_info.risk_hint.value == "high":
             safety_notes.append("This tool may modify data or have side effects.")
 
@@ -1760,6 +1820,10 @@ class GatewayTools:
         )
 
         return SchemaCard(
+            risk_hint=tool_info.risk_hint.value,
+            risk_hint_source=tool_info.risk_hint_source,
+            risk_hint_trusted=tool_info.risk_hint_trusted,
+            risk_hint_basis=tool_info.risk_hint_basis,
             server=tool_info.server_name,
             tool_name=tool_info.tool_name,
             title=tool_info.title,
@@ -6470,6 +6534,7 @@ class GatewayTools:
                                 short_description=t.short_description,
                                 tags=t.tags,
                                 risk_hint=t.risk_hint.value,
+                                risk_hint_source=t.risk_hint_source,
                             )
                             for t in live_tools
                         ]

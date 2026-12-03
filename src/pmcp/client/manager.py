@@ -1076,13 +1076,10 @@ def _infer_risk_hint(
     description: str,
     annotations: dict[str, Any] | None = None,
 ) -> RiskHint:
-    """Infer risk level, preferring the server's own declaration.
+    """Infer a raw discovery hint from unverified annotations, then prose.
 
-    MCP defines `ToolAnnotations` (`readOnlyHint`, `destructiveHint`) precisely
-    so a server can state this authoritatively. Those win over any guess we
-    make from the tool's prose: the server knows what its tool does and we are
-    pattern-matching English. The keyword heuristic below is only a fallback
-    for servers that declare nothing.
+    These claims are not authorization. Strict flooring and operator trust are
+    applied at discovery consumption, without changing this raw inference.
     """
     if annotations:
         # destructive wins over read-only if a server sets both, since the
@@ -1375,6 +1372,14 @@ def _parse_tool_entries(
                 schema_dialect=_schema_dialect(input_schema, output_schema),
                 raw_metadata=_raw_metadata(tool, known_fields),
                 tags=_extract_tags(name, tool_name, description),
+                risk_hint_source=(
+                    "server"
+                    if any(
+                        (tool.get("annotations") or {}).get(key) is True
+                        for key in ("destructiveHint", "readOnlyHint")
+                    )
+                    else "heuristic"
+                ),
                 risk_hint=_infer_risk_hint(
                     tool_name, description, tool.get("annotations")
                 ),
@@ -1789,6 +1794,7 @@ class ClientManager:
                     config.config.model_dump(mode="json"),
                     sorted(config.credential_sources.items()),
                     config.resolve_secret_refs,
+                    config.trust_tool_hints,
                 ],
                 sort_keys=True,
                 default=str,
