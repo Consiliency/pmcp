@@ -1,0 +1,2384 @@
+"""v14 MODERN M1 (SL-1): the modern downstream adapter at its production route.
+
+Families of ``plans/phase-plan-v14-MODERN.md`` (this PR is the first SL-1
+slice; the families and IDs it does not yet carry are listed in the PR).
+Every case drives the production entry: an operator config file, the
+authorized ``gateway.refresh`` (``GatewayTools.refresh``, which delivers the
+effective definition to the real ``ClientManager.on_modern_config_changed``),
+then ``gateway.invoke`` / ``read_resource`` / ``get_prompt`` into a recording
+loopback peer. Each refusal is paired with a successful sibling in the same
+case and asserts the dispatch count, the fixed reason and that no peer
+sentinel reaches any exposed surface.
+
+Synthetic identities and loopback peers only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import logging
+import os
+import socket
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from importlib.metadata import version as dist_version
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pmcp.client.modern_adapter import (
+    ADAPTER_MESSAGE,
+    AdapterLimits,
+    AdapterRefused,
+    admit_tool_schema,
+    parse_bounded_json,
+)
+from pmcp.config.loader import load_configs
+from pmcp.config.modern import MODERN_BASE_REVISION
+from pmcp.identity import filter_self_references
+from pmcp.server import GatewayServer
+from pmcp.tools.handlers import MODERN_CHANGE_NOT_APPLIED
+
+REVISION = MODERN_BASE_REVISION
+SENTINEL = "peer-sentinel-7f3a"
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_INFO = "io.modelcontextprotocol/clientInfo"
+META_CAPS = "io.modelcontextprotocol/clientCapabilities"
+FILES = "io.modelcontextprotocol/files"
+
+ECHO = {
+    "name": "echo",
+    "description": "Echo",
+    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+}
+
+# --- The recording loopback peer ------------------------------------------
+
+
+@dataclass
+class Seen:
+    method: str
+    path: str
+    headers: list[tuple[str, str]]
+    body: Any
+
+    def header(self, name: str) -> list[str]:
+        return [value for key, value in self.headers if key == name.lower()]
+
+
+def http(
+    status: int,
+    body: bytes,
+    ctype: str = "application/json",
+    extra: tuple[tuple[str, str], ...] = (),
+) -> bytes:
+    reason = {200: "OK", 302: "Found", 307: "Temporary Redirect", 500: "Error"}
+    lines = [f"HTTP/1.1 {status} {reason.get(status, 'X')}"]
+    lines += [f"Content-Type: {ctype}", f"Content-Length: {len(body)}"]
+    lines += [f"{key}: {value}" for key, value in extra]
+    lines += ["Connection: close", "", ""]
+    return "\r\n".join(lines).encode() + body
+
+
+def rpc(message: Any, result: Any) -> bytes:
+    return json.dumps(
+        {"jsonrpc": "2.0", "id": message["id"], "result": result}
+    ).encode()
+
+
+def sse_head(extra: tuple[tuple[str, str], ...] = ()) -> bytes:
+    lines = ["HTTP/1.1 200 OK", "Content-Type: text/event-stream"]
+    lines += [f"{key}: {value}" for key, value in extra]
+    lines += ["Connection: close", "", ""]
+    return "\r\n".join(lines).encode()
+
+
+Responder = Callable[[Seen], Awaitable[bytes | AsyncIterator[bytes]] | bytes]
+
+
+class Peer:
+    """A loopback HTTP/1.1 peer that records every request and answers from
+    a per-method script (default: a compliant 2026-07-28 peer)."""
+
+    def __init__(self) -> None:
+        self.requests: list[Seen] = []
+        self.connections = 0
+        self.override: dict[str, Responder] = {}
+        self.tools: list[dict[str, Any]] = [ECHO]
+        self.list_pages: dict[str, list[tuple[list[Any], str | None]]] = {}
+        self.port = 0
+
+    async def __aenter__(self) -> Peer:
+        self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        self.server.close()
+        await self.server.wait_closed()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/mcp"
+
+    def calls(self, method: str) -> list[Seen]:
+        return [
+            seen
+            for seen in self.requests
+            if seen.body and seen.body.get("method") == method
+        ]
+
+    async def _serve(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.connections += 1
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            verb, path, _ = lines[0].split(" ", 2)
+            headers = []
+            for line in lines[1:]:
+                if line:
+                    key, _, value = line.partition(":")
+                    headers.append((key.strip().lower(), value.strip()))
+            length = int(dict(headers).get("content-length", "0"))
+            raw = await reader.readexactly(length)
+            seen = Seen(verb, path, headers, json.loads(raw) if raw else None)
+            self.requests.append(seen)
+            method = seen.body.get("method") if isinstance(seen.body, dict) else ""
+            responder = self.override.get(method, self._default)
+            answer = responder(seen)
+            if asyncio.iscoroutine(answer):
+                answer = await answer
+            if isinstance(answer, bytes):
+                writer.write(answer)
+                await writer.drain()
+            else:
+                async for chunk in answer:  # type: ignore[union-attr]
+                    writer.write(chunk)
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+
+    def _default(self, seen: Seen) -> bytes:
+        message = seen.body
+        method = message["method"]
+        if method == "server/discover":
+            result: dict[str, Any] = {
+                "resultType": "complete",
+                "supportedVersions": [REVISION],
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+            }
+        elif method in ("tools/list", "resources/list", "prompts/list"):
+            key = method.split("/")[0]
+            pages = self.list_pages.get(method)
+            if pages:
+                cursor = message["params"].get("cursor")
+                index = 0 if cursor is None else int(cursor.rsplit("-", 1)[1])
+                items, next_cursor = pages[min(index, len(pages) - 1)]
+                result = {"resultType": "complete", key: items}
+                if next_cursor is not None:
+                    result["nextCursor"] = next_cursor
+            else:
+                default = {
+                    "tools": self.tools,
+                    "resources": [{"uri": "mem://doc", "name": "doc"}],
+                    "prompts": [{"name": "greet", "description": "Greet"}],
+                }
+                result = {"resultType": "complete", key: default[key]}
+        elif method == "tools/call":
+            result = {
+                "resultType": "complete",
+                "content": [{"type": "text", "text": "ok"}],
+            }
+        elif method == "resources/read":
+            result = {
+                "resultType": "complete",
+                "contents": [{"uri": "mem://doc", "text": "doc-body"}],
+            }
+        elif method == "prompts/get":
+            result = {
+                "resultType": "complete",
+                "messages": [
+                    {"role": "user", "content": {"type": "text", "text": "hi"}}
+                ],
+            }
+        else:
+            return http(
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": message.get("id"),
+                        "error": {"code": -32601, "message": SENTINEL},
+                    }
+                ).encode(),
+            )
+        return http(200, rpc(message, result))
+
+
+# --- The gateway under test -----------------------------------------------
+
+
+class Gateway:
+    """One operator config, one project and a real GatewayServer's tools."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.project = tmp_path / "project"
+        self.project.mkdir()
+        (self.project / ".git").mkdir()
+        self.operator = tmp_path / "operator.json"
+        self.operator.write_text(json.dumps({"mcpServers": {}}))
+        monkeypatch.setenv("PMCP_CONFIG", str(self.operator))
+        self.server = GatewayServer(
+            project_root=self.project, custom_config_path=self.operator
+        )
+        self.manager = self.server._client_manager
+        self.tools = self.server._gateway_tools
+        self.manager.set_modern_upstream_binding("local_stdio")
+
+    def opt_in(
+        self,
+        url: str,
+        routes: tuple[str, ...] = ("tools/call",),
+        name: str = "peer",
+        **modern: Any,
+    ) -> None:
+        origin = url.rsplit("/", 1)[0]
+        block: dict[str, Any] = {
+            "origin": origin,
+            "revision": REVISION,
+            "route_allowlist": list(routes),
+        }
+        block.update(modern)
+        entry = {"type": "http", "url": url, "modern": block}
+        self.operator.write_text(json.dumps({"mcpServers": {name: entry}}))
+
+    def opt_out(self) -> None:
+        self.operator.write_text(json.dumps({"mcpServers": {}}))
+
+    async def refresh(self, **arguments: Any) -> Any:
+        return await self.tools.refresh(arguments)
+
+    async def invoke(self, tool: str = "echo", **arguments: Any) -> Any:
+        return await self.tools.invoke(
+            {"tool_id": f"peer::{tool}", "arguments": arguments or {"text": "hi"}}
+        )
+
+
+def refusal(output: Any) -> str | None:
+    """The adapter reason of a failed invoke, from its fixed message."""
+    if output.ok:
+        return None
+    text = " ".join(output.errors)
+    assert ADAPTER_MESSAGE in text, text
+    return text.split(f"{ADAPTER_MESSAGE} (", 1)[1].split(")", 1)[0]
+
+
+async def refused(awaitable: Awaitable[Any]) -> str:
+    with pytest.raises(AdapterRefused) as caught:
+        await awaitable
+    assert str(caught.value) == f"{ADAPTER_MESSAGE} ({caught.value.reason})"
+    return caught.value.reason
+
+
+def no_sentinel(*surfaces: Any) -> None:
+    for surface in surfaces:
+        assert SENTINEL not in json.dumps(surface, default=str)
+
+
+async def enabled(
+    gw: Gateway, peer: Peer, routes: tuple[str, ...] = ("tools/call",)
+) -> None:
+    gw.opt_in(peer.url, routes)
+    output = await gw.refresh()
+    assert output.ok, output.errors
+
+
+async def not_applied(gw: Gateway, **arguments: Any) -> None:
+    """An accepted refresh whose definition change was refused or failed:
+    the fixed error, and no modern peer installed."""
+    output = await gw.refresh(**arguments)
+    assert not output.ok and output.errors == [MODERN_CHANGE_NOT_APPLIED]
+    assert gw.manager.modern_server_name() is None
+    no_sentinel(output.model_dump(mode="json"))
+
+
+def answer_with(result: dict[str, Any]) -> Responder:
+    return lambda seen: http(200, rpc(seen.body, result))
+
+
+# --- test_discovery -------------------------------------------------------
+
+
+async def _discover(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    assert [s.body["method"] for s in peer.requests] == [
+        "server/discover",
+        "tools/list",
+    ]
+    out = await gw.invoke()
+    assert out.ok and len(peer.calls("tools/call")) == 1
+
+
+async def _discovery_refused(gw: Gateway, peer: Peer, responder: Responder) -> None:
+    peer.override["server/discover"] = responder
+    gw.opt_in(peer.url)
+    await not_applied(gw)
+    # Nothing published, no ordinary dispatch, no initialize, no retry.
+    assert gw.manager.get_tool("peer::echo") is None
+    assert len(peer.calls("server/discover")) == 1
+    assert peer.calls("tools/list") == [] and peer.calls("initialize") == []
+    out = await gw.invoke()
+    assert not out.ok and peer.calls("tools/call") == []
+    no_sentinel(out.model_dump(mode="json"))
+    # The paired sibling: the same definition, discovered validly on the next
+    # accepted refresh (a failed delivery is retried), publishes.
+    del peer.override["server/discover"]
+    assert (await gw.refresh()).ok
+    assert (await gw.invoke()).ok
+
+
+async def _wrong_id(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await _discovery_refused(
+        gw,
+        peer,
+        lambda seen: http(
+            200,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 999,
+                    "result": {
+                        "resultType": "complete",
+                        "supportedVersions": [REVISION],
+                        "capabilities": {},
+                    },
+                }
+            ).encode(),
+        ),
+    )
+
+
+async def _wrong_version(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await _discovery_refused(
+        gw,
+        peer,
+        answer_with(
+            {
+                "resultType": "complete",
+                "supportedVersions": ["2025-11-25"],
+                "capabilities": {},
+                "instructions": SENTINEL,
+            }
+        ),
+    )
+
+
+async def _malformed(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await _discovery_refused(
+        gw,
+        peer,
+        lambda seen: http(200, b'{"jsonrpc": "2.0", "id": ' + SENTINEL.encode()),
+    )
+
+
+async def _endpoint_only(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # A version string on the endpoint/headers is not discovery.
+    await _discovery_refused(
+        gw,
+        peer,
+        lambda seen: http(404, b"", extra=(("MCP-Protocol-Version", REVISION),)),
+    )
+
+
+async def _metadata(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    await gw.invoke()
+    for seen in peer.requests:
+        meta = seen.body["params"]["_meta"]
+        assert meta[META_VERSION] == REVISION
+        assert seen.header("mcp-protocol-version") == [REVISION]
+        assert seen.header("mcp-method") == [seen.body["method"]]
+    call = peer.calls("tools/call")[0]
+    assert call.header("mcp-name") == ["echo"]
+
+
+async def _installed_identity(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    info = peer.requests[0].body["params"]["_meta"][META_INFO]
+    assert info == {"name": "pmcp", "version": dist_version("pmcp")}
+
+
+async def _empty_ledger(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # Nothing consumed downstream, nothing new declared upstream.
+    gw.server._create_server()
+    low = gw.server._server
+    before = low.get_capabilities(protocol_version=REVISION).model_dump()
+    await enabled(gw, peer)
+    for seen in peer.requests:
+        assert seen.body["params"]["_meta"][META_CAPS] == {}
+    after = low.get_capabilities(protocol_version=REVISION).model_dump()
+    assert before == after
+    assert not (after.get("extensions") or {})
+
+
+async def _per_request(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    await gw.invoke()
+    await gw.invoke()
+    calls = peer.calls("tools/call")
+    assert len(calls) == 2
+    assert all(META_VERSION in s.body["params"]["_meta"] for s in calls)
+    # One discovery serves both calls; no per-call era probe.
+    assert len(peer.calls("server/discover")) == 1
+
+
+async def _no_fallback(gw: Gateway, peer: Peer, **_: Any) -> None:
+    peer.override["server/discover"] = lambda seen: http(
+        200,
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": seen.body["id"],
+                "error": {"code": -32601, "message": SENTINEL},
+            }
+        ).encode(),
+    )
+    gw.opt_in(peer.url)
+    await not_applied(gw)
+    assert [s.body["method"] for s in peer.requests] == ["server/discover"]
+    del peer.override["server/discover"]
+    assert (await gw.refresh()).ok and (await gw.invoke()).ok
+
+
+async def _no_mutating_probe(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    assert peer.calls("tools/call") == []
+    assert {s.body["method"] for s in peer.requests} <= {
+        "server/discover",
+        "tools/list",
+    }
+    assert all(s.method == "POST" for s in peer.requests)
+
+
+async def _localhost_loopback(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # A ``localhost`` origin connects to a loopback address: allowed.
+    url = f"http://localhost:{peer.port}/mcp"
+    gw.opt_in(url)
+    assert (await gw.refresh()).ok
+    assert (await gw.invoke()).ok
+    seen = len(peer.requests)
+    # The connected address is not loopback: refused before a byte is sent.
+    from httpcore2._backends import anyio as backend
+
+    real = backend.AnyIOStream.get_extra_info
+
+    def spoofed(self: Any, info: str) -> Any:
+        value = real(self, info)
+        if info == "server_addr" and value is not None:
+            return ("192.0.2.7", value[1])
+        return value
+
+    monkeypatch.setattr(backend.AnyIOStream, "get_extra_info", spoofed)
+    assert refusal(await gw.invoke()) == "unavailable"
+    assert len(peer.requests) == seen
+
+
+async def _inbound_credential_ref(gw: Gateway, peer: Peer, **_: Any) -> None:
+    gw.opt_in(peer.url, credential_ref="PMCP_AUTH_TOKEN")
+    out = await gw.refresh()
+    assert not out.ok and out.errors == [MODERN_CHANGE_NOT_APPLIED]
+    assert gw.tools._modern_config is None and peer.requests == []
+    # The sibling with an operator credential of its own is enabled, and
+    # sends that credential, never an inbound one.
+    os.environ["MODERN_PEER_TOKEN"] = "operator-token"
+    try:
+        gw.opt_in(peer.url, credential_ref="MODERN_PEER_TOKEN")
+        assert (await gw.refresh()).ok
+        assert (await gw.invoke()).ok
+    finally:
+        del os.environ["MODERN_PEER_TOKEN"]
+    assert peer.calls("tools/call")[0].header("authorization") == [
+        "Bearer operator-token"
+    ]
+
+
+async def _startup_seed(gw: Gateway, peer: Peer, **_: Any) -> None:
+    gw.opt_in(peer.url)
+    # The startup config read GatewayServer.initialize seeds from (the full
+    # initialize also starts the manifest refresher, which spawns servers).
+    configs = filter_self_references(
+        load_configs(project_root=gw.project, custom_config_path=gw.operator)
+    )
+    assert await gw.tools.seed_modern_config(configs) == []
+    assert gw.tools._modern_config is not None
+    assert (await gw.invoke()).ok
+    # Removing the opt-in before the first refresh disables the peer.
+    gw.opt_out()
+    assert (await gw.refresh()).ok
+    assert gw.manager.modern_server_name() is None
+    out = await gw.invoke()
+    assert not out.ok and len(peer.calls("tools/call")) == 1
+
+
+async def _missing_consumer(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    monkeypatch.delattr(type(gw.manager), "on_modern_config_changed")
+    gw.opt_in(peer.url)
+    out = await gw.refresh()
+    assert not out.ok and out.errors == [MODERN_CHANGE_NOT_APPLIED]
+    assert gw.tools._modern_config is None and peer.requests == []
+
+
+async def _http_binding(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # Under an unqualified upstream binding the peer is never contacted, and
+    # the opted-in entry is reachable by no route: no catalog, so invoke
+    # finds no tool, and it never takes the legacy route either.
+    gw.manager.set_modern_upstream_binding(None)
+    await enabled(gw, peer)
+    assert peer.requests == [] and gw.manager.get_tool("peer::echo") is None
+    out = await gw.invoke()
+    assert not out.ok and "E301" in " ".join(out.errors)
+    connect = await gw.tools.connect_server({"server_name": "peer"})
+    assert not connect.ok or not peer.requests
+    assert peer.requests == []
+    gw.manager.set_modern_upstream_binding("local_stdio")
+    gw.opt_in(peer.url + "?v=2")
+    assert (await gw.refresh()).ok and (await gw.invoke()).ok
+
+
+async def _credential_unset(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # A named credential that resolves to nothing: never unauthenticated
+    # requests. A project .env cannot supply it either.
+    monkeypatch.delenv("MODERN_PEER_TOKEN", raising=False)
+    (gw.project / ".env").write_text("MODERN_PEER_TOKEN=project-value\n")
+    gw.opt_in(peer.url, credential_ref="MODERN_PEER_TOKEN")
+    await not_applied(gw)
+    assert peer.requests == []
+    monkeypatch.setenv("MODERN_PEER_TOKEN", "operator-token")
+    assert (await gw.refresh()).ok and (await gw.invoke()).ok
+    assert {tuple(s.header("authorization")) for s in peer.requests} == {
+        ("Bearer operator-token",)
+    }
+
+
+async def _credential_redacted(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # The resolved credential is registered before first use: a peer that
+    # echoes it gets it redacted from what the caller sees.
+    monkeypatch.setenv("MODERN_PEER_TOKEN", "operator-token-4c1d")
+    peer.override["prompts/get"] = lambda seen: http(
+        200,
+        rpc(
+            seen.body,
+            {
+                "resultType": "complete",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {"type": "text", "text": "operator-token-4c1d"},
+                    }
+                ],
+            },
+        ),
+    )
+    gw.opt_in(peer.url, ("prompts/get",), credential_ref="MODERN_PEER_TOKEN")
+    assert (await gw.refresh()).ok
+    result = await gw.manager.get_prompt("peer::greet")
+    assert "operator-token-4c1d" not in json.dumps(result)
+
+
+async def _inbound_credential_case(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # The inbound-credential check is exact: a differently cased variable is
+    # a different variable.
+    monkeypatch.setenv("pmcp_auth_token", "operator-token")
+    gw.opt_in(peer.url, credential_ref="pmcp_auth_token")
+    assert (await gw.refresh()).ok and (await gw.invoke()).ok
+    gw.opt_in(peer.url, credential_ref="PMCP_AUTH_TOKEN")
+    await not_applied(gw)
+
+
+async def _refused_change_disables(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # A refused change does not leave the previous peer live.
+    await enabled(gw, peer)
+    assert (await gw.invoke()).ok
+    gw.opt_in(peer.url + "?v=2", credential_ref="PMCP_AUTH_TOKEN")
+    await not_applied(gw)
+    out = await gw.invoke()
+    assert not out.ok and len(peer.calls("tools/call")) == 1
+
+
+async def _restore_after_failure(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # A failed change, then the previous definition restored: the restored
+    # definition is delivered again (not skipped as unchanged) and works.
+    await enabled(gw, peer)
+    peer.override["server/discover"] = answer_with({"resultType": "mystery"})
+    gw.opt_in(peer.url + "?v=2")
+    await not_applied(gw)
+    del peer.override["server/discover"]
+    gw.opt_in(peer.url)
+    assert (await gw.refresh()).ok
+    assert (await gw.invoke()).ok
+
+
+async def _build_crash(
+    gw: Gateway,
+    peer: Peer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    **_: Any,
+) -> None:
+    # An unexpected exception while the replacement is built: a fixed
+    # refusal, nothing installed, no exception text anywhere, and a later
+    # opt-out leaves no peer behind.
+    import pmcp.client.modern_adapter as module
+
+    def crash(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError(SENTINEL)
+
+    monkeypatch.setattr(module, "admit_tool_schema", crash)
+    gw.opt_in(peer.url)
+    await not_applied(gw)
+    no_sentinel(caplog.text)
+    gw.opt_out()
+    assert (await gw.refresh()).ok
+    assert gw.manager.modern_server_name() is None and gw.tools._modern_config is None
+    monkeypatch.undo()
+
+
+async def _forced_removal_during_build(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # A forced removal while the definition is still being built cancels the
+    # build; the removed definition is not left enabled.
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(seen: Seen) -> bytes:
+        entered.set()
+        await release.wait()
+        return peer._default(seen)
+
+    peer.override["tools/list"] = slow
+    gw.opt_in(peer.url)
+    first = asyncio.create_task(gw.refresh())
+    await entered.wait()
+    building = gw.manager._modern_building
+    assert building is not None
+    gw.opt_out()
+    removal = await asyncio.wait_for(gw.refresh(force=True), 10)
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert removal.ok, removal.errors
+    assert gw.manager.modern_server_name() is None
+    assert gw.tools._modern_config is None
+    assert building.disabled
+    assert (
+        await refused(building.call("tools/call", {"name": "echo"}, timeout_s=2))
+        == "unqualified_route"
+    )
+    assert peer.calls("tools/call") == []
+
+
+async def _startup_failure(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # Startup discovery is bounded by one aggregate deadline; on expiry the
+    # seed reports the fixed error, the gateway goes on, and the opted-in
+    # entry does not fall back to the legacy route.
+    hold = asyncio.Event()
+
+    async def black_hole(seen: Seen) -> bytes:
+        await hold.wait()
+        return b""
+
+    peer.override["server/discover"] = black_hole
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, build_seconds=0.5
+    )
+    gw.opt_in(peer.url)
+    configs = filter_self_references(
+        load_configs(project_root=gw.project, custom_config_path=gw.operator)
+    )
+    errors = await asyncio.wait_for(gw.tools.seed_modern_config(configs), 10)
+    assert errors == [MODERN_CHANGE_NOT_APPLIED]
+    assert gw.manager.modern_server_name() is None
+    # What initialize does next: the entry is not registered for legacy.
+    gw.manager.register_lazy_configs(configs)
+    assert not gw.manager.is_lazy_server("peer")
+    hold.set()
+    # The next accepted refresh retries the same definition.
+    del peer.override["server/discover"]
+    assert (await gw.refresh()).ok and (await gw.invoke()).ok
+
+
+async def _legacy_filter(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # While opted in, the entry never takes the legacy initialize route,
+    # even when asked to connect it directly.
+    await enabled(gw, peer)
+    await asyncio.wait_for(gw.tools.connect_server({"server_name": "peer"}), 20)
+    assert peer.calls("initialize") == []
+    assert {s.body["method"] for s in peer.requests} == {
+        "server/discover",
+        "tools/list",
+    }
+
+
+def _server_wiring(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # initialize() cannot run in a test (its refresher spawns servers), so
+    # its two modern lines are checked in the source: the stdio run binds
+    # local_stdio before initialize, and initialize seeds the startup
+    # definition before any legacy registration or connect.
+    import ast
+    import inspect
+
+    import pmcp.server as module
+
+    tree = ast.parse(inspect.getsource(module.GatewayServer))
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef)
+    }
+
+    def calls(name: str) -> list[str]:
+        found = [
+            (node.lineno, node.col_offset, ast.unparse(node.func))
+            for node in ast.walk(functions[name])
+            if isinstance(node, ast.Call)
+        ]
+        return [text for _line, _col, text in sorted(found)]
+
+    stdio = calls("_run_stdio")
+    bind = "self._client_manager.set_modern_upstream_binding"
+    assert bind in stdio and stdio.index(bind) < stdio.index("self.initialize")
+    binding = [
+        node
+        for node in ast.walk(functions["_run_stdio"])
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == bind
+    ]
+    assert [ast.unparse(b.args[0]) for b in binding] == ["'local_stdio'"]
+    init = calls("initialize")
+    seed = "self._gateway_tools.seed_modern_config"
+    assert seed in init
+    for later in (
+        "self._client_manager.register_lazy_configs",
+        "self._client_manager.connect_all",
+    ):
+        assert init.index(seed) < init.index(later)
+    # And no other run path binds the qualified route.
+    assert bind not in calls("_run_http")
+
+
+async def _callback_disables(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # A call still pending when the delivery runs (it started after the
+    # forced refresh cancelled the others) is cancelled and drained by the
+    # callback itself, and its late answer never reaches the caller.
+    await enabled(gw, peer)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(seen: Seen) -> bytes:
+        entered.set()
+        await release.wait()
+        return _text_result(seen, "late")
+
+    peer.override["tools/call"] = slow
+    pending = asyncio.create_task(gw.invoke())
+    await entered.wait()
+    adapter = gw.manager._modern
+    assert adapter is not None
+    monkeypatch.setattr(gw.manager, "cancel_all_pending_requests", lambda: 0)
+    gw.opt_out()
+    assert (await gw.refresh(force=True)).ok
+    # Done when the refresh returns: the callback drained it.
+    assert pending.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert adapter.disabled and adapter.pending_count() == 0
+    # The retired adapter refuses before any dispatch.
+    calls = len(peer.calls("tools/call"))
+    assert (
+        await refused(adapter.call("tools/call", {"name": "echo"}, timeout_s=2))
+        == "unqualified_route"
+    )
+    assert len(peer.calls("tools/call")) == calls
+
+
+async def _legacy_opt_in(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # The entry is connected on the legacy route with a tool of its own; the
+    # opt-in displaces it before the modern catalog is published, so the
+    # displacement cannot withdraw that catalog.
+    from pmcp.client.manager import ManagedClient
+    from pmcp.types import (
+        RemoteMcpServerConfig,
+        ResolvedServerConfig,
+        ServerStatus,
+        ServerStatusEnum,
+    )
+
+    legacy = ManagedClient(
+        config=ResolvedServerConfig(
+            name="peer",
+            source="custom",
+            config=RemoteMcpServerConfig(type="http", url=peer.url),
+        )
+    )
+    legacy.status = ServerStatus(
+        name="peer", status=ServerStatusEnum.ONLINE, tool_count=1
+    )
+    gw.manager._clients["peer"] = legacy
+    gw.manager._index_tools(
+        "peer", [{"name": "legacy_tool", "inputSchema": {"type": "object"}}]
+    )
+    assert gw.manager.get_tool("peer::legacy_tool") is not None
+    await enabled(gw, peer)
+    assert "peer" not in gw.manager._clients
+    assert gw.manager.get_tool("peer::legacy_tool") is None
+    assert gw.manager.get_tool("peer::echo") is not None
+    status = gw.manager.get_server_status("peer")
+    assert status is None or status.status != ServerStatusEnum.LAZY
+    assert (await gw.invoke()).ok
+
+
+async def _legacy_opt_in_build_fails(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # The entry is connected on the legacy route and its opt-in cannot be
+    # built (discovery fails): the refresh reports "not applied" and the
+    # entry leaves the legacy route anyway -- it never stays callable there.
+    from pmcp.client.manager import ManagedClient
+    from pmcp.types import (
+        RemoteMcpServerConfig,
+        ResolvedServerConfig,
+        ServerStatus,
+        ServerStatusEnum,
+    )
+
+    legacy = ManagedClient(
+        config=ResolvedServerConfig(
+            name="peer",
+            source="custom",
+            config=RemoteMcpServerConfig(type="http", url=peer.url),
+        )
+    )
+    legacy.status = ServerStatus(
+        name="peer", status=ServerStatusEnum.ONLINE, tool_count=1
+    )
+    gw.manager._clients["peer"] = legacy
+    gw.manager._servers["peer"] = legacy.status  # ONLINE: a live keep candidate
+    gw.manager._index_tools(
+        "peer", [{"name": "legacy_tool", "inputSchema": {"type": "object"}}]
+    )
+    peer.override["server/discover"] = lambda s: http(500, b"down")
+    gw.opt_in(peer.url)
+    first = await gw.refresh()
+    assert not first.ok
+    assert gw.manager._modern is None
+    assert "peer" not in gw.manager._clients
+    assert gw.manager.get_tool("peer::legacy_tool") is None
+    del peer.override["server/discover"]
+    second = await gw.refresh()
+    assert second.ok and gw.manager.get_tool("peer::echo") is not None
+    assert (await gw.invoke()).ok
+
+
+async def _legacy_disconnect_failure(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # The legacy route does not let go (its transport close fails once): the
+    # opt-in is not applied and nothing modern is installed, so a later
+    # legacy teardown cannot withdraw a published catalog. The next refresh
+    # retries and succeeds.
+    from pmcp.client.manager import ManagedClient
+    from pmcp.types import (
+        RemoteMcpServerConfig,
+        ResolvedServerConfig,
+        ServerStatus,
+        ServerStatusEnum,
+    )
+
+    legacy = ManagedClient(
+        config=ResolvedServerConfig(
+            name="peer",
+            source="custom",
+            config=RemoteMcpServerConfig(type="http", url=peer.url),
+        )
+    )
+    legacy.status = ServerStatus(
+        name="peer", status=ServerStatusEnum.ONLINE, tool_count=1
+    )
+    legacy.is_remote = True
+    gw.manager._clients["peer"] = legacy
+    gw.manager._index_tools(
+        "peer", [{"name": "legacy_tool", "inputSchema": {"type": "object"}}]
+    )
+    closes = 0
+
+    async def close(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal closes
+        closes += 1
+        if closes == 1:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(gw.manager, "_close_remote_transport", close)
+    gw.opt_in(peer.url)
+    first = await gw.refresh()
+    assert not first.ok
+    assert gw.manager._modern is None
+    assert gw.manager.get_tool("peer::echo") is None
+    assert gw.tools._modern_dirty
+    second = await gw.refresh()
+    assert second.ok
+    assert "peer" not in gw.manager._clients
+    assert gw.manager.get_tool("peer::echo") is not None
+    assert (await gw.invoke()).ok
+    third = await gw.refresh()
+    assert third.ok and gw.manager.get_tool("peer::echo") is not None
+
+
+async def _cancel_after_swap(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # A refresh cancelled while it drains the previous peer's calls, after
+    # the replacement was installed: the replacement is retired too, never
+    # left live under a definition the gateway did not record, and a later
+    # opt-out leaves no peer.
+    await enabled(gw, peer)
+    old = gw.manager._modern
+    assert old is not None
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = old._exchange
+
+    async def slow(method: str, *a: Any, **k: Any) -> Any:
+        if method == "tools/call":
+            entered.set()
+            try:
+                await release.wait()
+            finally:
+                draining.set()
+                await release.wait()
+        return await original(method, *a, **k)
+
+    monkeypatch.setattr(old, "_exchange", slow)
+    pending = asyncio.create_task(gw.invoke())
+    await entered.wait()
+    monkeypatch.setattr(gw.manager, "cancel_all_pending_requests", lambda: 0)
+    gw.opt_in(peer.url + "?replacement=1")
+    refresh = asyncio.create_task(gw.refresh(force=True))
+    await asyncio.wait_for(draining.wait(), 5)
+    replacement = gw.manager._modern
+    assert replacement is not None and replacement is not old
+    refresh.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await refresh
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert gw.manager._modern is None and replacement.disabled
+    assert gw.tools._modern_dirty
+    assert not (await gw.invoke()).ok
+    gw.opt_out()
+    assert (await gw.refresh()).ok
+    assert gw.manager._modern is None and gw.tools._modern_config is None
+
+
+async def _aggregate_deadline(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # One deadline over the whole build: each request is under its own
+    # ceiling, together they are over the aggregate.
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, build_seconds=0.15, control_seconds=2
+    )
+
+    async def delayed(seen: Seen) -> bytes:
+        await asyncio.sleep(0.1)
+        return peer._default(seen)
+
+    peer.override["server/discover"] = delayed
+    peer.override["tools/list"] = delayed
+    gw.opt_in(peer.url)
+    await asyncio.wait_for(not_applied(gw), 5)
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, build_seconds=5
+    )
+    assert (await gw.refresh()).ok and (await gw.invoke()).ok
+
+
+async def _concurrent_removals(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(seen: Seen) -> bytes:
+        entered.set()
+        await release.wait()
+        return peer._default(seen)
+
+    peer.override["tools/list"] = delayed
+    gw.opt_in(peer.url + "?replacement=1")
+    first = asyncio.create_task(gw.refresh())
+    await entered.wait()
+    candidate = gw.manager._modern_building
+    assert candidate is not None
+    gw.opt_out()
+    results = await asyncio.gather(gw.refresh(force=True), gw.refresh(force=True))
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert all(r.ok for r in results)
+    assert gw.manager._modern is None and gw.tools._modern_config is None
+    assert candidate.disabled
+
+
+DISCOVERY = {
+    "discover": _discover,
+    "wrong_id": _wrong_id,
+    "wrong_version": _wrong_version,
+    "malformed": _malformed,
+    "endpoint_only": _endpoint_only,
+    "metadata": _metadata,
+    "installed_identity": _installed_identity,
+    "empty_ledger": _empty_ledger,
+    "per_request": _per_request,
+    "no_fallback": _no_fallback,
+    "no_mutating_probe": _no_mutating_probe,
+    "localhost_loopback": _localhost_loopback,
+    "inbound_credential_ref": _inbound_credential_ref,
+    "startup_seed": _startup_seed,
+    "missing_consumer": _missing_consumer,
+    "http_binding": _http_binding,
+    "credential_unset": _credential_unset,
+    "credential_redacted": _credential_redacted,
+    "inbound_credential_case": _inbound_credential_case,
+    "refused_change_disables": _refused_change_disables,
+    "restore_after_failure": _restore_after_failure,
+    "build_crash": _build_crash,
+    "forced_removal_during_build": _forced_removal_during_build,
+    "startup_failure": _startup_failure,
+    "legacy_filter": _legacy_filter,
+    "server_wiring": _server_wiring,
+    "callback_disables": _callback_disables,
+    "legacy_opt_in": _legacy_opt_in,
+    "legacy_disconnect_failure": _legacy_disconnect_failure,
+    "legacy_opt_in_build_fails": _legacy_opt_in_build_fails,
+    "cancel_after_swap": _cancel_after_swap,
+    "aggregate_deadline": _aggregate_deadline,
+    "concurrent_removals": _concurrent_removals,
+}
+
+
+@pytest.mark.parametrize("case", list(DISCOVERY), ids=list(DISCOVERY))
+async def test_discovery(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        outcome = DISCOVERY[case](gw, peer, monkeypatch=monkeypatch, caplog=caplog)
+        if asyncio.iscoroutine(outcome):
+            await outcome
+
+
+# --- test_schema ----------------------------------------------------------
+
+_OBJ = {"type": "object", "properties": {"a": {"type": "string"}}}
+SCHEMAS: dict[str, tuple[dict[str, Any], str | None]] = {
+    "default_dialect": (_OBJ, None),
+    "draft2020": (
+        {**_OBJ, "$schema": "https://json-schema.org/draft/2020-12/schema"},
+        None,
+    ),
+    "draft07": ({**_OBJ, "$schema": "http://json-schema.org/draft-07/schema#"}, None),
+    "unsupported_dialect": (
+        {**_OBJ, "$schema": "https://json-schema.org/draft/2019-09/schema"},
+        "schema_unsupported",
+    ),
+    "invalid_meta": ({"type": 7}, "schema_unsupported"),
+    "local_pointer": (
+        {
+            "type": "object",
+            "$defs": {"s": {"type": "string"}},
+            "properties": {"a": {"$ref": "#/$defs/s"}},
+        },
+        None,
+    ),
+    "unresolved": (
+        {"type": "object", "properties": {"a": {"$ref": "#/$defs/none"}}},
+        "schema_unsupported",
+    ),
+    "cycle": (
+        {
+            "$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}},
+            "type": "object",
+        },
+        "schema_unsupported",
+    ),
+    "remote": (
+        {
+            "type": "object",
+            "properties": {"a": {"$ref": "https://schemas.invalid/s.json"}},
+        },
+        "schema_unsupported",
+    ),
+    "file": (
+        {"type": "object", "properties": {"a": {"$ref": "file:///etc/s.json"}}},
+        "schema_unsupported",
+    ),
+    "relative": (
+        {"type": "object", "properties": {"a": {"$ref": "other.json#/s"}}},
+        "schema_unsupported",
+    ),
+    "dynamic": (
+        {"type": "object", "properties": {"a": {"$dynamicRef": "#node"}}},
+        "schema_unsupported",
+    ),
+    "recursive": (
+        {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {"a": {"$recursiveRef": "#"}},
+        },
+        "schema_unsupported",
+    ),
+    "rebasing": (
+        {"type": "object", "$id": "https://schemas.invalid/root", "properties": {}},
+        "schema_unsupported",
+    ),
+    "ref_annotation": (
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string", "x-mcp-header": "A"}},
+        },
+        "schema_unsupported",
+    ),
+    "inert_annotation": (
+        {"type": "object", "x-unknown": {"enable": "files"}, "properties": {}},
+        None,
+    ),
+    # RFC 6901 array indices: ASCII decimal, no leading zero; anything else
+    # (a superscript digit included) is an unresolvable pointer.
+    "array_index": (
+        {
+            "type": "object",
+            "allOf": [{"type": "object"}],
+            "properties": {"a": {"$ref": "#/allOf/0"}},
+        },
+        None,
+    ),
+    "superscript_index": (
+        {
+            "type": "object",
+            "allOf": [{"type": "object"}, {}, {}],
+            "properties": {"a": {"$ref": "#/allOf/\u00b2"}},
+        },
+        "schema_unsupported",
+    ),
+    "leading_zero_index": (
+        {
+            "type": "object",
+            "allOf": [{"type": "object"}],
+            "properties": {"a": {"$ref": "#/allOf/00"}},
+        },
+        "schema_unsupported",
+    ),
+    # Names and data are not keywords.
+    "data_not_keywords": (
+        {
+            "type": "object",
+            "properties": {
+                "$id": {"type": "string"},
+                "$ref": {"type": "string"},
+                "x-mcp-header": {"type": "string"},
+                "e": {"enum": [{"$ref": "x"}], "default": {"$id": "y"}},
+                "c": {"const": {"$dynamicRef": "#z"}},
+            },
+        },
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    list(SCHEMAS)
+    + [
+        "offline_dns",
+        "offline_http",
+        "offline_file",
+        "excluded_direct",
+        "valid_sibling",
+        "output_schema_bounds",
+    ],
+    ids=list(SCHEMAS)
+    + [
+        "offline_dns",
+        "offline_http",
+        "offline_file",
+        "excluded_direct",
+        "valid_sibling",
+        "output_schema_bounds",
+    ],
+)
+async def test_schema(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if case in SCHEMAS:
+        schema, reason = SCHEMAS[case]
+        async with Peer() as peer:
+            peer.tools = [
+                {"name": "probe", "inputSchema": schema},
+                ECHO,  # the valid sibling, always admitted
+            ]
+            gw = Gateway(tmp_path, monkeypatch)
+            await enabled(gw, peer)
+            assert gw.manager.get_tool("peer::echo") is not None
+            if reason is None:
+                assert gw.manager.get_tool("peer::probe") is not None
+                assert (await gw.invoke("probe", a="x")).ok
+            else:
+                assert gw.manager.get_tool("peer::probe") is None
+                assert refusal(await gw.invoke("probe", a="x")) == reason
+                assert peer.calls("tools/call") == []
+            assert (await gw.invoke("echo")).ok
+        return
+    if case.startswith("offline_"):
+        # Admission resolves nothing: DNS, HTTP and file access are trapped.
+        trapped: list[str] = []
+
+        def trap(*args: Any, **kwargs: Any) -> Any:
+            trapped.append(case)
+            raise AssertionError("network or file access during admission")
+
+        if case == "offline_dns":
+            monkeypatch.setattr(socket, "getaddrinfo", trap)
+        elif case == "offline_http":
+            import urllib.request
+
+            monkeypatch.setattr(urllib.request, "urlopen", trap)
+            monkeypatch.setattr(socket, "create_connection", trap)
+        else:
+            import builtins
+
+            real_open = builtins.open
+
+            def guarded(file: Any, *a: Any, **k: Any) -> Any:
+                if "s.json" in str(file):
+                    trap()
+                return real_open(file, *a, **k)
+
+            monkeypatch.setattr(builtins, "open", guarded)
+        for key in ("remote", "file", "relative", "local_pointer"):
+            admit_tool_schema(SCHEMAS[key][0])
+        assert trapped == []
+        assert admit_tool_schema(SCHEMAS["remote"][0]) == "schema_unsupported"
+        assert admit_tool_schema(SCHEMAS["local_pointer"][0]) is None
+        return
+    async with Peer() as peer:
+        bad: dict[str, Any] = {"name": "bad", "inputSchema": SCHEMAS["remote"][0]}
+        if case == "output_schema_bounds":
+            # The output schema goes through the same admission.
+            bad = {
+                "name": "bad",
+                "inputSchema": {"type": "object"},
+                "outputSchema": SCHEMAS["remote"][0],
+            }
+        peer.tools = [bad, ECHO]
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        if case in ("excluded_direct", "output_schema_bounds"):
+            out = await gw.invoke("bad", a="x")
+            assert refusal(out) == "schema_unsupported"
+            reply = await refused(
+                gw.manager.call_tool_with_task("peer::bad", {"a": "x"})
+            )
+            assert reply == "schema_unsupported"
+            assert peer.calls("tools/call") == []
+        assert (await gw.invoke("echo")).ok
+        assert len(peer.calls("tools/call")) == 1
+
+
+# --- test_limits (injected small limits) ----------------------------------
+
+SMALL = AdapterLimits(
+    json_bytes=2048,
+    event_bytes=2048,
+    response_bytes=4096,
+    json_depth=8,
+    json_nodes=64,
+    inflight=2,
+    schema_bytes=512,
+    schema_depth=8,
+    schema_nodes=48,
+    ref_edges=2,
+    catalog_entries=3,
+    catalog_pages=2,
+    catalog_bytes=1024,
+    header_value_bytes=64,
+)
+
+
+def _text_result(seen: Seen, text: str) -> bytes:
+    return http(
+        200,
+        rpc(
+            seen.body,
+            {"resultType": "complete", "content": [{"type": "text", "text": text}]},
+        ),
+    )
+
+
+def _sized(seen: Seen, size: int) -> bytes:
+    """A complete tools/call response of exactly ``size`` body bytes."""
+    empty = rpc(
+        seen.body, {"resultType": "complete", "content": [{"type": "text", "text": ""}]}
+    )
+    pad = size - len(empty)
+    assert pad >= 0
+    return http(
+        200,
+        rpc(
+            seen.body,
+            {
+                "resultType": "complete",
+                "content": [{"type": "text", "text": "x" * pad}],
+            },
+        ),
+    )
+
+
+def _sse_event(seen: Seen, size: int) -> bytes:
+    empty = rpc(
+        seen.body, {"resultType": "complete", "content": [{"type": "text", "text": ""}]}
+    )
+    pad = size - len(empty) - len(b"data: ") - 1
+    body = rpc(
+        seen.body,
+        {"resultType": "complete", "content": [{"type": "text", "text": "x" * pad}]},
+    )
+    return sse_head() + b"data: " + body + b"\n\n"
+
+
+def _sse_total(seen: Seen, size: int) -> bytes:
+    """Notifications then the response, ``size`` stream bytes in all."""
+    note = (
+        b"data: "
+        + json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {"data": "n" * 900},
+            }
+        ).encode()
+        + b"\n\n"
+    )
+    final = rpc(
+        seen.body, {"resultType": "complete", "content": [{"type": "text", "text": ""}]}
+    )
+    tail_fixed = len(b"data: ") + len(final) + 2
+    notes = b""
+    while len(notes) + len(note) + tail_fixed <= size:
+        notes += note
+    pad = size - len(notes) - tail_fixed
+    final = rpc(
+        seen.body,
+        {"resultType": "complete", "content": [{"type": "text", "text": "x" * pad}]},
+    )
+    stream = notes + b"data: " + final + b"\n\n"
+    assert len(stream) == size
+    return sse_head() + stream
+
+
+def _nested(seen: Seen, depth: int) -> bytes:
+    # resultType/content/item/text structure adds 3 levels (result, content list, item).
+    value: Any = "x"
+    for _ in range(depth - 4):
+        value = [value]
+    return http(
+        200,
+        rpc(
+            seen.body,
+            {
+                "resultType": "complete",
+                "content": [{"type": "text", "text": "t", "extra": value}],
+            },
+        ),
+    )
+
+
+def _nodes(seen: Seen, count: int) -> bytes:
+    # envelope(1) jsonrpc id result(3) result: resultType content(2) list(1) item(1) type text extra(3)
+    # envelope, jsonrpc, id, result, resultType, content, item, type, text, extra
+    fixed = 10
+    return http(
+        200,
+        rpc(
+            seen.body,
+            {
+                "resultType": "complete",
+                "content": [
+                    {"type": "text", "text": "t", "extra": [0] * (count - fixed)}
+                ],
+            },
+        ),
+    )
+
+
+async def _bound_pair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    at: Responder,
+    over: Responder,
+) -> None:
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.manager._modern_limits = SMALL
+        await enabled(gw, peer)
+        peer.override["tools/call"] = at
+        assert (await gw.invoke()).ok
+        peer.override["tools/call"] = over
+        out = await gw.invoke()
+        assert refusal(out) == "budget_exceeded"
+        assert out.result is None
+        assert len(peer.calls("tools/call")) == 2
+
+
+def _catalog_case(kind: str) -> tuple[Callable[[Peer], None], Callable[[Peer], None]]:
+    def tool(index: int, size: int = 0) -> dict[str, Any]:
+        return {
+            "name": f"t{index}",
+            "description": "d" * size,
+            "inputSchema": {"type": "object"},
+        }
+
+    if kind == "catalog_entries":
+        return (
+            lambda p: setattr(p, "tools", [tool(i) for i in range(3)]),
+            lambda p: setattr(p, "tools", [tool(i) for i in range(4)]),
+        )
+    if kind == "catalog_pages":
+        return (
+            lambda p: p.list_pages.__setitem__(
+                "tools/list", [([tool(0)], "c-1"), ([tool(1)], None)]
+            ),
+            lambda p: p.list_pages.__setitem__(
+                "tools/list",
+                [([tool(0)], "c-1"), ([tool(1)], "c-2"), ([tool(2)], None)],
+            ),
+        )
+    one = len(json.dumps([tool(0)], separators=(",", ":")))
+    return (
+        lambda p: setattr(p, "tools", [tool(0, 1024 - one)]),
+        lambda p: setattr(p, "tools", [tool(0, 1025 - one)]),
+    )
+
+
+def _schema_case(kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    if kind == "schema_bytes":
+        base = {"type": "object", "description": ""}
+        fixed = len(json.dumps(base, separators=(",", ":")))
+        return (
+            {"type": "object", "description": "d" * (512 - fixed)},
+            {"type": "object", "description": "d" * (513 - fixed)},
+        )
+    if kind == "schema_depth":
+
+        def deep(levels: int) -> dict[str, Any]:
+            node: dict[str, Any] = {"type": "string"}
+            for _ in range(levels - 1):
+                node = {"type": "object", "properties": {"a": node}}
+            return node
+
+        # Exactly the limit (8) and one over: four nested schemas give
+        # depth 7; a one-element list as the innermost default adds one.
+        at = deep(4)
+        node = at
+        for _ in range(3):
+            node = node["properties"]["a"]
+        node["default"] = ["x"]
+        return at, {
+            "type": "object",
+            "properties": {
+                "a": {
+                    "type": "object",
+                    "properties": {
+                        "a": {
+                            "type": "object",
+                            "properties": {"a": {"type": "string", "default": [["x"]]}},
+                        }
+                    },
+                }
+            },
+        }
+    if kind == "schema_nodes":
+
+        def wide(extra: dict[str, Any]) -> dict[str, Any]:
+            # root(1) + type(1) + properties(1) + 22 * (schema(1) + type(1))
+            # = 47, plus one node per extra member.
+            props = {f"p{i}": {"type": "string"} for i in range(22)}
+            return {"type": "object", "properties": props, **extra}
+
+        # Exactly the limit (48) and one over.
+        return wide({"title": "t"}), wide({"title": "t", "description": "d"})
+    # ref_edges
+    defs = {"$defs": {"s": {"type": "string"}}}
+    two = {
+        "type": "object",
+        **defs,
+        "properties": {"a": {"$ref": "#/$defs/s"}, "b": {"$ref": "#/$defs/s"}},
+    }
+    three = {
+        "type": "object",
+        **defs,
+        "properties": {
+            "a": {"$ref": "#/$defs/s"},
+            "b": {"$ref": "#/$defs/s"},
+            "c": {"$ref": "#/$defs/s"},
+        },
+    }
+    return two, three
+
+
+LIMITS = [
+    "sse_long_line",
+    "json_scan_linear",
+    "nodes_before_parse",
+    "json_bytes",
+    "event_bytes",
+    "response_bytes",
+    "json_depth",
+    "json_nodes",
+    "inflight",
+    "schema_bytes",
+    "schema_depth",
+    "schema_nodes",
+    "ref_edges",
+    "catalog_entries",
+    "catalog_pages",
+    "catalog_bytes",
+    "outgoing_value_bytes",
+]
+
+
+@pytest.mark.parametrize("case", LIMITS, ids=LIMITS)
+async def test_limits(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if case == "sse_long_line":
+        # One long line delivered in tiny chunks is scanned once: 4x the
+        # bytes must cost well under 16x the time, for 1- and 64-byte chunks.
+        import time
+
+        from pmcp.client.modern_adapter import decode_sse
+
+        async def cost(size: int, step: int) -> float:
+            body = b"data: " + b"x" * size + b"\n\n"
+            best = float("inf")
+            for _ in range(3):
+
+                async def chunks() -> AsyncIterator[bytes]:
+                    for index in range(0, len(body), step):
+                        yield body[index : index + step]
+
+                start = time.perf_counter()
+                events = [
+                    event
+                    async for event in decode_sse(
+                        chunks(), event_bytes=1 << 22, response_bytes=1 << 22
+                    )
+                ]
+                best = min(best, time.perf_counter() - start)
+                assert len(events) == 1 and len(events[0]) == size
+            return best
+
+        for step, small in ((1, 1 << 14), (64, 1 << 17)):
+            a, b = await cost(small, step), await cost(small * 4, step)
+            assert b / max(a, 1e-6) < 8, (step, a, b)
+        return
+    if case == "json_scan_linear":
+        # The pre-scan is linear: a body of escaped quotes (quadratic for a
+        # backtracking string regex) scales with its size. A ratio, not a
+        # wall clock: 4x the bytes must cost well under 16x the time.
+        import time
+
+        def cost(size: int) -> float:
+            body = b'"' + b'\\"' * (size // 2) + b'"'
+            best = float("inf")
+            for _ in range(3):
+                start = time.perf_counter()
+                with pytest.raises(AdapterRefused):
+                    parse_bounded_json(
+                        b"[" + body + b",1e999]",
+                        max_bytes=1 << 22,
+                        max_depth=64,
+                        max_nodes=65_536,
+                    )
+                best = min(best, time.perf_counter() - start)
+            return best
+
+        small, large = cost(1 << 16), cost(1 << 18)
+        assert large / max(small, 1e-6) < 8, (small, large)
+        # The production-size body completes too (no wall-clock oracle).
+        cost(1 << 20)
+        return
+    if case == "nodes_before_parse":
+        # Depth and node bounds hold before the parser allocates anything.
+        import pmcp.client.modern_adapter as module
+
+        calls: list[int] = []
+        real = module.json.loads
+
+        def spy(*a: Any, **k: Any) -> Any:
+            calls.append(1)
+            return real(*a, **k)
+
+        monkeypatch.setattr(module.json, "loads", spy)
+        over_nodes = b"[" + b",".join([b"0"] * 64) + b"]"
+        at_nodes = b"[" + b",".join([b"0"] * 63) + b"]"
+        with pytest.raises(AdapterRefused) as caught:
+            parse_bounded_json(over_nodes, max_bytes=4096, max_depth=8, max_nodes=64)
+        assert caught.value.reason == "budget_exceeded" and calls == []
+        with pytest.raises(AdapterRefused) as caught:
+            parse_bounded_json(
+                b"[" * 9 + b"]" * 9, max_bytes=4096, max_depth=8, max_nodes=64
+            )
+        assert caught.value.reason == "budget_exceeded" and calls == []
+        assert (
+            len(parse_bounded_json(at_nodes, max_bytes=4096, max_depth=8, max_nodes=64))
+            == 63
+        )
+        assert calls == [1]
+        return
+    if case == "json_bytes":
+        await _bound_pair(
+            tmp_path, monkeypatch, lambda s: _sized(s, 2048), lambda s: _sized(s, 2049)
+        )
+    elif case == "event_bytes":
+        await _bound_pair(
+            tmp_path,
+            monkeypatch,
+            lambda s: _sse_event(s, 2048),
+            lambda s: _sse_event(s, 2049),
+        )
+    elif case == "response_bytes":
+        await _bound_pair(
+            tmp_path,
+            monkeypatch,
+            lambda s: _sse_total(s, 4096),
+            lambda s: _sse_total(s, 4097),
+        )
+    elif case == "json_depth":
+        await _bound_pair(
+            tmp_path, monkeypatch, lambda s: _nested(s, 8), lambda s: _nested(s, 9)
+        )
+    elif case == "json_nodes":
+        await _bound_pair(
+            tmp_path, monkeypatch, lambda s: _nodes(s, 64), lambda s: _nodes(s, 65)
+        )
+    elif case == "inflight":
+        release = asyncio.Event()
+
+        async def held(seen: Seen) -> bytes:
+            await release.wait()
+            return _text_result(seen, "held")
+
+        async with Peer() as peer:
+            gw = Gateway(tmp_path, monkeypatch)
+            gw.manager._modern_limits = SMALL
+            await enabled(gw, peer)
+            peer.override["tools/call"] = held
+            first = [asyncio.create_task(gw.invoke()) for _ in range(2)]
+            while len(peer.calls("tools/call")) < 2:
+                await asyncio.sleep(0.01)
+            over = await gw.invoke()
+            assert refusal(over) == "budget_exceeded"
+            assert len(peer.calls("tools/call")) == 2
+            release.set()
+            assert all(out.ok for out in await asyncio.gather(*first))
+            assert gw.manager.get_pending_requests() == []
+    elif case.startswith("schema_") or case == "ref_edges":
+        at, over_schema = _schema_case(case)
+        # Only the schema bound under test is small: the listing carrying the
+        # schemas fits its own bounds.
+        limits = dataclasses.replace(
+            SMALL,
+            json_bytes=1 << 20,
+            json_depth=64,
+            json_nodes=65_536,
+            catalog_bytes=1 << 20,
+            schema_bytes=SMALL.schema_bytes if case == "schema_bytes" else 1 << 16,
+        )
+        assert admit_tool_schema(at, limits) is None
+        assert admit_tool_schema(over_schema, limits) == "budget_exceeded"
+        async with Peer() as peer:
+            peer.tools = [
+                {"name": "at", "inputSchema": at},
+                {"name": "over", "inputSchema": over_schema},
+            ]
+            gw = Gateway(tmp_path, monkeypatch)
+            gw.manager._modern_limits = limits
+            await enabled(gw, peer)
+            assert gw.manager.get_tool("peer::at") is not None
+            assert gw.manager.get_tool("peer::over") is None
+            assert refusal(await gw.invoke("over")) == "schema_unsupported"
+            assert peer.calls("tools/call") == []
+    elif case.startswith("catalog_"):
+        at_setup, over_setup = _catalog_case(case)
+        async with Peer() as peer:
+            gw = Gateway(tmp_path, monkeypatch)
+            gw.manager._modern_limits = SMALL
+            at_setup(peer)
+            await enabled(gw, peer)
+            assert gw.manager.get_tool("peer::t0") is not None
+            over_setup(peer)
+            gw.opt_in(peer.url + "?v=2")
+            await not_applied(gw)
+            # Nothing of the over-limit catalog is published, not even the
+            # entries that fit; no partial catalog, no stale one.
+            assert [
+                t for t in gw.manager.get_all_tools() if t.server_name == "peer"
+            ] == []
+    elif case == "outgoing_value_bytes":
+        async with Peer() as peer:
+            peer.tools = [
+                {"name": "a" * 64, "inputSchema": {"type": "object"}},
+                {"name": "b" * 65, "inputSchema": {"type": "object"}},
+            ]
+            gw = Gateway(tmp_path, monkeypatch)
+            gw.manager._modern_limits = SMALL
+            await enabled(gw, peer)
+            assert (await gw.invoke("a" * 64)).ok
+            assert refusal(await gw.invoke("b" * 65)) == "budget_exceeded"
+            assert len(peer.calls("tools/call")) == 1
+
+
+# --- test_results ---------------------------------------------------------
+
+
+def _complete(**extra: Any) -> dict[str, Any]:
+    return {
+        "resultType": "complete",
+        "content": [{"type": "text", "text": "ok"}],
+        **extra,
+    }
+
+
+RESULTS: dict[str, tuple[Responder, str | None]] = {
+    "explicit_complete": (answer_with(_complete()), None),
+    "output_schema_mismatch": (
+        answer_with(_complete(structuredContent={"accepted": "yes"})),
+        None,
+    ),
+    "malformed_complete": (
+        answer_with({"resultType": "complete", "content": SENTINEL}),
+        "malformed_peer",
+    ),
+    "wrong_id": (
+        lambda s: http(
+            200,
+            json.dumps(
+                {"jsonrpc": "2.0", "id": s.body["id"] + 7, "result": _complete()}
+            ).encode(),
+        ),
+        "malformed_peer",
+    ),
+    "contradictory": (answer_with(_complete(requestState=SENTINEL)), "malformed_peer"),
+    "missing_modern": (
+        answer_with({"content": [{"type": "text", "text": SENTINEL}]}),
+        "unsupported_result",
+    ),
+    "unknown": (
+        answer_with({"resultType": "mystery", "content": []}),
+        "unsupported_result",
+    ),
+    "input_required": (
+        answer_with({"resultType": "input_required", "inputRequests": {"q": SENTINEL}}),
+        "unsupported_result",
+    ),
+    "upload": (answer_with({"resultType": "upload_required"}), "unsupported_result"),
+    "state_only": (
+        answer_with({"resultType": "input_required", "requestState": SENTINEL}),
+        "unsupported_result",
+    ),
+    "duplicate_member": (
+        lambda s: http(
+            200,
+            b'{"jsonrpc":"2.0","id":%d,"result":{"resultType":"complete","content":[],"content":[]}}'
+            % s.body["id"],
+        ),
+        "malformed_peer",
+    ),
+    "nonfinite": (
+        lambda s: http(
+            200,
+            b'{"jsonrpc":"2.0","id":%d,"result":{"resultType":"complete","content":[],"n":NaN}}'
+            % s.body["id"],
+        ),
+        "malformed_peer",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    list(RESULTS)
+    + [
+        "tools_call",
+        "resources_read",
+        "prompts_get",
+        "task_id_1024",
+        "task_id_1025",
+        "files_complete",
+        "files_listing",
+        "files_discovery",
+        "unrelated_meta",
+        "drop_count",
+        "opaque_text",
+        "peer_error",
+        "resources_read_upstream",
+        "drop_audit_candidate",
+        "overflow_float",
+        "invalid_utf8",
+        "gzip",
+        "non_200_result",
+        "non_200_error",
+        "sse_truncated",
+    ],
+)
+async def test_results(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        observations: list[Any] = []
+        gw.manager._result_guard_sink = observations.append
+        if case in RESULTS:
+            responder, reason = RESULTS[case]
+            if case == "output_schema_mismatch":
+                # A real mismatch: the declared output is an integer, the
+                # complete result carries a string. Compatibility: it passes.
+                peer.tools = [
+                    {
+                        **ECHO,
+                        "outputSchema": {
+                            "type": "object",
+                            "properties": {"accepted": {"type": "integer"}},
+                        },
+                    }
+                ]
+            await enabled(gw, peer)
+            peer.override["tools/call"] = responder
+            out = await gw.invoke()
+            if reason is None:
+                assert out.ok
+            else:
+                assert refusal(out) == reason and out.result is None
+                del peer.override["tools/call"]
+                assert (await gw.invoke()).ok
+            assert len(peer.calls("tools/call")) == (1 if reason is None else 2)
+            no_sentinel(out.model_dump(mode="json"), caplog.text)
+            return
+        if case == "tools_call":
+            await enabled(gw, peer)
+            out = await gw.invoke()
+            assert out.ok and "ok" in json.dumps(out.result)
+        elif case == "resources_read":
+            await enabled(gw, peer, ("resources/read",))
+            result = await gw.manager.read_resource("peer::mem://doc")
+            assert result["contents"][0]["text"] == "doc-body"
+            assert peer.calls("resources/read")[0].header("mcp-name") == ["mem://doc"]
+        elif case == "prompts_get":
+            await enabled(gw, peer, ("prompts/get",))
+            result = await gw.manager.get_prompt("peer::greet")
+            assert result["messages"][0]["content"]["text"] == "hi"
+            assert peer.calls("tools/list") == []
+        elif case in ("task_id_1024", "task_id_1025"):
+            await enabled(gw, peer)
+            task_id = "t" * (1024 if case.endswith("1024") else 1025)
+            reason = await refused(
+                gw.manager.call_tool_with_task(
+                    "peer::echo", {"text": "x"}, task={"ttl": 1000, "taskId": task_id}
+                )
+            )
+            assert reason == "unqualified_route" and peer.calls("tools/call") == []
+            assert (await gw.invoke()).ok
+        elif case in ("files_complete", "drop_count", "unrelated_meta", "opaque_text"):
+            await enabled(gw, peer)
+            meta = {FILES: {"uri": SENTINEL}, "example.org/keep": {"v": 1}}
+            text = json.dumps({"_meta": {FILES: {"uri": "inside-text"}}})
+            peer.override["tools/call"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "_meta": meta,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": text,
+                            "_meta": {FILES: {"x": SENTINEL}},
+                        }
+                    ],
+                }
+            )
+            out = await gw.invoke()
+            assert out.ok
+            dumped = json.dumps(out.result)
+            no_sentinel(out.model_dump(mode="json"), caplog.text)
+            assert FILES in dumped  # only inside the opaque text, unparsed
+            assert "inside-text" in dumped and "example.org/keep" in dumped
+            assert [o.dropped_meta_count for o in observations] == [2]
+        elif case == "files_listing":
+            peer.tools = [{**ECHO, "_meta": {FILES: {"uri": SENTINEL}}}]
+            await enabled(gw, peer)
+            tool = gw.manager.get_tool("peer::echo")
+            assert tool is not None
+            no_sentinel(tool.model_dump(mode="json"), caplog.text)
+            assert [(o.method, o.dropped_meta_count) for o in observations] == [
+                ("tools/list", 1)
+            ]
+            assert (await gw.invoke()).ok
+        elif case == "files_discovery":
+            peer.override["server/discover"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "supportedVersions": [REVISION],
+                    # Inside what the descriptor keeps.
+                    "capabilities": {"tools": {"_meta": {FILES: {"uri": SENTINEL}}}},
+                    "_meta": {FILES: {"uri": SENTINEL}},
+                }
+            )
+            await enabled(gw, peer)
+            assert [(o.method, o.dropped_meta_count) for o in observations] == [
+                ("server/discover", 2)
+            ]
+            assert (
+                gw.manager._modern is not None
+                and gw.manager._modern.descriptor is not None
+            )
+            no_sentinel(gw.manager._modern.descriptor.capabilities, caplog.text)
+            assert (await gw.invoke()).ok
+        elif case == "drop_audit_candidate":
+            # Drops during a build are the candidate's, even while another
+            # entry's adapter is still installed.
+            await enabled(gw, peer)
+            peer.override["server/discover"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "supportedVersions": [REVISION],
+                    "capabilities": {},
+                    "_meta": {FILES: {"uri": SENTINEL}},
+                }
+            )
+            gw.opt_in(peer.url, name="other")
+            assert (await gw.refresh()).ok
+            assert [(o.method, o.server_name) for o in observations] == [
+                ("server/discover", "other")
+            ]
+        elif case == "resources_read_upstream":
+            # Through the upstream resources/read handler, both spellings:
+            # the listed URI and its server-qualified form. The modern origin
+            # is known and online while its adapter is installed.
+            from mcp.types import ReadResourceRequestParams
+
+            from pmcp.resource_routing import qualify_resource_uri
+
+            await enabled(gw, peer, ("resources/read",))
+            for uri in ("mem://doc", qualify_resource_uri("peer", "mem://doc")):
+                result = await gw.server._handle_read_resource(
+                    None,  # type: ignore[arg-type]
+                    ReadResourceRequestParams(uri=uri),
+                )
+                assert [c.text for c in result.contents] == ["doc-body"]
+            assert len(peer.calls("resources/read")) == 2
+            # Once the peer is removed the origin is neither known nor online.
+            gw.opt_out()
+            assert (await gw.refresh()).ok
+            with pytest.raises(Exception) as caught:
+                await gw.server._handle_read_resource(
+                    None,  # type: ignore[arg-type]
+                    ReadResourceRequestParams(
+                        uri=qualify_resource_uri("peer", "mem://doc")
+                    ),
+                )
+            assert "Unknown resource" in str(caught.value)
+            assert len(peer.calls("resources/read")) == 2
+        elif case in (
+            "overflow_float",
+            "invalid_utf8",
+            "gzip",
+            "non_200_result",
+            "sse_truncated",
+        ):
+            import gzip as gzip_module
+
+            body = {
+                "overflow_float": lambda s: http(
+                    200,
+                    b'{"jsonrpc":"2.0","id":%d,"result":{"resultType":"complete",'
+                    b'"content":[],"n":1e999}}' % s.body["id"],
+                ),
+                "invalid_utf8": lambda s: http(
+                    200,
+                    b'{"jsonrpc":"2.0","id":%d,"result":{"resultType":"complete",'
+                    b'"content":[{"type":"text","text":"\xff\xfe"}]}}' % s.body["id"],
+                ),
+                "gzip": lambda s: http(
+                    200,
+                    gzip_module.compress(rpc(s.body, _complete())),
+                    extra=(("Content-Encoding", "gzip"),),
+                ),
+                "non_200_result": lambda s: http(500, rpc(s.body, _complete())),
+                "sse_truncated": lambda s: sse_head()
+                + b"data: "
+                + rpc(s.body, _complete())
+                + b'\ndata: {"unfinished":',
+            }[case]
+            await enabled(gw, peer)
+            peer.override["tools/call"] = body
+            out = await gw.invoke()
+            assert refusal(out) == "malformed_peer" and out.result is None
+            # Fixed message only: no decoder or parser text.
+            assert "Decode" not in json.dumps(out.errors)
+            assert all(
+                s.header("accept-encoding") == ["identity"] for s in peer.requests
+            )
+            del peer.override["tools/call"]
+            assert (await gw.invoke()).ok
+        elif case == "non_200_error":
+            await enabled(gw, peer)
+            peer.override["tools/call"] = lambda s: http(
+                400,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": s.body["id"],
+                        "error": {"code": -32020, "message": SENTINEL},
+                    }
+                ).encode(),
+            )
+            out = await gw.invoke()
+            assert not out.ok and "-32020" in " ".join(out.errors)
+            no_sentinel(out.model_dump(mode="json"), caplog.text)
+            del peer.override["tools/call"]
+            assert (await gw.invoke()).ok
+        elif case == "peer_error":
+            await enabled(gw, peer)
+            peer.override["tools/call"] = lambda s: http(
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": s.body["id"],
+                        "error": {"code": -32050, "message": SENTINEL},
+                    }
+                ).encode(),
+            )
+            out = await gw.invoke()
+            assert not out.ok and "-32050" in " ".join(out.errors)
+            no_sentinel(out.model_dump(mode="json"), caplog.text)
+            del peer.override["tools/call"]
+            assert (await gw.invoke()).ok
+
+
+# --- test_request_lifecycle -----------------------------------------------
+
+
+async def _two_concurrent(gw: Gateway, peer: Peer) -> tuple[asyncio.Event, list[int]]:
+    release = asyncio.Event()
+    ids: list[int] = []
+
+    async def responder(seen: Seen) -> bytes:
+        ids.append(seen.body["id"])
+        if seen.body["params"]["arguments"].get("text") == "A":
+            await release.wait()
+        return _text_result(seen, seen.body["params"]["arguments"]["text"])
+
+    peer.override["tools/call"] = responder
+    return release, ids
+
+
+LIFECYCLE = [
+    "distinct_ids",
+    "owner_context",
+    "timeout_a",
+    "disconnect_a",
+    "b_survives",
+    "late_response",
+    "release_success",
+    "release_refusal",
+    "release_write",
+    "release_timeout",
+    "release_cancel",
+    "no_legacy_cancel",
+    "no_session_create",
+    "no_session_delete",
+    "no_resume",
+    "overflow_fresh_call",
+    "disable_withdraws",
+    "disable_cancels_drains",
+    "disable_clears_cache",
+    "disable_refuses_new",
+    "disable_keeps_custody",
+    "redirects_discover",
+    "redirects_listing",
+    "redirects_call",
+    "cookie_isolation",
+    "session_id_isolation",
+    "pool_isolation",
+    "proxy_env",
+    "shutdown_drains",
+]
+
+
+def _redirect_to(target: Peer) -> Responder:
+    return lambda seen: http(307, b"", extra=(("Location", target.url),))
+
+
+@pytest.mark.parametrize("case", LIFECYCLE, ids=LIFECYCLE)
+async def test_request_lifecycle(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with Peer() as peer, Peer() as target:
+        gw = Gateway(tmp_path, monkeypatch)
+        if case.startswith("redirects_"):
+            method = {
+                "discover": "server/discover",
+                "listing": "tools/list",
+                "call": "tools/call",
+            }[case.split("_")[1]]
+            if method != "tools/call":
+                peer.override[method] = _redirect_to(target)
+                gw.opt_in(peer.url)
+                await not_applied(gw)
+                assert gw.manager.get_tool("peer::echo") is None
+                assert len(peer.calls(method)) == 1
+                del peer.override[method]
+                assert (await gw.refresh()).ok
+            else:
+                await enabled(gw, peer)
+                peer.override[method] = _redirect_to(target)
+                assert refusal(await gw.invoke()) == "redirect_refused"
+                del peer.override[method]
+            # The redirect target (a recording peer that would answer) was
+            # never contacted.
+            assert target.connections == 0 and target.requests == []
+            assert (await gw.invoke()).ok
+            return
+        if case == "proxy_env":
+            # No environment proxy and no .netrc: with every proxy variable
+            # pointing at a recording proxy and a .netrc for the origin, the
+            # peer is reached directly and carries no Basic credential.
+            home = tmp_path / "home"
+            home.mkdir()
+            netrc = home / ".netrc"
+            netrc.write_text("machine 127.0.0.1 login netrc-user password netrc-pass\n")
+            netrc.chmod(0o600)
+            monkeypatch.setenv("HOME", str(home))
+            monkeypatch.setenv("NETRC", str(netrc))
+            proxy = target.url.rsplit("/", 1)[0]
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                monkeypatch.setenv(name, proxy)
+                monkeypatch.setenv(name.lower(), proxy)
+            monkeypatch.delenv("NO_PROXY", raising=False)
+            monkeypatch.delenv("no_proxy", raising=False)
+            await enabled(gw, peer)
+            assert (await gw.invoke()).ok
+            assert target.connections == 0
+            assert all(s.header("authorization") == [] for s in peer.requests)
+            return
+        if case == "shutdown_drains":
+            # Shutdown retires the peer first: a pending call ends refused or
+            # cancelled, never with a success, and nothing new dispatches.
+            await enabled(gw, peer)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow(seen: Seen) -> bytes:
+                entered.set()
+                await release.wait()
+                return _text_result(seen, "late")
+
+            peer.override["tools/call"] = slow
+            pending = asyncio.create_task(gw.invoke())
+            await entered.wait()
+            await asyncio.wait_for(gw.manager.disconnect_all(), 10)
+            assert pending.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert gw.manager.get_tool("peer::echo") is None
+            assert gw.manager.modern_server_name() is None
+            assert gw.manager.get_pending_requests() == []
+            calls = len(peer.calls("tools/call"))
+            assert not (await gw.invoke()).ok
+            assert len(peer.calls("tools/call")) == calls
+            return
+        await enabled(gw, peer)
+        if case in (
+            "distinct_ids",
+            "b_survives",
+            "owner_context",
+            "timeout_a",
+            "disconnect_a",
+            "late_response",
+            "release_timeout",
+            "release_cancel",
+        ):
+            release, ids = await _two_concurrent(gw, peer)
+            if case in ("timeout_a", "release_timeout", "late_response"):
+                a = asyncio.create_task(
+                    gw.tools.invoke(
+                        {
+                            "tool_id": "peer::echo",
+                            "arguments": {"text": "A"},
+                            "options": {"timeout_ms": 1000},
+                        }
+                    )
+                )
+            else:
+                a = asyncio.create_task(gw.invoke(text="A"))
+            while not ids:
+                await asyncio.sleep(0.01)
+            b = await gw.invoke(text="B")
+            assert b.ok and "B" in json.dumps(b.result)
+            assert len(set(ids)) == 2
+            if case in ("disconnect_a", "release_cancel"):
+                a.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await a
+            elif case in ("timeout_a", "release_timeout", "late_response"):
+                out = await a
+                assert refusal(out) == "request_timeout"
+            else:
+                release.set()
+                assert (await a).ok
+            release.set()
+            await asyncio.sleep(0.05)
+            assert gw.manager.get_pending_requests() == []
+            # No legacy cancel, no replay of A.
+            assert peer.calls("notifications/cancelled") == []
+            assert len(peer.calls("tools/call")) == 2
+            return
+        if case == "release_success":
+            assert (await gw.invoke()).ok
+        elif case == "release_refusal":
+            peer.override["tools/call"] = answer_with({"resultType": "mystery"})
+            assert refusal(await gw.invoke()) == "unsupported_result"
+        elif case == "release_write":
+            # The peer goes away: a pre-dispatch failure, typed unavailable.
+            port = peer.port
+            peer.server.close()
+            await peer.server.wait_closed()
+            assert refusal(await gw.invoke()) == "unavailable"
+            assert port == peer.port
+            assert gw.manager.get_pending_requests() == []
+            return
+        elif case in (
+            "no_legacy_cancel",
+            "no_session_create",
+            "no_session_delete",
+            "no_resume",
+        ):
+            assert (await gw.invoke()).ok
+            methods = {s.body["method"] for s in peer.requests}
+            assert methods == {"server/discover", "tools/list", "tools/call"}
+            assert {s.method for s in peer.requests} == {"POST"}
+            for seen in peer.requests:
+                assert seen.header("mcp-session-id") == []
+                assert seen.header("last-event-id") == []
+        elif case == "overflow_fresh_call":
+            gw.manager._modern_limits = SMALL
+            gw.opt_in(peer.url + "?v=2")
+            assert (await gw.refresh()).ok
+            peer.override["tools/call"] = lambda s: _sse_event(s, 4000)
+            assert refusal(await gw.invoke()) == "budget_exceeded"
+            del peer.override["tools/call"]
+            assert (await gw.invoke()).ok
+            ids = [s.body["id"] for s in peer.calls("tools/call")]
+            assert len(ids) == 2 and ids[0] != ids[1]
+        elif case.startswith("disable_"):
+            held = asyncio.Event()
+            entered = asyncio.Event()
+
+            async def slow(seen: Seen) -> bytes:
+                entered.set()
+                await held.wait()
+                return _text_result(seen, "late")
+
+            peer.override["tools/call"] = slow
+            pending = asyncio.create_task(gw.invoke())
+            await entered.wait()
+            custody = gw.manager._tasks
+            deletions: list[Any] = []
+            monkeypatch.setattr(
+                custody, "drop_server", lambda *a, **k: deletions.append(a)
+            )
+            gw.opt_out()
+            unforced = await gw.refresh()
+            assert not unforced.ok and unforced.pending_requests_refused == 1
+            forced = await gw.refresh(force=True)
+            assert forced.ok and forced.pending_requests_cancelled == 1
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            held.set()
+            assert gw.manager.modern_server_name() is None
+            assert gw.manager.get_tool("peer::echo") is None
+            assert gw.manager.get_pending_requests() == []
+            assert deletions == []
+            calls = len(peer.calls("tools/call"))
+            out = await gw.invoke()
+            assert not out.ok and len(peer.calls("tools/call")) == calls == 1
+            # Re-enabling discovers afresh: nothing cached survived.
+            discovers = len(peer.calls("server/discover"))
+            del peer.override["tools/call"]
+            await enabled(gw, peer)
+            assert len(peer.calls("server/discover")) == discovers + 1
+            assert (await gw.invoke()).ok
+        elif case in ("cookie_isolation", "session_id_isolation", "pool_isolation"):
+            peer.override["tools/call"] = lambda s: http(
+                200,
+                rpc(s.body, _complete()),
+                extra=(("Set-Cookie", f"sid={SENTINEL}"), ("Mcp-Session-Id", SENTINEL)),
+            )
+            before = peer.connections
+            assert (await gw.invoke()).ok
+            assert (await gw.invoke()).ok
+            calls = peer.calls("tools/call")
+            assert calls[1].header("cookie") == []
+            assert calls[1].header("mcp-session-id") == []
+            # A fresh client and connection per request.
+            assert peer.connections - before == 2
+
+
+@pytest.mark.parametrize(
+    "tail", [b"\r\r", b"\n\r", b"\r\n\r"], ids=["cr_cr", "lf_cr", "crlf_cr"]
+)
+async def test_decode_sse_lone_cr_blank_line_at_eof(tail: bytes) -> None:
+    """An event terminated by a lone-CR blank line as the last byte of the
+    stream is dispatched, not refused as truncated."""
+    from pmcp.client.modern_adapter import decode_sse
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"data: a" + tail
+
+    got = [
+        item
+        async for item in decode_sse(chunks(), event_bytes=1024, response_bytes=4096)
+    ]
+    assert got == [b"a"]

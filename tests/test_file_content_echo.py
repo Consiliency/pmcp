@@ -536,6 +536,11 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     ("config/loader.py", "registry_allow_private_from_config", "logger.warning"): (
         _UNPACKED_ERROR
     ),
+    ("client/modern_adapter.py", "_read_response", "admit_envelope(message)"): (
+        "a modern peer's bounded response (network bytes, not a file): an "
+        "envelope failure is the fixed `malformed_peer`, a peer error keeps "
+        "only its integer code"
+    ),
     ("manifest/loader.py", "_parse_overlay_document", "_checked_entry(kept)"): (
         "`_EntryRejected` names the entry's culprit fields, which are keys of "
         "the schema (`_schema_fields`), never a value or an unknown key"

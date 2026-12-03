@@ -403,7 +403,32 @@ def _consumers(
             for _check, _status, message in collect_credential_sources(p)
         )
 
+    def modern_credential(p: Path | None) -> object:
+        # The modern peer's credential (v14 MODERN M1) comes from operator
+        # sources only -- the environment and the user store, never a
+        # project's files -- so neither root answers it: the definition is
+        # refused rather than sent with a project's value.
+        from pmcp.client.manager import ClientManager, ModernConfigRefused
+        from pmcp.types import ModernPeerConfig
+
+        manager = ClientManager(project_root=p)
+        config = ModernPeerConfig(
+            origin="https://peer.invalid",
+            revision="2026-07-28",
+            route_allowlist=frozenset({"tools/call"}),
+            credential_ref="BRAVE_API_KEY",
+            definition_id="grid",
+            server_name="peer",
+            endpoint="https://peer.invalid/mcp",
+        )
+        try:
+            manager._modern_candidate(config)
+        except ModernConfigRefused:
+            return "operator sources only"
+        return "read a project file"
+
     return {
+        "modern credential": modern_credential,
         "install child": install_child,
         "provision gate": provision_gate,
         "startup config": startup_config,
@@ -424,6 +449,8 @@ def _consumers(
 
 #: What each consumer answers when it answers for B.
 B_ANSWERS: dict[str, object] = {
+    # Not B's answer, nor A's: no project file is read at all.
+    "modern credential": "operator sources only",
     "install child": "from-b",
     "provision gate": ["ONLY_B_TOKEN"],
     "startup config": "from-b",
@@ -553,6 +580,7 @@ GRID_COVERAGE = {
     "pmcp.remote_auth:build_remote_header_env_lookup": "header lookup",
     "pmcp.remote_auth:resolve_remote_headers_for_tenant": "tenant headers",
     "pmcp.env_store:credential_lookup": "credential_lookup",
+    "pmcp.client.manager:ClientManager._modern_candidate": "modern credential",
 }
 
 

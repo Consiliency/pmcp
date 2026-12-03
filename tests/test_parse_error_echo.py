@@ -149,6 +149,11 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     # to see duplicate keys at any depth, which `load_json` does not take.
     # Any failure is only "malformed claim"; no parser message is kept.
     "config/modern.py::operator_claim_names": ("json", "loads"),
+    # The modern downstream adapter's bounded parser (v14 MODERN M1) needs
+    # object_pairs_hook (duplicate members) and parse_constant (non-finite),
+    # which `load_json` does not take. Bytes and depth are bounded before it
+    # runs; any failure is the fixed `malformed_peer`, no parser text kept.
+    "client/modern_adapter.py::parse_bounded_json": ("json", "loads"),
 }
 
 _DOTENV = frozenset({"dotenv_values", "load_dotenv"})
@@ -1813,6 +1818,25 @@ async def _drive_remote(transport: str, port: int) -> Any:
     return errors, [status.last_error for status in manager.get_all_server_statuses()]
 
 
+async def _drive_modern(port: int) -> Any:
+    from pmcp.client.modern_adapter import ModernAdapter
+    from pmcp.types import ModernPeerConfig
+
+    origin = _GRID_URL[0].rsplit("/", 1)[0]
+    adapter = ModernAdapter(
+        ModernPeerConfig(
+            origin=origin,
+            revision="2026-07-28",
+            route_allowlist=frozenset({"tools/call"}),
+            credential_ref=None,
+            definition_id="grid",
+            server_name="probe",
+            endpoint=_GRID_URL[0],
+        )
+    )
+    return await asyncio.wait_for(adapter.discover(), 30)
+
+
 async def _drive_wire_probe(transport: str, port: int) -> Any:
     from pmcp.client.probe import probe_server
     from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig
@@ -1861,6 +1885,7 @@ _HTTP_SITE_DRIVERS: dict[str, list[Any]] = {
         functools.partial(_drive_remote, "http")
     ],
     "client/manager.py::_connect_sse": [functools.partial(_drive_remote, "sse")],
+    "client/modern_adapter.py::_exchange": [_drive_modern],
 }
 
 
@@ -1976,20 +2001,30 @@ def test_no_rejected_http_response_reaches_any_output(
 _PROXY_STATUSES = (403, 407, 502)
 
 
+#: Sites whose client is built with a literal `trust_env=False`, so it takes
+#: no proxy (and no `.netrc`) from the environment: the modern downstream
+#: adapter (v14 MODERN M1) sends only to the operator's origin, with only the
+#: operator's credential. Each is checked to build its client exactly so
+#: (`test_no_aiohttp_site_takes_a_proxy`).
+_NO_ENV_PROXY_SITES = frozenset({"client/modern_adapter.py::_exchange"})
+
+
 def _proxied_sites() -> set[str]:
     """The sites whose client honours `HTTP(S)_PROXY`: every one but
-    aiohttp's, whose `trust_env` is off unless set
-    (`test_no_aiohttp_site_takes_a_proxy`)."""
+    aiohttp's, whose `trust_env` is off unless set, and the
+    `_NO_ENV_PROXY_SITES` (`test_no_aiohttp_site_takes_a_proxy`)."""
     return {
         site
         for site, clients in _http_call_site_clients().items()
-        if clients != {"aiohttp.ClientSession"}
+        if clients != {"aiohttp.ClientSession"} and site not in _NO_ENV_PROXY_SITES
     }
 
 
 def test_no_aiohttp_site_takes_a_proxy() -> None:
     """aiohttp reads no proxy from the environment unless `trust_env=True`,
-    and pmcp passes neither that nor `proxy=` anywhere."""
+    and pmcp passes neither that nor `proxy=` anywhere. The one `trust_env`
+    pmcp may pass is a literal `False`, and only at the
+    `_NO_ENV_PROXY_SITES`, each of which passes it to its client."""
     import inspect
 
     import aiohttp
@@ -2001,15 +2036,43 @@ def test_no_aiohttp_site_takes_a_proxy() -> None:
         is False
     )
     passed = []
+    disabled: set[str] = set()
     for path in sorted(_SRC.rglob("*.py")):
         if "baml_client" in path.parts:
             continue
-        for node in ast.walk(ast.parse(path.read_text())):
+        rel = path.relative_to(_SRC).as_posix()
+        tree = ast.parse(path.read_text())
+        for func in ast.walk(tree):
+            if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in ast.walk(func):
+                if not isinstance(node, ast.Call):
+                    continue
+                for keyword in node.keywords:
+                    literal_false = (
+                        keyword.arg == "trust_env"
+                        and isinstance(keyword.value, ast.Constant)
+                        and keyword.value.value is False
+                        and ast.unparse(node.func) == "httpx2.AsyncClient"
+                    )
+                    if literal_false:
+                        disabled.add(f"{rel}::{func.name}")
+        for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 for keyword in node.keywords:
-                    if keyword.arg in ("trust_env", "proxy"):
+                    if keyword.arg == "proxy" or (
+                        keyword.arg == "trust_env"
+                        and not (
+                            isinstance(keyword.value, ast.Constant)
+                            and keyword.value.value is False
+                        )
+                    ):
                         passed.append(f"{path.name}:{node.lineno}")
     assert not passed, passed
+    # Exactly the listed sites disable the environment, and each does so on
+    # the client it sends with.
+    assert disabled == set(_NO_ENV_PROXY_SITES), disabled
+    assert _NO_ENV_PROXY_SITES <= set(_http_call_site_clients())
     aiohttp_only = {
         site
         for site, clients in _http_call_site_clients().items()

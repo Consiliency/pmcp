@@ -50,6 +50,7 @@ from pmcp.client.result_guard import (
     ResultGuardObservation,
     sanitize_files_metadata,
 )
+from pmcp.client.modern_adapter import AdapterRefused
 from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
@@ -1066,6 +1067,11 @@ class GatewayTools:
         # that already reached the lock is stale and skipped, so a slow
         # consumer can never let an older read overwrite a newer one.
         self._modern_lock = asyncio.Lock()
+        # Set when a delivery failed or was cancelled: the manager then holds
+        # no modern peer while ``_modern_config`` still names the last value
+        # delivered, so the next accepted refresh delivers even when the
+        # effective definition is unchanged.
+        self._modern_dirty = False
         self._modern_read_generation = 0
         self._modern_seen_generation = 0
         self._transport_diagnostics = GatewayDiagnosticsInfo(
@@ -1974,6 +1980,36 @@ class GatewayTools:
                 feedback_hint=self._feedback_hint(),
             )
 
+        # A modern-peer tool excluded at schema ingestion refuses after
+        # authorization and before any lookup or mirror use (v14 MODERN).
+        # Only a real reason string refuses: a manager without the modern
+        # adapter (or a stand-in for one) leaves the legacy path untouched.
+        excluded = getattr(self._client_manager, "modern_excluded_refusal", None)
+        if callable(excluded) and isinstance(excluded(parsed.tool_id), str):
+            refused = AdapterRefused("schema_unsupported")
+            error = make_error(
+                ErrorCode.E302_TOOL_EXECUTION_FAILED,
+                message=str(refused),
+                tool_id=parsed.tool_id,
+            )
+            self._audit(
+                method="gateway.invoke",
+                action="invoke",
+                outcome="refused",
+                started_at=audit_started_at,
+                tool_id=parsed.tool_id,
+                error=error.message,
+                trace_context=trace_context,
+            )
+            return InvokeOutput(
+                tool_id=parsed.tool_id,
+                ok=False,
+                truncated=False,
+                raw_size_estimate=0,
+                errors=[error.model_dump_json()],
+                feedback_hint=self._feedback_hint(),
+            )
+
         # Check if tool exists in registry
         tool_info = self._client_manager.get_tool(parsed.tool_id)
 
@@ -2552,6 +2588,11 @@ class GatewayTools:
                 config.name: config
                 for config in resolution.eager_configs + resolution.lazy_configs
             }
+            if modern_current is not None:
+                # The opted-in entry never stays on, or returns to, the legacy
+                # route -- also when its modern delivery was not applied.
+                keep_by_name.pop(modern_current.server_name, None)
+                eager_by_name.pop(modern_current.server_name, None)
 
             def _live_keep(name: str) -> bool:
                 # Keep a server connected only if it is actually ONLINE, still in
@@ -2764,20 +2805,42 @@ class GatewayTools:
                 return []
             self._modern_seen_generation = generation
             previous = self._modern_config
-            if current == previous:
+            if current == previous and not self._modern_dirty:
                 return []
-            consumer = getattr(self._client_manager, "on_modern_config_changed", None)
-            if consumer is not None:
-                token = _IN_MODERN_DELIVERY.set(True)
-                try:
-                    await consumer(previous, current)
-                except Exception:
-                    logger.warning(MODERN_CHANGE_NOT_APPLIED)
-                    return [MODERN_CHANGE_NOT_APPLIED]
-                finally:
-                    _IN_MODERN_DELIVERY.reset(token)
+            # Called directly: a manager without the consumer fails like a
+            # failing consumer (fixed error, last delivered value kept),
+            # never silently advancing the delivered value.
+            token = _IN_MODERN_DELIVERY.set(True)
+            delivered = False
+            try:
+                await self._client_manager.on_modern_config_changed(previous, current)
+                delivered = True
+            except Exception:
+                logger.warning(MODERN_CHANGE_NOT_APPLIED)
+                return [MODERN_CHANGE_NOT_APPLIED]
+            finally:
+                _IN_MODERN_DELIVERY.reset(token)
+                # Failed or cancelled (the manager then holds no peer): the
+                # next accepted refresh delivers again.
+                self._modern_dirty = not delivered
             self._modern_config = current
             return []
+
+    async def seed_modern_config(
+        self, configs: list[ResolvedServerConfig]
+    ) -> list[str]:
+        """Deliver the startup effective modern-peer definition (IF-M2).
+
+        Run once at gateway startup from the same config read the gateway
+        connects from, so the last delivered value is the startup definition:
+        removing the opt-in before the first refresh then delivers
+        ``current=None`` and disables the peer. Takes the next read
+        generation like a refresh."""
+        self._modern_read_generation += 1
+        generation = self._modern_read_generation
+        return await self._deliver_modern_config(
+            effective_modern_peer(configs), generation
+        )
 
     @staticmethod
     def _apply_credential_observation(info: ServerHealthInfo, observation: Any) -> None:

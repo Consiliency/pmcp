@@ -1872,13 +1872,19 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 **Important**: Don't add `pmcp` itself to this file. PMCP is configured
 in your MCP client config, not in the downstream server list.
 
-#### Modern downstream peer (operator opt-in, configuration only)
+#### Modern downstream peer (operator opt-in, stdio gateway only)
 
-PMCP is preparing an adapter for one downstream streamable HTTP server at the
+PMCP has an adapter for one downstream streamable HTTP server at the
 `2026-07-28` protocol revision ([adapter contract](specs/mcp-downstream-adapter.md)).
-This release accepts and validates the operator's definition. It does not
-yet send any modern request. Default configuration selects no modern peer,
-declares nothing new and writes no state.
+It is not yet qualified against a real peer or host. Default configuration
+selects no modern peer, declares nothing new and writes no state.
+
+In this release the adapter is used only when the gateway itself runs over
+stdio (one local owner). A gateway serving HTTP never contacts the modern
+peer and publishes no catalog for it, so `gateway.invoke` of its tools
+answers "Tool not found"; the opted-in entry is reachable by no route there,
+not even the legacy one, until a later release partitions adapter
+descriptors and catalogs per verified caller.
 
 To select the peer, add a `modern` block to one `type: "http"` (or
 `"streamable-http"`) entry in your own config: a user-scope `.mcp.json` or
@@ -1930,6 +1936,43 @@ the `-c`/`PMCP_CONFIG` file.
   `pmcp config status` (with the same `-c` file as the gateway) shows the
   effective definition (`modern_peer`) or the fixed refusal reasons
   (`modern_peer_refused`).
+- `credential_ref` may not name `PMCP_AUTH_TOKEN`, the gateway's own inbound
+  credential. The named variable is read only from the gateway's own
+  environment and your user store, never from a project's `.env` files; if it
+  is unset or empty the definition is not applied (the peer is never called
+  without its credential). The value is redacted from what callers see.
+- A definition that is not applied (refused credential, failed discovery or
+  listing, an over-limit catalog) also disables the previous peer, and
+  `gateway.refresh` reports a fixed "not applied" error; the next accepted
+  refresh tries again, even with an unchanged config.
+
+When the definition takes effect (at startup or on an accepted refresh) the
+gateway sends one `server/discover` with the full per-request metadata
+(`2026-07-28`, `pmcp` and its installed version, no client capabilities),
+then the listings of the allowed routes, and publishes the peer's tools,
+resources and prompts as `peer::name` entries, all at once. A failed or
+invalid discovery or listing publishes nothing; there is no fallback to
+`initialize` and no retry. Startup and each `gateway.refresh` wait for this
+at most 30 seconds in all; on failure the gateway starts (or the refresh
+returns) without the peer. While the peer is down, every accepted refresh
+returns `ok: false` with the fixed "not applied" error and contacts the peer
+again. That entry never takes
+the legacy route while it is opted in, also when its definition could not
+be applied.
+
+Every modern request uses a fresh HTTP client: no redirects (a 3xx is
+refused), no cookies, no MCP session, no resume and no retry, no proxy or
+`.netrc` from the environment, and no compressed responses. An `http`
+origin named `localhost` must connect to a loopback address. Responses are
+bounded (1 MiB per JSON body or SSE event, 4 MiB per response, depth 64,
+65,536 JSON nodes, 32 requests in flight), tool input schemas are checked
+offline (2020-12 or draft-07, same-document references only, at most
+256 KiB), and catalogs are bounded (256 entries, 32 pages, 4 MiB). A result
+must be `resultType: "complete"`; anything else is refused before success.
+Refusals read `Adapter request refused (<reason>)` with a fixed reason and
+carry no peer text. Tools whose schemas declare `x-mcp-header` mirrors are not
+yet admitted. Disabling the peer withdraws its entries, cancels its pending
+calls and refuses new ones without replaying anything.
 
 #### Tenant Code-Mode Server Registration
 
