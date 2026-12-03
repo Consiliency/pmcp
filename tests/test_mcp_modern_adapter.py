@@ -878,6 +878,7 @@ async def _legacy_opt_in_build_fails(gw: Gateway, peer: Peer, **_: Any) -> None:
         name="peer", status=ServerStatusEnum.ONLINE, tool_count=1
     )
     gw.manager._clients["peer"] = legacy
+    gw.manager._servers["peer"] = legacy.status  # ONLINE: a live keep candidate
     gw.manager._index_tools(
         "peer", [{"name": "legacy_tool", "inputSchema": {"type": "object"}}]
     )
