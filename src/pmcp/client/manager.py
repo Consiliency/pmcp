@@ -2159,6 +2159,8 @@ class ClientManager:
         tasks_by_name: dict[str, asyncio.Task[None]] = {}
         tasks: list[asyncio.Task[None]] = []
         for config in configs:
+            # Eager startup takes ownership even when its handshake fails.
+            self._lazy_configs.pop(config.name, None)
             task = tasks_by_name.get(config.name)
             if task is None:
                 task = self._track_background_task(
@@ -2674,6 +2676,9 @@ class ClientManager:
             # The config still published for the name: the caller's, or the
             # replacement it was re-resolved for (#499 r1 G1).
             current = ready[0]
+            # A restart's teardown may have registered the superseded config.
+            # Do not leave it available for a later lazy start on failure.
+            self._lazy_configs.pop(current.name, None)
             try:
                 await self._connect_singleflight(
                     current, retry=retry, secrets=_with_overlay(secrets, current.name)

@@ -2230,6 +2230,7 @@ Other environment variables:
 | --- | --- |
 | `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
+| `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
 | `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
 | `PMCP_REGISTRY_ALLOW_PRIVATE`, `PMCP_REGISTRY_PRIVATE_ENDPOINT` | [Private registry](#private-registry-debugging-opt-in). |

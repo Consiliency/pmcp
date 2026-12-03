@@ -2244,10 +2244,14 @@ def env_key_is_operator_supplied(key: str) -> bool:
     return key not in _DOTENV_SOURCED_KEYS and key not in _PMCP_INTRODUCED_KEYS
 
 
+_STRICT_TOOL_HINTS_WARNED = False
+
+
 def strict_tool_hints_enabled() -> bool:
     """Operator-only discovery filtering, off unless explicitly exported as 1."""
     import logging
 
+    global _STRICT_TOOL_HINTS_WARNED
     value = os.environ.get("PMCP_STRICT_TOOL_HINTS")
     if value is None:
         return False
@@ -2256,9 +2260,11 @@ def strict_tool_hints_enabled() -> bool:
     if not env_key_is_operator_supplied("PMCP_STRICT_TOOL_HINTS") or env_origin(
         "PMCP_STRICT_TOOL_HINTS"
     ) not in (None, "external"):
-        logging.getLogger(__name__).warning(
-            "Ignoring PMCP_STRICT_TOOL_HINTS from a nonoperator source"
-        )
+        if not _STRICT_TOOL_HINTS_WARNED:
+            logging.getLogger(__name__).warning(
+                "Ignoring PMCP_STRICT_TOOL_HINTS from a nonoperator source"
+            )
+            _STRICT_TOOL_HINTS_WARNED = True
         return False
     if value not in ("0", "1"):
         raise ValueError("PMCP_STRICT_TOOL_HINTS must be 0 or 1")

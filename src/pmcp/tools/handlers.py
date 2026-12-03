@@ -1360,8 +1360,8 @@ class GatewayTools:
         """Derive discovery metadata from raw inference and the serving definition.
 
         Never infer authority from tool/cache fields or a same-name disk entry.
-        The manager retains the effective connected or lazy definition. Refresh
-        replaces it when trust changes, even if command and transport do not.
+        A published replacement supersedes even a still-connected definition
+        or a lazy registration left by its teardown after a failed reconnect.
         """
         connected_configs = getattr(self._client_manager, "get_connected_configs", None)
         configs = connected_configs() if callable(connected_configs) else {}
@@ -1371,6 +1371,9 @@ class GatewayTools:
             # A client adapter without the config lookup cannot grant trust.
             if callable(lazy_configs):
                 config = lazy_configs().get(tool.server_name)
+        published_configs = getattr(self._client_manager, "published_configs", None)
+        if callable(published_configs):
+            config = published_configs().get(tool.server_name, config)
         trusted = bool(
             config is not None
             and config.source in ("user", "custom")
@@ -1387,6 +1390,24 @@ class GatewayTools:
                 if trusted
                 else ("server" if tool.risk_hint_source == "server" else "heuristic"),
             }
+        )
+
+    def _provision_card(self, tool: ToolInfo) -> CapabilityCard:
+        """Apply the same effective hint and provenance as catalog discovery."""
+        from pmcp.env_store import strict_tool_hints_enabled
+
+        tool = self._discovery_hint(tool, strict=strict_tool_hints_enabled())
+        return CapabilityCard(
+            tool_id=tool.tool_id,
+            server=tool.server_name,
+            tool_name=tool.tool_name,
+            short_description=tool.short_description,
+            tags=tool.tags,
+            availability="online",
+            risk_hint=tool.risk_hint.value,
+            risk_hint_source=tool.risk_hint_source,
+            risk_hint_trusted=tool.risk_hint_trusted,
+            risk_hint_basis=tool.risk_hint_basis,
         )
 
     def _get_cached_tools_for_offline_servers(self) -> list[ToolInfo]:
@@ -2555,12 +2576,12 @@ class GatewayTools:
                 config.name for config in configs
             }
             self._client_manager.register_lazy_configs(resolution.lazy_configs)
-            # Reconcile the lazy set to the resolved keep-set: drop on-demand
-            # entries for servers that are now removed / policy-denied /
-            # missing-auth (and undo disconnect_server's re-registration of the
-            # ones we just tore down) so they can no longer be lazily started via
-            # ensure_connected().
-            self._client_manager.prune_lazy_configs(set(keep_by_name))
+            # Only the newly resolved lazy definitions remain startable on
+            # demand. In particular, teardown may have re-registered an old
+            # definition of a now-eager server whose reconnect could fail.
+            self._client_manager.prune_lazy_configs(
+                {config.name for config in resolution.lazy_configs}
+            )
 
             errors: list[str] = list(disconnect_errors)
             if to_connect:
@@ -4972,18 +4993,7 @@ class GatewayTools:
                 server=server_name,
                 status="already_running",
                 message=f"Server '{server_name}' is already running with {len(tools)} tools.",
-                new_tools=[
-                    CapabilityCard(
-                        tool_id=t.tool_id,
-                        server=t.server_name,
-                        tool_name=t.tool_name,
-                        short_description=t.short_description,
-                        tags=t.tags,
-                        availability="online",
-                        risk_hint=t.risk_hint.value,
-                    )
-                    for t in tools[:10]
-                ],
+                new_tools=[self._provision_card(t) for t in tools[:10]],
                 feedback_hint=None,
             )
 
@@ -5083,18 +5093,7 @@ class GatewayTools:
                     server=server_name,
                     status="complete",
                     message=f"Server '{server_name}' started from .mcp.json configuration with {len(tools)} tools.",
-                    new_tools=[
-                        CapabilityCard(
-                            tool_id=t.tool_id,
-                            server=t.server_name,
-                            tool_name=t.tool_name,
-                            short_description=t.short_description,
-                            tags=t.tags,
-                            availability="online",
-                            risk_hint=t.risk_hint.value,
-                        )
-                        for t in tools[:10]
-                    ],
+                    new_tools=[self._provision_card(t) for t in tools[:10]],
                     feedback_hint=None,
                 )
 
@@ -5285,18 +5284,7 @@ class GatewayTools:
                     server=server_name,
                     status="complete",
                     message=f"Remote server '{server_name}' connected with {len(tools)} tools.",
-                    new_tools=[
-                        CapabilityCard(
-                            tool_id=t.tool_id,
-                            server=t.server_name,
-                            tool_name=t.tool_name,
-                            short_description=t.short_description,
-                            tags=t.tags,
-                            availability="online",
-                            risk_hint=t.risk_hint.value,
-                        )
-                        for t in tools[:10]
-                    ],
+                    new_tools=[self._provision_card(t) for t in tools[:10]],
                     feedback_hint=None,
                 )
 
@@ -7041,18 +7029,7 @@ class GatewayTools:
                 message=f"Server '{job_server_name}' installed and connected with {len(tools)} tools.",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
-                new_tools=[
-                    CapabilityCard(
-                        tool_id=t.tool_id,
-                        server=t.server_name,
-                        tool_name=t.tool_name,
-                        short_description=t.short_description,
-                        tags=t.tags,
-                        availability="online",
-                        risk_hint=t.risk_hint.value,
-                    )
-                    for t in tools[:10]
-                ]
+                new_tools=[self._provision_card(t) for t in tools[:10]]
                 if tools
                 else None,
             )
@@ -7146,20 +7123,7 @@ class GatewayTools:
             message=message,
             output_tail=job_output_lines[-5:],
             elapsed_seconds=elapsed,
-            new_tools=[
-                CapabilityCard(
-                    tool_id=t.tool_id,
-                    server=t.server_name,
-                    tool_name=t.tool_name,
-                    short_description=t.short_description,
-                    tags=t.tags,
-                    availability="online",
-                    risk_hint=t.risk_hint.value,
-                )
-                for t in tools[:10]
-            ]
-            if tools
-            else None,
+            new_tools=[self._provision_card(t) for t in tools[:10]] if tools else None,
             error=refresh_error,
         )
 
@@ -7185,20 +7149,7 @@ class GatewayTools:
             message=f"Server '{job_server_name}' installed and connected with {len(tools)} tools.",
             output_tail=job_output_lines[-5:],
             elapsed_seconds=elapsed,
-            new_tools=[
-                CapabilityCard(
-                    tool_id=t.tool_id,
-                    server=t.server_name,
-                    tool_name=t.tool_name,
-                    short_description=t.short_description,
-                    tags=t.tags,
-                    availability="online",
-                    risk_hint=t.risk_hint.value,
-                )
-                for t in tools[:10]
-            ]
-            if tools
-            else None,
+            new_tools=[self._provision_card(t) for t in tools[:10]] if tools else None,
         )
 
     async def sync_environment(
