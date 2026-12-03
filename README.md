@@ -2430,6 +2430,7 @@ pmcp setup --client opencode --mode http --write
 pmcp doctor
 pmcp doctor --project /path/to/project
 pmcp doctor --timeout 10        # HTTP health probe timeout (default 3s)
+pmcp doctor --probe github     # Isolated protocol report for one eligible server
 
 # Manage project/user secrets
 pmcp secrets set API_TOKEN --scope user   # prompts for the value
@@ -2509,6 +2510,47 @@ pmcp doctor
 ```
 
 If any checks fail, follow the command in the output and rerun `pmcp doctor`.
+
+To observe one downstream server's protocol support, run:
+
+```bash
+pmcp doctor --probe github
+pmcp --project /path/to/project --config /path/to/servers.json --policy /path/to/policy.yaml doctor --probe github --timeout 10
+```
+
+`--probe SERVER` selects an alias from the same configuration, project trust and
+server policy checks as `status --probe`. `--project`, `--config` and `--policy`
+can appear before or after either subcommand. Unknown, denied, self-referential
+and untrusted targets produce `reason: unavailable` without a downstream
+connection. Missing or unavailable credentials produce
+`reason: credential_unavailable`. Only the selected eligible target's remote
+headers or local secret references are resolved, and resolution failure prevents
+the probe. Local references follow the existing source/opt-in rules.
+
+The command prints one JSON report with exactly these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `server` | Selected alias |
+| `transport` | `streamable-http`, `sse`, `stdio`, or `unknown` when eligibility prevented selection |
+| `modern_versions`, `legacy_versions` | Revisions observed on successful wire exchanges; empty if unobserved |
+| `modern_status`, `legacy_status` | `observed` or `unknown` |
+| `reason` | `none`, `unavailable`, `credential_unavailable`, `timeout`, `cancelled`, `malformed`, or `unsupported` |
+
+Discovery and legacy initialization use separate disposable connections within
+one `--timeout` budget (default 3 seconds; finite and nonnegative), including any
+local credential resolution. Cleanup may finish after the deadline. Successful
+observations survive a later failed attempt; `reason` records the first failure
+in attempt order. Both exchanges must succeed to report both eras. The report
+contains no URLs, headers, credential values or peer messages. A refusal or
+inconclusive report is still a completed diagnostic (exit 0); inspect the fields
+rather than treating the exit code as proof of protocol support.
+
+Probe mode performs only this diagnostic, does not alter running gateway
+connections or caches, and cannot be combined with `--resolve`. Plain
+`pmcp doctor` retains the health checks above and does not probe downstream
+servers. External cancellation stops the probe and cleans up its connections;
+it does not print a completed report.
 
 ### Singleton Lock
 

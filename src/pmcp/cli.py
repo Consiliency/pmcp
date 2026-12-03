@@ -16,7 +16,7 @@ import subprocess  # noqa: F401 -- tests patch `cli.subprocess`
 import sys
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import find_dotenv
@@ -69,8 +69,11 @@ from pmcp.manifest.loader import load_manifest
 from pmcp.parsing import load_json, load_json_file
 from pmcp.child_output import run_captured, run_echoed
 from pmcp.provision_gate import operator_safe
-from pmcp.types import StartupPolicyOperation
+from pmcp.types import ResolvedServerConfig, StartupPolicyOperation
 
+
+if TYPE_CHECKING:
+    from pmcp.policy.policy import PolicyManager
 
 from logging.handlers import RotatingFileHandler
 
@@ -488,11 +491,13 @@ Environment overrides:
         "-c",
         "--config",
         type=Path,
+        default=argparse.SUPPRESS,
         help="Custom MCP config file path",
     )
     status_parser.add_argument(
         "--policy",
         type=Path,
+        default=argparse.SUPPRESS,
         help="Policy file path (YAML or JSON)",
     )
     status_parser.add_argument(
@@ -686,12 +691,31 @@ Environment overrides:
         help="Project root directory (defaults to auto-discovery)",
     )
     doctor_parser.add_argument(
+        "-c",
+        "--config",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Custom MCP config file path",
+    )
+    doctor_parser.add_argument(
+        "--policy",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Policy file path (YAML or JSON)",
+    )
+    doctor_parser.add_argument(
         "--timeout",
         type=float,
         default=3.0,
-        help="HTTP health probe timeout in seconds (default: 3.0)",
+        help="Health or single-server probe timeout in seconds (default: 3.0)",
     )
-    doctor_parser.add_argument(
+    doctor_mode = doctor_parser.add_mutually_exclusive_group()
+    doctor_mode.add_argument(
+        "--probe",
+        metavar="SERVER",
+        help="Report observed protocol revisions from one eligible server as JSON",
+    )
+    doctor_mode.add_argument(
         "--resolve",
         action="store_true",
         help=(
@@ -1409,6 +1433,72 @@ async def _query_running_gateway_status(
         await probe_manager.disconnect_all()
 
 
+def _load_status_configs(
+    args: argparse.Namespace, policy_manager: PolicyManager
+) -> list[ResolvedServerConfig]:
+    """Shared status/doctor discovery, project consent and server policy gate."""
+    from pmcp.config.loader import load_configs
+    from pmcp.identity import filter_self_references
+
+    project_root = args.project if hasattr(args, "project") else None
+    config_path = args.config if hasattr(args, "config") else None
+    # Same residency binding as `run_server`: judge a `--project <checkout>`
+    # store against the served checkout, not the launch directory, so `status`
+    # and `serve` give the same verdict for a checkout-resident store. `status`
+    # is one-shot, so the binding is scoped to the load and cleared afterwards
+    # rather than left set for the process (unlike `serve`, which reloads
+    # configs for its whole lifetime).
+    trust_store.set_active_project_root(project_root)
+    try:
+        configs = load_configs(
+            project_root=project_root, custom_config_path=config_path
+        )
+    finally:
+        trust_store.set_active_project_root(None)
+
+    # Exclude self-referential gateway entries (e.g. pmcp/mcp-gateway)
+    # so `pmcp status` only reports downstream servers.
+    configs = filter_self_references(configs, suppress_warnings=True)
+
+    # Filter by policy
+    return [c for c in configs if policy_manager.is_server_allowed(c.name)]
+
+
+def _status_header_resolution(
+    configs: list[ResolvedServerConfig], project_root: Path | None
+) -> tuple[dict[str, ResolvedServerConfig], dict[str, list[str]], dict[str, str]]:
+    """Resolve remote auth once; retain status's distinct missing/unavailable states."""
+    from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
+    from pmcp.types import RemoteMcpServerConfig
+
+    env_lookup = build_remote_header_env_lookup(project_root)
+    resolved: dict[str, ResolvedServerConfig] = {}
+    missing: dict[str, list[str]] = {}
+    unavailable: dict[str, str] = {}
+    for config in configs:
+        if config.credential_unavailable is not None:
+            unavailable[config.name] = config.credential_unavailable
+            continue
+        if isinstance(config.config, RemoteMcpServerConfig):
+            resolution = resolve_remote_headers(config.config.headers, env_lookup)
+            if resolution.unavailable_env_vars:
+                first = sorted(resolution.unavailable_env_vars)[0]
+                unavailable[config.name] = resolution.unavailable_env_vars[first]
+                continue
+            if resolution.missing_env_vars:
+                missing[config.name] = resolution.missing_env_vars
+                continue
+            config = config.model_copy(
+                update={
+                    "config": config.config.model_copy(
+                        update={"headers": resolution.resolved_headers}
+                    )
+                }
+            )
+        resolved[config.name] = config
+    return resolved, missing, unavailable
+
+
 async def run_status(args: argparse.Namespace) -> None:
     """Display gateway and server status."""
     import json
@@ -1416,11 +1506,8 @@ async def run_status(args: argparse.Namespace) -> None:
     from datetime import datetime
 
     from pmcp.client.manager import ClientManager
-    from pmcp.config.loader import load_configs
-    from pmcp.identity import filter_self_references
     from pmcp.policy.policy import PolicyManager
-    from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
-    from pmcp.types import RemoteMcpServerConfig, ServerStatusEnum
+    from pmcp.types import ServerStatusEnum
 
     setup_logging(args.log_level)
     logger = logging.getLogger(__name__)
@@ -1565,49 +1652,10 @@ async def run_status(args: argparse.Namespace) -> None:
 
         return
 
-    # Load configs
-    project_root = args.project if hasattr(args, "project") else None
-    config_path = args.config if hasattr(args, "config") else None
-    # Same residency binding as `run_server`: judge a `--project <checkout>`
-    # store against the served checkout, not the launch directory, so `status`
-    # and `serve` give the same verdict for a checkout-resident store. `status`
-    # is one-shot, so the binding is scoped to the load and cleared afterwards
-    # rather than left set for the process (unlike `serve`, which reloads
-    # configs for its whole lifetime).
-    trust_store.set_active_project_root(project_root)
-    try:
-        configs = load_configs(
-            project_root=project_root, custom_config_path=config_path
-        )
-    finally:
-        trust_store.set_active_project_root(None)
-
-    # Exclude self-referential gateway entries (e.g. pmcp/mcp-gateway)
-    # so `pmcp status` only reports downstream servers.
-    configs = filter_self_references(configs, suppress_warnings=True)
-
-    # Filter by policy
-    allowed_configs = [c for c in configs if policy_manager.is_server_allowed(c.name)]
-    env_lookup = build_remote_header_env_lookup(project_root)
-    missing_env_vars_by_server: dict[str, list[str]] = {}
-    # A typed credential failure (an unreadable user store) is reported as
-    # credential_unavailable with its reason, and the entry is never probed:
-    # connecting it would spawn it without its credential
-    # (Consiliency/pmcp#487, #489 round 1 CLAUDE-C1).
-    unavailable_reason_by_server: dict[str, str] = {}
-    for config in allowed_configs:
-        if config.credential_unavailable is not None:
-            unavailable_reason_by_server[config.name] = config.credential_unavailable
-            continue
-        if isinstance(config.config, RemoteMcpServerConfig):
-            resolution = resolve_remote_headers(config.config.headers, env_lookup)
-            if resolution.unavailable_env_vars:
-                first = sorted(resolution.unavailable_env_vars)[0]
-                unavailable_reason_by_server[config.name] = (
-                    resolution.unavailable_env_vars[first]
-                )
-            elif resolution.missing_env_vars:
-                missing_env_vars_by_server[config.name] = resolution.missing_env_vars
+    allowed_configs = _load_status_configs(args, policy_manager)
+    _, missing_env_vars_by_server, unavailable_reason_by_server = (
+        _status_header_resolution(allowed_configs, getattr(args, "project", None))
+    )
 
     def _auth_state(name: str) -> str:
         if name in unavailable_reason_by_server:
@@ -2343,6 +2391,41 @@ async def _probe_http_health(timeout_s: float) -> tuple[bool, str, int | None]:
 async def run_doctor(args: argparse.Namespace) -> None:
     """Diagnose local PMCP conflict conditions and suggest fixes."""
     setup_logging(args.log_level)
+
+    if getattr(args, "probe", None) is not None:
+        import math
+        from dataclasses import asdict
+
+        from pmcp.cli_commands.doctor import probe_eligible_target
+        from pmcp.client.probe import ProbeReport, Reason
+        from pmcp.policy.policy import PolicyManager
+
+        if not math.isfinite(args.timeout) or args.timeout < 0:
+            raise SystemExit("probe timeout must be finite and nonnegative")
+        project_root = getattr(args, "project", None)
+        policy_manager = PolicyManager(
+            getattr(args, "policy", None), project_root=project_root
+        )
+        configs = _load_status_configs(args, policy_manager)
+        selected = [config for config in configs if config.name == args.probe]
+        resolved, missing, unavailable = _status_header_resolution(
+            selected, project_root
+        )
+        config = resolved.get(args.probe)
+        if config is None:
+            # Do not expose a denied/untrusted definition's transport or values.
+            reason: Reason = (
+                "credential_unavailable"
+                if args.probe in missing or args.probe in unavailable
+                else "unavailable"
+            )
+            report = ProbeReport(args.probe, "unknown", reason=reason)
+        else:
+            report = await probe_eligible_target(
+                config, timeout=args.timeout, project_root=project_root
+            )
+        print(json.dumps(asdict(report), indent=2))
+        return
 
     checks: list[tuple[str, str, str]] = []
 
