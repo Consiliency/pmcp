@@ -77,6 +77,7 @@ def _gateway(tmp_path, monkeypatch, *, cached=False, config=None, annotations=No
 
     manager = ClientManager()
     if config:
+        manager.publish_config(config)
         if cached:
             manager.register_lazy_configs([config])
             # Describe's lazy connection attempt is a fake, never a real server.
@@ -631,6 +632,118 @@ async def test_published_definition_overrides_stale_discovery_config(
     gateway, manager = _gateway(tmp_path, monkeypatch, config=old, cached=cached)
     manager.publish_config(_load_config(tmp_path, trusted=False))
     await _assert_cards(gateway, "medium", "heuristic" if cached else "server", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_unserved_published_definition_cannot_grant_trust(
+    tmp_path, monkeypatch, cached
+):
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
+    old = _load_config(tmp_path)
+    gateway, manager = _gateway(tmp_path, monkeypatch, config=old, cached=cached)
+    await _assert_cards(gateway, "low", "heuristic" if cached else "server", True)
+    replacement = old.model_copy(deep=True)
+    replacement.config.command = "different-fake-server"
+    manager.publish_config(replacement)
+    await _assert_cards(gateway, "medium", "heuristic" if cached else "server", False)
+
+
+def _connected_trust_gateway(tmp_path, config):
+    """A real manager with an already-completed fake transport handshake."""
+    from pmcp.client.manager import ManagedClient
+    from pmcp.types import ServerStatus, ServerStatusEnum
+
+    manager = ClientManager()
+    manager.publish_config(config)
+    managed = ManagedClient(config=config)
+    managed.status = ServerStatus(
+        name="sample", status=ServerStatusEnum.ONLINE, tool_count=1
+    )
+    manager._clients["sample"] = managed
+    manager._servers["sample"] = managed.status
+    manager._index_tools(
+        "sample",
+        [{"name": "read", "inputSchema": {}, "annotations": {"readOnlyHint": True}}],
+    )
+    gateway = GatewayTools(
+        manager,
+        PolicyManager(project_root=tmp_path),
+        project_root=tmp_path,
+        descriptions_cache=_cache(_cached_tool()),
+    )
+    return gateway, manager
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action", ["delete_refresh", "missing_auth", "manager_refresh"]
+)
+async def test_withdrawn_definition_revokes_cached_trust(tmp_path, monkeypatch, action):
+    from pmcp.config.loader import load_configs
+    from tests.test_tools import patch_refresh_config_sources
+
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
+    monkeypatch.delenv("SAMPLE_REMOTE_TOKEN", raising=False)
+    old = _load_config(tmp_path, remote=True)
+    old.config.headers = {"Authorization": "Bearer ${SAMPLE_REMOTE_TOKEN}"}
+    gateway, manager = _connected_trust_gateway(tmp_path, old)
+    monkeypatch.setattr(gateway, "_load_provisioned_registry", lambda: {})
+    await _assert_cards(gateway, "low", "server", True)
+
+    if action == "delete_refresh":
+        (tmp_path / "operator.json").unlink()
+        configs = load_configs(
+            project_root=tmp_path, user_config_paths=[tmp_path / "operator.json"]
+        )
+        assert not configs
+        patch_refresh_config_sources(monkeypatch, configs)
+        assert (await gateway.refresh({})).ok
+    elif action == "missing_auth":
+        patch_refresh_config_sources(monkeypatch, [old])
+        result = await gateway.restart_server({"server_name": "sample"})
+        assert not result.ok
+        assert result.auth_state == "missing_auth"
+        assert result.missing_env_vars == ["SAMPLE_REMOTE_TOKEN"]
+        assert "running instance was stopped" in result.message
+    else:
+        assert await manager.refresh([]) == []
+
+    assert not manager.get_connected_configs()
+    assert not manager.lazy_configs()
+    # Header-name history remains sticky even though it grants no hint authority.
+    assert gateway.remote_header_names() == ["SAMPLE_REMOTE_TOKEN"]
+    await _assert_cards(gateway, "medium", "heuristic", False)
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "0")
+    await _assert_cards(gateway, "low", "heuristic", False)
+
+
+@pytest.mark.asyncio
+async def test_lazy_replacement_revokes_trust_after_failed_disconnect(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+    from tests.test_tools import patch_refresh_config_sources
+
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
+    old = _load_config(tmp_path)
+    gateway, manager = _connected_trust_gateway(tmp_path, old)
+    await _assert_cards(gateway, "low", "server", True)
+    replacement = _load_config(tmp_path, trusted=False)
+    patch_refresh_config_sources(monkeypatch, [replacement])
+    monkeypatch.setattr(gateway, "_load_provisioned_registry", lambda: {})
+    disconnect = AsyncMock(return_value=(False, 0, "forced disconnect failure"))
+    monkeypatch.setattr(manager, "disconnect_server", disconnect)
+
+    result = await gateway.refresh({})
+    assert not result.ok
+    assert any("forced disconnect failure" in error for error in result.errors)
+    disconnect.assert_awaited_once_with("sample", force=True)
+    assert manager.is_server_online("sample")
+    assert manager.get_connected_configs()["sample"] == old
+    assert not manager.lazy_configs()
+    assert manager.published_configs()["sample"] == replacement
+    await _assert_cards(gateway, "medium", "server", False)
 
 
 @pytest.mark.asyncio

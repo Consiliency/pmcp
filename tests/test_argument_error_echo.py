@@ -2156,23 +2156,6 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("disconnect_server", "_lifecycle_output.cancelled_task_count"): _DERIVED,
     ("restart_server", "LifecycleServerOutput.server"): _LOOKUP,
     ("restart_server", "_lifecycle_output.server"): _LOOKUP,
-    # The cached-describe lookup selects a registry/cache ToolInfo by the
-    # accepted tool_id. The AST sweep tracks that selection as input-derived;
-    # metadata comes from the selected record, never a rejected argument.
-    ("describe", "InvokeTemplate.tool_id"): _ACCEPTED,
-    ("describe", "SchemaCard.server"): _CATALOG,
-    ("describe", "SchemaCard.tool_name"): _CATALOG,
-    ("describe", "SchemaCard.title"): _CATALOG,
-    ("describe", "SchemaCard.description"): _CATALOG,
-    ("describe", "SchemaCard.icons"): _CATALOG,
-    ("describe", "SchemaCard.output_schema"): _CATALOG,
-    ("describe", "SchemaCard.annotations"): _CATALOG,
-    ("describe", "SchemaCard.execution"): _CATALOG,
-    ("describe", "SchemaCard.schema_dialect"): _CATALOG,
-    ("describe", "SchemaCard.risk_hint"): _DERIVED,
-    ("describe", "SchemaCard.risk_hint_source"): _CATALOG,
-    ("describe", "SchemaCard.risk_hint_trusted"): _DERIVED,
-    ("describe", "SchemaCard.risk_hint_basis"): _DERIVED,
     ("invoke", "InvokeOutput.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.error"): _LOOKUP,

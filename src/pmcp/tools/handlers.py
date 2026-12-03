@@ -1360,8 +1360,9 @@ class GatewayTools:
         """Derive discovery metadata from raw inference and the serving definition.
 
         Never infer authority from tool/cache fields or a same-name disk entry.
-        A published replacement supersedes even a still-connected definition
-        or a lazy registration left by its teardown after a failed reconnect.
+        Only a connected or lazily registered definition can grant trust,
+        and a published replacement supersedes it. Publication alone is
+        historical state, not evidence that a definition is still served.
         """
         connected_configs = getattr(self._client_manager, "get_connected_configs", None)
         configs = connected_configs() if callable(connected_configs) else {}
@@ -1373,7 +1374,8 @@ class GatewayTools:
                 config = lazy_configs().get(tool.server_name)
         published_configs = getattr(self._client_manager, "published_configs", None)
         if callable(published_configs):
-            config = published_configs().get(tool.server_name, config)
+            if published_configs().get(tool.server_name) != config:
+                config = None
         trusted = bool(
             config is not None
             and config.source in ("user", "custom")
@@ -1465,6 +1467,17 @@ class GatewayTools:
                 )
 
         return cached_tools
+
+    def _get_cached_tool(self, tool_id: str) -> ToolInfo | None:
+        """Look up one offline summary using the catalog's visibility rules."""
+        return next(
+            (
+                tool
+                for tool in self._get_cached_tools_for_offline_servers()
+                if tool.tool_id == tool_id
+            ),
+            None,
+        )
 
     def _manifest_candidates_for_query(
         self,
@@ -1754,14 +1767,7 @@ class GatewayTools:
 
             if not tool_info:
                 cached_description = True
-                tool_info = next(
-                    (
-                        t
-                        for t in self._get_cached_tools_for_offline_servers()
-                        if t.tool_id == parsed.tool_id
-                    ),
-                    None,
-                )
+                tool_info = self._get_cached_tool(parsed.tool_id)
             if not tool_info:
                 raise GatewayException(
                     ErrorCode.E301_TOOL_NOT_FOUND,

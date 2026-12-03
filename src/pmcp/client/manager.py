@@ -2376,6 +2376,10 @@ class ClientManager:
         """
         for config in configs:
             name = config.name
+            # Publish the resolved definition even if a failed disconnect
+            # left the previous client running. That client's hint authority
+            # must not survive a replacement that is now meant to be lazy.
+            self.publish_config(config)
             if name in self._clients:
                 logger.debug(
                     f"Server {name} already connected, skipping lazy registration"
@@ -2383,8 +2387,6 @@ class ClientManager:
                 continue
 
             self._lazy_configs[name] = config
-            # Its config is now THE one for the name (plan 3.5, #499 r1 G1).
-            self.publish_config(config)
             # Create LAZY status entry so server appears in status listings
             self._servers[name] = ServerStatus(
                 name=name,
