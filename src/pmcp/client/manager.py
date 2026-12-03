@@ -6525,6 +6525,24 @@ class ClientManager:
         """``schema_unsupported`` for a modern tool excluded at ingestion."""
         return "schema_unsupported" if tool_id in self._modern_excluded else None
 
+    def is_modern_tool(self, tool_id: str) -> bool:
+        """Does ``tool_id`` name a tool of the entry the effective modern
+        definition occupies (installed or not)?"""
+        server, separator, _name = tool_id.partition("::")
+        return bool(separator) and server == self._modern_entry
+
+    def modern_route_refusal(self, tool_id: str) -> str | None:
+        """The adapter refusal a call to ``tool_id`` gets before any lookup:
+        ``unqualified_route`` for the opted-in entry under an upstream
+        binding this slice does not qualify (HTTP-serving gateways),
+        ``schema_unsupported`` for a tool excluded at ingestion; else
+        ``None`` (legacy tools are never refused here)."""
+        if not self.is_modern_tool(tool_id):
+            return None
+        if self._modern_binding != "local_stdio":
+            return "unqualified_route"
+        return self.modern_excluded_refusal(tool_id)
+
     def _modern_adapter_for(self, server_name: str) -> ModernAdapter | None:
         adapter = self._modern
         if adapter is not None and adapter.config.server_name == server_name:

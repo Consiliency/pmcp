@@ -1882,7 +1882,8 @@ selects no modern peer, declares nothing new and writes no state.
 In this release the adapter is used only when the gateway itself runs over
 stdio (one local owner). A gateway serving HTTP never contacts the modern
 peer and publishes no catalog for it, so `gateway.invoke` of its tools
-answers "Tool not found"; the opted-in entry is reachable by no route there,
+answers `-31004` with `data.reason` `unqualified_route`; the opted-in entry
+is reachable by no route there,
 not even the legacy one, until a later release partitions adapter
 descriptors and catalogs per verified caller.
 
@@ -1969,8 +1970,15 @@ bounded (1 MiB per JSON body or SSE event, 4 MiB per response, depth 64,
 offline (2020-12 or draft-07, same-document references only, at most
 256 KiB), and catalogs are bounded (256 entries, 32 pages, 4 MiB). A result
 must be `resultType: "complete"`; anything else is refused before success.
-Refusals read `Adapter request refused (<reason>)` with a fixed reason and
-carry no peer text. Tools whose schemas declare `x-mcp-header` mirrors are not
+A refusal answers `gateway.invoke` with the JSON-RPC error `-31004`, the
+fixed message `Adapter request refused` and only `data.reason` (one of
+`unqualified_route`, `access_denied`, `unavailable`, `schema_unsupported`,
+`budget_exceeded`, `header_mismatch`, `redirect_refused`, `malformed_peer`,
+`unsupported_result`, `request_timeout`, `request_cancelled`,
+`outcome_uncertain`); a valid downstream JSON-RPC error answers with its own
+code and the fixed message `Downstream request failed`. Neither carries peer
+text. A modern-peer tool the policy denies or hides answers `access_denied`
+before any lookup. Tools whose schemas declare `x-mcp-header` mirrors are not
 yet admitted. Disabling the peer withdraws its entries, cancels its pending
 calls and refuses new ones without replaying anything.
 

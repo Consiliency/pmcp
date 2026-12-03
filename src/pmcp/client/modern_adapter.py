@@ -46,7 +46,9 @@ from pmcp.types import ModernPeerConfig
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ADAPTER_ERROR_CODE",
     "ADAPTER_MESSAGE",
+    "DOWNSTREAM_PEER_ERROR_MESSAGE",
     "ADAPTER_REASONS",
     "AdapterLimits",
     "AdapterRefused",
@@ -86,6 +88,9 @@ ADAPTER_REASONS: frozenset[str] = frozenset(
 
 #: JSON-RPC code of an adapter refusal on the upstream wire.
 ADAPTER_ERROR_CODE = -31004
+#: The fixed message of a valid downstream JSON-RPC error relayed upstream
+#: under its own code (the peer's message is never kept).
+DOWNSTREAM_PEER_ERROR_MESSAGE = "Downstream request failed"
 
 _META_VERSION = "io.modelcontextprotocol/protocolVersion"
 _META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"

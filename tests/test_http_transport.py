@@ -2666,6 +2666,10 @@ _REQUEST_CLASSIFIERS: dict[str, str] = {
     "_header_names": "known header names, else 'other'",
     "_origin_rejected": "a bool: the Origin check",
     "_host_rejected": "a bool: the Host check",
+    # v14 MODERN M1b: the pre-authentication modern size refusal's two
+    # decisions, each a bool from fixed comparisons.
+    "_modern_marker": "a bool: exactly one MCP-Protocol-Version equal to the marker",
+    "_declared_over_cap": "a bool: a decimal Content-Length over the body cap",
     "hmac.compare_digest": "a bool: the shared-secret check",
     "bool": "a bool",
     "len": "a count",

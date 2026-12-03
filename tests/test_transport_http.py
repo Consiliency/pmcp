@@ -467,10 +467,85 @@ class TestPayloadSizeLimit:
         # auth_token configured; no Authorization header sent
         client = _make_app(auth_token="secret")
         r = client.post("/mcp", content=b"x" * 20)
-        # Auth check runs first (after rate-limit, before size) — but size check is
-        # placed after auth in handle_mcp, so 401 takes priority.
-        # This test documents the ordering: 401 before 413.
-        assert r.status_code in (401, 413)
+        # Without the exact modern marker the ordinary order holds: 401 before
+        # 413 (v14 MODERN M1b pinned this; it used to allow either).
+        assert r.status_code == 401
+
+
+class TestModernRawIngress:
+    """v14 MODERN M1b: one raw ``MCP-Protocol-Version: 2026-07-28`` field
+    selects a value-free 413 before authentication for an over-cap declared
+    body. The marker selects only that refusal and grants nothing."""
+
+    @staticmethod
+    def _client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+        import pmcp.transport.http as http_mod
+
+        monkeypatch.setattr(http_mod, "_MAX_BODY_BYTES", 10)
+        return _make_app(auth_token="secret-token-7d2e")
+
+    @pytest.mark.parametrize(
+        ("headers", "size", "status"),
+        [
+            ([("MCP-Protocol-Version", "2026-07-28")], 11, 413),
+            ([("mcp-protocol-version", "2026-07-28")], 11, 413),
+            ([("MCP-PROTOCOL-VERSION", "2026-07-28")], 11, 413),
+            # At the cap the marker grants nothing: authentication first.
+            ([("MCP-Protocol-Version", "2026-07-28")], 10, 401),
+            # No marker, a duplicate, another value: the ordinary order.
+            ([], 11, 401),
+            (
+                [
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                ],
+                11,
+                401,
+            ),
+            ([("MCP-Protocol-Version", "2025-11-25")], 11, 401),
+            ([("MCP-Protocol-Version", "2026-07-29")], 11, 401),
+            ([("MCP-Protocol-Version", "2026-07-28,2026-07-28")], 11, 401),
+        ],
+        ids=[
+            "exact",
+            "lower_name",
+            "upper_name",
+            "at_cap",
+            "absent",
+            "duplicate",
+            "legacy_value",
+            "other_value",
+            "joined_value",
+        ],
+    )
+    def test_modern_raw_ingress_order(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        headers: list[tuple[str, str]],
+        size: int,
+        status: int,
+    ) -> None:
+        client = self._client(monkeypatch)
+        r = client.post("/mcp", content=b"x" * size, headers=headers)
+        assert r.status_code == status
+        assert "secret-token-7d2e" not in r.text
+        if status == 413:
+            assert r.text == "Payload Too Large"
+
+    def test_authenticated_over_cap_still_413(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = self._client(monkeypatch)
+        for headers in (
+            [("MCP-Protocol-Version", "2026-07-28")],
+            [],
+        ):
+            r = client.post(
+                "/mcp",
+                content=b"x" * 11,
+                headers=[("Authorization", "Bearer secret-token-7d2e"), *headers],
+            )
+            assert r.status_code == 413
 
 
 # ---------------------------------------------------------------------------

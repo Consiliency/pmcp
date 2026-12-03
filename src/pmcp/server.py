@@ -53,7 +53,15 @@ from pmcp.secret_registry import (
     redact_registered,
     redact_registered_in,
 )
+from mcp.shared.exceptions import MCPError
 from pmcp.client.manager import ClientManager
+from pmcp.client.modern_adapter import (
+    ADAPTER_ERROR_CODE,
+    ADAPTER_MESSAGE,
+    DOWNSTREAM_PEER_ERROR_MESSAGE,
+    AdapterRefused,
+    ModernPeerError,
+)
 from pmcp.config.guidance import GuidanceConfig, load_guidance_config
 from pmcp.config.loader import (
     startup_skip_message,
@@ -239,6 +247,12 @@ def _described_errors(handler: Any) -> Any:
         raise replacement
 
     return wrapper
+
+
+class _ModernWireError(MCPError):
+    """A modern-peer refusal or peer error answered as a JSON-RPC error by
+    gateway.invoke (v14 MODERN M1b). Built only from fixed text, a fixed
+    reason or the peer's integer code."""
 
 
 class GatewayServer:
@@ -599,7 +613,28 @@ class GatewayServer:
                 elif name == "gateway.describe":
                     result = await self._gateway_tools.describe(arguments)
                 elif name == "gateway.invoke":
-                    result = await self._gateway_tools.invoke(arguments)
+                    try:
+                        result = await self._gateway_tools.invoke(arguments)
+                    except AdapterRefused as refused:
+                        # The modern downstream adapter's closed refusal:
+                        # -31004, the fixed message and only data.reason.
+                        self._record_modern_failure(
+                            audited_name, audited_arguments, "AdapterRefused"
+                        )
+                        raise _ModernWireError(
+                            ADAPTER_ERROR_CODE,
+                            ADAPTER_MESSAGE,
+                            {"reason": refused.reason},
+                        ) from None
+                    except ModernPeerError as peer_error:
+                        # A valid downstream error keeps its code, under a
+                        # fixed message.
+                        self._record_modern_failure(
+                            audited_name, audited_arguments, "ModernPeerError"
+                        )
+                        raise _ModernWireError(
+                            peer_error.code, DOWNSTREAM_PEER_ERROR_MESSAGE
+                        ) from None
                 elif name == "gateway.refresh":
                     result = await self._gateway_tools.refresh(arguments)
                 elif name == "gateway.connect_server":
@@ -689,6 +724,10 @@ class GatewayServer:
                         ),
                     )
                 ]
+            except _ModernWireError:
+                # Built (and audited) in the gateway.invoke branch below:
+                # passes to the SDK as is.
+                raise
             except Exception as e:
                 # A `ValidationError`'s text renders the rejected value
                 # (pydantic's `input_value=...`, a validator's own message,
@@ -780,6 +819,23 @@ class GatewayServer:
 
         content = await call_tool(name, arguments)
         return CallToolResult(content=content)
+
+    def _record_modern_failure(
+        self,
+        gateway_tool: str | None,
+        arguments: Any,
+        error_type: str,
+    ) -> None:
+        """The scoped audit record of a modern refusal: its class only."""
+        try:
+            self._record_scoped_invocation(
+                gateway_tool=gateway_tool,
+                terminal_status="failure",
+                arguments=arguments,
+                result={"error_type": error_type},
+            )
+        except ScopedAdvisorAuditError:
+            logger.error("Scoped advisor audit channel failed")
 
     async def _handle_list_resources(
         self,

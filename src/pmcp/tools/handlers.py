@@ -50,7 +50,12 @@ from pmcp.client.result_guard import (
     ResultGuardObservation,
     sanitize_files_metadata,
 )
-from pmcp.client.modern_adapter import AdapterRefused
+from pmcp.client.modern_adapter import (
+    ADAPTER_MESSAGE,
+    DOWNSTREAM_PEER_ERROR_MESSAGE,
+    AdapterRefused,
+    ModernPeerError,
+)
 from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
@@ -1954,6 +1959,24 @@ class GatewayTools:
         # out-of-scope server cannot be started as a side effect of inspection.
         if not self._policy_manager.is_tool_allowed(parsed.tool_id):
             server_name = parsed.tool_id.split("::", 1)[0]
+            is_modern = getattr(self._client_manager, "is_modern_tool", None)
+            if callable(is_modern) and is_modern(parsed.tool_id) is True:
+                # A modern-peer tool the policy denies or hides: the adapter
+                # refusal, before any lookup, mirror or schema use.
+                refused = AdapterRefused("access_denied")
+                self._audit(
+                    method="gateway.invoke",
+                    action="invoke",
+                    outcome="refused",
+                    started_at=audit_started_at,
+                    server_name=server_name,
+                    tool_id=parsed.tool_id,
+                    auth_state="policy_denied",
+                    auth_event="policy_denied",
+                    error=f"{ADAPTER_MESSAGE} (access_denied)",
+                    trace_context=trace_context,
+                )
+                raise refused
             error = make_error(
                 ErrorCode.E402_TOOL_DENIED,
                 tool_id=parsed.tool_id,
@@ -1984,31 +2007,21 @@ class GatewayTools:
         # authorization and before any lookup or mirror use (v14 MODERN).
         # Only a real reason string refuses: a manager without the modern
         # adapter (or a stand-in for one) leaves the legacy path untouched.
-        excluded = getattr(self._client_manager, "modern_excluded_refusal", None)
-        if callable(excluded) and isinstance(excluded(parsed.tool_id), str):
-            refused = AdapterRefused("schema_unsupported")
-            error = make_error(
-                ErrorCode.E302_TOOL_EXECUTION_FAILED,
-                message=str(refused),
-                tool_id=parsed.tool_id,
-            )
+        route_refusal = getattr(self._client_manager, "modern_route_refusal", None)
+        reason = route_refusal(parsed.tool_id) if callable(route_refusal) else None
+        if isinstance(reason, str):
+            refused = AdapterRefused(reason)
             self._audit(
                 method="gateway.invoke",
                 action="invoke",
                 outcome="refused",
                 started_at=audit_started_at,
                 tool_id=parsed.tool_id,
-                error=error.message,
+                error=f"{ADAPTER_MESSAGE} ({reason})",
                 trace_context=trace_context,
             )
-            return InvokeOutput(
-                tool_id=parsed.tool_id,
-                ok=False,
-                truncated=False,
-                raw_size_estimate=0,
-                errors=[error.model_dump_json()],
-                feedback_hint=self._feedback_hint(),
-            )
+            # The upstream handler answers -31004 with data.reason.
+            raise refused
 
         # Check if tool exists in registry
         tool_info = self._client_manager.get_tool(parsed.tool_id)
@@ -2211,6 +2224,33 @@ class GatewayTools:
                 feedback_hint=None,
             )
 
+        except AdapterRefused as refused:
+            # A modern-peer refusal: audited here, answered by the upstream
+            # handler as -31004 with data.reason, never as tool output.
+            self._audit(
+                method="gateway.invoke",
+                action="invoke",
+                outcome="failure",
+                started_at=audit_started_at,
+                server_name=tool_info.server_name,
+                tool_id=parsed.tool_id,
+                error=f"{ADAPTER_MESSAGE} ({refused.reason})",
+                trace_context=trace_context,
+            )
+            raise
+        except ModernPeerError as peer_error:
+            # A valid downstream error: answered upstream with its own code.
+            self._audit(
+                method="gateway.invoke",
+                action="invoke",
+                outcome="failure",
+                started_at=audit_started_at,
+                server_name=tool_info.server_name,
+                tool_id=parsed.tool_id,
+                error=f"{DOWNSTREAM_PEER_ERROR_MESSAGE} ({peer_error.code})",
+                trace_context=trace_context,
+            )
+            raise
         except TimeoutError:
             self._record_feedback_event(
                 "invoke_failure",
