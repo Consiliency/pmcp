@@ -324,7 +324,7 @@ is unset):
 | `--authorization-server-issuer` (repeatable) | `PMCP_AUTHORIZATION_SERVER_ISSUERS` (JSON array of strings) | Issuer identities advertised in `authorization_servers` (default unset: the `--oauth-issuer` in resource-server mode, nothing otherwise). |
 | `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Browser Origins permitted on `/mcp`; also enables Host-header validation. |
 
-**Authorization discovery (resource-server mode).** Normal resource-server startup publishes protected-resource metadata when explicitly configured or derivable under the public-URL rule. Non-public derived URLs keep startup behavior with one warning and no metadata advertisement; explicit invalid URLs fail startup. authorization_servers now contains the validating issuer identity, not its metadata-document URL. The deprecated authorization_server_metadata_url parameter remains a document hint. Advertisement and validation issuer sets must agree exactly at startup, including trailing slash.
+**Authorization discovery (resource-server mode).** Normal resource-server startup publishes protected-resource metadata when explicitly configured or derivable under the public-URL rule. Non-public derived URLs keep startup behavior with one warning and no metadata advertisement; explicit invalid URLs fail startup. `authorization_servers` now contains the validating issuer identity, not its metadata-document URL. The deprecated `authorization_server_metadata_url` parameter remains a document hint. Advertisement and validation issuer sets must agree exactly at startup, including trailing slash.
 With `--protected-resource-metadata-url` unset (the default) and an audience
 that is an absolute http(s) URL, PMCP derives
 `scheme://authority/.well-known/oauth-protected-resource<audience path>` (RFC
@@ -382,7 +382,7 @@ server's path-scoped metadata URL first and the root URL second (the root
 only, once, for an endpoint with no path or with a dot segment in it, where a
 backslash, `%2f` or `%5c` counts as `/` and `%3b` as `;`, any case).
 
-**Principal-bound sessions (resource-server mode).** Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. --principal-claim (default sub) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
+**Principal-bound sessions (resource-server mode).** Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. `--principal-claim` (default `sub`) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
 A session opened with one principal's token answers another principal's
 token exactly as an unknown session does (`404 Session not found`), and a new
 token for the same issuer and principal value keeps working on the session.
@@ -1093,11 +1093,14 @@ and `2024-11-05`. Every other selected string now fails with
 `UnsupportedProtocolVersion`, before initialized or capability listing;
 previously any string was accepted. Missing/non-string selections retain the
 requested-version fallback. Structured modern version errors (`-32022`) are
-terminal. Legacy `-32602` errors retry once only at a supported intersection,
-or at `2024-11-05` when supported-version data is unusable. An unstructured
-legacy version exception retains that single fallback. New initialization
-attempts prefer `2025-11-25`. `gateway.health` and `pmcp status --json` can
-include the negotiated `protocol_version` and declared server capabilities.
+terminal. A legacy `-32602` error that carries a usable supported-version list
+retries once at a supported intersection, and is refused when there is none.
+When that list is missing or unusable, PMCP retries once at `2024-11-05` only
+if the error message reads as a protocol-version error; any other `-32602` is
+raised as it is, without a retry. An unstructured legacy version exception
+retains that single fallback. New initialization attempts prefer
+`2025-11-25`. `gateway.health` and `pmcp status --json` can include the
+negotiated `protocol_version` and declared server capabilities.
 
 Tools, resource reads and prompt results fail with `UnsupportedResult` for
 unsupported interactive, upload, state-only or tagged task results. Unsupported
@@ -1221,6 +1224,10 @@ name or a URI can be mistaken for the separator. Whether a URI collides is
 decided over every connected server's resources, before policy hides any of
 them.
 
+`resources/list` omits every resource of a server the `servers` policy denies,
+even when the `resources` policy alone would allow it, and every resource the
+`resources` policy denies.
+
 **Reading.**
 
 - An unqualified URI is read from the one server that lists it. If two or
@@ -1228,9 +1235,12 @@ them.
   never picks one. Use the qualified URI from `resources/list`.
 - A qualified URI is read from the server it names. That server does not have
   to list the resource: being listed is not what authorizes a read. The
-  server must be one the gateway knows, the `servers` policy and the
-  `resources` policy must both allow it (the resource policy sees the usual
-  `server::uri` ID), and the server must already be online.
+  server must be one the gateway knows and must already be online.
+- Every downstream read, unqualified or qualified, listed or not, needs both
+  policies to allow it: the `servers` policy for the server the URI resolves
+  to, and the `resources` policy for the usual `server::uri` ID. A server the
+  `servers` policy denies is not read from, even when the `resources` policy
+  alone would allow the resource.
 - A resource read never starts, provisions or reconnects a server. If the
   server is not online the read is refused (`not_connected`).
 - Each returned content item carries the URI `resources/list` gives for the
@@ -1267,8 +1277,13 @@ never written into the text. The `_meta["io.modelcontextprotocol/files"]`
 entry is always removed. A `_meta` entry is forwarded exactly as the server
 gave it or withheld whole, never rewritten: it is withheld when a registered
 secret value occurs in it, when it holds the Files key at any level, when it
-is nested too deep to check (past roughly 60 levels), or when it is not plain
-JSON data (a `NaN` or an infinity included).
+is nested too deep to check (more than 64 levels of nested objects or arrays,
+the entry's own value being the first), or when it is not plain JSON data (a
+`NaN` or an infinity included). The 64-level bound is specific to resource
+`_meta`. Every downstream result and resource listing first passes the general
+Files-metadata check, which stops at 200 levels counted from the top of the
+result or listing; an entry of a resource `_meta` always reaches the 64-level
+bound first, so that bound decides whether it is forwarded.
 
 **What is not provided.** The gateway proxies `resources/list` and
 `resources/read`. Carrying these fields does not mean it implements any
@@ -1344,7 +1359,7 @@ One refused blob refuses the whole response, including its text items.
 Two failures are not `Resource read refused` reasons. A URI no server lists,
 or a qualified URI naming a server the gateway does not know, fails with
 `Unknown resource: <uri>`: that message repeats the URI the caller sent, and
-nothing else. A read that policy denies fails with the fixed text
+nothing else. A read that either policy denies fails with the fixed text
 `Resource blocked by policy`.
 
 ## Available Servers

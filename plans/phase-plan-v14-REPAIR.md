@@ -303,14 +303,56 @@ SL-0 owns per-PR documentation; SL-1 reviews every producer. Preserve legacy pee
 
 The EC text remains solely in the roadmap. Each command uses the isolated runner function above; falsifiers are ordinary hostile fixtures and assertions, not mutation tests.
 
-- [ ] EC-REPAIR-1 — proven by `repair_test R1 tests/test_mcp_lifetimes.py`, falsified by cancellation of the healthy started call, duplicate terminal sends, cross-request cancellation or failure of the merged cleanup oracles; path-entered controls construct `create_http_app` with the real SDK and gateway-local handler.
-- [ ] EC-REPAIR-2 — proven by `repair_test R2 tests/test_mcp_sse_limits.py tests/test_scoped_advisor_audit.py`, falsified by acceptance of an oversized supported-transport event, false boundedness reporting, a hanging pending call or replay; path-entered controls construct `_connect_streamable_http` and preserve a valid below-limit response.
-- [ ] EC-REPAIR-3 — proven by `repair_test R4 tests/test_mcp_discovery.py`, falsified by an unreachable metadata route, mismatched issuer accepted at startup or challenge leaking unconfigured values; path-entered controls construct `GatewayServer._run_http` and follow the actual challenge/metadata chain.
-- [ ] EC-REPAIR-4 — proven by `repair_test R3 tests/test_mcp_principal.py`, falsified by cross-principal session acceptance, missing-claim acceptance or authorization reuse after scope loss; path-entered controls construct the authenticated SDK session and prove same-principal rotation succeeds.
-- [ ] EC-REPAIR-5 — proven by `repair_test R5 tests/test_mcp_annotation_trust.py`, falsified by default LOW filtering changing, strict mode accepting forged trust or project-shadow trust inheritance; path-entered controls run `load_configs`, live/cache ingestion and `GatewayTools.catalog_search/describe` with both trusted and untrusted definitions.
-- [ ] EC-REPAIR-6 — proven by `repair_test R6 tests/test_mcp_result_guards.py tests/test_scoped_advisor_audit.py`, falsified by unsupported initialize acceptance, forbidden retry, unsafe upload/state-only result success, Files metadata payload/transfer-value leakage to output/audit/logs, a Files key surviving in returned output, loss of unrelated safe metadata or loss of supported legacy tasks; path-entered controls enter `_send_initialize` and the three classified manager result boundaries plus task result/get/list/cancel sanitization and the real audit callback wiring.
-- [ ] EC-REPAIR-7 — proven by `repair_test R7 tests/test_mcp_schema_scope.py`, falsified by any schema-triggered network attempt or missing-key acceptance; path-entered controls exercise `input_schema_for` and actual invoke/describe with a valid local-ref success control.
-- [ ] EC-REPAIR-8 — proven by both `repair_test R8 tests/test_mcp_resource_fidelity.py tests/test_scoped_advisor_audit.py` and `repair_test R8-heavy tests/test_mcp_resource_fidelity.py -m slow` (admitted designated test host, booking and memory cap), falsified by ambiguous/origin-spoofed routing, failure to route an authorized qualified unlisted resource, unauthorized unlisted dispatch, lost size/MIME/security metadata, host metadata in model text, a Files key/transfer sentinel surviving before R6, offline implicit connection attempts, non-reserved unambiguous list/content URI changes, reserved-namespace redirection, reconciliation metadata bypass, blob mutation, secret delivery, event-loop scanning, unbounded matcher storage or unrestricted pre-admission scan; path-entered controls traverse `GatewayServer._handle_read_resource` into `ClientManager.read_resource` with clean byte-identical and hostile fixtures.
+- [x] EC-REPAIR-1 — proven by `repair_test R1 tests/test_mcp_lifetimes.py`, falsified by cancellation of the healthy started call, duplicate terminal sends, cross-request cancellation or failure of the merged cleanup oracles; path-entered controls construct `create_http_app` with the real SDK and gateway-local handler.
+- [x] EC-REPAIR-2 — proven by `repair_test R2 tests/test_mcp_sse_limits.py tests/test_scoped_advisor_audit.py`, falsified by acceptance of an oversized supported-transport event, false boundedness reporting, a hanging pending call or replay; path-entered controls construct `_connect_streamable_http` and preserve a valid below-limit response.
+- [x] EC-REPAIR-3 — proven by `repair_test R4 tests/test_mcp_discovery.py`, falsified by an unreachable metadata route, mismatched issuer accepted at startup or challenge leaking unconfigured values; path-entered controls construct `GatewayServer._run_http` and follow the actual challenge/metadata chain.
+- [x] EC-REPAIR-4 — proven by `repair_test R3 tests/test_mcp_principal.py`, falsified by cross-principal session acceptance, missing-claim acceptance or authorization reuse after scope loss; path-entered controls construct the authenticated SDK session and prove same-principal rotation succeeds.
+- [x] EC-REPAIR-5 — proven by `repair_test R5 tests/test_mcp_annotation_trust.py`, falsified by default LOW filtering changing, strict mode accepting forged trust or project-shadow trust inheritance; path-entered controls run `load_configs`, live/cache ingestion and `GatewayTools.catalog_search/describe` with both trusted and untrusted definitions.
+- [x] EC-REPAIR-6 — proven by `repair_test R6 tests/test_mcp_result_guards.py tests/test_scoped_advisor_audit.py`, falsified by unsupported initialize acceptance, forbidden retry, unsafe upload/state-only result success, Files metadata payload/transfer-value leakage to output/audit/logs, a Files key surviving in returned output, loss of unrelated safe metadata or loss of supported legacy tasks; path-entered controls enter `_send_initialize` and the three classified manager result boundaries plus task result/get/list/cancel sanitization and the real audit callback wiring.
+- [x] EC-REPAIR-7 — proven by `repair_test R7 tests/test_mcp_schema_scope.py`, falsified by any schema-triggered network attempt or missing-key acceptance; path-entered controls exercise `input_schema_for` and actual invoke/describe with a valid local-ref success control.
+- [x] EC-REPAIR-8 — proven by both `repair_test R8 tests/test_mcp_resource_fidelity.py tests/test_scoped_advisor_audit.py` and `repair_test R8-heavy tests/test_mcp_resource_fidelity.py -m slow` (admitted designated test host, booking and memory cap), falsified by ambiguous/origin-spoofed routing, failure to route an authorized qualified unlisted resource, unauthorized unlisted dispatch, lost size/MIME/security metadata, host metadata in model text, a Files key/transfer sentinel surviving before R6, offline implicit connection attempts, non-reserved unambiguous list/content URI changes, reserved-namespace redirection, reconciliation metadata bypass, blob mutation, secret delivery, event-loop scanning, unbounded matcher storage or unrestricted pre-admission scan; path-entered controls traverse `GatewayServer._handle_read_resource` into `ClientManager.read_resource` with clean byte-identical and hostile fixtures.
+
+### Closeout evidence (SL-1, recorded 2026-12-03)
+
+Metadata only. The eight criteria above were ticked from one booked run of this plan's Verification commands on the designated test host. The receipts are held outside the repository; nothing below is a raw log, payload or credential.
+
+- Booking: `AIS-BKG-20261203-PMCP-REPAIR-SL1`.
+- Source: commit `b86f24d692e56490c77a9601304062574a50d40a`, tree `e6edcca2e308a3359921fb640326b5fd3a7c1acb`. This is the merge of R8, the last of the eight packets (R1 #515, R2 #519, R3 #526, R4 #527, R5 #523, R6 #525, R7 #517, R8 #520).
+- Environment: Python 3.10.22, mcp 2.2.0, pytest 9.1.1, anyio 4.14.2, httpx2 2.12.0. Each command ran through `repair_test` (cleared environment, isolated home), serially (`-n 0`), under an enforced 4 GiB memory cap with no swap; peak memory was 656 MiB.
+- V1–V8 and V9 each exited 0: nine exit-status files, each recording `0`. R8-heavy ran separately on the same tree and also exited 0.
+- JUnit digests are the eight-hex sha256 prefixes the run summary records. The R8-heavy digest and the digest of the run's combined checksum list (`92cd3deb8e3bc9cca83cc673d7e6910982c5e31b1c3661861657921ef85652c2`) are recorded in full.
+
+| Criterion | Command | Result | JUnit sha256 |
+|---|---|---|---|
+| EC-REPAIR-1 | V1, `repair_test R1` | exit 0; 59 tests, 0 failures, 0 errors, 1 skipped | `06f810b5…` |
+| EC-REPAIR-2 | V2, `repair_test R2` | exit 0; 199 tests | `55c43161…` |
+| EC-REPAIR-3 | V4, `repair_test R4` | exit 0; 159 tests | `9bf847b8…` |
+| EC-REPAIR-4 | V3, `repair_test R3` | exit 0; 54 tests | `c00198c7…` |
+| EC-REPAIR-5 | V5, `repair_test R5` | exit 0; 91 tests | `a981bb19…` |
+| EC-REPAIR-6 | V6, `repair_test R6` | exit 0; 510 tests | `7bf10fec…` |
+| EC-REPAIR-7 | V7, `repair_test R7` | exit 0; 18 tests | `db938784…` |
+| EC-REPAIR-8 | V8, `repair_test R8` | exit 0; 318 tests, the 2 slow cases deselected | `01e0a70b…` |
+| EC-REPAIR-8 | `repair_test R8-heavy` (`-m slow`) | exit 0; 2 passed in 416.47 s | `0db8398780d77d1448d1bf809ec54fe6f5f85b0db2b2e8d281ded692c91445d6` |
+| (regression) | V9, `repair_test repair-regression` | exit 0; 6309 tests: 6305 passed, 4 skipped; 2 deselected | `37e11e61…` |
+
+The hosted Test workflow also passed on the same commit (push run 47121886043, Python 3.12). It is corroboration only: it is not the `repair_test` runner.
+
+Plan text that differs from the merged tree, recorded here instead of being rewritten above:
+
+- **V6 test names.** Six of the sixteen tests V6 names do not exist in `tests/test_mcp_result_guards.py`. Their oracles are carried by merged tests, all of which ran in V6:
+
+  | V6 name in this plan (not in the merged file) | Merged tests that carry its oracle |
+  |---|---|
+  | `test_input_required_state_only_never_replayed` | `test_three_method_result_guard_before_success` |
+  | `test_upload_required_and_state_only_refused_for_all_methods` | `test_three_method_result_guard_before_success` |
+  | `test_files_transfer_values_absent_from_output_audit_and_logs` | `test_files_meta_key_dropped_from_complete_and_legacy_results`, `test_three_method_result_guard_before_success`, `test_invoke_refusal_precedes_success_conversion` |
+  | `test_files_guard_preserves_unrelated_metadata` | `test_files_meta_key_dropped_from_complete_and_legacy_results` |
+  | `test_result_guard_audit_callback_wired_for_every_boundary` | `test_three_method_result_guard_before_success`, `test_task_result_get_list_cancel_files_key_dropped`, `test_files_meta_key_dropped_from_complete_and_legacy_results` |
+  | `test_guard_errors_redact_raw_data` | `test_three_method_result_guard_before_success`, `test_standalone_manager_enforces_guard_without_observer` |
+
+  The other ten V6 names exist under the names this plan gives.
+- **V2 and the SDK version.** The lock holds mcp 2.2.0, so V2 on the prepared interpreter exercises the byte limit through the SDK-2.3-shaped test double. The real SDK 2.3 transport is exercised by the hosted SDK qualification workflow, which also passed on this commit.
+- **Evidence path.** `.dev-skills/` is ignored by `.gitignore`, so the receipts under the evidence paths named below are not committed; this section is their committed summary.
 
 ## Spec Closeout Plan
 

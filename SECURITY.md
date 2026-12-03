@@ -267,7 +267,7 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   separate network-layer control (firewall rule, IP allowlist, or reverse-proxy
   policy).
 - **Principal-bound sessions are session binding, not tenant isolation**:
-  Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. --principal-claim (default sub) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
+  Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. `--principal-claim` (default `sub`) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
   A different principal's token sees a session exactly as an unknown one. Each
   user of a deployment is distinguished only by the claim the operator selects,
   so a claim the Authorization Server reuses across users, or lets users
