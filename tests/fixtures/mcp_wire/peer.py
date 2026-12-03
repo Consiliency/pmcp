@@ -5,6 +5,11 @@ from __future__ import annotations
 import json
 
 import httpx2
+from mcp.shared.inbound import (
+    ERROR_CODE_HTTP_STATUS,
+    InboundLadderRejection,
+    classify_inbound_request,
+)
 
 
 MODERN = "2026-07-28"
@@ -45,6 +50,15 @@ class WirePeer:
             }
             headers["Mcp-Session-Id"] = "wire-session"
         elif method == "server/discover" and self.selected_version is None:
+            # The SDK's own ladder: the per-request envelope, then the
+            # version and method headers against the body.
+            verdict = classify_inbound_request(body, headers=request.headers)
+            if isinstance(verdict, InboundLadderRejection):
+                error = {"code": verdict.code, "message": verdict.message}
+                if verdict.data is not None:
+                    error["data"] = verdict.data
+                status = ERROR_CODE_HTTP_STATUS.get(verdict.code, 200)
+                return httpx2.Response(status, json={**reply, "error": error})
             result = {
                 "supportedVersions": [MODERN],
                 "capabilities": {},
@@ -67,6 +81,8 @@ class WirePeer:
         elif method == "resources/read" and body["params"]["uri"] == RESOURCE_URI:
             result = {"contents": [{"uri": RESOURCE_URI, "text": "fresh read"}]}
         else:
+            # Inside a legacy session a JSON-RPC error is an ordinary reply:
+            # 404 is kept for a session the peer does not know.
             error = {"code": -32601, "message": "Method not found"}
-            return httpx2.Response(404, json={**reply, "error": error})
+            return httpx2.Response(200, json={**reply, "error": error})
         return httpx2.Response(200, headers=headers, json={**reply, "result": result})
