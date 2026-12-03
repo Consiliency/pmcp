@@ -17,11 +17,13 @@ What is real and what is a double here, since the two are different evidence:
   ``PMCP_TEST_REQUIRE_SDK_SSE_LIMIT=1`` to make the double a failure, for a
   run that must prove the behaviour against the SDK's own transport.
 * The signature-gate tests use plain signature doubles and never open a
-  transport. The tests that need to end a read stream, or put an exception
-  on it, use `_StreamDouble` (no limit keyword) and `_LimitStreamDouble`
+  transport. The tests that need to end a read stream, put an exception or
+  a hand-made frame on it, make it raise, or stop the transport taking
+  writes, use `_StreamDouble` (no limit keyword) and `_LimitStreamDouble`
   (with it), which hand the test the stream's other end. No SDK 2.2 or 2.3
-  transport puts the event-size error on the read stream as an exception;
-  those cases show that pmcp would classify one that did.
+  transport puts the event-size error on the read stream as an exception or
+  raises it from the stream; those cases show that pmcp would classify one
+  that did.
 """
 
 from __future__ import annotations
@@ -293,45 +295,108 @@ async def _sdk23_shaped(
             read_writer.close()
 
 
+class _Raise:
+    """Sent to a `_StreamDouble`'s read stream: the stream raises ``error``
+    from its iteration, where anything else sent is handed to the reader."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+
+class _RawFrame:
+    """A message whose dump is exactly ``frame``: for a frame the SDK's own
+    models would refuse to build or would normalise."""
+
+    def __init__(self, frame: dict[str, Any]) -> None:
+        self._frame = frame
+
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+        return json.loads(json.dumps(self._frame))
+
+
+def _raw(frame: dict[str, Any]) -> SessionMessage:
+    return SessionMessage(_RawFrame(frame))  # type: ignore[arg-type]
+
+
+class _RaisingReader:
+    """A read stream that raises a `_Raise`'s error out of its iteration."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def __aiter__(self) -> _RaisingReader:
+        return self
+
+    async def __anext__(self) -> Any:
+        try:
+            item = await self._stream.receive()
+        except anyio.EndOfStream:
+            raise StopAsyncIteration from None
+        if isinstance(item, _Raise):
+            raise item.error
+        return item
+
+
 class _StreamDouble:
     """A remote transport that is only its two streams.
 
-    The test holds the read stream's writer, so it can end the stream or put
-    an exception on it, which no HTTP response can be made to do. Requests
-    are answered from a `_Downstream`'s control replies; a ``tools/call`` is
-    left pending. It takes no limit keyword, as SDK 2.2's transports do not.
+    The test holds the read stream's writer, so it can end the stream, put
+    an exception or a frame on it, or make it raise (`_Raise`), which no
+    HTTP response can be made to do. Requests are answered from a
+    `_Downstream`'s control replies; a ``tools/call`` is left pending. It
+    takes no limit keyword, as SDK 2.2's transports do not.
     """
+
+    #: Each stream's buffer. The SDK's own streams have none (0); 16 lets a
+    #: test put a frame on the read stream without waiting for the reader.
+    capacity = 16
 
     def __init__(self, server: _Downstream) -> None:
         self.server = server
         self.read_writer: Any = None
         self.calls: list[str] = []
+        #: How many of the manager's writes this transport takes before it
+        #: stops taking any. None: all of them.
+        self.take: int | None = None
 
     @asynccontextmanager
     async def __call__(self, url: str, **kwargs: Any) -> AsyncIterator[tuple[Any, Any]]:
-        self.read_writer, read_stream = anyio.create_memory_object_stream[Any](16)
-        write_stream, write_reader = anyio.create_memory_object_stream[Any](16)
+        self.read_writer, read_stream = anyio.create_memory_object_stream[Any](
+            self.capacity
+        )
+        write_stream, write_reader = anyio.create_memory_object_stream[Any](
+            self.capacity
+        )
 
         async def answer() -> None:
-            async for session_message in write_reader:
-                payload = session_message.message.model_dump(
-                    by_alias=True, mode="json", exclude_unset=True
-                )
-                self.calls.append(str(payload.get("method")))
-                if payload.get("method") == "tools/call":
-                    continue
-                reply = self.server.control_reply(payload)
-                if reply is not None:
-                    await self.read_writer.send(
-                        SessionMessage(
-                            mcp_types.jsonrpc_message_adapter.validate_python(reply)
-                        )
+            # Closed when the transport is left, as the SDK closes its own
+            # (`async with write_stream_reader`): a write still waiting to
+            # be taken fails then.
+            async with write_reader:
+                while self.take is None or len(self.calls) < self.take:
+                    try:
+                        session_message = await write_reader.receive()
+                    except anyio.EndOfStream:
+                        return
+                    payload = session_message.message.model_dump(
+                        by_alias=True, mode="json", exclude_unset=True
                     )
+                    self.calls.append(str(payload.get("method")))
+                    if payload.get("method") == "tools/call":
+                        continue
+                    reply = self.server.control_reply(payload)
+                    if reply is not None:
+                        await self.read_writer.send(
+                            SessionMessage(
+                                mcp_types.jsonrpc_message_adapter.validate_python(reply)
+                            )
+                        )
+                await anyio.sleep_forever()
 
         async with anyio.create_task_group() as group:
             group.start_soon(answer)
             try:
-                yield read_stream, write_stream
+                yield _RaisingReader(read_stream), write_stream
             finally:
                 group.cancel_scope.cancel()
 
@@ -353,6 +418,31 @@ class _LimitStreamDouble(_StreamDouble):
     ) -> Any:
         self.limits.append(max_sse_event_size)
         return super().__call__(url)
+
+
+class _ZeroCapacityDouble(_LimitStreamDouble):
+    """A `_LimitStreamDouble` whose streams have no buffer, like the SDK's:
+    a write waits until the transport takes it."""
+
+    capacity = 0
+
+
+class _AsyncioShim:
+    """``asyncio`` as the manager sees it, with every sleep cut to one pass
+    of the loop and its length recorded. Everything else is the real
+    module. For the waits between connection attempts, which are seconds
+    long."""
+
+    def __init__(self) -> None:
+        self.slept: list[float] = []
+
+    async def sleep(self, delay: float, result: Any = None) -> Any:
+        self.slept.append(delay)
+        await asyncio.sleep(0)
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
 
 
 class _Httpx2Shim:
@@ -575,19 +665,21 @@ async def test_signature_gate_22_and_23(monkeypatch: pytest.MonkeyPatch) -> None
     gate = sse_limits.streamable_limit_kwargs
 
     # Signature doubles: nothing is opened.
-    assert gate(_sdk22_shape) == {}
-    assert gate(_sdk23_shape) == {"max_sse_event_size": DEFAULT_LIMIT}
-    assert gate(asynccontextmanager(_sdk23_shape)) == {
+    assert gate(_sdk22_shape, DEFAULT_LIMIT) == {}
+    assert gate(_sdk23_shape, DEFAULT_LIMIT) == {"max_sse_event_size": DEFAULT_LIMIT}
+    assert gate(asynccontextmanager(_sdk23_shape), DEFAULT_LIMIT) == {
         "max_sse_event_size": DEFAULT_LIMIT
     }
-    assert gate(asynccontextmanager(_sdk22_shape)) == {}
+    assert gate(asynccontextmanager(_sdk22_shape), DEFAULT_LIMIT) == {}
     # `**kwargs` would absorb the keyword, which proves nothing about it.
-    assert gate(_kwargs_only_shape) == {}
-    assert gate(_positional_only_shape) == {}
-    assert gate(object()) == {}  # type: ignore[arg-type]
-    assert gate(print) == {}
-    monkeypatch.setenv(SETTING, "4096")
-    passed = gate(_sdk23_shape)
+    assert gate(_kwargs_only_shape, DEFAULT_LIMIT) == {}
+    assert gate(_positional_only_shape, DEFAULT_LIMIT) == {}
+    assert gate(object(), DEFAULT_LIMIT) == {}  # type: ignore[arg-type]
+    assert gate(print, DEFAULT_LIMIT) == {}
+    # The gate passes on the limit it is given. It does not read the
+    # setting, so one connection cannot end up with two readings of it.
+    monkeypatch.setenv(SETTING, "8192")
+    passed = gate(_sdk23_shape, 4096)
     assert passed == {"max_sse_event_size": 4096}
     assert type(passed["max_sse_event_size"]) is int
     monkeypatch.delenv(SETTING)
@@ -724,16 +816,11 @@ async def test_invalid_limit_is_value_free(
     assert SETTING in fixed and str(DEFAULT_LIMIT) in fixed
     for bad in _BAD_VALUES:
         monkeypatch.setenv(SETTING, bad)
-        for read in (
-            sse_limits.sse_limit_bytes,
-            lambda: sse_limits.streamable_limit_kwargs(_sdk23_shape),
-            lambda: sse_limits.streamable_limit_kwargs(_sdk22_shape),
-        ):
-            with pytest.raises(SseLimitSettingError) as raised:
-                read()
-            # The same text whatever the value was: it cannot contain it.
-            assert str(raised.value) == fixed
-            assert raised.value.args == ()
+        with pytest.raises(SseLimitSettingError) as raised:
+            sse_limits.sse_limit_bytes()
+        # The same text whatever the value was: it cannot contain it.
+        assert str(raised.value) == fixed
+        assert raised.value.args == ()
 
     # At the manager: neither transport factory is called and no HTTP client
     # is built, for either remote transport.
@@ -1356,3 +1443,741 @@ async def test_overflow_suppresses_auto_reconnect_only(
     limited.server.oversized_listing = {}
     await limited.connect()
     assert limited.manager.is_server_online(NAME)
+
+
+# --- review round 1 ----------------------------------------------------------
+
+
+def _frame_message(frame: dict[str, Any]) -> SessionMessage:
+    return SessionMessage(mcp_types.jsonrpc_message_adapter.validate_python(frame))
+
+
+def _overflow_report(request_id: Any, limit: int) -> dict[str, Any]:
+    """The frame SDK 2.3 puts on the read stream for a response stream that
+    passed ``limit``."""
+    return _error_frame(
+        request_id, mcp_types.CONNECTION_CLOSED, _sdk_overflow_text(limit)
+    )
+
+
+def _status(limited: _Fixture) -> Any:
+    status = limited.manager.get_server_status(NAME)
+    assert status is not None
+    return status
+
+
+@pytest.mark.parametrize("source", ["manifest", "project", "user", "custom"])
+async def test_overflow_leaves_every_source_startable(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """After an overflow the server can be started by the next request for
+    it, whatever its config came from, and is not reconnected by itself. A
+    manifest server is not put back by an ordinary disconnect, so the
+    overflow teardown has to do it."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.config.source = source  # type: ignore[assignment]
+    limited.tool("big", _overflow_tool(limit))
+    limited.tool("small", lambda request_id, params: text_result_frame(request_id))
+    first = await limited.connect()
+    assert not limited.manager.is_lazy_server(NAME)
+
+    with pytest.raises(SseEventLimitExceeded):
+        await asyncio.wait_for(limited.call("big"), WAIT)
+    await limited.settle(first)
+
+    assert limited.manager.is_lazy_server(NAME)
+    assert limited.manager._lazy_configs[NAME] is limited.config
+    status = _status(limited)
+    assert status.status == ServerStatusEnum.LAZY
+    assert str(limit) in (status.last_error or "")
+    # Nothing reopened it: no reconnect was scheduled, and no start ran.
+    await asyncio.sleep(0.05)
+    assert limited.reconnects == []
+    assert NAME not in limited.manager._reconnect_tasks
+    assert len(limited.opened) == 1
+    assert limited.server.calls.count("initialize") == 1
+
+    # What `gateway.invoke` does for a tool it does not know: it starts the
+    # server only when the manager says it is startable.
+    assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+    second = limited.manager._clients[NAME]
+    assert second is not first and second.config is limited.config
+    assert limited.opened[1]["before"] == [(True, True)]
+    assert _text_of(await asyncio.wait_for(limited.call("small"), WAIT)) == (
+        "small result"
+    )
+    assert limited.server.calls.count("initialize") == 2
+    assert limited.server.calls.count("tools/call:big") == 1
+    assert limited.reconnects == []
+
+
+def _hold_exit(monkeypatch: pytest.MonkeyPatch, failing: bool = False) -> asyncio.Event:
+    """Make each transport opened from now on wait at its exit until the
+    returned event is set, and then, if ``failing``, raise from it."""
+    released = asyncio.Event()
+    inner_factory = manager_module.streamable_http_client
+
+    @functools.wraps(inner_factory)
+    def held_at_exit(*args: Any, **kwargs: Any) -> Any:
+        inner = inner_factory(*args, **kwargs)
+
+        @asynccontextmanager
+        async def holding() -> AsyncIterator[Any]:
+            async with inner as streams:
+                try:
+                    yield streams
+                finally:
+                    await released.wait()
+            if failing:
+                raise RuntimeError("the transport's exit failed")
+
+        return holding()
+
+    monkeypatch.setattr(manager_module, "streamable_http_client", held_at_exit)
+    return released
+
+
+async def test_overflow_recovery_is_the_overflows_alone(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the overflow teardown adds for a manifest server, and where it
+    stops: a deliberate disconnect still leaves one offline, also when it
+    overlaps the overflow's teardown; a config that was replaced while the
+    connection was up is not put back; and a teardown that is cancelled, or
+    whose transport fails to close, still leaves the server startable."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.config.source = "manifest"
+    limited.tool("big", _overflow_tool(limit))
+    limited.tool("small", lambda request_id, params: text_result_frame(request_id))
+    sdk_transport = manager_module.streamable_http_client
+
+    # 1. A deliberate disconnect, no overflow: offline, not startable.
+    await limited.connect()
+    await asyncio.wait_for(limited.manager.disconnect_server(NAME, force=True), WAIT)
+    assert not limited.manager.is_lazy_server(NAME)
+    assert _status(limited).status == ServerStatusEnum.OFFLINE
+
+    # 2. A deliberate disconnect that arrives while the overflow teardown is
+    # waiting to run: the disconnect is what happens.
+    managed = await limited.connect()
+    async with limited.manager._lifecycle_lock:
+        with pytest.raises(SseEventLimitExceeded):
+            await asyncio.wait_for(limited.call("big"), WAIT)
+        assert limited.manager._clients[NAME] is managed
+        await limited.manager._disconnect_server_locked(NAME, 0)
+    await limited.settle(managed)
+    await asyncio.sleep(0.05)
+    assert not limited.manager.is_lazy_server(NAME)
+    assert _status(limited).status == ServerStatusEnum.OFFLINE
+
+    # 3. Replaced: another config was published for the name while the
+    # connection was up. The old one is not made startable again.
+    managed = await limited.connect()
+    replacement = ResolvedServerConfig(
+        name=NAME,
+        source="manifest",
+        config=RemoteMcpServerConfig(type="http", url=URL + "/replacement"),
+    )
+    limited.manager.publish_config(replacement)
+    with pytest.raises(SseEventLimitExceeded):
+        await asyncio.wait_for(limited.call("big"), WAIT)
+    await limited.settle(managed)
+    assert not limited.manager.is_lazy_server(NAME)
+    status = _status(limited)
+    assert status.status == ServerStatusEnum.OFFLINE
+    assert str(limit) in (status.last_error or "")
+    assert limited.reconnects == []
+    limited.manager.publish_config(limited.config)
+
+    def teardowns_running() -> list[asyncio.Task[Any]]:
+        return [
+            task
+            for task in limited.manager._background_tasks
+            if getattr(task.get_coro(), "__name__", "") == "_close_after_sse_overflow"
+        ]
+
+    async def closing(connection: Any) -> None:
+        while not connection.transport_shutdown.is_set():
+            await asyncio.sleep(0.005)
+
+    # 4. The teardown is cancelled while the transport is closing.
+    released = _hold_exit(monkeypatch)
+    managed = await limited.connect()
+    with pytest.raises(SseEventLimitExceeded):
+        await asyncio.wait_for(limited.call("big"), WAIT)
+    teardowns = teardowns_running()
+    assert len(teardowns) == 1
+    await asyncio.wait_for(closing(managed), WAIT)
+    teardowns[0].cancel()
+    await asyncio.wait_for(asyncio.wait(teardowns), WAIT)
+    assert teardowns[0].cancelled()
+    assert NAME not in limited.manager._clients
+    assert limited.manager.is_lazy_server(NAME)
+    assert limited.manager._lazy_configs[NAME] is limited.config
+    released.set()
+    await asyncio.wait_for(asyncio.wait({managed.transport_owner_task}), WAIT)
+
+    # 5. A deliberate disconnect that is itself cancelled while it waits for
+    # the teardown: it removes the connection and cancels the teardown, and
+    # the cancelled teardown does not then put the server back.
+    released.clear()
+    assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+    managed = limited.manager._clients[NAME]
+    with pytest.raises(SseEventLimitExceeded):
+        await asyncio.wait_for(limited.call("big"), WAIT)
+    teardowns = teardowns_running()
+    assert len(teardowns) == 1
+    await asyncio.wait_for(closing(managed), WAIT)
+    assert limited.manager._lifecycle_lock.locked()
+    disconnect = asyncio.ensure_future(
+        limited.manager.disconnect_server(NAME, force=True)
+    )
+    await asyncio.sleep(0.05)
+    assert not disconnect.done() and limited.manager._clients[NAME] is managed
+    disconnect.cancel()
+    await asyncio.wait_for(asyncio.wait({disconnect, *teardowns}), WAIT)
+    assert disconnect.cancelled() and teardowns[0].cancelled()
+    assert NAME not in limited.manager._clients
+    assert not limited.manager.is_lazy_server(NAME)
+    assert _status(limited).status == ServerStatusEnum.OFFLINE
+    released.set()
+    await asyncio.wait_for(asyncio.wait({managed.transport_owner_task}), WAIT)
+
+    # 6. The transport's exit raises: the connection is not kept, and the
+    # server is startable.
+    monkeypatch.setattr(manager_module, "streamable_http_client", sdk_transport)
+    released = _hold_exit(monkeypatch, failing=True)
+    released.set()
+    managed = await limited.connect()
+    with pytest.raises(SseEventLimitExceeded):
+        await asyncio.wait_for(limited.call("big"), WAIT)
+    await limited.settle(managed)
+    assert managed.transport_owner_task.exception() is not None
+    assert NAME not in limited.manager._clients
+    assert limited.manager.is_lazy_server(NAME)
+    status = _status(limited)
+    assert status.status == ServerStatusEnum.LAZY
+    assert str(limit) in (status.last_error or "")
+    assert limited.reconnects == []
+
+    monkeypatch.setattr(manager_module, "streamable_http_client", sdk_transport)
+    assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+    assert _text_of(await asyncio.wait_for(limited.call("small"), WAIT)) == (
+        "small result"
+    )
+
+
+async def test_send_waiting_at_overflow_gets_typed_cause(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call whose request is still waiting to be taken by the transport
+    when the overflow happens fails with the typed cause, not with the
+    closed stream's error. The streams have no buffer, as the SDK's do not,
+    and the write's other end is closed when the transport is left."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.tool("hang", _hanging_tool(limited.server))
+    double = _ZeroCapacityDouble(limited.server)
+    monkeypatch.setattr(manager_module, "streamable_http_client", double)
+    managed = await limited.connect()
+    assert managed.sse_event_limit == limit
+
+    # The transport takes one more write, the first call, and then none.
+    double.take = len(double.calls) + 1
+    first = limited.call("hang")
+    await _pending(managed, 1)
+    (first_id,) = managed.pending_requests
+
+    async def taken() -> None:
+        while double.calls.count("tools/call") < 1:
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(taken(), WAIT)
+    waiting = limited.call("hang")
+    await _pending(managed, 2)
+
+    async def parked() -> None:
+        while managed.write_stream.statistics().tasks_waiting_send < 1:
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(parked(), WAIT)
+    waiting_future = list(managed.pending_requests.values())[-1].future
+
+    await double.read_writer.send(_frame_message(_overflow_report(first_id, limit)))
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(first, waiting, return_exceptions=True), WAIT
+    )
+    assert [type(o) for o in outcomes] == [SseEventLimitExceeded] * 2, outcomes
+    assert {o.limit_bytes for o in outcomes} == {limit}
+    # The cause its request was failed with, and nothing of the closed
+    # stream's error with it.
+    assert type(waiting_future.exception()) is SseEventLimitExceeded
+    assert str(outcomes[1]) == str(waiting_future.exception())
+    assert outcomes[1].__cause__ is None and outcomes[1].__suppress_context__
+
+    await limited.settle(managed)
+    # The write that waited was never taken: nothing was sent after the
+    # overflow, and nothing is sent again.
+    assert double.calls.count("tools/call") == 1
+    assert managed.pending_requests == {}
+    assert managed.status.pending_request_count == 0
+    assert limited.reconnects == []
+    assert limited.manager.is_lazy_server(NAME)
+
+    # A write that fails for any other reason keeps its own error.
+    double = _ZeroCapacityDouble(limited.server)
+    monkeypatch.setattr(manager_module, "streamable_http_client", double)
+    assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+    managed = limited.manager._clients[NAME]
+    await managed.write_stream.aclose()
+    outcome = await asyncio.wait_for(
+        asyncio.gather(limited.call("hang"), return_exceptions=True), WAIT
+    )
+    assert type(outcome[0]) is anyio.ClosedResourceError, outcome
+    assert managed.sse_overflow_limit is None
+
+
+class _Refused(Exception):
+    """An ordinary connection failure."""
+
+
+async def test_overflow_and_unusable_setting_are_never_retried(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Neither failure changes by trying again, so neither is tried again:
+    not by a connect with its default retry, not by a lazy start, and not by
+    the reconnect loop. An ordinary failure is still retried by all three."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    caplog.set_level(logging.DEBUG)
+    shim = _AsyncioShim()
+    monkeypatch.setattr(manager_module, "asyncio", shim)
+    manager = limited.manager
+    backoff = set(manager_module.RETRY_DELAYS) | {5.0, 15.0, 30.0}
+    attempts: list[str] = []
+    real_connect = manager._connect_server
+
+    async def counted(config: Any, *args: Any) -> None:
+        attempts.append(config.name)
+        await real_connect(config, *args)
+
+    monkeypatch.setattr(manager, "_connect_server", counted)
+
+    def waits() -> list[float]:
+        return [delay for delay in shim.slept if delay in backoff]
+
+    def reset() -> None:
+        attempts.clear()
+        shim.slept.clear()
+        caplog.clear()
+
+    def one_attempt(what: str) -> None:
+        assert attempts == [NAME], (what, attempts)
+        assert "retrying" not in caplog.text, what
+        assert NAME not in manager._clients, what
+        assert not manager.is_server_online(NAME), what
+
+    # 1. An overflow during the handshake.
+    overflow_text = str(SseEventLimitExceeded(limit))
+    for listing in ("tools/list", "resources/list"):
+        limited.server.oversized_listing = {listing: limit + 1}
+
+        # `connect_server` with its default: retry.
+        reset()
+        errors = await asyncio.wait_for(manager.connect_server(limited.config), WAIT)
+        assert errors == [f"Failed to connect to {NAME}: {overflow_text}"]
+        one_attempt(f"connect_server {listing}")
+        assert waits() == []
+
+        # A lazy start, as `gateway.invoke` makes one.
+        reset()
+        manager.register_lazy_configs([limited.config])
+        assert await asyncio.wait_for(manager.ensure_connected(NAME), WAIT) is False
+        one_attempt(f"ensure_connected {listing}")
+        assert waits() == []
+        assert _status(limited).status == ServerStatusEnum.ERROR
+        assert _status(limited).last_error == overflow_text
+
+        # The reconnect loop: one attempt after its first wait, then it
+        # stops instead of waiting for the next.
+        reset()
+        await asyncio.wait_for(manager._reconnect_loop(NAME, limited.config), WAIT)
+        one_attempt(f"reconnect {listing}")
+        assert waits() == [5.0]
+        assert _status(limited).status == ServerStatusEnum.ERROR
+        assert _status(limited).last_error == overflow_text
+        assert "reconnect stopped" in caplog.text
+    limited.server.oversized_listing = {}
+
+    # 2. A setting that cannot be used, on both remote transports.
+    setting_text = str(SseLimitSettingError())
+    legacy = ResolvedServerConfig(
+        name=NAME, source="user", config=RemoteMcpServerConfig(type="sse", url=URL)
+    )
+    monkeypatch.setenv(SETTING, "unlimited")
+    for config in (limited.config, legacy):
+        opened_before = len(limited.opened)
+        reset()
+        errors = await asyncio.wait_for(manager.connect_server(config), WAIT)
+        assert errors == [f"Failed to connect to {NAME}: {setting_text}"]
+        one_attempt("connect_server setting")
+        assert waits() == []
+
+        reset()
+        manager.register_lazy_configs([config])
+        assert await asyncio.wait_for(manager.ensure_connected(NAME), WAIT) is False
+        one_attempt("ensure_connected setting")
+        assert waits() == []
+        assert _status(limited).last_error == setting_text
+
+        reset()
+        _status(limited).last_error = "SSE connection closed"
+        await asyncio.wait_for(manager._reconnect_loop(NAME, config), WAIT)
+        one_attempt("reconnect setting")
+        assert waits() == [5.0]
+        assert _status(limited).status == ServerStatusEnum.ERROR
+        assert _status(limited).last_error == setting_text
+        assert "reconnect stopped" in caplog.text
+        assert len(limited.opened) == opened_before
+    manager.publish_config(limited.config)
+    monkeypatch.setenv(SETTING, str(limit))
+
+    # 3. Control: an ordinary failure is retried as before, by each path.
+    def refusing(
+        url: str,
+        *,
+        http_client: httpx2.AsyncClient | None = None,
+        max_sse_event_size: int | None = None,
+    ) -> Any:
+        @asynccontextmanager
+        async def refuse() -> AsyncIterator[Any]:
+            raise _Refused()
+            yield  # pragma: no cover
+
+        return refuse()
+
+    monkeypatch.setattr(manager_module, "streamable_http_client", refusing)
+    retries = manager_module.MAX_CONNECTION_RETRIES
+    reset()
+    errors = await asyncio.wait_for(manager.connect_server(limited.config), WAIT)
+    assert len(errors) == 1
+    assert attempts == [NAME] * retries
+    assert waits() == manager_module.RETRY_DELAYS[: retries - 1]
+
+    reset()
+    manager.register_lazy_configs([limited.config])
+    assert await asyncio.wait_for(manager.ensure_connected(NAME), WAIT) is False
+    assert attempts == [NAME] * retries
+
+    reset()
+    await asyncio.wait_for(manager._reconnect_loop(NAME, limited.config), WAIT)
+    assert attempts == [NAME] * (3 * retries)
+    assert [delay for delay in waits() if delay >= 5.0] == [5.0, 15.0, 30.0]
+    assert "all reconnect attempts failed" in caplog.text
+    assert "reconnect stopped" not in caplog.text
+
+
+async def test_report_is_an_overflow_only_for_a_waiting_request(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK's overflow report is an overflow only as the SDK sends it: on
+    a transport that was given the limit, as a JSON-RPC 2.0 error response
+    for a request that is waiting, with a code and a message and nothing
+    else. The same code and text in any other frame is an ordinary error."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    closed = mcp_types.CONNECTION_CLOSED
+    exact = _sdk_overflow_text(limit)
+
+    # 1. With `data`, through the transport under test, for the request
+    # that is waiting for it. `0`, `False` and empty values are data too.
+    data_values: dict[str, Any] = {
+        "data_object": {"detail": 1},
+        "data_text": "more",
+        "data_zero": 0,
+        "data_false": False,
+        "data_empty_list": [],
+        "data_empty_text": "",
+    }
+    for tool, data in data_values.items():
+        limited.tool(
+            tool,
+            lambda request_id, params, d=data: {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": closed, "message": exact, "data": d},
+            },
+        )
+    limited.tool("hang", _hanging_tool(limited.server))
+    limited.tool("small", lambda request_id, params: text_result_frame(request_id))
+    managed = await limited.connect()
+    assert managed.sse_event_limit == limit
+    bystander = limited.call("hang")
+    await _pending(managed, 1)
+    for tool, data in data_values.items():
+        with pytest.raises(DownstreamError) as raised:
+            await asyncio.wait_for(limited.call(tool), WAIT)
+        usual = manager_module._downstream_error(
+            {"code": closed, "message": exact, "data": data}
+        )
+        assert (raised.value.code, raised.value.message) == (
+            usual.code,
+            usual.message,
+        ), tool
+        assert managed.status.status == ServerStatusEnum.ONLINE, tool
+        assert managed.sse_overflow_limit is None, tool
+    assert not bystander.done()
+    assert _text_of(await asyncio.wait_for(limited.call("small"), WAIT)) == (
+        "small result"
+    )
+    assert len(limited.opened) == 1 and limited.reconnects == []
+    bystander.cancel()
+    await asyncio.wait({bystander})
+    await asyncio.wait_for(limited.manager.disconnect_server(NAME, force=True), WAIT)
+
+    # 2. Frames put on the read stream as they are, which is how the
+    # standalone GET stream's frames arrive: the exact code and text, but
+    # not as an error response for a waiting request.
+    double = _LimitStreamDouble(limited.server)
+    monkeypatch.setattr(manager_module, "streamable_http_client", double)
+    assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+    managed = limited.manager._clients[NAME]
+    assert managed.sse_event_limit == limit
+    call = limited.call("hang")
+    await _pending(managed, 1)
+    (waiting_id,) = managed.pending_requests
+    assert type(waiting_id) is int
+    error = {"code": closed, "message": exact}
+    not_reports: dict[str, dict[str, Any]] = {
+        "an id nothing waits for": {
+            "jsonrpc": "2.0",
+            "id": waiting_id + 1000,
+            "error": error,
+        },
+        "the id as text": {"jsonrpc": "2.0", "id": str(waiting_id), "error": error},
+        "a null id": {"jsonrpc": "2.0", "id": None, "error": error},
+        "no id": {"jsonrpc": "2.0", "error": error},
+        # Not JSON-RPC 2.0 messages, though each names the waiting request.
+        "a float id": {"jsonrpc": "2.0", "id": float(waiting_id), "error": error},
+        "another version": {"jsonrpc": "1.0", "id": waiting_id, "error": error},
+        "no version": {"id": waiting_id, "error": error},
+        "a result as well": {
+            "jsonrpc": "2.0",
+            "id": waiting_id,
+            "error": error,
+            "result": {},
+        },
+        "a request": {
+            "jsonrpc": "2.0",
+            "id": waiting_id,
+            "method": "ping",
+            "error": error,
+        },
+        "a text code": {
+            "jsonrpc": "2.0",
+            "id": waiting_id,
+            "error": {"code": str(closed), "message": exact},
+        },
+    }
+    for what, frame in not_reports.items():
+        await double.read_writer.send(_raw(frame))
+        # A frame that is read after it: the reader is still reading.
+        await double.read_writer.send(
+            _raw({"jsonrpc": "2.0", "method": "notifications/message"})
+        )
+        await asyncio.sleep(0.02)
+        assert managed.sse_overflow_limit is None, what
+        assert managed.status.status == ServerStatusEnum.ONLINE, what
+        assert list(managed.pending_requests) == [waiting_id], what
+        assert not call.done(), what
+        assert not managed.read_task.done(), what
+    assert limited.manager._clients[NAME] is managed
+    assert limited.reconnects == []
+
+    # With `data`, for the waiting request: its own ordinary error.
+    await double.read_writer.send(
+        _raw({"jsonrpc": "2.0", "id": waiting_id, "error": {**error, "data": {}}})
+    )
+    outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), WAIT)
+    assert type(outcome[0]) is DownstreamError, outcome
+    assert managed.status.status == ServerStatusEnum.ONLINE
+    assert managed.sse_overflow_limit is None
+
+    # 3. The accepted remainder: the exact frame for a waiting request is
+    # the report, whoever wrote it. A server that sends it closes its own
+    # connection and nothing else.
+    call = limited.call("hang")
+    await _pending(managed, 1)
+    (waiting_id,) = managed.pending_requests
+    await double.read_writer.send(_raw(_overflow_report(waiting_id, limit)))
+    outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), WAIT)
+    assert type(outcome[0]) is SseEventLimitExceeded, outcome
+    await limited.settle(managed)
+    assert limited.reconnects == []
+
+    # 4. A transport that was not given the limit: the same frame for a
+    # waiting request is an ordinary error there.
+    double = _StreamDouble(limited.server)
+    monkeypatch.setattr(manager_module, "streamable_http_client", double)
+    assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+    managed = limited.manager._clients[NAME]
+    assert managed.sse_event_limit is None
+    call = limited.call("hang")
+    await _pending(managed, 1)
+    (waiting_id,) = managed.pending_requests
+    await double.read_writer.send(_raw(_overflow_report(waiting_id, limit)))
+    outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), WAIT)
+    assert type(outcome[0]) is DownstreamError, outcome
+    assert managed.status.status == ServerStatusEnum.ONLINE
+    assert managed.sse_overflow_limit is None
+    assert limited.manager._clients[NAME] is managed
+
+
+async def test_overflowed_connection_sends_nothing_more(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_send_request` itself refuses a connection whose reader stopped at an
+    overflow, while its transport is still open: the request is not written,
+    where it would be carried out and its answer never read."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.tool("hang", _hanging_tool(limited.server))
+    double = _LimitStreamDouble(limited.server)
+    monkeypatch.setattr(manager_module, "streamable_http_client", double)
+    managed = await limited.connect()
+    call = limited.call("hang")
+    await _pending(managed, 1)
+    (waiting_id,) = managed.pending_requests
+
+    # The teardown needs the lifecycle lock, so the transport stays open
+    # while it is held here.
+    async with limited.manager._lifecycle_lock:
+        await double.read_writer.send(
+            _frame_message(_overflow_report(waiting_id, limit))
+        )
+        outcome = await asyncio.wait_for(
+            asyncio.gather(call, return_exceptions=True), WAIT
+        )
+        assert type(outcome[0]) is SseEventLimitExceeded, outcome
+        assert limited.manager._clients[NAME] is managed
+        assert not managed.transport_owner_task.done()
+        assert managed.sse_overflow_limit == limit
+        written = list(double.calls)
+
+        with pytest.raises(SseEventLimitExceeded) as raised:
+            await asyncio.wait_for(
+                limited.manager._send_request(
+                    managed,
+                    "tools/call",
+                    {"name": "hang", "arguments": {}},
+                    timeout_ms=1000,
+                ),
+                WAIT,
+            )
+        assert raised.value.limit_bytes == limit
+        await asyncio.sleep(0.05)
+        assert double.calls == written
+        assert managed.pending_requests == {}
+        assert managed.status.pending_request_count == 0
+    await limited.settle(managed)
+    assert limited.reconnects == []
+
+
+async def test_overflow_raised_by_the_read_stream(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The event-size error raised out of the read stream's iteration, not
+    handed over as an item, is the same overflow. Anything else raised
+    there, and the same error on a transport that was not given the limit,
+    is the ordinary disconnect."""
+    limit = 4096
+    monkeypatch.setenv(SETTING, str(limit))
+    limited.tool("hang", _hanging_tool(limited.server))
+    event_size = f"Server-sent event exceeded the {limit} byte limit."
+    await limited.connect()
+    await asyncio.wait_for(limited.manager.disconnect_server(NAME, force=True), WAIT)
+
+    raised_overflows: list[BaseException] = [
+        httpx2.SSEError(event_size),
+        ExceptionGroup("task group", [httpx2.SSEError(event_size)]),
+    ]
+    for failure in raised_overflows:
+        double = _LimitStreamDouble(limited.server)
+        monkeypatch.setattr(manager_module, "streamable_http_client", double)
+        assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+        managed = limited.manager._clients[NAME]
+        calls = [limited.call("hang"), limited.call("hang")]
+        await _pending(managed, 2)
+        await double.read_writer.send(_Raise(failure))
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(*calls, return_exceptions=True), WAIT
+        )
+        assert [type(o) for o in outcomes] == [SseEventLimitExceeded] * 2, failure
+        assert {o.limit_bytes for o in outcomes} == {limit}
+        assert managed.sse_overflow_limit == limit
+        await limited.settle(managed)
+        assert limited.reconnects == [], failure
+        assert limited.manager.is_lazy_server(NAME)
+        assert str(limit) in (_status(limited).last_error or "")
+
+    ordinary: list[tuple[type[_StreamDouble], BaseException]] = [
+        (_LimitStreamDouble, httpx2.ReadError("connection reset")),
+        (
+            _LimitStreamDouble,
+            httpx2.SSEError(f"Server-sent event exceeded the {limit + 1} byte limit."),
+        ),
+        (_StreamDouble, httpx2.SSEError(event_size)),
+    ]
+    for transport, failure in ordinary:
+        double = transport(limited.server)
+        monkeypatch.setattr(manager_module, "streamable_http_client", double)
+        limited.reconnects.clear()
+        assert await asyncio.wait_for(limited.manager.ensure_connected(NAME), WAIT)
+        managed = limited.manager._clients[NAME]
+        call = limited.call("hang")
+        await _pending(managed, 1)
+        await double.read_writer.send(_Raise(failure))
+        outcome = await asyncio.wait_for(
+            asyncio.gather(call, return_exceptions=True), WAIT
+        )
+        assert type(outcome[0]) is ConnectionError, (failure, outcome)
+        assert managed.sse_overflow_limit is None
+        assert managed.status.status == ServerStatusEnum.ERROR
+        assert managed.status.last_error == "SSE connection closed"
+        assert limited.reconnects == [NAME], failure
+        await asyncio.wait_for(
+            limited.manager.disconnect_server(NAME, force=True), WAIT
+        )
+
+
+async def test_limit_is_read_once_per_connection(
+    limited: _Fixture, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One reading of the setting serves a connection: the number given to
+    the transport, the number an overflow is recognised by and the number in
+    the report are the same, even if the setting changes in between."""
+    caplog.set_level(logging.INFO)
+    readings = iter([4096, 8192, 16384, 32768])
+    read: list[int] = []
+
+    def reading() -> int:
+        read.append(next(readings))
+        return read[-1]
+
+    monkeypatch.setattr(manager_module, "sse_limit_bytes", reading)
+    monkeypatch.setattr(sse_limits, "sse_limit_bytes", reading)
+    limited.tool("big", _overflow_tool(4096))
+    managed = await limited.connect()
+    assert read == [4096]
+    assert limited.opened[0]["kwargs"]["max_sse_event_size"] == 4096
+    assert managed.sse_event_limit == 4096
+    assert [report.split("limit_bytes=")[1] for report in _reports(caplog)] == [
+        "4096 enforcement=supported"
+    ]
+    # ... so the transport's own report of that limit is recognised.
+    with pytest.raises(SseEventLimitExceeded) as raised:
+        await asyncio.wait_for(limited.call("big"), WAIT)
+    assert raised.value.limit_bytes == 4096
+    await limited.settle(managed)

@@ -1,7 +1,9 @@
 """The finite SSE event limit for remote downstream servers.
 
 One setting, ``PMCP_MAX_SSE_EVENT_SIZE_BYTES`` (bytes, default 1048576), read
-from the gateway's own environment each time a remote server is connected.
+from the gateway's own environment once for each connection to a remote
+server. That one reading is the number given to the transport, the number an
+overflow is recognised by and the number reported.
 
 What pmcp can and cannot do with it:
 
@@ -23,10 +25,18 @@ How an oversized event reaches pmcp, as read from SDK 2.3.0 and httpx2:
 * For the response stream of a request, SDK 2.3 catches that error itself and
   puts a JSON-RPC error for the request on the read stream: code
   ``CONNECTION_CLOSED`` and message ``"SSE stream failed: "`` plus the text
-  above. Nothing is raised to the caller of the transport, so the frame's
-  code, its exact text and the configured number are the only identification
-  there is (`is_overflow_error_frame`). A downstream server can send the same
-  error itself; all that gains it is the closing of its own connection.
+  above. Nothing is raised to the caller of the transport, so the frame is
+  the only identification there is. It counts as the report only as the SDK
+  sends it: a JSON-RPC 2.0 error response for a request that is waiting on
+  the connection, whose error has that code, that exact text with the
+  configured number, and no other member (`is_overflow_error_frame`; the
+  manager checks the envelope and the waiting request). The same code and
+  text for an id nothing waits for (a frame on the standalone ``GET`` stream,
+  say) or with ``data`` is an ordinary downstream error.
+* Accepted limitation: a server, or a proxy in front of it, that answers a
+  waiting request with exactly that frame is indistinguishable from the SDK
+  and is treated as an overflow; the effect is limited to that server's own
+  connection, which is closed and can be started again.
 * Should the error reach pmcp as an exception instead (alone, as a cause or a
   context, or inside an exception group), `is_overflow_exception` finds it.
   No SDK 2.2 or 2.3 transport delivers it that way to the reader of the
@@ -159,18 +169,21 @@ def accepts_limit_keyword(factory: Callable[..., Any]) -> bool:
     )
 
 
-def streamable_limit_kwargs(factory: Callable[..., Any]) -> dict[str, int]:
-    """The keyword arguments that give ``factory`` the configured limit.
+def streamable_limit_kwargs(
+    factory: Callable[..., Any], limit_bytes: int
+) -> dict[str, int]:
+    """The keyword arguments that give ``factory`` the limit ``limit_bytes``.
 
-    ``{"max_sse_event_size": <int>}`` when ``factory`` declares the keyword,
-    else ``{}``. The setting is read, and refused if unusable, in both cases,
-    so a bad value stops a connect on every SDK version. The value is always
-    an ``int``, never ``None``.
+    ``{"max_sse_event_size": limit_bytes}`` when ``factory`` declares the
+    keyword, else ``{}``. The setting is not read here: the caller reads it
+    once per connection (`sse_limit_bytes`, which refuses an unusable value
+    on every SDK version) and passes that reading on, so the transport and
+    the connection's own record of the limit cannot differ. The value is
+    always an ``int``, never ``None``.
     """
-    limit = sse_limit_bytes()
     if not accepts_limit_keyword(factory):
         return {}
-    return {LIMIT_KEYWORD: limit}
+    return {LIMIT_KEYWORD: limit_bytes}
 
 
 def sdk_version() -> str:
@@ -196,17 +209,25 @@ def enforcement_report(transport: str, limit_bytes: int, supported: bool) -> str
 
 
 def is_overflow_error_frame(frame: Any, limit_bytes: int) -> bool:
-    """True when ``frame`` is the JSON-RPC error SDK 2.3 puts on the read
-    stream for a response stream that passed ``limit_bytes``.
+    """True when ``frame`` carries the error SDK 2.3 puts on the read stream
+    for a response stream that passed ``limit_bytes``.
 
-    The code, the whole message and the number must all match: an error that
-    names another limit, or carries the text inside a longer message, is an
+    The error must be the SDK's own, whole: its code, its message and
+    nothing else. The code, the whole message and the number must all match:
+    an error that names another limit, carries the text inside a longer
+    message, or has any other member (``data``, whatever its value) is an
     ordinary downstream error.
+
+    This looks at the error only. Whether the frame is a JSON-RPC 2.0 error
+    response, and whether a request is waiting for it, is the caller's to
+    check: it holds the connection (`ClientManager._is_sse_overflow_report`).
     """
     if not isinstance(frame, Mapping):
         return False
     error = frame.get("error")
     if not isinstance(error, Mapping):
+        return False
+    if set(error) != {"code", "message"}:
         return False
     code = error.get("code")
     message = error.get("message")

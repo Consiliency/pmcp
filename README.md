@@ -2337,16 +2337,18 @@ In more detail:
   anything else that is not plain digits makes every remote server fail to
   connect, with a message that names the setting and never shows the value.
   Unset it to use the default. It is read from the gateway's own environment
-  each time a remote server is connected; a project file cannot set it.
+  once for each connection to a remote server; a project file cannot set it.
+  A connect that an unusable value stops is not retried.
 - Each connection to a remote server logs one line, for example
   `SSE event limit: transport=streamable-http mcp_sdk=2.3.0 limit_bytes=1048576 enforcement=supported`.
   `supported` means the installed MCP SDK's streamable HTTP client accepts the
   limit (`max_sse_event_size`, SDK 2.3.0 and later) and pmcp passed it.
   `unsupported` means pmcp could not pass it: the streamable HTTP client of SDK
-  2.2, and the legacy HTTP+SSE client of every SDK version. It does not mean
-  events are unlimited there. The SDK or its HTTP library may apply a limit of
-  their own, and an event over that limit then ends as an ordinary downstream
-  error or disconnect, as before.
+  2.2, and the legacy HTTP+SSE client of every SDK version. `unsupported`
+  makes no claim either way; the SDK or httpx2 may apply its own limit. An
+  event over that limit then ends as an ordinary downstream error or
+  disconnect, as before, and raising `PMCP_MAX_SSE_EVENT_SIZE_BYTES` does not
+  change it.
 - The bytes counted are those of one event's lines (field names included), so
   the limit applies to one whole response, for example one tool result with
   its base64 image.
@@ -2354,9 +2356,14 @@ In more detail:
   that is waiting on that server with an error naming the limit and the
   setting. The result is never returned shortened. The connection is closed
   and no automatic reconnect is scheduled; the next request for the server
-  opens a new connection. The failed requests are not sent again: the server
-  may already have carried them out. An oversized event during connect fails
-  the connect.
+  opens a new connection, whatever the server's config source. The failed
+  requests are not sent again: the server may already have carried them out.
+  An oversized event during connect fails the connect, and that connect is
+  not retried.
+- pmcp recognises an overflow by the error the SDK reports it with, as the
+  answer to a request that is waiting. A server, or a proxy in front of it,
+  that answers a waiting request with exactly that error is treated the same
+  way; the effect is limited to that server's own connection.
 - The SDK reads a server's notification stream (the standalone `GET` stream)
   itself and retries it itself; an oversized event there is not reported to
   pmcp.
