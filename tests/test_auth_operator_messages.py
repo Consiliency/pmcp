@@ -119,8 +119,8 @@ def _rendered(member: AuthText) -> str:
 def test_the_registry_is_complete_and_typed() -> None:
     """The registry is the list now (no derivation to shrink): 29 members on
     the round-4 spike, each an `AuthText`, no two with the same text."""
-    # +2 #341 rev 2, +1 rev 3, +5 v14 C5 (principal binding)
-    assert len(_MESSAGES) == 40, sorted(_MESSAGES)
+    # +2 #341 rev 2, +1 rev 3, +6 v14 C5 (principal binding)
+    assert len(_MESSAGES) == 41, sorted(_MESSAGES)
     assert len(set(_MESSAGES.values())) == len(_MESSAGES)
     assert all(type(v) is AuthText for v in _MESSAGES.values())
     assert _MESSAGES["KEY_CANNOT_VERIFY_TOKEN"] == (
@@ -857,9 +857,9 @@ def test_the_site_check_sees_every_site() -> None:
                 counts["raise"] += 1
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_reject":
                 counts["_reject"] += 1
-    assert counts == {"raise": 49, "_reject": 7}, (
+    assert counts == {"raise": 50, "_reject": 7}, (
         counts
-    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +6 v14 C5
+    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +7 v14 C5
 
 
 _STATIC_SHAPES = {
@@ -1756,6 +1756,11 @@ _STARTUP_REFUSALS: dict[str, tuple[Callable[[], Any], str, type[Exception]]] = {
     "PRINCIPAL_CLAIM_RESERVED": (
         lambda: _client(principal_claim="aud"),
         "PRINCIPAL_CLAIM_RESERVED",
+        ValueError,
+    ),
+    "RESOURCE_SERVER_ISSUER_NOT_STRING": (
+        lambda: _client(resource_server_issuer=[_ISSUER]),
+        "RESOURCE_SERVER_ISSUER_NOT_STRING",
         ValueError,
     ),
 }

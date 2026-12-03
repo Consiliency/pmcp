@@ -182,6 +182,9 @@ class AuthMessage:
     RESOURCE_SERVER_NEEDS_CONFIG = AuthText(
         "resource-server auth mode requires issuer, JWKS URL, and audience."
     )
+    RESOURCE_SERVER_ISSUER_NOT_STRING = AuthText(
+        "resource-server auth mode requires the issuer to be a single string."
+    )
     JWKS_URL_NOT_USABLE = AuthText(
         "The JWKS URL must be an absolute http(s) URL without whitespace."
     )
@@ -200,7 +203,7 @@ class AuthMessage:
     )
     PRINCIPAL_CLAIM_INVALID = AuthText(
         "The principal claim must be one nonblank top-level claim name, with no "
-        "control characters or surrounding whitespace."
+        "non-printable characters or surrounding whitespace."
     )
     PRINCIPAL_CLAIM_RESERVED = AuthText(
         "The principal claim cannot name a claim that is the same for every "

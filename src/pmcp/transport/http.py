@@ -517,6 +517,13 @@ def create_http_app(
             raise ValueError(
                 render_auth_message(AuthMessage.RESOURCE_SERVER_NEEDS_CONFIG)
             )
+        # One exact string (v14 C5): pyjwt accepts any member of a list or
+        # other sequence as the issuer, and the verified issuer is half of a
+        # session owner, so anything else refuses to start.
+        if not isinstance(resource_server_issuer, str):
+            raise ValueError(
+                render_auth_message(AuthMessage.RESOURCE_SERVER_ISSUER_NOT_STRING)
+            )
         sanitize_public_auth_url(resource_server_jwks_url)
         resource_jwks = AsyncJWKS(resource_server_jwks_url)
         # Once, at startup (v14 C5): a reserved or unusable claim name refuses

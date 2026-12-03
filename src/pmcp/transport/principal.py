@@ -100,9 +100,13 @@ def encode_principal(issuer: str, claim_name: str, value: str) -> str:
     """The SDK subject for one principal: canonical JSON, not concatenation.
 
     ``json.dumps`` of a list of strings, with fixed separators and ASCII
-    escaping, is injective: distinct ``(issuer, claim, value)`` triples always
-    encode differently, whatever characters (quotes, commas, separators,
-    surrogates, non-ASCII) the value holds.
+    escaping, is injective over strings a JSON decoder can produce (every
+    value in a verified token is one): distinct ``(issuer, claim, value)``
+    triples always encode differently, whatever characters (quotes, commas,
+    separators, lone surrogates, non-ASCII) the value holds. It is not
+    injective over every Python string: a high surrogate followed by a low
+    one encodes like the astral character they pair to, but no JSON decoder
+    yields that pair as two code points.
     """
     return json.dumps(
         [issuer, claim_name, value], ensure_ascii=True, separators=(",", ":")
@@ -119,7 +123,11 @@ def principal_from_claims(
     empty/whitespace-only. Anything other than verified claims is refused the
     same way: this is the one door from a bearer token to a session owner.
     """
-    if not isinstance(claims, ResourceServerTokenClaims) or not claims.issuer:
+    if (
+        not isinstance(claims, ResourceServerTokenClaims)
+        or not isinstance(claims.issuer, str)
+        or not claims.issuer
+    ):
         raise ResourceServerAuthError("invalid_token", AuthMessage.INVALID_TOKEN)
     if claim_name not in claims.claims:
         raise ResourceServerAuthError(

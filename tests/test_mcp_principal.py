@@ -20,6 +20,7 @@ import unicodedata
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -33,6 +34,7 @@ from starlette.testclient import TestClient
 from pmcp.auth import (
     AuthMessage,
     ResourceServerAuthError,
+    ResourceServerTokenClaims,
     validate_resource_server_token,
 )
 
@@ -61,9 +63,10 @@ CALL = {
     "method": "tools/call",
     "params": {"name": "whoami", "arguments": {}},
 }
-# Claim values an attacker controls: delimiters, quotes, JSON fragments,
-# control characters, a lone surrogate and non-ASCII. None of these may
-# appear in any response, log record or error.
+# Claim values an attacker controls: delimiters, quotes, JSON fragments, a
+# literal backslash-n, control characters and non-ASCII. None of these may
+# appear in any response, log record or error. (A lone surrogate cannot
+# travel in a signed token; `encode_principal` is checked with one directly.)
 MALICIOUS = 'zz-PRINCIPAL-SENTINEL-é中"],["x","y"]|\\n\x07\r\n'
 
 _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -204,7 +207,7 @@ def test_cross_principal_session_equals_unknown(
         assert call_ok(
             client.post("/mcp", json=CALL, headers=on_session(alice, session))
         )
-    _assert_absent(MALICIOUS, caplog, [])
+    _assert_absent(MALICIOUS, caplog)
 
 
 def test_rotation_same_principal_allowed() -> None:
@@ -221,6 +224,29 @@ def test_rotation_same_principal_allowed() -> None:
         assert call_ok(
             client.post("/mcp", json=CALL, headers=on_session(again, session))
         )
+
+
+def test_rotation_across_client_identity_allowed() -> None:
+    """The session owner is issuer and principal only: the token's client
+    (`azp`, `client_id`) is never the SDK client identity, so a new token for
+    the same principal from another client keeps the session, and the same
+    client for another principal does not get it."""
+    harness = Harness()
+    with harness.client() as client:
+        session = open_session(
+            client, token(sub="alice", azp="app-one", client_id="app-one")
+        )
+        for azp, client_id in (("app-two", "app-two"), ("app-one", "app-three")):
+            moved = token(sub="alice", azp=azp, client_id=client_id)
+            assert call_ok(
+                client.post("/mcp", json=CALL, headers=on_session(moved, session))
+            ), (azp, client_id)
+        same_client = token(sub="bob", azp="app-one", client_id="app-one")
+        cross = client.post("/mcp", json=CALL, headers=on_session(same_client, session))
+        assert cross.status_code == 404
+    assert {user.access_token.client_id for user, _, _ in harness.users} == {
+        "pmcp-gateway"
+    }
 
 
 def test_scopes_rechecked_on_existing_session() -> None:
@@ -321,7 +347,7 @@ def test_two_subjectless_tokens_refused(
             )
             assert on_alice.status_code == 401
     assert harness.users == []
-    _assert_absent("one@example.com", caplog, [])
+    _assert_absent("one@example.com", caplog)
 
 
 def test_selected_claim_replaces_sub() -> None:
@@ -403,6 +429,73 @@ def test_principal_encoding_has_no_delimiter_or_cross_claim_collision() -> None:
         )
         user = principal_from_claims(claims, claim_name="sub")
         assert json.loads(user.access_token.subject) == [ISSUER, "sub", value]
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        pytest.param(
+            SimpleNamespace(
+                issuer=ISSUER,
+                subject="alice",
+                audience=[AUDIENCE],
+                scopes=["pmcp.read"],
+                claims={"sub": "alice"},
+            ),
+            id="duck-typed",
+        ),
+        pytest.param({"issuer": ISSUER, "claims": {"sub": "alice"}}, id="mapping"),
+        pytest.param(None, id="none"),
+        *[
+            pytest.param(
+                ResourceServerTokenClaims(
+                    issuer=issuer,
+                    subject="alice",
+                    audience=[AUDIENCE],
+                    scopes=["pmcp.read"],
+                    claims={"sub": "alice"},
+                ),
+                id=label,
+            )
+            for label, issuer in (
+                ("list-issuer", [ISSUER]),
+                ("bytes-issuer", ISSUER.encode()),
+                ("empty-issuer", ""),
+            )
+        ],
+    ],
+)
+def test_bridge_refuses_anything_but_verified_claims(claims: Any) -> None:
+    """The bridge is the one door to a session owner: an object that only
+    looks like verified claims, or claims without one string issuer, is an
+    invalid token, never a user."""
+    from pmcp.transport.principal import principal_from_claims
+
+    with pytest.raises(ResourceServerAuthError) as raised:
+        principal_from_claims(claims, claim_name="sub")
+    assert raised.value.error == "invalid_token"
+    assert raised.value.description == AuthMessage.INVALID_TOKEN
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [[ISSUER], (ISSUER,), [ISSUER, OTHER_ISSUER], ISSUER.encode(), {ISSUER}],
+)
+def test_non_string_issuer_refused_at_startup(issuer: Any) -> None:
+    """pyjwt accepts any member of a sequence as the issuer, so a non-string
+    issuer refuses to create the app, with a fixed, value-free message."""
+    from pmcp.transport.http import create_http_app
+
+    with pytest.raises(ValueError) as raised:
+        create_http_app(
+            Server("principal"),
+            auth_mode="resource-server",
+            resource_server_issuer=issuer,
+            resource_server_jwks_url=JWKS_URL,
+            resource_server_audience=AUDIENCE,
+        )
+    assert str(raised.value) == AuthMessage.RESOURCE_SERVER_ISSUER_NOT_STRING
+    assert "issuer.example" not in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -538,6 +631,8 @@ def test_no_bearer_in_sdk_user_or_downstream(caplog: pytest.LogCaptureFixture) -
         scope="pmcp.read extra",
         email="unrelated-claim-value@example.com",
         groups=["unrelated-group-value"],
+        azp="unrelated-azp-value",
+        client_id="unrelated-client-id-value",
     )
     with harness.client() as client:
         session = open_session(client, bearer)
@@ -567,8 +662,8 @@ def test_no_bearer_in_sdk_user_or_downstream(caplog: pytest.LogCaptureFixture) -
     for secret in (bearer, bearer.split(".")[1], bearer.split(".")[2]):
         assert secret not in bridged
     assert "unrelated" not in bridged
-    _assert_absent(MALICIOUS, caplog, [])
-    _assert_absent(bearer.split(".")[2], caplog, [])
+    _assert_absent(MALICIOUS, caplog)
+    _assert_absent(bearer.split(".")[2], caplog)
 
     # Downstream: only the transport and the bridge touch the inbound request
     # or the SDK user; nothing the gateway forwards can carry either.
@@ -677,13 +772,9 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, extra: list[str]) -> tuple[int, st
     return code, err.getvalue(), gs
 
 
-def _assert_absent(
-    value: str, caplog: pytest.LogCaptureFixture, outputs: list[str]
-) -> None:
-    """No 12-character window of ``value`` in any log record or output."""
-    texts = [
-        r.getMessage() + repr(r.args) + (r.exc_text or "") for r in caplog.records
-    ] + outputs
+def _assert_absent(value: str, caplog: pytest.LogCaptureFixture) -> None:
+    """No 12-character window of ``value`` in any log record."""
+    texts = [r.getMessage() + repr(r.args) + (r.exc_text or "") for r in caplog.records]
     windows = {value[i : i + 12] for i in range(max(1, len(value) - 11))}
     leaked = [t[:200] for t in texts if any(w in t for w in windows)]
     assert leaked == []

@@ -333,7 +333,7 @@ Unicode are significant), and the claim name is one top-level claim, read
 literally: a dot is part of the name, never a path, and no other claim is
 tried when it is missing. Choose a claim that stays the same for one user and
 differs between users. PMCP refuses to start if the name is blank, has
-surrounding whitespace or a control character, or is one of `iss`, `aud`,
+surrounding whitespace or a non-printable character, or is one of `iss`, `aud`,
 `azp`, `client_id`, `scope`, `scp`, `iat`, `nbf`, `exp`, `jti` or `typ`.
 `PMCP_PRINCIPAL_CLAIM` is read only from the gateway's own environment, never
 from a project file. Shared-secret mode keeps one identity for every holder of
