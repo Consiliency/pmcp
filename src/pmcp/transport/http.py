@@ -22,10 +22,11 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
@@ -40,9 +41,12 @@ from pmcp.auth import (
     AuthText,
     ResourceServerAuthError,
     ResourceServerJWKSUnavailable,
+    advertised_scopes,
     check_auth_config,
     normalize_auth_metadata,
     render_auth_message,
+    resolve_authorization_server_issuers,
+    resolve_protected_resource_metadata_url,
     sanitize_public_auth_url,
     validate_resource_server_token,
 )
@@ -450,6 +454,16 @@ def _header_names(request: Any) -> set[str]:
     }
 
 
+def _literal_route(path: str, *, endpoint: Any, name: str) -> Route:
+    """A GET route for exactly ``path`` (v14 C4): the configured URL's path,
+    literally. Starlette would read ``{...}`` as a path parameter and match
+    the decoded request path against the encoded form; here neither happens."""
+    route = Route(path, endpoint=endpoint, methods=["GET"], name=name)
+    route.path_regex = re.compile("^" + re.escape(unquote(path)) + "$")
+    route.param_convertors = {}
+    return route
+
+
 def create_http_app(
     mcp_server: Server,
     auth_token: str | None = None,
@@ -470,6 +484,7 @@ def create_http_app(
     allowed_origins: list[str] | None = None,
     remote_header_names: Callable[[], list[str] | None] | None = None,
     principal_claim: str = DEFAULT_PRINCIPAL_CLAIM,
+    authorization_server_issuers: list[str] | None = None,
 ) -> Starlette:
     """Create Starlette ASGI app with streamable-HTTP transport for MCP server.
 
@@ -483,6 +498,17 @@ def create_http_app(
         principal_claim: Resource-server mode only: the one token claim that
             names the principal each session is bound to (default ``sub``),
             validated here at startup (``pmcp.transport.principal``).
+        protected_resource_metadata_url: The protected-resource metadata URL
+            to advertise and serve. Unset in resource-server mode, it is
+            derived from ``resource_server_audience`` (RFC 9728 section 3.1)
+            when the public-URL rule accepts the result; an opaque audience
+            requires it. An explicit invalid URL refuses to start.
+        authorization_server_metadata_url: Deprecated metadata-document hint;
+            it no longer populates ``authorization_servers``.
+        authorization_server_issuers: Issuer identities for
+            ``authorization_servers``. Default: the validating issuer in
+            resource-server mode, nothing otherwise. In resource-server mode
+            the set must equal the validating issuer exactly.
 
     Returns:
         Starlette application with /mcp, /health, and /metrics endpoints.
@@ -491,14 +517,6 @@ def create_http_app(
         app=mcp_server,
         json_response=False,  # Use SSE stream for responses (standard)
         stateless=False,  # Maintain session state across requests
-    )
-    auth_metadata = normalize_auth_metadata(
-        protected_resource_metadata_url=protected_resource_metadata_url,
-        authorization_server_metadata_url=authorization_server_metadata_url,
-        oidc_issuer_url=oidc_issuer_url,
-        oidc_discovery_url=oidc_discovery_url,
-        client_id_metadata_document_url=client_id_metadata_document_url,
-        declared_scopes=declared_scopes,
     )
     effective_auth_mode = auth_mode
     if effective_auth_mode is None:
@@ -542,6 +560,47 @@ def create_http_app(
             required_scopes if effective_auth_mode == "resource-server" else None
         ),
     )
+    resource_server = effective_auth_mode == "resource-server"
+    # Authorization discovery (v14 C4), from operator configuration only --
+    # never Host, Forwarded or anything else of a request.
+    metadata_choice = resolve_protected_resource_metadata_url(
+        protected_resource_metadata_url or None,
+        resource_server=resource_server,
+        audience=resource_server_audience,
+    )
+    if metadata_choice.derived_rejected:
+        logger.warning(
+            "Protected-resource metadata is not advertised: the URL derived from "
+            "the resource-server audience is not accepted by the public auth URL "
+            "rule. Set --protected-resource-metadata-url to publish metadata."
+        )
+    advertised_issuers = resolve_authorization_server_issuers(
+        authorization_server_issuers,
+        resource_server=resource_server,
+        validating_issuer=resource_server_issuer,
+    )
+    if authorization_server_metadata_url:
+        logger.warning(
+            "authorization_server_metadata_url is deprecated: it no longer "
+            "populates authorization_servers, which now lists issuer identities "
+            "(authorization_server_issuers, or the validating issuer in "
+            "resource-server mode)."
+        )
+    # The scopes a client is told to request: in a 401/403 challenge and in
+    # `scopes_supported`, never `offline_access` (still enforced if required).
+    challenge_scope = (
+        " ".join(advertised_scopes(required_scopes)) if resource_server else ""
+    )
+    if declared_scopes is None and resource_server:
+        declared_scopes = required_scopes
+    auth_metadata = normalize_auth_metadata(
+        protected_resource_metadata_url=metadata_choice.url,
+        authorization_server_metadata_url=authorization_server_metadata_url,
+        oidc_issuer_url=oidc_issuer_url,
+        oidc_discovery_url=oidc_discovery_url,
+        client_id_metadata_document_url=client_id_metadata_document_url,
+        declared_scopes=advertised_scopes(declared_scopes),
+    )
     diagnostics = GatewayDiagnosticsInfo(
         transport="http",
         header_compatibility={
@@ -568,7 +627,7 @@ def create_http_app(
             parsed = _origin_host_port(_origin)
             if parsed is not None:
                 _allowed_host_names.add(parsed[0])
-        for _url in (resource_server_audience, protected_resource_metadata_url):
+        for _url in (resource_server_audience, metadata_choice.url):
             if _url:
                 parsed_url = urlparse(_url)
                 if parsed_url.hostname:
@@ -726,10 +785,9 @@ def create_http_app(
         payload: dict[str, object] = {
             "resource": _canonical_resource(),
         }
-        if auth_metadata.authorization_server_metadata_url:
-            payload["authorization_servers"] = [
-                auth_metadata.authorization_server_metadata_url
-            ]
+        # Issuer identities (v14 C4), never a metadata-document URL.
+        if advertised_issuers:
+            payload["authorization_servers"] = list(advertised_issuers)
         if auth_metadata.oidc_issuer_url:
             payload["issuer"] = auth_metadata.oidc_issuer_url
         if auth_metadata.client_id_metadata_document_url:
@@ -800,7 +858,7 @@ def create_http_app(
                 return _reject(
                     401,
                     AuthMessage.UNAUTHORIZED,
-                    headers=_auth_headers(for_request=True),
+                    headers=_auth_headers(for_request=True, scope=challenge_scope),
                 )
             try:
                 if resource_jwks is None:
@@ -841,13 +899,12 @@ def create_http_app(
                 )
             except ResourceServerAuthError as exc:
                 if exc.error == "insufficient_scope":
-                    scope = " ".join(required_scopes or [])
                     logger.debug("handle_mcp [%s]: 403 insufficient scope", request_id)
                     return _reject(
                         403,
                         AuthMessage.FORBIDDEN,
                         headers=_auth_headers(
-                            for_request=True, error=exc.error, scope=scope
+                            for_request=True, error=exc.error, scope=challenge_scope
                         ),
                     )
                 logger.debug("handle_mcp [%s]: 401 invalid token", request_id)
@@ -1099,10 +1156,9 @@ def create_http_app(
                     render_auth_message(AuthMessage.METADATA_NEEDS_RESOURCE)
                 )
             routes.append(
-                Route(
+                _literal_route(
                     metadata_path,
                     endpoint=handle_protected_resource_metadata,
-                    methods=["GET"],
                     name="protected-resource-metadata",
                 )
             )

@@ -386,9 +386,10 @@ class TestHttpObservabilityContracts:
         response = client.post("/mcp", content=b"{}")
 
         assert response.status_code == 401
+        # v14 C4: normal startup derives and advertises the metadata URL.
         assert (
-            'resource="https://pmcp.example/mcp"'
-            in response.headers["www-authenticate"]
+            'resource_metadata="https://pmcp.example/.well-known/'
+            'oauth-protected-resource/mcp"' in response.headers["www-authenticate"]
         )
 
     def test_resource_server_insufficient_scope_gets_403_challenge(self) -> None:

@@ -220,6 +220,8 @@ class GatewayServer:
         required_scopes: list[str] | None = None,
         allowed_origins: list[str] | None = None,
         principal_claim: str = "sub",
+        protected_resource_metadata_url: str | None = None,
+        authorization_server_issuers: list[str] | None = None,
     ) -> None:
         # Exact-value redaction of resolved secrets on every log record
         # (Consiliency/pmcp#487 plan 3.7); idempotent.
@@ -252,6 +254,12 @@ class GatewayServer:
         # Resource-server mode: the claim each HTTP session is bound to,
         # validated by `create_http_app` at startup (v14 C5).
         self._principal_claim = principal_claim
+        # Authorization discovery (v14 C4): an explicit metadata URL (else
+        # derived from the audience in resource-server mode) and the issuer
+        # identities to advertise (else the validating issuer), both checked
+        # by `create_http_app` at startup.
+        self._protected_resource_metadata_url = protected_resource_metadata_url
+        self._authorization_server_issuers = authorization_server_issuers
         # Lock directory - None means use global default (~/.pmcp)
         self._lock_dir: Path | None = Path(lock_dir) if lock_dir else None
 
@@ -1128,6 +1136,8 @@ class GatewayServer:
                 allowed_origins=self._allowed_origins,
                 remote_header_names=self._gateway_tools.remote_header_names,
                 principal_claim=self._principal_claim,
+                protected_resource_metadata_url=self._protected_resource_metadata_url,
+                authorization_server_issuers=self._authorization_server_issuers,
             )
             logger.info(
                 f"MCP Gateway server started (http://{self._host}:{self._port})"

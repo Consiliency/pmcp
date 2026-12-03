@@ -15,7 +15,15 @@ from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from itertools import product
 from typing import Any, Literal, NamedTuple
 from urllib.error import HTTPError
-from urllib.parse import ParseResult, parse_qsl, quote, urlparse, urlunparse
+from urllib.parse import (
+    ParseResult,
+    parse_qsl,
+    quote,
+    urlparse,
+    urlsplit,
+    urlunparse,
+    urlunsplit,
+)
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import aiohttp
@@ -201,6 +209,20 @@ class AuthMessage:
         "resource_server_audience (--oauth-audience) or an absolute "
         "protected_resource_metadata_url."
     )
+    # -- authorization discovery (v14 C4) --
+    METADATA_URL_REQUIRED = AuthText(
+        "resource-server auth mode with an audience that is not an absolute "
+        "http(s) URL requires an explicit protected_resource_metadata_url "
+        "(--protected-resource-metadata-url)."
+    )
+    AUTHORIZATION_SERVER_ISSUER_INVALID = AuthText(
+        "Each authorization server issuer must be an absolute http(s) URL with "
+        "no whitespace, user information, query or fragment."
+    )
+    AUTHORIZATION_SERVER_ISSUERS_MISMATCH = AuthText(
+        "In resource-server auth mode the advertised authorization server "
+        "issuers must equal the validating issuer exactly."
+    )
     PRINCIPAL_CLAIM_INVALID = AuthText(
         "The principal claim must be one nonblank top-level claim name, with no "
         "non-printable characters or surrounding whitespace."
@@ -316,6 +338,158 @@ def check_auth_config(
     for scope in required_scopes or ():
         if not _scopes_field(scope) or " " in scope:
             raise ValueError(render_auth_message(AuthMessage.REQUIRED_SCOPE_INVALID))
+
+
+#: RFC 9728 section 3: the well-known suffix of protected-resource metadata.
+PROTECTED_RESOURCE_WELL_KNOWN = "/.well-known/oauth-protected-resource"
+
+#: Never advertised in a challenge `scope` or in `scopes_supported` (v14 C4):
+#: a refresh-token grant is the client's business, not this resource's.
+UNADVERTISED_SCOPES = frozenset({"offline_access"})
+
+
+def advertised_scopes(scopes: Iterable[str] | None) -> list[str]:
+    """`scopes` in order, without duplicates or `UNADVERTISED_SCOPES`."""
+    return [
+        scope
+        for scope in dict.fromkeys(scopes or ())
+        if scope not in UNADVERTISED_SCOPES
+    ]
+
+
+def _is_url_audience(audience: object) -> bool:
+    """An audience PMCP can derive metadata from: an http(s) scheme and an
+    authority. Anything else (``api://x``, ``urn:...``, a bare name) is opaque."""
+    if not isinstance(audience, str):
+        return False
+    try:
+        parts = urlsplit(audience)
+    except ValueError:
+        return False
+    return parts.scheme in {"http", "https"} and bool(parts.netloc)
+
+
+def derive_protected_resource_metadata_url(audience: str) -> str | None:
+    """RFC 9728 section 3.1, from the operator's audience only.
+
+    ``scheme://authority/.well-known/oauth-protected-resource<path>``: the
+    path as configured (an empty or ``/`` path gives the root well-known URL),
+    query and fragment dropped. ``None`` for an opaque audience. The result is
+    a candidate, not a validated URL: the caller checks it with
+    `check_auth_config` before it is advertised or routed. Nothing of a
+    request (Host, Forwarded, the URL it came to) is an input."""
+    if not _is_url_audience(audience):
+        return None
+    parts = urlsplit(audience)
+    path = "" if parts.path in {"", "/"} else parts.path
+    return urlunsplit(
+        (parts.scheme, parts.netloc, PROTECTED_RESOURCE_WELL_KNOWN + path, "", "")
+    )
+
+
+@dataclass(frozen=True)
+class ProtectedResourceMetadataURL:
+    """What `resolve_protected_resource_metadata_url` decided."""
+
+    #: The URL to advertise and route, or None for no metadata.
+    url: str | None
+    #: True when a derived URL was refused by the public-URL rule: the caller
+    #: warns once and keeps today's startup without metadata.
+    derived_rejected: bool = False
+
+
+def resolve_protected_resource_metadata_url(
+    explicit: str | None,
+    *,
+    resource_server: bool,
+    audience: str | None,
+) -> ProtectedResourceMetadataURL:
+    """The protected-resource metadata URL from operator configuration.
+
+    An explicit URL is checked by `check_auth_config` (the public-URL rule)
+    and refuses to start when invalid, in every auth mode. Unset in
+    resource-server mode, a URL audience derives one
+    (`derive_protected_resource_metadata_url`); a derived URL the rule refuses
+    is reported as ``derived_rejected`` -- no metadata, startup unchanged --
+    and the rule is not relaxed for loopback or private audiences. An opaque
+    audience refuses to start without an explicit URL. Outside resource-server
+    mode nothing is derived."""
+    if explicit:
+        check_auth_config(metadata_url=explicit)
+        return ProtectedResourceMetadataURL(explicit)
+    if not resource_server or not audience:
+        return ProtectedResourceMetadataURL(None)
+    derived = derive_protected_resource_metadata_url(audience)
+    if derived is None:
+        raise ValueError(render_auth_message(AuthMessage.METADATA_URL_REQUIRED))
+    try:
+        check_auth_config(metadata_url=derived)
+    except ValueError:
+        return ProtectedResourceMetadataURL(None, derived_rejected=True)
+    return ProtectedResourceMetadataURL(derived)
+
+
+def _is_issuer_identity(value: object) -> bool:
+    """URL syntax of an issuer identifier (RFC 8414 section 2): an absolute
+    http(s) URL with a host and no whitespace or other non-printable
+    character, backslash, user information, query or fragment. Syntax only:
+    the string is never rewritten, and no host rule beyond syntax applies --
+    the issuer is the one the operator validates tokens against."""
+    if not isinstance(value, str) or not value.isprintable() or " " in value:
+        return False
+    if "\\" in value:
+        return False
+    try:
+        parts = urlsplit(value)
+        hostname = parts.hostname
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in {"http", "https"}
+        and bool(hostname)
+        and "@" not in parts.netloc
+        and not parts.query
+        and not parts.fragment
+        and "?" not in value
+        and "#" not in value
+    )
+
+
+def resolve_authorization_server_issuers(
+    explicit: Iterable[str] | None,
+    *,
+    resource_server: bool,
+    validating_issuer: str | None,
+) -> list[str]:
+    """The issuer identities advertised in `authorization_servers` (v14 C4).
+
+    Explicit issuers, else -- in resource-server mode only -- the validating
+    issuer; outside that mode an unset list advertises nothing. Every
+    advertised string must have issuer URL syntax and is kept exactly as
+    configured (a trailing slash included), duplicates dropped. In
+    resource-server mode the advertised set must equal the validating issuer
+    set exactly -- today one issuer -- or startup is refused; the number of
+    entries is not the test. There is no multi-issuer validator: each
+    advertised issuer must be one PMCP validates."""
+    if explicit is None:
+        listed: list[object] = [validating_issuer] if resource_server else []
+    else:
+        listed = list(explicit)
+    checked = [*listed, validating_issuer] if resource_server else listed
+    # A bare string would iterate as characters: a list is required.
+    if isinstance(explicit, str) or not all(
+        _is_issuer_identity(issuer) for issuer in checked
+    ):
+        raise ValueError(
+            render_auth_message(AuthMessage.AUTHORIZATION_SERVER_ISSUER_INVALID)
+        )
+    advertised = [str(issuer) for issuer in dict.fromkeys(listed)]
+    if resource_server and set(advertised) != {validating_issuer}:
+        raise ValueError(
+            render_auth_message(AuthMessage.AUTHORIZATION_SERVER_ISSUERS_MISMATCH)
+        )
+    return advertised
 
 
 def _check_registry_fields() -> None:
@@ -1598,7 +1772,8 @@ def parse_www_authenticate(header: str) -> AuthChallengeInfo | None:
 
 
 def protected_resource_metadata_urls(endpoint_url: str) -> list[str]:
-    """Return candidate OAuth protected-resource metadata URLs for an endpoint."""
+    """Candidate OAuth protected-resource metadata URLs for a downstream
+    endpoint, in the order to try them: path-scoped, then root."""
     try:
         parsed = urlparse(endpoint_url)
     except ValueError:
@@ -1608,10 +1783,13 @@ def protected_resource_metadata_urls(endpoint_url: str) -> list[str]:
     if not parsed.scheme or not parsed.netloc:
         return []
     root = urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
-    candidates = [f"{root}/.well-known/oauth-protected-resource"]
+    candidates: list[str] = []
     path = parsed.path.rstrip("/")
+    # Path-scoped first, root fallback second (RFC 9728 section 3.1; v14 C4):
+    # a server that hosts several resources answers the path-scoped URL.
     if path:
-        candidates.append(f"{root}/.well-known/oauth-protected-resource{path}")
+        candidates.append(f"{root}{PROTECTED_RESOURCE_WELL_KNOWN}{path}")
+    candidates.append(f"{root}{PROTECTED_RESOURCE_WELL_KNOWN}")
     return candidates
 
 
