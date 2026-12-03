@@ -618,10 +618,15 @@ def test_cli_constructor_app_metadata_wiring(
             )
         assert exited.value.code == 1
         err = capsys.readouterr().err
-        assert err == (
+        # Startup logging (for example asyncio's selector line, emitted at
+        # DEBUG when an earlier test left the root logger there) may precede
+        # the refusal; the refusal itself is the only non-log line.
+        refusal = [line for line in err.splitlines() if not line.startswith("[")]
+        assert refusal == [
             "error: PMCP_AUTHORIZATION_SERVER_ISSUERS must be a JSON array of "
-            "issuer URL strings.\n"
-        )
+            "issuer URL strings."
+        ]
+        assert bad not in err
     # Both names are operator-only gateway settings.
     for name in (
         "PMCP_PROTECTED_RESOURCE_METADATA_URL",
