@@ -2159,8 +2159,15 @@ class ClientManager:
         tasks_by_name: dict[str, asyncio.Task[None]] = {}
         tasks: list[asyncio.Task[None]] = []
         for config in configs:
-            # Eager startup takes ownership even when its handshake fails.
-            self._lazy_configs.pop(config.name, None)
+            # Withdraw superseded hint authority. Other generation changes
+            # retain their existing failed-start recovery and error reporting.
+            lazy = self._lazy_configs.get(config.name)
+            if (
+                lazy is not None
+                and lazy.trust_tool_hints != config.trust_tool_hints
+                and self._superseded(lazy)
+            ):
+                self._lazy_configs.pop(config.name, None)
             task = tasks_by_name.get(config.name)
             if task is None:
                 task = self._track_background_task(
@@ -2676,9 +2683,15 @@ class ClientManager:
             # The config still published for the name: the caller's, or the
             # replacement it was re-resolved for (#499 r1 G1).
             current = ready[0]
-            # A restart's teardown may have registered the superseded config.
-            # Do not leave it available for a later lazy start on failure.
-            self._lazy_configs.pop(current.name, None)
+            # A restart's teardown may have restored superseded hint trust.
+            # Leave unrelated failed-start recovery semantics unchanged.
+            lazy = self._lazy_configs.get(current.name)
+            if (
+                lazy is not None
+                and lazy.trust_tool_hints != current.trust_tool_hints
+                and self._superseded(lazy)
+            ):
+                self._lazy_configs.pop(current.name, None)
             try:
                 await self._connect_singleflight(
                     current, retry=retry, secrets=_with_overlay(secrets, current.name)

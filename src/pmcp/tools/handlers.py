@@ -1382,8 +1382,9 @@ class GatewayTools:
         risk = tool.risk_hint
         if strict and not trusted and risk == RiskHint.LOW:
             risk = RiskHint.MEDIUM
-        return tool.model_copy(
-            update={
+        return ToolInfo.model_validate(
+            {
+                **tool.model_dump(),
                 "risk_hint": risk,
                 "risk_hint_trusted": trusted,
                 "risk_hint_basis": "operator"
@@ -2576,12 +2577,11 @@ class GatewayTools:
                 config.name for config in configs
             }
             self._client_manager.register_lazy_configs(resolution.lazy_configs)
-            # Only the newly resolved lazy definitions remain startable on
-            # demand. In particular, teardown may have re-registered an old
-            # definition of a now-eager server whose reconnect could fail.
-            self._client_manager.prune_lazy_configs(
-                {config.name for config in resolution.lazy_configs}
-            )
+            # Preserve same-definition recovery for eager servers too.
+            # The connection attempt clears superseded lazy hint authority;
+            # discovery uses the published definition even if preparation
+            # fails before a new connection can be attempted.
+            self._client_manager.prune_lazy_configs(set(keep_by_name))
 
             errors: list[str] = list(disconnect_errors)
             if to_connect:

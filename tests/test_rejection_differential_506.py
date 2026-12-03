@@ -358,6 +358,9 @@ def npx(host: Host, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setenv("PATH", str(directory))
     for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "FIRECRAWL_API_KEY"):
         monkeypatch.delenv(name, raising=False)
+    # This differential pins default behavior; the opt-in floor has its own
+    # live/cached/provisioning matrix in test_mcp_annotation_trust.py.
+    monkeypatch.delenv("PMCP_STRICT_TOOL_HINTS", raising=False)
     monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
     yield directory
 
@@ -424,6 +427,22 @@ def test_without_a_rejection_every_answer_is_main_s(
     assert [s["step"] for s in run.steps] == [s["step"] for s in golden]
     for step, expected in zip(run.steps, golden):
         for field, value in expected.items():
+            if step["step"] == "provision" and field == "output":
+                # R5 adds provenance to CapabilityCards. This fake server has
+                # no annotations and no operator trust, so assert the exact
+                # three additions in the expected cards. Compare every old
+                # field, including risk_hint, and reject any other additions.
+                value = dict(value)
+                if "new_tools" in value:
+                    value["new_tools"] = [
+                        {
+                            **card,
+                            "risk_hint_source": "heuristic",
+                            "risk_hint_trusted": False,
+                            "risk_hint_basis": "heuristic",
+                        }
+                        for card in value["new_tools"]
+                    ]
             assert step[field] == value, (step["step"], field)
 
 

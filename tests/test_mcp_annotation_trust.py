@@ -744,3 +744,28 @@ async def test_manifest_provision_cards_match_catalog(tmp_path, monkeypatch, pat
         "risk_hint_basis",
     ):
         assert card[field] == expected[field]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["connect_server", "connect_all"])
+@pytest.mark.parametrize("change", ["none", "credential", "trust"])
+async def test_eager_failure_preserves_recovery_unless_hint_authority_changed(
+    tmp_path, monkeypatch, method, change
+):
+    """Hint revocation must not change unrelated failed-start recovery."""
+    old = _load_config(tmp_path)
+    replacement = _load_config(tmp_path, trusted=change != "trust")
+    if change == "credential":
+        replacement.config.env = {"API_KEY": "rotated-test-value"}
+    manager = ClientManager()
+    manager.register_lazy_configs([old])
+
+    async def failed(*args, **kwargs):
+        raise ConnectionError("fake handshake failed")
+
+    monkeypatch.setattr(manager, "_connect_with_retry", failed)
+    target = [replacement] if method == "connect_all" else replacement
+    errors = await getattr(manager, method)(target)
+    assert errors
+    assert manager.published_configs()["sample"] == replacement
+    assert manager.is_lazy_server("sample") == (change != "trust")
