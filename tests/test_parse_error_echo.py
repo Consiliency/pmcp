@@ -1239,6 +1239,8 @@ _NOT_HTTP_CLIENTS = frozenset(
         # primitives, parsers and models, the server side, metrics.
         "anyio",
         "dotenv",
+        # Probe timeout types only; HTTP I/O stays in the registered httpx2 client.
+        "httpcore2",
         "jsonschema",
         "jwt",
         "mcp_types",
@@ -1795,7 +1797,29 @@ async def _drive_remote(transport: str, port: int) -> Any:
     return errors, [status.last_error for status in manager.get_all_server_statuses()]
 
 
+async def _drive_wire_probe(transport: str, port: int) -> Any:
+    from pmcp.client.probe import probe_server
+    from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig
+
+    return await probe_server(
+        ResolvedServerConfig(
+            name="probe",
+            source="custom",
+            config=RemoteMcpServerConfig(type=transport, url=_GRID_URL[0]),
+        ),
+        timeout=1,
+    )
+
+
 _HTTP_SITE_DRIVERS: dict[str, list[Any]] = {
+    "client/probe.py::_connection": [
+        functools.partial(_drive_wire_probe, "http"),
+        functools.partial(_drive_wire_probe, "sse"),
+    ],
+    "client/probe.py::_http_client": [
+        functools.partial(_drive_wire_probe, "http"),
+        functools.partial(_drive_wire_probe, "sse"),
+    ],
     "manifest/version_checker.py::get_npm_version": [
         functools.partial(_drive_version, "get_npm_version")
     ],

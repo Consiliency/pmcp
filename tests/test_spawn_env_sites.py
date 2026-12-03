@@ -147,6 +147,18 @@ async def _connect_stdio(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+async def _probe_stdio(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pmcp.client.probe import probe_server
+
+    await probe_server(
+        ResolvedServerConfig(
+            name="s372",
+            source="custom",
+            config=LocalMcpServerConfig(command=sys.executable, args=["-c", "pass"]),
+        )
+    )
+
+
 async def _check_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     await environment.check_cli("python", [sys.executable, "--version"])
 
@@ -212,6 +224,7 @@ DRIVERS: dict[tuple[str, str], Callable[[pytest.MonkeyPatch], Awaitable[None]]] 
     # `pmcp upgrade`'s installer, through the echoing runner (round 4).
     ("pmcp.child_output", "run_echoed"): _upgrade,
     ("pmcp.client.manager", "_connect_stdio"): _connect_stdio,
+    ("pmcp.client.probe", "_connection"): _probe_stdio,
     ("pmcp.manifest.environment", "check_cli"): _check_cli,
     ("pmcp.manifest.environment", "get_cli_help"): _cli_help,
     ("pmcp.manifest.installer", "install_server"): _install,
