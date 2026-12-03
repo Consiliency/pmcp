@@ -63,7 +63,7 @@ After **R8 + P2** freeze, obtain independent cross-vendor ratification of these 
 - **Interfaces provided**: `IF-0-DESIGN-1`, `reviewed pilot profile`
 - **Interfaces consumed**: `early Skills contract` from SL-0, `IF-0-REPAIR-1 (pre-existing)`, `IF-0-REPAIR-2 (pre-existing)`, `IF-0-REPAIR-3 (pre-existing)`, `IF-0-REPAIR-4 (pre-existing)`, `IF-0-PROVE-1 (pre-existing)`
 - **Parallel-safe**: no
-- test: Follow the same malformed peer, timeout/cancellation, output-schema violation and tolerated legacy result through both seams. Record observations, unknowns, authorization and redaction controls using the completed REPAIR receipts, P3 probe evidence, `ClientManager._send_request` (`src/pmcp/client/manager.py:5174`), `GatewayServer._handle_call_tool` (`src/pmcp/server.py:394`), `create_http_app` (`src/pmcp/transport/http.py:447`) and PROVE's tracked `docs/qualification/v14-wire-matrix.json`.
+- test: Follow the same malformed peer, timeout/cancellation, output-schema violation and tolerated legacy result through both seams. Record observations, unknowns, authorization and redaction controls using the completed REPAIR receipts, P3 probe evidence, `ClientManager._send_request` (`src/pmcp/client/manager.py:5566`), `GatewayServer._handle_call_tool` (`src/pmcp/server.py:450`), `create_http_app` (`src/pmcp/transport/http.py:479`) and PROVE's tracked `docs/qualification/v14-wire-matrix.json`.
 - impl: Write the contracts below. Record the selected pilot inputs in the PR B evidence directory for the feature owners.
 - verify: V_B checks the accepted PR A snapshot and PR B bytes. Record cross-vendor objections and their resolutions per EC.
 
