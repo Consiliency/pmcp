@@ -1561,6 +1561,7 @@
         "SL-0",
         "SL-1",
         "SL-2",
+        "SL-4",
         "SL-3"
       ],
       "lifecycle": [],
@@ -1577,7 +1578,7 @@
       "status": "committed",
       "task_summary": null,
       "type": "phase",
-      "updated_at": "2026-12-03T08:06:31.007591+00:00"
+      "updated_at": "2026-12-03T08:32:53+00:00"
     },
     {
       "acceptance_criteria_count": null,
@@ -1588,7 +1589,8 @@
         "IF-0-DESIGN-1"
       ],
       "lanes": [
-        "SL-0"
+        "SL-0",
+        "SL-1"
       ],
       "lifecycle": [],
       "owner_skill": "codex-plan-phase",
@@ -1604,7 +1606,7 @@
       "status": "committed",
       "task_summary": null,
       "type": "phase",
-      "updated_at": "2026-12-03T08:06:31.007591+00:00"
+      "updated_at": "2026-12-03T08:32:53+00:00"
     }
   ],
   "schema_version": 1

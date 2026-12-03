@@ -1,19 +1,21 @@
 ---
 phase_loop_plan_version: 1
 phase: PROVE
+acceptance_criteria_count: 3
+task_summary: Qualify both wire roles on SDK 2.2.0 and 2.3.0, gate isolated doctor probes on target eligibility, and publish the reviewed matrix.
 roadmap: specs/phase-plans-v14.md
-roadmap_sha256: ceeb33bb8a9dd8278188b97dd4594552469fecafd7a31a2aabec7171d8278e67
+roadmap_sha256: 012d222bd6de37cdebf83d26afe4487a41975a8581d89c37ee3ec5f3f8ca90a2
 ---
 # PROVE: Wire qualification and isolated diagnostics
 
 ## Context
 
-Deliver C3 (wire evidence) and C8 (operator diagnostics) in three PRs. PMCP serves upstream clients through the SDK and speaks to downstream peers through its own client manager. A successful upstream discovery request says nothing about the downstream role. Start P1 on the 2.2.0 lock alongside REPAIR. P2 waits for P1 and R2. P3 modules wait for R6, and its CLI integration also waits for R4. Full phase closeout consumes REPAIR. No owner decision is due here.
+Deliver C3 (wire evidence) and C8 (operator diagnostics) in packets P1–P3. PMCP serves upstream clients through the SDK and speaks to downstream peers through its own client manager. A successful upstream discovery request says nothing about the downstream role. Start P1 on the 2.2.0 lock alongside REPAIR. P2 waits for P1 and R2. P3a may land as a modules-only PR after R6. P3b needs both P3a and R4. Full phase closeout consumes REPAIR. No owner decision is due here.
 
 ## Interface Freeze Gates
 
-- [ ] IF-0-PROVE-1 — Freeze the matrix keyed by PMCP role, peer protocol era, transport, actual SDK version and case. Record observed wire result or explicit unsupported/unknown, plus the proving selector. Doctor reports only versions observed on a fresh bounded probe for that server.
-- [ ] IF-0-VC-2 — The prepared interpreter asserts its SDK version before collection. Each supported matrix cell and the doctor entry point have an exercised control, a failing observable and a durable receipt.
+- [ ] IF-0-PROVE-1 — Publish the SL-3 metadata-only JSON matrix at `docs/qualification/v14-wire-matrix.json`, keyed by PMCP role, peer protocol era, transport, actual SDK version and case. Record observed wire result or explicit unsupported/unknown, plus the proving selector. Doctor reports only versions observed on a fresh bounded probe for that server.
+- [ ] IF-0-VC-2 (plan-local) — The prepared interpreter asserts its SDK version before collection. Each supported matrix cell and the doctor entry point have an exercised control, a failing observable and a durable receipt.
 
 ## Lane Index & Dependencies
 
@@ -27,15 +29,22 @@ SL-1 — P2 serial SDK qualification
   Blocks: SL-3
   Parallel-safe: no
 
-SL-2 — P3 isolated doctor probes
+SL-2 — P3a isolated probe module
   Depends on: (none)
+  Blocks: SL-3, SL-4
+  Parallel-safe: no
+
+SL-4 — P3b doctor command integration
+  Depends on: SL-2
   Blocks: SL-3
   Parallel-safe: no
 
 SL-3 — Evidence and documentation closeout
-  Depends on: SL-0, SL-1, SL-2
+  Depends on: SL-0, SL-1, SL-2, SL-4
   Blocks: (none)
   Parallel-safe: no
+
+External gates require admission before machine dispatch. Hold SL-1 for R2, SL-2 for R6, SL-4 for R4 and SL-3 for REPAIR closeout, even when the in-phase graph reports a ready lane. After P1 lands, R6 owns the oracle transition in `tests/mcp2x/test_wire_baseline.py`. P2 uses the merged oracle for its checkout.
 
 ## Lanes
 
@@ -47,120 +56,163 @@ SL-3 — Evidence and documentation closeout
 - **Interfaces consumed**: `GatewayServer (pre-existing)`, `ClientManager (pre-existing)`
 - **Parallel-safe**: no
 - test: Drive the actual gateway HTTP app with a wire client, and the production downstream client against a controlled peer. Capture sanitized request/response expectations. Pair each rejected mismatch with an otherwise identical valid request.
-- impl: Cover discovery versus initialize, version/method/name headers disagreeing with the body, private/zero cache defaults and shortened legacy idle expiry. Establish a session, expire it, observe 404, then initialize a new session and complete a fresh read. Count dispatches to exclude replay. Keep 2025-11-25 and earlier supported cases. For a modern-only downstream, assert the actual unsupported boundary. Use the same four role/era rows in P2.
-- verify: V1 on locked 2.2.0. Assert HTTP status **and** JSON-RPC body on mismatches. The diagnostics header table in `src/pmcp/transport/http.py` is descriptive and cannot supply the oracle.
+- impl: Cover discovery versus initialize, version/method/name headers disagreeing with the body, private/zero cache defaults and shortened legacy idle expiry. Shorten `session_idle_timeout` in the fixture by monkeypatching `pmcp.transport.http.StreamableHTTPSessionManager` with `functools.partial`, following `test_legacy_sessions_reclaim_capacity` (`tests/test_transport_http.py:58`). Use the real app without editing `http.py`. Establish a session, expire it, observe 404, then initialize a new session and complete a fresh read. Count dispatches to exclude replay. Keep 2025-11-25 and earlier supported cases. For a modern-only peer that rejects legacy initialize with structured `-32022`, assert failed negotiation, zero ordinary calls and no modern discovery by ClientManager. Separately force an initialize success selecting an unknown revision. Pre-R6, `_send_initialize` (`src/pmcp/client/manager.py:5320`) records it and sends initialized. Assert this tolerated selection as unsupported modern behavior. R6 changes that oracle to `UnsupportedProtocolVersion` before initialized and preserves the legacy control. Use the same four role/era rows in P2.
+- verify: V1 on locked 2.2.0. Assert HTTP status **and** JSON-RPC body on mismatches. The diagnostics header table `_KNOWN_HEADER_NAMES` (`src/pmcp/transport/http.py:396`) is descriptive and cannot supply the oracle.
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-0.1 | test | (none) | `tests/mcp2x/test_wire_baseline.py` | `test_role_era_wire` | V1 |
+| SL-0.1 | test | (none) | `tests/mcp2x/test_wire_baseline.py` | whole baseline file | V1 |
 | SL-0.2 | impl | SL-0.1 | `tests/fixtures/mcp_wire/**` | (none) | V1 |
 | SL-0.3 | verify | SL-0.2 | baseline | (none) | V1 |
 
 ### SL-1 — P2 serial SDK qualification
 
 - **Scope**: Characterize released 2.2 floor and 2.3 candidate with P1 and R2's frozen SSE behavior before considering a lock change.
-- **Owned files**: `tests/mcp2x/test_sdk_qualification.py`, `.github/workflows/test.yml`, `uv.lock`
+- **Owned files**: `tests/mcp2x/test_sdk_qualification.py`, `.github/workflows/sdk-qualification.yml`
 - **Interfaces provided**: `released SDK matrix`
 - **Interfaces consumed**: `two-role wire baseline`, `IF-0-REPAIR-1 (pre-existing)`
 - **Parallel-safe**: no
 - test: Use the production streamable HTTP path below and above the R2 byte limit. Expect the recorded transport/version enforcement status, typed failure where supported, pending-call cleanup, owner-task transport exit, closed HTTP client and successful fresh call with no replay. Exercise unchanged legacy SSE.
-- impl: Add one serial qualification job with independent prepared interpreters. Run the same real gateway schemas on both with `get_tool_input_schema` unset. Exercise a valid and mismatched annotated `Mcp-Param`, record the response and actual `tools/list` fallback's policy/audit effects (including whether listing ran). Characterize differences per version. Qualify registration of custom handlers, extension declarations and upstream `server/discover` against both SDKs and record which APIs can serve S0. S0 owns the startup fixture proving typed disablement with ordinary handlers working at the floor when an API is missing. Its success gates S0.
-- verify: V2 on hosted CI, with Python 3.10 resolution and runtime, the exact 2.2.0 floor and a released 2.3 patch. Preserve the existing range, install/minimum-version smoke, coverage and workflow guards. Retain 2.2.0 in the matrix if a separate evidence-backed decision updates the lock. Later hook wiring needs signature proof and a serialized `server.py` slot. E2/T2 inherit the qualification pattern.
+- impl: Add one standalone advisory job outside `ci-required`. Resolve isolated Python 3.10 environments for `mcp==2.2.0` and `mcp==2.3.0` and run them serially. The qualification test branches on the imported release: on 2.2 explicitly exercise and assert unsupported caller-settable enforcement, on 2.3 prove streamable enforcement. Both assert legacy SSE is unsupported. No skip/xfail can establish a result. The same test file must pass in the ordinary locked 2.2.0/Python 3.12 `test` job. Require Python 3.10 only in the qualification matrix. Run the same real gateway schemas on both with `get_tool_input_schema` unset. Exercise a valid and mismatched annotated `Mcp-Param`, record the response and actual `tools/list` fallback's policy/audit effects (including whether listing ran). Characterize differences per version. Qualify registration of custom handlers, extension declarations and upstream `server/discover` against both SDKs and record which APIs can serve S0. Save the metadata-only P2 handler/declaration/discovery rows with the version-matched JUnit in the P2 run receipt. Retain it for PR A and SL-3. S0 owns the startup fixture proving typed disablement with ordinary handlers working at the floor when an API is missing. Its success gates S0.
+- verify: V2 on hosted CI, with Python 3.10 resolution and runtime, the exact 2.2.0 floor and the released `mcp==2.3.0` candidate. Preserve the existing range, install/minimum-version smoke, coverage and workflow guards. Use SHA-pinned actions, read-only permissions, a bounded job timeout and PR triggers without tags or privileged events, meeting `scripts/check_workflows.py`. Keep `test.yml`, guard files and `uv.lock` outside P2. A lock promotion needs a separate evidence-backed PR. The new filename is outside the current `release-diff-ack` guarded path list. If that guard subsequently matches it, the owner reviews the diff, applies `release-change-approved` and reruns the check. Structural guard failures require correcting the workflow itself. Later hook wiring needs signature proof and a serialized `server.py` slot. E2/T2 inherit the qualification pattern.
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-1.1 | test | SL-0.3 | `tests/mcp2x/test_sdk_qualification.py` | `test_released_sdk_contract` | V2 |
-| SL-1.2 | impl | SL-1.1 | workflow and conditional lock | (none) | V2 |
+| SL-1.1 | test | SL-0.3 | `tests/mcp2x/test_sdk_qualification.py` | whole qualification file | V2 |
+| SL-1.2 | impl | SL-1.1 | standalone workflow | (none) | V2 |
 | SL-1.3 | verify | SL-1.2 | qualification job | (none) | V2 and workflow guard CI |
 
-### SL-2 — P3 isolated doctor probes
+### SL-2 — P3a isolated probe module
 
-- **Scope**: Add an explicit wire probe to `pmcp doctor` that leaves ordinary startup and live gateway connections alone.
-- **Owned files**: `src/pmcp/client/probe.py`, `src/pmcp/cli_commands/doctor.py`, `src/pmcp/cli.py`, `tests/test_mcp_probe.py`, `tests/test_cli.py`, `README.md`, `CHANGELOG.md`
+- **Scope**: Probe only a preauthorized target on a disposable connection, within one monotonic deadline.
+- **Owned files**: `src/pmcp/client/probe.py`, `tests/test_mcp_probe.py`
 - **Interfaces provided**: `isolated probe report`
-- **Interfaces consumed**: `IF-0-REPAIR-2 (pre-existing)`, `run_doctor (pre-existing)`
+- **Interfaces consumed**: `R6 / IF-0-REPAIR-2 (pre-existing)`
 - **Parallel-safe**: no
-- test: Compare modern-only, legacy-only, dual-era, malformed and silent disposable peers. On timeout/cancellation assert independent HTTP closure or stdio child reaping, then complete a request on the pre-existing live connection. Seed a synthetic secret and assert its absence in reported fields, stderr and logs.
-- impl: After R6, probe on a separate bounded connection/process, using modern discovery and an independent legacy handshake as appropriate. Keep successful observed revisions even if the other attempt fails. Use `unknown` for unobserved outcomes. Keep the existing doctor health check separate. After R4 also releases the CLI, wire an explicit server selector (proposed `pmcp doctor --probe SERVER`) through the parser and `run_doctor`, using the existing doctor timeout. Never run this probe at startup or mutate the live manager/cache. Document invocation, deadline and limitations in the shared docs slot.
-- verify: V3 covers module isolation, real command parsing/dispatch, no-opt-in behavior and legacy stdio. Use synthetic configuration and local peers throughout.
+- test: Use modern-only, legacy-only, dual-era, malformed and silent peers. Assert independent HTTP closure or stdio child reaping on timeout/cancellation, no mutation/replay, and a subsequent read on a pre-existing live connection. Seed a synthetic secret and check report, stderr and logs.
+- impl: Try discovery and legacy initialize on independent disposable connections within the budget. Preserve successful revisions even if the other attempt fails. Freeze report fields: `server` (selected alias), `transport` (streamable-http/sse/stdio/unknown), `modern_versions` and `legacy_versions` (observed wire revisions only, empty if unobserved), `modern_status` and `legacy_status` (observed/unknown), and `reason` (none/unavailable/credential_unavailable/timeout/cancelled/malformed/unsupported). A dual-era verdict requires two successful exchanges. Omit URLs, headers, peer messages and credential values. No live manager/cache access.
+- verify: V3a exercises the whole module file. P3a may merge after R6, independently of CLI availability.
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-2.1 | test | (none) | `tests/test_mcp_probe.py` | `test_doctor_wire_probe` | V3 |
-| SL-2.2 | impl | SL-2.1 | probe, doctor, CLI and operator docs | (none) | V3 |
-| SL-2.3 | verify | SL-2.2 | probe and existing CLI tests | (none) | V3 |
+| SL-2.1 | test | (none) | `tests/test_mcp_probe.py` | whole probe module file | V3a |
+| SL-2.2 | impl | SL-2.1 | `src/pmcp/client/probe.py` | (none) | V3a |
+| SL-2.3 | verify | SL-2.2 | probe module | (none) | V3a |
+
+### SL-4 — P3b doctor command integration
+
+- **Scope**: Wire `pmcp doctor --probe SERVER` through the existing eligibility checks before starting any process or connecting to a downstream.
+- **Owned files**: `src/pmcp/cli.py`, `src/pmcp/cli_commands/doctor.py`, `tests/test_cli.py`, `README.md`, `CHANGELOG.md`
+- **Interfaces provided**: `doctor probe CLI`
+- **Interfaces consumed**: `isolated probe report` from SL-2, `R4 CLI release (pre-existing)`, `run_status / status --probe eligibility (pre-existing)`
+- **Parallel-safe**: no
+- test: Enter the actual CLI parser and dispatch. Compare status and doctor for custom policy/config and project trust. Trap stdio spawn and HTTP connect on denied, unknown, self-referential, untrusted or credential-unavailable targets. Use one permitted synthetic target as positive control. Verify ordinary doctor retains its existing health checks with zero downstream probes.
+- impl: Factor and reuse the eligibility pipeline in `run_status` (`src/pmcp/cli.py:1379`): same `--project`, `--policy` and `--config` handling, `PolicyManager`, active project trust-store root scoped around `load_configs`, project-config trust, `filter_self_references`, and `is_server_allowed`. Resolve only an eligible requested target. Honor `credential_unavailable` and `resolve_remote_headers` fail-closed (missing or unavailable references block the doctor probe). Pass only the approved effective definition to P3a. Preserve status behavior. Wire the parser (`doctor_parser`, `cli.py:641`) and `run_doctor` (`cli.py:2310`) to report the frozen fields. Use existing `--timeout` (default 3 seconds) across attempts. Keep ordinary startup probe-free.
+- verify: V3b covers doctor/probe and status regressions. Document invocation, fields, refusals and deadline in the shared docs slot.
+
+| Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
+|---|---|---|---|---|---|
+| SL-4.1 | test | SL-2.3 | `tests/test_cli.py` | doctor/probe/status cases | V3b |
+| SL-4.2 | impl | SL-4.1 | CLI, doctor and operator docs | (none) | V3b |
+| SL-4.3 | verify | SL-4.2 | CLI regressions | (none) | V3b |
 
 ### SL-3 — Evidence and documentation closeout
 
-- **Scope**: Reconcile every matrix cell and P3's documented behavior with signed-off packet receipts after REPAIR.
-- **Owned files**: none
+- **Scope**: Publish IF-0-PROVE-1 for DESIGN after reviewed P1/P2/P3 and REPAIR closeout.
+- **Owned files**: `docs/qualification/v14-wire-matrix.json`, `scripts/check_wire_matrix.py`
 - **Interfaces provided**: `IF-0-PROVE-1`
-- **Interfaces consumed**: `two-role wire baseline`, `released SDK matrix`, `isolated probe report`
+- **Interfaces consumed**: `two-role wire baseline`, `released SDK matrix`, `isolated probe report`, `doctor probe CLI`
 - **Parallel-safe**: no
-- test: Reject missing cells, zero collected cases, unsupported paths reported as passes, or a version assertion from a different interpreter.
-- impl: Reconcile the reviewed workflow results with the run-local matrix and check the P3 README/help and migration entry. Record each packet's cross-vendor review tied to its content and ECs. Record `freshness-ok` for the read-only sweep when the operator docs match P3.
-- verify: Use V4 and the workflow job receipts. The official conformance harness remains observational.
+- test: Feed the checker a complete fixture and copies with a missing/duplicate cell, a skipped selector or an unsupported observation labeled as a pass. Only the complete, correctly classified fixture exits zero.
+- impl: Commit a metadata-only JSON object with `schema_version: 1`, `cells` and `probe`. Each cell carries role, peer era, transport, exact SDK, case, observed outcome, support classification and exercised pytest node ID. Transcribe observed outcomes from version-matched passing receipts. Keep unsupported/unknown observations explicit even when the test asserting them passed. Include the P3 fixed-field profile and selectors for each modern/legacy/dual/malformed/timeout control. Archive logs and JUnit privately, publish no addresses, workstation paths or payloads.
+- verify: Run `python3 scripts/check_wire_matrix.py docs/qualification/v14-wire-matrix.json` in SL-3 and V4. The checker declares required keys independently of the submitted rows. For both 2.2.0 and 2.3.0 require both roles × both eras over streamable HTTP, with each applicable P1 case (discovery/handshake, header mismatch, cache, idle expiry/reinitialize and modern-only rejection). Require each P2 schema/header/fallback, handler/declaration/discovery and SSE enforcement case, including legacy SSE for both releases. Require the P3 controls. Reject absent/duplicate keys, empty selectors, skipped cases, unrecognized observations and any capability marked supported on an unknown or unsupported observation. An expected rejection can establish the corresponding refusal behavior. In particular, caller-settable SSE enforcement is unsupported on 2.2.0 streamable and both legacy SSE cells. Reconcile the workflow receipts against each row, including the version log, JUnit and wire observation. Compare P3b's README and CHANGELOG with the accepted CLI behavior and record `no_doc_delta` for each only if it matches. Resolve differences in the serialized docs slot before closeout.
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-3.1 | test | SL-0.3, SL-1.3, SL-2.3 | packet evidence | (none) | V1–V3 |
-| SL-3.2 | impl | SL-3.1 | run receipt | (none) | matrix review |
-| SL-3.3 | verify | SL-3.2 | read-only | (none) | V4 |
+| SL-3.1 | test | SL-0.3, SL-1.3, SL-2.3, SL-4.3 | positive and negative matrix fixtures in private evidence | (none) | exercise checker |
+| SL-3.2 | impl | SL-3.1 | tracked matrix and checker | (none) | check_wire_matrix.py |
+| SL-3.3 | verify | SL-3.2 | matrix, receipts and docs | (none) | V4 |
 
 ## Verification
 
-Future verification uses the prepared interpreters named below, by absolute path. The P2 job prepares/resolves on Python 3.10 and preserves a resolver receipt. Assert the Python minor there before collection. Reserve CI or an admitted validation host for the serial matrix, workflow guards and heavy regressions. For narrow iterations check memory, swap, effective cgroup limits, load and pressure first as in CONTRIBUTING. Use a new private process HOME before imports, synthetic configuration and the scratch runner. Record checkout, owner, host/job, selectors, exit and sanitized logs/JUnit outside scratch. Remove only this run's isolation after its children exit. A failed or interrupted run cannot supply a passing receipt.
+Future checks use prepared interpreters by absolute path. Narrow packets default the floor to the worktree venv. For V2/V4 the CI job supplies both Python 3.10 environments and saves the resolution receipt. Read the roadmap Verification section for headroom, shared-host admission and worker caps. Use the scratch runner in an isolated process environment. Record checkout, owner, job, selectors, exit status and JUnit outside scratch. Remove only the recorded isolation directories after confirming children have exited. Failure or interruption cannot supply a passing receipt.
 
 ```bash
-umask 077
-prove_root=".dev-skills/evidence/v14/PROVE"
-mkdir -p "$prove_root" && prove_run=$(mktemp -d "$prove_root/run-XXXXXXXX") || exit 1
+prove_begin() {
+  umask 077
+  prove_root="$(pwd -P)/.dev-skills/evidence/v14/PROVE"
+  mkdir -p "$prove_root" && prove_run=$(mktemp -d "$prove_root/run-XXXXXXXX") &&
+    printf 'Evidence: %s\n' "$prove_run"
+}
 prove_test() (
   set -eu
-  py=$1 expected=$2 label=$3
-  shift 3
-  case_home=$(mktemp -d)
-  printf '%s\n' "$case_home" >"$prove_run/$label.isolation-path"
-  mkdir "$case_home/config"
-  isolated=(env -i PATH="$(dirname "$py"):/usr/bin:/bin" HOME="$case_home"
-    XDG_CONFIG_HOME="$case_home/config" PYTHONNOUSERSITE=1)
+  py=$1 expected=$2 label=$3 mode=$4
+  shift 4
+  trap 'rc=$?; printf "%s\n" "$rc" >"$prove_run/$label.exit-status"' EXIT
+  case "$py" in /*) ;; *) exit 2 ;; esac
+  test -x "$py" || exit 2
+  case_dir=$(mktemp -d) || exit 1
+  printf '%s\n' "$case_dir" >"$prove_run/$label.isolation-path" || exit 1
+  mkdir -m 700 "$case_dir"/{home,config,cache,tmp} || exit 1
+  isolated=(env -i PATH="$(dirname "$py"):/usr/bin:/bin"
+    HOME="$case_dir/home" XDG_CONFIG_HOME="$case_dir/config"
+    XDG_CACHE_HOME="$case_dir/cache" TMPDIR="$case_dir/tmp"
+    PYTHONNOUSERSITE=1 PYTEST_ADDOPTS=)
   "${isolated[@]}" "$py" -c '
 import sys, mcp
 from importlib.metadata import version
-v = version("mcp")
-print(v, sys.version.split()[0], flush=True)
-assert v == "2.2.0" if sys.argv[1] == "floor" else v.startswith("2.3.")
-if sys.argv[2] == "matrix": assert sys.version_info[:2] == (3, 10)
-' "$expected" "${prove_mode:-packet}" >"$prove_run/$label.version.log" || exit 1
+actual = version("mcp")
+print(actual, sys.version.split()[0], flush=True)
+if actual != sys.argv[1] or (sys.argv[2] == "matrix" and sys.version_info[:2] != (3, 10)):
+    sys.exit("unexpected SDK or Python version")
+' "$expected" "$mode" >"$prove_run/$label.version.log" 2>&1 || exit $?
   "${isolated[@]}" "$py" scripts/pytest_temp.py -- "$@" -q -n 0 \
     --junitxml="$prove_run/$label.xml" >"$prove_run/$label.log" 2>&1
 )
-V1() { prove_test "$PMCP_SDK22_PYTHON" floor P1 "$@"; }
-V2() (
-  prove_mode=matrix
-  prove_test "$PMCP_SDK22_PYTHON" floor P2-floor "$@" &&
-    prove_test "$PMCP_SDK23_PYTHON" candidate P2-candidate "$@"
+prove_narrow() (
+  : "${PMCP_SDK22_PYTHON=$(pwd -P)/.venv/bin/python}"
+  : "${PMCP_SDK22_PYTHON:?prepared floor interpreter required}"
+  label=$1
+  shift
+  prove_begin && prove_test "$PMCP_SDK22_PYTHON" 2.2.0 "$label" packet "$@"
 )
-V3() { prove_test "$PMCP_SDK22_PYTHON" floor P3 "$@"; }
-V4() {
-  V2 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py \
-    tests/mcp2x/test_dependency_bounds.py tests/mcp2x/test_client_transport.py \
-    tests/mcp2x/test_server_handlers.py tests/test_mcp_sse_limits.py &&
-  V3 tests/test_mcp_probe.py tests/test_cli.py -k 'probe or doctor'
-}
+prove_matrix() (
+  : "${PMCP_SDK22_PYTHON:?prepared Python 3.10 floor required}"
+  : "${PMCP_SDK23_PYTHON:?prepared Python 3.10 candidate required}"
+  prefix=$1
+  shift
+  sse=tests/test_mcp_sse_limits.py
+  prove_test "$PMCP_SDK22_PYTHON" 2.2.0 "$prefix-floor" matrix "$@" \
+    "$sse::test_signature_gate_22_and_23" "$sse::test_invalid_limit_is_value_free" \
+    "$sse::test_legacy_sse_reports_unsupported" &&
+    prove_test "$PMCP_SDK23_PYTHON" 2.3.0 "$prefix-candidate" matrix "$@" "$sse"
+)
+V1() { prove_narrow P1 "$@"; }
+V2() ( prove_begin && prove_matrix P2 "$@" )
+V3a() { prove_narrow P3a "$@"; }
+V3b() { prove_narrow P3b tests/test_cli.py -k 'probe or doctor or status'; }
+V4() (
+  prove_begin &&
+    prove_matrix V4 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py \
+      tests/mcp2x/test_dependency_bounds.py tests/mcp2x/test_client_transport.py \
+      tests/mcp2x/test_server_handlers.py &&
+    prove_test "$PMCP_SDK22_PYTHON" 2.2.0 V4-module packet tests/test_mcp_probe.py &&
+    prove_test "$PMCP_SDK22_PYTHON" 2.2.0 V4-cli packet tests/test_cli.py -k 'probe or doctor or status' &&
+    python3 scripts/check_wire_matrix.py docs/qualification/v14-wire-matrix.json
+)
 ```
 
-Packet commands are the EC selectors below. For P2 run P1's baseline alongside its own selector in both environments. V4 is the effective `automation.suite_command` after all three PRs. Keep the affected legacy, policy and redaction assertions and the required hosted CI guard/coverage results. After child exit, remove only the isolated directories recorded in this run's receipt.
+V4 is the effective `automation.suite_command` after REPAIR and the three packets. Review the selected R2 node IDs at its handoff. Real below-limit/overflow/teardown/recovery cases run only on the candidate. Keep affected legacy, policy and redaction assertions and the hosted workflow guard/coverage results. Archive distinct V4 receipts, including explicit unsupported observations.
 
 ## Execution Notes
 
-One PR per P packet. The closeout lane consumes their evidence without adding a fourth PR. Obtain the workflow slot for P2 and the CLI/docs slots for P3. Repair writers have priority. Default configuration must keep existing behavior, capabilities and state. A newly observed incompatibility is an explicit result to resolve or report, never grounds to silently increase the floor, promote the lock or certify a host.
+Land P1 and P2 separately. P3a can merge after R6, then P3b takes the CLI/docs slot after R4. SL-3 can publish the matrix in the final integration PR after consuming all producers. P2 hands its reviewed SDK receipt directly to early Skills design. Full DESIGN consumes the committed matrix. Repair writers have priority. An observed incompatibility requires an explicit outcome. Floor increases, lock promotion and host acceptance have separate gates.
 
 ## Acceptance Criteria
 
-- [ ] EC-PROVE-1 — proven by `V1 tests/mcp2x/test_wire_baseline.py::test_role_era_wire`, falsified by accepting a mismatched envelope, serving an expired session or classifying a legacy-only downstream as modern. Path-entered controls send a matched request via the real gateway HTTP app and a fresh legacy read via ClientManager.
-- [ ] EC-PROVE-2 — proven by `V2 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py::test_released_sdk_contract`, falsified by a wrong imported SDK, unsupported case labeled supported, replay after overflow, or a header result attributed to a hook that was unset. Path-entered controls use the real SDK HTTP transport and gateway tool listing under each asserted version.
-- [ ] EC-PROVE-3 — proven by `V3 tests/test_mcp_probe.py::test_doctor_wire_probe`, falsified by a dual-era claim after one observed handshake, surviving timed-out child, disrupted live call or secret in output. Path-entered controls invoke the doctor dispatch and complete an independent live request after probe cleanup.
+- [ ] EC-PROVE-1 — proven by `V1 tests/mcp2x/test_wire_baseline.py`, falsified by accepting a mismatched envelope, serving an expired session or classifying a legacy-only downstream as modern. Path-entered controls send a matched request via the real gateway HTTP app and a fresh legacy read via ClientManager.
+- [ ] EC-PROVE-2 — proven by `V2 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py`, falsified by a wrong imported SDK, unsupported case labeled supported, replay after overflow, or a header result attributed to a hook that was unset. Path-entered controls use the real SDK HTTP transport and gateway tool listing under each asserted version.
+- [ ] EC-PROVE-3 — proven by `V3a tests/test_mcp_probe.py` and `V3b`, falsified by a dual-era claim after one observed handshake, a denied target spawned or contacted, surviving timed-out child, disrupted live call or secret in output. Path-entered controls invoke the doctor dispatch and complete an independent live request after probe cleanup.
 
 ## Spec Closeout Plan
 
