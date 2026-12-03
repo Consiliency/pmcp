@@ -3008,7 +3008,6 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     # Consiliency/pmcp#376 (merged from main) moved `call_tool`'s
     # connection-status line here.
     ("client/manager.py", "call_tool_with_task"): _NOT_A_FIELD,
-    ("client/manager.py", "read_resource"): _NOT_A_FIELD,
     ("client/manager.py", "get_prompt"): _NOT_A_FIELD,
     ("client/manager.py", "_remote_headers"): _LIFECYCLE,
     ("client/manager.py", "_connect_stdio"): _LIFECYCLE,

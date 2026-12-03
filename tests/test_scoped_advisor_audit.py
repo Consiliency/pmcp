@@ -1529,6 +1529,8 @@ _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
     # `pmcp.client.sse_limits` (roadmap v14, C2): no argument; (limit_bytes).
     "SseLimitSettingError": (),
     "SseEventLimitExceeded": (1048576,),
+    # A resource read refusal takes only a fixed reason code (v14 REPAIR R8).
+    "ResourceReadRefused": ("ambiguous_uri",),
 }
 
 

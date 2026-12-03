@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from pmcp.types import FILES_META_KEY as FILES_META_KEY
 from pmcp.types import GuardReason as GuardReason
 
 SUPPORTED_PROTOCOL_VERSIONS = (
@@ -10,9 +11,6 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-06-18",
     "2025-03-26",
     "2024-11-05",
-)
-FILES_META_KEY: Literal["io.modelcontextprotocol/files"] = (
-    "io.modelcontextprotocol/files"
 )
 GuardMethod = Literal[
     "tools/call",
@@ -52,37 +50,74 @@ class ResultGuardObservation:
     dropped_meta_key: Literal["io.modelcontextprotocol/files"] | None = None
 
 
+#: Containers nested deeper than this are not walked (the bound of
+#: ``redact_registered_in``).
+_MAX_WALK_DEPTH = 200
+
+
 def sanitize_files_metadata(value: Any) -> tuple[Any, int]:
     """Copy protocol containers, dropping the disabled Files extension as a key.
 
-    Text remains opaque. Every other metadata entry and value is preserved,
-    except nesting beyond 200 levels, replaced by the same fail-closed marker
-    as ``redact_registered_in``. Discarded subtrees are not traversed or counted.
+    The one Files-key sanitizer: downstream results, task payloads and
+    ``resources/list`` entries all pass through it. Returns the sanitized copy
+    and the number of metadata entries it dropped; ``value`` is not modified.
+
+    Mappings and lists are walked; text remains opaque and is never parsed as
+    JSON. The whole ``_meta["io.modelcontextprotocol/files"]`` entry is
+    removed, not its individual transfer values. Every other entry of a
+    ``_meta`` mapping is forwarded exactly as given or withheld whole, never
+    rewritten: a host reads metadata as a capability, so a changed value must
+    not stand in for the real one. An entry is withheld, and counted once
+    (whatever was dropped inside it is not counted again), when
+
+    - a ``_meta`` mapping at any level below it held a Files entry, or
+      withheld an entry of its own; or
+    - it holds nesting beyond 200 levels, which is never walked and never
+      forwarded unread.
+
+    A ``_meta`` mapping that is not itself inside a ``_meta`` entry (a
+    result's, a content item's, one under ``annotations``) keeps its place and
+    its other entries. Outside ``_meta``, nesting beyond 200 levels is
+    replaced by the same marker as ``redact_registered_in``, and is not
+    counted.
     """
-    return _sanitize_files_metadata(value, 0)
+    counts = [0, 0]  # metadata entries dropped; subtrees cut at the bound
+    return _sanitize_files_metadata(value, 0, counts, False), counts[0]
 
 
-def _sanitize_files_metadata(value: Any, depth: int) -> tuple[Any, int]:
-    if depth > 200:
-        return "[REDACTED]", 0
-    count = 0
+def _sanitize_files_metadata(
+    value: Any, depth: int, counts: list[int], is_meta: bool
+) -> Any:
+    """``is_meta``: ``value`` is the mapping under a ``_meta`` key, so each of
+    its entries is forwarded whole or not at all. One frame per level."""
+    if depth > _MAX_WALK_DEPTH:
+        counts[1] += 1
+        return "[REDACTED]"
     if isinstance(value, dict):
-        clean = {}
+        clean: dict[Any, Any] = {}
         for key, item in value.items():
-            if key == "_meta" and isinstance(item, dict) and FILES_META_KEY in item:
-                item = {k: v for k, v in item.items() if k != FILES_META_KEY}
-                count += 1
-            clean[key], dropped = _sanitize_files_metadata(item, depth + 1)
-            count += dropped
-        return clean, count
+            if is_meta and key == FILES_META_KEY:
+                counts[0] += 1
+                continue
+            dropped_before, cut_before = counts
+            cleaned = _sanitize_files_metadata(
+                item, depth + 1, counts, key == "_meta" and isinstance(item, dict)
+            )
+            if is_meta and (counts[0] != dropped_before or counts[1] != cut_before):
+                # A `_meta` mapping under this entry lost an entry, or
+                # something under it was past the bound: `cleaned` is not the
+                # value the server sent. The entry is one drop, however many
+                # were made inside it.
+                counts[0] = dropped_before + 1
+                continue
+            clean[key] = cleaned
+        return clean
     if isinstance(value, list):
-        clean_list = []
+        clean_list: list[Any] = []
         for item in value:
-            cleaned, dropped = _sanitize_files_metadata(item, depth + 1)
-            clean_list.append(cleaned)
-            count += dropped
-        return clean_list, count
-    return value, 0
+            clean_list.append(_sanitize_files_metadata(item, depth + 1, counts, False))
+        return clean_list
+    return value
 
 
 def require_complete_result(

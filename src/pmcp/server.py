@@ -74,6 +74,16 @@ from pmcp.manifest.refresher import (
     refresh_all,
 )
 from pmcp.policy.policy import PolicyManager
+from pmcp.resource_routing import (
+    GUIDANCE_RESOURCE_ID,
+    GUIDANCE_RESOURCE_URI,
+    ResourceReadRefused,
+    UnknownResource,
+    content_resource_uri,
+    listed_resource_uris,
+    redact_resource_result,
+    resolve_resource_uri,
+)
 from pmcp.scoped_advisor_audit import (
     SCOPED_ADVISOR_AUDIT_CAPABILITY,
     ScopedAdvisorAudit,
@@ -92,6 +102,7 @@ from pmcp.types import (
     DescriptionsCache,
     GatewayDiagnosticsInfo,
     InvokeInput,
+    ResourceInfo,
 )
 from pmcp.waits import bounded_wait
 
@@ -125,6 +136,36 @@ def _manifest_for(project_root: Path | None) -> Any:
     if project_root is None:
         return load_manifest()
     return load_manifest(project_root=project_root)
+
+
+def _listed_resource(resource: ResourceInfo, listed_uri: str) -> Resource:
+    """One `resources/list` entry: the catalog entry under its listed URI.
+
+    Title, declared size, MIME type and the safe `_meta` entries are carried
+    as the server gave them (nothing is invented when absent). Icons and
+    annotations are downstream data of a fixed shape: one the protocol model
+    rejects is left out rather than failing the whole listing.
+    """
+    raw_meta = (resource.raw_metadata or {}).get("_meta")
+    fields: dict[str, Any] = {
+        "uri": listed_uri,
+        "name": resource.name or resource.uri,
+        "title": resource.title,
+        "description": resource.description,
+        "mime_type": resource.mime_type,
+        "size": resource.size,
+        "_meta": raw_meta if isinstance(raw_meta, dict) and raw_meta else None,
+    }
+    for optional in (
+        {"icons": resource.icons, "annotations": resource.annotations},
+        {"icons": resource.icons},
+        {"annotations": resource.annotations},
+    ):
+        try:
+            return Resource(**fields, **optional)
+        except pydantic.ValidationError:
+            continue
+    return Resource(**fields)
 
 
 def _described_errors(handler: Any) -> Any:
@@ -714,33 +755,34 @@ class GatewayServer:
 
         async def list_resources() -> list[Resource]:
             self._require_scoped_audit()
+            # The complete catalog decides which URIs collide, before policy
+            # removes anything: what a caller may see must not change the URI
+            # another entry is listed under.
             resources = self._client_manager.get_all_resources()
-            # Filter by policy
-            allowed_resources = [
-                r
-                for r in resources
-                if self._policy_manager.is_resource_allowed(r.resource_id)
-            ]
-            resource_list = [
-                Resource(
-                    uri=r.uri,
-                    name=r.name or r.uri,
-                    description=r.description,
-                    mime_type=r.mime_type,
-                )
-                for r in allowed_resources
-            ]
+            listed_uris = listed_resource_uris(resources)
+            resource_list: list[Resource] = []
+            for r in resources:
+                # An origin the server policy denies is omitted whole, even
+                # when the resource policy alone would allow the entry.
+                if not self._policy_manager.is_server_allowed(r.server_name):
+                    continue
+                if not self._policy_manager.is_resource_allowed(r.resource_id):
+                    continue
+                listed_uri = listed_uris.get((r.server_name, r.uri))
+                if listed_uri is None:
+                    continue
+                resource_list.append(_listed_resource(r, listed_uri))
 
-            # Add L3 guidance resource if enabled
+            # The gateway-owned guidance resource: its own resource-policy
+            # check, not a server allow/deny list, decides whether it is
+            # listed.
             if (
                 self._guidance_config.include_methodology_resource
-                and self._policy_manager.is_resource_allowed(
-                    "pmcp::pmcp://guidance/code-execution"
-                )
+                and self._policy_manager.is_resource_allowed(GUIDANCE_RESOURCE_ID)
             ):
                 resource_list.append(
                     Resource(
-                        uri="pmcp://guidance/code-execution",
+                        uri=GUIDANCE_RESOURCE_URI,
                         name="Code Execution Guide",
                         description="Comprehensive guide for using PMCP with code execution patterns",
                         mime_type="text/markdown",
@@ -762,15 +804,13 @@ class GatewayServer:
             uri: str,
         ) -> list[TextResourceContents | BlobResourceContents]:
             self._require_scoped_audit()
-            # Find resource by URI
             uri_str = str(uri)
 
-            # Check if it's our L3 guidance resource
-            if uri_str == "pmcp://guidance/code-execution":
-                if not self._policy_manager.is_resource_allowed(
-                    "pmcp::pmcp://guidance/code-execution"
-                ):
-                    raise ValueError(f"Resource blocked by policy: {uri_str}")
+            # The exact gateway-owned guidance URI is served locally. A
+            # downstream copy of it is reachable only in qualified form.
+            if uri_str == GUIDANCE_RESOURCE_URI:
+                if not self._policy_manager.is_resource_allowed(GUIDANCE_RESOURCE_ID):
+                    raise ValueError("Resource blocked by policy")
                 if not self._guidance_config.include_methodology_resource:
                     raise ValueError("Code execution guidance resource is disabled")
 
@@ -792,33 +832,91 @@ class GatewayServer:
                     )
                 ]
 
-            # Otherwise, proxy to downstream servers
-            resources = self._client_manager.get_all_resources()
-            resource_info = next((r for r in resources if r.uri == uri_str), None)
+            # Otherwise, proxy to exactly one downstream origin. Resolution
+            # reads the complete catalog (ambiguity does not depend on policy)
+            # and raises a fixed refusal for a malformed, reserved or
+            # ambiguous URI; it never picks the first match.
+            try:
+                resolved = resolve_resource_uri(
+                    uri_str,
+                    self._client_manager.get_all_resources(),
+                    known_server_names=self._client_manager.known_server_names(),
+                )
+            except UnknownResource:
+                raise ValueError(f"Unknown resource: {uri_str}") from None
 
-            if not resource_info:
-                raise ValueError(f"Unknown resource: {uri_str}")
+            # Both policies, on the RESOLVED origin and ID, for a listed, a
+            # legacy and an unlisted qualified read alike. Being listed is not
+            # authorization, and a denied server is refused even when the
+            # resource policy alone allows the ID.
+            if not (
+                self._policy_manager.is_server_allowed(resolved.server_name)
+                and self._policy_manager.is_resource_allowed(resolved.resource_id)
+            ):
+                raise ValueError("Resource blocked by policy")
 
-            # Check policy
-            if not self._policy_manager.is_resource_allowed(resource_info.resource_id):
-                raise ValueError(f"Resource blocked by policy: {uri_str}")
+            # The origin must already be online. A resource read never
+            # connects, lazy-starts, provisions or reconnects a server.
+            if not self._client_manager.is_resource_origin_online(resolved.server_name):
+                raise ResourceReadRefused("not_connected")
 
-            result = await self._client_manager.read_resource(resource_info.resource_id)
+            result = await self._client_manager.read_resource(resolved)
             # Exact-value redaction of resolved secrets (Consiliency/pmcp#487
-            # plan 3.7), unconditional.
-            result = redact_registered_in(result)
+            # plan 3.7), unconditional -- of everything but the blobs the
+            # manager admitted, which are forwarded byte-identical.
+            result = redact_resource_result(result)
             contents = result.get("contents", [])
 
-            # Convert to TextResourceContents
-            return [
-                TextResourceContents(
-                    uri=c.get("uri", uri_str),
-                    mime_type=c.get("mimeType"),
-                    text=c.get("text", ""),
+            # Each returned item is stamped with the connection that served
+            # it, in the form `resources/list` gives that pair now. Whatever
+            # origin the item's own URI claims is opaque downstream data.
+            listed_uris = listed_resource_uris(self._client_manager.get_all_resources())
+            converted: list[TextResourceContents | BlobResourceContents] = []
+            for c in contents:
+                if not isinstance(c, dict):
+                    continue
+                claimed = c.get("uri")
+                item_uri = content_resource_uri(
+                    resolved.server_name,
+                    claimed if isinstance(claimed, str) and claimed else resolved.uri,
+                    listed_uris,
                 )
-                for c in contents
-                if "text" in c  # Only text contents for now
-            ]
+                mime_type = c.get("mimeType")
+                if not isinstance(mime_type, str):
+                    mime_type = None
+                # Host-only metadata stays structured metadata; it is never
+                # written into the text a model reads.
+                meta = c.get("_meta") if isinstance(c.get("_meta"), dict) else None
+                if "blob" in c:
+                    converted.append(
+                        BlobResourceContents(
+                            uri=item_uri,
+                            mime_type=mime_type,
+                            blob=c["blob"],
+                            _meta=meta or None,
+                        )
+                    )
+                elif "text" in c:
+                    # Text follows the output policy: exact-value redaction
+                    # of registered secrets (unconditional), the policy size
+                    # cap, and the redaction patterns a policy file
+                    # configures. The built-in rules of the optional
+                    # tool-output redaction -- the default patterns and the
+                    # redactor's fixed credential rules -- are not applied:
+                    # they rewrite ordinary prose, and a resource read has no
+                    # option to turn them off.
+                    processed = self._policy_manager.process_output(
+                        c["text"], redact=True, configured_patterns_only=True
+                    )
+                    converted.append(
+                        TextResourceContents(
+                            uri=item_uri,
+                            mime_type=mime_type,
+                            text=processed["result"],
+                            _meta=meta or None,
+                        )
+                    )
+            return converted
 
         return ReadResourceResult(contents=await read_resource(params.uri))
 

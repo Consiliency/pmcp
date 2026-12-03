@@ -37,6 +37,14 @@ GuardReason = Literal[
     "unsupported_protocol",
 ]
 
+#: The protocol-metadata key of the disabled Files extension (file-transfer
+#: targets). Its whole entry is removed from every downstream result and
+#: listing. Defined here, below both `pmcp.client.result_guard` (which owns the
+#: sanitizer) and `pmcp.resource_routing` (which must not import `pmcp.client`).
+FILES_META_KEY: Literal["io.modelcontextprotocol/files"] = (
+    "io.modelcontextprotocol/files"
+)
+
 # === Transport Types ===
 
 GatewayTransport = Literal["stdio", "http"]
@@ -652,6 +660,9 @@ class ResourceInfo(BaseModel):
     title: str | None = None
     description: str | None = None
     mime_type: str | None = None
+    # The size in bytes the server declared, when it declared a usable one
+    # (a nonnegative integer). Never computed or defaulted here.
+    size: int | None = None
     icons: list[dict[str, Any]] | None = None
     annotations: dict[str, Any] | None = None
     raw_metadata: dict[str, Any] | None = None

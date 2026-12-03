@@ -111,6 +111,17 @@ _ADDITIVE_FOR_DEFAULT = {
 }
 
 
+def _pattern_replacement(full_match: str) -> str:
+    """What one redaction-pattern match is replaced with: the marker, after
+    the match's first `:` or `=` when it has one (the key and its separator
+    are kept)."""
+    # Find the separator (: or =)
+    for i, char in enumerate(full_match):
+        if char in ":=":
+            return full_match[: i + 1] + " [REDACTED]"
+    return "[REDACTED]"
+
+
 def _url_query_ranges(text: str) -> list[tuple[int, int]]:
     """Where each URL's query runs in ``text``: from after its `?` to the
     URL's end (disjoint, ascending)."""
@@ -309,6 +320,9 @@ class PolicyManager:
         self._project_policy: GatewayPolicy | None = None
         self._user_policy_loaded = False
         self._redaction_regexes: list[re.Pattern[str]] = []
+        #: The subset of `_redaction_regexes` a policy file spells out, in
+        #: the same order: what `redact_configured_patterns` applies.
+        self._configured_redaction_regexes: list[re.Pattern[str]] = []
         self._explicit_policy = policy_path is not None
         #: The project whose ``.mcp-gateway-policy.*`` is discovered, bound
         #: when the manager is built: the named one, else the served one, else
@@ -532,6 +546,16 @@ class PolicyManager:
                 logger.warning(
                     f"Invalid redaction pattern '{pattern}': {exception_text(e)}"
                 )
+
+        # The patterns a policy file actually spells out: the user policy's
+        # and the project policy's own lists, without the defaults an empty
+        # list stands for. A project policy can only add to them.
+        configured = set(self._policy.redaction.patterns)
+        if self._project_policy is not None:
+            configured.update(self._project_policy.redaction.patterns)
+        self._configured_redaction_regexes = [
+            regex for regex in self._redaction_regexes if regex.pattern in configured
+        ]
 
     def _matches_any(self, value: str, patterns: list[str]) -> bool:
         """Check if value matches any glob pattern.
@@ -855,6 +879,27 @@ class PolicyManager:
         with _url_tail_restore() as record:
             return _restore_url_tails(self._redact_secrets_main(output), record)
 
+    def redact_configured_patterns(self, output: str) -> str:
+        """Redact what the policy's own `redaction.patterns` match, and
+        nothing else.
+
+        Only patterns a policy file spells out are applied (the user policy's
+        and the project policy's). The built-in rules `redact_secrets` runs
+        are not: neither the default patterns an empty list stands for, nor
+        the redactor's fixed credential rules and their additive forms. With
+        no pattern configured the text is returned unchanged.
+
+        A match is replaced exactly as `redact_secrets`' pattern pass replaces
+        it (`_pattern_replacement`). For text the built-in rules would
+        rewrite: resource text, which has no per-request option to turn them
+        off.
+        """
+        for regex in self._configured_redaction_regexes:
+            output = regex.sub(
+                lambda match: _pattern_replacement(match.group(0)), output
+            )
+        return output
+
     def _redact_secrets_main(self, output: str) -> str:
         """`redact_secrets` without the #401 restore: the redactor's own
         rules, the effective patterns, then the additive rules."""
@@ -867,12 +912,7 @@ class PolicyManager:
 
             def replace_match(match: re.Match[str], edits: list[Edit] = edits) -> str:
                 full_match = match.group(0)
-                out = "[REDACTED]"
-                # Find the separator (: or =)
-                for i, char in enumerate(full_match):
-                    if char in ":=":
-                        out = full_match[: i + 1] + " [REDACTED]"
-                        break
+                out = _pattern_replacement(full_match)
                 # Recorded for Consiliency/pmcp#478; the bytes are unchanged.
                 if out != full_match:
                     edits.append(make_edit(match.start(), match.end(), full_match, out))
@@ -962,9 +1002,14 @@ class PolicyManager:
         *,
         redact: bool = False,
         max_bytes: int | None = None,
+        configured_patterns_only: bool = False,
     ) -> dict[str, Any]:
         """
         Process output: truncate and optionally redact.
+
+        With `redact`, the pattern redaction is `redact_secrets` -- or, when
+        `configured_patterns_only` is set, `redact_configured_patterns`: only
+        the patterns a policy file configures, none of the built-in rules.
 
         Returns dict with: result, truncated, raw_size, summary
         """
@@ -987,7 +1032,12 @@ class PolicyManager:
         truncated_str, truncated, _ = self.truncate_output(output_str, max_bytes)
 
         # Redact if requested
-        final_str = self.redact_secrets(truncated_str) if redact else truncated_str
+        if not redact:
+            final_str = truncated_str
+        elif configured_patterns_only:
+            final_str = self.redact_configured_patterns(truncated_str)
+        else:
+            final_str = self.redact_secrets(truncated_str)
 
         # Generate summary if truncated
         summary: str | None = None

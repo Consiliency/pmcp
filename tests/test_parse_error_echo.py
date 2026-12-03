@@ -1165,8 +1165,13 @@ _NOT_HTTP_CLIENTS = frozenset(
         "array",
         "ast",
         "asyncio",
+        # resource URI segments and blob admission (v14 REPAIR R8)
+        "base64",
+        "binascii",
         "bisect",
         "collections",
+        # the secret registry's one scan worker thread (v14 REPAIR R8)
+        "concurrent",
         "contextlib",
         "contextvars",
         "copy",

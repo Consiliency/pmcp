@@ -90,6 +90,15 @@ from pmcp.client.sse_limits import (
     sse_limit_bytes,
     streamable_limit_kwargs,
 )
+from pmcp.resource_routing import (
+    ResolvedResource,
+    ResourceReadRefused,
+    UnknownResource,
+    admit_resource_contents,
+    has_utf8_encoding,
+    redact_resource_result,
+    with_safe_meta,
+)
 from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_terminal
 from pmcp.subscriptions import CatalogEventSink
 from pmcp.validation import normalized_executable_name
@@ -1402,7 +1411,23 @@ def _parse_tool_entries(
 def _parse_resource_entries(
     name: str, resources: list[dict[str, Any]]
 ) -> list[tuple[str, ResourceInfo]]:
-    """Parse one server's `resources/list` payload. Pure, per `_parse_tool_entries`."""
+    """Parse one server's `resources/list` payload. Pure, per `_parse_tool_entries`.
+
+    Runs for initial indexing and for reconciliation alike, so what it keeps
+    and drops holds on both paths. Before anything else, and before the
+    registered-secret redaction, every entry loses its whole
+    `_meta["io.modelcontextprotocol/files"]` entry and any `_meta` entry that
+    cannot be forwarded as it is (`resource_routing.with_safe_meta`): a
+    rewritten security field must never stand in for the real one. `size` is
+    kept only when the server declared a nonnegative integer.
+
+    An entry whose URI -- or whose server's name -- has no UTF-8 encoding (a
+    lone surrogate, which JSON can carry) is skipped like any other
+    unparseable entry: it has no qualified form, so it could be neither
+    listed nor stamped on returned content.
+    """
+    resources, _ = sanitize_files_metadata(resources)
+    resources = [with_safe_meta(resource) for resource in resources]
     resources = redact_registered_in(resources)
     entries: list[tuple[str, ResourceInfo]] = []
     known_fields = {
@@ -1411,13 +1436,17 @@ def _parse_resource_entries(
         "title",
         "description",
         "mimeType",
+        "size",
         "icons",
         "annotations",
     }
     for resource in resources:
         try:
             uri = _required_identity(resource, "uri")
+            if not (has_utf8_encoding(uri) and has_utf8_encoding(name)):
+                raise ValueError("resource identity has no UTF-8 encoding")
             resource_id = f"{name}::{uri}"
+            size = resource.get("size")
             resource_info = ResourceInfo(
                 resource_id=resource_id,
                 server_name=name,
@@ -1426,6 +1455,13 @@ def _parse_resource_entries(
                 title=resource.get("title"),
                 description=resource.get("description"),
                 mime_type=resource.get("mimeType"),
+                size=(
+                    size
+                    if isinstance(size, int)
+                    and not isinstance(size, bool)
+                    and size >= 0
+                    else None
+                ),
                 icons=resource.get("icons"),
                 annotations=resource.get("annotations"),
                 raw_metadata=_raw_metadata(resource, known_fields),
@@ -1714,7 +1750,11 @@ class ClientManager:
         self._result_guard_sink: Callable[[ResultGuardObservation], None] | None = None
         self._clients: dict[str, ManagedClient] = {}
         self._tools: dict[str, ToolInfo] = {}
-        self._resources: dict[str, ResourceInfo] = {}
+        #: Keyed by `(server_name, uri)`, the pair itself -- never by the
+        #: `server_name::uri` policy ID, which two different pairs can spell
+        #: (`("A::urn", "urn:x")` and `("A", "urn::urn:x")`): one would
+        #: replace the other and an origin would vanish from the catalog.
+        self._resources: dict[tuple[str, str], ResourceInfo] = {}
         self._prompts: dict[str, PromptInfo] = {}
         self._servers: dict[str, ServerStatus] = {}
         self._lazy_configs: dict[str, ResolvedServerConfig] = {}  # On-demand configs
@@ -3156,9 +3196,10 @@ class ClientManager:
                 for k, v in self._tools.items()
                 if v.server_name == name
             },
+            # By URI: one server's entries, so the URI alone identifies each.
             "resources": {
-                k: v.model_dump()
-                for k, v in self._resources.items()
+                v.uri: v.model_dump()
+                for v in self._resources.values()
                 if v.server_name == name
             },
             "prompts": {
@@ -3200,9 +3241,9 @@ class ClientManager:
                     tools_removed = True
         resources_removed = False
         if "resources" in selected:
-            for resource_id, resource in list(self._resources.items()):
+            for resource_key, resource in list(self._resources.items()):
                 if resource.server_name == name:
-                    self._resources.pop(resource_id, None)
+                    self._resources.pop(resource_key, None)
                     resources_removed = True
         prompts_removed = False
         if "prompts" in selected:
@@ -3640,8 +3681,10 @@ class ClientManager:
         code kept it, and `_distinct_indexed` is where it is now kept.
         """
         entries = _parse_resource_entries(name, resources) if parsed is None else parsed
-        for resource_id, resource_info in entries:
-            self._resources[resource_id] = resource_info
+        for _resource_id, resource_info in entries:
+            self._resources[(resource_info.server_name, resource_info.uri)] = (
+                resource_info
+            )
         indexed = _distinct_indexed(name, "resource", entries)
         if indexed and not self._catalog_publishing_suppressed(name):
             self._catalog_events.note_resources_changed()
@@ -6767,34 +6810,89 @@ class ClientManager:
             connection=managed,
         )
 
-    async def read_resource(self, resource_id: str, timeout_ms: int = 30000) -> Any:
-        """Read a resource from a downstream server."""
-        resource_info = self._resources.get(resource_id)
-        if not resource_info:
-            raise ValueError(f"Unknown resource: {resource_id}")
+    def known_server_names(self) -> frozenset[str]:
+        """Every server name this manager knows: connected, tracked or
+        registered for lazy start. The registry a server-qualified resource
+        URI's origin is checked against."""
+        return frozenset({*self._clients, *self._servers, *self._lazy_configs})
 
-        managed = self._clients.get(resource_info.server_name)
+    def _online_resource_connection(self, server_name: str) -> ManagedClient | None:
+        """The connection a resource read may use right now, or `None`: the
+        server must already be ONLINE with a usable transport. Never starts,
+        provisions or reconnects anything."""
+        managed = self._clients.get(server_name)
         if (
-            not managed
+            managed is None
             or (not managed.is_remote and managed.process is None)
             or (managed.is_remote and managed.write_stream is None)
+            or managed.status.status != ServerStatusEnum.ONLINE
         ):
-            raise RuntimeError(f"Server {resource_info.server_name} is not connected")
+            return None
+        return managed
 
-        if managed.status.status != ServerStatusEnum.ONLINE:
-            raise RuntimeError(
-                f"Server {resource_info.server_name} is {managed.status.status.value}"
-            )
+    def is_resource_origin_online(self, server_name: str) -> bool:
+        """Whether a resource read can be dispatched to `server_name` as it
+        stands, with no connection attempt."""
+        return self._online_resource_connection(server_name) is not None
+
+    async def read_resource(
+        self, resource: ResolvedResource | str, timeout_ms: int = 30000
+    ) -> Any:
+        """Read a resource from a downstream server.
+
+        `resource` is a resolved descriptor (`resource_routing`), whose origin
+        and downstream URI are separate fields, or a catalog `resource_id`.
+        A descriptor need not be in the catalog -- an authorized
+        server-qualified URI may name an unlisted resource -- but its origin
+        must be a known server and its ID must be that origin's. Connection
+        identity always comes from those fields or from the catalog entry,
+        never from splitting a URI. The caller has checked policy.
+
+        The origin must already be online: this never connects, starts or
+        reconnects a server, and refuses `not_connected` otherwise.
+
+        The result passes the result guard first (`_guard_result`: the Files
+        metadata entry is dropped and an unsupported result shape raises
+        `UnsupportedResult`). It is then admitted before any whole-result
+        scan: every blob is bounded, strictly decoded and scanned
+        (`admit_resource_contents`), raising `ResourceReadRefused` for the
+        whole response. Only then is the rest redacted; an admitted blob is
+        returned byte-identical.
+        """
+        if isinstance(resource, str):
+            matches = self._resources_with_id(resource)
+            if not matches:
+                raise ValueError(f"Unknown resource: {resource}")
+            if len(matches) > 1:
+                # Two catalog entries spell this ID: never the first match.
+                raise ResourceReadRefused("ambiguous_uri")
+            server_name, uri = matches[0].server_name, matches[0].uri
+        else:
+            server_name, uri = resource.server_name, resource.uri
+            if (
+                resource.resource_id != f"{server_name}::{uri}"
+                or server_name not in self.known_server_names()
+            ):
+                raise UnknownResource("Unknown resource")
+
+        # Liveness and identity are read here, at dispatch, whatever the
+        # caller saw earlier.
+        managed = self._online_resource_connection(server_name)
+        if managed is None:
+            raise ResourceReadRefused("not_connected")
 
         result = await self._send_request(
             managed,
             "resources/read",
-            {"uri": resource_info.uri},
+            {"uri": uri},
             timeout_ms=timeout_ms,
         )
+        # The result guard first (Files metadata dropped, unsupported result
+        # shapes refused), on the raw result; admission and redaction only
+        # ever see what it returned.
         result = self._guard_result(managed, "resources/read", result)
-
-        return redact_registered_in(result)
+        await admit_resource_contents(result)
+        return redact_resource_result(result)
 
     async def get_prompt(
         self,
@@ -6842,14 +6940,32 @@ class ClientManager:
         """Get all tools."""
         return sorted(self._tools.values(), key=lambda tool: tool.tool_id)
 
+    def _resources_with_id(self, resource_id: str) -> list[ResourceInfo]:
+        """Every catalog entry whose `server_name::uri` ID is `resource_id`.
+        Usually one; two different `(server_name, uri)` pairs can spell the
+        same ID."""
+        return [
+            resource
+            for resource in self._resources.values()
+            if resource.resource_id == resource_id
+        ]
+
     def get_resource(self, resource_id: str) -> ResourceInfo | None:
-        """Get resource info by ID."""
-        return self._resources.get(resource_id)
+        """Get resource info by ID: the one catalog entry with that ID, or
+        `None` when there is none or when two entries share it."""
+        matches = self._resources_with_id(resource_id)
+        return matches[0] if len(matches) == 1 else None
 
     def get_all_resources(self) -> list[ResourceInfo]:
-        """Get all resources."""
+        """Get all resources: every `(server_name, uri)` pair, in a stable
+        order."""
         return sorted(
-            self._resources.values(), key=lambda resource: resource.resource_id
+            self._resources.values(),
+            key=lambda resource: (
+                resource.resource_id,
+                resource.server_name,
+                resource.uri,
+            ),
         )
 
     def get_prompt_info(self, prompt_id: str) -> PromptInfo | None:
