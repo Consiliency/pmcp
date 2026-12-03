@@ -181,6 +181,28 @@ def qualify_resource_uri(server_name: str, downstream_uri: str) -> str:
     )
 
 
+def decode_qualified_resource_uri(uri: str) -> tuple[str, str] | None:
+    """``(server_name, downstream_uri)`` of a ``pmcp://resource/`` wrapper,
+    by canonical decoding only, or ``None``.
+
+    For classification, not resolution: the prefix is compared with ASCII
+    case folded, so a namespace that claims a wrapper's inner URI also
+    claims the spellings :func:`resolve_resource_uri` refuses as reserved.
+    """
+    if not isinstance(uri, str):
+        return None
+    if uri[: len(QUALIFIED_RESOURCE_PREFIX)].lower() != QUALIFIED_RESOURCE_PREFIX:
+        return None
+    segments = uri[len(QUALIFIED_RESOURCE_PREFIX) :].split("/")
+    if len(segments) != 2:
+        return None
+    server_name = _decode_segment(segments[0])
+    downstream_uri = _decode_segment(segments[1])
+    if server_name is None or downstream_uri is None:
+        return None
+    return server_name, downstream_uri
+
+
 def resolve_resource_uri(
     uri: str,
     resources: Iterable[_CatalogEntry],

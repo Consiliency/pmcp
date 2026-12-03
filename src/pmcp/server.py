@@ -43,7 +43,11 @@ from pmcp.argument_errors import (
     install_log_scrubber,
     safe_exc_info,
 )
-from pmcp.env_store import bind_project_root, credential_value
+from pmcp.env_store import (
+    bind_project_root,
+    credential_value,
+    first_party_skills_setting,
+)
 from pmcp.secret_registry import (
     install_log_redaction,
     redact_registered,
@@ -89,6 +93,7 @@ from pmcp.scoped_advisor_audit import (
     ScopedAdvisorAudit,
     ScopedAdvisorAuditError,
 )
+from pmcp.skills.upstream import FirstPartyRoute, SkillsStatus
 from pmcp.subscriptions import BusCatalogEventSink
 from pmcp.summary import generate_capability_summary
 from pmcp.sdk_rejections import PMCP_HANDLER_MARK
@@ -376,6 +381,19 @@ class GatewayServer:
             )
         )
 
+        # S0 first-party Skills (specs/mcp-skills.md): nothing at all unless
+        # the operator's own environment enables it. The manifest pin and the
+        # installed distribution/version are checked here, at startup.
+        self._skills: FirstPartyRoute | None = None
+        skills_setting = first_party_skills_setting()
+        if skills_setting.enabled:
+            self._skills = FirstPartyRoute(
+                pin=skills_setting.manifest_sha256,
+                is_resource_allowed=self._policy_manager.is_resource_allowed,
+                require_audit=self._require_scoped_audit,
+                record=self._record_skills_decision,
+            )
+
         # Server will be created after initialization with capability summary
         self._server: Server | None = None
         self._capability_summary: str = ""
@@ -397,6 +415,23 @@ class GatewayServer:
             # A `ListenHandler` object the SDK drives as a stream, not a
             # coroutine; it renders its own failures (Consiliency/pmcp#287).
             on_subscriptions_listen=self._listen_handler,
+        )
+        if self._skills is not None:
+            # Handlers, reservation and declaration together, or none of
+            # them when the SDK lacks a required facility.
+            self._skills.install(self._server, wrap=_described_errors)
+
+    def skills_status(self) -> SkillsStatus | None:
+        """Typed S0 status; ``None`` when the operator switch is off."""
+        return self._skills.status() if self._skills is not None else None
+
+    def _record_skills_decision(
+        self, operation: str, outcome: str, reason: str | None
+    ) -> None:
+        if self._scoped_advisor_audit is None:
+            return
+        self._scoped_advisor_audit.record_skills_decision(
+            operation=operation, scope="first_party", outcome=outcome, reason=reason
         )
 
     def _record_scoped_invocation(
@@ -752,6 +787,7 @@ class GatewayServer:
         params: PaginatedRequestParams | None,
     ) -> ListResourcesResult:
         """Adapter for `resources/list`: proxies downstream servers + L3 guidance."""
+        skills = self._skills
 
         async def list_resources() -> list[Resource]:
             self._require_scoped_audit()
@@ -762,6 +798,10 @@ class GatewayServer:
             listed_uris = listed_resource_uris(resources)
             resource_list: list[Resource] = []
             for r in resources:
+                # A downstream row imitating the reserved first-party Skills
+                # authority, bare or wrapped, is never listed.
+                if skills is not None and skills.suppresses_downstream(r.uri):
+                    continue
                 # An origin the server policy denies is omitted whole, even
                 # when the resource policy alone would allow the entry.
                 if not self._policy_manager.is_server_allowed(r.server_name):
@@ -789,6 +829,11 @@ class GatewayServer:
                     )
                 )
 
+            # First-party Skills files: on the qualified route only.
+            if skills is not None:
+                for row in await skills.inventory(ctx):
+                    resource_list.append(Resource(**row))
+
             return sorted(resource_list, key=lambda resource: str(resource.uri))
 
         return ListResourcesResult(resources=await list_resources())
@@ -799,6 +844,26 @@ class GatewayServer:
         params: ReadResourceRequestParams,
     ) -> ReadResourceResult:
         """Adapter for `resources/read`."""
+        # The Skills reservation classifies the raw spelling before any
+        # resource, origin or peer lookup. A claimed read is answered by the
+        # Skills route alone -- verified bytes or a refusal -- and is never
+        # retried through ordinary resource routing.
+        skills = self._skills
+        claim = skills.claim(params.uri) if skills is not None else None
+        if skills is not None and claim is not None:
+            verified = await skills.read(ctx, params.uri, claim)
+            item: TextResourceContents | BlobResourceContents
+            if verified.text is not None:
+                item = TextResourceContents(
+                    uri=verified.uri, mime_type=verified.mime_type, text=verified.text
+                )
+            else:
+                item = BlobResourceContents(
+                    uri=verified.uri,
+                    mime_type=verified.mime_type,
+                    blob=verified.blob or "",
+                )
+            return ReadResourceResult(contents=[item], ttl_ms=0, cache_scope="private")
 
         async def read_resource(
             uri: str,

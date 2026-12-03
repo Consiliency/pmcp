@@ -40,6 +40,12 @@ _SCOPED_GATEWAY_TOOLS = {
     "gateway.describe",
     "gateway.invoke",
 }
+#: A Skills decision (``specs/mcp-skills.md``): metadata only.
+SKILLS_DECISION_EVENT = "audit.skills_decision"
+_SKILLS_OPERATIONS = {"skills/list", "skills/get", "resources/read"}
+_SKILLS_SCOPES = {"first_party"}
+_SKILLS_OUTCOMES = {"allowed", "refused"}
+_SKILLS_REASON = re.compile(r"^[a-z_]{1,32}$")
 
 
 class ScopedAdvisorAuditError(RuntimeError):
@@ -300,6 +306,28 @@ class ScopedAdvisorAudit:
                 "terminal_status": INVALID_ARGUMENTS_STATUS,
                 "rejected_argument_path": argument_path,
                 "rejected_argument_validator": validator,
+            }
+        )
+
+    def record_skills_decision(
+        self, *, operation: str, scope: str, outcome: str, reason: str | None
+    ) -> None:
+        """A Skills decision as metadata only: the operation, the trusted
+        scope, the outcome and a fixed reason. Callers pass constants; no
+        URI, frontmatter, body, argument, peer metadata or secret is read."""
+        self._write(
+            {
+                "event": SKILLS_DECISION_EVENT,
+                "schema": SCOPED_ADVISOR_AUDIT_CAPABILITY,
+                "audit_session_id": self.audit_session_id,
+                "timestamp": time.time(),
+                "policy_digest": self.policy_digest,
+                "operation": operation if operation in _SKILLS_OPERATIONS else None,
+                "scope": scope if scope in _SKILLS_SCOPES else None,
+                "outcome": outcome if outcome in _SKILLS_OUTCOMES else None,
+                "reason": reason
+                if isinstance(reason, str) and _SKILLS_REASON.fullmatch(reason)
+                else None,
             }
         )
 

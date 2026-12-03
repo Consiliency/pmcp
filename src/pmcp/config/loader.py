@@ -1426,6 +1426,21 @@ def load_configs(
                         configs.append(resolved)
                         seen_servers.add(name)
 
+    # While the operator's S0 Skills switch is on, a definition whose name
+    # case-folds to a reserved first-party ID is refused at load, before any
+    # peer is admitted or its policy ID is used.
+    from pmcp.env_store import first_party_skills_switch_on
+    from pmcp.skills.upstream import is_reserved_server_name
+
+    if first_party_skills_switch_on():
+        reserved = [c for c in configs if is_reserved_server_name(c.name)]
+        if reserved:
+            logger.warning(
+                f"Refused {len(reserved)} server definition(s) whose name is "
+                "reserved for first-party Skills"
+            )
+            configs = [c for c in configs if not is_reserved_server_name(c.name)]
+
     # ``op_path`` only from the operator's own configs (user scope, ``-c``),
     # never a project ``.mcp.json`` (Consiliency/pmcp#487 plan 3.4).
     from pmcp.secret_refs import set_operator_op_path

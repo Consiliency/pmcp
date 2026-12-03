@@ -133,6 +133,18 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     # the secret_refs capability (Consiliency/pmcp#487 plan 3.10); any
     # failure is "no report", never echoed.
     "cli_commands/secrets.py::fetch_gateway_health": ("response-decode", "httpx"),
+    # The S0 Skills frontmatter profile (specs/mcp-skills.md): a YAML 1.2
+    # core-schema loader assembled from PyYAML's pipeline classes, because
+    # `safe_load` is YAML 1.1 and lets a duplicate key win. Every parse
+    # failure becomes the fixed `UnsafeYaml` (reason `unsafe_metadata`); no
+    # parser message, mark or value is kept or rendered.
+    "skills/upstream.py::<module>": ("yaml", "Reader, Scanner, Parser, Composer"),
+    "skills/upstream.py::__init__": ("yaml", "Reader, Scanner, Parser, Composer"),
+    "skills/upstream.py::construct_mapping": ("yaml", "MappingNode, ScalarNode"),
+    "skills/upstream.py::_screen_yaml_events": ("yaml", "parse"),
+    # The packaged manifest: strict JSON (no duplicate keys, no NaN); a
+    # failure is the fixed `unsafe_metadata` catalog refusal, never echoed.
+    "skills/upstream.py::_strict_json": ("json", "loads"),
 }
 
 _DOTENV = frozenset({"dotenv_values", "load_dotenv"})

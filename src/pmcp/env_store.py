@@ -722,6 +722,8 @@ PROVENANCE_GATED_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_FEEDBACK_REPO",
         "PMCP_FEEDBACK_TOKEN",
         "PMCP_STRICT_TOOL_HINTS",
+        "PMCP_SKILLS_FIRST_PARTY",
+        "PMCP_SKILLS_FIRST_PARTY_SHA256",
     }
 )
 
@@ -2272,6 +2274,70 @@ def strict_tool_hints_enabled() -> bool:
     if value not in ("0", "1"):
         raise ValueError("PMCP_STRICT_TOOL_HINTS must be 0 or 1")
     return value == "1"
+
+
+_SKILLS_IGNORED_WARNED: set[str] = set()
+
+
+def _operator_only_value(name: str) -> str | None:
+    """``os.environ[name]`` when the operator's own environment supplied it.
+
+    A value a project file, the user store or ``auth_connect`` put there is
+    ignored (one warning per name): an S0 switch is an operator decision, and
+    project settings, package manifests and peers cannot opt in.
+    """
+    import logging
+
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    if not env_key_is_operator_supplied(name) or env_origin(name) not in (
+        None,
+        "external",
+    ):
+        if name not in _SKILLS_IGNORED_WARNED:
+            logging.getLogger(__name__).warning(
+                "Ignoring %s from a nonoperator source", name
+            )
+            _SKILLS_IGNORED_WARNED.add(name)
+        return None
+    return value
+
+
+@dataclass(frozen=True)
+class FirstPartySkillsSetting:
+    """The operator's S0 setting: the enable switch and the SHA-256 of the
+    reviewed packaged manifest bytes."""
+
+    enabled: bool
+    manifest_sha256: str | None
+
+
+def first_party_skills_setting() -> FirstPartySkillsSetting:
+    """``PMCP_SKILLS_FIRST_PARTY`` (``0``/``1``) and
+    ``PMCP_SKILLS_FIRST_PARTY_SHA256`` (64 lowercase hex digits), operator
+    environment only. Off unless explicitly exported as ``1``; an enabled
+    switch requires a well-formed pin."""
+    switch = _operator_only_value("PMCP_SKILLS_FIRST_PARTY")
+    if switch is None or switch == "0":
+        return FirstPartySkillsSetting(enabled=False, manifest_sha256=None)
+    if switch != "1":
+        raise ValueError("PMCP_SKILLS_FIRST_PARTY must be 0 or 1")
+    pin = _operator_only_value("PMCP_SKILLS_FIRST_PARTY_SHA256")
+    if pin is None or re.fullmatch(r"[0-9a-f]{64}", pin) is None:
+        raise ValueError(
+            "PMCP_SKILLS_FIRST_PARTY_SHA256 must be the 64 lowercase hex digit "
+            "SHA-256 of the reviewed packaged Skills manifest"
+        )
+    return FirstPartySkillsSetting(enabled=True, manifest_sha256=pin)
+
+
+def first_party_skills_switch_on() -> bool:
+    """Whether the operator switch is on. The reserved downstream server name
+    keys on this alone, even when the SDK disables the route; an invalid
+    setting reserves too (it never admits a peer the switch would refuse)."""
+    switch = _operator_only_value("PMCP_SKILLS_FIRST_PARTY")
+    return switch is not None and switch != "0"
 
 
 def describe_ignored_trust_env_var(variable: str, path: str) -> str:

@@ -1362,6 +1362,63 @@ or a qualified URI naming a server the gateway does not know, fails with
 nothing else. A read that either policy denies fails with the fixed text
 `Resource blocked by policy`.
 
+## First-party Skills (opt-in)
+
+PMCP can serve one packaged, digest-pinned skill over the
+[MCP Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
+(`io.modelcontextprotocol/skills`): `gateway-health`, static instructions that
+tell the host to call the existing `gateway.health` tool. Publishing a skill
+creates no tool, prompt or permission: the host still asks for each tool call
+under its usual rules. The contract is [`specs/mcp-skills.md`](specs/mcp-skills.md).
+
+It is **off by default** and adds nothing unless the operator enables it in
+the gateway's own environment. Project `.env` / `.env.pmcp` files, the user
+store, package manifests and downstream servers cannot turn it on.
+
+1. Review the packaged content under `pmcp/skills/builtin/` of the installed
+   package, then compute the pin of the reviewed manifest:
+   `python -m pmcp.skills.upstream` (the SHA-256 of
+   `pmcp/skills/builtin/manifest.json`).
+2. Export both, then start the gateway with `--transport http`:
+
+   ```bash
+   export PMCP_SKILLS_FIRST_PARTY=1
+   export PMCP_SKILLS_FIRST_PARTY_SHA256=<the 64 hex digit pin>
+   ```
+
+What changes when it is on:
+
+- Only modern streamable HTTP at protocol revision `2026-07-28` is a
+  qualified route. There `server/discover` declares
+  `extensions["io.modelcontextprotocol/skills"] = {}`, `skills/list` returns
+  one complete page (`ttlMs: 0`, `cacheScope: "private"`, never a cursor),
+  `skills/get` takes the `SKILL.md` URI, and `resources/read` of
+  `skill://pmcp/...` returns the verified bytes of one approved file. A legacy
+  HTTP session, stdio, or any other revision gets `-31001`
+  `{"reason": "unqualified_route"}` for the Skills methods and for every
+  `skill://pmcp/...` read, and no declaration or Skills inventory.
+- Every read is reauthorized against the resource policy ID
+  `pmcp::<published URI>` and checked byte-for-byte against the pinned
+  manifest (size, `sha256:` digest, MIME type, frontmatter). A changed file is
+  refused (`digest_mismatch`, `size_mismatch`, ...) and the whole skill then
+  answers `approval_changed` until the gateway restarts with a matching pin.
+- A pin or installed-version mismatch (for example after an upgrade) keeps
+  the route published, lists no skills and answers `approval_changed`; review
+  the new content and update the pin.
+- The `skill://pmcp` authority is reserved: downstream resources imitating it,
+  in any spelling, are not listed or read. A downstream server named `pmcp`
+  (in any letter case) is refused at load and at connection while the switch
+  is on.
+- Refusals are JSON-RPC errors whose `data` is exactly `{"reason": "..."}`:
+  `-32602` (`Invalid params`) for `not_a_skill`, `unlisted_file` and
+  `invalid_cursor`, `-31001` (`Skills request refused`) otherwise.
+  `resources/directory/read` is not offered (`-32601`).
+- If the installed MCP SDK lacks a facility the route needs, the route is
+  disabled whole (no declaration, no reservation, `-32601` for the methods)
+  and the gateway logs a warning; ordinary gateway calls are unaffected.
+
+Host support for MCP skills varies and is not qualified by this release.
+
 ## Available Servers
 
 The manifest includes 90+ servers that can be provisioned on-demand:
@@ -2486,6 +2543,7 @@ Other environment variables:
 | --- | --- |
 | `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
+| `PMCP_SKILLS_FIRST_PARTY`, `PMCP_SKILLS_FIRST_PARTY_SHA256` | Operator-exported switch (`0` default, `1`) and manifest pin for [First-party Skills](#first-party-skills-opt-in). |
 | `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
 | `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
