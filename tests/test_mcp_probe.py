@@ -320,6 +320,19 @@ for line in sys.stdin:
 """
 
 
+def _exception_group_type() -> type:
+    """The builtin on 3.11+, the backport on 3.10 (as anyio provides it)."""
+    import sys
+
+    if sys.version_info >= (3, 11):
+        import builtins
+
+        return builtins.ExceptionGroup
+    from exceptiongroup import ExceptionGroup
+
+    return ExceptionGroup
+
+
 @pytest.fixture
 def stdio(monkeypatch):
     from pmcp.types import LocalMcpServerConfig
@@ -784,7 +797,8 @@ async def test_exception_group_classifies_all_leaves(
     remote, monkeypatch, specific, reason, reverse
 ):
     import pmcp.client.probe as probe
-    from exceptiongroup import ExceptionGroup
+
+    ExceptionGroup = _exception_group_type()
 
     leaves = [ConnectionError(SECRET), specific]
 
@@ -872,7 +886,7 @@ def test_probe_rpc_error_keeps_no_peer_values(code):
 
 
 def test_group_reason_precedence_is_order_independent():
-    from exceptiongroup import ExceptionGroup
+    ExceptionGroup = _exception_group_type()
     from pmcp.client.probe import _failure_reason
     from pmcp.client.result_guard import UnsupportedProtocolVersion
     from itertools import permutations
@@ -894,7 +908,7 @@ def test_group_reason_precedence_is_order_independent():
 
 
 def test_deep_exception_group_retains_timeout_classification():
-    from exceptiongroup import ExceptionGroup
+    ExceptionGroup = _exception_group_type()
     from pmcp.client.probe import _failure_reason
 
     error = httpx2.ReadTimeout(SECRET)
