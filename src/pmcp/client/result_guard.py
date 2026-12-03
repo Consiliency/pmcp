@@ -20,6 +20,12 @@ GuardMethod = Literal[
     "tasks/get",
     "tasks/list",
     "tasks/cancel",
+    # The modern adapter's discovery and listings (v14 MODERN M1): their
+    # Files-key drops are observed too.
+    "server/discover",
+    "tools/list",
+    "resources/list",
+    "prompts/list",
 ]
 
 

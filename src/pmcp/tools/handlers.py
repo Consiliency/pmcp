@@ -1067,6 +1067,11 @@ class GatewayTools:
         # that already reached the lock is stale and skipped, so a slow
         # consumer can never let an older read overwrite a newer one.
         self._modern_lock = asyncio.Lock()
+        # Set when a delivery failed or was cancelled: the manager then holds
+        # no modern peer while ``_modern_config`` still names the last value
+        # delivered, so the next accepted refresh delivers even when the
+        # effective definition is unchanged.
+        self._modern_dirty = False
         self._modern_read_generation = 0
         self._modern_seen_generation = 0
         self._transport_diagnostics = GatewayDiagnosticsInfo(
@@ -1977,8 +1982,10 @@ class GatewayTools:
 
         # A modern-peer tool excluded at schema ingestion refuses after
         # authorization and before any lookup or mirror use (v14 MODERN).
+        # Only a real reason string refuses: a manager without the modern
+        # adapter (or a stand-in for one) leaves the legacy path untouched.
         excluded = getattr(self._client_manager, "modern_excluded_refusal", None)
-        if callable(excluded) and excluded(parsed.tool_id) is not None:
+        if callable(excluded) and isinstance(excluded(parsed.tool_id), str):
             refused = AdapterRefused("schema_unsupported")
             error = make_error(
                 ErrorCode.E302_TOOL_EXECUTION_FAILED,
@@ -2793,19 +2800,24 @@ class GatewayTools:
                 return []
             self._modern_seen_generation = generation
             previous = self._modern_config
-            if current == previous:
+            if current == previous and not self._modern_dirty:
                 return []
             # Called directly: a manager without the consumer fails like a
             # failing consumer (fixed error, last delivered value kept),
             # never silently advancing the delivered value.
             token = _IN_MODERN_DELIVERY.set(True)
+            delivered = False
             try:
                 await self._client_manager.on_modern_config_changed(previous, current)
+                delivered = True
             except Exception:
                 logger.warning(MODERN_CHANGE_NOT_APPLIED)
                 return [MODERN_CHANGE_NOT_APPLIED]
             finally:
                 _IN_MODERN_DELIVERY.reset(token)
+                # Failed or cancelled (the manager then holds no peer): the
+                # next accepted refresh delivers again.
+                self._modern_dirty = not delivered
             self._modern_config = current
             return []
 

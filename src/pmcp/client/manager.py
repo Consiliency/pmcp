@@ -76,7 +76,11 @@ from pmcp.env_store import (
 from pmcp import auth_check as _auth_check
 from pmcp import secret_refs as _secret_refs
 from pmcp.secret_refs import SpawnSecrets
-from pmcp.secret_registry import redact_registered, redact_registered_in
+from pmcp.secret_registry import (
+    redact_registered,
+    redact_registered_in,
+    register_secret_value,
+)
 from pmcp.manifest.installer import _operator_safe, _render_install_argv
 from pmcp.parsing import load_json
 from pmcp.remote_auth import (
@@ -109,9 +113,7 @@ from pmcp.client.modern_adapter import (
     AdapterLimits,
     AdapterRefused,
     ModernAdapter,
-    ModernPeerError,
-    admit_tool_schema,
-    allowed_listings,
+    ModernCatalog,
 )
 from pmcp.subscriptions import CatalogEventSink
 from pmcp.validation import normalized_executable_name
@@ -686,11 +688,30 @@ def _reserved_name(name: str) -> bool:
 #: The gateway's own inbound credential names: a modern definition may not
 #: send them downstream.
 _GATEWAY_INBOUND_CREDENTIALS = frozenset({"PMCP_AUTH_TOKEN"})
-#: Fixed refusal of such a definition (no value echoed).
-MODERN_CREDENTIAL_REFUSED = (
-    "Modern downstream peer refused: its credential_ref names the gateway's "
-    "own inbound credential"
+#: Fixed log line of a definition change that was refused or failed.
+MODERN_CHANGE_FAILED = "Modern downstream peer definition not applied"
+#: Methods whose Files-key drops reach the result-guard sink.
+_MODERN_GUARD_METHODS = frozenset(
+    {
+        "tools/call",
+        "resources/read",
+        "prompts/get",
+        "server/discover",
+        "tools/list",
+        "resources/list",
+        "prompts/list",
+    }
 )
+
+
+class ModernConfigRefused(Exception):
+    """A modern definition change was not applied. Fixed text, no detail.
+
+    Rebuilt from its args (``type(e)(*e.args)``) it stays the same fixed
+    text: any argument is ignored."""
+
+    def __init__(self, *_ignored: object) -> None:
+        super().__init__(MODERN_CHANGE_FAILED)
 
 
 def _without_reserved_names(
@@ -1811,6 +1832,11 @@ class ClientManager:
         # serves (only ``local_stdio`` is qualified in this slice) and the
         # names of its tools whose schemas were refused at ingestion.
         self._modern: ModernAdapter | None = None
+        # An adapter being built for a new definition (its pending requests
+        # are visible, and a forced refresh cancels them), and the entry the
+        # effective definition names (kept off the legacy route).
+        self._modern_building: ModernAdapter | None = None
+        self._modern_entry: str | None = None
         self._modern_binding: str | None = None
         self._modern_limits: AdapterLimits = MODERN_DEFAULT_LIMITS
         self._modern_excluded: frozenset[str] = frozenset()
@@ -5914,7 +5940,13 @@ class ClientManager:
         holds it, and `GatewayServer.shutdown`'s budget runs out -- still
         abandons every client synchronously before it propagates
         (Consiliency/pmcp#324, implementation addition): the fallback inside
-        `_disconnect_all_unlocked` is only reached once the lock is held."""
+        `_disconnect_all_unlocked` is only reached once the lock is held.
+
+        The modern peer is retired first, synchronously (no call to it can
+        succeed after shutdown begins), and its cancelled calls drained."""
+        modern = self._retire_modern_now()
+        if modern:
+            await asyncio.gather(*modern, return_exceptions=True)
         try:
             await self._lifecycle_lock.acquire()
         except asyncio.CancelledError:
@@ -6485,7 +6517,7 @@ class ClientManager:
         self._modern_binding = binding
 
     def modern_server_name(self) -> str | None:
-        """The server entry the modern peer occupies, while it is effective."""
+        """The server entry the modern peer occupies, while it is installed."""
         adapter = self._modern
         return adapter.config.server_name if adapter is not None else None
 
@@ -6499,43 +6531,53 @@ class ClientManager:
             return adapter
         return None
 
+    def _modern_origin_qualified(self, server_name: str) -> bool:
+        """An installed, discovered adapter under the qualified binding: the
+        one modern origin a resource read may name."""
+        adapter = self._modern_adapter_for(server_name)
+        return (
+            adapter is not None
+            and not adapter.disabled
+            and adapter.descriptor is not None
+            and self._modern_binding == "local_stdio"
+        )
+
     def _without_modern_entry(
         self, configs: list[ResolvedServerConfig]
     ) -> list[ResolvedServerConfig]:
-        """``configs`` without the entry the modern peer occupies: it never
-        takes the legacy initialize/initialized route while opted in."""
-        name = self.modern_server_name()
+        """``configs`` without the entry the effective modern definition
+        names: it never takes the legacy initialize/initialized route while
+        opted in -- also when its adapter could not be installed."""
+        name = self._modern_entry
         if name is None:
             return configs
         return [config for config in configs if config.name != name]
 
     def _modern_pending(self, server: str | None) -> list[PendingRequest]:
-        adapter = self._modern
-        if adapter is None or (server and server != adapter.config.server_name):
-            return []
-        return [
-            PendingRequest(
-                request_id=entry.request_id,
-                server_name=adapter.config.server_name,
-                tool_id=entry.label,
-                started_at=entry.started_at,
-                last_heartbeat=entry.started_at,
-                timeout_ms=int(entry.timeout_s * 1000),
-                future=entry.task,
-                method=entry.method,
+        pending: list[PendingRequest] = []
+        for adapter in (self._modern, self._modern_building):
+            if adapter is None or (server and server != adapter.config.server_name):
+                continue
+            pending.extend(
+                PendingRequest(
+                    request_id=entry.request_id,
+                    server_name=adapter.config.server_name,
+                    tool_id=entry.label,
+                    started_at=entry.started_at,
+                    last_heartbeat=entry.started_at,
+                    timeout_ms=int(entry.timeout_s * 1000),
+                    future=entry.task,
+                    method=entry.method,
+                )
+                for entry in adapter.pending_entries()
+                if entry.task is not None
             )
-            for entry in adapter.pending_entries()
-            if entry.task is not None
-        ]
+        return pending
 
     def _note_modern_drops(self, method: str, count: int) -> None:
-        if self._result_guard_sink is None or method not in (
-            "tools/call",
-            "resources/read",
-            "prompts/get",
-        ):
+        if self._result_guard_sink is None or method not in _MODERN_GUARD_METHODS:
             return
-        adapter = self._modern
+        adapter = self._modern or self._modern_building
         self._result_guard_sink(
             ResultGuardObservation(
                 method=method,  # type: ignore[arg-type]
@@ -6546,6 +6588,50 @@ class ClientManager:
             )
         )
 
+    def _retire_modern_now(self) -> list[asyncio.Task[Any]]:
+        """Synchronously take the modern peer out of service: withdraw its
+        catalog entries (task custody kept, ``drop_tasks=False``), refuse new
+        calls and cancel every pending one, of the installed adapter and of
+        one being built. Returns the cancelled tasks for a caller that can
+        drain them; safe on a cancellation path."""
+        old, building = self._modern, self._modern_building
+        self._modern = None
+        self._modern_building = None
+        self._modern_excluded = frozenset()
+        tasks: list[asyncio.Task[Any]] = []
+        if old is not None:
+            self._remove_server_indexes(old.config.server_name, drop_tasks=False)
+            tasks += old.disable_now()
+        if building is not None:
+            tasks += building.disable_now()
+        return tasks
+
+    def _modern_candidate(self, current: ModernPeerConfig) -> ModernAdapter:
+        """A fresh adapter for ``current``, its credential resolved, or a
+        fixed refusal. Never contacts the peer."""
+        credential: str | None = None
+        reference = current.credential_ref
+        if reference is not None:
+            if reference in _GATEWAY_INBOUND_CREDENTIALS:
+                raise ModernConfigRefused()
+            # Operator sources only: the process environment and the user
+            # store, never a startup or project file.
+            credential = credential_value(
+                reference, root=self._project_root, startup_files=False
+            )
+            if not credential:
+                # A named credential that resolves to nothing is never
+                # replaced by unauthenticated requests.
+                raise ModernConfigRefused()
+            register_secret_value(credential)
+        return ModernAdapter(
+            current,
+            credential=credential,
+            limits=self._modern_limits,
+            drop_sink=self._note_modern_drops,
+            clock=self._clock,
+        )
+
     async def on_modern_config_changed(
         self,
         previous: ModernPeerConfig | None,
@@ -6553,94 +6639,64 @@ class ClientManager:
     ) -> None:
         """Apply an effective modern-peer definition change (IF-M2).
 
-        Disablement first: new dispatch refuses, pending requests are
-        cancelled and drained, the descriptor is dropped and the peer's
-        catalog entries are withdrawn. Durable task custody is never deleted
-        (``drop_tasks=False``) and nothing is replayed. An enabled definition
-        then gets a fresh adapter; under the qualified ``local_stdio`` binding
-        it discovers the peer and publishes its bounded catalog atomically.
+        The replacement is built and validated first (credential, then,
+        under the qualified ``local_stdio`` binding, discovery, every listing
+        and schema admission) while the previous peer is still in service.
+        Then, synchronously, the previous peer is retired (catalog withdrawn,
+        task custody kept, new calls refused, pending calls cancelled) and the
+        replacement installed with its whole catalog; the retired calls are
+        drained after.
 
-        Raises (and so leaves the last delivered value in place) for a
-        definition whose ``credential_ref`` names the gateway's own inbound
-        credential.
+        Fail closed: if the change is refused, fails or is cancelled at any
+        point, the previous peer is retired too and nothing is installed, and
+        :class:`ModernConfigRefused` is raised (cancellation re-raises), so
+        the caller marks the delivery for a retry. The entry the effective
+        definition names stays off the legacy route either way.
         """
-        if current is not None and current.credential_ref is not None:
-            if current.credential_ref.upper() in _GATEWAY_INBOUND_CREDENTIALS:
-                raise ValueError(MODERN_CREDENTIAL_REFUSED)
-        old = self._modern
-        if old is not None:
-            # Withdraw first (descriptors and catalog entries; task custody
-            # kept), then cancel and drain what is pending.
-            self._modern = None
-            self._modern_excluded = frozenset()
-            self._remove_server_indexes(old.config.server_name, drop_tasks=False)
-            await old.disable()
-        if current is None:
-            return
-        name = current.server_name
-        if name in self._clients:
+        self._modern_entry = current.server_name if current is not None else None
+        catalog: ModernCatalog | None = None
+        candidate: ModernAdapter | None = None
+        try:
+            if current is not None:
+                candidate = self._modern_candidate(current)
+                self._modern_building = candidate
+                if self._modern_binding == "local_stdio":
+                    catalog = await candidate.build()
+        except BaseException as exc:
+            if candidate is not None:
+                candidate.disable_now()
+            self._retire_modern_now()
+            if isinstance(exc, Exception):
+                logger.warning(MODERN_CHANGE_FAILED)
+                raise ModernConfigRefused() from None
+            raise
+        # Swap, synchronously: the candidate is no longer "being built", the
+        # previous peer is retired, and the candidate goes in whole.
+        self._modern_building = None
+        drained = self._retire_modern_now()
+        if candidate is not None and current is not None:
+            name = current.server_name
+            self._modern = candidate
+            if catalog is not None:
+                self._modern_excluded = frozenset(
+                    make_tool_id(name, tool) for tool in catalog.excluded
+                )
+                if catalog.tools:
+                    self._index_tools(name, catalog.tools)
+                if catalog.resources:
+                    self._index_resources(name, catalog.resources)
+                if catalog.prompts:
+                    self._index_prompts(name, catalog.prompts)
+            if name not in self._clients:
+                self._lazy_configs.pop(name, None)
+                self._servers.pop(name, None)
+        if drained:
+            await asyncio.gather(*drained, return_exceptions=True)
+        if current is not None and current.server_name in self._clients:
             # The same entry connected on the legacy route before it was
             # opted in: it leaves that route.
-            await self.disconnect_server(name, force=True)
-        if name not in self._clients:
-            self._lazy_configs.pop(name, None)
-            self._servers.pop(name, None)
-        credential = (
-            credential_value(current.credential_ref, root=self._project_root)
-            if current.credential_ref is not None
-            else None
-        )
-        adapter = ModernAdapter(
-            current,
-            credential=credential,
-            limits=self._modern_limits,
-            drop_sink=self._note_modern_drops,
-            clock=self._clock,
-        )
-        self._modern = adapter
-        if self._modern_binding != "local_stdio":
-            return
-        await self._modern_populate(adapter)
-
-    async def _modern_populate(self, adapter: ModernAdapter) -> None:
-        """Discover the peer and publish its catalog, all or nothing.
-
-        A failed discovery or listing publishes nothing; the peer stays
-        effective with an empty catalog, so a direct call refuses."""
-        try:
-            await adapter.discover()
-            listings: dict[str, list[dict[str, Any]]] = {}
-            for method in allowed_listings(adapter.config.route_allowlist):
-                listings[method] = await adapter.list_catalog(method)
-        except AdapterRefused as refusal:
-            logger.warning(
-                "Modern downstream peer catalog not published: %s", refusal.reason
-            )
-            return
-        except ModernPeerError:
-            logger.warning("Modern downstream peer catalog not published: peer_error")
-            return
-        if self._modern is not adapter:
-            return
-        name = adapter.config.server_name
-        tools = listings.get("tools/list", [])
-        admitted: list[dict[str, Any]] = []
-        excluded: set[str] = set()
-        for tool in tools:
-            tool_name = tool.get("name")
-            if not isinstance(tool_name, str):
-                continue
-            if admit_tool_schema(tool.get("inputSchema"), adapter.limits) is None:
-                admitted.append(tool)
-            else:
-                excluded.add(make_tool_id(name, tool_name))
-        self._modern_excluded = frozenset(excluded)
-        if admitted:
-            self._index_tools(name, admitted)
-        if listings.get("resources/list"):
-            self._index_resources(name, listings["resources/list"])
-        if listings.get("prompts/list"):
-            self._index_prompts(name, listings["prompts/list"])
+            await self.disconnect_server(current.server_name, force=True)
+            self._lazy_configs.pop(current.server_name, None)
 
     async def _modern_dispatch(
         self,
@@ -7108,9 +7164,18 @@ class ClientManager:
 
     def known_server_names(self) -> frozenset[str]:
         """Every server name this manager knows: connected, tracked or
-        registered for lazy start. The registry a server-qualified resource
-        URI's origin is checked against."""
-        return frozenset({*self._clients, *self._servers, *self._lazy_configs})
+        registered for lazy start, and a qualified modern origin. The
+        registry a server-qualified resource URI's origin is checked
+        against."""
+        modern = self.modern_server_name()
+        qualified = (
+            {modern}
+            if modern is not None and self._modern_origin_qualified(modern)
+            else set()
+        )
+        return frozenset(
+            {*self._clients, *self._servers, *self._lazy_configs, *qualified}
+        )
 
     def _online_resource_connection(self, server_name: str) -> ManagedClient | None:
         """The connection a resource read may use right now, or `None`: the
@@ -7128,7 +7193,10 @@ class ClientManager:
 
     def is_resource_origin_online(self, server_name: str) -> bool:
         """Whether a resource read can be dispatched to `server_name` as it
-        stands, with no connection attempt."""
+        stands, with no connection attempt. A qualified modern origin is
+        online while its adapter is installed and discovered."""
+        if self._modern_origin_qualified(server_name):
+            return True
         return self._online_resource_connection(server_name) is not None
 
     async def read_resource(

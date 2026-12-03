@@ -2169,6 +2169,12 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "Consiliency/pmcp#487: cancels the connection attempt without waiting "
         "(closed if it completes anyway), then re-raises",
     ),
+    ("client/manager.py", "ClientManager.on_modern_config_changed", "reraises"): (
+        1,
+        "v14 MODERN M1: a cancelled build retires the candidate and the "
+        "previous modern peer synchronously (`disable_now`, no await), then "
+        "re-raises; the gateway marks the delivery for a retry",
+    ),
     ("waits.py", "bounded_wait", "reraises"): (
         2,
         "round 6: cancels the work without waiting, then re-raises the caller's "

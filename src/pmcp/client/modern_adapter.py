@@ -52,6 +52,7 @@ __all__ = [
     "AdapterRefused",
     "DEFAULT_LIMITS",
     "ModernAdapter",
+    "ModernCatalog",
     "ModernPeerError",
     "admit_result",
     "admit_tool_schema",
@@ -161,6 +162,9 @@ class AdapterLimits:
     header_total: int = 8192
     #: Control (discovery/listing) request ceiling, seconds.
     control_seconds: float = 30.0
+    #: Aggregate ceiling of one build (discovery and every listing page),
+    #: seconds: a black-holed peer never holds startup or a refresh longer.
+    build_seconds: float = 30.0
 
 
 DEFAULT_LIMITS = AdapterLimits()
@@ -175,26 +179,73 @@ def _installed_version() -> str:
 
 # --- Bounded JSON --------------------------------------------------------
 
-_STRING = re.compile(rb'"(?:[^"\\]|\\.)*"', re.DOTALL)
-_BRACKETS = re.compile(rb"[\[\]{}]")
+#: The bytes the structural scan stops at; every other byte is skipped by the
+#: regex engine, so the scan does constant work per byte of input.
+_STRUCTURAL = re.compile(rb'["\\\[\]{},]')
+_JSON_SPACE = b" \t\r\n"
 
 
-def _max_depth(raw: bytes) -> int:
-    """Container nesting depth of JSON text, from its bytes, without parsing.
+def _scan_json(raw: bytes, *, max_depth: int, max_nodes: int) -> None:
+    """Bound container depth and value count from the bytes, in one pass.
 
-    Strings are blanked first so a bracket inside one is not counted."""
-    depth = deepest = 0
-    for match in _BRACKETS.finditer(_STRING.sub(b'""', raw)):
-        if match.group() in (b"[", b"{"):
-            depth += 1
-            deepest = max(deepest, depth)
-        else:
-            depth -= 1
-    return deepest
+    Linear: each structural byte (quote, backslash, bracket, brace, comma) is
+    visited once, string and escape state are tracked as the scan goes, and
+    the gaps between structural bytes are inspected at most once. Nodes are
+    counted the way the parsed value would be: the root, plus every member of
+    every container (object keys are not nodes). Refuses ``budget_exceeded``
+    the moment either bound is passed, before anything is decoded or
+    allocated. Malformed text is left to the parser.
+    """
+    nodes = 1
+    # Per open container: its open offset and whether a structural byte other
+    # than its own close was seen inside it.
+    stack: list[list[int]] = []
+    in_string = False
+    skip_to = -1
+    for match in _STRUCTURAL.finditer(raw):
+        pos = match.start()
+        if pos < skip_to:
+            continue
+        byte = raw[pos]
+        if in_string:
+            if byte == 0x5C:  # backslash: the next byte is escaped
+                skip_to = pos + 2
+            elif byte == 0x22:
+                in_string = False
+            continue
+        if stack:
+            stack[-1][1] = 1 if byte not in (0x5D, 0x7D) else stack[-1][1]
+        if byte == 0x22:
+            in_string = True
+        elif byte in (0x5B, 0x7B):
+            if len(stack) >= max_depth:
+                raise AdapterRefused("budget_exceeded")
+            stack.append([pos, 0])
+        elif byte in (0x5D, 0x7D):
+            if not stack:
+                return
+            opened, seen = stack.pop()
+            if seen or raw[opened + 1 : pos].strip(_JSON_SPACE):
+                nodes += 1
+                if nodes > max_nodes:
+                    raise AdapterRefused("budget_exceeded")
+            if stack:
+                stack[-1][1] = 1
+        elif byte == 0x2C:
+            nodes += 1
+            if nodes > max_nodes:
+                raise AdapterRefused("budget_exceeded")
 
 
 def _reject_constant(_name: str) -> Any:
     raise ValueError("non-finite")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if value in (float("inf"), float("-inf")) or value != value:
+        raise ValueError("non-finite")
+    return value
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -206,21 +257,6 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _count_nodes(value: Any, limit: int) -> int:
-    count = 0
-    stack = [value]
-    while stack:
-        item = stack.pop()
-        count += 1
-        if count > limit:
-            return count
-        if isinstance(item, dict):
-            stack.extend(item.values())
-        elif isinstance(item, list):
-            stack.extend(item)
-    return count
-
-
 def parse_bounded_json(
     raw: bytes,
     *,
@@ -230,23 +266,31 @@ def parse_bounded_json(
 ) -> Any:
     """Parse one JSON text under the modern bounds.
 
-    Bytes are checked before decoding, depth before parsing, nodes after.
-    Over a bound: ``budget_exceeded``. Invalid UTF-8/JSON, a duplicate object
-    member or a non-finite number: ``malformed_peer``. No parser text is kept.
+    Bytes are checked first, then depth and value count in one linear scan
+    of the bytes, all before decoding or parsing. Over a bound:
+    ``budget_exceeded``. Invalid UTF-8/JSON, a duplicate object member or a
+    non-finite number (``NaN``, ``Infinity`` or an overflowing literal such
+    as ``1e999``): ``malformed_peer``. No parser text is kept: the refusal is
+    raised outside the handler, so no parser exception rides along as its
+    context.
     """
     if len(raw) > max_bytes:
         raise AdapterRefused("budget_exceeded")
-    if _max_depth(raw) > max_depth:
-        raise AdapterRefused("budget_exceeded")
+    _scan_json(raw, max_depth=max_depth, max_nodes=max_nodes)
+    malformed = False
+    value: Any = None
     try:
         text = raw.decode("utf-8")
         value = json.loads(
-            text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant
+            text,
+            object_pairs_hook=_no_duplicates,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
         )
     except (ValueError, RecursionError):
-        raise AdapterRefused("malformed_peer") from None
-    if _count_nodes(value, max_nodes) > max_nodes:
-        raise AdapterRefused("budget_exceeded")
+        malformed = True
+    if malformed:
+        raise AdapterRefused("malformed_peer")
     return value
 
 
@@ -258,35 +302,43 @@ _EOL = re.compile(rb"[\r\n]")
 async def decode_sse(
     chunks: AsyncIterator[bytes], *, event_bytes: int, response_bytes: int
 ) -> AsyncIterator[bytes]:
-    """Yield the ``data`` payload of each SSE event, bounded.
+    """Yield the ``data`` payload of each complete SSE event, bounded.
 
-    The cumulative byte count is checked on every chunk and each event's
-    accumulated bytes (its data and the line being read) before the event is
-    dispatched. Fields other than ``data`` are ignored: there is no resume, so
-    ``id``/``retry`` mean nothing here.
+    Linear: bytes accumulate in one ``bytearray`` and a cursor finds line
+    ends from where the last search stopped; consumed bytes are dropped once
+    per chunk. The cumulative byte count is checked on every chunk and each
+    event's bytes (its lines and the line being read) as they arrive.
+    Fields other than ``data`` are ignored: there is no resume, so
+    ``id``/``retry`` mean nothing here. An event is dispatched only at its
+    terminating blank line: a stream that ends inside an event (pending data
+    lines or a partial line) is ``malformed_peer``, never dispatched.
     """
     total = 0
-    buffer = b""
+    buffer = bytearray()
+    start = 0
     data: list[bytes] = []
     event_size = 0
     async for chunk in chunks:
         total += len(chunk)
         if total > response_bytes:
             raise AdapterRefused("budget_exceeded")
+        if start:
+            del buffer[:start]
+            start = 0
         buffer += chunk
         while True:
-            found = _EOL.search(buffer)
-            cut = found.start() if found is not None else -1
-            if cut < 0:
-                if event_size + len(buffer) > event_bytes:
+            found = _EOL.search(buffer, start)
+            if found is None:
+                if event_size + len(buffer) - start > event_bytes:
                     raise AdapterRefused("budget_exceeded")
                 break
-            line = buffer[:cut]
-            skip = 2 if buffer[cut : cut + 2] == b"\r\n" else 1
-            if buffer[cut : cut + 1] == b"\r" and cut + 1 == len(buffer):
+            cut = found.start()
+            if buffer[cut] == 0x0D and cut + 1 == len(buffer):
                 # A trailing CR may be the first half of CRLF: wait for more.
                 break
-            buffer = buffer[cut + skip :]
+            skip = 2 if buffer[cut : cut + 2] == b"\r\n" else 1
+            line = bytes(buffer[start:cut])
+            start = cut + skip
             if not line:
                 if data:
                     yield b"\n".join(data)
@@ -300,8 +352,8 @@ async def decode_sse(
                 value = value[1:]
             if name == b"data":
                 data.append(value)
-    if data:
-        yield b"\n".join(data)
+    if data or buffer[start:].strip(b"\r\n"):
+        raise AdapterRefused("malformed_peer")
 
 
 # --- Header values -------------------------------------------------------
@@ -424,8 +476,45 @@ def admit_result(method: str, result: dict[str, Any]) -> tuple[dict[str, Any], i
 # --- Schema admission ----------------------------------------------------
 
 
+_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
+
+#: Keywords whose value is one schema.
+_SCHEMA_ONE = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "contains",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+#: Keywords whose value is a list of schemas.
+_SCHEMA_LIST = frozenset({"allOf", "anyOf", "oneOf", "prefixItems", "items"})
+#: Keywords whose value maps names to schemas (the names are data).
+_SCHEMA_MAP = frozenset(
+    {
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "patternProperties",
+        "properties",
+        "dependencies",
+    }
+)
+_FORBIDDEN = frozenset(
+    {"$id", "$dynamicRef", "$recursiveRef", "$dynamicAnchor", "$recursiveAnchor"}
+)
+
+
 def _pointer_target(document: Any, pointer: str) -> bool:
-    """Does the same-document JSON pointer ``pointer`` (after ``#``) resolve?"""
+    """Does the same-document RFC 6901 pointer ``pointer`` (after ``#``)
+    resolve? Array indices are ASCII decimal without a leading zero."""
     if pointer == "":
         return True
     if not pointer.startswith("/"):
@@ -433,29 +522,95 @@ def _pointer_target(document: Any, pointer: str) -> bool:
     node = document
     for token in pointer[1:].split("/"):
         token = token.replace("~1", "/").replace("~0", "~")
-        if isinstance(node, dict) and token in node:
+        if isinstance(node, dict):
+            if token not in node:
+                return False
             node = node[token]
-        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
-            node = node[int(token)]
+        elif isinstance(node, list):
+            if _ARRAY_INDEX.fullmatch(token) is None or len(token) > 9:
+                return False
+            index = int(token)
+            if index >= len(node):
+                return False
+            node = node[index]
         else:
             return False
     return True
 
 
+def _escape(token: str) -> str:
+    return token.replace("~", "~0").replace("/", "~1")
+
+
+def _schema_refusal(schema: dict[str, Any], limits: AdapterLimits) -> str | None:
+    """Walk ``schema`` by its keywords: subschemas only, never data.
+
+    Values of ``enum``, ``const``, ``default``, ``examples`` and unknown
+    annotations are data and are not walked; names under ``properties``
+    and the other map keywords are data too. In every schema position:
+    no resource rebasing or dynamic/recursive references, same-document
+    pointer references only, at most ``ref_edges`` of them, acyclic, and no
+    ``x-mcp-header`` (mirrors are not admitted in this slice)."""
+    edges: dict[str, list[str]] = {}
+    edge_count = 0
+    stack: list[tuple[Any, str]] = [(schema, "")]
+    while stack:
+        node, path = stack.pop()
+        if isinstance(node, bool):
+            continue
+        if not isinstance(node, dict):
+            return "schema_unsupported"
+        for key, value in node.items():
+            if key in _FORBIDDEN or key == "x-mcp-header":
+                return "schema_unsupported"
+            here = f"{path}/{_escape(key)}"
+            if key == "$ref":
+                if not isinstance(value, str) or not value.startswith("#"):
+                    return "schema_unsupported"
+                target = value[1:]
+                if not _pointer_target(schema, target):
+                    return "schema_unsupported"
+                edge_count += 1
+                if edge_count > limits.ref_edges:
+                    return "budget_exceeded"
+                edges.setdefault(path, []).append(target)
+            elif key in _SCHEMA_LIST and isinstance(value, list):
+                stack.extend(
+                    (item, f"{here}/{index}") for index, item in enumerate(value)
+                )
+            elif key in _SCHEMA_ONE:
+                stack.append((value, here))
+            elif key in _SCHEMA_MAP and isinstance(value, dict):
+                for name, item in value.items():
+                    if key == "dependencies" and isinstance(item, list):
+                        continue  # property dependencies: names, not schemas
+                    stack.append((item, f"{here}/{_escape(name)}"))
+    if _has_ref_cycle(edges):
+        return "schema_unsupported"
+    return None
+
+
 def admit_tool_schema(
     schema: Any, limits: AdapterLimits = DEFAULT_LIMITS
 ) -> str | None:
-    """``None`` when a tool input schema is admitted, else the fixed reason.
+    """``None`` when a tool schema is admitted, else the fixed reason.
 
-    Bounds first (bytes, depth, nodes), then dialect (absent = 2020-12;
-    explicit 2020-12 and draft-07 only), then the structure against the
-    metaschema bundled with ``jsonschema`` (offline: the schema's own
-    references are never resolved, nothing is fetched), then references:
-    same-document JSON pointers only, no ``$id`` rebasing, no
-    dynamic/recursive references, acyclic and at most ``ref_edges`` edges.
-    ``x-mcp-header`` annotations refuse the tool in this slice: mirrored
-    parameters are not yet admitted. Other unknown annotations are inert.
+    Bounds first (bytes, then depth and nodes in one linear scan), then
+    dialect (absent = 2020-12; explicit 2020-12 and draft-07 only), then
+    the structure against the metaschema bundled with ``jsonschema``
+    (offline: the schema's own references are never resolved, nothing is
+    fetched), then a keyword-aware walk (:func:`_schema_refusal`). Never
+    raises: any unexpected failure is ``schema_unsupported``.
     """
+    try:
+        return _admit_tool_schema(schema, limits)
+    except AdapterRefused as refusal:
+        return refusal.reason
+    except Exception:
+        return "schema_unsupported"
+
+
+def _admit_tool_schema(schema: Any, limits: AdapterLimits) -> str | None:
     if not isinstance(schema, dict):
         return "schema_unsupported"
     try:
@@ -464,13 +619,9 @@ def admit_tool_schema(
         return "schema_unsupported"
     if len(raw) > limits.schema_bytes:
         return "budget_exceeded"
-    if _max_depth(raw) > limits.schema_depth:
-        return "budget_exceeded"
-    if _count_nodes(schema, limits.schema_nodes) > limits.schema_nodes:
-        return "budget_exceeded"
+    _scan_json(raw, max_depth=limits.schema_depth, max_nodes=limits.schema_nodes)
     dialect = schema.get("$schema", _SCHEMA_2020)
     from jsonschema import Draft7Validator, Draft202012Validator
-    from jsonschema.exceptions import SchemaError
 
     if dialect == _SCHEMA_2020:
         validator: Any = Draft202012Validator
@@ -478,46 +629,9 @@ def admit_tool_schema(
         validator = Draft7Validator
     else:
         return "schema_unsupported"
-    try:
-        validator.check_schema(schema)
-    except SchemaError:
+    if not validator(validator.META_SCHEMA).is_valid(schema):
         return "schema_unsupported"
-    except Exception:
-        return "schema_unsupported"
-    edges: dict[str, list[str]] = {}
-    edge_count = 0
-    stack: list[tuple[Any, str]] = [(schema, "")]
-    while stack:
-        node, path = stack.pop()
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key in (
-                    "$dynamicRef",
-                    "$recursiveRef",
-                    "$dynamicAnchor",
-                    "$recursiveAnchor",
-                ):
-                    return "schema_unsupported"
-                if key == "$id" or key == "x-mcp-header":
-                    return "schema_unsupported"
-                if key == "$ref":
-                    if not isinstance(value, str) or not value.startswith("#"):
-                        return "schema_unsupported"
-                    target = value[1:]
-                    if not _pointer_target(schema, target):
-                        return "schema_unsupported"
-                    edge_count += 1
-                    if edge_count > limits.ref_edges:
-                        return "budget_exceeded"
-                    edges.setdefault(path, []).append(target)
-                escaped = str(key).replace("~", "~0").replace("/", "~1")
-                stack.append((value, f"{path}/{escaped}"))
-        elif isinstance(node, list):
-            for index, value in enumerate(node):
-                stack.append((value, f"{path}/{index}"))
-    if _has_ref_cycle(edges):
-        return "schema_unsupported"
-    return None
+    return _schema_refusal(schema, limits)
 
 
 def _has_ref_cycle(edges: dict[str, list[str]]) -> bool:
@@ -573,6 +687,16 @@ class ModernDescriptor:
     capabilities: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class ModernCatalog:
+    """What one build discovered and admitted; installed only as a whole."""
+
+    tools: list[dict[str, Any]]
+    excluded: frozenset[str]
+    resources: list[dict[str, Any]]
+    prompts: list[dict[str, Any]]
+
+
 @dataclass
 class ModernPending:
     """One in-flight request: its own ID, owner task and stamps."""
@@ -615,21 +739,30 @@ class ModernAdapter:
     def pending_entries(self) -> list[ModernPending]:
         return list(self._pending.values())
 
+    def disable_now(self) -> list[asyncio.Task[Any]]:
+        """Synchronously refuse new calls, drop the descriptor and cancel
+        every pending request (other than the caller's own task). Returns the
+        cancelled tasks so a caller that can await may drain them. Usable
+        from a cancellation path, where nothing may be awaited."""
+        self._disabled = True
+        self.descriptor = None
+        current = asyncio.current_task()
+        tasks = [
+            entry.task
+            for entry in self._pending.values()
+            if entry.task is not None
+            and not entry.task.done()
+            and entry.task is not current
+        ]
+        for task in tasks:
+            task.cancel()
+        return tasks
+
     async def disable(self) -> int:
         """Refuse new calls, cancel and drain every pending request, and drop
         the descriptor. Returns how many pending requests were cancelled.
         Nothing is replayed; no durable custody is touched."""
-        self._disabled = True
-        self.descriptor = None
-        tasks = [
-            entry.task
-            for entry in self._pending.values()
-            if entry.task is not None and not entry.task.done()
-        ]
-        current = asyncio.current_task()
-        tasks = [task for task in tasks if task is not current]
-        for task in tasks:
-            task.cancel()
+        tasks = self.disable_now()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         return len(tasks)
@@ -652,6 +785,9 @@ class ModernAdapter:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
+            # The adapter reads raw bytes under its byte bounds: no
+            # compressed body, so wire bytes and parsed bytes are the same.
+            "Accept-Encoding": "identity",
             "MCP-Protocol-Version": MODERN_REVISION,
             "Mcp-Method": method,
             **mirrors,
@@ -702,6 +838,9 @@ class ModernAdapter:
         try:
             async with httpx2.AsyncClient(
                 follow_redirects=False,
+                # No environment proxy and no ``.netrc``: the request goes to
+                # the operator's origin with only the operator's credential.
+                trust_env=False,
                 timeout=None,
                 limits=httpx2.Limits(max_connections=1, max_keepalive_connections=0),
             ) as client:
@@ -739,12 +878,20 @@ class ModernAdapter:
     async def _read_response(
         self, response: httpx2.Response, request_id: int
     ) -> dict[str, Any]:
-        if 300 <= response.status_code < 400:
+        """Classify one response: status, encoding, media type, then the
+        bounded body. Only ``200`` carries a result; any other status is
+        refused even with a JSON ``result`` body, and keeps only a valid
+        JSON-RPC error's code."""
+        status = response.status_code
+        if 300 <= status < 400:
             raise AdapterRefused("redirect_refused")
+        encoding = response.headers.get("content-encoding", "identity")
+        if encoding.strip().lower() not in ("", "identity"):
+            raise AdapterRefused("malformed_peer")
         content_type = response.headers.get("content-type", "").split(";", 1)[0]
         content_type = content_type.strip().lower()
         limits = self.limits
-        if content_type == "text/event-stream" and response.status_code == 200:
+        if content_type == "text/event-stream" and status == 200:
             async for data in decode_sse(
                 response.aiter_raw(),
                 event_bytes=limits.event_bytes,
@@ -760,24 +907,27 @@ class ModernAdapter:
                     # A notification: never attributed to this request here.
                     continue
                 return admit_envelope(message, request_id)
+            # The stream ended cleanly without this request's response.
             raise AdapterRefused("outcome_uncertain")
         if content_type != "application/json":
-            raise AdapterRefused(
-                "unavailable" if response.status_code >= 400 else "malformed_peer"
-            )
-        raw = b""
+            raise AdapterRefused("unavailable" if status >= 400 else "malformed_peer")
+        raw = bytearray()
         cap = min(limits.json_bytes, limits.response_bytes)
         async for chunk in response.aiter_raw():
             raw += chunk
             if len(raw) > cap:
                 raise AdapterRefused("budget_exceeded")
         message = parse_bounded_json(
-            raw,
+            bytes(raw),
             max_bytes=cap,
             max_depth=limits.json_depth,
             max_nodes=limits.json_nodes,
         )
-        return admit_envelope(message, request_id)
+        result = admit_envelope(message, request_id)
+        if status != 200:
+            # A result under a non-200 status is not a result.
+            raise AdapterRefused("malformed_peer")
+        return result
 
     async def _request(
         self,
@@ -819,6 +969,7 @@ class ModernAdapter:
             raise AdapterRefused("unqualified_route")
         clean, dropped = admit_result(method, result)
         if dropped and self.drop_sink is not None:
+            # Every envelope kind: discovery and listings count too.
             self.drop_sink(method, dropped)
         return clean
 
@@ -871,6 +1022,55 @@ class ModernAdapter:
                 raise AdapterRefused("malformed_peer")
             seen.add(cursor)
         raise AdapterRefused("budget_exceeded")
+
+    async def build(self) -> ModernCatalog:
+        """Discover the peer and read every listing its routes need, under
+        one aggregate deadline, and admit each tool's input and output
+        schema. Installs nothing: the caller swaps the result in whole.
+
+        Every failure is an :class:`AdapterRefused` with a fixed reason; a
+        peer error, an expired deadline and any unexpected exception
+        included (no exception text survives). Cancellation propagates."""
+        catalog: ModernCatalog | None = None
+        reason = "unavailable"
+        try:
+            with anyio.fail_after(self.limits.build_seconds):
+                catalog = await self._build()
+        except AdapterRefused as refusal:
+            reason = refusal.reason
+        except TimeoutError:
+            reason = "request_timeout"
+        except Exception:
+            reason = "unavailable"
+        if catalog is None:
+            raise AdapterRefused(reason)
+        return catalog
+
+    async def _build(self) -> ModernCatalog:
+        await self.discover()
+        listings = {
+            method: await self.list_catalog(method)
+            for method in allowed_listings(self.config.route_allowlist)
+        }
+        admitted: list[dict[str, Any]] = []
+        excluded: set[str] = set()
+        for tool in listings.get("tools/list", []):
+            name = tool.get("name")
+            if not isinstance(name, str):
+                continue
+            refused = admit_tool_schema(tool.get("inputSchema"), self.limits)
+            if refused is None and "outputSchema" in tool:
+                refused = admit_tool_schema(tool["outputSchema"], self.limits)
+            if refused is None:
+                admitted.append(tool)
+            else:
+                excluded.add(name)
+        return ModernCatalog(
+            tools=admitted,
+            excluded=frozenset(excluded),
+            resources=listings.get("resources/list", []),
+            prompts=listings.get("prompts/list", []),
+        )
 
     # -- ordinary operations --
 

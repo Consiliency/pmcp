@@ -500,11 +500,6 @@ _UNPACKED_ERROR = (
     "code or `invalid_json: <exception_text>`; the walk taints both halves of "
     "the unpacked pair"
 )
-_MODERN_LISTING = (
-    "the modern peer's bounded, Files-sanitized listing (network bytes through "
-    "`parse_bounded_json`, not a file): the same entry shapes the legacy route "
-    "indexes, whose `_parse_*_entries` log only value-free skip reasons"
-)
 _REVIEWED: dict[tuple[str, str, str], str] = {
     ("cli.py", "run_status", "print"): _GATEWAY_ANSWER
     + _WRAPPED
@@ -540,13 +535,6 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     ): _UNPACKED_ERROR,
     ("config/loader.py", "registry_allow_private_from_config", "logger.warning"): (
         _UNPACKED_ERROR
-    ),
-    ("client/manager.py", "_modern_populate", "_index_tools(tools)"): _MODERN_LISTING,
-    ("client/manager.py", "_modern_populate", "_index_resources(resources)"): (
-        _MODERN_LISTING
-    ),
-    ("client/manager.py", "_modern_populate", "_index_prompts(prompts)"): (
-        _MODERN_LISTING
     ),
     ("client/modern_adapter.py", "_read_response", "admit_envelope(message)"): (
         "a modern peer's bounded response (network bytes, not a file): an "

@@ -1113,7 +1113,10 @@ class GatewayServer:
         # The startup modern-peer definition is the first delivered value
         # (IF-M2), before any legacy registration: its entry never takes the
         # legacy route while opted in.
-        await self._gateway_tools.seed_modern_config(configs)
+        if await self._gateway_tools.seed_modern_config(configs):
+            # Fixed text; the gateway still serves. The opted-in entry stays
+            # off the legacy route, and the next accepted refresh retries.
+            logger.warning("Modern downstream peer not enabled at startup")
 
         enabled_auto_start = load_enabled_auto_start(
             project_root=self._project_root,

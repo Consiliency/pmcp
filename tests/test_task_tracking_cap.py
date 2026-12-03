@@ -970,7 +970,12 @@ SNAPSHOT_SITES: dict[str, str] = {
     # v14 MODERN M1: the modern peer's catalog is withdrawn before any await
     # (task custody kept, drop_tasks=False); after it, only a legacy client of
     # the same entry is disconnected, through disconnect_server's own teardown
-    "client/manager.py:on_modern_config_changed": "via disconnect_server",
+    "client/manager.py:on_modern_config_changed": (
+        "catalog withdrawn synchronously (custody kept) before the drain"
+    ),
+    # v14 MODERN M1: shutdown retires the modern peer synchronously first
+    # (catalog withdrawn, custody kept), then drains its cancelled calls
+    "client/manager.py:disconnect_all": "modern peer retired before the await",
     "client/manager.py:get_task_result_with_task": "context read once, before any await",
     "client/manager.py:cancel_task": "record read before the await",
     # the handlers: counts, or a read with no await before its use
@@ -1106,6 +1111,9 @@ def test_the_inline_readers_in_src_are_the_expected_six() -> None:
         # Consiliency/pmcp#388 round 12: the one registration site drops the
         # name's records the instant before it registers
         "_register_or_kill",
+        # v14 MODERN M1: withdraws the modern peer's catalog through
+        # `_remove_server_indexes(..., drop_tasks=False)`
+        "_retire_modern_now",
     }
 
 
@@ -2121,6 +2129,9 @@ READ_AFTER_AWAIT: dict[str, str] = {
     "client/manager.py:_send_task_cancel": "records this reply",
     # drops or clears records (writes)
     "client/manager.py:disconnect_server": "drops the server's records",
+    # v14 MODERN M1: withdraws the modern peer's catalog (custody kept) when
+    # a build fails or the swap retires the previous peer
+    "client/manager.py:on_modern_config_changed": "withdraws the modern catalog",
     "client/manager.py:_reconcile_once": "drops records of re-listed kinds",
     "client/manager.py:_connect_stdio": "drops the name's records",
     "client/manager.py:_connect_remote_stream": "drops the name's records",
