@@ -4,7 +4,7 @@ phase: PROVE
 acceptance_criteria_count: 3
 task_summary: Qualify both wire roles on SDK 2.2.0 and 2.3.0, gate isolated doctor probes on target eligibility, and publish the reviewed matrix.
 roadmap: specs/phase-plans-v14.md
-roadmap_sha256: 012d222bd6de37cdebf83d26afe4487a41975a8581d89c37ee3ec5f3f8ca90a2
+roadmap_sha256: f9d3ac97b9bf4bce2d3f18aa3aa2adddf67782053d75ba73da850c9f88568758
 ---
 # PROVE: Wire qualification and isolated diagnostics
 
@@ -90,7 +90,7 @@ External gates require admission before machine dispatch. Hold SL-1 for R2, SL-2
 - **Interfaces consumed**: `R6 / IF-0-REPAIR-2 (pre-existing)`
 - **Parallel-safe**: no
 - test: Use modern-only, legacy-only, dual-era, malformed and silent peers. Assert independent HTTP closure or stdio child reaping on timeout/cancellation, no mutation/replay, and a subsequent read on a pre-existing live connection. Seed a synthetic secret and check report, stderr and logs.
-- impl: Try discovery and legacy initialize on independent disposable connections within the budget. Preserve successful revisions even if the other attempt fails. Freeze report fields: `server` (selected alias), `transport` (streamable-http/sse/stdio/unknown), `modern_versions` and `legacy_versions` (observed wire revisions only, empty if unobserved), `modern_status` and `legacy_status` (observed/unknown), and `reason` (none/unavailable/credential_unavailable/timeout/cancelled/malformed/unsupported). A dual-era verdict requires two successful exchanges. Omit URLs, headers, peer messages and credential values. No live manager/cache access.
+- impl: Try discovery and legacy initialize on independent disposable connections within the budget. Preserve successful revisions even if the other attempt fails. Freeze report fields: `server` (selected alias), `transport` (streamable-http/sse/stdio/unknown), `modern_versions` and `legacy_versions` (observed wire revisions only, empty if unobserved), `modern_status` and `legacy_status` (observed/unknown), and `reason` (the first failure in attempt order, discovery before legacy initialize; none/unavailable/credential_unavailable/timeout/cancelled/malformed/unsupported). A dual-era verdict requires two successful exchanges. Omit URLs, headers, peer messages and credential values. No live manager/cache access.
 - verify: V3a exercises the whole module file. P3a may merge after R6, independently of CLI availability.
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
@@ -102,7 +102,7 @@ External gates require admission before machine dispatch. Hold SL-1 for R2, SL-2
 ### SL-4 — P3b doctor command integration
 
 - **Scope**: Wire `pmcp doctor --probe SERVER` through the existing eligibility checks before starting any process or connecting to a downstream.
-- **Owned files**: `src/pmcp/cli.py`, `src/pmcp/cli_commands/doctor.py`, `tests/test_cli.py`, `README.md`, `CHANGELOG.md`
+- **Owned files**: `src/pmcp/cli.py`, `src/pmcp/cli_commands/doctor.py`, `tests/test_cli.py`, `tests/test_cli_doctor_probe.py`, `README.md`, `CHANGELOG.md`
 - **Interfaces provided**: `doctor probe CLI`
 - **Interfaces consumed**: `isolated probe report` from SL-2, `R4 CLI release (pre-existing)`, `run_status / status --probe eligibility (pre-existing)`
 - **Parallel-safe**: no
@@ -112,7 +112,7 @@ External gates require admission before machine dispatch. Hold SL-1 for R2, SL-2
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-4.1 | test | SL-2.3 | `tests/test_cli.py` | doctor/probe/status cases | V3b |
+| SL-4.1 | test | SL-2.3 | `tests/test_cli_doctor_probe.py` (new; all P3b cases, selected whole) | doctor/probe/status cases | V3b |
 | SL-4.2 | impl | SL-4.1 | CLI, doctor and operator docs | (none) | V3b |
 | SL-4.3 | verify | SL-4.2 | CLI regressions | (none) | V3b |
 
@@ -190,14 +190,14 @@ prove_matrix() (
 V1() { prove_narrow P1 "$@"; }
 V2() ( prove_begin && prove_matrix P2 "$@" )
 V3a() { prove_narrow P3a "$@"; }
-V3b() { prove_narrow P3b tests/test_cli.py -k 'probe or doctor or status'; }
+V3b() { prove_narrow P3b tests/test_cli_doctor_probe.py; }
 V4() (
   prove_begin &&
     prove_matrix V4 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py \
       tests/mcp2x/test_dependency_bounds.py tests/mcp2x/test_client_transport.py \
       tests/mcp2x/test_server_handlers.py &&
     prove_test "$PMCP_SDK22_PYTHON" 2.2.0 V4-module packet tests/test_mcp_probe.py &&
-    prove_test "$PMCP_SDK22_PYTHON" 2.2.0 V4-cli packet tests/test_cli.py -k 'probe or doctor or status' &&
+    prove_test "$PMCP_SDK22_PYTHON" 2.2.0 V4-cli packet tests/test_cli_doctor_probe.py tests/test_cli.py -k 'probe or doctor or status' &&
     python3 scripts/check_wire_matrix.py docs/qualification/v14-wire-matrix.json
 )
 ```

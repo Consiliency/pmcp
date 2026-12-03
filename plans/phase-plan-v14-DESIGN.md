@@ -4,7 +4,7 @@ phase: DESIGN
 acceptance_criteria_count: 4
 task_summary: Ratify the early Skills contract, then the adapter, continuation and Tasks contracts with a separate profile for the answered pilot decisions.
 roadmap: specs/phase-plans-v14.md
-roadmap_sha256: 012d222bd6de37cdebf83d26afe4487a41975a8581d89c37ee3ec5f3f8ca90a2
+roadmap_sha256: f9d3ac97b9bf4bce2d3f18aa3aa2adddf67782053d75ba73da850c9f88568758
 ---
 # DESIGN: Modern downstream design
 
