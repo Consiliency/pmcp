@@ -1356,6 +1356,83 @@ async def test_files_key_dropped_before_r6(
     assert FILES_META_KEY in source["_meta"]
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"_meta": {FILES_META_KEY: _FILES_META, "allow": True}},
+        {"vendor": {"_meta": {FILES_META_KEY: _FILES_META}, "allow": True}},
+        {"vendor": [{"deeper": {"_meta": {FILES_META_KEY: _FILES_META, "allow": 1}}}]},
+        {"_meta": {"_meta": {FILES_META_KEY: _FILES_META}, "allow": True}},
+    ],
+    ids=["meta-in-meta", "meta-under-key", "meta-under-list", "meta-in-meta-in-meta"],
+)
+async def test_meta_entry_holding_nested_files_metadata_is_withheld_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: dict[str, Any]
+) -> None:
+    """A `_meta` entry that holds, at any depth, a `_meta` mapping with a
+    Files entry is withheld whole on every resource path. Forwarding it with
+    only the Files entry cut out would hand a host a capability value the
+    server never sent."""
+    uri = "file:///x"
+    meta = {**entry, "safe": 1}
+    snapshot = repr(meta)
+    kept = {"safe": 1}
+    listing = [{"uri": uri, "_meta": meta}]
+
+    # Listing: the parse both initial indexing and reconciliation run.
+    ((_, info),) = _parse_resource_entries("A", listing)
+    assert info.raw_metadata == {"_meta": kept}
+
+    gw = Gateway(tmp_path, monkeypatch, {"A": listing})
+    gw.replies[("A", uri)] = {
+        "_meta": meta,
+        "contents": [
+            {"uri": uri, "text": "report body", "_meta": meta},
+            {"uri": uri, "blob": _b64(b"report bytes"), "_meta": meta},
+        ],
+    }
+    assert not registry.has_registered_secrets()
+
+    (listed,) = [r for r in await gw.list() if r.uri == uri]
+    manager_result = await gw.manager.read_resource(f"A::{uri}")
+    contents = await gw.read(uri)
+
+    assert listed.meta == kept
+    assert manager_result == {
+        "_meta": kept,
+        "contents": [
+            {"uri": uri, "text": "report body", "_meta": kept},
+            {"uri": uri, "blob": _b64(b"report bytes"), "_meta": kept},
+        ],
+    }
+    assert [c.meta for c in contents] == [kept, kept]
+    assert repr(meta) == snapshot, "the input was modified"
+
+    # Nothing of the withheld entry is forwarded or stored, on any surface.
+    surfaces = {
+        "catalog": json.dumps(
+            [r.model_dump() for r in gw.manager.get_all_resources()], default=str
+        ),
+        "parsed": info.model_dump_json(),
+        "listed": listed.model_dump_json(by_alias=True),
+        "manager result": json.dumps(manager_result),
+        "returned": json.dumps([c.model_dump(by_alias=True) for c in contents]),
+    }
+    for surface, text in surfaces.items():
+        for marker in ("allow", "vendor", FILES_META_KEY, *_FILES_SENTINELS):
+            assert marker not in text, (surface, marker)
+
+    # One withheld entry on the result and on each content item, per read:
+    # the Files entry inside a withheld entry is not counted a second time.
+    guard_events = [
+        e for e in gw.server._gateway_tools._audit_events if e.action == "result_guard"
+    ]
+    assert [
+        (e.method, e.outcome, e.dropped_meta_key, e.dropped_meta_count)
+        for e in guard_events
+    ] == [("resources/read", "success", FILES_META_KEY, 3)] * 2
+
+
 async def test_read_guard_runs_once_before_admission_and_redaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

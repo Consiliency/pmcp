@@ -792,8 +792,9 @@ def _nested(depth, leaf="leaf"):
 
 
 def test_files_sanitizer_treats_every_meta_mapping_alike():
-    """A `_meta` mapping directly under another `_meta` mapping is metadata
-    too: its Files entry goes, its other entries stay."""
+    """Every `_meta` mapping loses its Files entry and keeps its other entries
+    -- unless the mapping is itself inside a `_meta` entry. That entry would be
+    forwarded rewritten, so it is withheld whole and counted once."""
     from pmcp.client.result_guard import sanitize_files_metadata
 
     files = files_payload()["_meta"][FILES_META_KEY]
@@ -802,9 +803,19 @@ def test_files_sanitizer_treats_every_meta_mapping_alike():
             FILES_META_KEY: files,
             "_meta": {FILES_META_KEY: files, "inner": 1},
             "entry": {"_meta": {FILES_META_KEY: files, "deeper": [2]}},
+            "listed": [{"k": [{"_meta": {FILES_META_KEY: files}, "x": 1}]}],
+            # Untouched nested metadata is still forwarded as given.
+            "clean": {"_meta": {"inner": 1}, "_meta_text": FILES_META_KEY},
             "safe": "keep",
         },
-        "content": [{"annotations": {"_meta": {FILES_META_KEY: files}}}],
+        "content": [
+            {
+                "_meta": {"vendor": {"_meta": {FILES_META_KEY: files}}, "safe": 1},
+                # Under a container that is not a `_meta` entry: the key goes,
+                # its siblings and the mapping stay.
+                "annotations": {"_meta": {FILES_META_KEY: files, "note": 1}},
+            }
+        ],
         # Not protocol metadata: the key is only removed from a `_meta` mapping.
         "data": {FILES_META_KEY: "application data"},
         "_meta_text": json.dumps({"_meta": {FILES_META_KEY: 1}}),
@@ -812,17 +823,52 @@ def test_files_sanitizer_treats_every_meta_mapping_alike():
     original = deepcopy(payload)
     clean, dropped = sanitize_files_metadata(payload)
     assert payload == original
-    assert dropped == 4
+    assert dropped == 6
     assert clean == {
         "_meta": {
-            "_meta": {"inner": 1},
-            "entry": {"_meta": {"deeper": [2]}},
+            "clean": {"_meta": {"inner": 1}, "_meta_text": FILES_META_KEY},
             "safe": "keep",
         },
-        "content": [{"annotations": {"_meta": {}}}],
+        "content": [{"_meta": {"safe": 1}, "annotations": {"_meta": {"note": 1}}}],
         "data": {FILES_META_KEY: "application data"},
         "_meta_text": original["_meta_text"],
     }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"_meta": {FILES_META_KEY: {"token": "t"}, "allow": True}},
+        {"vendor": {"_meta": {FILES_META_KEY: {"token": "t"}}, "allow": True}},
+        {"vendor": [{"deeper": {"_meta": {FILES_META_KEY: {}, "allow": True}}}]},
+        # Each level's own withholding is a rewrite of the level above it.
+        {"_meta": {"_meta": {"_meta": {FILES_META_KEY: {}}, "allow": True}, "b": 1}},
+        # Several drops inside one entry are still one withheld entry.
+        {
+            "vendor": {
+                "_meta": {FILES_META_KEY: {}},
+                "x": [{"_meta": {FILES_META_KEY: 1}}],
+            }
+        },
+    ],
+)
+def test_files_sanitizer_never_forwards_a_rewritten_meta_entry(entry):
+    """A `_meta` entry holding, at any depth, a `_meta` mapping that lost its
+    Files entry is withheld whole, not forwarded with the entry cut out."""
+    from pmcp.client.result_guard import sanitize_files_metadata
+
+    ((key, value),) = entry.items()
+    payload = {"uri": "file:///x", "_meta": {key: value, "safe": 1}}
+    original = deepcopy(payload)
+    assert sanitize_files_metadata(payload) == (
+        {"uri": "file:///x", "_meta": {"safe": 1}},
+        1,
+    )
+    assert payload == original
+    # The same value outside a `_meta` entry keeps its place.
+    clean, dropped = sanitize_files_metadata({"uri": "file:///x", key: value})
+    assert key in clean and dropped >= 1
+    assert FILES_META_KEY not in json.dumps(clean)
 
 
 @pytest.mark.parametrize("where", ["result", "content", "nested_meta"])
@@ -860,8 +906,8 @@ def test_files_sanitizer_withholds_unwalkable_meta_entry_whole(where):
         assert "leaf" not in rendered
         if where == "nested_meta":
             # The cut is under the outer entry too: that entry is unread as a
-            # whole, so it is withheld as a whole.
-            assert clean == {"_meta": {"safe": "keep"}} and dropped == 2, extra
+            # whole, so it is withheld as a whole -- and counted once.
+            assert clean == {"_meta": {"safe": "keep"}} and dropped == 1, extra
         else:
             expected, _ = payload_with(None)
             meta = (

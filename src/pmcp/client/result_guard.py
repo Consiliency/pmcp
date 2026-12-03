@@ -64,15 +64,22 @@ def sanitize_files_metadata(value: Any) -> tuple[Any, int]:
 
     Mappings and lists are walked; text remains opaque and is never parsed as
     JSON. The whole ``_meta["io.modelcontextprotocol/files"]`` entry is
-    removed, not its individual transfer values, and every other metadata
-    entry and value is preserved, with two fail-closed exceptions for nesting
-    beyond 200 levels, which is never walked and never forwarded unread:
+    removed, not its individual transfer values. Every other entry of a
+    ``_meta`` mapping is forwarded exactly as given or withheld whole, never
+    rewritten: a host reads metadata as a capability, so a changed value must
+    not stand in for the real one. An entry is withheld, and counted once
+    (whatever was dropped inside it is not counted again), when
 
-    - inside a ``_meta`` mapping, the entry that holds such nesting is
-      dropped whole and counted like a Files entry. A host reads metadata as
-      a capability, so a cut-short value must not stand in for the real one;
-    - anywhere else it is replaced by the same marker as
-      ``redact_registered_in``, and is not counted.
+    - a ``_meta`` mapping at any level below it held a Files entry, or
+      withheld an entry of its own; or
+    - it holds nesting beyond 200 levels, which is never walked and never
+      forwarded unread.
+
+    A ``_meta`` mapping that is not itself inside a ``_meta`` entry (a
+    result's, a content item's, one under ``annotations``) keeps its place and
+    its other entries. Outside ``_meta``, nesting beyond 200 levels is
+    replaced by the same marker as ``redact_registered_in``, and is not
+    counted.
     """
     counts = [0, 0]  # metadata entries dropped; subtrees cut at the bound
     return _sanitize_files_metadata(value, 0, counts, False), counts[0]
@@ -92,13 +99,16 @@ def _sanitize_files_metadata(
             if is_meta and key == FILES_META_KEY:
                 counts[0] += 1
                 continue
-            cut_before = counts[1]
+            dropped_before, cut_before = counts
             cleaned = _sanitize_files_metadata(
                 item, depth + 1, counts, key == "_meta" and isinstance(item, dict)
             )
-            if is_meta and counts[1] != cut_before:
-                # Something under this entry was past the bound.
-                counts[0] += 1
+            if is_meta and (counts[0] != dropped_before or counts[1] != cut_before):
+                # A `_meta` mapping under this entry lost an entry, or
+                # something under it was past the bound: `cleaned` is not the
+                # value the server sent. The entry is one drop, however many
+                # were made inside it.
+                counts[0] = dropped_before + 1
                 continue
             clean[key] = cleaned
         return clean
