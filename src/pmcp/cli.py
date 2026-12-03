@@ -2656,7 +2656,7 @@ def _check_auth_args(args: argparse.Namespace) -> None:
         # repeats: an explicit metadata URL in any auth mode, an opaque
         # audience without one, the advertised issuers.
         audience = getattr(args, "oauth_audience", None)
-        resolve_protected_resource_metadata_url(
+        metadata = resolve_protected_resource_metadata_url(
             getattr(args, "protected_resource_metadata_url", None),
             resource_server=resource_server and bool(audience),
             audience=audience,
@@ -2666,6 +2666,7 @@ def _check_auth_args(args: argparse.Namespace) -> None:
             getattr(args, "authorization_server_issuers", None),
             resource_server=resource_server and bool(issuer),
             validating_issuer=issuer,
+            metadata_published=metadata.url is not None,
         )
         if not resource_server:
             return
@@ -2784,11 +2785,18 @@ async def run_server(args: argparse.Namespace) -> None:
         env_claim = os.environ.get("PMCP_PRINCIPAL_CLAIM")
         args.principal_claim = env_claim if env_claim is not None else "sub"
     # Authorization discovery (v14 C4): a flag wins, then the operator's
-    # environment; unset means derived/defaulted by `create_http_app`.
+    # environment; unset means derived/defaulted by `create_http_app`. A
+    # set-but-empty value is a value, refused at startup (v14 C4 r1). Read
+    # only for the HTTP transport, the one that uses them (v14 C4 r1): a stray
+    # malformed issuer list does not stop a stdio gateway.
     if getattr(args, "protected_resource_metadata_url", None) is None:
-        env_metadata = os.environ.get("PMCP_PROTECTED_RESOURCE_METADATA_URL")
-        args.protected_resource_metadata_url = env_metadata or None
-    if getattr(args, "authorization_server_issuers", None) is None:
+        args.protected_resource_metadata_url = os.environ.get(
+            "PMCP_PROTECTED_RESOURCE_METADATA_URL"
+        )
+    if (
+        getattr(args, "transport", None) == "http"
+        and getattr(args, "authorization_server_issuers", None) is None
+    ):
         env_issuers = os.environ.get("PMCP_AUTHORIZATION_SERVER_ISSUERS")
         args.authorization_server_issuers = (
             _authorization_server_issuers_from_env(env_issuers) if env_issuers else None

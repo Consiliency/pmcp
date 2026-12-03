@@ -32,9 +32,13 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from pmcp.auth import (
+    GATEWAY_ROUTE_PATHS,
     AuthMessage,
+    ProtectedResourceMetadataURL,
+    has_dot_segment,
     parse_www_authenticate,
     protected_resource_metadata_urls,
+    resolve_protected_resource_metadata_url,
 )
 from pmcp.env_store import PATH_AND_TRUST_ENV_VARS, repository_may_supply
 from pmcp.transport.http import create_http_app
@@ -372,7 +376,11 @@ def test_issuer_identities_must_be_urls(issuer: str) -> None:
             _app(**kwargs)
         assert str(raised.value) == AuthMessage.AUTHORIZATION_SERVER_ISSUER_INVALID
     with pytest.raises(ValueError) as raised:
-        create_http_app(Server("x"), authorization_server_issuers=[issuer])
+        create_http_app(
+            Server("x"),
+            protected_resource_metadata_url="https://pmcp.example" + WELL_KNOWN,
+            authorization_server_issuers=[issuer],
+        )
     assert str(raised.value) == AuthMessage.AUTHORIZATION_SERVER_ISSUER_INVALID
 
 
@@ -660,17 +668,12 @@ def test_cli_constructor_app_metadata_wiring(
             "https://[2606:4700::1]:8443" + WELL_KNOWN + "/mcp",
             WELL_KNOWN + "/mcp",
         ),
-        # Literal paths: braces are not route parameters, and a
-        # percent-encoded segment matches its decoded request path.
+        # Literal paths: braces are not route parameters (a percent-encoded
+        # path is refused: test_percent_in_the_metadata_path_is_refused).
         (
             "https://pmcp.example/{tenant}/mcp",
             "https://pmcp.example" + WELL_KNOWN + "/{tenant}/mcp",
             WELL_KNOWN + "/{tenant}/mcp",
-        ),
-        (
-            "https://pmcp.example/a%20b/mcp",
-            "https://pmcp.example" + WELL_KNOWN + "/a%20b/mcp",
-            WELL_KNOWN + "/a%20b/mcp",
         ),
     ],
 )
@@ -743,6 +746,12 @@ def test_nonpublic_derived_url_warns_once_without_advertisement(
         "http://pmcp.example" + WELL_KNOWN,
         WELL_KNOWN,
         "https://pmcp.example" + WELL_KNOWN + " x",
+        "",
+        "https://pmcp.example",
+        "https://pmcp.example/mcp",
+        'https://pmcp.example/a"b',
+        "https://pmcp.example/\u20ac",
+        "https://pmcp.example/../x",
     ],
 )
 def test_explicit_invalid_metadata_url_fails(
@@ -865,3 +874,427 @@ def test_metadata_route_is_get_only_and_unauthenticated() -> None:
     client = TestClient(_app(required_scopes=["pmcp.read"]))
     assert client.get(WELL_KNOWN + "/mcp").status_code == 200
     assert client.post(WELL_KNOWN + "/mcp").status_code == 405
+
+
+# --- PR #527 round 1 rulings ---------------------------------------------------
+
+_PUB = "https://pub.example"
+
+
+def _metadata_path(client: TestClient) -> str:
+    parsed = parse_www_authenticate(_challenge(client))
+    assert parsed is not None and parsed.resource_metadata_url is not None
+    return urlsplit(parsed.resource_metadata_url).path
+
+
+def _cli_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    url: str,
+    message: str,
+) -> None:
+    for argv, env in (
+        ([*_CLI_RS, "--protected-resource-metadata-url", url], {}),
+        (_CLI_RS, {"PMCP_PROTECTED_RESOURCE_METADATA_URL": url}),
+    ):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as exited:
+            _run_cli(monkeypatch, argv, env=env)
+        assert exited.value.code == 1
+        assert capsys.readouterr().err == f"error: {message}\n"
+
+
+# Ruling 1: what a quoted challenge and a header can carry.
+_UNSERVABLE_CHARACTERS = {
+    "quote": '/x"y',
+    "quote-injection": '/x",error="injected',
+    "emoji": "/\U0001f642",
+    "euro": "/€",
+    "latin1": "/café",
+}
+
+
+@pytest.mark.parametrize(
+    "suffix", list(_UNSERVABLE_CHARACTERS.values()), ids=list(_UNSERVABLE_CHARACTERS)
+)
+def test_explicit_metadata_url_must_be_ascii_without_quote(
+    suffix: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url = _PUB + WELL_KNOWN + suffix
+    for auth_mode in ("resource-server", "none"):
+        with pytest.raises(ValueError) as raised:
+            _app(protected_resource_metadata_url=url, auth_mode=auth_mode)
+        assert str(raised.value) == AuthMessage.METADATA_URL_NOT_SERVABLE
+    _cli_refuses(monkeypatch, capsys, url, AuthMessage.METADATA_URL_NOT_SERVABLE)
+
+
+@pytest.mark.parametrize(
+    "suffix", list(_UNSERVABLE_CHARACTERS.values()), ids=list(_UNSERVABLE_CHARACTERS)
+)
+def test_derived_metadata_url_must_be_ascii_without_quote(
+    suffix: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="pmcp.transport.http")
+    audience = "https://pmcp.example" + suffix + "/mcp"
+    client = TestClient(
+        _app(resource_server_audience=audience), raise_server_exceptions=False
+    )
+    assert _http_warnings(caplog) == [DERIVED_REJECTED_WARNING]
+    assert (
+        client.get("/health").json()["gateway_diagnostics"]["auth_metadata_present"]
+        is False
+    )
+    response = client.post("/mcp", json=_INITIALIZE, headers=_MCP_HEADERS)
+    if suffix.isascii():
+        # No metadata is advertised; the challenge is the pre-existing
+        # audience fallback.
+        assert response.status_code == 401
+        assert "resource_metadata" not in response.headers["www-authenticate"]
+    # A non-ASCII audience in that pre-existing `resource="<audience>"`
+    # fallback is out of scope here (it fails the same way on main).
+
+
+def test_metadata_challenge_never_500s_for_any_accepted_url() -> None:
+    """Every URL the startup check accepts can be carried by the 401 and
+    the 403 (ruling 1): ASCII-only, no quote, so no header encoding error."""
+    with (
+        TestClient(
+            _app(
+                resource_server_audience="https://pmcp.example/{t}/mcp;v=1",
+                required_scopes=["pmcp.read"],
+            ),
+            raise_server_exceptions=False,
+        ) as client,
+        patch(
+            "pmcp.transport.http.AsyncJWKS._fetch", new=AsyncMock(return_value=_JWKS)
+        ),
+    ):
+        missing = client.post("/mcp", json=_INITIALIZE, headers=_MCP_HEADERS)
+        assert missing.status_code == 401
+        token = _token(scope="other", audience="https://pmcp.example/{t}/mcp;v=1")
+        forbidden = client.post(
+            "/mcp",
+            json=_INITIALIZE,
+            headers={**_MCP_HEADERS, "Authorization": f"Bearer {token}"},
+        )
+        assert forbidden.status_code == 403
+        for response in (missing, forbidden):
+            parsed = parse_www_authenticate(response.headers["www-authenticate"])
+            assert parsed is not None
+            assert parsed.resource_metadata_url == (
+                "https://pmcp.example" + WELL_KNOWN + "/{t}/mcp;v=1"
+            )
+
+
+# Ruling 2: a path that is empty or a gateway route.
+@pytest.mark.parametrize(
+    "path", ["", "/mcp", "/health", "/metrics", "/mcp/", "/health/", "/metrics//"]
+)
+def test_explicit_metadata_url_cannot_be_a_gateway_route(
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url = _PUB + path
+    for auth_mode in ("resource-server", "none"):
+        with pytest.raises(ValueError) as raised:
+            _app(protected_resource_metadata_url=url, auth_mode=auth_mode)
+        assert str(raised.value) == AuthMessage.METADATA_URL_NOT_SERVABLE
+    # The resolver the CLI calls fails fast, before anything starts.
+    with pytest.raises(ValueError) as raised:
+        resolve_protected_resource_metadata_url(
+            url, resource_server=True, audience=AUDIENCE
+        )
+    assert str(raised.value) == AuthMessage.METADATA_URL_NOT_SERVABLE
+    _cli_refuses(monkeypatch, capsys, url, AuthMessage.METADATA_URL_NOT_SERVABLE)
+
+
+def test_fixed_routes_precede_the_metadata_route() -> None:
+    app = _app(protected_resource_metadata_url=_PUB + "/" + "x" + WELL_KNOWN)
+    paths = [route.path for route in app.routes]  # type: ignore[attr-defined]
+    # The fixed routes are exactly GATEWAY_ROUTE_PATHS, all before metadata.
+    assert paths == [*GATEWAY_ROUTE_PATHS, "/x" + WELL_KNOWN]
+    # Even a metadata path that bypassed the check cannot shadow a route.
+    for fixed in GATEWAY_ROUTE_PATHS:
+        with patch(
+            "pmcp.transport.http.resolve_protected_resource_metadata_url",
+            return_value=ProtectedResourceMetadataURL(_PUB + fixed),
+        ):
+            client = TestClient(_app())
+        if fixed == "/health":
+            assert client.get("/health").json()["ok"] is True
+        elif fixed == "/metrics":
+            assert "resource" not in client.get("/metrics").text
+        else:
+            # POST/DELETE stay with the MCP handler. A GET is only a partial
+            # match for it, so Starlette would serve metadata there: which is
+            # why the startup check refuses the path in the first place.
+            assert client.post("/mcp").status_code == 401
+
+
+# Ruling 3: the operator's path never reaches Starlette's compile_path.
+@pytest.mark.parametrize(
+    "segment", ["/{a:b}", "/{x}/{x}", "/{tenant}", "/{x:path}", "/{n:int}"]
+)
+def test_brace_paths_are_literal_routes(segment: str) -> None:
+    for kwargs, path in (
+        (
+            {"resource_server_audience": "https://pmcp.example" + segment + "/mcp"},
+            WELL_KNOWN + segment + "/mcp",
+        ),
+        (
+            {"protected_resource_metadata_url": _PUB + segment + WELL_KNOWN},
+            segment + WELL_KNOWN,
+        ),
+    ):
+        client = TestClient(_app(**kwargs))
+        assert _metadata_path(client) == path
+        assert client.get(path).status_code == 200
+        # Not a parameter: a value in its place is another path.
+        other = path.replace(segment, "/1/2", 1)
+        assert client.get(other).status_code == 404
+        assert client.get(path.replace(segment, "/1", 1)).status_code == 404
+
+
+def test_literal_route_never_compiles_the_operator_path() -> None:
+    from starlette import routing
+
+    seen: list[str] = []
+    real = routing.compile_path
+
+    def spy(path: str) -> Any:
+        seen.append(path)
+        return real(path)
+
+    with patch.object(routing, "compile_path", side_effect=spy):
+        _app(resource_server_audience="https://pmcp.example/{tenant}/mcp")
+    assert all("{" not in path for path in seen), seen
+    assert all(not path.startswith(WELL_KNOWN) for path in seen), seen
+
+
+# Ruling 4: the served route is exactly the advertised URL's path.
+@pytest.mark.parametrize(
+    ("kwargs", "advertised"),
+    [
+        (
+            {"resource_server_audience": "https://pmcp.example/mcp;version=1"},
+            "https://pmcp.example" + WELL_KNOWN + "/mcp;version=1",
+        ),
+        (
+            {"protected_resource_metadata_url": _PUB + WELL_KNOWN + ";v=1"},
+            _PUB + WELL_KNOWN + ";v=1",
+        ),
+        (
+            {"protected_resource_metadata_url": _PUB + "/a;x=1/b;y=2" + WELL_KNOWN},
+            _PUB + "/a;x=1/b;y=2" + WELL_KNOWN,
+        ),
+    ],
+)
+def test_params_stay_in_the_served_path(
+    kwargs: dict[str, str], advertised: str
+) -> None:
+    client = TestClient(_app(**kwargs))
+    parsed = parse_www_authenticate(_challenge(client))
+    assert parsed is not None and parsed.resource_metadata_url == advertised
+    path = urlsplit(advertised).path
+    assert client.get(path).status_code == 200
+    # Without its ;params it is another path.
+    assert client.get(path.rsplit(";", 1)[0]).status_code == 404
+
+
+def test_downstream_candidates_keep_params() -> None:
+    root = "https://mcp.example" + WELL_KNOWN
+    assert protected_resource_metadata_urls("https://mcp.example/mcp;version=1") == [
+        root + "/mcp;version=1",
+        root,
+    ]
+
+
+# Ruling 5: dot segments.
+_DOT_SEGMENTS = [
+    "/./x",
+    "/../x",
+    "/a/..",
+    "/a/.",
+    "/%2e%2e/x",
+    "/%2E/x",
+    "/.%2e/x",
+    "/..;v=1/x",
+]
+
+
+@pytest.mark.parametrize("segment", _DOT_SEGMENTS)
+def test_metadata_urls_with_dot_segments(
+    segment: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert has_dot_segment(segment)
+    # explicit: refused
+    url = _PUB + WELL_KNOWN + segment
+    with pytest.raises(ValueError) as raised:
+        _app(protected_resource_metadata_url=url)
+    assert str(raised.value) == AuthMessage.METADATA_URL_NOT_SERVABLE
+    _cli_refuses(monkeypatch, capsys, url, AuthMessage.METADATA_URL_NOT_SERVABLE)
+    # derived: warned and skipped, no advertisement
+    caplog.set_level(logging.WARNING, logger="pmcp.transport.http")
+    client = TestClient(_app(resource_server_audience="https://pmcp.example" + segment))
+    assert _http_warnings(caplog) == [DERIVED_REJECTED_WARNING]
+    assert "resource_metadata" not in _challenge(client)
+    # downstream: the path-scoped candidate is dropped, root kept
+    assert protected_resource_metadata_urls("https://mcp.example" + segment) == [
+        "https://mcp.example" + WELL_KNOWN
+    ]
+
+
+@pytest.mark.parametrize("segment", ["/..x", "/x..", "/.well", "/a.b/c", "/%2ex"])
+def test_dots_inside_a_segment_are_not_dot_segments(segment: str) -> None:
+    assert not has_dot_segment(segment)
+    root = "https://mcp.example" + WELL_KNOWN
+    assert protected_resource_metadata_urls("https://mcp.example" + segment) == [
+        root + segment,
+        root,
+    ]
+
+
+# Ruling 8: literal, never decoded; a whole-path match.
+@pytest.mark.parametrize("encoded", ["/a%20b", "/a%2Fb", "/%6Dcp", "/a%25b"])
+def test_percent_in_the_metadata_path_is_refused(
+    encoded: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url = _PUB + encoded + WELL_KNOWN
+    with pytest.raises(ValueError) as raised:
+        _app(protected_resource_metadata_url=url)
+    assert str(raised.value) == AuthMessage.METADATA_URL_NOT_SERVABLE
+    _cli_refuses(monkeypatch, capsys, url, AuthMessage.METADATA_URL_NOT_SERVABLE)
+    caplog.set_level(logging.WARNING, logger="pmcp.transport.http")
+    client = TestClient(
+        _app(resource_server_audience="https://pmcp.example" + encoded + "/mcp")
+    )
+    assert _http_warnings(caplog) == [DERIVED_REJECTED_WARNING]
+    assert "resource_metadata" not in _challenge(client)
+    # ...while a percent sign in the query is not part of the path.
+    ok = _PUB + WELL_KNOWN + "?a=%20"
+    assert resolve_protected_resource_metadata_url(
+        ok, resource_server=True, audience=AUDIENCE
+    ) == ProtectedResourceMetadataURL(ok)
+
+
+def test_metadata_route_matches_the_whole_path() -> None:
+    client = TestClient(_app())
+    assert client.get(WELL_KNOWN + "/mcp").status_code == 200
+    for suffix in ("%0A", "%0D%0A", "x", "%00", ";v=1"):
+        assert client.get(WELL_KNOWN + "/mcp" + suffix).status_code == 404, suffix
+    # A trailing slash is Starlette's own slash redirect, not a match.
+    slash = client.get(WELL_KNOWN + "/mcp/", follow_redirects=False)
+    assert slash.status_code == 307
+
+
+def test_empty_explicit_metadata_url_is_refused_like_whitespace(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    messages = set()
+    for value in ("", " ", "\t"):
+        with pytest.raises(ValueError) as raised:
+            _app(protected_resource_metadata_url=value)
+        messages.add(str(raised.value))
+        for argv, env in (
+            ([*_CLI_RS, "--protected-resource-metadata-url", value], {}),
+            (_CLI_RS, {"PMCP_PROTECTED_RESOURCE_METADATA_URL": value}),
+        ):
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as exited:
+                _run_cli(monkeypatch, argv, env=env)
+            assert exited.value.code == 1
+            assert capsys.readouterr().err == f"error: {raised.value}\n"
+    assert len(messages) == 1, messages
+
+
+# Ruling 6: the issuer list is read only for the HTTP transport.
+def test_issuer_env_is_not_parsed_under_stdio(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for bad in ("not json", "[1]", '"x"'):
+        gs = _run_cli(
+            monkeypatch,
+            [],
+            env={"PMCP_AUTHORIZATION_SERVER_ISSUERS": bad},
+            transport="stdio",
+        )
+        assert gs.call_args.kwargs["authorization_server_issuers"] is None
+        assert "PMCP_AUTHORIZATION_SERVER_ISSUERS" not in capsys.readouterr().err
+
+
+# Ruling 7: outside resource-server mode no issuer is defaulted.
+@pytest.mark.parametrize(
+    "mode", [{"auth_mode": "none"}, {"auth_mode": "shared-secret", "auth_token": "t"}]
+)
+def test_no_authorization_servers_outside_resource_server_mode(
+    mode: dict[str, str],
+) -> None:
+    client = TestClient(
+        create_http_app(
+            Server("x"),
+            resource_server_issuer=ISSUER,
+            resource_server_audience=AUDIENCE,
+            protected_resource_metadata_url=_PUB + WELL_KNOWN,
+            **mode,  # type: ignore[arg-type]
+        )
+    )
+    body = client.get(WELL_KNOWN).json()
+    assert "authorization_servers" not in body
+    assert ISSUER not in json.dumps(body)
+
+
+# Narrowed call (2): issuer syntax is checked only when metadata is published.
+@pytest.mark.parametrize("issuer", ["issuer.example", "https://issuer.example/?a=1"])
+def test_issuer_syntax_checked_only_with_published_metadata(
+    issuer: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    caplog.set_level(logging.WARNING, logger="pmcp.transport.http")
+    # Resource-server mode whose derived URL is refused: starts as on main.
+    client = TestClient(
+        _app(
+            resource_server_issuer=issuer,
+            resource_server_audience="https://localhost/mcp",
+        )
+    )
+    assert _challenge(client) == 'Bearer resource="https://localhost/mcp"'
+    # The CLI agrees.
+    capsys.readouterr()
+    _run_cli(
+        monkeypatch,
+        [
+            "--auth-mode",
+            "resource-server",
+            "--oauth-issuer",
+            issuer,
+            "--oauth-jwks-url",
+            JWKS_URL,
+            "--oauth-audience",
+            "https://localhost/mcp",
+        ],
+    )
+    assert "error:" not in capsys.readouterr().err
+    # Outside it, an explicit issuer list without metadata is not read.
+    create_http_app(Server("x"), authorization_server_issuers=[issuer])
+    # Published metadata: refused.
+    with pytest.raises(ValueError) as raised:
+        _app(resource_server_issuer=issuer)
+    assert str(raised.value) == AuthMessage.AUTHORIZATION_SERVER_ISSUER_INVALID
+    with pytest.raises(ValueError) as raised:
+        create_http_app(
+            Server("x"),
+            protected_resource_metadata_url=_PUB + WELL_KNOWN,
+            authorization_server_issuers=[issuer],
+        )
+    assert str(raised.value) == AuthMessage.AUTHORIZATION_SERVER_ISSUER_INVALID

@@ -215,6 +215,12 @@ class AuthMessage:
         "http(s) URL requires an explicit protected_resource_metadata_url "
         "(--protected-resource-metadata-url)."
     )
+    METADATA_URL_NOT_SERVABLE = AuthText(
+        "The protected-resource metadata URL must be printable ASCII with no "
+        "quote, backslash or whitespace, and its path must be non-empty, "
+        "without a percent sign or dot segment, and not a gateway route "
+        "(/mcp, /health, /metrics)."
+    )
     AUTHORIZATION_SERVER_ISSUER_INVALID = AuthText(
         "Each authorization server issuer must be an absolute http(s) URL with "
         "no whitespace, user information, query or fragment."
@@ -387,6 +393,55 @@ def derive_protected_resource_metadata_url(audience: str) -> str | None:
     )
 
 
+#: The gateway's own fixed routes (`pmcp.transport.http.create_http_app`): a
+#: metadata URL whose path is one of them would be shadowed by, or shadow,
+#: that route, so it is refused (v14 C4 r1).
+GATEWAY_ROUTE_PATHS = ("/mcp", "/health", "/metrics")
+
+#: What a challenge's quoted `resource_metadata="..."` and an HTTP header can
+#: carry as is: printable ASCII except the quote and backslash (RFC 9110
+#: quoted-string), and no space.
+_SERVABLE_URL_CHARACTERS = re.compile(r"[!#-\[\]-~]+")
+
+
+def has_dot_segment(path: str) -> bool:
+    """True if a segment of `path` is ``.`` or ``..``, percent-encoded
+    (``%2e``, any case) or not, ignoring a ``;params`` suffix (``..;x``):
+    a client or proxy may resolve it to another path (RFC 3986 section
+    5.2.4), so the URL it is in does not name one route."""
+    for segment in path.split("/"):
+        bare = segment.split(";", 1)[0].lower().replace("%2e", ".")
+        if bare in {".", ".."}:
+            return True
+    return False
+
+
+def metadata_url_servable(url: str) -> bool:
+    """True if `url` -- as stored, after `sanitize_public_auth_url` -- can be
+    advertised in a challenge and served at its path, literally (v14 C4 r1).
+
+    Every character printable ASCII, no quote, backslash or whitespace (a
+    challenge carries it quoted; a header cannot carry non-ASCII). Its path
+    (`urlsplit`, so a ``;params`` suffix is part of it, exactly the path the
+    route serves) non-empty, without ``%`` -- the route matches the decoded
+    request path, so an encoded configured path would never be reached, and
+    is never decoded either -- or a dot segment, and not one of
+    `GATEWAY_ROUTE_PATHS`, with or without a trailing slash."""
+    if not _SERVABLE_URL_CHARACTERS.fullmatch(url):
+        return False
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    return (
+        bool(path)
+        and "%" not in path
+        and not has_dot_segment(path)
+        and path not in GATEWAY_ROUTE_PATHS
+        and path.rstrip("/") not in GATEWAY_ROUTE_PATHS
+    )
+
+
 @dataclass(frozen=True)
 class ProtectedResourceMetadataURL:
     """What `resolve_protected_resource_metadata_url` decided."""
@@ -406,16 +461,20 @@ def resolve_protected_resource_metadata_url(
 ) -> ProtectedResourceMetadataURL:
     """The protected-resource metadata URL from operator configuration.
 
-    An explicit URL is checked by `check_auth_config` (the public-URL rule)
+    An explicit URL (an empty string included) is checked by
+    `check_auth_config` (the public-URL rule) and `metadata_url_servable`,
     and refuses to start when invalid, in every auth mode. Unset in
     resource-server mode, a URL audience derives one
-    (`derive_protected_resource_metadata_url`); a derived URL the rule refuses
-    is reported as ``derived_rejected`` -- no metadata, startup unchanged --
+    (`derive_protected_resource_metadata_url`); a derived URL either check
+    refuses is reported as ``derived_rejected`` -- no metadata, startup unchanged --
     and the rule is not relaxed for loopback or private audiences. An opaque
     audience refuses to start without an explicit URL. Outside resource-server
     mode nothing is derived."""
-    if explicit:
+    if explicit is not None:
+        # Set but empty is a value, refused like whitespace (v14 C4 r1).
         check_auth_config(metadata_url=explicit)
+        if not metadata_url_servable(sanitize_public_auth_url(explicit)):
+            raise ValueError(render_auth_message(AuthMessage.METADATA_URL_NOT_SERVABLE))
         return ProtectedResourceMetadataURL(explicit)
     if not resource_server or not audience:
         return ProtectedResourceMetadataURL(None)
@@ -425,6 +484,8 @@ def resolve_protected_resource_metadata_url(
     try:
         check_auth_config(metadata_url=derived)
     except ValueError:
+        return ProtectedResourceMetadataURL(None, derived_rejected=True)
+    if not metadata_url_servable(sanitize_public_auth_url(derived)):
         return ProtectedResourceMetadataURL(None, derived_rejected=True)
     return ProtectedResourceMetadataURL(derived)
 
@@ -461,8 +522,13 @@ def resolve_authorization_server_issuers(
     *,
     resource_server: bool,
     validating_issuer: str | None,
+    metadata_published: bool,
 ) -> list[str]:
     """The issuer identities advertised in `authorization_servers` (v14 C4).
+
+    Only when protected-resource metadata is published: without it nothing
+    is advertised, nothing here is checked and startup is as before the
+    setting existed (v14 C4 r1).
 
     Explicit issuers, else -- in resource-server mode only -- the validating
     issuer; outside that mode an unset list advertises nothing. Every
@@ -472,6 +538,8 @@ def resolve_authorization_server_issuers(
     set exactly -- today one issuer -- or startup is refused; the number of
     entries is not the test. There is no multi-issuer validator: each
     advertised issuer must be one PMCP validates."""
+    if not metadata_published:
+        return []
     if explicit is None:
         listed: list[object] = [validating_issuer] if resource_server else []
     else:
@@ -1775,19 +1843,22 @@ def protected_resource_metadata_urls(endpoint_url: str) -> list[str]:
     """Candidate OAuth protected-resource metadata URLs for a downstream
     endpoint, in the order to try them: path-scoped, then root."""
     try:
-        parsed = urlparse(endpoint_url)
+        # `urlsplit`, not `urlparse`: a `;params` suffix is part of the path
+        # (v14 C4 r1), as on the gateway side.
+        parsed = urlsplit(endpoint_url)
     except ValueError:
         # Caught at the parse site: urllib's text quotes the URL
         # (Consiliency/pmcp#388 round 2). An unparseable URL has no candidates.
         return []
     if not parsed.scheme or not parsed.netloc:
         return []
-    root = urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
+    root = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
     candidates: list[str] = []
     path = parsed.path.rstrip("/")
     # Path-scoped first, root fallback second (RFC 9728 section 3.1; v14 C4):
-    # a server that hosts several resources answers the path-scoped URL.
-    if path:
+    # a server that hosts several resources answers the path-scoped URL. A
+    # path with a dot segment names no one resource: root only (v14 C4 r1).
+    if path and not has_dot_segment(path):
         candidates.append(f"{root}{PROTECTED_RESOURCE_WELL_KNOWN}{path}")
     candidates.append(f"{root}{PROTECTED_RESOURCE_WELL_KNOWN}")
     return candidates

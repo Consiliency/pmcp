@@ -26,7 +26,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse, urlsplit
 
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
@@ -454,12 +454,24 @@ def _header_names(request: Any) -> set[str]:
     }
 
 
+#: `_literal_route` builds its route on this constant, never on the operator's
+#: path: `Route` would compile ``{...}`` in it as a path parameter (and crash
+#: on ``{a:b}`` or ``{x}/{x}``).
+_LITERAL_ROUTE_PLACEHOLDER = "/"
+
+
 def _literal_route(path: str, *, endpoint: Any, name: str) -> Route:
     """A GET route for exactly ``path`` (v14 C4): the configured URL's path,
-    literally. Starlette would read ``{...}`` as a path parameter and match
-    the decoded request path against the encoded form; here neither happens."""
-    route = Route(path, endpoint=endpoint, methods=["GET"], name=name)
-    route.path_regex = re.compile("^" + re.escape(unquote(path)) + "$")
+    literally. The operator's path never reaches Starlette's `compile_path`
+    -- ``{...}`` is not a parameter, ``{a:b}`` is not a convertor -- and is
+    never decoded: the whole decoded request path must equal it
+    (`metadata_url_servable` refuses a ``%`` in it, so the two agree)."""
+    route = Route(
+        _LITERAL_ROUTE_PLACEHOLDER, endpoint=endpoint, methods=["GET"], name=name
+    )
+    route.path = path
+    route.path_format = path
+    route.path_regex = re.compile(re.escape(path) + r"\Z")
     route.param_convertors = {}
     return route
 
@@ -554,7 +566,7 @@ def create_http_app(
     # normalised: normalisation turns a relative or non-http(s) URL into None
     # and the route would be silently omitted (codex round 7).
     check_auth_config(
-        metadata_url=protected_resource_metadata_url or None,
+        metadata_url=protected_resource_metadata_url,
         # read only in resource-server mode, so checked only there (round 8)
         required_scopes=(
             required_scopes if effective_auth_mode == "resource-server" else None
@@ -564,7 +576,7 @@ def create_http_app(
     # Authorization discovery (v14 C4), from operator configuration only --
     # never Host, Forwarded or anything else of a request.
     metadata_choice = resolve_protected_resource_metadata_url(
-        protected_resource_metadata_url or None,
+        protected_resource_metadata_url,
         resource_server=resource_server,
         audience=resource_server_audience,
     )
@@ -578,6 +590,7 @@ def create_http_app(
         authorization_server_issuers,
         resource_server=resource_server,
         validating_issuer=resource_server_issuer,
+        metadata_published=metadata_choice.url is not None,
     )
     if authorization_server_metadata_url:
         logger.warning(
@@ -1139,13 +1152,18 @@ def create_http_app(
             yield
         logger.info("Streamable-HTTP session manager stopped")
 
+    # The fixed routes come first: Starlette serves the first match, so even a
+    # metadata path that slipped past `metadata_url_servable` could never
+    # shadow one (v14 C4 r1). Their paths are `GATEWAY_ROUTE_PATHS`.
     routes = [
         Route("/mcp", endpoint=handle_mcp, methods=["POST", "DELETE"], name="mcp"),
         Route("/health", endpoint=handle_health, methods=["GET"]),
         Route("/metrics", endpoint=handle_metrics, methods=["GET"]),
     ]
     if auth_metadata.protected_resource_metadata_url:
-        metadata_path = urlparse(auth_metadata.protected_resource_metadata_url).path
+        # `urlsplit`: a `;params` suffix is part of the path, so the route is
+        # exactly the advertised URL's path (v14 C4 r1).
+        metadata_path = urlsplit(auth_metadata.protected_resource_metadata_url).path
         if metadata_path:
             # RFC 9728 makes `resource` REQUIRED, so never serve the route with
             # an empty one. Unreachable today -- a normalized metadata URL is
