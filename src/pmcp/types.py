@@ -652,6 +652,9 @@ class ResourceInfo(BaseModel):
     title: str | None = None
     description: str | None = None
     mime_type: str | None = None
+    # The size in bytes the server declared, when it declared a usable one
+    # (a nonnegative integer). Never computed or defaulted here.
+    size: int | None = None
     icons: list[dict[str, Any]] | None = None
     annotations: dict[str, Any] | None = None
     raw_metadata: dict[str, Any] | None = None

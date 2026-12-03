@@ -2150,9 +2150,15 @@ class TestResourcesAndPrompts:
     async def test_read_resource_server_not_connected(
         self, manager_with_resources: ClientManager
     ) -> None:
-        """Test read_resource raises when server not connected."""
-        with pytest.raises(RuntimeError, match="not connected"):
+        """Test read_resource refuses, with the fixed reason, when the server
+        is not connected (v14 REPAIR R8: it was a `RuntimeError` naming the
+        server)."""
+        from pmcp.resource_routing import ResourceReadRefused
+
+        with pytest.raises(ResourceReadRefused) as refused:
             await manager_with_resources.read_resource("test::file:///test.txt")
+        assert refused.value.reason == "not_connected"
+        assert str(refused.value) == "Resource read refused: not_connected"
 
     @pytest.mark.asyncio
     async def test_get_prompt_unknown(

@@ -90,6 +90,15 @@ from pmcp.client.sse_limits import (
     sse_limit_bytes,
     streamable_limit_kwargs,
 )
+from pmcp.resource_routing import (
+    ResolvedResource,
+    ResourceReadRefused,
+    UnknownResource,
+    admit_resource_contents,
+    drop_files_meta,
+    redact_resource_result,
+    with_safe_meta,
+)
 from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_terminal
 from pmcp.subscriptions import CatalogEventSink
 from pmcp.validation import normalized_executable_name
@@ -1402,7 +1411,18 @@ def _parse_tool_entries(
 def _parse_resource_entries(
     name: str, resources: list[dict[str, Any]]
 ) -> list[tuple[str, ResourceInfo]]:
-    """Parse one server's `resources/list` payload. Pure, per `_parse_tool_entries`."""
+    """Parse one server's `resources/list` payload. Pure, per `_parse_tool_entries`.
+
+    Runs for initial indexing and for reconciliation alike, so what it keeps
+    and drops holds on both paths. Before anything else, and before the
+    registered-secret redaction, every entry loses its whole
+    `_meta["io.modelcontextprotocol/files"]` entry and any `_meta` entry that
+    cannot be forwarded as it is (`resource_routing.with_safe_meta`): a
+    rewritten security field must never stand in for the real one. `size` is
+    kept only when the server declared a nonnegative integer.
+    """
+    resources, _ = drop_files_meta(resources)
+    resources = [with_safe_meta(resource) for resource in resources]
     resources = redact_registered_in(resources)
     entries: list[tuple[str, ResourceInfo]] = []
     known_fields = {
@@ -1411,6 +1431,7 @@ def _parse_resource_entries(
         "title",
         "description",
         "mimeType",
+        "size",
         "icons",
         "annotations",
     }
@@ -1418,6 +1439,7 @@ def _parse_resource_entries(
         try:
             uri = _required_identity(resource, "uri")
             resource_id = f"{name}::{uri}"
+            size = resource.get("size")
             resource_info = ResourceInfo(
                 resource_id=resource_id,
                 server_name=name,
@@ -1426,6 +1448,13 @@ def _parse_resource_entries(
                 title=resource.get("title"),
                 description=resource.get("description"),
                 mime_type=resource.get("mimeType"),
+                size=(
+                    size
+                    if isinstance(size, int)
+                    and not isinstance(size, bool)
+                    and size >= 0
+                    else None
+                ),
                 icons=resource.get("icons"),
                 annotations=resource.get("annotations"),
                 raw_metadata=_raw_metadata(resource, known_fields),
@@ -6767,34 +6796,82 @@ class ClientManager:
             connection=managed,
         )
 
-    async def read_resource(self, resource_id: str, timeout_ms: int = 30000) -> Any:
-        """Read a resource from a downstream server."""
-        resource_info = self._resources.get(resource_id)
-        if not resource_info:
-            raise ValueError(f"Unknown resource: {resource_id}")
+    def known_server_names(self) -> frozenset[str]:
+        """Every server name this manager knows: connected, tracked or
+        registered for lazy start. The registry a server-qualified resource
+        URI's origin is checked against."""
+        return frozenset({*self._clients, *self._servers, *self._lazy_configs})
 
-        managed = self._clients.get(resource_info.server_name)
+    def _online_resource_connection(self, server_name: str) -> ManagedClient | None:
+        """The connection a resource read may use right now, or `None`: the
+        server must already be ONLINE with a usable transport. Never starts,
+        provisions or reconnects anything."""
+        managed = self._clients.get(server_name)
         if (
-            not managed
+            managed is None
             or (not managed.is_remote and managed.process is None)
             or (managed.is_remote and managed.write_stream is None)
+            or managed.status.status != ServerStatusEnum.ONLINE
         ):
-            raise RuntimeError(f"Server {resource_info.server_name} is not connected")
+            return None
+        return managed
 
-        if managed.status.status != ServerStatusEnum.ONLINE:
-            raise RuntimeError(
-                f"Server {resource_info.server_name} is {managed.status.status.value}"
-            )
+    def is_resource_origin_online(self, server_name: str) -> bool:
+        """Whether a resource read can be dispatched to `server_name` as it
+        stands, with no connection attempt."""
+        return self._online_resource_connection(server_name) is not None
+
+    async def read_resource(
+        self, resource: ResolvedResource | str, timeout_ms: int = 30000
+    ) -> Any:
+        """Read a resource from a downstream server.
+
+        `resource` is a resolved descriptor (`resource_routing`), whose origin
+        and downstream URI are separate fields, or a catalog `resource_id`.
+        A descriptor need not be in the catalog -- an authorized
+        server-qualified URI may name an unlisted resource -- but its origin
+        must be a known server and its ID must be that origin's. Connection
+        identity always comes from those fields or from the catalog entry,
+        never from splitting a URI. The caller has checked policy.
+
+        The origin must already be online: this never connects, starts or
+        reconnects a server, and refuses `not_connected` otherwise.
+
+        The result is admitted before any whole-result scan: the Files
+        metadata entry is dropped, then every blob is bounded, strictly
+        decoded and scanned (`admit_resource_contents`), raising
+        `ResourceReadRefused` for the whole response. Only then is the rest
+        redacted; an admitted blob is returned byte-identical.
+        """
+        if isinstance(resource, str):
+            resource_info = self._resources.get(resource)
+            if not resource_info:
+                raise ValueError(f"Unknown resource: {resource}")
+            server_name, uri = resource_info.server_name, resource_info.uri
+        else:
+            server_name, uri = resource.server_name, resource.uri
+            if (
+                resource.resource_id != f"{server_name}::{uri}"
+                or server_name not in self.known_server_names()
+            ):
+                raise UnknownResource("Unknown resource")
+
+        # Liveness and identity are read here, at dispatch, whatever the
+        # caller saw earlier.
+        managed = self._online_resource_connection(server_name)
+        if managed is None:
+            raise ResourceReadRefused("not_connected")
 
         result = await self._send_request(
             managed,
             "resources/read",
-            {"uri": resource_info.uri},
+            {"uri": uri},
             timeout_ms=timeout_ms,
         )
         result = self._guard_result(managed, "resources/read", result)
-
-        return redact_registered_in(result)
+        result, _ = drop_files_meta(result)
+        await admit_resource_contents(result)
+        return redact_resource_result(result)
 
     async def get_prompt(
         self,

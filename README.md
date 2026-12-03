@@ -1202,6 +1202,86 @@ Example missing-auth health row:
 }
 ```
 
+## Resources
+
+`resources/list` and `resources/read` proxy the resources of the connected
+downstream servers, plus the gateway's own guidance resource
+(`pmcp://guidance/code-execution`).
+
+**Which URI a resource is listed under.** A URI that exactly one server lists
+is listed, and read, unchanged. Two cases are listed in *qualified* form
+instead:
+
+- a URI that more than one server lists, and
+- any downstream URI in the gateway's own `pmcp:` scheme (in any letter case).
+
+The qualified form is `pmcp://resource/<server>/<uri>`: each segment is the
+unpadded base64url encoding of the UTF-8 text, so no character in a server
+name or a URI can be mistaken for the separator. Whether a URI collides is
+decided over every connected server's resources, before policy hides any of
+them.
+
+**Reading.**
+
+- An unqualified URI is read from the one server that lists it. If two or
+  more servers list it the read is refused (`ambiguous_uri`); the gateway
+  never picks one. Use the qualified URI from `resources/list`.
+- A qualified URI is read from the server it names. That server does not have
+  to list the resource: being listed is not what authorizes a read. The
+  server must be one the gateway knows, the `servers` policy and the
+  `resources` policy must both allow it (the resource policy sees the usual
+  `server::uri` ID), and the server must already be online.
+- A resource read never starts, provisions or reconnects a server. If the
+  server is not online the read is refused (`not_connected`).
+- Each returned content item carries the URI `resources/list` gives for the
+  server that actually served it. Whatever origin a server claims in the URIs
+  it returns is treated as that server's own data.
+
+**What is preserved.** A listed resource keeps its `title`, `mimeType`,
+declared `size`, `icons`, `annotations` and `_meta`; a returned content item
+keeps its `mimeType` and `_meta`. Metadata stays structured metadata and is
+never written into the text. The `_meta["io.modelcontextprotocol/files"]`
+entry is always removed, and a `_meta` entry that a registered secret value
+occurs in is withheld whole rather than rewritten. Listing these fields does
+not mean the gateway implements any further resource method.
+
+**Text.** Registered secret values are redacted, and the text is capped at
+the policy's `limits.max_output_bytes` with the same truncation marker as tool
+output. The optional pattern-based redaction is not applied to resource text.
+
+**Binary (`blob`) contents.** A blob is forwarded byte-identical or the whole
+response is refused; it is never truncated or rewritten. Before it is
+forwarded, its base64 text and its decoded bytes are both scanned for the
+registered secret values (see `SECURITY.md` for what that does and does not
+detect). The limits are fixed constants, not settings:
+
+| Limit | Value |
+|---|---|
+| Content items in one response | 64 |
+| Base64 text, per blob and in total | 8 MiB |
+| Decoded bytes, per blob and in total | 6 MiB |
+
+A transport limit can refuse a large blob before these apply.
+
+**Refusals.** A refused read fails with the message
+`Resource read refused: <reason>`. The message never contains the URI, the
+content or a secret value.
+
+| Reason | Meaning |
+|---|---|
+| `ambiguous_uri` | More than one server lists the unqualified URI. |
+| `invalid_uri` | A `pmcp:` URI that is neither the guidance URI nor a canonical qualified URI. |
+| `not_connected` | The server is not online. |
+| `invalid_blob` | A blob is not canonical padded standard base64, an item has both `text` and `blob`, or the result is malformed. |
+| `blob_limit` | The response exceeds one of the limits above. |
+| `secret_match` | A registered secret value occurs in a blob. |
+| `scan_limit` | The scan would exceed its work bound, or more than 4096 secret forms or 1 MiB of them are registered. |
+| `scan_incomplete` | The scan could not be completed. |
+
+One refused blob refuses the whole response, including its text items. A URI
+no server lists fails with `Unknown resource`, and one that policy denies
+with `Resource blocked by policy`.
+
 ## Available Servers
 
 The manifest includes 90+ servers that can be provisioned on-demand:

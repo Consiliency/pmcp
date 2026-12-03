@@ -37,6 +37,23 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 
 ### What PMCP protects against (when correctly configured)
 
+- Resource origin confusion: a resource URI resolves to exactly one downstream
+  server. A URI several servers list is read only through its qualified
+  `pmcp://resource/<server>/<uri>` form and never by first match; a downstream
+  URI in the gateway's own `pmcp:` scheme is listed and read only wrapped as
+  the listing server's URI, so a server cannot redirect a read to another
+  server or to the gateway's guidance resource; returned content is stamped
+  with the server that served it. Both the `servers` and the `resources`
+  policy are checked on the resolved origin before any read is dispatched,
+  and a read never starts or reconnects a server.
+- Registered secrets in binary resources: a blob is forwarded byte-identical
+  or the whole response is refused with a fixed reason code, after a bounded
+  scan (fixed size, item, work and pattern limits) that runs off the event
+  loop. Refusal text carries no URI, content or secret value.
+- File-transfer metadata on resources: the
+  `_meta["io.modelcontextprotocol/files"]` entry is removed from listed
+  resources, read results and content items before redaction, logging or
+  forwarding.
 - Unauthenticated tool invocations via Bearer token guard on `/mcp`
 - AS-issued access tokens in `resource-server` mode via JWKS signature,
   issuer, expiry, not-before, and audience validation. The audience is bound to
@@ -122,6 +139,25 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   ([#217](https://github.com/Consiliency/pmcp/issues/217)).
 
 ### Known limitations
+
+- **Binary resource contents**: a `resources/read` blob is scanned for the
+  registered secret values (the service-account token and every value an
+  `op://` reference resolved to) in two representations, its base64 text and
+  its decoded bytes, against the UTF-8 encoding of each value and of its
+  JSON-escaped forms. A value in any other encoding (base64 of the value
+  inside the blob, a different escaping, compressed or encrypted content, a
+  value split across items) is **not** detected. Pattern-based redaction is
+  not applied to blobs at all. Binary data returned by a *tool call* (image
+  and other content inside `gateway.invoke` output) is not scanned in decoded
+  form; it keeps the string redaction and truncation of tool output.
+- **Resource text** gets exact-value redaction of registered secrets and the
+  output size cap, not the pattern-based redaction: a secret that is not a
+  registered value passes through a text resource unchanged.
+- **Resource metadata** (`_meta`, `icons`, `annotations`, `size`) is forwarded
+  as the server declared it, apart from the removed Files entry and entries
+  withheld because a registered value occurs in them. The gateway does not
+  validate what a host does with it (for example a UI resource's
+  content-security metadata).
 
 - **1Password secret references** (Consiliency/pmcp#487): the service-account
   token is read from a file with descriptor, owner and mode checks and is
