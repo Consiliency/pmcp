@@ -855,6 +855,60 @@ async def _legacy_opt_in(gw: Gateway, peer: Peer, **_: Any) -> None:
     assert (await gw.invoke()).ok
 
 
+async def _legacy_disconnect_failure(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # The legacy route does not let go (its transport close fails once): the
+    # opt-in is not applied and nothing modern is installed, so a later
+    # legacy teardown cannot withdraw a published catalog. The next refresh
+    # retries and succeeds.
+    from pmcp.client.manager import ManagedClient
+    from pmcp.types import (
+        RemoteMcpServerConfig,
+        ResolvedServerConfig,
+        ServerStatus,
+        ServerStatusEnum,
+    )
+
+    legacy = ManagedClient(
+        config=ResolvedServerConfig(
+            name="peer",
+            source="custom",
+            config=RemoteMcpServerConfig(type="http", url=peer.url),
+        )
+    )
+    legacy.status = ServerStatus(
+        name="peer", status=ServerStatusEnum.ONLINE, tool_count=1
+    )
+    legacy.is_remote = True
+    gw.manager._clients["peer"] = legacy
+    gw.manager._index_tools(
+        "peer", [{"name": "legacy_tool", "inputSchema": {"type": "object"}}]
+    )
+    closes = 0
+
+    async def close(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal closes
+        closes += 1
+        if closes == 1:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(gw.manager, "_close_remote_transport", close)
+    gw.opt_in(peer.url)
+    first = await gw.refresh()
+    assert not first.ok
+    assert gw.manager._modern is None
+    assert gw.manager.get_tool("peer::echo") is None
+    assert gw.tools._modern_dirty
+    second = await gw.refresh()
+    assert second.ok
+    assert "peer" not in gw.manager._clients
+    assert gw.manager.get_tool("peer::echo") is not None
+    assert (await gw.invoke()).ok
+    third = await gw.refresh()
+    assert third.ok and gw.manager.get_tool("peer::echo") is not None
+
+
 async def _cancel_after_swap(
     gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
 ) -> None:
@@ -976,6 +1030,7 @@ DISCOVERY = {
     "server_wiring": _server_wiring,
     "callback_disables": _callback_disables,
     "legacy_opt_in": _legacy_opt_in,
+    "legacy_disconnect_failure": _legacy_disconnect_failure,
     "cancel_after_swap": _cancel_after_swap,
     "aggregate_deadline": _aggregate_deadline,
     "concurrent_removals": _concurrent_removals,

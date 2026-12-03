@@ -6671,7 +6671,13 @@ class ClientManager:
                     # The same entry connected on the legacy route before it
                     # was opted in: it leaves that route before the modern
                     # catalog is published, so its teardown cannot withdraw it.
-                    await self.disconnect_server(current.server_name, force=True)
+                    disconnected, _cancelled, _error = await self.disconnect_server(
+                        current.server_name, force=True
+                    )
+                    if not disconnected or current.server_name in self._clients:
+                        # The legacy route did not let go: installing now
+                        # would let a later teardown withdraw the catalog.
+                        raise ModernConfigRefused()
             # Swap, synchronously: the candidate is no longer "being built",
             # the previous peer is retired, and the candidate goes in whole.
             self._modern_building = None
