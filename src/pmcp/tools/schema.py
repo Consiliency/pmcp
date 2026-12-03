@@ -82,7 +82,11 @@ def input_schema_for(model: type[BaseModel] | None) -> dict[str, Any]:
 
 
 def _normalize(node: Any, defs: dict[str, Any]) -> Any:
-    """Inline ``$ref``s, drop ``title``s, and canonicalise nullable ``anyOf``s."""
+    """Inline local ``$defs`` refs, drop titles, and canonicalise nullable unions.
+
+    Reject every other reference locally; gateway schema derivation never
+    fetches references. Downstream schemas are data and do not enter this path.
+    """
     if isinstance(node, list):
         return [_normalize(item, defs) for item in node]
     if not isinstance(node, dict):
