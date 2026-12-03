@@ -870,6 +870,21 @@ async def _malformed_source(
     assert env.loaded() is None
     user_file.rmdir()
     assert await env.assert_enabled(None) == first
+    # A file whose parent directory cannot be searched cannot be inspected:
+    # also a malformed claim, never "absent". (Root bypasses the mode bits.)
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        user_file.write_bytes(json.dumps({"mcpServers": {"b": LEGACY}}).encode())
+        parent = user_file.parent
+        mode = parent.stat().st_mode
+        parent.chmod(0)
+        try:
+            output = await env.refresh()
+            assert output.ok and env.recorder.calls[-1] == (first, None)
+            assert env.loaded() is None
+        finally:
+            parent.chmod(mode)
+        user_file.unlink()
+        assert await env.assert_enabled(None) == first
     # The peer's own file turning malformed withdraws it: the previous value
     # is not kept.
     oversize_port = _peer(url=f"https://peer.invalid:{'9' * 5000}/mcp")

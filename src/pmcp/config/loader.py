@@ -576,7 +576,16 @@ def _parse_operator_config_or_warn(
     ``(file, None)``: a malformed claim, so an unreadable or ambiguous
     operator file can never leave another opt-in enabled.
     """
-    if not path.exists():
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError):
+        # Present-or-unknown but not inspectable (for example a parent
+        # directory without search permission): a malformed claim, never
+        # "absent", so it cannot leave another opt-in enabled.
+        modern_claims.add((str(path), None))
+        logger.warning(f"Ignoring unreadable config {path}; its servers are disabled")
         return None
     try:
         key = str(path.resolve())
