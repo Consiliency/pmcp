@@ -4,7 +4,7 @@ phase: DESIGN
 acceptance_criteria_count: 4
 task_summary: Ratify the early Skills contract, then the adapter, continuation and Tasks contracts with a separate profile for the answered pilot decisions.
 roadmap: specs/phase-plans-v14.md
-roadmap_sha256: f9d3ac97b9bf4bce2d3f18aa3aa2adddf67782053d75ba73da850c9f88568758
+roadmap_sha256: ed74b0e81b694c843ed0a4fe469f7b9e626f8b3b2f6ec04d53e784f5a95fc73a
 ---
 # DESIGN: Modern downstream design
 
@@ -14,8 +14,8 @@ D1 delivers four canonical contracts in two PRs. The owner answered OQ4, OQ5 and
 
 ## Interface Freeze Gates
 
-- [ ] IF-0-DESIGN-1 — Freeze the selected downstream seam, metadata/header/schema/result/cancellation boundaries and route-by-route extension ledger in `specs/mcp-downstream-adapter.md`. Freeze exact-byte resource and origin policy, opaque continuations and the modern task lifecycle in their three contracts.
-- [ ] IF-0-VC-2 (plan-local) — Bind cross-vendor verdicts to the reviewed contract bytes, ECs and fixture observations. A design verdict qualifies the contract. Runtime and host acceptance require their own later evidence.
+- [x] IF-0-DESIGN-1 — Freeze the selected downstream seam, metadata/header/schema/result/cancellation boundaries and route-by-route extension ledger in `specs/mcp-downstream-adapter.md`. Freeze exact-byte resource and origin policy, opaque continuations and the modern task lifecycle in their three contracts.
+- [x] IF-0-VC-2 (plan-local) — Bind cross-vendor verdicts to the reviewed contract bytes, ECs and fixture observations. A design verdict qualifies the contract. Runtime and host acceptance require their own later evidence.
 
 ## Lane Index & Dependencies
 
@@ -44,11 +44,11 @@ Cross-phase admission precedes dispatch. Release SL-0 only after R8 and P2 freez
 - impl: Specify the first-party and relay routes below, including the API gap at the SDK floor.
 - verify: Bind independent cross-vendor review to the Skills bytes using V_A. Hand the accepted contract to S0 immediately.
 
-| Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
-|---|---|---|---|---|---|
-| SL-0.1 | test | (none) | R8/P2 receipts | (none) | compare read and call controls |
-| SL-0.2 | impl | SL-0.1 | `specs/mcp-skills.md` | (none) | V_A |
-| SL-0.3 | verify | SL-0.2 | Skills contract and PR A receipt | (none) | V_A |
+| Task ID | Type | Depends on | Files in scope | Tests owned | Test command | Complete |
+|---|---|---|---|---|---|---|
+| SL-0.1 | test | (none) | R8/P2 receipts | (none) | compare read and call controls | [x] |
+| SL-0.2 | impl | SL-0.1 | `specs/mcp-skills.md` | (none) | V_A | [x] |
+| SL-0.3 | verify | SL-0.2 | Skills contract and PR A receipt | (none) | V_A | [x] |
 
 Write `specs/mcp-skills.md`. Pin the [SEP-2640 Skills binding](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx) to the exact reviewed revision and reconcile it with P2's released-SDK handler, declaration and discovery matrix. Separate first-party S0's upstream-only, operator-enabled route from S2 policy and S1 relay. Default configuration advertises nothing new. R8 supplies origin-qualified resource routing and byte/metadata fidelity.
 
@@ -67,11 +67,11 @@ After **R8 + P2** freeze, obtain independent cross-vendor ratification of these 
 - impl: Write the contracts below. Record the selected pilot inputs in the PR B evidence directory for the feature owners.
 - verify: V_B checks the accepted PR A snapshot and PR B bytes. Record cross-vendor objections and their resolutions per EC.
 
-| Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
-|---|---|---|---|---|---|
-| SL-1.1 | test | SL-0.3 | REPAIR/PROVE receipts and fixtures | (none) | compare each seam against observed outcomes |
-| SL-1.2 | impl | SL-1.1 | three contracts and pilot profile | (none) | V_B |
-| SL-1.3 | verify | SL-1.2 | reviewed contracts and separate receipts | (none) | V_B |
+| Task ID | Type | Depends on | Files in scope | Tests owned | Test command | Complete |
+|---|---|---|---|---|---|---|
+| SL-1.1 | test | SL-0.3 | REPAIR/PROVE receipts and fixtures | (none) | compare each seam against observed outcomes | [x] |
+| SL-1.2 | impl | SL-1.1 | three contracts and pilot profile | (none) | V_B | [x] |
+| SL-1.3 | verify | SL-1.2 | reviewed contracts and separate receipts | (none) | V_B | [x] |
 
 | Contract | Decision and evidence to freeze |
 |---|---|
@@ -140,10 +140,18 @@ At PR A ratification, release S0 after R8/P2. At PR B closeout, hand the adapter
 
 ## Acceptance Criteria
 
-- [ ] EC-DESIGN-1 — proven by `V_B` and the reviewed seam comparison in `specs/mcp-downstream-adapter.md`, falsified by a selected seam that replays a timed-out mutation or loses a tolerated legacy result. Path-entered control follows the same fixture from the manager call through result delivery under both designs.
-- [ ] EC-DESIGN-2 — proven by `V_B` and the adapter wire table, falsified by an accepted header/body mismatch, network schema lookup or cancellation affecting another request. Path-entered control traces a matched HTTP request and a concurrent surviving call through the chosen seam.
-- [ ] EC-DESIGN-3 — proven by `V_B` and the adapter's cache/state decision, falsified by claiming propagation with no bounded subscription, TTL polling or state surviving a principal mismatch. Path-entered control traces stale access and C5 reauthorization through the design.
-- [ ] EC-DESIGN-4 — proven by `V_A`, `V_B` and the panel's extension-ledger review, falsified by a route enabled for an unpinned revision, an ungated Files transfer, or a changed Skills manifest accepted. Path-entered controls walk a first-party read, one form round and a noninteractive task through the respective pinned declarations.
+- [x] EC-DESIGN-1 — proven by `V_B` and the reviewed seam comparison in `specs/mcp-downstream-adapter.md`, falsified by a selected seam that replays a timed-out mutation or loses a tolerated legacy result. Path-entered control follows the same fixture from the manager call through result delivery under both designs.
+- [x] EC-DESIGN-2 — proven by `V_B` and the adapter wire table, falsified by an accepted header/body mismatch, network schema lookup or cancellation affecting another request. Path-entered control traces a matched HTTP request and a concurrent surviving call through the chosen seam.
+- [x] EC-DESIGN-3 — proven by `V_B` and the adapter's cache/state decision, falsified by claiming propagation with no bounded subscription, TTL polling or state surviving a principal mismatch. Path-entered control traces stale access and C5 reauthorization through the design.
+- [x] EC-DESIGN-4 — proven by `V_A`, `V_B` and the panel's extension-ledger review, falsified by a route enabled for an unpinned revision, an ungated Files transfer, or a changed Skills manifest accepted. Path-entered controls walk a first-party read, one form round and a noninteractive task through the respective pinned declarations.
+
+## Closeout evidence
+
+The private PR A receipt records an accepted Skills snapshot. S0 consumed that independent handoff (#534). After REPAIR and PROVE closed, SL-1.1 compared both seams against the same observed fixtures. SL-1.2 delivered the three contracts and separate profile in #536. For SL-1.3 the private PR B receipt retains review rounds 1–3, the final `Verdict: accepted` and V_B exit 0 at head `0fed90bc9403cf63b75982fa49556b8cee51c4a6`. The two independent reviewers approved round three at `f0b9613`. The executive applied only their P2 wording and nits at `0fed90b`, changing one line of continuations and seven of Tasks. The adapter bytes were identical at both heads. V_B bound the historical Skills snapshot, three final contracts and profile to the accepted manifests.
+
+The adapter comparison settles EC-DESIGN-1. Its wire, bounds and cancellation rules settle EC-DESIGN-2. Its principal-bound cache and deferred subscription rules settle EC-DESIGN-3. The revision ledger, Files threat note and four reviewed contracts settle EC-DESIGN-4. Runtime qualification remains open.
+
+D1 handed the accepted adapter contract to MODERN, continuations to E1, Tasks to T1 and the private pilot profile to the feature owners. The owner may reject the unverified host candidate and still owes a public HTTPS OIDC issuer, public HTTPS JWKS and matching token source before ELICIT or TASKS starts.
 
 ## Spec Closeout Plan
 
