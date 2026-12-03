@@ -55,7 +55,7 @@ async def test_modern_error_never_retries():
             data={"supported": ["2026-07-28"]},
         )
     )
-    with pytest.raises(Exception):
+    with pytest.raises(UnsupportedProtocolVersion):
         await manager._send_initialize(managed)
     assert manager._send_request.await_count == 1
 
@@ -200,6 +200,8 @@ async def test_three_method_result_guard_before_success(
     (event,) = gateway._audit_events
     assert event.method == method and event.action == "result_guard"
     assert event.outcome == "refused"
+    if payload.get("resultType") in ("input_required", "upload_required"):
+        assert event.result_guard_reason == "interaction_required"
     assert event.dropped_meta_count == int(with_files)
     assert "transfer-token-sentinel" not in event.model_dump_json() + caplog.text
     assert (
@@ -319,6 +321,9 @@ async def test_task_result_get_list_cancel_files_key_dropped(wired, method, mock
     payload = {"taskId": "t", "status": "working", "ttl": 300000, **files_payload()}
     response = {"tasks": [payload]} if method == "tasks/list" else {"task": payload}
     response.update(files_payload())
+    # Legacy task endpoints sanitize metadata without classifying interaction
+    # markers, including forced teardown through the same cancel boundary.
+    response["requestState"] = "legacy-state"
     manager._send_request = AsyncMock(return_value=response)
     original_record = manager._record_task
 
@@ -481,3 +486,147 @@ async def test_server_conversion_follows_manager_guard(wired, method, refuse, mo
     (event,) = gateway._audit_events
     assert event.method == method and event.dropped_meta_count == 2
     manager._send_request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["connect", "restart", "update"])
+async def test_protocol_refusal_preserves_gateway_lifecycle_contract(
+    wired, operation, mocker
+):
+    from pmcp.types import LocalMcpServerConfig, RefreshOutput, ServerStatusEnum
+
+    _, manager, gateway = wired
+    managed = manager._clients[SERVER]
+    config = managed.config.model_copy(
+        update={"config": LocalMcpServerConfig(command="uvx", args=["example-mcp"])}
+    )
+    managed.status.status = ServerStatusEnum.OFFLINE
+    mocker.patch.object(gateway, "_resolve_lifecycle_config", return_value=(config, None))
+    mocker.patch.object(
+        gateway, "_resolve_lifecycle_target", return_value=(config, None, "config")
+    )
+    manager._connect_server = AsyncMock(side_effect=UnsupportedProtocolVersion())
+    manager.disconnect_server = AsyncMock(return_value=(True, 2, None))
+    gateway._run_update_probe_command = AsyncMock(return_value=(True, "ok"))
+    gateway.refresh = AsyncMock(return_value=RefreshOutput(ok=True, servers_seen=1, servers_online=0, tools_indexed=0, revision_id="test"))
+    mocker.patch("pmcp.tools.handlers.get_package_version", AsyncMock(return_value=(None, None)))
+    arguments = {"server_name": SERVER}
+    if operation != "connect":
+        arguments["force"] = True
+    output = await getattr(gateway, f"{operation}_server")(arguments)
+    assert not output.ok
+    expected = f"Failed to connect to {SERVER}: UnsupportedProtocolVersion: downstream protocol is unsupported"
+    if operation == "update":
+        assert expected in output.message
+    else:
+        assert output.errors == [expected]
+        assert output.cancelled_request_count == (0 if operation == "connect" else 2)
+    assert managed.status.status == ServerStatusEnum.ERROR
+    assert managed.status.last_error == str(UnsupportedProtocolVersion())
+    manager._connect_server.assert_awaited_once()
+
+
+async def test_connect_all_retries_transient_downstream_error(mocker):
+    manager = ClientManager()
+    config, _ = make_managed_for_protocol_tests()
+    manager._connect_server = AsyncMock(side_effect=DownstreamError("upstream unavailable", code=-32603))
+    sleep = mocker.patch("pmcp.client.manager.asyncio.sleep", new_callable=AsyncMock)
+    errors = await manager.connect_all([config])
+    assert len(errors) == 1
+    assert manager._connect_server.await_count == 3
+    assert [call.args[0] for call in sleep.await_args_list] == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("encodings", [1, 2])
+async def test_tasks_result_decoded_files_metadata_removed(wired, encodings, caplog):
+    _, manager, gateway = wired
+    payload = {"safe": "keep", **files_payload()}
+    encoded = payload
+    for _ in range(encodings):
+        encoded = json.dumps(encoded)
+    manager._send_request = AsyncMock(return_value={
+        "result": encoded, "task": {"taskId": "t", "status": "completed"}
+    })
+    output = await gateway.tasks_result({"server_name": SERVER, "task_id": "t"})
+    assert output.ok
+    assert output.result == {"safe": "keep", "_meta": {"safe": "keep"}}
+    events = list(gateway._audit_events)
+    assert [event.action for event in events] == ["result_guard", "tasks_result"]
+    assert events[0].dropped_meta_count == 1
+    assert events[0].dropped_meta_key == FILES_META_KEY
+    assert _LAST_AUDIT.get().action == "tasks_result"
+    rendered = output.model_dump_json() + "".join(event.model_dump_json() for event in events) + caplog.text
+    assert "transfer-token-sentinel" not in rendered
+    assert "https://transfer.invalid/secret" not in rendered
+
+
+def test_non_guard_audit_omits_drop_count(wired):
+    from pmcp.types import GatewayAuditEvent
+
+    _, _, gateway = wired
+    event = GatewayAuditEvent(timestamp=0, method="test", action="test", outcome="success", latency_ms=0)
+    assert "dropped_meta_count" not in event.model_dump(exclude_none=True)
+    gateway._audit(method="test", action="test", outcome="success", started_at=0)
+    assert "dropped_meta_count" not in gateway._audit_events[-1].model_dump(exclude_none=True)
+
+
+@pytest.mark.parametrize("data", [None, {"supported": []}, {"supported": "bad"}])
+async def test_invalid_initialize_params_without_version_message_do_not_fallback(data):
+    manager = ClientManager()
+    _, managed = make_managed_for_protocol_tests()
+    error = DownstreamError("invalid clientInfo", code=-32602, data=data)
+    manager._send_request = AsyncMock(side_effect=[error, {}])
+    with pytest.raises(DownstreamError) as caught:
+        await manager._send_initialize(managed)
+    assert caught.value is error
+    manager._send_request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("alternatives", [[], ["2024-11-05"]])
+async def test_supported_intersection_excludes_requested_version(alternatives):
+    manager = ClientManager()
+    _, managed = make_managed_for_protocol_tests()
+    manager._send_request = AsyncMock(side_effect=[DownstreamError("invalid params", code=-32602, data={"supported": ["2025-11-25", *alternatives]}), {}])
+    if alternatives:
+        await manager._send_initialize(managed)
+        assert manager._send_request.await_args.args[2]["protocolVersion"] == "2024-11-05"
+    else:
+        with pytest.raises(UnsupportedProtocolVersion):
+            await manager._send_initialize(managed)
+        manager._send_request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("marker", [{"taskId": "t", "status": "working"}, {"task": {"taskId": "t", "status": "working"}}])
+async def test_complete_tag_cannot_record_a_task(wired, marker, mocker):
+    _, manager, _ = wired
+    manager._send_request = AsyncMock(return_value={"resultType": "complete", **marker})
+    record = mocker.spy(manager, "_record_task")
+    with pytest.raises(UnsupportedResult, match="unsupported_task"):
+        await call(manager, "tools/call", task={})
+    record.assert_not_called()
+
+
+def test_deep_files_metadata_fails_closed_without_recursion():
+    from pmcp.client.result_guard import sanitize_files_metadata
+
+    payload = files_payload()
+    for _ in range(1500):
+        payload = {"nested": [payload]}
+    clean, _ = sanitize_files_metadata(payload)
+    rendered = json.dumps(clean)
+    assert "[REDACTED]" in rendered
+    assert FILES_META_KEY not in rendered
+    assert "transfer-token-sentinel" not in rendered
+
+
+async def test_reconnect_protocol_refusal_is_terminal(wired, mocker):
+    from pmcp.types import ServerStatusEnum
+
+    _, manager, _ = wired
+    managed = manager._clients[SERVER]
+    managed.status.status = ServerStatusEnum.ERROR
+    manager._connect_singleflight = AsyncMock(side_effect=UnsupportedProtocolVersion())
+    sleep = mocker.patch("pmcp.client.manager.asyncio.sleep", new_callable=AsyncMock)
+    await manager._reconnect_loop(SERVER, managed.config)
+    manager._connect_singleflight.assert_awaited_once()
+    sleep.assert_awaited_once()
+    assert managed.status.last_error == str(UnsupportedProtocolVersion())

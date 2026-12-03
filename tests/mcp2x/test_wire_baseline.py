@@ -224,10 +224,13 @@ async def test_downstream_modern_only_negotiation_unsupported(downstream, public
         assert result["supportedVersions"] == [MODERN]
     manager = ClientManager()
     try:
-        with pytest.raises(UnsupportedProtocolVersion):
-            if public:
-                await manager.connect_server(config)
-            else:
+        if public:
+            assert await manager.connect_server(config) == [
+                f"Failed to connect to {config.name}: "
+                "UnsupportedProtocolVersion: downstream protocol is unsupported"
+            ]
+        else:
+            with pytest.raises(UnsupportedProtocolVersion):
                 await manager._connect_streamable_http(config)
         assert manager.get_server_status(config.name).status == ServerStatusEnum.ERROR
         assert peer.offers == [LEGACY]
@@ -243,10 +246,13 @@ async def test_downstream_unknown_selection_refused(downstream, public):
     peer, config = downstream("2099-01-01")
     manager = ClientManager()
     try:
-        with pytest.raises(UnsupportedProtocolVersion):
-            if public:
-                await manager.connect_server(config)
-            else:
+        if public:
+            assert await manager.connect_server(config) == [
+                f"Failed to connect to {config.name}: "
+                "UnsupportedProtocolVersion: downstream protocol is unsupported"
+            ]
+        else:
+            with pytest.raises(UnsupportedProtocolVersion):
                 await manager._connect_streamable_http(config)
         assert manager.get_server_status(config.name).status == ServerStatusEnum.ERROR
         assert peer.offers == [LEGACY]
