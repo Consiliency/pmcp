@@ -684,6 +684,8 @@ PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_OAUTH_AUDIENCE",
         "PMCP_REQUIRED_SCOPES",
         "PMCP_PRINCIPAL_CLAIM",
+        "PMCP_PROTECTED_RESOURCE_METADATA_URL",
+        "PMCP_AUTHORIZATION_SERVER_ISSUERS",
         "PMCP_ALLOWED_ORIGINS",
         # Where pmcp sends things: the gateway a CLI command talks to (a
         # credential, for `pmcp auth connect`), and the registry it trusts.

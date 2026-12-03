@@ -59,7 +59,10 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   window, so an unauthenticated caller cannot drive outbound JWKS fetches. The
   protected-resource metadata `resource` is likewise operator-configured
   (`resource_server_audience`, else the configured metadata URL's origin) and
-  never derived from the request Host header.
+  never derived from the request Host header. The metadata URL itself, when
+  derived in resource-server mode, comes from the configured audience only and
+  must pass the public auth URL rule; the issuers it advertises must equal the
+  validating issuer exactly (v14 C4).
 - Timing oracle attacks on token comparison (`hmac.compare_digest`)
 - Request floods via per-source-IP sliding-window rate limiting (`--rate-limit`
   / `PMCP_RATE_LIMIT`) on `/mcp`

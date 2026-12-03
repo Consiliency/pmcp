@@ -194,12 +194,13 @@ only when nothing in front of PMCP rewrites the path. Behind a reverse proxy
 that strips a path prefix (for example nginx
 `location /pmcp/ { proxy_pass http://127.0.0.1:3344/; }`), MCP's public URL
 is `https://<host>/pmcp/mcp`; set `--oauth-audience` to that URL so the token
-audience names it. That is all a `pmcp` CLI deployment needs: the CLI does
-not publish protected-resource metadata, so it serves no metadata route.
+audience names it. Resource-server mode then publishes protected-resource
+metadata derived from that audience (see *Authorization discovery* below).
 
-The metadata URL is a `create_http_app` parameter
-(`protected_resource_metadata_url`) for applications that embed PMCP. There,
-set `resource_server_audience` to the public MCP URL as well, so the published
+The metadata URL can also be set explicitly: `--protected-resource-metadata-url`
+/ `PMCP_PROTECTED_RESOURCE_METADATA_URL`, or `protected_resource_metadata_url`
+for applications that embed PMCP with `create_http_app`. Set
+`resource_server_audience` to the public MCP URL as well, so the published
 `resource` names it, and pick a metadata URL whose path reaches PMCP
 unchanged: PMCP serves the metadata at the URL's literal path, so
 `https://<host>/pmcp/.well-known/oauth-protected-resource` behind that proxy
@@ -219,10 +220,11 @@ HTTP, PMCP refuses to start, with a one-line error, if the JWKS URL
 not an accepted auth URL, or if a required scope is not a single RFC 6749
 scope (printable ASCII with no space, quote or backslash; `--required-scope`
 and `PMCP_REQUIRED_SCOPES` alike), so every `401`/`403`/`503` it later sends
-can be built. The CLI takes no metadata URL. An application that embeds
-PMCP and passes `protected_resource_metadata_url` to `create_http_app` gets
-the same refusal for that URL, in any auth mode; such a URL used to be
-dropped, with the metadata route silently omitted.
+can be built. An explicit protected-resource metadata URL
+(`--protected-resource-metadata-url`, `PMCP_PROTECTED_RESOURCE_METADATA_URL` or
+`protected_resource_metadata_url`) that is not an accepted auth URL gets the
+same refusal, in any auth mode; such a URL used to be dropped, with the
+metadata route silently omitted.
 
 An auth URL is accepted only if it is an absolute `https://` URL whose port,
 if it has one, is a number no greater than 65535, and whose host is in
@@ -318,7 +320,67 @@ is unset):
 | `--oauth-audience` | `PMCP_OAUTH_AUDIENCE` | Canonical resource audience, RFC 8707 (resource-server mode). |
 | `--required-scope` (repeatable) | `PMCP_REQUIRED_SCOPES` (comma-separated) | Scopes every token must present. |
 | `--principal-claim` | `PMCP_PRINCIPAL_CLAIM` | The one token claim that names the principal each session is bound to (resource-server mode; default `sub`). |
+| `--protected-resource-metadata-url` | `PMCP_PROTECTED_RESOURCE_METADATA_URL` | Public `https` protected-resource metadata URL, advertised in challenges and served at its literal path (default unset: derived from the audience in resource-server mode; required for a non-URL audience). |
+| `--authorization-server-issuer` (repeatable) | `PMCP_AUTHORIZATION_SERVER_ISSUERS` (JSON array of strings) | Issuer identities advertised in `authorization_servers` (default unset: the `--oauth-issuer` in resource-server mode, nothing otherwise). |
 | `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Browser Origins permitted on `/mcp`; also enables Host-header validation. |
+
+**Authorization discovery (resource-server mode).** Normal resource-server startup publishes protected-resource metadata when explicitly configured or derivable under the public-URL rule. Non-public derived URLs keep startup behavior with one warning and no metadata advertisement; explicit invalid URLs fail startup. authorization_servers now contains the validating issuer identity, not its metadata-document URL. The deprecated authorization_server_metadata_url parameter remains a document hint. Advertisement and validation issuer sets must agree exactly at startup, including trailing slash.
+With `--protected-resource-metadata-url` unset (the default) and an audience
+that is an absolute http(s) URL, PMCP derives
+`scheme://authority/.well-known/oauth-protected-resource<audience path>` (RFC
+9728 section 3.1; the root well-known URL for an empty or `/` path; query and
+fragment dropped) from the configured audience only, never from the request's
+`Host`, `Forwarded` or `X-Forwarded-*` headers. `--oauth-audience
+https://pmcp.example/mcp` therefore publishes
+`https://pmcp.example/.well-known/oauth-protected-resource/mcp`. The URL goes
+through the same public auth URL rule as every other auth URL: if the derived
+URL is refused (a loopback or private IP literal, `localhost`, plain `http://`),
+PMCP logs one fixed warning, advertises no metadata and serves no metadata
+route, and its challenges name the audience (`resource="..."`) as before; the
+rule is not relaxed for such audiences. An explicitly configured URL that is
+refused stops startup instead. An audience that is not an absolute http(s) URL
+(for example `api://pmcp` or a bare name) cannot be derived from: PMCP refuses
+to start in resource-server mode unless `--protected-resource-metadata-url` is
+set. The metadata route is served at the URL's literal path, path-scoped forms
+and a `;params` suffix included (`{` and `}` are literal characters, not route
+parameters), matched against the whole request path. A metadata URL must be
+printable ASCII with no quote, backslash or whitespace, and its path must be
+non-empty, without `%`, an empty segment (`//`) or a `.`/`..` segment, and not
+a gateway route (`/mcp`, `/health`, `/metrics`): an explicit one (an empty value
+included) that breaks this stops startup, a derived one gets the same warning
+and no advertisement as a non-public one, as does a URL audience with a
+whitespace or other non-printable character (a tab, CR or LF included). The URL
+advertised is the one checked, as stored (a trailing newline or leading space
+removed).
+`authorization_servers` lists issuer identities: `--authorization-server-issuer`
+(repeatable) / `PMCP_AUTHORIZATION_SERVER_ISSUERS` (a JSON array of strings) /
+`authorization_server_issuers`, defaulting in resource-server mode to the
+validating issuer (`--oauth-issuer` / `PMCP_OAUTH_ISSUER`); outside
+resource-server mode it is published only when that list is set. The issuer
+URL syntax and agreement checks below apply only when metadata is published:
+without it they are skipped and startup is as before. The variable is read only
+for the HTTP transport, where, when set, it must still be a JSON array of
+strings whether or not metadata is published.
+Each issuer must be an absolute http(s) URL with no whitespace, user information, query or
+fragment, and is advertised exactly as written. In resource-server mode the
+advertised set must equal the validating issuer exactly -- compared as strings,
+so `https://issuer.example` and `https://issuer.example/` differ -- or PMCP
+refuses to start when metadata is published; a list that repeats the issuer is accepted, a list that adds
+another issuer is not, because PMCP validates tokens from one issuer. The
+`create_http_app` parameter `authorization_server_metadata_url` is deprecated:
+it is still accepted as a metadata-document hint, logs a fixed deprecation
+warning, and no longer populates `authorization_servers` (it used to be
+published there); PMCP neither strips suffixes from it to guess an issuer nor
+fetches it. Both the `401` for a missing token and the `403` for insufficient
+scope carry `resource_metadata` and the configured required scopes in `scope`,
+and `scopes_supported` in the metadata lists the same scopes (or
+`declared_scopes` when an embedding application sets it); `offline_access` is
+never advertised in either, although a token still needs it when it is
+required. Shared-secret and `none` modes derive nothing and publish no issuer
+by default. When PMCP is the client of a downstream server, it now tries that
+server's path-scoped metadata URL first and the root URL second (the root
+only, once, for an endpoint with no path or with a dot segment in it, where a
+backslash, `%2f` or `%5c` counts as `/` and `%3b` as `;`, any case).
 
 **Principal-bound sessions (resource-server mode).** Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. --principal-claim (default sub) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
 A session opened with one principal's token answers another principal's

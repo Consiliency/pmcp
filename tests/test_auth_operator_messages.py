@@ -119,8 +119,9 @@ def _rendered(member: AuthText) -> str:
 def test_the_registry_is_complete_and_typed() -> None:
     """The registry is the list now (no derivation to shrink): 29 members on
     the round-4 spike, each an `AuthText`, no two with the same text."""
-    # +2 #341 rev 2, +1 rev 3, +6 v14 C5 (principal binding)
-    assert len(_MESSAGES) == 41, sorted(_MESSAGES)
+    # +2 #341 rev 2, +1 rev 3, +6 v14 C5 (principal binding), +4 v14 C4
+    # (authorization discovery, +1 in round 1)
+    assert len(_MESSAGES) == 45, sorted(_MESSAGES)
     assert len(set(_MESSAGES.values())) == len(_MESSAGES)
     assert all(type(v) is AuthText for v in _MESSAGES.values())
     assert _MESSAGES["KEY_CANNOT_VERIFY_TOKEN"] == (
@@ -857,9 +858,10 @@ def test_the_site_check_sees_every_site() -> None:
                 counts["raise"] += 1
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_reject":
                 counts["_reject"] += 1
-    assert counts == {"raise": 50, "_reject": 7}, (
+    assert counts == {"raise": 54, "_reject": 7}, (
         counts
-    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +7 v14 C5
+    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +7 v14 C5,
+    # +4 v14 C4 (authorization discovery, +1 in round 1)
 
 
 _STATIC_SHAPES = {
@@ -1021,7 +1023,8 @@ _LOG_TEMPLATES = _log_templates()
 
 def test_the_log_templates_are_collected() -> None:
     assert _NON_CONSTANT_LOGS == [], f"non-constant log templates: {_NON_CONSTANT_LOGS}"
-    assert len(_LOG_TEMPLATES) == 16, _LOG_TEMPLATES
+    # +2 v14 C4: the derived-metadata and deprecated-parameter warnings
+    assert len(_LOG_TEMPLATES) == 18, _LOG_TEMPLATES
     assert "Streamable-HTTP session manager started" in _LOG_TEMPLATES
 
 
@@ -1761,6 +1764,29 @@ _STARTUP_REFUSALS: dict[str, tuple[Callable[[], Any], str, type[Exception]]] = {
     "RESOURCE_SERVER_ISSUER_NOT_STRING": (
         lambda: _client(resource_server_issuer=[_ISSUER]),
         "RESOURCE_SERVER_ISSUER_NOT_STRING",
+        ValueError,
+    ),
+    # v14 C4: authorization discovery
+    "METADATA_URL_REQUIRED": (
+        lambda: _client(resource_server_audience="pmcp-gateway"),
+        "METADATA_URL_REQUIRED",
+        ValueError,
+    ),
+    "METADATA_URL_NOT_SERVABLE": (
+        lambda: _client(
+            protected_resource_metadata_url="https://pmcp.example/mcp",
+        ),
+        "METADATA_URL_NOT_SERVABLE",
+        ValueError,
+    ),
+    "AUTHORIZATION_SERVER_ISSUER_INVALID": (
+        lambda: _client(authorization_server_issuers=["issuer.example"]),
+        "AUTHORIZATION_SERVER_ISSUER_INVALID",
+        ValueError,
+    ),
+    "AUTHORIZATION_SERVER_ISSUERS_MISMATCH": (
+        lambda: _client(authorization_server_issuers=["https://other.example"]),
+        "AUTHORIZATION_SERVER_ISSUERS_MISMATCH",
         ValueError,
     ),
 }

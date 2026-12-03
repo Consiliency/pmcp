@@ -2996,6 +2996,10 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("transport/http.py", "handle_mcp"): _NOT_A_FIELD,
     ("manifest/loader.py", "_build_manifest"): _NOT_A_FIELD,
     ("server.py", "initialize"): _NOT_A_FIELD,
+    # v14 C4: the operator's `protected_resource_metadata_url` gateway setting
+    # shares a downstream metadata field's name; stored on `self`, it taints
+    # `self`, and `__init__`'s one log line prints only the guidance level.
+    ("server.py", "__init__"): _NOT_A_FIELD,
     ("tools/handlers.py", "provision_status"): _NOT_A_FIELD,
     ("manifest/version_checker.py", "get_npm_version"): _NOT_A_FIELD,
     ("manifest/version_checker.py", "get_pypi_version"): _NOT_A_FIELD,

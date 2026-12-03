@@ -333,6 +333,29 @@ Environment overrides:
         "iss or aud are refused. Also read from PMCP_PRINCIPAL_CLAIM.",
     )
     parser.add_argument(
+        "--protected-resource-metadata-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Public https URL of this gateway's OAuth protected-resource "
+        "metadata (RFC 9728), advertised in challenges and served at its path "
+        "(default: unset; in resource-server mode derived from --oauth-audience "
+        "when that is a public URL, and required when the audience is not a "
+        "URL). Also read from PMCP_PROTECTED_RESOURCE_METADATA_URL.",
+    )
+    parser.add_argument(
+        "--authorization-server-issuer",
+        action="append",
+        default=None,
+        dest="authorization_server_issuers",
+        metavar="ISSUER",
+        help="Issuer identity advertised in the metadata's authorization_servers "
+        "(repeatable; default: the --oauth-issuer in resource-server mode, none "
+        "otherwise). In resource-server mode it must equal --oauth-issuer "
+        "exactly, trailing slash included. Also read from "
+        "PMCP_AUTHORIZATION_SERVER_ISSUERS (a JSON array of strings).",
+    )
+    parser.add_argument(
         "--allowed-origin",
         action="append",
         default=None,
@@ -2616,15 +2639,38 @@ def _check_auth_args(args: argparse.Namespace) -> None:
     from pmcp.auth import check_auth_config
     from pmcp.transport.principal import validate_principal_claim
 
-    # Only where the values are used: the HTTP transport in resource-server
-    # mode. A stray PMCP_REQUIRED_SCOPES under stdio, or a JWKS URL under auth
-    # mode `none`, is never read, and starts as it does on main (round 8).
-    if getattr(args, "transport", None) != "http" or (
-        getattr(args, "auth_mode", None) != "resource-server"
-    ):
+    from pmcp.auth import (
+        resolve_authorization_server_issuers,
+        resolve_protected_resource_metadata_url,
+    )
+
+    # Only where the values are used: the HTTP transport, and for most of them
+    # resource-server mode. A stray PMCP_REQUIRED_SCOPES under stdio, or a
+    # JWKS URL under auth mode `none`, is never read, and starts as it does on
+    # main (round 8).
+    if getattr(args, "transport", None) != "http":
         return
-    jwks_url = getattr(args, "oauth_jwks_url", None)
+    resource_server = getattr(args, "auth_mode", None) == "resource-server"
     try:
+        # Authorization discovery (v14 C4), the checks `create_http_app`
+        # repeats: an explicit metadata URL in any auth mode, an opaque
+        # audience without one, the advertised issuers.
+        audience = getattr(args, "oauth_audience", None)
+        metadata = resolve_protected_resource_metadata_url(
+            getattr(args, "protected_resource_metadata_url", None),
+            resource_server=resource_server and bool(audience),
+            audience=audience,
+        )
+        issuer = getattr(args, "oauth_issuer", None)
+        resolve_authorization_server_issuers(
+            getattr(args, "authorization_server_issuers", None),
+            resource_server=resource_server and bool(issuer),
+            validating_issuer=issuer,
+            metadata_published=metadata.url is not None,
+        )
+        if not resource_server:
+            return
+        jwks_url = getattr(args, "oauth_jwks_url", None)
         if jwks_url:
             check_auth_config(jwks_url=jwks_url)
         check_auth_config(required_scopes=getattr(args, "required_scopes", None))
@@ -2632,6 +2678,25 @@ def _check_auth_args(args: argparse.Namespace) -> None:
     except ValueError as exc:
         print(f"error: {exception_text(exc)}", file=sys.stderr)
         sys.exit(1)
+
+
+def _authorization_server_issuers_from_env(raw: str) -> list[str]:
+    """`PMCP_AUTHORIZATION_SERVER_ISSUERS`: a JSON array of strings, kept
+    exactly. Anything else refuses to start with a fixed, value-free message."""
+    from pmcp.parsing import JSONParseError, load_json
+
+    try:
+        value = load_json(raw, source="PMCP_AUTHORIZATION_SERVER_ISSUERS")
+    except JSONParseError:
+        value = None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        print(
+            "error: PMCP_AUTHORIZATION_SERVER_ISSUERS must be a JSON array of "
+            "issuer URL strings.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return list(value)
 
 
 async def run_server(args: argparse.Namespace) -> None:
@@ -2719,6 +2784,23 @@ async def run_server(args: argparse.Namespace) -> None:
     if getattr(args, "principal_claim", None) is None:
         env_claim = os.environ.get("PMCP_PRINCIPAL_CLAIM")
         args.principal_claim = env_claim if env_claim is not None else "sub"
+    # Authorization discovery (v14 C4): a flag wins, then the operator's
+    # environment; unset means derived/defaulted by `create_http_app`. A
+    # set-but-empty value is a value, refused at startup (v14 C4 r1). Read
+    # only for the HTTP transport, the one that uses them (v14 C4 r1): a stray
+    # malformed issuer list does not stop a stdio gateway.
+    if getattr(args, "protected_resource_metadata_url", None) is None:
+        args.protected_resource_metadata_url = os.environ.get(
+            "PMCP_PROTECTED_RESOURCE_METADATA_URL"
+        )
+    if (
+        getattr(args, "transport", None) == "http"
+        and getattr(args, "authorization_server_issuers", None) is None
+    ):
+        env_issuers = os.environ.get("PMCP_AUTHORIZATION_SERVER_ISSUERS")
+        args.authorization_server_issuers = (
+            _authorization_server_issuers_from_env(env_issuers) if env_issuers else None
+        )
     # Refuse, before anything starts, a JWKS URL or required scope a
     # rejection could not carry (Consiliency/pmcp#326): the same validators
     # `create_http_app` and the renderer use, for the CLI and env paths alike.
@@ -2784,6 +2866,12 @@ async def run_server(args: argparse.Namespace) -> None:
         required_scopes=getattr(args, "required_scopes", None),
         allowed_origins=getattr(args, "allowed_origins", None),
         principal_claim=getattr(args, "principal_claim", "sub"),
+        protected_resource_metadata_url=getattr(
+            args, "protected_resource_metadata_url", None
+        ),
+        authorization_server_issuers=getattr(
+            args, "authorization_server_issuers", None
+        ),
     )
 
     # Handle graceful shutdown
