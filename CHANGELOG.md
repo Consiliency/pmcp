@@ -16,13 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `2025-03-26`, and `2024-11-05` with `UnsupportedProtocolVersion`. Previously
   all strings were accepted, including older `2024-10-07`, malformed values,
   and future `2026-07-28`. Refusal occurs before initialized or discovery and
-  is terminal even through `connect_server` with default retries. That public
-  method now raises this typed refusal; other connection failures retain its
-  error-list contract. Missing/non-string selections retain requested-version
-  fallback. Structured `-32022` never retries; legacy `-32602` selects one
+  is terminal even through `connect_server` with default retries. The public
+  method retains its error-list contract, including protocol refusals.
+  Missing/non-string selections retain requested-version fallback. Structured `-32022` never retries; legacy `-32602` selects one
   supported intersection, or uses the existing single `2024-11-05` fallback
-  when supported-version data is unusable. Structured non-version errors never
-  trigger a version fallback; unstructured legacy fallback remains available.
+  when supported-version data is unusable and the version-error message matches.
+  Structured non-version errors never trigger a version fallback; unstructured legacy fallback remains available.
 - Tool, resource and prompt responses now fail with fixed `UnsupportedResult`
   errors for unsupported interactive/upload/state-only, unknown or tagged task
   results, before success conversion. Unsupported operations are not replayed.

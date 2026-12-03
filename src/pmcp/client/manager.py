@@ -1495,7 +1495,17 @@ def _parse_prompt_entries(
 
 def _is_protocol_version_initialize_error(exc: Exception) -> bool:
     if isinstance(exc, DownstreamError):
-        return exc.code in (-32022, -32602)
+        if exc.code == -32022:
+            return True
+        if exc.code != -32602:
+            return False
+        supported = exc.data.get("supported") if isinstance(exc.data, dict) else None
+        if (
+            isinstance(supported, list)
+            and supported
+            and all(isinstance(v, str) for v in supported)
+        ):
+            return True
     message = str(exc).lower()
     return (
         "protocol" in message
@@ -2682,8 +2692,8 @@ class ClientManager:
 
         Its secret references are resolved first, outside the lifecycle lock
         (``prepared``: already resolved by the caller, e.g. a restart that
-        resolved before its teardown). Unsupported protocol negotiation raises
-        `UnsupportedProtocolVersion`; other failures retain the error-list API.
+        resolved before its teardown). Connection failures, including unsupported
+        protocol negotiation, retain the public error-list API.
         """
 
         async def body(
@@ -2712,8 +2722,6 @@ class ClientManager:
                 self._revision_id = _generate_revision_id()
                 self._last_refresh_ts = time.time()
                 return []
-            except UnsupportedProtocolVersion:
-                raise
             except Exception as e:
                 if config.name in self._servers:
                     self._servers[config.name].status = ServerStatusEnum.ERROR
@@ -3044,8 +3052,8 @@ class ClientManager:
         the limit during the handshake is as large on the next attempt, and
         an unusable setting stays unusable until the gateway's environment
         changes. Each attempt at the first would also repeat the server's
-        work. Protocol refusals and structured downstream handshake errors
-        are terminal too; the version fallback is owned by `_send_initialize`.
+        work. Protocol refusals are terminal too; the version fallback is owned
+        by `_send_initialize`. Other downstream failures retain retries.
         """
         last_error: Exception | None = None
 
@@ -3060,7 +3068,7 @@ class ClientManager:
                 raise  # Not a failure to retry: the gateway is shutting down.
             except CredentialUnavailableError:
                 raise
-            except (UnsupportedProtocolVersion, DownstreamError):
+            except UnsupportedProtocolVersion:
                 raise
             except (SseEventLimitExceeded, SseLimitSettingError):
                 raise
@@ -5104,11 +5112,14 @@ class ClientManager:
                             "unavailable; server remains offline"
                         )
                         return
-                except (SseEventLimitExceeded, SseLimitSettingError) as e:
-                    # Neither is retried (`_connect_with_retry`), so neither
-                    # is waited out here: the next attempt would meet the
-                    # same event, or the same setting. Recorded on the
-                    # status, never over a live instance.
+                except (
+                    SseEventLimitExceeded,
+                    SseLimitSettingError,
+                    UnsupportedProtocolVersion,
+                ) as e:
+                    # These failures are terminal in `_connect_with_retry`:
+                    # another attempt would meet the same event, setting or
+                    # protocol refusal. Record on status, never a live instance.
                     stopped = describe_exception(e)
                     status = self._servers.get(name)
                     if status is not None and status.status != ServerStatusEnum.ONLINE:
@@ -5708,12 +5719,18 @@ class ClientManager:
                     and all(isinstance(v, str) for v in supported)
                 ):
                     fallback = next(
-                        (v for v in SUPPORTED_PROTOCOL_VERSIONS if v in supported),
+                        (
+                            v
+                            for v in SUPPORTED_PROTOCOL_VERSIONS
+                            if v in supported and v != requested_protocol_version
+                        ),
                         None,
                     )
                     refused = fallback is None
-                else:
+                elif _is_protocol_version_initialize_error(version_error):
                     fallback = "2024-11-05"
+                else:
+                    raise
         except Exception as exc:
             if not _is_protocol_version_initialize_error(exc):
                 raise
@@ -6308,6 +6325,7 @@ class ClientManager:
                         else None
                     ),
                     dropped_meta_count=count,
+                    server_name=managed.config.name,
                     dropped_meta_key=FILES_META_KEY if count else None,
                     result_guard_reason=reason,
                 )

@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from pmcp.types import GuardReason as GuardReason
+
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-11-25",
     "2025-06-18",
@@ -20,12 +22,6 @@ GuardMethod = Literal[
     "tasks/get",
     "tasks/list",
     "tasks/cancel",
-]
-GuardReason = Literal[
-    "interaction_required",
-    "unknown_result_type",
-    "unsupported_task",
-    "unsupported_protocol",
 ]
 
 
@@ -51,6 +47,7 @@ class ResultGuardObservation:
     method: GuardMethod
     protocol_version: str | None
     dropped_meta_count: int
+    server_name: str | None = None
     result_guard_reason: GuardReason | None = None
     dropped_meta_key: Literal["io.modelcontextprotocol/files"] | None = None
 
@@ -58,8 +55,16 @@ class ResultGuardObservation:
 def sanitize_files_metadata(value: Any) -> tuple[Any, int]:
     """Copy protocol containers, dropping the disabled Files extension as a key.
 
-    Text remains opaque. Every other metadata entry and value is preserved.
+    Text remains opaque. Every other metadata entry and value is preserved,
+    except nesting beyond 200 levels, replaced by the same fail-closed marker
+    as ``redact_registered_in``. Discarded subtrees are not traversed or counted.
     """
+    return _sanitize_files_metadata(value, 0)
+
+
+def _sanitize_files_metadata(value: Any, depth: int) -> tuple[Any, int]:
+    if depth > 200:
+        return "[REDACTED]", 0
     count = 0
     if isinstance(value, dict):
         clean = {}
@@ -67,13 +72,13 @@ def sanitize_files_metadata(value: Any) -> tuple[Any, int]:
             if key == "_meta" and isinstance(item, dict) and FILES_META_KEY in item:
                 item = {k: v for k, v in item.items() if k != FILES_META_KEY}
                 count += 1
-            clean[key], dropped = sanitize_files_metadata(item)
+            clean[key], dropped = _sanitize_files_metadata(item, depth + 1)
             count += dropped
         return clean, count
     if isinstance(value, list):
         clean_list = []
         for item in value:
-            cleaned, dropped = sanitize_files_metadata(item)
+            cleaned, dropped = _sanitize_files_metadata(item, depth + 1)
             clean_list.append(cleaned)
             count += dropped
         return clean_list, count
@@ -89,7 +94,6 @@ def require_complete_result(
     task_supported: bool = False,
 ) -> Any:
     """Classify the protocol envelope, leaving ordinary legacy data opaque."""
-    result, _ = sanitize_files_metadata(result)
     if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
         raise UnsupportedResult("unsupported_protocol")
     if not isinstance(result, dict):
@@ -114,6 +118,8 @@ def require_complete_result(
         return result
     tag = result["resultType"]
     if tag == "complete":
+        if task_requested and ("task" in result or "taskId" in result):
+            raise UnsupportedResult("unsupported_task")
         return result
     if tag == "task":
         # This discriminator belongs to the modern tasks extension. Legacy

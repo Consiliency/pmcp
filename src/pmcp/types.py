@@ -30,6 +30,13 @@ from pmcp.auth_check import DECLARATION_KEYS, AuthCheck, declares_auth_check
 from pmcp.parsing import parse_timestamp
 from pmcp.validation import is_valid_package_name, version_separator_index
 
+GuardReason = Literal[
+    "interaction_required",
+    "unknown_result_type",
+    "unsupported_task",
+    "unsupported_protocol",
+]
+
 # === Transport Types ===
 
 GatewayTransport = Literal["stdio", "http"]
@@ -211,16 +218,8 @@ class GatewayAuditEvent(BaseModel):
     error: str | None = None
     trace_present: bool = False
     dropped_meta_key: Literal["io.modelcontextprotocol/files"] | None = None
-    dropped_meta_count: int = Field(default=0, ge=0)
-    result_guard_reason: (
-        Literal[
-            "interaction_required",
-            "unknown_result_type",
-            "unsupported_task",
-            "unsupported_protocol",
-        ]
-        | None
-    ) = None
+    dropped_meta_count: int | None = Field(default=None, ge=0)
+    result_guard_reason: GuardReason | None = None
 
 
 class GatewayDiagnosticsInfo(BaseModel):
