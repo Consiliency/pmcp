@@ -228,8 +228,9 @@ Land P1 and P2 separately. P3a can merge after R6, then P3b takes the CLI/docs s
   HOME/config/cache/temp. The peer self-test first failed on the old missing-header
   404; it now distinguishes missing session (400) from unknown session (404).
   The downloaded main artifact predates that test-fixture correction; its rows
-  remain the published two-version observations, not a claim of a candidate
-  rerun of the corrected self-test.
+  remain the published two-version observations. PR-head `sdk-qualification`
+  run `47143137795` subsequently reran both releases with the corrected peer:
+  33 floor and 72 candidate cases passed.
 - P3: 147 passing cases, zero failures/errors/skips, across the complete
   `tests/test_mcp_probe.py` and `tests/test_cli_doctor_probe.py` on SDK `2.2.0`,
   Python `3.10.21`. The matrix records the fixed profile, 26 exercised controls
@@ -238,15 +239,18 @@ Land P1 and P2 separately. P3a can merge after R6, then P3b takes the CLI/docs s
   permitted CLI entry and denied/unknown/self/untrusted/credential refusals.
   The existing CLI file's `probe or doctor or status` selection additionally
   passes 48 cases (60 deselected), using the same isolated serial runner.
-- Panel qualifications: unsupported caller-settable SSE enforcement still uses
-  locked `httpx2` 2.12.0's own 1 MiB default. The explicitly labeled
-  `tolerated-unknown-selection` regression records the merged R6 refusal before
+- Panel qualifications: unsupported caller-settable SSE enforcement retains
+  the SDK/HTTP-library 1 MiB (1048576-byte) default: the HTTP library supplies
+  it on 2.2.0, while the SDK helper supplies it on 2.3.0 legacy SSE. The explicitly
+  labeled `tolerated-unknown-selection` regression records the merged R6 refusal before
   initialized, not modern downstream support. README doctor/probe invocation,
   fields, refusals, deadline and exit behavior match P3b (`no_doc_delta`);
   CHANGELOG's doctor/probe entry also matches (`no_doc_delta`).
-- Checker: 42 passing tests, including committed negative fixtures, duplicate
-  JSON members, malformed input and synthetic SDK receipt tampering. The
-  published matrix also passes reconciliation with the actual downloaded SDK
+- Checker: 111 passing tests, including committed negative fixtures, duplicate
+  JSON members, deeply nested input, bounded reads, strict receipt types and
+  schemas, JUnit outcome/identity validation, SDK and probe receipt tampering,
+  and value-free failure diagnostics. The published matrix also passes
+  reconciliation with the actual downloaded SDK
   artifact and private P3 JUnit. Raw logs/JUnit remain private; only metadata
   and repository selectors are published.
 - EC-PROVE-1..3 are checked against the receipts above. **V4 remains pending**:

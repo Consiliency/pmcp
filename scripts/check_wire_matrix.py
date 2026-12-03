@@ -37,8 +37,8 @@ UNSUPPORTED = frozenset(
     "delivered_unenforced refused_no_discovery".split()
 )
 SSE_NOTE = (
-    "Caller-settable enforcement is unsupported; locked httpx2 2.12.0 applies "
-    "its own 1 MiB (1048576-byte) default."
+    "Caller-settable enforcement is unsupported; the SDK/HTTP-library "
+    "1 MiB (1048576-byte) default applies."
 )
 UNKNOWN_NOTE = (
     "Tolerated-unknown-selection regression: R6 now refuses the unknown "
@@ -362,9 +362,13 @@ for _failure in ("missing", "unavailable", "op-reference"):
     )
 
 
+class _MatrixError(ValueError):
+    """A checker-owned diagnostic containing only fixed, value-free text."""
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
-        raise ValueError(message)
+        raise _MatrixError(message)
 
 
 def object_fields(value, fields, label):
@@ -382,13 +386,20 @@ def unique_object(pairs):
 
 
 def reject_constant(_):
-    raise ValueError("invalid JSON constant")
+    raise _MatrixError("invalid JSON constant")
+
+
+def bounded_read(path: Path, limit: int = 8 * 1024 * 1024) -> bytes:
+    # Bound the actual read, including files that grow after a stat check.
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    require(len(raw) <= limit, "input exceeds byte limit")
+    return raw
 
 
 def read_json(path: Path):
-    require(path.stat().st_size <= 2 * 1024 * 1024, "JSON exceeds byte limit")
     return json.loads(
-        path.read_text(),
+        bounded_read(path, 2 * 1024 * 1024),
         object_pairs_hook=unique_object,
         parse_constant=reject_constant,
     )
@@ -472,7 +483,31 @@ def validate(matrix):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(bounded_read(path)).hexdigest()
+
+
+def validate_legs(legs):
+    object_fields(legs, ("floor", "candidate"), "CI legs")
+    required = required_cells()
+    for label, sdk in zip(("floor", "candidate"), SDKS):
+        leg = legs[label]
+        object_fields(leg, ("sdk", "python", "cases", "rows"), "CI leg")
+        require(
+            leg["sdk"] == sdk
+            and isinstance(leg["python"], str)
+            and re.fullmatch(r"3\.10\.[0-9]+", leg["python"]) is not None,
+            "wrong SDK or Python version",
+        )
+        selectors = {
+            expected.selector for key, expected in required.items() if key[3] == sdk
+        }
+        require(
+            type(leg["cases"]) is int
+            and leg["cases"] >= len(selectors)
+            and type(leg["rows"]) is int
+            and leg["rows"] == 21,
+            "invalid receipt counts",
+        )
 
 
 def validate_evidence(evidence):
@@ -495,20 +530,7 @@ def validate_evidence(evidence):
             "invalid CI identity",
         )
     require(ci["event_name"] == "push", "CI evidence must be from merged main")
-    object_fields(ci["legs"], ("floor", "candidate"), "CI legs")
-    for label, sdk in zip(("floor", "candidate"), SDKS):
-        leg = ci["legs"][label]
-        object_fields(leg, ("sdk", "python", "cases", "rows"), "CI leg")
-        require(
-            leg["sdk"] == sdk
-            and isinstance(leg["python"], str)
-            and re.fullmatch(r"3\.10\.[0-9]+", leg["python"]) is not None,
-            "wrong SDK or Python version",
-        )
-        require(
-            type(leg["cases"]) is int and leg["cases"] > 0 and leg["rows"] == 21,
-            "invalid receipt counts",
-        )
+    validate_legs(ci["legs"])
     files = {"summary.json"} | {
         f"{prefix}-{label}.{suffix}"
         for label in ("floor", "candidate")
@@ -554,14 +576,29 @@ def validate_evidence(evidence):
 
 
 def passed_cases(path, *, sanitized=False):
-    raw = path.read_bytes()
-    require(len(raw) <= 8 * 1024 * 1024 and b"<!" not in raw, "invalid JUnit input")
+    raw = bounded_read(path)
+    require(b"<!" not in raw, "invalid JUnit input")
     root = ET.fromstring(raw)
     require(root.tag in {"testsuites", "testsuite"}, "invalid JUnit root")
+    for element in root.iter():
+        require("}" not in element.tag, "namespaced JUnit element")
+        if element.tag in {"testsuites", "testsuite"}:
+            require(
+                all(
+                    re.fullmatch(r"0+", element.get(field, "0")) is not None
+                    for field in ("failures", "errors", "skipped")
+                ),
+                "skipped or failed JUnit suite",
+            )
     cases = list(root.iter("testcase"))
     require(bool(cases), "empty JUnit")
     names = set()
     for case in cases:
+        require(
+            bool(case.get("name", "").strip())
+            and (sanitized or bool(case.get("classname", "").strip())),
+            "missing or duplicate JUnit case",
+        )
         require(
             not any(
                 case.find(tag) is not None for tag in ("failure", "error", "skipped")
@@ -589,8 +626,14 @@ def reconcile_sdk(matrix, directory):
     for filename, sha256 in ci["files"].items():
         require(digest(directory / filename) == sha256, "receipt digest mismatch")
     summary = read_json(directory / "summary.json")
+    object_fields(summary, ("schema_version", "run", "legs"), "summary")
+    object_fields(
+        summary["run"], ("run_id", "run_attempt", "sha", "event_name"), "summary run"
+    )
+    validate_legs(summary["legs"])
     require(
-        summary["schema_version"] == 1
+        type(summary["schema_version"]) is int
+        and summary["schema_version"] == 1
         and summary["run"]
         == {key: ci[key] for key in ("run_id", "run_attempt", "sha", "event_name")}
         and summary["legs"] == ci["legs"],
@@ -598,13 +641,24 @@ def reconcile_sdk(matrix, directory):
     )
     for label, sdk in zip(("floor", "candidate"), SDKS):
         receipt = read_json(directory / f"rows-{label}.json")
+        object_fields(
+            receipt, ("schema_version", "sdk", "python", "rows"), "rows receipt"
+        )
+        require(
+            type(receipt["schema_version"]) is int and receipt["schema_version"] == 1,
+            "unsupported receipt schema version",
+        )
         require(
             receipt["sdk"] == sdk and receipt["python"] == ci["legs"][label]["python"],
             "receipt version mismatch",
         )
-        pins = (directory / f"resolution-{label}.txt").read_text().splitlines()
+        pins = (
+            bounded_read(directory / f"resolution-{label}.txt", 2 * 1024 * 1024)
+            .decode("utf-8")
+            .splitlines()
+        )
         require(
-            f"mcp=={sdk}" in pins
+            [pin for pin in pins if pin.startswith("mcp==")] == [f"mcp=={sdk}"]
             and f"mcp-types=={sdk}" in pins
             and "httpx2==2.12.0" in pins,
             "receipt resolution mismatch",
@@ -619,6 +673,13 @@ def reconcile_sdk(matrix, directory):
         def order(row):
             return tuple(row[field] for field in KEY)
 
+        require(isinstance(receipt["rows"], list), "invalid receipt rows")
+        for row in receipt["rows"]:
+            object_fields(row, WIRE_FIELDS, "receipt row")
+            require(
+                all(isinstance(value, str) for value in row.values()),
+                "invalid receipt row value",
+            )
         require(
             sorted(rows, key=order) == sorted(receipt["rows"], key=order),
             "wire observations differ from receipt",
@@ -660,22 +721,25 @@ def main(argv=None):
             reconcile_sdk(matrix, args.sdk_receipt)
         if args.probe_junit:
             reconcile_probe(matrix, args.probe_junit)
-    except (ValueError, TypeError, KeyError, OSError, ET.ParseError):
+    except _MatrixError as error:
+        print("wire matrix invalid: " + str(error), file=sys.stderr)
+        return 1
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        OSError,
+        ET.ParseError,
+        RecursionError,
+        MemoryError,
+    ):
         # Do not echo input paths, values, exception messages or peer material.
-        print("wire matrix invalid: " + _failure_reason(), file=sys.stderr)
+        print("wire matrix invalid: malformed or unavailable input", file=sys.stderr)
         return 1
     print(
         f"wire matrix valid: {len(matrix['cells'])} cells; {len(matrix['probe']['controls'])} probe controls"
     )
     return 0
-
-
-def _failure_reason():
-    error = sys.exception() if sys.version_info >= (3, 11) else sys.exc_info()[1]
-    # Only our own fixed ValueErrors are safe; JSON parse errors include input.
-    if type(error) is ValueError:
-        return str(error)
-    return "malformed or unavailable input"
 
 
 if __name__ == "__main__":
