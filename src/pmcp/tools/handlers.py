@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 from dataclasses import dataclass
 import logging
@@ -280,6 +281,17 @@ logger = logging.getLogger(__name__)
 #: definition change (no consumer detail is echoed).
 MODERN_CHANGE_NOT_APPLIED = (
     "Modern downstream peer configuration change was not applied"
+)
+#: Fixed refusal of a gateway.refresh entered from inside a modern-peer
+#: configuration delivery (it would wait on the delivery running it).
+MODERN_REFRESH_REENTRANT = (
+    "Refresh refused: it was requested while a modern downstream peer "
+    "configuration change was being delivered"
+)
+#: Set while ``on_modern_config_changed`` runs; any refresh entered from that
+#: context (directly or through a task it awaits) is refused.
+_IN_MODERN_DELIVERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "pmcp_in_modern_delivery", default=False
 )
 
 
@@ -2340,6 +2352,24 @@ class GatewayTools:
         """gateway.refresh - Reload backend configs and reconnect."""
         audit_started_at = time.monotonic()
         parsed = RefreshInput.model_validate(input_data)
+        if _IN_MODERN_DELIVERY.get():
+            # Never wait on the delivery lock this context already holds.
+            revision_id, _ = self._client_manager.get_registry_meta()
+            self._audit(
+                method="gateway.refresh",
+                action="refresh",
+                outcome="refused",
+                started_at=audit_started_at,
+                error=MODERN_REFRESH_REENTRANT,
+            )
+            return RefreshOutput(
+                ok=False,
+                servers_seen=0,
+                servers_online=0,
+                tools_indexed=0,
+                revision_id=revision_id,
+                errors=[MODERN_REFRESH_REENTRANT],
+            )
 
         logger.info(f"Refresh requested: {parsed.reason or 'manual refresh'}")
         pending_seen = 0
@@ -2738,11 +2768,14 @@ class GatewayTools:
                 return []
             consumer = getattr(self._client_manager, "on_modern_config_changed", None)
             if consumer is not None:
+                token = _IN_MODERN_DELIVERY.set(True)
                 try:
                     await consumer(previous, current)
                 except Exception:
                     logger.warning(MODERN_CHANGE_NOT_APPLIED)
                     return [MODERN_CHANGE_NOT_APPLIED]
+                finally:
+                    _IN_MODERN_DELIVERY.reset(token)
             self._modern_config = current
             return []
 

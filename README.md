@@ -1919,6 +1919,9 @@ the `-c`/`PMCP_CONFIG` file.
   one of them is invalid or its entry is dropped, shadowed or filtered out.
   An invalid block refuses only the opt-in, and a valid server entry still
   loads as a legacy peer.
+- Fail closed: while any operator config file exists but cannot be read, is
+  not valid JSON, repeats an object key at any depth, or fails validation, no
+  modern peer is enabled.
 - A project `.mcp.json` cannot opt in. A project entry with the same name
   shadows your entry and removes the opt-in. Manifests, peers and gateway
   tool arguments cannot opt in either.

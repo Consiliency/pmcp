@@ -564,28 +564,40 @@ def _parse_config_or_warn(path: Path) -> McpConfigFile | None:
 
 
 def _parse_operator_config_or_warn(
-    path: Path, modern_claims: set[tuple[str, str]]
+    path: Path, modern_claims: set[tuple[str, str | None]]
 ) -> McpConfigFile | None:
     """``_parse_config_or_warn`` for an operator source, which also adds
     ``(file, entry name)`` to ``modern_claims`` for every raw entry carrying a
     ``modern`` key -- read from the same bytes, before coercion or validation
-    can drop the entry or the whole file."""
+    can drop the entry or the whole file.
+
+    The file is read once. A file that exists but cannot be read, is not
+    strict JSON, holds a duplicate object key or fails validation adds
+    ``(file, None)``: a malformed claim, so an unreadable or ambiguous
+    operator file can never leave another opt-in enabled.
+    """
     if not path.exists():
         return None
-    try:
-        content = path.read_bytes()
-    except Exception:
-        return _parse_config_or_warn(path)
-    from pmcp.config.modern import raw_modern_claim_names
-
-    data, _error = _config_object_from_bytes(content)
     try:
         key = str(path.resolve())
     except (OSError, RuntimeError):
         key = str(path)
-    modern_claims.update((key, name) for name in raw_modern_claim_names(data))
+    try:
+        content = path.read_bytes()
+    except Exception:
+        modern_claims.add((key, None))
+        logger.warning(f"Ignoring unreadable config {path}; its servers are disabled")
+        return None
+    from pmcp.config.modern import operator_claim_names
+
+    names = operator_claim_names(content)
+    if names is None:
+        modern_claims.add((key, None))
+    else:
+        modern_claims.update((key, name) for name in names)
     config = parse_config_bytes(content, path)
     if config is None:
+        modern_claims.add((key, None))
         _raw, error = _config_object_from_bytes(content)
         logger.warning(
             f"Ignoring malformed config {path} "
@@ -1413,7 +1425,7 @@ def load_configs(
     # before entry coercion, project shadowing, reserved-name pruning or
     # self-reference filtering can drop an entry: those remove an opt-in, and
     # must never leave a second claim uncounted. One file read once per path.
-    modern_claims: set[tuple[str, str]] = set()
+    modern_claims: set[tuple[str, str | None]] = set()
     for user_path in user_paths:
         user_config = _parse_operator_config_or_warn(user_path, modern_claims)
         if user_config and user_config.op_path and operator_op_path is None:
@@ -1467,17 +1479,20 @@ def load_configs(
                         configs.append(resolved)
                         seen_servers.add(name)
 
-    if len(modern_claims) > 1:
-        # More than one opt-in claim refuses every one of them, atomically.
-        from pmcp.config.modern import SECOND_PEER
+    malformed_source = any(name is None for _key, name in modern_claims)
+    if len(modern_claims) > 1 or malformed_source:
+        # More than one opt-in claim refuses every one of them, atomically. A
+        # malformed operator file refuses them on its own: it may hide one.
+        from pmcp.config.modern import MALFORMED, SECOND_PEER
 
+        reason = SECOND_PEER if len(modern_claims) > 1 else MALFORMED
         for claimed in configs:
             if claimed.source in ("user", "custom") and (
                 claimed.modern_definition is not None
                 or claimed.modern_refusal is not None
             ):
                 claimed.modern_definition = None
-                claimed.modern_refusal = SECOND_PEER
+                claimed.modern_refusal = reason
 
     # While the operator's S0 Skills switch is on, a definition whose name
     # case-folds to a reserved first-party ID is refused at load, before any
@@ -1537,12 +1552,18 @@ def load_modern_peer_config(
     see ``pmcp.config.modern``. Writes nothing.
     """
     from pmcp.config.modern import effective_modern_peer
+    from pmcp.identity import filter_self_references
 
+    # The same self-reference-filtered set gateway.refresh and
+    # `pmcp config status` judge.
     return effective_modern_peer(
-        load_configs(
-            project_root=project_root,
-            user_config_paths=user_config_paths,
-            custom_config_path=custom_config_path,
+        filter_self_references(
+            load_configs(
+                project_root=project_root,
+                user_config_paths=user_config_paths,
+                custom_config_path=custom_config_path,
+            ),
+            suppress_warnings=True,
         )
     )
 

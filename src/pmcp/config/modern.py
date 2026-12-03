@@ -56,6 +56,7 @@ __all__ = [
     "effective_modern_peer",
     "modern_claim_refusals",
     "parse_modern_definition",
+    "operator_claim_names",
     "raw_modern_claim_names",
 ]
 
@@ -165,7 +166,10 @@ def _split_url(value: str) -> tuple[str, str, int | None, str] | None:
             return None
     port: int | None = None
     if port_text is not None:
-        if not port_text.isdigit() or port_text != str(int(port_text)):
+        # Length first: int() of an oversize decimal string raises.
+        if not 1 <= len(port_text) <= 5 or not port_text.isdigit():
+            return None
+        if port_text != str(int(port_text)):
             return None
         port = int(port_text)
         if not 1 <= port <= 65535:
@@ -286,6 +290,32 @@ def parse_modern_definition(
         server_name=name,
         endpoint=endpoint,
     )
+
+
+def operator_claim_names(content: bytes) -> list[str] | None:
+    """Names of the entries carrying a ``modern`` key in one operator config
+    file's bytes, or ``None`` when the file is malformed for claim purposes:
+    not strict JSON, a duplicate object key at any depth (a later duplicate
+    could hide or replace an opt-in), a non-object root or a non-object
+    ``mcpServers``. A malformed operator file counts as a claim, so it fails
+    closed. No parser message is kept."""
+    duplicate = False
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicate
+        if len({key for key, _ in items}) != len(items):
+            duplicate = True
+        return dict(items)
+
+    try:
+        data = json.loads(content, object_pairs_hook=pairs)
+    except Exception:
+        return None
+    if duplicate or not isinstance(data, dict):
+        return None
+    if "mcpServers" in data and not isinstance(data["mcpServers"], dict):
+        return None
+    return raw_modern_claim_names(data)
 
 
 def raw_modern_claim_names(data: object) -> list[str]:

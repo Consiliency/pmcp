@@ -145,6 +145,10 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     # The packaged manifest: strict JSON (no duplicate keys, no NaN); a
     # failure is the fixed `unsafe_metadata` catalog refusal, never echoed.
     "skills/upstream.py::_strict_json": ("json", "loads"),
+    # The modern-peer claim scan (v14 MODERN M2) needs an object_pairs_hook
+    # to see duplicate keys at any depth, which `load_json` does not take.
+    # Any failure is only "malformed claim"; no parser message is kept.
+    "config/modern.py::operator_claim_names": ("json", "loads"),
 }
 
 _DOTENV = frozenset({"dotenv_values", "load_dotenv"})

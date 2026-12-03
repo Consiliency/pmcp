@@ -29,7 +29,11 @@ from pmcp.client.manager import ClientManager, ManagedClient
 from pmcp.config.loader import load_configs, load_modern_peer_config
 from pmcp.config.modern import MODERN_BASE_REVISION, ModernPeerConfig
 from pmcp.policy.policy import PolicyManager
-from pmcp.tools.handlers import MODERN_CHANGE_NOT_APPLIED, GatewayTools
+from pmcp.tools.handlers import (
+    MODERN_CHANGE_NOT_APPLIED,
+    MODERN_REFRESH_REENTRANT,
+    GatewayTools,
+)
 from pmcp.types import (
     RemoteMcpServerConfig,
     ResolvedServerConfig,
@@ -77,11 +81,17 @@ class _Recorder:
         self.gate: asyncio.Event | None = None
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
+        # When set, the next delivery awaits it once (re-entry probes).
+        self.nested: Any = None
+        self.nested_result: Any = None
 
     async def __call__(
         self, previous: ModernPeerConfig | None, current: ModernPeerConfig | None
     ) -> None:
         self.calls.append((previous, current))
+        if self.nested is not None:
+            nested, self.nested = self.nested, None
+            self.nested_result = await asyncio.wait_for(nested(), 5)
         if self.gate is not None:
             self.gate = None
             self.entered.set()
@@ -584,6 +594,10 @@ async def _bad_origin(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -
         _peer(url="https://[2001:DB8::1]/mcp", origin="https://[2001:DB8::1]"),
         _peer(url="http://[::ffff:127.0.0.1]/mcp", origin="http://[::ffff:127.0.0.1]"),
         _peer(url="http://[::1%25lo]/mcp", origin="http://[::1%25lo]"),
+        # An oversize port is a refusal, never a parser exception.
+        _peer(url=f"https://peer.invalid:{'9' * 5000}/mcp"),
+        _peer(origin=f"{ORIGIN}:{'9' * 5000}"),
+        _peer(url="https://peer.invalid:000443/mcp"),
     ]
     for entry in refused:
         env.write({"peer": entry})
@@ -817,6 +831,112 @@ async def _refresh_race(
     assert await env.assert_enabled(None) == enabled
 
 
+async def _malformed_source(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    """An operator file that cannot be read or parsed, or holds a duplicate
+    object key at any depth, is a malformed claim: fail closed."""
+    other = _peer(url="https://other.invalid/mcp", origin="https://other.invalid")
+    second_files: list[bytes] = [
+        # A duplicate server key: modern B, then a legacy entry under "b".
+        b'{"mcpServers": {"b": %s, "b": %s}}'
+        % (json.dumps(other).encode(), json.dumps(LEGACY).encode()),
+        # A duplicate root key: the claim, then an empty server map.
+        b'{"mcpServers": {"b": %s}, "mcpServers": {}}' % json.dumps(other).encode(),
+        # A duplicate key deep inside an entry.
+        b'{"mcpServers": {"b": {"type": "http", "url": "https://legacy.invalid/mcp",'
+        b' "headers": {"X": "1", "X": "2"}}}}',
+        # Truncated JSON, a non-object root, and a file that fails validation.
+        b'{"mcpServers": {"b": ',
+        b"[]",
+        b'{"mcpServers": {"b": {"type": "http", "url": "https://x.invalid/mcp",'
+        b' "headers": 5}}}',
+    ]
+    env.write({"peer": _peer()})
+    first = await env.assert_enabled(None)
+    user_file = env.user_file()
+    for content in second_files:
+        user_file.write_bytes(content)
+        output = await env.refresh()
+        assert output.ok
+        assert env.recorder.calls[-1] == (first, None)
+        await env.assert_refused(capsys, "second_peer")
+        user_file.unlink()
+        assert await env.assert_enabled(None) == first
+    # An unreadable file (here a directory) is a malformed claim too.
+    user_file.mkdir()
+    output = await env.refresh()
+    assert output.ok and env.recorder.calls[-1] == (first, None)
+    assert env.loaded() is None
+    user_file.rmdir()
+    assert await env.assert_enabled(None) == first
+    # The peer's own file turning malformed withdraws it: the previous value
+    # is not kept.
+    oversize_port = _peer(url=f"https://peer.invalid:{'9' * 5000}/mcp")
+    for content, reason in (
+        # Truncated: nothing of the file loads.
+        (b'{"mcpServers": {"peer": %s' % json.dumps(_peer()).encode(), None),
+        # A duplicate key elsewhere in the peer's own file.
+        (
+            b'{"mcpServers": {"peer": %s, "x": 1, "x": 2}}'
+            % json.dumps(_peer()).encode(),
+            "malformed_definition",
+        ),
+        (json.dumps({"mcpServers": {"peer": oversize_port}}).encode(), "bad_origin"),
+    ):
+        env.operator.write_bytes(content)
+        output = await env.refresh()
+        assert output.ok
+        assert env.recorder.calls[-1] == (first, None)
+        assert env.gateway._modern_config is None and env.loaded() is None
+        status = await env.cli_status(capsys)
+        assert "modern_peer" not in status
+        assert status.get("modern_peer_refused", [None]) == [reason]
+        env.write({"peer": _peer()})
+        assert await env.assert_enabled(None) == first
+
+
+async def _reentrant_refresh(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    """A refresh entered from inside the consumer is refused at once, with a
+    fixed error; it never waits on the delivery that is running it."""
+    env.write({"peer": _peer()})
+
+    async def nested() -> Any:
+        env.write({})
+        return await env.gateway.refresh({})
+
+    env.recorder.nested = nested
+    output = await env.refresh()
+    assert output.ok
+    enabled = env.recorder.calls[-1][1]
+    assert isinstance(enabled, ModernPeerConfig)
+    nested_output = env.recorder.nested_result
+    assert not nested_output.ok
+    assert nested_output.errors == [MODERN_REFRESH_REENTRANT]
+    assert env.recorder.calls == [(None, enabled)]
+    assert env.gateway._modern_config == enabled
+    # Positive control: the same removal through an ordinary refresh.
+    output = await env.refresh()
+    assert output.ok and env.recorder.calls[-1] == (enabled, None)
+    assert "modern_peer" not in (await env.cli_status(capsys))
+
+
+async def _self_reference(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    """The loader result judges the same self-reference-filtered set as
+    gateway.refresh and config status."""
+    env.write({"mcp-gateway": _peer()})
+    output = await env.refresh()
+    assert output.ok and env.recorder.calls == []
+    assert env.loaded() is None
+    assert "modern_peer" not in (await env.cli_status(capsys))
+    env.write({"peer": _peer()})
+    await env.assert_enabled(None)
+
+
 _CASES = {
     "one_peer": _one_peer,
     "second_peer": _second_peer,
@@ -833,6 +953,10 @@ _CASES = {
     "malformed_second_claim": _malformed_second_claim,
     "pruned_second_claim": _pruned_second_claim,
     "refresh_race": _refresh_race,
+    # r2 panel additions.
+    "malformed_source": _malformed_source,
+    "reentrant_refresh": _reentrant_refresh,
+    "self_reference": _self_reference,
 }
 
 
