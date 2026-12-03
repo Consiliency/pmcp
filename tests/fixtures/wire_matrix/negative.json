@@ -1,0 +1,303 @@
+[
+  {
+    "name": "missing-cell",
+    "operation": "remove",
+    "path": [
+      "cells",
+      0
+    ],
+    "value": null,
+    "error": "missing required cells"
+  },
+  {
+    "name": "duplicate-cell",
+    "operation": "append",
+    "path": [
+      "cells"
+    ],
+    "value": null,
+    "error": "duplicate cell"
+  },
+  {
+    "name": "missing-key",
+    "operation": "remove",
+    "path": [
+      "cells",
+      0,
+      "sdk"
+    ],
+    "value": null,
+    "error": "invalid cell fields"
+  },
+  {
+    "name": "empty-selector",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "selector"
+    ],
+    "value": "",
+    "error": "empty selector"
+  },
+  {
+    "name": "whitespace-selector",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "selector"
+    ],
+    "value": "  ",
+    "error": "empty selector"
+  },
+  {
+    "name": "skipped-cell",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "test_result"
+    ],
+    "value": "skipped",
+    "error": "skipped or unproven case"
+  },
+  {
+    "name": "xfail-cell",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "test_result"
+    ],
+    "value": "xfail",
+    "error": "skipped or unproven case"
+  },
+  {
+    "name": "unrecognized-observation",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "observation"
+    ],
+    "value": "invented",
+    "error": "unrecognized observation"
+  },
+  {
+    "name": "supported-on-unsupported",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "support"
+    ],
+    "value": "supported",
+    "error": "support contradicts observation"
+  },
+  {
+    "name": "supported-on-unknown",
+    "operation": "set",
+    "path": [
+      "cells",
+      0
+    ],
+    "value": {
+      "case": "sse-limit/keyword",
+      "observation": "unknown",
+      "peer_era": "legacy",
+      "role": "downstream",
+      "sdk": "2.2.0",
+      "selector": "tests/mcp2x/test_sdk_qualification.py::test_legacy_sse_takes_no_limit",
+      "support": "supported",
+      "transport": "sse",
+      "source": "P2",
+      "test_result": "passed",
+      "note": "Caller-settable enforcement is unsupported; the SDK/HTTP-library 1 MiB (1048576-byte) default applies."
+    },
+    "error": "support contradicts observation"
+  },
+  {
+    "name": "wrong-existing-selector",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "selector"
+    ],
+    "value": "tests/mcp2x/test_wire_baseline.py::test_gateway_legacy_idle_expiry_and_fresh_read",
+    "error": "incorrect proving selector"
+  },
+  {
+    "name": "missing-probe-control",
+    "operation": "remove",
+    "path": [
+      "probe",
+      "controls",
+      0
+    ],
+    "value": null,
+    "error": "missing probe controls"
+  },
+  {
+    "name": "duplicate-probe-control",
+    "operation": "append",
+    "path": [
+      "probe",
+      "controls"
+    ],
+    "value": null,
+    "error": "duplicate probe control"
+  },
+  {
+    "name": "skipped-probe",
+    "operation": "set",
+    "path": [
+      "probe",
+      "controls",
+      0,
+      "test_result"
+    ],
+    "value": "skipped",
+    "error": "skipped or unproven case"
+  },
+  {
+    "name": "empty-probe-selector",
+    "operation": "set",
+    "path": [
+      "probe",
+      "controls",
+      0,
+      "selector"
+    ],
+    "value": "",
+    "error": "empty selector"
+  },
+  {
+    "name": "invented-probe-observation",
+    "operation": "set",
+    "path": [
+      "probe",
+      "controls",
+      0,
+      "observation"
+    ],
+    "value": "invented",
+    "error": "incorrect probe observation"
+  },
+  {
+    "name": "unbounded-claim",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "note"
+    ],
+    "value": "unbounded",
+    "error": "incorrect qualification note"
+  },
+  {
+    "name": "extra-payload",
+    "operation": "set",
+    "path": [
+      "payload"
+    ],
+    "value": "private-material",
+    "error": "invalid matrix fields"
+  },
+  {
+    "name": "wrong-sdk",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "sdk"
+    ],
+    "value": "2.4.0",
+    "error": "unexpected cell"
+  },
+  {
+    "name": "boolean-schema",
+    "operation": "set",
+    "path": [
+      "schema_version"
+    ],
+    "value": true,
+    "error": "unsupported schema version"
+  },
+  {
+    "name": "malformed-cells",
+    "operation": "set",
+    "path": [
+      "cells"
+    ],
+    "value": {},
+    "error": "invalid cells"
+  },
+  {
+    "name": "malformed-cell",
+    "operation": "set",
+    "path": [
+      "cells",
+      0
+    ],
+    "value": null,
+    "error": "invalid cell fields"
+  },
+  {
+    "name": "malformed-cell-value",
+    "operation": "set",
+    "path": [
+      "cells",
+      0,
+      "support"
+    ],
+    "value": [],
+    "error": "invalid cell value"
+  },
+  {
+    "name": "incomplete-profile",
+    "operation": "remove",
+    "path": [
+      "probe",
+      "profile",
+      "reason_order"
+    ],
+    "value": null,
+    "error": "invalid probe profile"
+  },
+  {
+    "name": "wrong-probe-sdk",
+    "operation": "set",
+    "path": [
+      "probe",
+      "sdk"
+    ],
+    "value": "2.3.0",
+    "error": "unqualified probe SDK"
+  },
+  {
+    "name": "skipped-probe-receipt",
+    "operation": "set",
+    "path": [
+      "evidence",
+      "probe",
+      "skipped"
+    ],
+    "value": 1,
+    "error": "unproven probe receipt"
+  },
+  {
+    "name": "wrong-python",
+    "operation": "set",
+    "path": [
+      "evidence",
+      "sdk_qualification",
+      "legs",
+      "floor",
+      "python"
+    ],
+    "value": "3.12.0",
+    "error": "wrong SDK or Python version"
+  }
+]
