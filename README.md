@@ -2209,7 +2209,7 @@ Other environment variables:
 | `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
-| `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS` | [Downstream call tunables](#downstream-call-tunables). |
+| `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
 | `PMCP_REGISTRY_ALLOW_PRIVATE`, `PMCP_REGISTRY_PRIVATE_ENDPOINT` | [Private registry](#private-registry-debugging-opt-in). |
 | `PMCP_FEEDBACK_TOKEN`, `PMCP_FEEDBACK_REPO` | [Feedback Telemetry](#feedback-telemetry). |
 | `PMCP_LEGACY_MANIFEST_AUTOSTART` | Legacy manifest `auto_start` entries (see [Adding Custom Servers](#adding-custom-servers)). |
@@ -2268,6 +2268,10 @@ export PMCP_STDIO_READ_LIMIT=$((20 * 1024 * 1024))
 # On the HTTP transport it also sets the absolute cap for every other request
 # that has started (see below).
 export PMCP_REQUEST_CEILING_MS=600000
+
+# Largest single SSE event accepted from a remote (HTTP) downstream server,
+# in bytes (default 1048576). See "Remote SSE event limit" below.
+export PMCP_MAX_SSE_EVENT_SIZE_BYTES=$((4 * 1024 * 1024))
 ```
 
 The per-call inactivity timeout is `gateway.invoke`'s `options.timeout_ms`
@@ -2319,6 +2323,50 @@ is never lower than `--request-timeout`.
 One request reaching its cap does not disturb another: a lazy server start
 that several requests are waiting for keeps running for the others, and
 finishes even if every request waiting for it has ended.
+
+**Remote SSE event limit.** `PMCP_MAX_SSE_EVENT_SIZE_BYTES` defaults to 1048576
+bytes. Enforcement is caller-configurable only when the SDK streamable HTTP
+signature supports it; legacy HTTP+SSE and SDK 2.2 report unsupported
+enforcement. Oversized events fail, including blobs; increase this finite
+setting for larger valid events. Failed operations are not replayed.
+
+In more detail:
+
+- The value is a positive decimal integer of bytes. There is no unlimited
+  setting: an empty value, `0`, a negative number, `none`, `unlimited` or
+  anything else that is not plain digits makes every remote server fail to
+  connect, with a message that names the setting and never shows the value.
+  Unset it to use the default. It is read from the gateway's own environment
+  once for each connection to a remote server; a project file cannot set it.
+  A connect that an unusable value stops is not retried.
+- Each connection to a remote server logs one line, for example
+  `SSE event limit: transport=streamable-http mcp_sdk=2.3.0 limit_bytes=1048576 enforcement=supported`.
+  `supported` means the installed MCP SDK's streamable HTTP client accepts the
+  limit (`max_sse_event_size`, SDK 2.3.0 and later) and pmcp passed it.
+  `unsupported` means pmcp could not pass it: the streamable HTTP client of SDK
+  2.2, and the legacy HTTP+SSE client of every SDK version. `unsupported`
+  makes no claim either way; the SDK or httpx2 may apply its own limit. An
+  event over that limit then ends as an ordinary downstream error or
+  disconnect, as before, and raising `PMCP_MAX_SSE_EVENT_SIZE_BYTES` does not
+  change it.
+- The bytes counted are those of one event's lines (field names included), so
+  the limit applies to one whole response, for example one tool result with
+  its base64 image.
+- Where enforcement is supported, an event over the limit fails every request
+  that is waiting on that server with an error naming the limit and the
+  setting. The result is never returned shortened. The connection is closed
+  and no automatic reconnect is scheduled; the next request for the server
+  opens a new connection, whatever the server's config source. The failed
+  requests are not sent again: the server may already have carried them out.
+  An oversized event during connect fails the connect, and that connect is
+  not retried.
+- pmcp recognises an overflow by the error the SDK reports it with, as the
+  answer to a request that is waiting. A server, or a proxy in front of it,
+  that answers a waiting request with exactly that error is treated the same
+  way; the effect is limited to that server's own connection.
+- The SDK reads a server's notification stream (the standalone `GET` stream)
+  itself and retries it itself; an oversized event there is not reported to
+  pmcp.
 
 
 ## Deprecations

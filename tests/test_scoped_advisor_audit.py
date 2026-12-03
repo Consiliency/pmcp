@@ -1524,6 +1524,9 @@ _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
     "TimestampParseError": ("timestamp", "stub handler failed"),
     # The SDK's JSON-RPC error (Consiliency/pmcp#491): (code, message).
     "MCPError": (REQUEST_TIMEOUT, "stub handler failed"),
+    # `pmcp.client.sse_limits` (roadmap v14, C2): no argument; (limit_bytes).
+    "SseLimitSettingError": (),
+    "SseEventLimitExceeded": (1048576,),
 }
 
 
