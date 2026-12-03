@@ -29,16 +29,16 @@ Refresh these pointers and shared-file ownership after R1 merges before implemen
 
 ## Interface Freeze Gates
 
-- [ ] IF-0-REPAIR-1 — R2 freezes `PMCP_MAX_SSE_EVENT_SIZE_BYTES=1048576`, signature-gated `max_sse_event_size`, typed overflow and connection recovery without replay; unsupported transport enforcement is explicit.
-- [ ] IF-0-REPAIR-2 — R6 freezes actual package identity, the four supported legacy versions, structured retry selection and `require_complete_result` at the three manager result boundaries before audit/success conversion, plus Files-key removal on legacy task payloads without status reclassification, including typed upload/state refusal and removal of the entire Files metadata key from otherwise complete results.
-- [ ] IF-0-REPAIR-3 — R3 freezes `PMCP_PRINCIPAL_CLAIM=sub`, validated issuer + claim-name + original-value identity, SDK `AuthenticatedUser`, value-free failures and every-request authorization.
-- [ ] IF-0-REPAIR-4 — R7 freezes required-key-only downstream checking and zero network resolution of schemas, preserving gateway-owned argument validation.
+- [x] IF-0-REPAIR-1 — R2 freezes `PMCP_MAX_SSE_EVENT_SIZE_BYTES=1048576`, signature-gated `max_sse_event_size`, typed overflow and connection recovery without replay; unsupported transport enforcement is explicit. (frozen by #519; enforced by V2 R2, incl. `test_legacy_sse_reports_unsupported`)
+- [x] IF-0-REPAIR-2 — R6 freezes actual package identity, the four supported legacy versions, structured retry selection and `require_complete_result` at the three manager result boundaries before audit/success conversion, plus Files-key removal on legacy task payloads without status reclassification, including typed upload/state refusal and removal of the entire Files metadata key from otherwise complete results. (frozen by #525; enforced by V6 R6 three-boundary guard tests)
+- [x] IF-0-REPAIR-3 — R3 freezes `PMCP_PRINCIPAL_CLAIM=sub`, validated issuer + claim-name + original-value identity, SDK `AuthenticatedUser`, value-free failures and every-request authorization. (frozen by #526; enforced by V3 R3)
+- [x] IF-0-REPAIR-4 — R7 freezes required-key-only downstream checking and zero network resolution of schemas, preserving gateway-owned argument validation. (frozen by #517; enforced by V7 R7)
 
 Plan-local checks (not roadmap-produced gates; IF-0-VC-2 is the planner verification convention):
 
-- [ ] IF-0-REPAIR-5 — **plan-local**: R8 freezes origin-qualified routing including authorized unlisted resources, size/MIME/security metadata fidelity, the finite constants and bounded scan API below, before any whole-result secret scan.
-- [ ] IF-0-REPAIR-6 — **plan-local**: R5 freezes default-compatible discovery, operator-only strict/trust sourcing and persisted inference provenance without persisted authority.
-- [ ] IF-0-VC-2 — **plan-local**: Every verification entry expands to the isolated, prepared-interpreter runner below; collection count is nonzero, oracles reach production constructors, and durable receipts contain selectors, exit status and assertion outcomes. No test execution is part of this planning run.
+- [x] IF-0-REPAIR-5 — **plan-local**: R8 freezes origin-qualified routing including authorized unlisted resources, size/MIME/security metadata fidelity, the finite constants and bounded scan API below, before any whole-result secret scan. (frozen by #520; enforced by V8 R8 and R8-heavy)
+- [x] IF-0-REPAIR-6 — **plan-local**: R5 freezes default-compatible discovery, operator-only strict/trust sourcing and persisted inference provenance without persisted authority. (frozen by #523; enforced by V5 R5)
+- [x] IF-0-VC-2 — **plan-local**: Every verification entry expands to the isolated, prepared-interpreter runner below; collection count is nonzero, oracles reach production constructors, and durable receipts contain selectors, exit status and assertion outcomes. No test execution is part of this planning run. (every V1–V9 entry ran through the isolated runner with nonzero collection; see evidence above)
 
 ## Lane Index & Dependencies
 
@@ -316,7 +316,7 @@ The EC text remains solely in the roadmap. Each command uses the isolated runner
 
 Metadata only. The eight criteria above were ticked from one booked run of this plan's Verification commands on the designated test host. The receipts are held outside the repository; nothing below is a raw log, payload or credential.
 
-- Booking: `AIS-BKG-20261203-PMCP-REPAIR-SL1`.
+- Booking: held for the run; its identifier is in the private receipt.
 - Source: commit `b86f24d692e56490c77a9601304062574a50d40a`, tree `e6edcca2e308a3359921fb640326b5fd3a7c1acb`. This is the merge of R8, the last of the eight packets (R1 #515, R2 #519, R3 #526, R4 #527, R5 #523, R6 #525, R7 #517, R8 #520).
 - Environment: Python 3.10.22, mcp 2.2.0, pytest 9.1.1, anyio 4.14.2, httpx2 2.12.0. Each command ran through `repair_test` (cleared environment, isolated home), serially (`-n 0`), under an enforced 4 GiB memory cap with no swap; peak memory was 656 MiB.
 - V1–V8 and V9 each exited 0: nine exit-status files, each recording `0`. R8-heavy ran separately on the same tree and also exited 0.
@@ -351,7 +351,7 @@ Plan text that differs from the merged tree, recorded here instead of being rewr
   | `test_guard_errors_redact_raw_data` | `test_three_method_result_guard_before_success`, `test_standalone_manager_enforces_guard_without_observer` |
 
   The other ten V6 names exist under the names this plan gives.
-- **V2 and the SDK version.** The lock holds mcp 2.2.0, so V2 on the prepared interpreter exercises the byte limit through the SDK-2.3-shaped test double. The real SDK 2.3 transport is exercised by the hosted SDK qualification workflow, which also passed on this commit.
+- **V2 and the SDK version.** The lock holds mcp 2.2.0, so V2 on the prepared interpreter exercises the byte limit through the SDK-2.3-shaped test double. The real SDK 2.3 transport is exercised by the hosted SDK qualification workflow, which also passed on this commit (Actions run 47121886174).
 - **Evidence path.** `.dev-skills/` is ignored by `.gitignore`, so the receipts under the evidence paths named below are not committed; this section is their committed summary.
 
 ## Spec Closeout Plan
