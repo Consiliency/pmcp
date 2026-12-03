@@ -1254,6 +1254,6 @@
       "README.md": "no_doc_delta",
       "CHANGELOG.md": "no_doc_delta"
     },
-    "integration": "pending_v4"
+    "integration": {"status": "passed_v4", "sha": "96b126e66dbac8ae6e40060e47756201ab3e4d5d", "legs": {"V4-floor": {"sdk": "2.2.0", "python": "3.10.22", "tests": 75, "failures": 0, "errors": 0, "skipped": 0, "junit_sha256": "cf12afccb0ff383c3a090443017623d6680741ebf47038b3cf539af9e34bb1d5"}, "V4-candidate": {"sdk": "2.3.0", "python": "3.10.22", "tests": 114, "failures": 0, "errors": 0, "skipped": 0, "junit_sha256": "7c0f1ab4e8459db06fd3ab26299aa6b6eb64080d04a1c419afa43b9af0050270"}, "V4-module": {"sdk": "2.2.0", "python": "3.10.22", "tests": 92, "failures": 0, "errors": 0, "skipped": 0, "junit_sha256": "84532eb6471b10d80d10edfff79300ac7a55daa10d63c205c338b53c470124d2"}, "V4-cli": {"sdk": "2.2.0", "python": "3.10.22", "tests": 103, "failures": 0, "errors": 0, "skipped": 0, "junit_sha256": "7bbdadc77c7db28ac4ba8085740c121505f24a2f856cfdd42307cff24b2be382"}}}
   }
 }

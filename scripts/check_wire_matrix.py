@@ -572,16 +572,66 @@ def validate_evidence(evidence):
         == {"README.md": "no_doc_delta", "CHANGELOG.md": "no_doc_delta"},
         "unreconciled operator docs",
     )
-    require(evidence["integration"] == "pending_v4", "V4 requires a distinct receipt")
+    validate_integration(evidence["integration"])
+
+
+def validate_integration(receipt):
+    if receipt == "pending_v4":
+        return
+    object_fields(receipt, ("status", "sha", "legs"), "V4 receipt")
+    require(receipt["status"] == "passed_v4", "invalid V4 status")
+    require(
+        isinstance(receipt["sha"], str)
+        and re.fullmatch(r"[0-9a-f]{40}", receipt["sha"]) is not None,
+        "invalid V4 commit",
+    )
+    versions = {
+        "V4-floor": "2.2.0",
+        "V4-candidate": "2.3.0",
+        "V4-module": "2.2.0",
+        "V4-cli": "2.2.0",
+    }
+    object_fields(receipt["legs"], versions, "V4 legs")
+    for label, sdk in versions.items():
+        leg = receipt["legs"][label]
+        object_fields(
+            leg,
+            ("sdk", "python", "tests", "failures", "errors", "skipped", "junit_sha256"),
+            "V4 leg",
+        )
+        require(
+            leg["sdk"] == sdk
+            and isinstance(leg["python"], str)
+            and re.fullmatch(r"3\.10\.[0-9]+", leg["python"]) is not None,
+            "wrong V4 SDK or Python version",
+        )
+        require(
+            type(leg["tests"]) is int
+            and leg["tests"] > 0
+            and all(
+                type(leg[k]) is int and leg[k] == 0
+                for k in ("failures", "errors", "skipped")
+            ),
+            "unproven V4 receipt",
+        )
+        require(
+            isinstance(leg["junit_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", leg["junit_sha256"]) is not None,
+            "invalid V4 receipt digest",
+        )
 
 
 def passed_cases(path, *, sanitized=False):
-    raw = bounded_read(path)
-    require(b"<!" not in raw, "invalid JUnit input")
-    root = ET.fromstring(raw)
+    text = bounded_read(path).decode("utf-8")
+    require("<!" not in text and "\0" not in text, "invalid JUnit input")
+    root = ET.fromstring(text)
     require(root.tag in {"testsuites", "testsuite"}, "invalid JUnit root")
     for element in root.iter():
         require("}" not in element.tag, "namespaced JUnit element")
+        require(
+            element.tag not in {"failure", "error", "skipped"},
+            "skipped or failed JUnit case",
+        )
         if element.tag in {"testsuites", "testsuite"}:
             require(
                 all(
@@ -598,12 +648,6 @@ def passed_cases(path, *, sanitized=False):
             bool(case.get("name", "").strip())
             and (sanitized or bool(case.get("classname", "").strip())),
             "missing or duplicate JUnit case",
-        )
-        require(
-            not any(
-                case.find(tag) is not None for tag in ("failure", "error", "skipped")
-            ),
-            "skipped or failed JUnit case",
         )
         name = (
             case.get("name", "")
@@ -657,12 +701,28 @@ def reconcile_sdk(matrix, directory):
             .decode("utf-8")
             .splitlines()
         )
+        # Match normalized package names and lowercase, exact version pins.
+        # No aliases, comments, URLs, whitespace or requirement operators.
+        pin_pattern = (
+            r"[a-z0-9]+(?:-[a-z0-9]+)*=="
+            r"(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*"
+            r"(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+            r"(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?"
+        )
         require(
-            [pin for pin in pins if pin.startswith("mcp==")] == [f"mcp=={sdk}"]
-            and f"mcp-types=={sdk}" in pins
-            and "httpx2==2.12.0" in pins,
+            all(re.fullmatch(pin_pattern, pin) is not None for pin in pins),
             "receipt resolution mismatch",
         )
+        for package, version in (
+            ("mcp", sdk),
+            ("mcp-types", sdk),
+            ("httpx2", "2.12.0"),
+        ):
+            require(
+                [pin for pin in pins if pin.startswith(package + "==")]
+                == [f"{package}=={version}"],
+                "receipt resolution mismatch",
+            )
         cells = [cell for cell in matrix["cells"] if cell["sdk"] == sdk]
         rows = [
             {field: cell[field] for field in WIRE_FIELDS}

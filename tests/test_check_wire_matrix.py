@@ -471,3 +471,131 @@ def test_probe_junit_reconciliation(probe_receipt, tmp_path, mutation):
     result = run_checker(matrix_path, "--probe-junit", path)
     assert result.returncode == (0 if mutation is None else 1), result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("sanitized", [False, True])
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32"])
+def test_junit_rejects_non_utf8(checker, tmp_path, sanitized, encoding):
+    path = tmp_path / "junit.xml"
+    path.write_bytes(
+        (
+            '<!DOCTYPE testsuite [<!ENTITY outcome "case">]>'
+            '<testsuite><testcase classname="suite" name="&outcome;"/></testsuite>'
+        ).encode(encoding)
+    )
+    with pytest.raises(ValueError):
+        checker["passed_cases"](path, sanitized=sanitized)
+
+
+@pytest.mark.parametrize("sanitized", [False, True])
+@pytest.mark.parametrize("outcome", ["failure", "error", "skipped"])
+@pytest.mark.parametrize("placement", ["suite", "nested-case", "wrapper"])
+def test_junit_rejects_outcomes_anywhere(
+    checker, tmp_path, sanitized, outcome, placement
+):
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite")
+    case = ET.SubElement(suite, "testcase", classname="suite", name="case")
+    parent = {
+        "suite": suite,
+        "nested-case": ET.SubElement(case, "details"),
+        "wrapper": ET.SubElement(root, "details"),
+    }[placement]
+    ET.SubElement(parent, outcome)
+    path = tmp_path / "junit.xml"
+    path.write_bytes(ET.tostring(root))
+    with pytest.raises(ValueError, match="skipped or failed JUnit"):
+        checker["passed_cases"](path, sanitized=sanitized)
+
+
+@pytest.mark.parametrize("label", ["floor", "candidate"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "mcp-types==2.2.0",
+        "mcp-types==2.3.0",
+        "httpx2==2.12.0",
+        "httpx2==9.0.0",
+        "MCP==2.2.0",
+        "mcp_types==2.2.0",
+        "mcp.types==2.2.0",
+        "bad--name==1.0",
+        "other @ https://example.invalid/package.whl",
+        "other>=1.0",
+        "other==",
+        "other==1.0 # comment",
+        " other==1.0",
+        "other==1.0 ",
+        "# comment",
+        "",
+    ],
+)
+def test_resolution_rejects_noncanonical_or_duplicate_pins(
+    sdk_receipt, tmp_path, label, extra
+):
+    matrix, receipt = sdk_receipt
+    with (receipt / f"resolution-{label}.txt").open("a") as stream:
+        stream.write(extra + "\n")
+    result = run_checker(
+        _save_receipt_matrix(tmp_path, matrix, receipt), "--sdk-receipt", receipt
+    )
+    assert result.returncode == 1
+    assert "receipt resolution mismatch" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        None,
+        "pending",
+        "bare-pass",
+        "missing-leg",
+        "missing-digest",
+        "bad-digest",
+        "bad-sha",
+        "wrong-sdk",
+        "wrong-python",
+        "zero-tests",
+        "float-tests",
+        "bool-tests",
+        "failure",
+        "error",
+        "skipped",
+        "extra-field",
+    ],
+)
+def test_v4_integration_receipt(checker, mutation):
+    matrix = json.loads((FIXTURES / "complete.json").read_text())
+    receipt = matrix["evidence"]["integration"]
+    leg = receipt["legs"]["V4-candidate"]
+    if mutation == "pending":
+        matrix["evidence"]["integration"] = "pending_v4"
+    elif mutation == "bare-pass":
+        matrix["evidence"]["integration"] = "passed_v4"
+    elif mutation == "missing-leg":
+        del receipt["legs"]["V4-cli"]
+    elif mutation == "missing-digest":
+        del leg["junit_sha256"]
+    elif mutation == "bad-digest":
+        leg["junit_sha256"] = "not-a-digest"
+    elif mutation == "bad-sha":
+        receipt["sha"] = "96b126e"
+    elif mutation == "wrong-sdk":
+        leg["sdk"] = "2.2.0"
+    elif mutation == "wrong-python":
+        leg["python"] = "3.12.3"
+    elif mutation in {"zero-tests", "float-tests", "bool-tests"}:
+        leg["tests"] = {"zero-tests": 0, "float-tests": 114.0, "bool-tests": True}[
+            mutation
+        ]
+    elif mutation in {"failure", "error", "skipped"}:
+        leg[
+            {"failure": "failures", "error": "errors", "skipped": "skipped"}[mutation]
+        ] = 1
+    elif mutation == "extra-field":
+        receipt["host"] = "private-value"
+    if mutation in {None, "pending"}:
+        checker["validate"](matrix)
+    else:
+        with pytest.raises(ValueError, match="V4"):
+            checker["validate"](matrix)

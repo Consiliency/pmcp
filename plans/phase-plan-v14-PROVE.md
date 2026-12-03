@@ -246,20 +246,31 @@ Land P1 and P2 separately. P3a can merge after R6, then P3b takes the CLI/docs s
   initialized, not modern downstream support. README doctor/probe invocation,
   fields, refusals, deadline and exit behavior match P3b (`no_doc_delta`);
   CHANGELOG's doctor/probe entry also matches (`no_doc_delta`).
-- Checker: 111 passing tests, including committed negative fixtures, duplicate
+- Checker: 185 passing tests, including committed negative fixtures, duplicate
   JSON members, deeply nested input, bounded reads, strict receipt types and
   schemas, JUnit outcome/identity validation, SDK and probe receipt tampering,
   and value-free failure diagnostics. The published matrix also passes
   reconciliation with the actual downloaded SDK
   artifact and private P3 JUnit. Raw logs/JUnit remain private; only metadata
   and repository selectors are published.
-- EC-PROVE-1..3 are checked against the receipts above. **V4 remains pending**:
-  the packet receipts do not substitute for the distinct two-version V4
-  integration run (including dependency bounds, client transport, server
-  handlers and CLI regressions). No full-phase V4 pass is asserted. The matrix
-  carries `integration: pending_v4`; arrange the exact V4 command in admitted
-  CI before claiming that gate. No lock promotion or host qualification follows
-  from this publication.
+- EC-PROVE-1..3 and the distinct **V4 integration gate passed** on the
+  designated test host on 2026-12-03 at commit
+  `96b126e66dbac8ae6e40060e47756201ab3e4d5d`, using Python `3.10.22`.
+  V4-floor (SDK `2.2.0`): 75 passed; V4-candidate (SDK `2.3.0`): 114 passed;
+  V4-module (SDK `2.2.0`): 92 passed; V4-cli (SDK `2.2.0`): 103 passed
+  (60 deselected). All four reports have zero failures, errors and skips.
+  The matrix records `integration.status: passed_v4`, the tested commit,
+  per-label SDK/Python versions, counts and full JUnit SHA256 digests; the
+  checker validates this metadata. The candidate used the locked constraints
+  with only `mcp` and `mcp-types` changed to `2.3.0`.
+- The V4 commit differs from the subsequent reviewed head `2dd013a` only in
+  tests (the Python 3.12 deep-JSON diagnostic assertion). This closeout adds
+  checker validation, checker tests, receipt metadata, the SSE fixture note
+  and plan text. Runtime/package code under `src/` and dependency constraints
+  are unchanged from the V4 commit. V4 was not rerun for these changes; the
+  updated checker is tested separately and reconciles the archived SDK and
+  probe receipts. No lock promotion or host qualification follows from this
+  publication.
 
 Reconciliation commands (downloaded artifact and private JUnit supplied by the
 receipt owner; no operator configuration is needed by the standard-library
@@ -275,9 +286,9 @@ prove_narrow SL3-checker tests/test_check_wire_matrix.py
 
 ## Acceptance Criteria
 
-- [x] EC-PROVE-1 — proven by `V1 tests/mcp2x/test_wire_baseline.py`, falsified by accepting a mismatched envelope, serving an expired session or classifying a legacy-only downstream as modern. Path-entered controls send a matched request via the real gateway HTTP app and a fresh legacy read via ClientManager.
-- [x] EC-PROVE-2 — proven by `V2 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py`, falsified by a wrong imported SDK, unsupported case labeled supported, replay after overflow, or a header result attributed to a hook that was unset. Path-entered controls use the real SDK HTTP transport and gateway tool listing under each asserted version.
-- [x] EC-PROVE-3 — proven by `V3a tests/test_mcp_probe.py` and `V3b`, falsified by a dual-era claim after one observed handshake, a denied target spawned or contacted, surviving timed-out child, disrupted live call or secret in output. Path-entered controls invoke the doctor dispatch and complete an independent live request after probe cleanup.
+- [x] EC-PROVE-1 — reconfirmed by V4-floor and V4-candidate; proven by `V1 tests/mcp2x/test_wire_baseline.py`, falsified by accepting a mismatched envelope, serving an expired session or classifying a legacy-only downstream as modern. Path-entered controls send a matched request via the real gateway HTTP app and a fresh legacy read via ClientManager.
+- [x] EC-PROVE-2 — reconfirmed by V4-floor and V4-candidate; proven by `V2 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py`, falsified by a wrong imported SDK, unsupported case labeled supported, replay after overflow, or a header result attributed to a hook that was unset. Path-entered controls use the real SDK HTTP transport and gateway tool listing under each asserted version.
+- [x] EC-PROVE-3 — reconfirmed by V4-module and V4-cli; proven by `V3a tests/test_mcp_probe.py` and `V3b`, falsified by a dual-era claim after one observed handshake, a denied target spawned or contacted, surviving timed-out child, disrupted live call or secret in output. Path-entered controls invoke the doctor dispatch and complete an independent live request after probe cleanup.
 
 ## Spec Closeout Plan
 

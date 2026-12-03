@@ -113,7 +113,7 @@
       "transport": "sse",
       "source": "P2",
       "test_result": "passed",
-      "note": "Caller-settable enforcement is unsupported; locked httpx2 2.12.0 applies its own 1 MiB (1048576-byte) default."
+      "note": "Caller-settable enforcement is unsupported; the SDK/HTTP-library 1 MiB (1048576-byte) default applies."
     },
     "error": "support contradicts observation"
   },
