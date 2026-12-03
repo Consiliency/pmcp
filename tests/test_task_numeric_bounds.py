@@ -428,6 +428,7 @@ def _task_server(manager: ClientManager, reply: dict[str, Any]) -> ManagedClient
         status=ServerStatus(
             name="tasks",
             status=ServerStatusEnum.ONLINE,
+            protocol_version="2025-11-25",
             tool_count=1,
             server_capabilities={"tasks": {}},
         ),

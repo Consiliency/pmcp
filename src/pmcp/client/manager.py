@@ -49,6 +49,17 @@ from pmcp.argument_errors import (
     safe_traceback_text,
     install_log_scrubber,
 )
+import pmcp
+from pmcp.client.result_guard import (
+    FILES_META_KEY,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    GuardMethod,
+    ResultGuardObservation,
+    UnsupportedProtocolVersion,
+    UnsupportedResult,
+    require_complete_result,
+    sanitize_files_metadata,
+)
 from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.config.loader import make_tool_id
 from pmcp.credential_state import (
@@ -905,12 +916,6 @@ IDLE_POLL_SLICE_S = 1.0
 MAX_CONNECTION_RETRIES = 3
 RETRY_DELAYS = [1.0, 2.0, 4.0]  # Exponential backoff delays in seconds
 PREFERRED_PROTOCOL_VERSION = "2025-11-25"
-SUPPORTED_PROTOCOL_VERSIONS = (
-    PREFERRED_PROTOCOL_VERSION,
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-)
 DEFAULT_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 
 # Memory monitoring
@@ -1489,6 +1494,8 @@ def _parse_prompt_entries(
 
 
 def _is_protocol_version_initialize_error(exc: Exception) -> bool:
+    if isinstance(exc, DownstreamError):
+        return exc.code in (-32022, -32602)
     message = str(exc).lower()
     return (
         "protocol" in message
@@ -1694,6 +1701,7 @@ class ClientManager:
         # reads THIS, so a test can drive the idle timeout with a fake clock.
         # Wall time by default: handlers/cli render started_at as an epoch.
         self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self._result_guard_sink: Callable[[ResultGuardObservation], None] | None = None
         self._clients: dict[str, ManagedClient] = {}
         self._tools: dict[str, ToolInfo] = {}
         self._resources: dict[str, ResourceInfo] = {}
@@ -2674,7 +2682,8 @@ class ClientManager:
 
         Its secret references are resolved first, outside the lifecycle lock
         (``prepared``: already resolved by the caller, e.g. a restart that
-        resolved before its teardown).
+        resolved before its teardown). Unsupported protocol negotiation raises
+        `UnsupportedProtocolVersion`; other failures retain the error-list API.
         """
 
         async def body(
@@ -2703,6 +2712,8 @@ class ClientManager:
                 self._revision_id = _generate_revision_id()
                 self._last_refresh_ts = time.time()
                 return []
+            except UnsupportedProtocolVersion:
+                raise
             except Exception as e:
                 if config.name in self._servers:
                     self._servers[config.name].status = ServerStatusEnum.ERROR
@@ -3033,7 +3044,8 @@ class ClientManager:
         the limit during the handshake is as large on the next attempt, and
         an unusable setting stays unusable until the gateway's environment
         changes. Each attempt at the first would also repeat the server's
-        work.
+        work. Protocol refusals and structured downstream handshake errors
+        are terminal too; the version fallback is owned by `_send_initialize`.
         """
         last_error: Exception | None = None
 
@@ -3047,6 +3059,8 @@ class ClientManager:
             except _ManagerAbandoned:
                 raise  # Not a failure to retry: the gateway is shutting down.
             except CredentialUnavailableError:
+                raise
+            except (UnsupportedProtocolVersion, DownstreamError):
                 raise
             except (SseEventLimitExceeded, SseLimitSettingError):
                 raise
@@ -5665,31 +5679,69 @@ class ClientManager:
                 # Downstream is still active; keep waiting.
 
     async def _send_initialize(self, managed: ManagedClient) -> None:
-        """Send initialize handshake."""
+        """Negotiate once, with at most one compatible legacy fallback."""
         params = {
             "protocolVersion": PREFERRED_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "mcp-gateway", "version": "1.0.0"},
+            "clientInfo": {"name": "pmcp", "version": pmcp.__version__},
         }
+        requested_protocol_version = PREFERRED_PROTOCOL_VERSION
+        fallback: str | None = None
+        refused = False
         try:
             result = await self._send_request(managed, "initialize", params)
-            requested_protocol_version = PREFERRED_PROTOCOL_VERSION
+        except DownstreamError as version_error:
+            # A structured error always takes precedence over its prose.
+            if version_error.code not in (-32022, -32602):
+                raise
+            if version_error.code == -32022:
+                refused = True
+            else:
+                supported = (
+                    version_error.data.get("supported")
+                    if isinstance(version_error.data, dict)
+                    else None
+                )
+                if (
+                    isinstance(supported, list)
+                    and supported
+                    and all(isinstance(v, str) for v in supported)
+                ):
+                    fallback = next(
+                        (v for v in SUPPORTED_PROTOCOL_VERSIONS if v in supported),
+                        None,
+                    )
+                    refused = fallback is None
+                else:
+                    fallback = "2024-11-05"
         except Exception as exc:
             if not _is_protocol_version_initialize_error(exc):
                 raise
-            legacy_params = {**params, "protocolVersion": "2024-11-05"}
-            result = await self._send_request(managed, "initialize", legacy_params)
-            requested_protocol_version = "2024-11-05"
+            fallback = "2024-11-05"
+        # Raise outside the handler so the refusal retains no peer error/data
+        # through exception context. The fallback itself is attempted once.
+        if refused:
+            raise UnsupportedProtocolVersion()
+        if fallback is not None:
+            requested_protocol_version = fallback
+            try:
+                result = await self._send_request(
+                    managed,
+                    "initialize",
+                    {**params, "protocolVersion": fallback},
+                )
+            except Exception as exc:
+                if not _is_protocol_version_initialize_error(exc):
+                    raise
+                refused = True
+            if refused:
+                raise UnsupportedProtocolVersion()
 
         protocol_version = result.get("protocolVersion")
         if isinstance(protocol_version, str):
-            managed.status.protocol_version = protocol_version
             if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
-                logger.debug(
-                    "Server %s negotiated unrecognized protocol version %s",
-                    managed.config.name,
-                    protocol_version,
-                )
+                raise UnsupportedProtocolVersion()
+            managed.status.protocol_version = protocol_version
         else:
             managed.status.protocol_version = requested_protocol_version
 
@@ -6216,6 +6268,54 @@ class ClientManager:
             await self._cleanup_client(name, managed)
             raise
 
+    def set_result_guard_sink(
+        self, sink: Callable[[ResultGuardObservation], None] | None
+    ) -> None:
+        """Install a value-free observer; enforcement does not depend on it."""
+        self._result_guard_sink = sink
+
+    def _guard_result(
+        self,
+        managed: ManagedClient,
+        method: GuardMethod,
+        result: Any,
+        *,
+        classify: bool = True,
+        task_requested: bool = False,
+        task_supported: bool = False,
+    ) -> Any:
+        result, count = sanitize_files_metadata(result)
+        reason = None
+        if classify:
+            try:
+                result = require_complete_result(
+                    result,
+                    method=method,
+                    protocol_version=managed.status.protocol_version,
+                    task_requested=task_requested,
+                    task_supported=task_supported,
+                )
+            except UnsupportedResult as exc:
+                reason = exc.reason
+        if self._result_guard_sink is not None and (count or reason):
+            self._result_guard_sink(
+                ResultGuardObservation(
+                    method=method,
+                    protocol_version=(
+                        managed.status.protocol_version
+                        if managed.status.protocol_version
+                        in SUPPORTED_PROTOCOL_VERSIONS
+                        else None
+                    ),
+                    dropped_meta_count=count,
+                    dropped_meta_key=FILES_META_KEY if count else None,
+                    result_guard_reason=reason,
+                )
+            )
+        if reason:
+            raise UnsupportedResult(reason)
+        return result
+
     async def call_tool(
         self,
         tool_id: str,
@@ -6290,6 +6390,13 @@ class ClientManager:
             params,
             tool_id=tool_id,
             timeout_ms=timeout_ms,
+        )
+        result = self._guard_result(
+            managed,
+            "tools/call",
+            result,
+            task_requested=task_requested,
+            task_supported=self._server_supports_tasks(managed),
         )
         built: McpTaskRecord | None = None
         if task_requested and isinstance(result, dict):
@@ -6442,6 +6549,7 @@ class ClientManager:
                 requestor_context=requestor_context,
             )
             result = await self._send_request(managed, "tasks/list", params)
+            result = self._guard_result(managed, "tasks/list", result, classify=False)
             for payload in result.get("tasks", []):
                 if not isinstance(payload, dict):
                     continue
@@ -6500,6 +6608,7 @@ class ClientManager:
             "tasks/get",
             self._task_request_params(task_id=task_id, requestor_context=sent_context),
         )
+        result = self._guard_result(managed, "tasks/get", result, classify=False)
         found = task_answer_of(result)
         if found is None:
             raise KeyError(f"Task not found: {server_name}::{task_id}")
@@ -6544,6 +6653,7 @@ class ClientManager:
             "tasks/result",
             self._task_request_params(task_id=task_id, requestor_context=context),
         )
+        result = self._guard_result(managed, "tasks/result", result, classify=False)
         built: McpTaskRecord | None = None
         # The parser is the only task recogniser (Consiliency/pmcp#297 rev
         # 15): a reply carries a task only if it parses. The `tasks/get`
@@ -6618,6 +6728,7 @@ class ClientManager:
         )
         params["force"] = force
         result = await self._send_request(managed, "tasks/cancel", params)
+        result = self._guard_result(managed, "tasks/cancel", result, classify=False)
         found = task_answer_of(result)
         if found is not None:
             task_info = found[1]
@@ -6663,6 +6774,7 @@ class ClientManager:
             {"uri": resource_info.uri},
             timeout_ms=timeout_ms,
         )
+        result = self._guard_result(managed, "resources/read", result)
 
         return redact_registered_in(result)
 
@@ -6700,6 +6812,7 @@ class ClientManager:
             params,
             timeout_ms=timeout_ms,
         )
+        result = self._guard_result(managed, "prompts/get", result)
 
         return redact_registered_in(result)
 

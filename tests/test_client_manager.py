@@ -1617,6 +1617,7 @@ class TestCallTool:
             status=ServerStatus(
                 name="test",
                 status=ServerStatusEnum.ONLINE,
+                protocol_version="2025-11-25",
                 tool_count=1,
                 server_capabilities={"tasks": {}},
             ),
@@ -1671,6 +1672,7 @@ class TestCallTool:
             status=ServerStatus(
                 name="tenant-code-mode",
                 status=ServerStatusEnum.ONLINE,
+                protocol_version="2025-11-25",
                 tool_count=1,
                 server_capabilities={"tasks": {}},
             ),
@@ -1744,6 +1746,7 @@ class TestCallTool:
             status=ServerStatus(
                 name="test",
                 status=ServerStatusEnum.ONLINE,
+                protocol_version="2025-11-25",
                 tool_count=1,
             ),
         )
@@ -2324,6 +2327,7 @@ class TestParallelConnections:
                 status=ServerStatus(
                     name=config.name,
                     status=ServerStatusEnum.ONLINE,
+                    protocol_version="2025-11-25",
                     tool_count=1,
                 ),
             )
@@ -2381,7 +2385,10 @@ class TestParallelConnections:
         process = MagicMock()
         process.returncode = None
         status = ServerStatus(
-            name="active", status=ServerStatusEnum.ONLINE, tool_count=1
+            name="active",
+            status=ServerStatusEnum.ONLINE,
+            protocol_version="2025-11-25",
+            tool_count=1,
         )
         managed = ManagedClient(config=config, process=process, status=status)
         manager._clients["active"] = managed

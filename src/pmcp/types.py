@@ -210,6 +210,17 @@ class GatewayAuditEvent(BaseModel):
     auth_event: AuthEventKind | None = None
     error: str | None = None
     trace_present: bool = False
+    dropped_meta_key: Literal["io.modelcontextprotocol/files"] | None = None
+    dropped_meta_count: int = Field(default=0, ge=0)
+    result_guard_reason: (
+        Literal[
+            "interaction_required",
+            "unknown_result_type",
+            "unsupported_task",
+            "unsupported_protocol",
+        ]
+        | None
+    ) = None
 
 
 class GatewayDiagnosticsInfo(BaseModel):

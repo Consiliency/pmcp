@@ -1512,6 +1512,8 @@ def test_open_containers_see_every_nullable_object_argument() -> None:
 #: Constructor arguments for raised exception classes whose `__init__` needs
 #: more than a message. A new such class fails `_raised_exceptions` loudly.
 _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
+    "UnsupportedProtocolVersion": (),
+    "UnsupportedResult": ("interaction_required",),
     "HTTPError": ("https://example.invalid/", 500, "stub handler failed", None, None),
     # The auth errors take only `AuthMessage` members (Consiliency/pmcp#326).
     "ResourceServerAuthError": ("invalid_token", AuthMessage.INVALID_TOKEN),

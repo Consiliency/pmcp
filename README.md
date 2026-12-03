@@ -1025,13 +1025,26 @@ instead of silently reconnecting servers. Diagnostics report stale `autoStart`,
 legacy `disableAutoStart` conflicts, policy-denied rows, and missing-auth rows
 without printing secret values.
 
-PMCP negotiates the current MCP protocol version with downstream servers and
-continues to connect to older supported servers. The local conformance matrix
-covers negotiated status handling for `2024-11-05`, `2025-03-26`,
-`2025-06-18`, and `2025-11-25`, with `2025-11-25` preferred for new
-initialization attempts. `gateway.health` and `pmcp status --json` can include
-the negotiated `protocol_version` and declared server capabilities when a
-connected server reports them.
+PMCP advertises its installed package identity (`pmcp` and `pmcp.__version__`)
+and accepts downstream selections of `2025-11-25`, `2025-06-18`, `2025-03-26`
+and `2024-11-05`. Every other selected string now fails with
+`UnsupportedProtocolVersion`, before initialized or capability listing;
+previously any string was accepted. Missing/non-string selections retain the
+requested-version fallback. Structured modern version errors (`-32022`) are
+terminal. Legacy `-32602` errors retry once only at a supported intersection,
+or at `2024-11-05` when supported-version data is unusable. An unstructured
+legacy version exception retains that single fallback. New initialization
+attempts prefer `2025-11-25`. `gateway.health` and `pmcp status --json` can
+include the negotiated `protocol_version` and declared server capabilities.
+
+Tools, resource reads and prompt results fail with `UnsupportedResult` for
+unsupported interactive, upload, state-only or tagged task results. Unsupported
+operations are not replayed. Disabled `_meta["io.modelcontextprotocol/files"]`
+metadata is removed as a whole key, including nested metadata in complete and
+legacy task results; unrelated metadata and content are preserved. This does
+not enable uploads or file transfers. Guard audit events contain only method,
+negotiated version, fixed refusal reason and dropped-key/count markers; clean
+results emit no guard event. Supported legacy task tools remain available.
 
 Modern MCP task support is conservative. PMCP forwards task-augmented tool calls
 only when a tool advertises `execution.taskSupport` and the downstream server

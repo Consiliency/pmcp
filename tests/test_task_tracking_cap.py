@@ -1169,7 +1169,9 @@ def test_every_tasks_cancel_goes_through_the_one_sender() -> None:
         return None
 
     assert _owned(names_the_method) == {
-        ("client/manager.py", "_send_task_cancel", "tasks/cancel")
+        ("client/manager.py", "_send_task_cancel", "tasks/cancel"),
+        # The value-free audit method enum names it without dispatching it.
+        ("client/result_guard.py", "<module>", "tasks/cancel"),
     }
 
 

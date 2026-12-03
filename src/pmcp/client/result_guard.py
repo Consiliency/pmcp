@@ -1,0 +1,122 @@
+"""Fail closed on unsupported protocol results without retaining their values."""
+
+from dataclasses import dataclass
+from typing import Any, Literal
+
+SUPPORTED_PROTOCOL_VERSIONS = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+FILES_META_KEY: Literal["io.modelcontextprotocol/files"] = (
+    "io.modelcontextprotocol/files"
+)
+GuardMethod = Literal[
+    "tools/call",
+    "resources/read",
+    "prompts/get",
+    "tasks/result",
+    "tasks/get",
+    "tasks/list",
+    "tasks/cancel",
+]
+GuardReason = Literal[
+    "interaction_required",
+    "unknown_result_type",
+    "unsupported_task",
+    "unsupported_protocol",
+]
+
+
+class UnsupportedProtocolVersion(Exception):
+    """A terminal negotiation refusal; no peer-controlled values are retained."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "UnsupportedProtocolVersion: downstream protocol is unsupported"
+        )
+
+
+class UnsupportedResult(Exception):
+    """A result cannot be completed by this gateway; never replay its request."""
+
+    def __init__(self, reason: GuardReason) -> None:
+        self.reason = reason
+        super().__init__(f"UnsupportedResult: {reason}")
+
+
+@dataclass(frozen=True)
+class ResultGuardObservation:
+    method: GuardMethod
+    protocol_version: str | None
+    dropped_meta_count: int
+    result_guard_reason: GuardReason | None = None
+    dropped_meta_key: Literal["io.modelcontextprotocol/files"] | None = None
+
+
+def sanitize_files_metadata(value: Any) -> tuple[Any, int]:
+    """Copy protocol containers, dropping the disabled Files extension as a key.
+
+    Text remains opaque. Every other metadata entry and value is preserved.
+    """
+    count = 0
+    if isinstance(value, dict):
+        clean = {}
+        for key, item in value.items():
+            if key == "_meta" and isinstance(item, dict) and FILES_META_KEY in item:
+                item = {k: v for k, v in item.items() if k != FILES_META_KEY}
+                count += 1
+            clean[key], dropped = sanitize_files_metadata(item)
+            count += dropped
+        return clean, count
+    if isinstance(value, list):
+        clean_list = []
+        for item in value:
+            cleaned, dropped = sanitize_files_metadata(item)
+            clean_list.append(cleaned)
+            count += dropped
+        return clean_list, count
+    return value, 0
+
+
+def require_complete_result(
+    result: Any,
+    *,
+    method: GuardMethod,
+    protocol_version: str | None,
+    task_requested: bool = False,
+    task_supported: bool = False,
+) -> Any:
+    """Classify the protocol envelope, leaving ordinary legacy data opaque."""
+    result, _ = sanitize_files_metadata(result)
+    if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
+        raise UnsupportedResult("unsupported_protocol")
+    if not isinstance(result, dict):
+        return result
+    if (
+        "requestState" in result
+        or "inputRequests" in result
+        or result.get("resultType")
+        in (
+            "input_required",
+            "upload_required",
+        )
+    ):
+        raise UnsupportedResult("interaction_required")
+    if "resultType" not in result:
+        if (
+            task_requested
+            and not task_supported
+            and ("task" in result or "taskId" in result)
+        ):
+            raise UnsupportedResult("unsupported_task")
+        return result
+    tag = result["resultType"]
+    if tag == "complete":
+        return result
+    if tag == "task":
+        # This discriminator belongs to the modern tasks extension. Legacy
+        # requested tasks have no tag and keep their existing parser below.
+        raise UnsupportedResult("unsupported_task")
+    raise UnsupportedResult("unknown_result_type")
