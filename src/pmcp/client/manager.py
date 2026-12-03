@@ -57,7 +57,7 @@ from pmcp.client.result_guard import (
     ResultGuardObservation,
     UnsupportedProtocolVersion,
     UnsupportedResult,
-    require_complete_result,
+    _classify_complete_result,
     sanitize_files_metadata,
 )
 from pmcp.auth import sanitize_auth_diagnostic
@@ -6305,7 +6305,7 @@ class ClientManager:
         reason = None
         if classify:
             try:
-                result = require_complete_result(
+                result = _classify_complete_result(
                     result,
                     method=method,
                     protocol_version=managed.status.protocol_version,

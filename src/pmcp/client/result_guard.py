@@ -93,6 +93,25 @@ def require_complete_result(
     task_requested: bool = False,
     task_supported: bool = False,
 ) -> Any:
+    """Sanitize disabled Files metadata, then require a complete result."""
+    result, _ = sanitize_files_metadata(result)
+    return _classify_complete_result(
+        result,
+        method=method,
+        protocol_version=protocol_version,
+        task_requested=task_requested,
+        task_supported=task_supported,
+    )
+
+
+def _classify_complete_result(
+    result: Any,
+    *,
+    method: GuardMethod,
+    protocol_version: str | None,
+    task_requested: bool = False,
+    task_supported: bool = False,
+) -> Any:
     """Classify the protocol envelope, leaving ordinary legacy data opaque."""
     if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
         raise UnsupportedResult("unsupported_protocol")
@@ -112,13 +131,15 @@ def require_complete_result(
         if (
             task_requested
             and not task_supported
-            and ("task" in result or "taskId" in result)
+            and any(key in result for key in ("task", "taskId", "task_id"))
         ):
             raise UnsupportedResult("unsupported_task")
         return result
     tag = result["resultType"]
     if tag == "complete":
-        if task_requested and ("task" in result or "taskId" in result):
+        if task_requested and any(
+            key in result for key in ("task", "taskId", "task_id")
+        ):
             raise UnsupportedResult("unsupported_task")
         return result
     if tag == "task":

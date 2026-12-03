@@ -677,7 +677,9 @@ def test_direct_require_complete_result_sanitizes(tag):
         payload, method="tools/call", protocol_version="2025-11-25"
     )
     assert result == {
-        **tag, "_meta": {"safe": "keep"}, "content": [{"_meta": {"safe": "keep"}}]
+        **tag,
+        "_meta": {"safe": "keep"},
+        "content": [{"_meta": {"safe": "keep"}}],
     }
     assert payload == original
 
