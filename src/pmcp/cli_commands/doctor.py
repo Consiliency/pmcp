@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from urllib.parse import urlparse
 
 from pmcp.auth import (
@@ -16,6 +16,65 @@ from pmcp.auth import (
 from pmcp.argument_errors import plain_name
 from pmcp.provision_gate import operator_safe
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
+
+
+if TYPE_CHECKING:
+    from pmcp.client.probe import ProbeReport
+    from pmcp.types import ResolvedServerConfig
+
+
+async def probe_eligible_target(
+    config: ResolvedServerConfig,
+    *,
+    timeout: float,
+    project_root: Path | None,
+) -> ProbeReport:
+    """Resolve only the approved target, then probe a disposable effective copy."""
+    from pmcp.client.probe import ProbeReport, probe_server
+    from pmcp.manifest.loader import (
+        is_usable_credential_value,
+        load_manifest,
+        requires_credential,
+    )
+    from pmcp.secret_refs import (
+        CredentialUnavailableError,
+        apply_overlay,
+        resolve_spawn_env,
+    )
+    from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+
+    deadline = asyncio.get_running_loop().time() + timeout
+    if isinstance(config.config, LocalMcpServerConfig):
+        try:
+            overlay = await resolve_spawn_env(config, timeout=timeout)
+        except CredentialUnavailableError:
+            return ProbeReport(config.name, "stdio", reason="credential_unavailable")
+        # Never mutate the loaded definition or persist the resolved credential.
+        effective = LocalMcpServerConfig.model_validate(
+            {**dict(config.config), "env": apply_overlay(config.config.env, overlay)}
+        )
+        # The loader merges manifest credentials into the runtime env slot,
+        # but an absent value is not a typed lookup failure. Gate the effective
+        # child env too, including the shared optional-credential predicate.
+        server = load_manifest(project_root=project_root).get_server(config.name)
+        if (
+            server is not None
+            and requires_credential(server, child_env=effective.env)
+            and not is_usable_credential_value(
+                (effective.env or {}).get(server.env_var or "")
+            )
+        ):
+            return ProbeReport(config.name, "stdio", reason="credential_unavailable")
+        # dict(model) retains loader-only excluded fields; validation preserves
+        # those provenance fields while checking the new effective config.
+        config = ResolvedServerConfig.model_validate(
+            {**dict(config), "config": effective}
+        )
+    return await probe_server(
+        config,
+        timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+        project_root=project_root,
+    )
 
 
 def collect_remote_header_diagnostics(

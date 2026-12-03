@@ -3011,6 +3011,9 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("client/manager.py", "get_prompt"): _NOT_A_FIELD,
     ("client/manager.py", "_remote_headers"): _LIFECYCLE,
     ("client/manager.py", "_connect_stdio"): _LIFECYCLE,
+    # The probe logs the same EC-PKGID-4 spawn line before its own disposable
+    # stdio start (P3b); it is a start attempt, like _connect_stdio.
+    ("client/probe.py", "_connection"): _LIFECYCLE,
     ("cli.py", "run_status"): _NOT_A_FIELD,
     ("manifest/installer.py", "start_install"): _PROVISION,
     ("manifest/installer.py", "install_server"): _PROVISION,
