@@ -15,7 +15,7 @@ Implement Phase 4 against the [ratified adapter contract](../specs/mcp-downstrea
 ## Interface Freeze Gates
 
 - [ ] IF-0-MODERN-1 — Freeze the qualified config, manager dispatch, result admission and probe interfaces after M3 records both endpoint paths, SDK versions and legacy controls. Downstream lanes consume only the qualified routes.
-- [ ] IF-M2 (plan-local, before SL-1 starts) — Freeze the proposed immutable `ModernPeerConfig(origin, revision, route_allowlist, credential_ref, definition_id)`, the operator-only loader result `ModernPeerConfig | None` and the async manager callback `on_modern_config_changed(previous, current)`. Removal and project shadowing deliver `current=None`. V0 verifies the effective value and change notification with a recording consumer. SL-1 implements the runtime consumer.
+- [ ] IF-M2 (plan-local, before SL-1 starts) — Freeze the proposed immutable `ModernPeerConfig(origin, revision, route_allowlist, credential_ref, definition_id)`, the operator-only loader result `ModernPeerConfig | None` and the async manager callback `on_modern_config_changed(previous, current)`. Removal and project shadowing deliver `current=None`. Enter via authorized `gateway.refresh` (`GatewayTools.refresh`), which rereads effective configuration. Wire change delivery into accepted refreshes. V0 replaces only the consumer with a recorder. V1 invokes the same route with force when work is pending and observes the real callback effects. Calling the callback directly cannot satisfy either gate. SL-1 implements the runtime consumer.
 - [ ] IF-0-VC-2 (plan-local) — Every oracle below has a production-entry positive control and a named negative parameter. Packet receipts record collected node IDs, actual counts, bytes/dispatches and fixed outcomes. An absent parameter or direct qualification leaves the corresponding EC open.
 
 ## Lane Index & Dependencies
@@ -35,13 +35,13 @@ SL-2 — M3 qualification and publication
   Blocks: (none)
   Parallel-safe: no
 
-REPAIR, PROVE and DESIGN precede M2. Record shared slot admission before integration. M2 takes types/loader/env/CLI after R5/R8. M1 takes the shared slots for HTTP ingress, server, handlers, SDK rejections, manager and result_guard after M2 and R6. Declare changes to existing result-guard oracles before editing them. Preserve R6 defaults for E1 and T1. M3 takes probe/doctor and the single documentation slot after M1. For overlaps with S2/S1, E1/E2 and T1/T2 follow the roadmap order, skipping gated owners and appending arrivals behind the current writer.
+REPAIR, PROVE and DESIGN precede M2. Record shared slot admission before integration. M2 takes types/loader/env/CLI after R5/R8. M1 takes the shared slots for HTTP ingress, server, handlers, SDK rejections, manager and result_guard after M2 and R6. Declare changes to existing result-guard oracles before editing them. Preserve R6 defaults for E1 and T1. SL-0 and SL-1 each take and release the documentation slot for their own README and CHANGELOG entries in the implementation PR. M3 takes probe/doctor and the single documentation slot after M1. For overlaps with S2/S1, E1/E2 and T1/T2 follow the roadmap order, skipping gated owners and appending arrivals behind the current writer.
 
 ## Lanes
 
 ### SL-0 — M2 operator configuration
 
-- **Owned files**: `src/pmcp/config/modern.py`, `src/pmcp/types.py`, `src/pmcp/config/loader.py`, `src/pmcp/env_store.py`, `src/pmcp/cli.py`, `tests/test_mcp_modern_config.py`
+- **Owned files**: `src/pmcp/config/modern.py`, `src/pmcp/types.py`, `src/pmcp/config/loader.py`, `src/pmcp/env_store.py`, `src/pmcp/cli.py`, `tests/test_mcp_modern_config.py`, `src/pmcp/tools/handlers.py` (refresh notification wiring), `CHANGELOG.md`, `README.md`
 - **Interfaces consumed**: ratified adapter contract (pre-existing)
 - **Interfaces provided**: effective operator definition
 - test: Write the named production-path pairs first and record their intended failures.
@@ -56,7 +56,7 @@ REPAIR, PROVE and DESIGN precede M2. Record shared slot admission before integra
 
 ### SL-1 — M1 manager dispatch and result admission
 
-- **Owned files**: `src/pmcp/client/modern_adapter.py`, `src/pmcp/client/manager.py`, `src/pmcp/client/result_guard.py`, `tests/test_mcp_modern_adapter.py`, `src/pmcp/transport/http.py`, `src/pmcp/server.py`, `src/pmcp/tools/handlers.py`, `src/pmcp/sdk_rejections.py`, `tests/test_transport_http.py`, `tests/test_mcp_result_guards.py`, bundled metaschema data under `src/pmcp/`, its wheel inclusion in `pyproject.toml` and installed-data smoke in `scripts/wheel_security_checks.py`
+- **Owned files**: `src/pmcp/client/modern_adapter.py`, `src/pmcp/client/manager.py`, `src/pmcp/client/result_guard.py`, `tests/test_mcp_modern_adapter.py`, `src/pmcp/transport/http.py`, `src/pmcp/server.py`, `src/pmcp/tools/handlers.py`, `src/pmcp/sdk_rejections.py`, `tests/test_transport_http.py`, `tests/test_mcp_result_guards.py`, `CHANGELOG.md`, `README.md`, bundled metaschema data in `src/pmcp/client/metaschemas/`, its wheel inclusion in `pyproject.toml` and installed-data smoke in `scripts/wheel_security_checks.py`
 - **Interfaces consumed**: effective operator definition from SL-0
 - **Interfaces provided**: qualified-fixture manager dispatch
 - test: Write the named production-path pairs first and record their intended failures.
@@ -65,7 +65,7 @@ REPAIR, PROVE and DESIGN precede M2. Record shared slot admission before integra
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-1.1 | test | SL-0.3 | tests/test_mcp_modern_adapter.py | `test_discovery`, `test_mirrors`, `test_schema`, `test_limits`, `test_production_limits`, `test_refusal_order`, `test_results`, `test_cancellation`, `test_cache` | V1 |
+| SL-1.1 | test | SL-0.3 | tests/test_mcp_modern_adapter.py | `test_discovery`, `test_mirrors`, `test_schema`, `test_limits`, `test_production_limits`, `test_refusal_order`, `test_results`, `test_request_lifecycle`, `test_cache` | V1 |
 | SL-1.2 | impl | SL-1.1 | lane-owned integration files | (none) | V1 |
 | SL-1.3 | verify | SL-1.2 | packet evidence | (none) | V1 |
 
@@ -93,17 +93,17 @@ Each test name denotes a parameterized family. Pair each refusal with the neares
 | discovery | Require valid server/discover before ordinary calls. Reject wrong ID/version, malformed response and endpoint-only claims. Assert full per-request version, installed pmcp identity and intersection of current declarations, operator consent and route support. Start empty. Separate A/B capabilities, principals and origins. No initialize fallback, mutating era probe or retry. |
 | mirrors | Check version/method and resolved tool, prompt or resource name. Validate incoming mirrors then rebuild from actual arguments, discarding arbitrary headers and bearer. Case-insensitive names, exact decoded values. Strings, lowercase bools and decimal integers from −9007199254740991 through 9007199254740991 inclusive pass. Both adjacent integers and wrong types refuse. Null/absent omit. Round-trip non-ASCII, controls, CR/LF, edge whitespace and literal sentinel strings. The UTF-8/base64 markers `=?base64?` and `?=` are case-sensitive. Vary marker case and verify plain-string comparison. Reject raw unsafe octets, malformed encoding, missing, duplicate, extra, null-extra and unequal mirrors. |
 | schema | Default 2020-12 and explicit 2020-12/draft-07 preserve definitions. Validate against bundled metaschemas with retrieval disabled. Trap DNS, HTTP and file access. Same-document JSON pointers resolve without expansion. Refuse unsupported dialect, invalid structure, unresolved/cyclic, remote/file/relative, dynamic/recursive refs and resource rebasing. Inspect all annotations, including unvisited branches. Require properties-only paths and eligible leaf types. Reject arrays, refs, composition, conditionals, empty/non-token/control suffixes and case-fold collisions. Withhold the entire tool, preserve valid sibling, refuse direct call. Unknown annotations remain inert. |
-| limits | At limit succeeds and one over refuses without partial success. JSON body or SSE event 1 MiB, cumulative response 4 MiB, depth 64, nodes 65,536, pending 32 per peer. Schema 256 KiB, depth 64, nodes 16,384, ref edges 256. Catalog 256 entries, 32 pages, 4 MiB. Repeated cursor or incomplete catalog publishes nothing. Before decode check both inbound and generated mirrors at 32 parameter fields, 128 ASCII bytes/name, 2048 encoded bytes/value including Mcp-Name, 8192 aggregate including names. No truncation. Future Tasks IDs have a separate 1024 UTF-8 byte ceiling in T1; direct Tasks remains disabled for every ID length. Exercise tighter existing ceilings, bytes before counts/decoding, duplicate JSON members and non-finite numbers. |
-| results | Drive tools/call, resources/read and prompts/get. Valid explicit complete passes even with application output-schema mismatch. Malformed protocol envelope, wrong ID or contradictory markers refuse before success. Missing discriminator passes only on negotiated supported legacy versions. Unknown/missing/disabled variants, input-required, upload and state-only refuse. Gate both declarations and direct extension calls including unknown revisions. R8 admits exact blobs or refuses whole response before scanning. Preserve ordinary redaction/truncation. Recursively drop Files metadata from discovery, listings, errors, progress and results before caches, observers, output, audit and logs. Check sentinel absence, fixed counts, unrelated metadata, opaque text, unsanitizable envelope refusal and zero transfer attempts. |
-| cancellation | Two concurrent POSTs have distinct manager IDs and same-task context entry/exit per owner. Timeout/disconnect A, complete B once. Attribute progress per request, preserve control/body, inactivity and absolute ceilings. Delayed cleanup retains custody, late A discarded. Release pending on success, refusal, write failure, timeout and cancellation. Never issue legacy cancel, session create/delete, reconnect/resume or replay. Overflow SSE, then succeed on a new authorized call. Reject all 3xx without target contact. Fresh client per request, no cookie persistence or cross-principal connection reuse. |
-| cache | Partition by verified issuer/claim name/original value, effective origin/definition, revision and policy generation. Rotate token, lose scope, change policy/definition, disconnect, expire freshness or invalidate. Reauthorize before hit/dispatch, refresh stale on access, fail closed on refresh loss. Private ttlMs 0, zero TTL polls. At 256 descriptors or 4 MiB evict only cache entries, preserve custody. Shared-secret and dedicated Skills loopback descriptors/catalogs/schemas die at request end. Across two requests retain Skills approval and approval_changed latch until its own reset. Neither mode grants personal state. Other unauthenticated routes refuse. Single-owner local stdio binding dies on restart. |
+| limits | At limit succeeds and one over refuses without partial success. JSON body or SSE event 1 MiB, cumulative response 4 MiB, depth 64, nodes 65,536, pending 32 per peer. Schema 256 KiB, depth 64, nodes 16,384, ref edges 256. Catalog 256 entries, 32 pages, 4 MiB. Before decode check both inbound and generated mirrors at 32 parameter fields, 128 ASCII bytes/name, 2048 encoded bytes/value including Mcp-Name, 8192 aggregate including names. No truncation. Check bytes before counts/decoding. |
+| results | Both task_id_1024 and task_id_1025 call the disabled Tasks route and expect unqualified_route and zero dispatches. T1 owns the active 1024-byte ID ceiling. Duplicate JSON members and non-finite numbers yield malformed_peer. Drive tools/call, resources/read and prompts/get. Valid explicit complete passes even with application output-schema mismatch. Malformed protocol envelope, wrong ID or contradictory markers refuse before success. Missing discriminator passes only on negotiated supported legacy versions. Unknown/missing/disabled variants, input-required, upload and state-only refuse. Gate both declarations and direct extension calls including unknown revisions. R8 admits exact blobs or refuses whole response before scanning. Preserve ordinary redaction/truncation. Recursively drop Files metadata from discovery, listings, errors, progress and results before caches, observers, output, audit and logs. Check sentinel absence, fixed counts, unrelated metadata, opaque text, unsanitizable envelope refusal and zero transfer attempts. |
+| request_lifecycle (cancellation and HTTP hygiene) | Two concurrent POSTs have distinct manager IDs and same-task context entry/exit per owner. Timeout/disconnect A, complete B once. Attribute progress per request, preserve control/body, inactivity and absolute ceilings. Delayed cleanup retains custody, late A discarded. Release pending on success, refusal, write failure, timeout and cancellation. Never issue legacy cancel, session create/delete, reconnect/resume or replay. Overflow SSE, then succeed on a new authorized call. Reject all 3xx without target contact. Fresh client per request, no cookie persistence or cross-principal connection reuse. |
+| cache | Tighter existing ceilings prevail. Repeated cursors and incomplete catalogs publish nothing. Partition by verified issuer/claim name/original value, effective origin/definition, revision and policy generation. Rotate token, lose scope, change policy/definition, disconnect, expire freshness or invalidate. Reauthorize before hit/dispatch, refresh stale on access, fail closed on refresh loss. Private ttlMs 0, zero TTL polls. At 256 descriptors or 4 MiB evict only cache entries, preserve custody. Shared-secret and dedicated Skills loopback descriptors/catalogs/schemas die at request end. Across two requests retain Skills approval and approval_changed latch until its own reset. Neither mode grants personal state. Other unauthenticated routes refuse. Single-owner local stdio binding dies on restart. |
 | refusal_order | Run every row below, with adjacent-stage collisions and a successful authorized sibling. Hidden/direct and excluded/direct cases use malformed mirrors to detect information leaks. |
 
 | Parameter ID for test_refusal_order | First applicable condition | Expected wire outcome |
 |---|---|---|
 | raw_ingress | Raw ingress exceeds bound before authentication | Value-free HTTP 413 |
 | auth | Missing/invalid authentication | HTTP 401, no adapter reason |
-| route | Missing operator gate, disabled/unknown revision or ineligible era/transport | -31004 unqualified_route |
+| missing_operator_gate, disabled_revision, unknown_revision, ineligible_era, ineligible_transport | Missing operator gate, disabled/unknown revision or ineligible era/transport | -31004 unqualified_route |
 | policy | Current policy, hidden tool or principal mismatch | -31004 access_denied |
 | audit | Required audit unavailable | -31004 unavailable |
 | excluded | Previously excluded tool | -31004 schema_unsupported before mirror inspection |
@@ -119,7 +119,7 @@ Each test name denotes a parameterized family. Pair each refusal with the neares
 | uncertain | Loss after possible dispatch | -31004 outcome_uncertain |
 | unavailable | Pre-dispatch failure or stale refresh failure | -31004 unavailable |
 
-SL-1 owns every staged row above. Only the ordinary authentication row already holds on main (test_transport_http.py, test_no_token_returns_401 and test_wrong_token_returns_401). All other rows require new adapter-route integration and exact wire assertions. The existing test_oversized_payload_returns_413 exercises a body ceiling. test_413_independent_of_auth documents 401-first ordering and allows either status. Exercise both paths: preserve legacy ordering and require a value-free 413 for the modern raw ingress cap before route parsing. Bound raw headers before decoding. Authenticate and resolve current policy, audit and exclusion before invoking SDK mirror validation. Exercise hidden and excluded direct calls with invalid mirrors to ensure the SDK cannot disclose schema existence. For authorized calls reject extraneous mirrors. Refuse direct subscriptions/listen before stream allocation.
+SL-1 owns every staged row above. Only the ordinary authentication row already holds on main (test_transport_http.py, test_no_token_returns_401 and test_wrong_token_returns_401). All other rows require new adapter-route integration and exact wire assertions. The existing test_oversized_payload_returns_413 exercises a body ceiling. test_413_independent_of_auth documents 401-first ordering and allows either status. Exercise both paths: preserve legacy ordering and require a value-free 413 for the modern raw ingress cap before route parsing. Select the modern pre-auth size check only for a single raw MCP-Protocol-Version header whose bytes equal ASCII 2026-07-28. Compare the ASCII field name case-insensitively and compare the fixed-length value directly within the transport’s bounded raw-header envelope. Never read the body to select the era. Missing, duplicate or different values use ordinary auth-first handling within that envelope. Exercise the same oversized unauthenticated request with the exact header, without it and with ambiguous values. The marker selects only the early size refusal and grants no authority. Bound raw headers before decoding. Authenticate and resolve current policy, audit and exclusion before invoking SDK mirror validation. Exercise hidden and excluded direct calls with invalid mirrors to ensure the SDK cannot disclose schema existence. For authorized calls reject extraneous mirrors. Refuse direct subscriptions/listen before stream allocation.
 
 P1 test_gateway_modern_header_mismatch and P2 test_annotated_param_header_is_checked_through_the_listing establish HTTP 400 / -32020 for upstream mismatches. Their assertions do not establish the adapter message or data.reason. Preserve the existing non-adapter SDK diagnostics and matched-dispatch controls. SL-1 owns adapter-specific translation in sdk_rejections and the ingress/handler ordering on both releases. Record the changed modern 401/413 precedence and -32020 wording/shape in CHANGELOG under the shared documentation slot. Record any other observable compatibility change there as well.
 
@@ -136,11 +136,11 @@ The inventory below defines literal pytest IDs. Every ID has a positive control 
 | test_mirrors | method version resolved_tool resolved_prompt resolved_resource alias header_case string bool int_min int_max int_under int_over bool_as_int int_as_bool float_as_int wrong_type null absent unicode controls crlf edge_space literal_sentinel marker_case raw_octets malformed_base64 invalid_utf8 missing duplicate extra null_extra unequal no_bearer no_arbitrary_headers log_scrub |
 | test_schema | default_dialect draft2020 draft07 unsupported_dialect invalid_meta local_pointer unresolved cycle remote file relative dynamic recursive rebasing offline_dns offline_http offline_file properties array ref_annotation composition conditional unvisited invalid_leaf empty_suffix invalid_token control_suffix folded_collision excluded_direct valid_sibling inert_annotation |
 | test_limits | json_bytes event_bytes response_bytes json_depth json_nodes inflight schema_bytes schema_depth schema_nodes ref_edges catalog_entries catalog_pages catalog_bytes incoming_fields incoming_name_bytes incoming_value_bytes incoming_total outgoing_fields outgoing_name_bytes outgoing_value_bytes outgoing_total descriptor_count descriptor_bytes |
-| test_refusal_order | raw_ingress auth route policy audit excluded raw_mirrors mirror_validation admission_budget new_schema redirect malformed variant deadline cancel uncertain unavailable method wire_version peer_error classified internal hidden_bad_mirror excluded_bad_mirror subscriptions raw_before_decode |
+| test_refusal_order | raw_ingress auth missing_operator_gate disabled_revision unknown_revision ineligible_era ineligible_transport policy audit excluded raw_mirrors mirror_validation admission_budget new_schema redirect malformed variant deadline cancel uncertain unavailable method wire_version peer_error classified internal hidden_bad_mirror excluded_bad_mirror subscriptions raw_before_decode |
 | test_results | tools_call resources_read prompts_get output_schema_mismatch explicit_complete malformed_complete wrong_id contradictory missing_legacy missing_modern unknown disabled input_required upload state_only duplicate_member nonfinite disabled_declaration direct_extension unknown_revision task_id_1024 task_id_1025 exact_blob whole_blob_refusal redact truncate files_discovery files_listing files_error files_progress files_complete opaque_text unrelated_meta drop_count no_transfer unsanitizable secret_discovery secret_listing secret_error secret_progress |
-| test_cancellation | distinct_ids owner_context timeout_a disconnect_a b_survives control_deadline body_deadline inactivity absolute unrelated_progress retained_cleanup late_response release_success release_refusal release_write release_timeout release_cancel cancel_no_writer no_legacy_cancel no_session_create no_session_delete no_resume overflow_fresh_call disable_pending redirects_discover redirects_listing redirects_call cookie_isolation session_id_isolation pool_isolation |
+| test_request_lifecycle | distinct_ids owner_context timeout_a disconnect_a b_survives control_deadline body_deadline inactivity absolute unrelated_progress retained_cleanup late_response release_success release_refusal release_write release_timeout release_cancel cancel_no_writer no_legacy_cancel no_session_create no_session_delete no_resume overflow_fresh_call disable_withdraws disable_cancels_drains disable_clears_cache disable_refuses_new disable_keeps_custody redirects_discover redirects_listing redirects_call cookie_isolation session_id_isolation pool_isolation |
 | test_cache | issuer claim_name original_value normalization host_spoof requestor_spoof ip_spoof clientinfo_spoof origin definition revision policy_generation token_rotation scope_loss disconnect invalidate expired stale_refresh stale_failure repeated_cursor incomplete_catalog zero_ttl zero_polls eviction no_custody_delete shared_secret loopback_fetch_count approval_latch no_personal_state unauth_refusal local_restart tighter_ceiling |
-| test_peer_controls | pinned_direct_control gateway_control coexist_http_stdio modern_stdio_refused legacy_20251125 legacy_20250618 legacy_20250326 legacy_20241105 provenance denial redaction installed_identity redirect cookie session_delete fresh_call |
+| test_peer_controls | pinned_direct_control gateway_control coexist_http_stdio modern_stdio_refused legacy_20251125 legacy_20250618 legacy_20250326 legacy_20241105 provenance denial probe_redaction probe_installed_identity probe_redirect probe_cookie probe_session_delete probe_fresh_call |
 | test_production_limits | json_bytes event_bytes response_bytes json_depth json_nodes inflight schema_bytes schema_depth schema_nodes ref_edges catalog_entries catalog_pages catalog_bytes incoming_fields incoming_name_bytes incoming_value_bytes incoming_total outgoing_fields outgoing_name_bytes outgoing_value_bytes outgoing_total descriptor_count descriptor_bytes |
 
 M2 loads the effective configuration through the normal entry point. Assert one operator opt-in succeeds and a second peer refuses atomically. Under defaults assert no modern capability, declaration or new state. Test each disallowed opt-in source independently. A removed or shadowed definition emits the disabled value.
@@ -161,6 +161,7 @@ Run serially in prepared environments with isolated HOME and XDG config before i
 
 ```bash
 set -eu
+unset PYTEST_ADDOPTS
 : "${test_process_home:?fresh private directory for this run}"
 export HOME="$test_process_home" XDG_CONFIG_HOME="$test_process_home/config"
 mkdir -p "$XDG_CONFIG_HOME"
@@ -172,7 +173,9 @@ verify_sdk() {
   local version=$1
   shift
   "$@" -c 'import sys; from importlib.metadata import version; assert version("mcp") == sys.argv[1]' "$version"
-  local family file node ids case_id
+  local family file node ids case_id family_count=0
+  local expected="$test_evidence_dir/$version.expected"
+  : > "$expected"
   while IFS='|' read -r _ family ids _; do
     case "$family" in
       ' test_operator_gate ') file=config ;;
@@ -181,18 +184,46 @@ verify_sdk() {
       *) continue ;;
     esac
     family=${family// /}
+    family_count=$((family_count + 1))
+    [[ -n ${ids// /} ]] || return 1
     local mark='not slow and not live'
     if [[ $family == test_production_limits ]]; then mark=slow; fi
     node="tests/test_mcp_modern_${file}.py::$family"
     "$@" scripts/pytest_temp.py -- --collect-only -q -m "$mark" "$node" >"$test_evidence_dir/$version-$family.collection"
     for case_id in $ids; do
+      printf '%s\n' "$node[$case_id]" >> "$expected"
       grep -Fxq "$node[$case_id]" "$test_evidence_dir/$version-$family.collection" || return 1
     done
   done < <(sed -n '/^| Family | Required parameter IDs |/,/^$/p' plans/phase-plan-v14-MODERN.md)
+  [[ $family_count == 11 ]] || return 1
   "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_config.py -q --junitxml="$test_evidence_dir/$version-V0.xml"
-  "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_adapter.py tests/test_mcp_result_guards.py -q --junitxml="$test_evidence_dir/$version-V1.xml"
+  local transport_tests=()
+  if [[ $version == 2.3.0 ]]; then transport_tests=(tests/test_transport_http.py tests/test_http_transport.py); fi
+  "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_adapter.py tests/test_mcp_result_guards.py "${transport_tests[@]}" -q --junitxml="$test_evidence_dir/$version-V1.xml"
   "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_adapter.py::test_production_limits -m slow -q --junitxml="$test_evidence_dir/$version-V1-heavy.xml"
   "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_probe.py -q --junitxml="$test_evidence_dir/$version-V2.xml"
+  "$@" - "$expected" "$test_evidence_dir" "$version" <<'PYTHON'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+expected_file, directory, version = sys.argv[1:]
+required = set(Path(expected_file).read_text().splitlines())
+if len({node.split("[", 1)[0] for node in required}) != 11:
+    raise SystemExit("Expected eleven distinct parameter families")
+passed = set()
+for packet in ("V0", "V1", "V1-heavy", "V2"):
+    report = ET.parse(Path(directory) / f"{version}-{packet}.xml")
+    for case in report.iter("testcase"):
+        module = case.attrib["classname"].split(".")[-1]
+        node = f"tests/{module}.py::{case.attrib['name']}"
+        if node in required:
+            if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+                raise SystemExit(f"Required case did not pass: {node}")
+            passed.add(node)
+if required - passed:
+    raise SystemExit(f"Missing passed cases: {sorted(required - passed)}")
+PYTHON
 }
 verify_sdk 2.2.0 uv run --locked python
 verify_sdk 2.3.0 "${candidate_python:?absolute prepared 2.3.0 interpreter}"
@@ -203,7 +234,7 @@ Compare the selected JUnit case IDs with the inventory as well: every required c
 ## Acceptance Criteria
 
 - [ ] EC-MODERN-1 — A valid route reaches the peer once. Unauthorized metadata, network schema retrieval, partial catalogs or any incorrect refusal falsify the gate. Proving and falsifying pairs: `tests/test_mcp_modern_config.py::test_operator_gate`, `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_mirrors`, `tests/test_mcp_modern_adapter.py::test_schema`, `tests/test_mcp_modern_adapter.py::test_limits`, `tests/test_mcp_modern_adapter.py::test_production_limits`, `tests/test_mcp_modern_adapter.py::test_refusal_order`.
-- [ ] EC-MODERN-2 — One complete result reaches its authorized caller. Replay, cross-request leakage, an enabled extension or failed independent call falsifies the gate. Proving and falsifying pairs: `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_results`, `tests/test_mcp_modern_adapter.py::test_cancellation`, `tests/test_mcp_modern_adapter.py::test_cache`.
+- [ ] EC-MODERN-2 — One complete result reaches its authorized caller. Replay, cross-request leakage, an enabled extension or failed independent call falsifies the gate. Proving and falsifying pairs: `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_results`, `tests/test_mcp_modern_adapter.py::test_request_lifecycle`, `tests/test_mcp_modern_adapter.py::test_cache`.
 - [ ] EC-MODERN-3 — Both direct and gateway pilot receipts and all legacy controls are required. A missing direct observation, changed authorization/redaction/provenance or inferred support leaves the gate open. Proving and falsifying pairs: `tests/test_mcp_modern_probe.py::test_peer_controls`.
 
 ## Spec Closeout Plan
