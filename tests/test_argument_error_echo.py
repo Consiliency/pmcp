@@ -2190,6 +2190,7 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("tasks_get", "GatewayAuditEvent.server_name"): _LOOKUP,
     ("tasks_get", "GatewayAuditEvent.task_id"): _LOOKUP,
     ("tasks_result", "GatewayAuditEvent.server_name"): _LOOKUP,
+    ("tasks_result", "ResultGuardObservation.server_name"): _LOOKUP,
     ("tasks_result", "GatewayAuditEvent.task_id"): _LOOKUP,
     ("tasks_result", "process_output.redact"): _DERIVED,
     ("tasks_cancel", "GatewayAuditEvent.server_name"): _LOOKUP,

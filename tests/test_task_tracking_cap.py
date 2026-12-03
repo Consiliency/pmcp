@@ -1169,7 +1169,9 @@ def test_every_tasks_cancel_goes_through_the_one_sender() -> None:
         return None
 
     assert _owned(names_the_method) == {
-        ("client/manager.py", "_send_task_cancel", "tasks/cancel")
+        ("client/manager.py", "_send_task_cancel", "tasks/cancel"),
+        # The value-free audit method enum names it without dispatching it.
+        ("client/result_guard.py", "<module>", "tasks/cancel"),
     }
 
 
@@ -2245,8 +2247,11 @@ def test_every_downstream_request_method_is_classified() -> None:
                 ):
                     tasks_constants.add((func.name, n.value))
     assert sends == SEND_METHODS
-    # every `tasks/*` string in src/pmcp is the method of a bound send
-    assert tasks_constants == {(func, method) for func, method in TASK_SENDS}
+    # Task literals identify bound sends, plus the decoded-payload guard's
+    # fixed audit observation. SEND_METHODS still permits no additional send.
+    assert tasks_constants == {(func, method) for func, method in TASK_SENDS} | {
+        ("tasks_result", "tasks/result"),
+    }
 
 
 @pytest.mark.asyncio

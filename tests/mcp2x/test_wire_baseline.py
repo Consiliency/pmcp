@@ -13,7 +13,7 @@ import pytest
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.testclient import TestClient
 
-from pmcp.client.manager import ClientManager, DownstreamError
+from pmcp.client.manager import ClientManager, UnsupportedProtocolVersion
 from pmcp.server import GatewayServer
 from pmcp.transport.http import create_http_app
 from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig, ServerStatusEnum
@@ -215,7 +215,8 @@ async def test_downstream_legacy_initialize_and_read(downstream, version):
 
 
 @pytest.mark.asyncio
-async def test_downstream_modern_only_negotiation_unsupported(downstream):
+@pytest.mark.parametrize("public", [False, True])
+async def test_downstream_modern_only_negotiation_unsupported(downstream, public):
     peer, config = downstream(None)
     headers, body = _modern_request("server/discover")
     with httpx2.Client(transport=httpx2.MockTransport(peer.respond)) as control:
@@ -223,34 +224,40 @@ async def test_downstream_modern_only_negotiation_unsupported(downstream):
         assert result["supportedVersions"] == [MODERN]
     manager = ClientManager()
     try:
-        with pytest.raises(DownstreamError) as refused:
-            await manager._connect_streamable_http(config)
-        assert refused.value.code == -32022
-        assert refused.value.data["supported"] == [MODERN]
+        if public:
+            assert await manager.connect_server(config) == [
+                f"Failed to connect to {config.name}: "
+                "UnsupportedProtocolVersion: downstream protocol is unsupported"
+            ]
+        else:
+            with pytest.raises(UnsupportedProtocolVersion):
+                await manager._connect_streamable_http(config)
         assert manager.get_server_status(config.name).status == ServerStatusEnum.ERROR
-        # Pre-R6, the message triggers one legacy fallback despite the
-        # structured error. Only the independent control sent discover.
-        assert peer.offers == [LEGACY, "2024-11-05"]
-        assert peer.methods == ["server/discover", "initialize", "initialize"]
+        assert peer.offers == [LEGACY]
+        assert peer.methods == ["server/discover", "initialize"]
+        assert config.name not in manager._clients
     finally:
         await manager.disconnect_all()
 
 
 @pytest.mark.asyncio
-async def test_downstream_unknown_selection_tolerated_without_modern_discovery(
-    downstream,
-):
-    """Pre-R6 observation: accepting an unknown selection is not modern support."""
-    unknown = "2099-01-01"
-    peer, config = downstream(unknown)
+@pytest.mark.parametrize("public", [False, True])
+async def test_downstream_unknown_selection_refused(downstream, public):
+    peer, config = downstream("2099-01-01")
     manager = ClientManager()
     try:
-        await manager._connect_streamable_http(config)
-        status = manager.get_server_status(config.name)
-        assert status.status == ServerStatusEnum.ONLINE
-        assert status.protocol_version == unknown
+        if public:
+            assert await manager.connect_server(config) == [
+                f"Failed to connect to {config.name}: "
+                "UnsupportedProtocolVersion: downstream protocol is unsupported"
+            ]
+        else:
+            with pytest.raises(UnsupportedProtocolVersion):
+                await manager._connect_streamable_http(config)
+        assert manager.get_server_status(config.name).status == ServerStatusEnum.ERROR
         assert peer.offers == [LEGACY]
-        assert peer.methods[:2] == ["initialize", "notifications/initialized"]
-        assert "server/discover" not in peer.methods
+        assert peer.methods == ["initialize"]
+        assert config.name not in manager._clients
+        assert not manager.get_all_tools()
     finally:
         await manager.disconnect_all()

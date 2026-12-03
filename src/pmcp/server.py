@@ -303,6 +303,9 @@ class GatewayServer:
             guidance_config=self._guidance_config,
             descriptions_cache_path=self._descriptions_cache_path,
         )
+        self._client_manager.set_result_guard_sink(
+            self._gateway_tools.record_result_guard
+        )
         if self._audit_jsonl is not None:
             self._scoped_advisor_audit = ScopedAdvisorAudit(
                 self._audit_jsonl, policy_digest=self._policy_manager.policy_digest

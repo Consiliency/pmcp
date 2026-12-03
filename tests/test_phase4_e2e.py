@@ -213,6 +213,7 @@ async def test_phase4_task_gateway_smoke() -> None:
             status=ServerStatusEnum.ONLINE,
             tool_count=1,
             server_capabilities={"tasks": {}},
+            protocol_version="2025-11-25",
         ),
     )
     manager._send_request = AsyncMock(

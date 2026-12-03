@@ -42,6 +42,13 @@ from pmcp.auth import (
     sanitize_url_elicitation_url,
 )
 
+from pmcp.client.result_guard import (
+    FILES_META_KEY,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    GuardReason,
+    ResultGuardObservation,
+    sanitize_files_metadata,
+)
 from pmcp.client.manager import (
     ClientManager,
     _kill_process_tree_now,
@@ -1113,6 +1120,24 @@ class GatewayTools:
             return None
         return TraceContextInfo.model_validate(values)
 
+    def record_result_guard(self, observation: ResultGuardObservation) -> None:
+        """Record enforcement without replacing the enclosing invocation audit."""
+        token = _LAST_AUDIT.set(_LAST_AUDIT.get())
+        try:
+            self._audit(
+                method=observation.method,
+                action="result_guard",
+                outcome="refused" if observation.result_guard_reason else "success",
+                started_at=time.monotonic(),
+                protocol_version=observation.protocol_version,
+                server_name=observation.server_name,
+                dropped_meta_key=observation.dropped_meta_key,
+                dropped_meta_count=observation.dropped_meta_count,
+                result_guard_reason=observation.result_guard_reason,
+            )
+        finally:
+            _LAST_AUDIT.reset(token)
+
     def _audit(
         self,
         *,
@@ -1128,6 +1153,9 @@ class GatewayTools:
         auth_event: AuthEventKind | None = None,
         error: str | None = None,
         trace_context: TraceContextInfo | None = None,
+        dropped_meta_key: Literal["io.modelcontextprotocol/files"] | None = None,
+        dropped_meta_count: int | None = None,
+        result_guard_reason: GuardReason | None = None,
     ) -> None:
         safe_error = None
         if error:
@@ -1149,6 +1177,9 @@ class GatewayTools:
                 auth_event=auth_event,
                 error=safe_error,
                 trace_present=trace_context is not None,
+                dropped_meta_key=dropped_meta_key,
+                dropped_meta_count=dropped_meta_count,
+                result_guard_reason=result_guard_reason,
             )
         )
         _LAST_AUDIT.set(self._audit_events[-1])
@@ -7399,6 +7430,21 @@ class GatewayTools:
                     result_payload = decoded
                     if not isinstance(result_payload, str):
                         break
+            result_payload, dropped = sanitize_files_metadata(result_payload)
+            if dropped:
+                status = self._client_manager.get_server_status(parsed.server_name)
+                version = status.protocol_version if status is not None else None
+                self.record_result_guard(
+                    ResultGuardObservation(
+                        method="tasks/result",
+                        protocol_version=version
+                        if version in SUPPORTED_PROTOCOL_VERSIONS
+                        else None,
+                        server_name=parsed.server_name,
+                        dropped_meta_count=dropped,
+                        dropped_meta_key=FILES_META_KEY,
+                    )
+                )
             max_bytes = None
             if parsed.options and parsed.options.max_output_chars:
                 max_bytes = parsed.options.max_output_chars * 4
