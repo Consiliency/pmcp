@@ -2153,6 +2153,11 @@ def test_loop_shutdown_kills_the_process_tree(phase: str, tmp_path: Path) -> Non
 
 # (module, enclosing function, "reraises" | "absorbs") -> (count, why).
 _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
+    ("client/probe.py", "probe_server", "absorbs"): (
+        1,
+        "diagnostic boundary: disposable transport has unwound; returns the "
+        "frozen cancelled reason and starts no further attempt (test_mcp_probe)",
+    ),
     ("atomic_write.py", "_open_windows", "reraises"): (
         1,
         "closes the Windows handle not yet converted to a descriptor "

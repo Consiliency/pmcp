@@ -2208,6 +2208,7 @@ def test_the_after_await_scan_sees_a_handler_lookup() -> None:
 #: (rev 6): a method passed as a variable or keyword would appear here, and
 #: every `tasks/*` method must be one of TASK_SENDS.
 SEND_METHODS = {
+    ("observe", "'server/discover'"),  # isolated probe; no task custody
     ("call_tool_with_task", "'tools/call'"),
     ("_fetch_task", "'tasks/get'"),
     ("get_task_result_with_task", "'tasks/result'"),
