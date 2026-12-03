@@ -27,8 +27,6 @@ jobs:
     env:
       FLOOR: "2.2.0"
       CANDIDATE: "2.3.0"
-      RAW: ${{ runner.temp }}/sdk-qualification/raw
-      SAFE: ${{ runner.temp }}/sdk-qualification/safe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +47,13 @@ jobs:
       - name: Resolve one environment per SDK release
         run: |
           set -euo pipefail
+          # RAW and SAFE for this and the later steps. The `runner` context
+          # is not available in job-level `env`.
+          RAW="$RUNNER_TEMP/sdk-qualification/raw"
+          {
+            echo "RAW=$RAW"
+            echo "SAFE=$RUNNER_TEMP/sdk-qualification/safe"
+          } >> "$GITHUB_ENV"
           mkdir -p "$RAW"
           uv export --locked --all-extras --no-emit-project --no-hashes \
             --format requirements-txt -o "$RUNNER_TEMP/locked.txt"
