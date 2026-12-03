@@ -1952,8 +1952,11 @@ gateway sends one `server/discover` with the full per-request metadata
 then the listings of the allowed routes, and publishes the peer's tools,
 resources and prompts as `peer::name` entries, all at once. A failed or
 invalid discovery or listing publishes nothing; there is no fallback to
-`initialize` and no retry. Startup waits for this at most 30 seconds in
-all; on failure the gateway starts without the peer. That entry never takes
+`initialize` and no retry. Startup and each `gateway.refresh` wait for this
+at most 30 seconds in all; on failure the gateway starts (or the refresh
+returns) without the peer. While the peer is down, every accepted refresh
+returns `ok: false` with the fixed "not applied" error and contacts the peer
+again. That entry never takes
 the legacy route while it is opted in, also when its definition could not
 be applied.
 

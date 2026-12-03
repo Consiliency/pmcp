@@ -6574,16 +6574,17 @@ class ClientManager:
             )
         return pending
 
-    def _note_modern_drops(self, method: str, count: int) -> None:
+    def _note_modern_drops(self, server_name: str, method: str, count: int) -> None:
+        """Files-key drops of one adapter, attributed to the entry that
+        adapter was built for (bound per candidate, never looked up)."""
         if self._result_guard_sink is None or method not in _MODERN_GUARD_METHODS:
             return
-        adapter = self._modern or self._modern_building
         self._result_guard_sink(
             ResultGuardObservation(
                 method=method,  # type: ignore[arg-type]
                 protocol_version=None,
                 dropped_meta_count=count,
-                server_name=adapter.config.server_name if adapter else None,
+                server_name=server_name,
                 dropped_meta_key=FILES_META_KEY,
             )
         )
@@ -6628,7 +6629,7 @@ class ClientManager:
             current,
             credential=credential,
             limits=self._modern_limits,
-            drop_sink=self._note_modern_drops,
+            drop_sink=functools.partial(self._note_modern_drops, current.server_name),
             clock=self._clock,
         )
 
@@ -6656,12 +6657,29 @@ class ClientManager:
         self._modern_entry = current.server_name if current is not None else None
         catalog: ModernCatalog | None = None
         candidate: ModernAdapter | None = None
+        # The whole callback is one cleanup scope: a failure or cancellation
+        # anywhere -- the build, the legacy displacement, the drain after the
+        # swap -- retires the candidate and the previous peer, so no adapter
+        # is ever live with a definition the gateway did not record.
         try:
             if current is not None:
                 candidate = self._modern_candidate(current)
                 self._modern_building = candidate
                 if self._modern_binding == "local_stdio":
                     catalog = await candidate.build()
+                if current.server_name in self._clients:
+                    # The same entry connected on the legacy route before it
+                    # was opted in: it leaves that route before the modern
+                    # catalog is published, so its teardown cannot withdraw it.
+                    await self.disconnect_server(current.server_name, force=True)
+            # Swap, synchronously: the candidate is no longer "being built",
+            # the previous peer is retired, and the candidate goes in whole.
+            self._modern_building = None
+            drained = self._retire_modern_now()
+            if candidate is not None and current is not None:
+                self._install_modern(candidate, current.server_name, catalog)
+            if drained:
+                await asyncio.gather(*drained, return_exceptions=True)
         except BaseException as exc:
             if candidate is not None:
                 candidate.disable_now()
@@ -6670,33 +6688,25 @@ class ClientManager:
                 logger.warning(MODERN_CHANGE_FAILED)
                 raise ModernConfigRefused() from None
             raise
-        # Swap, synchronously: the candidate is no longer "being built", the
-        # previous peer is retired, and the candidate goes in whole.
-        self._modern_building = None
-        drained = self._retire_modern_now()
-        if candidate is not None and current is not None:
-            name = current.server_name
-            self._modern = candidate
-            if catalog is not None:
-                self._modern_excluded = frozenset(
-                    make_tool_id(name, tool) for tool in catalog.excluded
-                )
-                if catalog.tools:
-                    self._index_tools(name, catalog.tools)
-                if catalog.resources:
-                    self._index_resources(name, catalog.resources)
-                if catalog.prompts:
-                    self._index_prompts(name, catalog.prompts)
-            if name not in self._clients:
-                self._lazy_configs.pop(name, None)
-                self._servers.pop(name, None)
-        if drained:
-            await asyncio.gather(*drained, return_exceptions=True)
-        if current is not None and current.server_name in self._clients:
-            # The same entry connected on the legacy route before it was
-            # opted in: it leaves that route.
-            await self.disconnect_server(current.server_name, force=True)
-            self._lazy_configs.pop(current.server_name, None)
+
+    def _install_modern(
+        self, adapter: ModernAdapter, name: str, catalog: ModernCatalog | None
+    ) -> None:
+        """Install ``adapter`` and its whole catalog, synchronously."""
+        self._modern = adapter
+        if catalog is not None:
+            self._modern_excluded = frozenset(
+                make_tool_id(name, tool) for tool in catalog.excluded
+            )
+            if catalog.tools:
+                self._index_tools(name, catalog.tools)
+            if catalog.resources:
+                self._index_resources(name, catalog.resources)
+            if catalog.prompts:
+                self._index_prompts(name, catalog.prompts)
+        if name not in self._clients:
+            self._lazy_configs.pop(name, None)
+            self._servers.pop(name, None)
 
     async def _modern_dispatch(
         self,

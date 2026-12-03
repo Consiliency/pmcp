@@ -304,9 +304,9 @@ async def decode_sse(
 ) -> AsyncIterator[bytes]:
     """Yield the ``data`` payload of each complete SSE event, bounded.
 
-    Linear: bytes accumulate in one ``bytearray`` and a cursor finds line
-    ends from where the last search stopped; consumed bytes are dropped once
-    per chunk. The cumulative byte count is checked on every chunk and each
+    Linear: bytes accumulate in one ``bytearray`` and the line-end search
+    resumes where the last one stopped, across chunks, so a line split over
+    many chunks is scanned once; consumed bytes are dropped once per chunk. The cumulative byte count is checked on every chunk and each
     event's bytes (its lines and the line being read) as they arrive.
     Fields other than ``data`` are ignored: there is no resume, so
     ``id``/``retry`` mean nothing here. An event is dispatched only at its
@@ -315,7 +315,8 @@ async def decode_sse(
     """
     total = 0
     buffer = bytearray()
-    start = 0
+    start = 0  # where the current line begins
+    scan = 0  # where the next line-end search resumes
     data: list[bytes] = []
     event_size = 0
     async for chunk in chunks:
@@ -324,21 +325,28 @@ async def decode_sse(
             raise AdapterRefused("budget_exceeded")
         if start:
             del buffer[:start]
+            scan -= start
             start = 0
         buffer += chunk
         while True:
-            found = _EOL.search(buffer, start)
+            found = _EOL.search(buffer, max(start, scan))
             if found is None:
+                # Every byte up to here holds no line end: never searched
+                # again, however many chunks the line spans.
+                scan = len(buffer)
                 if event_size + len(buffer) - start > event_bytes:
                     raise AdapterRefused("budget_exceeded")
                 break
             cut = found.start()
             if buffer[cut] == 0x0D and cut + 1 == len(buffer):
-                # A trailing CR may be the first half of CRLF: wait for more.
+                # A trailing CR may be the first half of CRLF: resume at it
+                # when more bytes arrive.
+                scan = cut
                 break
             skip = 2 if buffer[cut : cut + 2] == b"\r\n" else 1
             line = bytes(buffer[start:cut])
             start = cut + skip
+            scan = start
             if not line:
                 if data:
                     yield b"\n".join(data)

@@ -246,6 +246,7 @@ class Gateway:
         self,
         url: str,
         routes: tuple[str, ...] = ("tools/call",),
+        name: str = "peer",
         **modern: Any,
     ) -> None:
         origin = url.rsplit("/", 1)[0]
@@ -256,7 +257,7 @@ class Gateway:
         }
         block.update(modern)
         entry = {"type": "http", "url": url, "modern": block}
-        self.operator.write_text(json.dumps({"mcpServers": {"peer": entry}}))
+        self.operator.write_text(json.dumps({"mcpServers": {name: entry}}))
 
     def opt_out(self) -> None:
         self.operator.write_text(json.dumps({"mcpServers": {}}))
@@ -818,6 +819,134 @@ async def _callback_disables(
     assert len(peer.calls("tools/call")) == calls
 
 
+async def _legacy_opt_in(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # The entry is connected on the legacy route with a tool of its own; the
+    # opt-in displaces it before the modern catalog is published, so the
+    # displacement cannot withdraw that catalog.
+    from pmcp.client.manager import ManagedClient
+    from pmcp.types import (
+        RemoteMcpServerConfig,
+        ResolvedServerConfig,
+        ServerStatus,
+        ServerStatusEnum,
+    )
+
+    legacy = ManagedClient(
+        config=ResolvedServerConfig(
+            name="peer",
+            source="custom",
+            config=RemoteMcpServerConfig(type="http", url=peer.url),
+        )
+    )
+    legacy.status = ServerStatus(
+        name="peer", status=ServerStatusEnum.ONLINE, tool_count=1
+    )
+    gw.manager._clients["peer"] = legacy
+    gw.manager._index_tools(
+        "peer", [{"name": "legacy_tool", "inputSchema": {"type": "object"}}]
+    )
+    assert gw.manager.get_tool("peer::legacy_tool") is not None
+    await enabled(gw, peer)
+    assert "peer" not in gw.manager._clients
+    assert gw.manager.get_tool("peer::legacy_tool") is None
+    assert gw.manager.get_tool("peer::echo") is not None
+    status = gw.manager.get_server_status("peer")
+    assert status is None or status.status != ServerStatusEnum.LAZY
+    assert (await gw.invoke()).ok
+
+
+async def _cancel_after_swap(
+    gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
+) -> None:
+    # A refresh cancelled while it drains the previous peer's calls, after
+    # the replacement was installed: the replacement is retired too, never
+    # left live under a definition the gateway did not record, and a later
+    # opt-out leaves no peer.
+    await enabled(gw, peer)
+    old = gw.manager._modern
+    assert old is not None
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = old._exchange
+
+    async def slow(method: str, *a: Any, **k: Any) -> Any:
+        if method == "tools/call":
+            entered.set()
+            try:
+                await release.wait()
+            finally:
+                draining.set()
+                await release.wait()
+        return await original(method, *a, **k)
+
+    monkeypatch.setattr(old, "_exchange", slow)
+    pending = asyncio.create_task(gw.invoke())
+    await entered.wait()
+    monkeypatch.setattr(gw.manager, "cancel_all_pending_requests", lambda: 0)
+    gw.opt_in(peer.url + "?replacement=1")
+    refresh = asyncio.create_task(gw.refresh(force=True))
+    await asyncio.wait_for(draining.wait(), 5)
+    replacement = gw.manager._modern
+    assert replacement is not None and replacement is not old
+    refresh.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await refresh
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert gw.manager._modern is None and replacement.disabled
+    assert gw.tools._modern_dirty
+    assert not (await gw.invoke()).ok
+    gw.opt_out()
+    assert (await gw.refresh()).ok
+    assert gw.manager._modern is None and gw.tools._modern_config is None
+
+
+async def _aggregate_deadline(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # One deadline over the whole build: each request is under its own
+    # ceiling, together they are over the aggregate.
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, build_seconds=0.15, control_seconds=2
+    )
+
+    async def delayed(seen: Seen) -> bytes:
+        await asyncio.sleep(0.1)
+        return peer._default(seen)
+
+    peer.override["server/discover"] = delayed
+    peer.override["tools/list"] = delayed
+    gw.opt_in(peer.url)
+    await asyncio.wait_for(not_applied(gw), 5)
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, build_seconds=5
+    )
+    assert (await gw.refresh()).ok and (await gw.invoke()).ok
+
+
+async def _concurrent_removals(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(seen: Seen) -> bytes:
+        entered.set()
+        await release.wait()
+        return peer._default(seen)
+
+    peer.override["tools/list"] = delayed
+    gw.opt_in(peer.url + "?replacement=1")
+    first = asyncio.create_task(gw.refresh())
+    await entered.wait()
+    candidate = gw.manager._modern_building
+    assert candidate is not None
+    gw.opt_out()
+    results = await asyncio.gather(gw.refresh(force=True), gw.refresh(force=True))
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert all(r.ok for r in results)
+    assert gw.manager._modern is None and gw.tools._modern_config is None
+    assert candidate.disabled
+
+
 DISCOVERY = {
     "discover": _discover,
     "wrong_id": _wrong_id,
@@ -846,6 +975,10 @@ DISCOVERY = {
     "legacy_filter": _legacy_filter,
     "server_wiring": _server_wiring,
     "callback_disables": _callback_disables,
+    "legacy_opt_in": _legacy_opt_in,
+    "cancel_after_swap": _cancel_after_swap,
+    "aggregate_deadline": _aggregate_deadline,
+    "concurrent_removals": _concurrent_removals,
 }
 
 
@@ -1324,6 +1457,7 @@ def _schema_case(kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 LIMITS = [
+    "sse_long_line",
     "json_scan_linear",
     "nodes_before_parse",
     "json_bytes",
@@ -1347,6 +1481,37 @@ LIMITS = [
 async def test_limits(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if case == "sse_long_line":
+        # One long line delivered in tiny chunks is scanned once: 4x the
+        # bytes must cost well under 16x the time, for 1- and 64-byte chunks.
+        import time
+
+        from pmcp.client.modern_adapter import decode_sse
+
+        async def cost(size: int, step: int) -> float:
+            body = b"data: " + b"x" * size + b"\n\n"
+            best = float("inf")
+            for _ in range(3):
+
+                async def chunks() -> AsyncIterator[bytes]:
+                    for index in range(0, len(body), step):
+                        yield body[index : index + step]
+
+                start = time.perf_counter()
+                events = [
+                    event
+                    async for event in decode_sse(
+                        chunks(), event_bytes=1 << 22, response_bytes=1 << 22
+                    )
+                ]
+                best = min(best, time.perf_counter() - start)
+                assert len(events) == 1 and len(events[0]) == size
+            return best
+
+        for step, small in ((1, 1 << 14), (64, 1 << 17)):
+            a, b = await cost(small, step), await cost(small * 4, step)
+            assert b / max(a, 1e-6) < 8, (step, a, b)
+        return
     if case == "json_scan_linear":
         # The pre-scan is linear: a body of escaped quotes (quadratic for a
         # backtracking string regex) scales with its size. A ratio, not a
@@ -1588,6 +1753,7 @@ RESULTS: dict[str, tuple[Responder, str | None]] = {
         "opaque_text",
         "peer_error",
         "resources_read_upstream",
+        "drop_audit_candidate",
         "overflow_float",
         "invalid_utf8",
         "gzip",
@@ -1711,6 +1877,23 @@ async def test_results(
             )
             no_sentinel(gw.manager._modern.descriptor.capabilities, caplog.text)
             assert (await gw.invoke()).ok
+        elif case == "drop_audit_candidate":
+            # Drops during a build are the candidate's, even while another
+            # entry's adapter is still installed.
+            await enabled(gw, peer)
+            peer.override["server/discover"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "supportedVersions": [REVISION],
+                    "capabilities": {},
+                    "_meta": {FILES: {"uri": SENTINEL}},
+                }
+            )
+            gw.opt_in(peer.url, name="other")
+            assert (await gw.refresh()).ok
+            assert [(o.method, o.server_name) for o in observations] == [
+                ("server/discover", "other")
+            ]
         elif case == "resources_read_upstream":
             # Through the upstream resources/read handler, both spellings:
             # the listed URI and its server-qualified form. The modern origin
