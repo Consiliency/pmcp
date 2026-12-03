@@ -5752,7 +5752,7 @@ class TestUpdateServerVersionRepair:
 
     @pytest.mark.asyncio
     async def test_update_server_regenerates_tools_from_live_connection(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
     ):
         """Restart gives update_server a live tool list -- use it.
 
@@ -5780,6 +5780,7 @@ class TestUpdateServerVersionRepair:
                 input_schema={"type": "object", "properties": {}},
                 tags=["new"],
                 risk_hint=RiskHint.HIGH,
+                risk_hint_source="server",
             )
         ]
         client_manager = MockClientManager(live_tools)
@@ -5787,6 +5788,7 @@ class TestUpdateServerVersionRepair:
             client_manager=client_manager,  # type: ignore
             policy_manager=PolicyManager(),
             descriptions_cache=cache,
+            descriptions_cache_path=tmp_path / "descriptions.yaml",
         )
         self._wire_success(gt, monkeypatch, latest_version="0.2.0")
 
@@ -5797,6 +5799,11 @@ class TestUpdateServerVersionRepair:
         assert [t.name for t in entry.tools] == ["new_tool"]
         assert entry.tools[0].tags == ["new"]
         assert entry.tools[0].risk_hint == "high"
+        assert entry.tools[0].risk_hint_source == "server"
+        from pmcp.manifest.refresher import load_descriptions_cache
+
+        persisted = load_descriptions_cache(tmp_path / "descriptions.yaml")
+        assert persisted.servers["playwright"].tools[0].risk_hint_source == "server"
         assert entry.generated_at != old_generated_at
         # Deliberately unchanged -- see docstring.
         assert entry.capability_summary == old_summary

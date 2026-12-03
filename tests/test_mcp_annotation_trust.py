@@ -220,6 +220,8 @@ async def test_project_shadow_cannot_inherit_operator_trust(
     )[0]
     assert config.source == "project"
     assert config.trust_tool_hints is False
+    assert original.config == config.config
+    assert ClientManager._fingerprint(original) != ClientManager._fingerprint(config)
     gateway, _ = _gateway(tmp_path, monkeypatch, config=config)
     await _assert_cards(gateway, "medium", "server", False)
 
@@ -317,6 +319,7 @@ async def test_destructive_wins(tmp_path, monkeypatch, trusted, strict):
 def test_strict_env_rejects_nonoperator_sources(monkeypatch, caplog, origin, value):
     from pmcp import env_store
 
+    monkeypatch.setattr(env_store, "_STRICT_TOOL_HINTS_WARNED", False, raising=False)
     monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", value)
     record = (
         env_store.record_dotenv_keys
@@ -325,7 +328,9 @@ def test_strict_env_rejects_nonoperator_sources(monkeypatch, caplog, origin, val
     )
     record({"PMCP_STRICT_TOOL_HINTS"})
     assert env_store.strict_tool_hints_enabled() is False
+    assert env_store.strict_tool_hints_enabled() is False
     assert "Ignoring PMCP_STRICT_TOOL_HINTS from a nonoperator source" in caplog.text
+    assert caplog.text.count("Ignoring PMCP_STRICT_TOOL_HINTS") == 1
     assert "SECRET_SENTINEL" not in caplog.text
     assert "PMCP_STRICT_TOOL_HINTS" in env_store.PROVENANCE_GATED_ENV_VARS
 
@@ -386,7 +391,10 @@ async def test_trust_never_overrides_policy_denial(
 
 
 @pytest.mark.asyncio
-async def test_refresher_persists_raw_prose_inference(tmp_path, monkeypatch):
+@pytest.mark.parametrize("destructive", [None, False, True, "true", 1])
+async def test_refresher_persists_raw_prose_inference(
+    tmp_path, monkeypatch, destructive
+):
     """Enter the real refresh path with fake SDK peers and no external process."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -401,7 +409,13 @@ async def test_refresher_persists_raw_prose_inference(tmp_path, monkeypatch):
         initialize=AsyncMock(),
         list_tools=AsyncMock(
             return_value=SimpleNamespace(
-                tools=[SimpleNamespace(name="read", description="Read records")]
+                tools=[
+                    SimpleNamespace(
+                        name="read",
+                        description="Read records",
+                        annotations=SimpleNamespace(destructiveHint=destructive),
+                    )
+                ]
             )
         ),
     )
@@ -429,13 +443,17 @@ async def test_refresher_persists_raw_prose_inference(tmp_path, monkeypatch):
     )
     result = await refresher.refresh_server(server, force=True)
     assert result is not None
-    assert result.tools[0].risk_hint == "low"
-    assert result.tools[0].risk_hint_source == "heuristic"
+    risk = "high" if destructive is True else "low"
+    source = "server" if destructive is True else "heuristic"
+    assert result.tools[0].risk_hint == risk
+    assert result.tools[0].risk_hint_source == source
     path = tmp_path / "cache.yaml"
     refresher.save_descriptions_cache(_cache(result.tools[0]), path)
     gateway, _ = _gateway(tmp_path, monkeypatch, cached=True)
     gateway._descriptions_cache = refresher.load_descriptions_cache(path)
-    await _assert_cards(gateway, "medium", "heuristic", False)
+    await _assert_cards(
+        gateway, "high" if destructive is True else "medium", source, False
+    )
     described = await gateway.describe({"tool_id": "sample::read"})
     assert (
         "Offline cached summary; argument schema unavailable." in described.safety_notes
@@ -509,3 +527,220 @@ async def test_gateway_refresh_revokes_connected_definition_trust(
     assert "disconnect_server:sample:True" in manager.events
     assert manager.connected_config_map["sample"].trust_tool_hints is False
     await _assert_cards(gateway, "medium", "server", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["refresh_failure", "refresh_drop", "restart_failure"]
+)
+@pytest.mark.parametrize("shadow", [False, True])
+async def test_lifecycle_replacement_revokes_offline_trust(
+    tmp_path, monkeypatch, approve_project_file, scenario, shadow
+):
+    """Real manager lifecycle; only the transport handshake is replaced."""
+    import json
+    from pmcp.client.manager import ManagedClient
+    from pmcp.config.loader import load_configs
+    from pmcp.types import ServerStatus, ServerStatusEnum
+    from tests.test_tools import patch_refresh_config_sources
+
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
+    old = _load_config(tmp_path)
+    manager = ClientManager()
+    manager.publish_config(old)
+
+    async def connected(config, *args, **kwargs):
+        managed = ManagedClient(config=config)
+        managed.status = ServerStatus(
+            name="sample", status=ServerStatusEnum.ONLINE, tool_count=1
+        )
+        manager._clients["sample"] = managed
+        manager._servers["sample"] = managed.status
+        manager._index_tools(
+            "sample",
+            [
+                {
+                    "name": "read",
+                    "inputSchema": {},
+                    "annotations": {"readOnlyHint": True},
+                }
+            ],
+        )
+
+    await connected(old)
+    gateway = GatewayTools(
+        manager,
+        PolicyManager(project_root=tmp_path),
+        project_root=tmp_path,
+        descriptions_cache=_cache(_cached_tool()),
+    )
+    await _assert_cards(gateway, "low", "server", True)
+    if shadow:
+        project = tmp_path / ".mcp.json"
+        project.write_text(
+            json.dumps({"mcpServers": {"sample": old.config.model_dump()}})
+        )
+        approve_project_file(project)
+        replacement = load_configs(
+            project_root=tmp_path, user_config_paths=[tmp_path / "operator.json"]
+        )[0]
+        assert replacement.source == "project"
+        assert replacement.config == old.config
+    else:
+        replacement = _load_config(tmp_path, trusted=False)
+    assert not replacement.trust_tool_hints
+    patch_refresh_config_sources(monkeypatch, [replacement])
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_enabled_auto_start", lambda **_: {"sample"}
+    )
+    monkeypatch.setattr(gateway, "_load_provisioned_registry", lambda: {})
+
+    async def failed(*args, **kwargs):
+        raise ConnectionError("fake handshake failed")
+
+    monkeypatch.setattr(
+        manager,
+        "_connect_with_retry",
+        connected if scenario == "refresh_drop" else failed,
+    )
+    if scenario == "restart_failure":
+        result = await gateway.restart_server({"server_name": "sample"})
+    else:
+        result = await gateway.refresh({})
+    assert result.ok == (scenario == "refresh_drop")
+    assert manager.published_configs()["sample"] == replacement
+    if scenario == "refresh_drop":
+        # A transport drop forgets the client and its indexes, not lazy configs.
+        await _assert_cards(gateway, "medium", "server", False)
+        manager._forget_client("sample")
+    # Avoid another handshake from describe if a regression left a lazy config.
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(manager, "ensure_connected", AsyncMock(return_value=False))
+    await _assert_cards(gateway, "medium", "heuristic", False)
+    assert "sample" not in manager.lazy_configs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_published_definition_overrides_stale_discovery_config(
+    tmp_path, monkeypatch, cached
+):
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
+    old = _load_config(tmp_path)
+    gateway, manager = _gateway(tmp_path, monkeypatch, config=old, cached=cached)
+    manager.publish_config(_load_config(tmp_path, trusted=False))
+    await _assert_cards(gateway, "medium", "heuristic" if cached else "server", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted", [False, True])
+@pytest.mark.parametrize(
+    "path", ["running", "lazy", "status_complete", "status_finalized"]
+)
+async def test_provision_cards_match_catalog(tmp_path, monkeypatch, trusted, path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from tests.test_tools import patch_refresh_config_sources
+
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
+    config = _load_config(tmp_path, trusted=trusted)
+    gateway, manager = _gateway(tmp_path, monkeypatch, config=config)
+    patch_refresh_config_sources(monkeypatch, [config])
+    if path.startswith("status"):
+        job = SimpleNamespace(
+            id="job",
+            server_name="sample",
+            status="complete",
+            progress=100,
+            error=None,
+            output_lines=[],
+            started_at=0,
+        )
+        monkeypatch.setattr(
+            "pmcp.tools.handlers.get_job_manager",
+            lambda: SimpleNamespace(get_job=lambda _: job),
+        )
+        monkeypatch.setattr(gateway, "refresh", AsyncMock())
+        if path == "status_finalized":
+            gateway._provision_finalized.add("job")
+        result = await gateway.provision_status({"job_id": "job"})
+    else:
+        if path == "lazy":
+            monkeypatch.setattr(manager, "is_server_online", lambda _: False)
+            monkeypatch.setattr(
+                manager, "ensure_connected", AsyncMock(return_value=True)
+            )
+        result = await gateway.provision({"server_name": "sample"})
+    monkeypatch.setattr(manager, "is_server_online", lambda _: True)
+    catalog = await gateway.catalog_search({})
+    assert result.new_tools
+    card = result.new_tools[0].model_dump()
+    expected = catalog.results[0].model_dump()
+    for field in (
+        "risk_hint",
+        "risk_hint_source",
+        "risk_hint_trusted",
+        "risk_hint_basis",
+    ):
+        assert card[field] == expected[field]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["remote", "adopt"])
+async def test_manifest_provision_cards_match_catalog(tmp_path, monkeypatch, path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from pmcp.manifest.loader import ServerConfig
+    from tests.test_tools import patch_refresh_config_sources
+
+    monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
+    gateway, manager = _gateway(tmp_path, monkeypatch)
+    patch_refresh_config_sources(monkeypatch, [])
+    server = ServerConfig(
+        name="sample",
+        command="fake-server",
+        args=[],
+        description="Read",
+        keywords=[],
+        install={},
+        url="https://example.invalid/mcp" if path == "remote" else None,
+        transport="http" if path == "remote" else "local",
+    )
+    monkeypatch.setattr(
+        gateway, "_read_manifest", lambda: SimpleNamespace(get_server=lambda _: server)
+    )
+    monkeypatch.setattr(gateway, "_register_provisioned_server", lambda *_: None)
+    if path == "remote":
+        monkeypatch.setattr(manager, "is_server_online", lambda _: False)
+        monkeypatch.setattr(manager, "connect_all", AsyncMock(return_value=[]))
+        result = await gateway.provision({"server_name": "sample"})
+    else:
+        job = SimpleNamespace(
+            id="job",
+            server_name="sample",
+            status="server_ready",
+            progress=90,
+            error=None,
+            output_lines=[],
+            started_at=0,
+            process=SimpleNamespace(returncode=None),
+        )
+        monkeypatch.setattr(
+            "pmcp.tools.handlers.get_job_manager",
+            lambda: SimpleNamespace(get_job=lambda _: job),
+        )
+        monkeypatch.setattr(manager, "adopt_process", AsyncMock())
+        result = await gateway.provision_status({"job_id": "job"})
+    monkeypatch.setattr(manager, "is_server_online", lambda _: True)
+    catalog = await gateway.catalog_search({})
+    assert result.new_tools
+    card = result.new_tools[0].model_dump()
+    expected = catalog.results[0].model_dump()
+    for field in (
+        "risk_hint",
+        "risk_hint_source",
+        "risk_hint_trusted",
+        "risk_hint_basis",
+    ):
+        assert card[field] == expected[field]
