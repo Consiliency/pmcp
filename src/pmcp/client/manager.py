@@ -652,6 +652,39 @@ def parse_request_id(request_id: str) -> tuple[str, int] | None:
         return None
 
 
+#: Value-free text of a refused reserved-name peer (no name is echoed).
+RESERVED_NAME_REFUSAL = (
+    "Refused: the server name is reserved for first-party Skills while "
+    "PMCP_SKILLS_FIRST_PARTY is enabled"
+)
+
+
+def _reserved_name(name: str) -> bool:
+    """While the operator's S0 switch is on, a downstream name that
+    case-folds to a reserved first-party ID is never admitted (keyed on the
+    switch alone, even when the SDK disables the route)."""
+    from pmcp.env_store import first_party_skills_switch_on
+    from pmcp.skills.upstream import is_reserved_server_name
+
+    return is_reserved_server_name(name) and first_party_skills_switch_on()
+
+
+def _without_reserved_names(
+    configs: list[ResolvedServerConfig],
+) -> tuple[list[ResolvedServerConfig], list[str]]:
+    """``configs`` without reserved names, and one error per refusal --
+    before anything is published, resolved or connected."""
+    kept: list[ResolvedServerConfig] = []
+    errors: list[str] = []
+    for config in configs:
+        if _reserved_name(config.name):
+            logger.warning(RESERVED_NAME_REFUSAL)
+            errors.append(RESERVED_NAME_REFUSAL)
+            continue
+        kept.append(config)
+    return kept, errors
+
+
 class _ManagerAbandoned(Exception):
     """A connect refused because `ClientManager.abandon_all_now()` ran: the
     gateway is shutting down, and nothing may spawn or register a client
@@ -1869,8 +1902,13 @@ class ClientManager:
         or a reconnect (#499 r1 G1). A config whose fingerprint differs from
         the published one bumps the generation, so every resolution in
         flight for the old one is discarded.
+
+        Raises ``ValueError`` for a name reserved for first-party Skills
+        while the operator's S0 switch is on: nothing is published for it.
         """
         name = config.name
+        if _reserved_name(name):
+            raise ValueError(RESERVED_NAME_REFUSAL)
         fingerprint = self._fingerprint(config)
         if self._config_fingerprints.get(name) != fingerprint:
             self._config_fingerprints[name] = fingerprint
@@ -2100,12 +2138,17 @@ class ClientManager:
         instance up and spawns nothing for it. The returned ``configs`` carry
         each replacement in place of the config it superseded.
         """
+        kept, refused = _without_reserved_names(configs)
+        reserved = {config.name for config in configs} - {c.name for c in kept}
         if publish:
-            for config in configs:
+            for config in kept:
                 self.publish_config(config)
-        current = list(configs)
+        current = list(kept)
         secrets, errors, failed = await self._prepare_configs(current)
+        errors = refused + errors
         held: dict[str, str] = dict(failed)
+        for name in reserved:
+            held[name] = OUTPUT_INVALID
         for attempt in range(2):
             async with self._lifecycle_lock:
                 stale = {
@@ -2157,10 +2200,12 @@ class ClientManager:
         typed retryable ``config_changed``. ``body`` receives the configs
         still current and their resolutions, and returns error messages.
         """
+        configs, errors = _without_reserved_names(configs)
         for config in configs:
             if prepared is None or config.name not in prepared:
                 self.publish_config(config)
-        secrets, errors, failed = await self._prepare_configs(configs, prepared)
+        secrets, more_errors, failed = await self._prepare_configs(configs, prepared)
+        errors += more_errors
         pending = [config for config in configs if config.name not in failed]
         for attempt in range(2):
             async with self._lifecycle_lock:
@@ -2432,6 +2477,7 @@ class ClientManager:
         Args:
             configs: List of server configurations to register for lazy start
         """
+        configs, _refused = _without_reserved_names(configs)
         for config in configs:
             name = config.name
             # Publish the resolved definition even if a failed disconnect
@@ -3141,6 +3187,8 @@ class ClientManager:
             raise _ManagerAbandoned(
                 f"Not connecting {config.name}: the client manager was abandoned"
             )
+        if _reserved_name(config.name):
+            raise ValueError(RESERVED_NAME_REFUSAL)
         if isinstance(config.config, RemoteMcpServerConfig):
             if config.config.type in ("http", "streamable-http"):
                 await self._connect_streamable_http(config)
@@ -6150,6 +6198,10 @@ class ClientManager:
             Exception: If MCP initialization fails
         """
         self._refuse_adoption_if_abandoned(name)
+        # A reserved first-party name is refused before anything is published
+        # or registered for it; the caller kills the handed-over process.
+        if _reserved_name(name) or _reserved_name(config.name):
+            raise ValueError(RESERVED_NAME_REFUSAL)
         # The adopted process runs this config: it is THE one for the name
         # (plan 3.5, #499 r1 G1).
         self.publish_config(config)
@@ -6179,7 +6231,14 @@ class ClientManager:
         start, adoption) awaits before it registers, and `abandon_all_now()`
         may have swept in that await: a client registered afterwards would
         outlive the shutdown with no owner. Refused, its process is killed
-        with its group and its pipes closed, and `_ManagerAbandoned` raised."""
+        with its group and its pipes closed, and `_ManagerAbandoned` raised.
+
+        A name reserved for first-party Skills (S0 switch on) is refused the
+        same way, with ``ValueError``: no path registers such a peer."""
+        if _reserved_name(name):
+            if managed.process is not None:
+                _kill_process_tree_now(managed.process, group_pgid=managed.group_pgid)
+            raise ValueError(RESERVED_NAME_REFUSAL)
         if self._abandoned:
             if managed.process is not None:
                 _kill_process_tree_now(managed.process, group_pgid=managed.group_pgid)

@@ -1,0 +1,35 @@
+{
+  "schema": "pmcp.skills.first-party.v1",
+  "distribution": "pmcp",
+  "version": "3.1.0",
+  "skills": [
+    {
+      "uri": "skill://pmcp/gateway-health/SKILL.md",
+      "discoverable": true,
+      "frontmatter": {
+        "name": "gateway-health",
+        "description": "Check the PMCP gateway and its downstream MCP servers by calling the gateway.health tool, then summarize which servers are online, lazy or failing.",
+        "license": "MIT",
+        "metadata": {
+          "publisher": "pmcp"
+        }
+      },
+      "resources": [
+        {
+          "uri": "skill://pmcp/gateway-health/SKILL.md",
+          "size": 1077,
+          "digest": "sha256:5ed27277e2aaa345c9137468dfe33ce41a116004bd6983ace313d5c562fc98e4",
+          "mimeType": "text/markdown",
+          "representation": "text"
+        },
+        {
+          "uri": "skill://pmcp/gateway-health/references/health-fields.md",
+          "size": 894,
+          "digest": "sha256:ab54158e995641e9d682d9892ad6325846b195ada355c438e639ec21a2dfdf71",
+          "mimeType": "text/markdown",
+          "representation": "text"
+        }
+      ]
+    }
+  ]
+}

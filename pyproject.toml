@@ -141,7 +141,15 @@ packages = ["src/pmcp"]
 # `packages` today; naming it explicitly means a future change to the include
 # rules cannot drop it silently. The `install-smoke` CI job proves it survives
 # a real wheel install by RESOLVING a package through it.
-artifacts = ["src/pmcp/manifest/_npm_resolve.js"]
+#
+# The S0 first-party Skills package (`specs/mcp-skills.md`) is the same kind
+# of data: the manifest and every member it lists must ship byte-identical, or
+# the route refuses them. `scripts/wheel_security_checks.py` reads them back
+# from the installed wheel in install-smoke and min-version-smoke.
+artifacts = [
+    "src/pmcp/manifest/_npm_resolve.js",
+    "src/pmcp/skills/builtin/**",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

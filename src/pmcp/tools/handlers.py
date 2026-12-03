@@ -50,8 +50,10 @@ from pmcp.client.result_guard import (
     sanitize_files_metadata,
 )
 from pmcp.client.manager import (
+    RESERVED_NAME_REFUSAL,
     ClientManager,
     _kill_process_tree_now,
+    _reserved_name,
     _spawned_group_pgid,
     _terminate_process_tree,
     parse_request_id,
@@ -3918,6 +3920,22 @@ class GatewayTools:
         config ``source="manifest"`` too, and every other field on a discovered
         config was composed from agent input. ``None`` when nothing matched.
         """
+        if _reserved_name(server_name):
+            # A name reserved for first-party Skills (S0 switch on) is never
+            # looked up, policy-checked, started or stopped as a peer.
+            return (
+                None,
+                self._lifecycle_output(
+                    ok=False,
+                    server=server_name,
+                    action=action,
+                    prior_status=prior_status,
+                    message=RESERVED_NAME_REFUSAL,
+                    errors=[RESERVED_NAME_REFUSAL],
+                    auth_state="policy_denied",
+                ),
+                None,
+            )
         configured_servers = self._load_all_configured_servers()
         if server_name in configured_servers:
             if not self._policy_manager.is_server_allowed(server_name):
@@ -5004,6 +5022,17 @@ class GatewayTools:
         """gateway.provision - Start background installation of an MCP server."""
         parsed = ProvisionInput.model_validate(input_data)
         server_name = parsed.server_name
+        if _reserved_name(server_name):
+            # Refused before any lookup, policy check or spawn: a name
+            # reserved for first-party Skills is never provisioned.
+            return ProvisionOutput(
+                ok=False,
+                server=server_name,
+                status="failed",
+                message=RESERVED_NAME_REFUSAL,
+                auth_state="policy_denied",
+                feedback_hint=self._feedback_hint(),
+            )
         self._record_feedback_event("provision_attempt", {"server": server_name})
 
         configured_servers = self._load_configured_servers()
@@ -6688,6 +6717,16 @@ class GatewayTools:
         parsed = RegisterDiscoveredServerInput.model_validate(input_data)
         server_name = parsed.server_name
         package = parsed.package
+
+        # A name reserved for first-party Skills (S0 switch on) is refused
+        # before resolution, registration or any later provisioning.
+        if _reserved_name(server_name):
+            return RegisterDiscoveredServerOutput(
+                ok=False,
+                server_name=server_name,
+                registered=False,
+                message=RESERVED_NAME_REFUSAL,
+            )
 
         # Defense in depth: the pydantic field validator already rejects unsafe
         # identifiers, but re-check here before the package is baked into an
