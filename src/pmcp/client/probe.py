@@ -90,6 +90,7 @@ class _Connection(ClientManager):
         self.managed = managed
         self.read_stream = read_stream
         self.request_id = 0
+        self.replies_lost = False
 
     async def _send_request(
         self,
@@ -177,13 +178,22 @@ class _Connection(ClientManager):
                                 types.jsonrpc_message_adapter.validate_python(reply)
                             )
                         )
-                    else:
+                    elif not self.replies_lost:
                         assert (
                             managed.process is not None
                             and managed.process.stdin is not None
                         )
-                        managed.process.stdin.write((json.dumps(reply) + "\n").encode())
-                        await managed.process.stdin.drain()
+                        try:
+                            managed.process.stdin.write(
+                                (json.dumps(reply) + "\n").encode()
+                            )
+                            await managed.process.stdin.drain()
+                        except OSError:
+                            # A reply is a courtesy, not evidence. A peer that
+                            # stops reading must not turn what it already wrote
+                            # (e.g. one request too many) into "unavailable";
+                            # keep classifying its output until EOF or deadline.
+                            self.replies_lost = True
                 continue
             if "error" in frame and frame.get("id") is None:
                 raise ValueError("malformed probe frame")

@@ -291,9 +291,10 @@ import json, sys, time
 print("probe-private-sentinel", file=sys.stderr, flush=True)
 for line in sys.stdin:
     request = json.loads(line)
-    method = request["method"]
-    if "id" not in request:
+    if "id" not in request or "method" not in request:
+        # Notifications and the probe's replies to our own requests.
         continue
+    method = request["method"]
     if sys.argv[1] == "silent":
         time.sleep(60)
     if sys.argv[1] == "malformed":
@@ -303,9 +304,11 @@ for line in sys.stdin:
         print("probe-private-sentinel", flush=True)
     if sys.argv[1] == "null_notification":
         print(json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}), flush=True)
-    if sys.argv[1] == "ping_flood":
+    if sys.argv[1] in ("ping_flood", "ping_flood_exit"):
         for index in range(17):
             print(json.dumps({"jsonrpc": "2.0", "id": f"ping-{index}", "method": "ping"}), flush=True)
+    if sys.argv[1] == "ping_flood_exit":
+        sys.exit(0)
     if sys.argv[1] in ("ping", "unknown_request", "null_notification"):
         ping = sys.argv[1] != "unknown_request"
         print(json.dumps({"jsonrpc": "2.0", "id": "server", "method": "ping" if ping else "unsupported"}), flush=True)
@@ -1019,6 +1022,62 @@ async def test_stdio_ping_flood_bounds_replies(stdio, monkeypatch):
         replies = [f for f in frames if "method" not in f]
         assert len(replies) == 16
         assert [f["id"] for f in replies] == [f"ping-{i}" for i in range(16)]
+    await eventually(lambda: all(child.returncode is not None for child in children))
+
+
+async def test_stdio_ping_flood_is_malformed_when_the_peer_stops_reading(
+    stdio, monkeypatch
+):
+    """#540: a flood stays malformed however teardown races the reply writes.
+
+    The peer writes 17 requests and exits without reading a reply. Every reply
+    write is held until the peer has exited, so each one meets a broken pipe;
+    the requests it already wrote still prove the bound was exceeded.
+    """
+    import pmcp.client.probe as probe
+
+    config, children, _ = stdio
+    spawn = probe.spawn_owned
+    writes = []
+
+    class PeerGoneInput:
+        def __init__(self, child, stream):
+            self.child = child
+            self.stream = stream
+            self.frames = []
+            self.pending = b""
+            writes.append(self.frames)
+
+        def write(self, data):
+            frame = json.loads(data)
+            if "method" in frame:
+                return self.stream.write(data)
+            self.frames.append(frame)
+            self.pending += data
+
+        async def drain(self):
+            if self.pending:
+                await self.child.wait()
+                data, self.pending = self.pending, b""
+                self.stream.write(data)
+            await self.stream.drain()
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    async def record(start):
+        child = await spawn(start)
+        child.stdin = PeerGoneInput(child, child.stdin)
+        return child
+
+    monkeypatch.setattr(probe, "spawn_owned", record)
+    report = await probe_server(config("ping_flood_exit"))
+    assert report.reason == "malformed"
+    assert report.modern_versions == report.legacy_versions == []
+    assert len(writes) == 2
+    for frames in writes:
+        # The first reply meets the closed pipe; none is attempted after it.
+        assert [f["id"] for f in frames] == ["ping-0"]
     await eventually(lambda: all(child.returncode is not None for child in children))
 
 
