@@ -1241,6 +1241,8 @@ _NOT_HTTP_CLIENTS = frozenset(
         "prometheus_client",
         "pydantic",
         "pydantic_core",
+        # jsonschema's schema registry, used empty so it never retrieves
+        "referencing",
         "semver",
         "starlette",
         "uvicorn",

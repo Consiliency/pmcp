@@ -659,7 +659,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.invoke",
         input_model=InvokeInput,
         description=(
-            "Invoke a tool on a downstream MCP server. Arguments are validated against the tool schema before execution. Output is automatically truncated if too large."
+            "Invoke a downstream tool. PMCP checks required argument keys; "
+            "it does not fully validate downstream argument or output schemas. "
+            "Output is truncated when too large."
         ),
     ),
     _GatewayToolSpec(

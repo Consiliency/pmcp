@@ -516,12 +516,20 @@ compliance matrix and next-revision tracking checklist.
 |------|---------|
 | `gateway.catalog_search` | Search available tools, returns compact capability cards with small metadata such as title, icons, execution hints, and schema dialect, plus additive compact CLI hints, registry candidates, and (with `include_offline=true`) manifest provision candidates (`manifest_candidates`) carrying `provisionable`/`provision_tool`/`requires_api_key`/`api_key_available`/`env_var` so an agent can provision the exact server |
 | `gateway.describe` | Get detailed schema and richer metadata for a specific tool, including output schema, annotations, execution/task support, icons, and schema dialect |
-| `gateway.invoke` | Call a downstream tool with argument validation, including task-augmented execution for task-capable tools |
+| `gateway.invoke` | Call a downstream tool with required argument key checking, including task-augmented execution for task-capable tools |
 | `gateway.refresh` | Reload backend configs and reconnect; refuses while requests or active MCP tasks are pending unless `force=true` |
 | `gateway.health` | Get gateway and server health status |
 | `gateway.config_status` | Read effective config and startup/auth status with source attribution |
 | `gateway.get_startup_policy` | Read persisted `autoStart` and legacy `disableAutoStart` entries by source |
 | `gateway.set_startup_policy` | Preview or explicitly apply `autoStart` add/remove/set operations against one selected source |
+
+PMCP checks that required downstream argument keys are present; it does not
+fully validate downstream argument or output schemas. Type mismatches are
+forwarded to the downstream tool. Gateway-owned arguments (such as `tool_id`
+and `options`) still pass the gateway's schema validation. Gateway schema
+derivation only inlines local `#/$defs/` references and rejects other `$ref`
+values locally. Downstream schemas containing external references remain data;
+PMCP does not fetch them.
 
 ### Lifecycle Tools
 
