@@ -134,7 +134,7 @@ def test_gateway_legacy_initialize_and_list(gateway, version):
 
 
 def test_gateway_legacy_idle_expiry_and_fresh_read(gateway, mocker, monkeypatch):
-    idle_seconds = 2
+    idle_seconds = 1
     monkeypatch.setattr(
         "pmcp.transport.http.StreamableHTTPSessionManager",
         partial(StreamableHTTPSessionManager, session_idle_timeout=idle_seconds),
@@ -146,13 +146,20 @@ def test_gateway_legacy_idle_expiry_and_fresh_read(gateway, mocker, monkeypatch)
         assert _result(client.post("/mcp", headers=first, json=read), 2)["tools"]
         assert dispatch.await_count == 1
 
-        time.sleep(idle_seconds + 1)
+        time.sleep(idle_seconds + 2)
         expired = client.post("/mcp", headers=first, json=_rpc("tools/list", {}, 3))
         assert expired.status_code == 404
-        assert expired.json() == {
-            "jsonrpc": "2.0",
-            "id": None,
-            "error": {"code": -32600, "message": "Session not found"},
+        body = expired.json()
+        assert (body["jsonrpc"], body["id"], body["error"]["code"]) == (
+            "2.0",
+            None,
+            -32600,
+        )
+        # Either side of the SDK's expiry cleanup: the session is already
+        # discarded, or the request lands while it is being terminated.
+        assert body["error"]["message"] in {
+            "Session not found",
+            "Not Found: Session has been terminated",
         }
         assert dispatch.await_count == 1
 
