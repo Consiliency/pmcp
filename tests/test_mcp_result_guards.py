@@ -152,16 +152,25 @@ async def call(manager, method, *, task=None):
 
 METHODS = ["tools/call", "resources/read", "prompts/get"]
 UNSAFE = [
-    {"resultType": "input_required"},
-    {"inputRequests": {"secret": {"url": "https://transfer.invalid/secret"}}},
-    {"resultType": "complete", "inputRequests": {}},
-    {"resultType": "upload_required"},
-    {"requestState": "transfer-token-sentinel"},
-    {"resultType": "complete", "requestState": "transfer-token-sentinel"},
-    {"resultType": "unknown"},
-    {"resultType": None},
-    {"resultType": []},
-    {"resultType": "task", "task": {"taskId": "t", "status": "working"}},
+    ({"resultType": "input_required"}, "interaction_required"),
+    (
+        {"inputRequests": {"secret": {"url": "https://transfer.invalid/secret"}}},
+        "interaction_required",
+    ),
+    ({"resultType": "complete", "inputRequests": {}}, "interaction_required"),
+    ({"resultType": "upload_required"}, "interaction_required"),
+    ({"requestState": "transfer-token-sentinel"}, "interaction_required"),
+    (
+        {"resultType": "complete", "requestState": "transfer-token-sentinel"},
+        "interaction_required",
+    ),
+    ({"resultType": "unknown"}, "unknown_result_type"),
+    ({"resultType": None}, "unknown_result_type"),
+    ({"resultType": []}, "unknown_result_type"),
+    (
+        {"resultType": "task", "task": {"taskId": "t", "status": "working"}},
+        "unsupported_task",
+    ),
 ]
 
 
@@ -178,11 +187,11 @@ def files_payload():
 
 
 @pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("payload", UNSAFE)
+@pytest.mark.parametrize("payload,reason", UNSAFE)
 @pytest.mark.parametrize("version", SUPPORTED_PROTOCOL_VERSIONS)
 @pytest.mark.parametrize("with_files", [False, True])
 async def test_three_method_result_guard_before_success(
-    wired, method, payload, with_files, version, mocker, caplog
+    wired, method, payload, reason, with_files, version, mocker, caplog
 ):
     _, manager, gateway = wired
     manager._clients[SERVER].status.protocol_version = version
@@ -192,8 +201,9 @@ async def test_three_method_result_guard_before_success(
     manager._send_request = AsyncMock(return_value=payload)
     record = mocker.spy(manager, "_record_task")
     redact = mocker.spy(sys.modules["pmcp.client.manager"], "redact_registered_in")
-    with pytest.raises(UnsupportedResult):
+    with pytest.raises(UnsupportedResult) as caught:
         await call(manager, method)
+    assert caught.value.reason == reason
     manager._send_request.assert_awaited_once()
     record.assert_not_called()
     redact.assert_not_called()
@@ -201,8 +211,7 @@ async def test_three_method_result_guard_before_success(
     assert event.method == method and event.action == "result_guard"
     assert event.server_name == SERVER
     assert event.outcome == "refused"
-    if payload.get("resultType") in ("input_required", "upload_required"):
-        assert event.result_guard_reason == "interaction_required"
+    assert event.result_guard_reason == reason
     assert event.dropped_meta_count == int(with_files)
     assert "transfer-token-sentinel" not in event.model_dump_json() + caplog.text
     assert (
@@ -634,6 +643,7 @@ async def test_supported_intersection_excludes_requested_version(alternatives):
     "marker",
     [
         {"taskId": "t", "status": "working"},
+        {"task_id": "t", "status": "working"},
         {"task": {"taskId": "t", "status": "working"}},
     ],
 )
@@ -644,6 +654,44 @@ async def test_complete_tag_cannot_record_a_task(wired, marker, mocker):
     with pytest.raises(UnsupportedResult, match="unsupported_task"):
         await call(manager, "tools/call", task={})
     record.assert_not_called()
+
+
+@pytest.mark.parametrize("marker", ["task", "taskId", "task_id"])
+def test_unnegotiated_legacy_task_marker_refused(marker):
+    payload = {marker: {"taskId": "t"} if marker == "task" else "t"}
+    with pytest.raises(UnsupportedResult, match="unsupported_task"):
+        require_complete_result(
+            payload,
+            method="tools/call",
+            protocol_version="2024-11-05",
+            task_requested=True,
+            task_supported=False,
+        )
+
+
+@pytest.mark.parametrize("tag", [{}, {"resultType": "complete"}])
+def test_direct_require_complete_result_sanitizes(tag):
+    payload = {**tag, **files_payload(), "content": [files_payload()]}
+    original = deepcopy(payload)
+    result = require_complete_result(
+        payload, method="tools/call", protocol_version="2025-11-25"
+    )
+    assert result == {
+        **tag, "_meta": {"safe": "keep"}, "content": [{"_meta": {"safe": "keep"}}]
+    }
+    assert payload == original
+
+
+async def test_manager_sanitizes_result_once(wired, mocker):
+    import pmcp.client.result_guard as result_guard
+
+    _, manager, _ = wired
+    sanitize = mocker.spy(result_guard, "sanitize_files_metadata")
+    mocker.patch("pmcp.client.manager.sanitize_files_metadata", sanitize)
+    manager._send_request = AsyncMock(return_value={"content": [], **files_payload()})
+    result = await call(manager, "tools/call")
+    assert result["_meta"] == {"safe": "keep"}
+    sanitize.assert_called_once()
 
 
 def test_deep_files_metadata_fails_closed_without_recursion():
