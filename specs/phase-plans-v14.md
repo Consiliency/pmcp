@@ -42,7 +42,7 @@ No blanket SDK replacement, legacy removal, version-only migration, generalized 
 - IF-0-REPAIR-3 — C5 verified-principal binding and per-request authorization contract.
 - IF-0-REPAIR-4 — C9 truthful schema scope and offline-reference boundary.
 - IF-0-PROVE-1 — C3 two-role/two-era SDK evidence and C8 isolated-probe evidence contract.
-- IF-0-DESIGN-1 — C11 adapter design and applicable extension-contract baselines; implementation remains gated.
+- [x] IF-0-DESIGN-1 — C11 adapter design and applicable extension-contract baselines; implementation remains gated.
 - IF-0-MODERN-1 — Qualified modern adapter and legacy coexistence.
 - IF-0-SKILLS-1 — Exact-byte Skills, origin and host-policy contract.
 - IF-0-ELICIT-1 — Principal-bound opaque continuation contract.
@@ -147,10 +147,10 @@ schema: `spec_delta_closeout.v1`; decision: `no_spec_delta`; target surfaces: qu
 Complete C11 design now; do not build the adapter. Draft alongside earlier phases; ratify against their frozen evidence.
 
 **Exit criteria**
-- [ ] EC-DESIGN-1 — A reviewed decision compares incremental plumbing with a bounded SDK-backed seam against malformed-peer, timeout/cancellation and output-schema-violation fixtures; preserves tolerated legacy behavior and secrets/policy boundaries. Engineering chooses the smaller compatible seam.
-- [ ] EC-DESIGN-2 — Design specifies one opted-in HTTP peer, complete request metadata, header annotation validation/mirroring, request-isolated cancellation and no replay. Schema ingestion honors dialect/default 2020-12, is offline and bounded. Modern/legacy coexistence is explicit; stdio waits for probe/cancellation coverage.
-- [ ] EC-DESIGN-3 — Design requires bounded subscriptions before claiming catalog change propagation, stale refresh on access and no TTL polling; principal-bound state consumes C5. OQ1a (approved 2026-12-01) scheduled MODERN; exact pilot endpoint evidence remains an acceptance gate, never inferred fleet support.
-- [ ] EC-DESIGN-4 — Pin extension revisions and route declarations; unknown revisions stay disabled. The extension ledger and Files threat note are unconditional. Skills, continuation and Tasks contracts are all required: OQ1a, OQ1b and OQ1c were approved on 2026-12-01. Files transfer needs an accepted pinned contract or separately owner-approved experimental pilot, exact host/server support, executor-schema mapping and storage/egress policy; ELICIT only for the selected continuation flow.
+- [x] EC-DESIGN-1 — A reviewed decision compares incremental plumbing with a bounded SDK-backed seam against malformed-peer, timeout/cancellation and output-schema-violation fixtures; preserves tolerated legacy behavior and secrets/policy boundaries. Engineering chooses the smaller compatible seam.
+- [x] EC-DESIGN-2 — Design specifies one opted-in HTTP peer, complete request metadata, header annotation validation/mirroring, request-isolated cancellation and no replay. Schema ingestion honors dialect/default 2020-12, is offline and bounded. Modern/legacy coexistence is explicit; stdio waits for probe/cancellation coverage.
+- [x] EC-DESIGN-3 — Design requires bounded subscriptions before claiming catalog change propagation, stale refresh on access and no TTL polling; principal-bound state consumes C5. OQ1a (approved 2026-12-01) scheduled MODERN; exact pilot endpoint evidence remains an acceptance gate, never inferred fleet support.
+- [x] EC-DESIGN-4 — Pin extension revisions and route declarations; unknown revisions stay disabled. The extension ledger and Files threat note are unconditional. Skills, continuation and Tasks contracts are all required: OQ1a, OQ1b and OQ1c were approved on 2026-12-01. Files transfer needs an accepted pinned contract or separately owner-approved experimental pilot, exact host/server support, executor-schema mapping and storage/egress policy; ELICIT only for the selected continuation flow.
 
 **Scope notes**
 D1 owns `specs/mcp-downstream-adapter.md` and, as scheduled by OQ1, `specs/mcp-skills.md`, `specs/mcp-continuations.md`, `specs/mcp-tasks.md`. The Skills contract has an independent panel-reviewed ratification after R8/P2 freeze, then passes to S0. Remaining contracts pass to their feature owners at DESIGN closeout; the Skills contract must be drafted and panel-ratified before S0/S1 implementation, the continuation contract before E1 implementation, and the Tasks contract before T1 implementation. PR A consumes only R8 and P2. PR B consumes PR A and completed REPAIR/PROVE, and records the answered pilot profile with its review evidence. C2/C3/C7/C8/C9 and C5 constrain full ratification, not the early Skills gate or drafting. Structured output remains a separate scalar/null/redaction/truncation design.
@@ -166,10 +166,12 @@ Adapter code, release dispatch or any deferred capability implementation.
 - PROVE
 
 **Produces**
-- IF-0-DESIGN-1
+- [x] IF-0-DESIGN-1
 
 **Spec closeout policy**
 schema: `spec_delta_closeout.v1`; decision: `canonical_spec_update`; target surfaces: the four D1 contracts above; evidence paths: `.dev-skills/evidence/v14/DESIGN/`; `redaction_posture: metadata_only`; missing/malformed evidence: non-human `blocker_class=contract_bug`. Approval of this design grants no implementation or release authority.
+
+See the [DESIGN closeout evidence](../plans/phase-plan-v14-DESIGN.md#closeout-evidence) for the accepted PR A snapshot and private PR B verdict and V_B receipt. D1 handed the accepted adapter contract to MODERN, continuations to E1, Tasks to T1 and the private pilot profile to the feature owners. The owner may reject the unverified host candidate and still owes a public HTTPS OIDC issuer, public HTTPS JWKS and matching token source before ELICIT or TASKS starts.
 
 ### Phase 4 — Modern downstream implementation (MODERN)
 
