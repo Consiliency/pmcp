@@ -731,6 +731,7 @@ OPERATIONAL_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_STDIO_READ_LIMIT",
         "PMCP_MAX_SPAWNS",
         "PMCP_MAX_LISTEN_STREAMS",
+        "PMCP_MAX_SSE_EVENT_SIZE_BYTES",
     }
 )
 

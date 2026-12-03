@@ -122,6 +122,9 @@ _RENDERER_METHODS = {"_sanitize_error"}
 #:   (`test_every_reregisters_exemption_returns_a_registered_type`).
 _EXEMPT_CALLEES: dict[str, tuple[str, str]] = {
     "_is_protocol_version_initialize_error": ("predicate", "client/manager.py"),
+    # client/sse_limits.py (roadmap v14, C2): whether an exception holds
+    # httpx2's SSE event-size error for one limit.
+    "is_overflow_exception": ("predicate", "client/sse_limits.py"),
     "_warn_unparseable": ("scanned", "policy/policy.py"),
     "record_rejected_arguments": ("scanned", "scoped_advisor_audit.py"),
     # parsing.py: a MarkedYAMLError's mark, for its line and column.

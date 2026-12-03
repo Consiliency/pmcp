@@ -68,6 +68,15 @@ from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
     resolve_remote_headers_for_tenant,
 )
+from pmcp.client.sse_limits import (
+    LIMIT_KEYWORD,
+    SseEventLimitExceeded,
+    enforcement_report,
+    is_overflow_error_frame,
+    is_overflow_exception,
+    sse_limit_bytes,
+    streamable_limit_kwargs,
+)
 from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_terminal
 from pmcp.subscriptions import CatalogEventSink
 from pmcp.validation import normalized_executable_name
@@ -1604,6 +1613,15 @@ class ManagedClient:
     # after publishing its streams. Set by `_close_remote_transport` to ask the
     # owner to unwind its own stack, in its own task.
     transport_shutdown: asyncio.Event | None = None
+    # The SSE event limit, in bytes, that pmcp gave this connection's
+    # transport (`pmcp.client.sse_limits`). None when the transport takes no
+    # such argument -- legacy SSE, streamable HTTP before SDK 2.3 -- and for
+    # stdio: pmcp then configured nothing, whatever the SDK does by itself.
+    sse_event_limit: int | None = None
+    # Set, to the limit that was enforced, once an SSE event passed it on
+    # this connection (`_fail_sse_overflow`). The connection is finished from
+    # then on: its reader has stopped.
+    sse_overflow_limit: int | None = None
     status: ServerStatus = field(
         default_factory=lambda: ServerStatus(
             name="",
@@ -4278,10 +4296,15 @@ class ClientManager:
         if not isinstance(config.config, RemoteMcpServerConfig):
             raise ValueError(f"Server {config.name} has unsupported remote config type")
 
+        # Read first, so an unusable setting stops the connect before
+        # anything is resolved or opened. `sse_client` takes no event limit
+        # in any supported SDK, so none is passed and none is claimed.
+        limit = sse_limit_bytes()
         remote_config = config.config
         headers = _remote_headers(
             config.name, remote_config, project_root=self._project_root
         )
+        logger.info(f"[{config.name}] {enforcement_report('sse', limit, False)}")
         await self._connect_remote_stream(
             config,
             sse_client(remote_config.url, headers=headers),
@@ -4294,6 +4317,13 @@ class ClientManager:
         if not isinstance(config.config, RemoteMcpServerConfig):
             raise ValueError(f"Server {config.name} has unsupported remote config type")
 
+        # Read first, so an unusable setting stops the connect before
+        # anything is resolved or opened. The limit is passed only when the
+        # installed `streamable_http_client` declares the keyword (SDK 2.3.0
+        # and later); the call below is made once, with or without it.
+        limit = sse_limit_bytes()
+        limit_kwargs: dict[str, Any] = streamable_limit_kwargs(streamable_http_client)
+        supported = LIMIT_KEYWORD in limit_kwargs
         remote_config = config.config
         headers = _remote_headers(
             config.name, remote_config, project_root=self._project_root
@@ -4317,12 +4347,17 @@ class ClientManager:
             http_client = httpx2.AsyncClient(
                 follow_redirects=True, timeout=remote_timeout
             )
+        report = enforcement_report("streamable-http", limit, supported)
+        logger.info(f"[{config.name}] {report}")
         await self._connect_remote_stream(
             config,
-            streamable_http_client(remote_config.url, http_client=http_client),
+            streamable_http_client(
+                remote_config.url, http_client=http_client, **limit_kwargs
+            ),
             transport_name="streamable HTTP",
             resolved_headers=headers,
             remote_http_client=http_client,
+            sse_event_limit=limit if supported else None,
         )
 
     async def _own_remote_transport(
@@ -4469,6 +4504,7 @@ class ClientManager:
         transport_name: str,
         resolved_headers: dict[str, str] | None = None,
         remote_http_client: httpx2.AsyncClient | None = None,
+        sse_event_limit: int | None = None,
     ) -> None:
         """Connect to a remote MCP server using a read/write stream transport."""
         name = config.name
@@ -4519,6 +4555,7 @@ class ClientManager:
                 remote_http_client=remote_http_client,
                 transport_owner_task=owner_task,
                 transport_shutdown=shutdown,
+                sse_event_limit=sse_event_limit,
             )
             # `ready` awaited: a refusal here unwinds the owner below.
             self._register_or_kill(name, managed)
@@ -4544,6 +4581,14 @@ class ClientManager:
             indexed, resource_count, prompt_count = await self._index_capabilities(
                 managed
             )
+            if managed.sse_overflow_limit is not None:
+                # An SSE event passed the size limit during the handshake.
+                # The request it answered has failed, but a failed
+                # `resources/list` or `prompts/list` does not fail a connect
+                # by itself, and this connection's reader has stopped: it
+                # must not go ONLINE. Nothing is awaited between this check
+                # and the status below.
+                raise SseEventLimitExceeded(managed.sse_overflow_limit)
 
             status.status = ServerStatusEnum.ONLINE
             # Not a local child any more: nothing known about one's credential
@@ -4944,6 +4989,11 @@ class ClientManager:
         streamable HTTP (`streamable_http_client`, including its server-pushed
         GET stream).
         """
+        # The SSE event limit pmcp gave this transport, or None. An oversized
+        # event is only recognised on a transport that was given the limit,
+        # and only for that exact limit (`pmcp.client.sse_limits`); anywhere
+        # else it is whatever error or disconnect it was before.
+        limit = managed.sse_event_limit
         try:
             async for message in read_stream:
                 # Any output counts as per-request liveness, including progress
@@ -4973,7 +5023,11 @@ class ClientManager:
                 if isinstance(message, Exception):
                     # Anything else on the stream is a transport failure
                     # (httpx/SSE errors, a broken stream): end the loop so the
-                    # server goes to ERROR and reconnects.
+                    # server goes to ERROR and reconnects. The one exception
+                    # is an SSE event over the size limit, which is typed
+                    # and does not reconnect (`_fail_sse_overflow`).
+                    if limit is not None and is_overflow_exception(message, limit):
+                        raise SseEventLimitExceeded(limit)
                     raise message
 
                 try:
@@ -4994,13 +5048,27 @@ class ClientManager:
                         f"[{name}] dropped undumpable frame ({type(e).__name__})"
                     )
                     continue
+                # SDK 2.3 reports a response stream that passed the limit as
+                # a JSON-RPC error for that request, not as an exception.
+                if limit is not None and is_overflow_error_frame(payload, limit):
+                    raise SseEventLimitExceeded(limit)
                 # Same dispatcher as the stdio path, so the two cannot drift.
                 # It never raises for a frame's shape, which matters more here
                 # -- this loop's blanket `except Exception` would tear the
                 # connection down and trigger a reconnect.
                 self._dispatch_downstream_frame(name, managed, payload, now)
+        except SseEventLimitExceeded as overflow:
+            # Before the generic arm and the `finally`: by the time they run
+            # the calls are settled and the connection is no longer ONLINE,
+            # so neither replaces the cause nor schedules a reconnect.
+            self._fail_sse_overflow(name, managed, overflow.limit_bytes)
         except Exception as e:
-            logger.debug(f"[{name}] SSE read error: {describe_exception(e)}")
+            # The same error raised by the stream itself, alone or inside an
+            # exception group.
+            if limit is not None and is_overflow_exception(e, limit):
+                self._fail_sse_overflow(name, managed, limit)
+            else:
+                logger.debug(f"[{name}] SSE read error: {describe_exception(e)}")
         finally:
             if managed.status.status == ServerStatusEnum.ONLINE:
                 logger.warning(f"Server {name} disconnected unexpectedly")
@@ -5020,6 +5088,73 @@ class ClientManager:
                     )
             managed.pending_requests.clear()
             managed.status.pending_request_count = 0
+
+    def _fail_sse_overflow(
+        self, name: str, managed: ManagedClient, limit_bytes: int
+    ) -> None:
+        """A downstream SSE event passed the size limit: fail what waits on
+        the connection and take it out of service.
+
+        Synchronous, and run by the reader before its generic disconnect
+        handling. Every waiting request gets its own `SseEventLimitExceeded`
+        and the pending map is emptied. The oversized event belonged to one
+        request, but the rest are failed too: the connection they wait on is
+        about to be closed, and nothing is replayed on a new one.
+
+        An ONLINE connection is marked OFFLINE here, which is what keeps the
+        reader's `finally` from treating this as an unexpected disconnect and
+        scheduling a reconnect, and its teardown is handed to a task of its
+        own (`_close_after_sse_overflow`): the reader cannot wait for the
+        teardown, which waits for the reader. A connection that is still in
+        its handshake is left to the connect that is running it, which sees
+        `sse_overflow_limit`, fails with the typed cause and tears down what
+        it opened.
+        """
+        cause = SseEventLimitExceeded(limit_bytes)
+        logger.warning(f"[{name}] {cause}")
+        managed.sse_overflow_limit = limit_bytes
+        for pending in list(managed.pending_requests.values()):
+            if not pending.future.done():
+                pending.future.set_exception(SseEventLimitExceeded(limit_bytes))
+        managed.pending_requests.clear()
+        managed.status.pending_request_count = 0
+        if managed.status.status != ServerStatusEnum.ONLINE:
+            return
+        managed.status.status = ServerStatusEnum.OFFLINE
+        managed.status.last_error = str(cause)
+        self._track_background_task(
+            asyncio.create_task(
+                self._close_after_sse_overflow(name, managed, str(cause))
+            ),
+            name,
+        )
+
+    async def _close_after_sse_overflow(
+        self, name: str, managed: ManagedClient, reason: str
+    ) -> None:
+        """Close the connection `_fail_sse_overflow` took out of service.
+
+        The teardown is `disconnect_server`'s, under the lifecycle lock: the
+        transport's owner task leaves its own exit stack and closes the HTTP
+        client, and the server goes back to being startable on demand, so
+        the next request for it opens a new connection. No reconnect is
+        scheduled and nothing is replayed.
+
+        By identity: a connection that something else already replaced or
+        removed while this task waited for the lock is not touched. A
+        cancellation is handled by the teardown itself, synchronously.
+        """
+        async with self._lifecycle_lock:
+            if self._clients.get(name) is not managed:
+                return
+            closed, _, _ = await self._disconnect_server_locked(name, 0)
+            if not closed and self._clients.get(name) is managed:
+                # The transport's exit raised (logged by the teardown). The
+                # connection is unusable either way, so it is not kept.
+                self._forget_disconnected(name, managed.config)
+            status = self._servers.get(name)
+            if status is not None and name not in self._clients:
+                status.last_error = reason
 
     async def _send_message_to_downstream(
         self, managed: ManagedClient, payload: dict[str, Any]
@@ -5180,6 +5315,11 @@ class ClientManager:
         timeout_ms: int = 30000,
     ) -> dict[str, Any]:
         """Send a JSON-RPC request and wait for response."""
+        if managed.sse_overflow_limit is not None:
+            # This connection's reader stopped at an oversized SSE event
+            # (`_fail_sse_overflow`): a request sent now could be carried out
+            # by the server, and its answer would never be read.
+            raise SseEventLimitExceeded(managed.sse_overflow_limit)
         request_id = self._next_request_id(managed.config.name)
         now = self._clock()
 
