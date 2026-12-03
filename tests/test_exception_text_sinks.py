@@ -130,6 +130,8 @@ _EXEMPT_CALLEES: dict[str, tuple[str, str]] = {
     # parsing.py: a MarkedYAMLError's mark, for its line and column.
     "_yaml_position": ("fields", "parsing.py"),
     "_iter_leaf_exceptions": ("passthrough", "client/manager.py"),
+    "_probe_exception_leaves": ("passthrough", "client/probe.py"),
+    "_failure_reason": ("scanned", "client/probe.py"),
     "parse_url_elicitation_error": ("guarded", "auth.py"),
     "pyjwt_text": ("guarded", "auth.py"),
     "_handshake_error": ("scanned", "client/manager.py"),

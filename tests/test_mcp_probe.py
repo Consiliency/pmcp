@@ -47,8 +47,10 @@ def remote(monkeypatch):
         def make_client(**kwargs):
             peer = WirePeer(legacy)
             peers.append(peer)
+            peer.verbs = []
 
             async def respond(request):
+                peer.verbs.append(request.method)
                 if request.method == "POST":
                     body = json.loads(request.content)
                     method = body["method"]
@@ -83,6 +85,8 @@ def remote(monkeypatch):
                             },
                         )
                     result = discovery if method == "server/discover" else initialize
+                    if callable(result):
+                        result = result(body)
                     if result is not None and method in (
                         "server/discover",
                         "initialize",
@@ -213,9 +217,8 @@ async def test_cancellation_disposes_before_report(remote, block):
     task = asyncio.create_task(probe_server(config, timeout=30))
     await entered.wait()
     task.cancel()
-    report = await task
-    assert report.reason == "cancelled"
-    assert report.modern_versions == ([MODERN] if block == "initialize" else [])
+    with pytest.raises(asyncio.CancelledError):
+        await task
     assert all(c.is_closed for c in clients)
 
 
@@ -294,8 +297,19 @@ for line in sys.stdin:
     if sys.argv[1] == "silent":
         time.sleep(60)
     if sys.argv[1] == "malformed":
-        print("probe-private-sentinel", flush=True)
+        print('{"jsonrpc":"2.0","id":1,"result":42}', flush=True)
         continue
+    if sys.argv[1] == "banner":
+        print("probe-private-sentinel", flush=True)
+    if sys.argv[1] in ("ping", "unknown_request"):
+        ping = sys.argv[1] == "ping"
+        print(json.dumps({"jsonrpc": "2.0", "id": "server", "method": "ping" if ping else "unsupported"}), flush=True)
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == "server"
+        assert reply.get("result") == {} if ping else reply["error"]["code"] == -32601
+    if sys.argv[1] == "null_error":
+        print(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}), flush=True)
+        time.sleep(60)
     if method == "server/discover":
         result = {"supportedVersions": ["2026-07-28"], "capabilities": {},
                   "ttlMs": 0, "cacheScope": "private", "resultType": "complete"}
@@ -357,8 +371,8 @@ async def test_stdio_cancellation_reaps_child(stdio):
     task = asyncio.create_task(probe_server(config("silent"), timeout=30))
     await started.wait()
     task.cancel()
-    report = await task
-    assert report.reason == "cancelled"
+    with pytest.raises(asyncio.CancelledError):
+        await task
     await eventually(lambda: all(child.returncode is not None for child in children))
     assert len(children) == 1
 
@@ -524,6 +538,13 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
     if mode == "cancelled":
         await entered.wait()
         task.cancel()
+    if mode == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert all(c.is_closed for c in clients)
+        assert all(s.closed for s in streams)
+        assert len(clients) == 1
+        return
     report = await task
     assert report.transport == "sse"
     assert (
@@ -563,7 +584,8 @@ async def test_live_call_during_probe_keeps_connection_and_logging(remote, caplo
         ] == "fresh read"
         assert any("Sending client message" in r.getMessage() for r in caplog.records)
         probing.cancel()
-        assert (await probing).reason == "cancelled"
+        with pytest.raises(asyncio.CancelledError):
+            await probing
         assert manager._clients["peer"] is live
         assert not clients[0].is_closed and clients[1].is_closed
         assert peers[0].methods.count("resources/read") == 1
@@ -604,3 +626,295 @@ async def test_invalid_budget_never_connects(remote, timeout):
     with pytest.raises(ValueError, match="finite and nonnegative"):
         await probe_server(config, timeout=timeout)
     assert not clients
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"protocolVersion": LEGACY},
+        {
+            "protocolVersion": LEGACY,
+            "capabilities": {},
+            "serverInfo": "invalid protocol version",
+        },
+        {
+            "protocolVersion": LEGACY,
+            "capabilities": {},
+            "server_info": {"name": "peer", "version": "1"},
+        },
+    ],
+)
+async def test_malformed_initialize_never_retries(remote, result):
+    def initialize(body):
+        if body["params"]["protocolVersion"] == LEGACY:
+            return result
+        return {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "serverInfo": {"name": "peer", "version": "1"},
+        }
+
+    config, _, peers = remote(initialize=initialize)
+    report = await probe_server(config)
+    assert report.reason == "malformed"
+    assert report.legacy_versions == []
+    assert peers[1].methods == ["initialize"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"supported_versions": [MODERN]},
+        {"requestState": {}},
+        {"inputRequests": []},
+        {"requestState": {}, "resultType": "complete"},
+        {"inputRequests": [], "resultType": "complete"},
+        {"resultType": "input_required"},
+        {"resultType": "task"},
+    ],
+)
+async def test_discovery_requires_complete_wire_result(remote, extra):
+    result = {
+        "supportedVersions": [MODERN],
+        "capabilities": {},
+        "ttlMs": 0,
+        "cacheScope": "private",
+    }
+    if "supported_versions" in extra:
+        del result["supportedVersions"]
+    result.update(extra)
+    config, _, _ = remote(discovery=result)
+    report = await probe_server(config)
+    assert report.modern_status == "unknown"
+    assert report.modern_versions == []
+    assert report.reason in ("malformed", "unsupported")
+
+
+@pytest.mark.parametrize("module", ["httpx2", "httpcore2"])
+@pytest.mark.parametrize(
+    "kind", ["ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout"]
+)
+async def test_transport_timeouts(remote, module, kind):
+    import importlib
+
+    config, clients, _ = remote(
+        failure=getattr(importlib.import_module(module), kind)(SECRET)
+    )
+    assert (await probe_server(config)).reason == "timeout"
+    assert all(c.is_closed for c in clients)
+
+
+async def test_probe_terminates_legacy_http_session(remote):
+    config, _, peers = remote()
+    assert (await probe_server(config)).reason == "none"
+    assert peers[1].verbs.count("DELETE") == 1
+    assert peers[0].verbs.count("DELETE") == 0
+
+
+@pytest.mark.parametrize("mode", ["banner", "ping", "unknown_request", "null_error"])
+async def test_stdio_protocol_interleaving(stdio, mode):
+    config, children, _ = stdio
+    report = await probe_server(config(mode), timeout=2)
+    assert report.reason == ("malformed" if mode == "null_error" else "none")
+    assert report.modern_versions == ([] if mode == "null_error" else [MODERN])
+    assert report.legacy_versions == ([] if mode == "null_error" else [LEGACY])
+    assert len(children) == 2
+
+
+async def test_stdio_releases_ownership(stdio, monkeypatch):
+    import pmcp.client.probe as probe
+
+    real_release = probe.release
+    released = []
+
+    def release(process):
+        released.append(process)
+        real_release(process)
+
+    monkeypatch.setattr(probe, "release", release)
+    config, children, _ = stdio
+    assert (await probe_server(config("dual"))).reason == "none"
+    assert released == children and len(released) == 2
+
+
+async def test_sse_receives_remaining_budget(remote, monkeypatch):
+    import pmcp.client.probe as probe
+    from contextlib import asynccontextmanager
+
+    received = []
+
+    @asynccontextmanager
+    async def sse(*args, **kwargs):
+        received.append(kwargs)
+        raise ConnectionError("offline")
+        yield
+
+    monkeypatch.setattr(probe, "sse_client", sse)
+    config, _, _ = remote()
+    config.config.type = "sse"
+    await probe_server(config, timeout=8)
+    assert len(received) == 2
+    assert 0 < received[1]["timeout"] < received[0]["timeout"] <= 8
+    assert all(k["sse_read_timeout"] == k["timeout"] for k in received)
+
+
+async def test_validation_error_is_fixed_and_has_no_context(remote):
+    import pmcp.client.probe as probe
+
+    config, _, _ = remote(
+        initialize={"protocolVersion": LEGACY, "capabilities": {}, "serverInfo": SECRET}
+    )
+    async with probe._connection(config) as connection:
+        with pytest.raises(ValueError) as caught:
+            await connection.observe(False)
+    assert str(caught.value) == "malformed probe result"
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "specific,reason",
+    [
+        (httpx2.ReadTimeout(SECRET), "timeout"),
+        (ValueError(SECRET), "malformed"),
+    ],
+)
+async def test_exception_group_classifies_all_leaves(
+    remote, monkeypatch, specific, reason, reverse
+):
+    import pmcp.client.probe as probe
+    from exceptiongroup import ExceptionGroup
+
+    leaves = [ConnectionError(SECRET), specific]
+
+    async def attempt(*args, **kwargs):
+        raise ExceptionGroup("group", list(reversed(leaves)) if reverse else leaves)
+
+    monkeypatch.setattr(probe, "_attempt", attempt)
+    config, _, _ = remote()
+    assert (await probe_server(config)).reason == reason
+
+
+async def test_global_scrubber_covers_probe_transport_logs(remote, caplog):
+    config, _, _ = remote()
+    caplog.set_level(logging.DEBUG)
+    assert (await probe_server(config)).reason == "none"
+    records = [
+        r for r in caplog.records if r.name.startswith(("mcp.", "httpx2", "httpcore2"))
+    ]
+    assert records
+    assert SECRET not in "".join(r.getMessage() for r in records)
+
+
+async def test_probe_passes_bound_root_and_filters_child_env(
+    stdio, monkeypatch, tmp_path
+):
+    import pmcp.client.probe as probe
+    from pmcp import env_store
+
+    root = tmp_path / "served"
+    root.mkdir()
+    unrelated = tmp_path / "elsewhere"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    monkeypatch.setenv("PROBE_OTHER_SECRET", SECRET)
+    monkeypatch.setattr(
+        env_store, "pmcp_introduced_keys", lambda: frozenset({"PROBE_OTHER_SECRET"})
+    )
+    seen = []
+    original = probe.sanitized_subprocess_env
+
+    def env(own_env, project):
+        result = original(own_env, project)
+        seen.append((project, result))
+        return result
+
+    monkeypatch.setattr(probe, "sanitized_subprocess_env", env)
+    config, _, _ = stdio
+    resolved = config("dual")
+    resolved.config.env = {"PROBE_OWN_SECRET": "own"}
+    assert (await probe_server(resolved, project_root=root)).reason == "none"
+    assert len(seen) == 2
+    for project, child_env in seen:
+        assert project == root
+        assert "PROBE_OTHER_SECRET" not in child_env
+        assert child_env["PROBE_OWN_SECRET"] == "own"
+
+
+async def test_deadline_does_not_leave_task_cancelling(remote):
+    config, _, _ = remote(block="server/discover")
+
+    async def run():
+        assert (await probe_server(config, timeout=0.05)).reason == "timeout"
+        task = asyncio.current_task()
+        if hasattr(task, "cancelling"):
+            assert task.cancelling() == 0
+        await asyncio.sleep(0)
+
+    await asyncio.create_task(run())
+
+
+@pytest.mark.parametrize("code", [-32600, -32700, -32601, -32602, -32022])
+def test_probe_rpc_error_keeps_no_peer_values(code):
+    from pmcp.client.probe import _probe_error
+
+    error = _probe_error(
+        {
+            "code": code,
+            "message": SECRET,
+            "data": {"supported": [SECRET, "2024-11-05"], "private": SECRET},
+        }
+    )
+    assert error.code == code
+    assert SECRET not in str(error) + repr(error.data)
+    assert error.__context__ is None
+
+
+def test_group_reason_precedence_is_order_independent():
+    from exceptiongroup import ExceptionGroup
+    from pmcp.client.probe import _failure_reason
+    from pmcp.client.result_guard import UnsupportedProtocolVersion
+    from itertools import permutations
+
+    failures = [
+        ConnectionError(),
+        UnsupportedProtocolVersion(),
+        ValueError(),
+        httpx2.ReadTimeout(SECRET),
+    ]
+    for count, reason in ((2, "unsupported"), (3, "malformed"), (4, "timeout")):
+        for leaves in permutations(failures[:count]):
+            assert (
+                _failure_reason(
+                    ExceptionGroup("group", [ExceptionGroup("nested", list(leaves))])
+                )
+                == reason
+            )
+
+
+def test_deep_exception_group_retains_timeout_classification():
+    from exceptiongroup import ExceptionGroup
+    from pmcp.client.probe import _failure_reason
+
+    error = httpx2.ReadTimeout(SECRET)
+    for _ in range(20):
+        error = ExceptionGroup("nested", [ConnectionError(), error])
+    assert _failure_reason(error) == "timeout"
+
+
+@pytest.mark.parametrize("marker", ["requestState", "inputRequests"])
+async def test_incomplete_initialize_never_enters_prose_fallback(remote, marker):
+    config, _, peers = remote(
+        initialize={
+            "protocolVersion": LEGACY,
+            "capabilities": {},
+            "serverInfo": {"name": "peer", "version": "1"},
+            "resultType": "complete",
+            marker: [],
+        }
+    )
+    report = await probe_server(config)
+    assert report.reason == "unsupported"
+    assert report.legacy_versions == []
+    assert peers[1].methods == ["initialize"]

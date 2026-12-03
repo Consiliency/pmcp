@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 import json
-import logging
 import math
+from pathlib import Path
 from typing import Any, Literal
 
 import anyio
+import httpcore2
 import httpx2
 import mcp.types as types
 from mcp.client.sse import sse_client
@@ -38,10 +38,15 @@ from pmcp.client.manager import (
     ClientManager,
     DownstreamError,
     ManagedClient,
-    _iter_leaf_exceptions,
+    _is_protocol_version_initialize_error,
 )
-from pmcp.client.result_guard import UnsupportedProtocolVersion
-from pmcp.env_store import sanitized_subprocess_env
+from pmcp.client.result_guard import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    UnsupportedProtocolVersion,
+    UnsupportedResult,
+    require_complete_result,
+)
+from pmcp.env_store import bind_project_root, sanitized_subprocess_env
 from pmcp.parsing import load_json
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
@@ -56,7 +61,6 @@ Reason = Literal[
     "unsupported",
 ]
 _MODERN = "2026-07-28"
-_IN_PROBE: ContextVar[bool] = ContextVar("pmcp_wire_probe", default=False)
 
 
 @dataclass(frozen=True)
@@ -70,42 +74,6 @@ class ProbeReport:
     modern_status: Literal["observed", "unknown"] = "unknown"
     legacy_status: Literal["observed", "unknown"] = "unknown"
     reason: Reason = "none"
-
-
-class _QuietProbe(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        # SDK/HTTP debug records include raw URLs, headers and peer frames.
-        # Context is inherited by transport tasks; concurrent live calls keep
-        # their logging. Never change a logger's level or global disable flag.
-        return not _IN_PROBE.get()
-
-
-@contextmanager
-def _quiet_transport() -> Iterator[None]:
-    quiet = _QuietProbe()
-    loggers = [
-        logger
-        for logger in list(logging.Logger.manager.loggerDict.values())
-        if isinstance(logger, logging.Logger)
-        and logger.name.split(".")[0] in {"mcp", "httpx2", "httpcore2"}
-    ]
-    # Handler filters also cover transport loggers lazily created during I/O.
-    handlers = {
-        handler
-        for logger in [logging.getLogger(), *loggers]
-        for handler in logger.handlers
-    }
-    if logging.lastResort is not None:
-        handlers.add(logging.lastResort)
-    for target in [*loggers, *handlers]:
-        target.addFilter(quiet)
-    token = _IN_PROBE.set(True)
-    try:
-        yield
-    finally:
-        _IN_PROBE.reset(token)
-        for target in [*loggers, *handlers]:
-            target.removeFilter(quiet)
 
 
 class _Connection(ClientManager):
@@ -166,16 +134,45 @@ class _Connection(ClientManager):
                 line = await managed.process.stdout.readline()
                 if not line:
                     raise ConnectionError("probe stream closed")
-                frame = load_json(line, source="probe frame")
+                try:
+                    frame = load_json(line, source="probe frame")
+                except (ValueError, RecursionError):
+                    # Match the live reader: banners are not protocol evidence.
+                    # readline's size limit and the enclosing deadline still apply.
+                    await asyncio.sleep(0)
+                    continue
             if jsonrpc_envelope_problem(frame) is not None:
                 raise ValueError("malformed probe frame")
-            if "method" in frame or frame.get("id") != self.request_id:
+            if "method" in frame:
+                if "id" in frame:
+                    reply = {"jsonrpc": "2.0", "id": frame["id"]}
+                    if frame["method"] == "ping":
+                        reply["result"] = {}
+                    else:
+                        reply["error"] = {"code": -32601, "message": "Method not found"}
+                    if managed.is_remote:
+                        assert managed.write_stream is not None
+                        await managed.write_stream.send(
+                            SessionMessage(
+                                types.jsonrpc_message_adapter.validate_python(reply)
+                            )
+                        )
+                    else:
+                        assert (
+                            managed.process is not None
+                            and managed.process.stdin is not None
+                        )
+                        managed.process.stdin.write((json.dumps(reply) + "\n").encode())
+                        await managed.process.stdin.drain()
+                continue
+            if "error" in frame and frame.get("id") is None:
+                raise ValueError("malformed probe frame")
+            if frame.get("id") != self.request_id:
                 continue
             if "error" in frame:
-                error = frame["error"]
-                raise DownstreamError(
-                    error["message"], code=error["code"], data=error.get("data")
-                )
+                # Reduce peer prose/data to R6's bounded negotiation signals.
+                error = _probe_error(frame["error"])
+                raise error
             result = frame["result"]
             if not isinstance(result, dict):
                 raise ValueError("malformed probe result")
@@ -185,8 +182,7 @@ class _Connection(ClientManager):
                 result.get("protocolVersion"), str
             ):
                 raise ValueError("missing probe selection")
-            if method == "initialize":
-                types.InitializeResult.model_validate(result)
+            _validate_result(result, modern=method == "server/discover")
             return result
 
     async def observe(self, modern: bool) -> list[str]:
@@ -205,7 +201,7 @@ class _Connection(ClientManager):
                     },
                 },
             )
-            discovery = types.DiscoverResult.model_validate(result)
+            discovery = types.DiscoverResult.model_validate(result, by_name=False)
             # Only recognized revisions may leave the module: arbitrary peer
             # strings in a supportedVersions list can themselves be secrets.
             versions = [v for v in discovery.supported_versions if v == _MODERN]
@@ -218,7 +214,12 @@ class _Connection(ClientManager):
 
 
 @asynccontextmanager
-async def _connection(config: ResolvedServerConfig) -> AsyncIterator[_Connection]:
+async def _connection(
+    config: ResolvedServerConfig,
+    *,
+    project_root: Path | None = None,
+    timeout: float = 3.0,
+) -> AsyncIterator[_Connection]:
     effective = config.config
     if isinstance(effective, LocalMcpServerConfig):
         process = await spawn_owned(
@@ -226,7 +227,9 @@ async def _connection(config: ResolvedServerConfig) -> AsyncIterator[_Connection
                 effective.command,
                 *effective.args,
                 cwd=effective.cwd,
-                env=sanitized_subprocess_env(effective.env),
+                env=sanitized_subprocess_env(
+                    effective.env, bind_project_root(project_root)
+                ),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -252,13 +255,15 @@ async def _connection(config: ResolvedServerConfig) -> AsyncIterator[_Connection
                 context = streamable_http_client(
                     effective.url,
                     http_client=client,
-                    terminate_on_close=False,
+                    terminate_on_close=True,
                 )
             else:
                 context = sse_client(
                     effective.url,
                     headers=effective.headers,
                     httpx_client_factory=_http_client,
+                    timeout=timeout,
+                    sse_read_timeout=timeout,
                 )
             streams = await stack.enter_async_context(context)
             read_stream, write_stream = streams[:2]
@@ -280,20 +285,130 @@ def _http_client(
     return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth)
 
 
-async def _attempt(config: ResolvedServerConfig, modern: bool) -> list[str]:
-    with _quiet_transport():
-        async with _connection(config) as connection:
-            return await connection.observe(modern)
+def _probe_error(error: dict[str, Any]) -> DownstreamError:
+    """Keep only fixed code/prose and recognized fallback revisions."""
+    code = next(
+        (
+            known
+            for known in (-32700, -32600, -32601, -32602, -32001, -32022)
+            if error["code"] == known
+        ),
+        -32603,
+    )
+    data = error.get("data")
+    supported = data.get("supported") if isinstance(data, dict) else None
+    hints = None
+    if code == -32602:
+        if (
+            isinstance(supported, list)
+            and supported
+            and all(isinstance(v, str) for v in supported)
+        ):
+            # Preserve a typed refusal when none of our legacy revisions match.
+            hints = {
+                "supported": [v for v in SUPPORTED_PROTOCOL_VERSIONS if v in supported]
+                or [_MODERN]
+            }
+        elif _is_protocol_version_initialize_error(
+            DownstreamError(error["message"], code=code)
+        ):
+            hints = {"supported": ["2024-11-05"]}
+    return DownstreamError("probe request failed", code=code, data=hints)
+
+
+def _validate_result(result: dict[str, Any], *, modern: bool) -> None:
+    invalid = False
+    try:
+        if modern:
+            types.DiscoverResult.model_validate(result, by_name=False)
+        else:
+            types.InitializeResult.model_validate(result, by_name=False)
+    except ValidationError:
+        invalid = True
+    # Outside the handler: neither context nor prose may feed R6's fallback.
+    if invalid:
+        raise ValueError("malformed probe result") from None
+    unsupported = None
+    try:
+        # The envelope classifier is revision-independent after its legacy gate.
+        require_complete_result(
+            result, method="tools/call", protocol_version="2025-11-25"
+        )
+    except UnsupportedResult as error:
+        unsupported = error.reason
+    if unsupported is not None:
+        raise UnsupportedResult(unsupported) from None
+
+
+async def _attempt(
+    config: ResolvedServerConfig, modern: bool, *, project_root: Path, timeout: float
+) -> list[str]:
+    async with _connection(
+        config, project_root=project_root, timeout=timeout
+    ) as connection:
+        return await connection.observe(modern)
+
+
+def _probe_exception_leaves(error: BaseException) -> Iterator[BaseException]:
+    """Walk every group leaf without recursion or reading exception text."""
+    pending: list[BaseException] = [error]
+    while pending:
+        leaf = pending.pop()
+        nested = getattr(leaf, "exceptions", None)
+        if (
+            isinstance(nested, (tuple, list))
+            and nested
+            and all(isinstance(item, BaseException) for item in nested)
+        ):
+            pending.extend(nested)
+            continue
+        yield leaf
+
+
+def _failure_reason(error: Exception) -> Reason:
+    # Within one attempt: timeout > malformed > unsupported > unavailable.
+    # A transport/cleanup leaf must not hide a more specific sibling failure.
+    reasons: set[Reason] = {"unavailable"}
+    for leaf in _probe_exception_leaves(error):
+        if isinstance(
+            leaf,
+            (
+                asyncio.TimeoutError,
+                TimeoutError,
+                httpx2.TimeoutException,
+                httpcore2.TimeoutException,
+            ),
+        ):
+            reasons.add("timeout")
+        elif isinstance(leaf, (UnsupportedProtocolVersion, UnsupportedResult)):
+            reasons.add("unsupported")
+        elif isinstance(leaf, DownstreamError):
+            if leaf.code in (-32022, -32601, -32602):
+                reasons.add("unsupported")
+            elif leaf.code == -32001:
+                reasons.add("timeout")
+            elif leaf.code in (-32700, -32600):
+                reasons.add("malformed")
+        elif isinstance(leaf, ValueError):
+            reasons.add("malformed")
+    for reason in ("timeout", "malformed", "unsupported"):
+        if reason in reasons:
+            return reason
+    return "unavailable"
 
 
 async def probe_server(
-    config: ResolvedServerConfig, *, timeout: float = 3.0
+    config: ResolvedServerConfig,
+    *,
+    timeout: float = 3.0,
+    project_root: Path | None = None,
 ) -> ProbeReport:
     """Observe a preauthorized, fully resolved target within one total budget.
 
     Callers must enforce policy/trust and resolve env/headers before entry. No
-    credentials are resolved here; child env uses the standard secret stripping. Cancellation stops further attempts and returns
-    a metadata-only report after disposal, preserving earlier observations.
+    credentials are resolved here; child env uses the standard secret stripping.
+    External cancellation propagates after disposal; our deadline returns a
+    metadata-only timeout report, preserving earlier observations.
     """
     effective = config.config
     transport: Transport = (
@@ -309,6 +424,7 @@ async def probe_server(
         return ProbeReport(config.name, transport, reason="credential_unavailable")
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError("probe timeout must be finite and nonnegative")
+    project_root = bind_project_root(project_root)
     deadline = asyncio.get_running_loop().time() + timeout
     observed: list[list[str]] = [[], []]
     reason: Reason = "none"
@@ -321,31 +437,16 @@ async def probe_server(
             try:
                 # The deadline's cancel scope and every transport context have
                 # the same owner task. Unwind before producing any report.
+                # AnyIO owns and clears only its deadline cancellation count
+                # (Task.uncancel on 3.11+); external cancellation propagates.
                 with anyio.fail_after(remaining):
-                    observed[index] = await _attempt(config, modern)
-            except asyncio.CancelledError:
-                failure = "cancelled"
+                    observed[index] = await _attempt(
+                        config, modern, project_root=project_root, timeout=remaining
+                    )
             except Exception as error:
-                failure = "unavailable"
-                for leaf in _iter_leaf_exceptions(error):
-                    if isinstance(leaf, (asyncio.TimeoutError, TimeoutError)):
-                        failure = "timeout"
-                    elif isinstance(leaf, UnsupportedProtocolVersion):
-                        failure = "unsupported"
-                    elif isinstance(leaf, DownstreamError):
-                        if leaf.code in (-32022, -32601, -32602):
-                            failure = "unsupported"
-                        elif leaf.code == -32001:
-                            failure = "timeout"
-                        elif leaf.code in (-32700, -32600):
-                            failure = "malformed"
-                    elif isinstance(leaf, (ValueError, ValidationError)):
-                        failure = "malformed"
-                    break
+                failure = _failure_reason(error)
         if reason == "none" and failure != "none":
             reason = failure
-        if failure == "cancelled":
-            break
     return ProbeReport(
         config.name,
         transport,

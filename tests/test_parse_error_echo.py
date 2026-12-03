@@ -1239,6 +1239,8 @@ _NOT_HTTP_CLIENTS = frozenset(
         # primitives, parsers and models, the server side, metrics.
         "anyio",
         "dotenv",
+        # Probe timeout types only; HTTP I/O stays in the registered httpx2 client.
+        "httpcore2",
         "jsonschema",
         "jwt",
         "mcp_types",
