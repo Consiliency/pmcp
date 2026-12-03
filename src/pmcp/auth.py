@@ -113,6 +113,16 @@ class AuthMessage:
     INVALID_TOKEN = AuthText("Invalid token.")
     MISSING_SCOPES = AuthText("Missing required scope(s): {scopes}")
     RS_JWKS_NOT_CONFIGURED = AuthText("Resource Server JWKS is not configured.")
+    # -- principal binding (v14 C5, 401 `invalid_token`): the selected claim
+    # of a verified token cannot name a session owner. Value-free: the claim's
+    # value never appears, and its name is the operator's configuration.
+    PRINCIPAL_CLAIM_MISSING = AuthText("The token's principal claim is missing.")
+    PRINCIPAL_CLAIM_NOT_STRING = AuthText(
+        "The token's principal claim is not a string."
+    )
+    PRINCIPAL_CLAIM_BLANK = AuthText(
+        "The token's principal claim is empty or only whitespace."
+    )
     # -- JWKS availability (503 `temporarily_unavailable`) --
     JWKS_BACKING_OFF = AuthText("JWKS refresh recently failed for {url}; backing off.")
     JWKS_FETCH_FAILED = AuthText("JWKS fetch failed for {url}.")
@@ -172,6 +182,9 @@ class AuthMessage:
     RESOURCE_SERVER_NEEDS_CONFIG = AuthText(
         "resource-server auth mode requires issuer, JWKS URL, and audience."
     )
+    RESOURCE_SERVER_ISSUER_NOT_STRING = AuthText(
+        "resource-server auth mode requires the issuer to be a single string."
+    )
     JWKS_URL_NOT_USABLE = AuthText(
         "The JWKS URL must be an absolute http(s) URL without whitespace."
     )
@@ -187,6 +200,15 @@ class AuthMessage:
         "Protected-resource metadata needs a canonical resource: set "
         "resource_server_audience (--oauth-audience) or an absolute "
         "protected_resource_metadata_url."
+    )
+    PRINCIPAL_CLAIM_INVALID = AuthText(
+        "The principal claim must be one nonblank top-level claim name, with no "
+        "non-printable characters or surrounding whitespace."
+    )
+    PRINCIPAL_CLAIM_RESERVED = AuthText(
+        "The principal claim cannot name a claim that is the same for every "
+        "user of a deployment (iss, aud, azp, client_id, scope, scp, iat, nbf, "
+        "exp, jti or typ)."
     )
     # -- HTTP 401/403/503 response bodies (`_auth_response`) --
     UNAUTHORIZED = AuthText("Unauthorized")
@@ -1183,7 +1205,10 @@ def validate_resource_server_token(
     raw_audience = claims.get("aud")
     audiences = raw_audience if isinstance(raw_audience, list) else [raw_audience]
     return ResourceServerTokenClaims(
-        issuer=str(claims.get("iss", "")),
+        # The configured issuer pyjwt just matched the token's `iss` against
+        # (exact string equality), never the token's own text: the verified
+        # issuer half of a session owner (v14 C5).
+        issuer=issuer,
         subject=claims.get("sub") if isinstance(claims.get("sub"), str) else None,
         audience=[str(value) for value in audiences if value],
         scopes=scopes,

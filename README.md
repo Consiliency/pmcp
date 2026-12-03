@@ -317,7 +317,27 @@ is unset):
 | `--oauth-jwks-url` | `PMCP_OAUTH_JWKS_URL` | Public `https` JWKS URL (resource-server mode). |
 | `--oauth-audience` | `PMCP_OAUTH_AUDIENCE` | Canonical resource audience, RFC 8707 (resource-server mode). |
 | `--required-scope` (repeatable) | `PMCP_REQUIRED_SCOPES` (comma-separated) | Scopes every token must present. |
+| `--principal-claim` | `PMCP_PRINCIPAL_CLAIM` | The one token claim that names the principal each session is bound to (resource-server mode; default `sub`). |
 | `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Browser Origins permitted on `/mcp`; also enables Host-header validation. |
+
+**Principal-bound sessions (resource-server mode).** Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. --principal-claim (default sub) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
+A session opened with one principal's token answers another principal's
+token exactly as an unknown session does (`404 Session not found`), and a new
+token for the same issuer and principal value keeps working on the session.
+"Without a usable selected claim" means the claim is absent, is not a string,
+or is empty or only whitespace; such a token gets `401` with
+`error="invalid_token"`, and a token with no `sub` that used to be accepted is
+now refused unless `--principal-claim` names a claim it carries. The selected
+claim's value is used exactly as the token carries it (surrounding spaces and
+Unicode are significant), and the claim name is one top-level claim, read
+literally: a dot is part of the name, never a path, and no other claim is
+tried when it is missing. Choose a claim that stays the same for one user and
+differs between users. PMCP refuses to start if the name is blank, has
+surrounding whitespace or a non-printable character, or is one of `iss`, `aud`,
+`azp`, `client_id`, `scope`, `scp`, `iat`, `nbf`, `exp`, `jti` or `typ`.
+`PMCP_PRINCIPAL_CLAIM` is read only from the gateway's own environment, never
+from a project file. Shared-secret mode keeps one identity for every holder of
+the secret, and `none` mode binds nothing.
 
 **Origin and Host posture (DNS-rebinding defense).** The `Origin` check runs by
 default in every auth mode, even when no `--allowed-origin` is configured: a

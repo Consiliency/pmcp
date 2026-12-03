@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import os
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -329,11 +328,15 @@ class TestHttpObservabilityContracts:
         assert accepted.status_code == 202
 
     def test_resource_server_valid_token_reaches_mcp_handler(self) -> None:
-        claims = SimpleNamespace(
+        from pmcp.auth import ResourceServerTokenClaims
+
+        # Real claims: the principal bridge (v14 C5) accepts nothing else.
+        claims = ResourceServerTokenClaims(
             issuer="https://issuer.example",
             subject="subject-1",
             audience=["https://pmcp.example/mcp"],
             scopes=["read"],
+            claims={"sub": "subject-1"},
         )
         with (
             patch(
@@ -2707,6 +2710,17 @@ _REQUEST_PROPAGATORS: dict[str, str] = {
     "PyJWKSet.from_dict": "the issuer's published key set",
     "sorted": "an ordered copy, for the decision it feeds",
     "jwt.decode": "PyJWT's verification; the caller maps its errors",
+    # v14 C5: the verified claims become the SDK's session owner.
+    "principal_from_claims": "the SDK user for the validated claims: a fixed "
+    "placeholder token, the gateway client id, the configured issuer and the "
+    "encoded principal; its errors are fixed AuthMessage members",
+    "attach_principal": "stores that user and its scopes in the request's own "
+    "scope for the SDK session manager",
+    "encode_principal": "canonical JSON of (issuer, claim name, value)",
+    "json.dumps": "that canonical JSON, kept only in the SDK user",
+    "AccessToken": "the SDK's token model, built from validated fields only",
+    "AuthenticatedUser": "the SDK's user wrapper of that token",
+    "AuthCredentials": "Starlette's scope list for the same user",
 }
 
 
