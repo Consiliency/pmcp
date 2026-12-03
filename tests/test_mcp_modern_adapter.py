@@ -855,6 +855,45 @@ async def _legacy_opt_in(gw: Gateway, peer: Peer, **_: Any) -> None:
     assert (await gw.invoke()).ok
 
 
+async def _legacy_opt_in_build_fails(gw: Gateway, peer: Peer, **_: Any) -> None:
+    # The entry is connected on the legacy route and its opt-in cannot be
+    # built (discovery fails): the refresh reports "not applied" and the
+    # entry leaves the legacy route anyway -- it never stays callable there.
+    from pmcp.client.manager import ManagedClient
+    from pmcp.types import (
+        RemoteMcpServerConfig,
+        ResolvedServerConfig,
+        ServerStatus,
+        ServerStatusEnum,
+    )
+
+    legacy = ManagedClient(
+        config=ResolvedServerConfig(
+            name="peer",
+            source="custom",
+            config=RemoteMcpServerConfig(type="http", url=peer.url),
+        )
+    )
+    legacy.status = ServerStatus(
+        name="peer", status=ServerStatusEnum.ONLINE, tool_count=1
+    )
+    gw.manager._clients["peer"] = legacy
+    gw.manager._index_tools(
+        "peer", [{"name": "legacy_tool", "inputSchema": {"type": "object"}}]
+    )
+    peer.override["server/discover"] = lambda s: http(500, b"down")
+    gw.opt_in(peer.url)
+    first = await gw.refresh()
+    assert not first.ok
+    assert gw.manager._modern is None
+    assert "peer" not in gw.manager._clients
+    assert gw.manager.get_tool("peer::legacy_tool") is None
+    del peer.override["server/discover"]
+    second = await gw.refresh()
+    assert second.ok and gw.manager.get_tool("peer::echo") is not None
+    assert (await gw.invoke()).ok
+
+
 async def _legacy_disconnect_failure(
     gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch, **_: Any
 ) -> None:
@@ -1031,6 +1070,7 @@ DISCOVERY = {
     "callback_disables": _callback_disables,
     "legacy_opt_in": _legacy_opt_in,
     "legacy_disconnect_failure": _legacy_disconnect_failure,
+    "legacy_opt_in_build_fails": _legacy_opt_in_build_fails,
     "cancel_after_swap": _cancel_after_swap,
     "aggregate_deadline": _aggregate_deadline,
     "concurrent_removals": _concurrent_removals,
@@ -2323,3 +2363,21 @@ async def test_request_lifecycle(
             assert calls[1].header("mcp-session-id") == []
             # A fresh client and connection per request.
             assert peer.connections - before == 2
+
+
+@pytest.mark.parametrize(
+    "tail", [b"\r\r", b"\n\r", b"\r\n\r"], ids=["cr_cr", "lf_cr", "crlf_cr"]
+)
+async def test_decode_sse_lone_cr_blank_line_at_eof(tail: bytes) -> None:
+    """An event terminated by a lone-CR blank line as the last byte of the
+    stream is dispatched, not refused as truncated."""
+    from pmcp.client.modern_adapter import decode_sse
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"data: a" + tail
+
+    got = [
+        item
+        async for item in decode_sse(chunks(), event_bytes=1024, response_bytes=4096)
+    ]
+    assert got == [b"a"]

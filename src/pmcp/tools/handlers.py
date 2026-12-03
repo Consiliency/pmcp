@@ -2588,6 +2588,11 @@ class GatewayTools:
                 config.name: config
                 for config in resolution.eager_configs + resolution.lazy_configs
             }
+            if modern_current is not None:
+                # The opted-in entry never stays on, or returns to, the legacy
+                # route -- also when its modern delivery was not applied.
+                keep_by_name.pop(modern_current.server_name, None)
+                eager_by_name.pop(modern_current.server_name, None)
 
             def _live_keep(name: str) -> bool:
                 # Keep a server connected only if it is actually ONLINE, still in

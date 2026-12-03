@@ -360,6 +360,12 @@ async def decode_sse(
                 value = value[1:]
             if name == b"data":
                 data.append(value)
+    if bytes(buffer[start:]) == b"\r":
+        # The stream ended right after a lone-CR blank line, held back only
+        # in case an LF followed: it terminates the pending event.
+        if data:
+            yield b"\n".join(data)
+        return
     if data or buffer[start:].strip(b"\r\n"):
         raise AdapterRefused("malformed_peer")
 
