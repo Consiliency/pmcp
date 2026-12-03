@@ -118,7 +118,7 @@ def _normalize(node: Any, defs: dict[str, Any]) -> Any:
             or not ref.startswith(_REF_PREFIX)
             or ref[len(_REF_PREFIX) :] not in defs
         ):
-            raise ValueError(f"unsupported $ref in gateway tool schema: {ref!r}")
+            raise ValueError(f"unsupported $ref in gateway tool schema: {ref}")
         target = _normalize(deepcopy(defs[ref[len(_REF_PREFIX) :]]), defs)
         siblings = _normalize({k: v for k, v in node.items() if k != "$ref"}, defs)
         return {**target, **siblings}
