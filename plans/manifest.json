@@ -1548,6 +1548,63 @@
       "task_summary": "Plan eight serialized MCP repairs: consume merged R1, reserve resource provenance, bound cached scans off the event loop, and sanitize reconciled catalogs and task payloads with cycle-free audit wiring.",
       "type": "phase",
       "updated_at": "2026-12-02T02:51:40+00:00"
+    },
+    {
+      "acceptance_criteria_count": null,
+      "created_at": "2026-12-03T08:06:31.007591+00:00",
+      "file": "plans/phase-plan-v14-PROVE.md",
+      "handoff_ref": ".dev-skills/handoffs/codex-plan-phase/v14-prove.md",
+      "if_gates_produced": [
+        "IF-0-PROVE-1"
+      ],
+      "lanes": [
+        "SL-0",
+        "SL-1",
+        "SL-2",
+        "SL-3"
+      ],
+      "lifecycle": [],
+      "owner_skill": "codex-plan-phase",
+      "phase_alias": "PROVE",
+      "reflection_ref": null,
+      "roadmap_ref": {
+        "file": "specs/phase-plans-v14.md",
+        "slug": "phase-plans-v14",
+        "status": "committed",
+        "type": "roadmap"
+      },
+      "slug": "phase-plan-v14-PROVE",
+      "status": "committed",
+      "task_summary": null,
+      "type": "phase",
+      "updated_at": "2026-12-03T08:06:31.007591+00:00"
+    },
+    {
+      "acceptance_criteria_count": null,
+      "created_at": "2026-12-03T08:06:31.007591+00:00",
+      "file": "plans/phase-plan-v14-DESIGN.md",
+      "handoff_ref": ".dev-skills/handoffs/codex-plan-phase/v14-design.md",
+      "if_gates_produced": [
+        "IF-0-DESIGN-1"
+      ],
+      "lanes": [
+        "SL-0"
+      ],
+      "lifecycle": [],
+      "owner_skill": "codex-plan-phase",
+      "phase_alias": "DESIGN",
+      "reflection_ref": null,
+      "roadmap_ref": {
+        "file": "specs/phase-plans-v14.md",
+        "slug": "phase-plans-v14",
+        "status": "committed",
+        "type": "roadmap"
+      },
+      "slug": "phase-plan-v14-DESIGN",
+      "status": "committed",
+      "task_summary": null,
+      "type": "phase",
+      "updated_at": "2026-12-03T08:06:31.007591+00:00"
     }
   ],
   "schema_version": 1
