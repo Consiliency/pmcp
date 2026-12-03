@@ -95,7 +95,6 @@ from pmcp.resource_routing import (
     ResourceReadRefused,
     UnknownResource,
     admit_resource_contents,
-    drop_files_meta,
     has_utf8_encoding,
     redact_resource_result,
     with_safe_meta,
@@ -1427,7 +1426,7 @@ def _parse_resource_entries(
     unparseable entry: it has no qualified form, so it could be neither
     listed nor stamped on returned content.
     """
-    resources, _ = drop_files_meta(resources)
+    resources, _ = sanitize_files_metadata(resources)
     resources = [with_safe_meta(resource) for resource in resources]
     resources = redact_registered_in(resources)
     entries: list[tuple[str, ResourceInfo]] = []
@@ -6852,11 +6851,13 @@ class ClientManager:
         The origin must already be online: this never connects, starts or
         reconnects a server, and refuses `not_connected` otherwise.
 
-        The result is admitted before any whole-result scan: the Files
-        metadata entry is dropped, then every blob is bounded, strictly
-        decoded and scanned (`admit_resource_contents`), raising
-        `ResourceReadRefused` for the whole response. Only then is the rest
-        redacted; an admitted blob is returned byte-identical.
+        The result passes the result guard first (`_guard_result`: the Files
+        metadata entry is dropped and an unsupported result shape raises
+        `UnsupportedResult`). It is then admitted before any whole-result
+        scan: every blob is bounded, strictly decoded and scanned
+        (`admit_resource_contents`), raising `ResourceReadRefused` for the
+        whole response. Only then is the rest redacted; an admitted blob is
+        returned byte-identical.
         """
         if isinstance(resource, str):
             matches = self._resources_with_id(resource)
@@ -6886,8 +6887,10 @@ class ClientManager:
             {"uri": uri},
             timeout_ms=timeout_ms,
         )
+        # The result guard first (Files metadata dropped, unsupported result
+        # shapes refused), on the raw result; admission and redaction only
+        # ever see what it returned.
         result = self._guard_result(managed, "resources/read", result)
-        result, _ = drop_files_meta(result)
         await admit_resource_contents(result)
         return redact_resource_result(result)
 

@@ -12,8 +12,8 @@ its content is forwarded:
   name or a URI can move the boundary between them.
 - :func:`listed_resource_uris`: the URI ``resources/list`` gives each catalog
   entry, decided over the COMPLETE catalog (before policy filtering).
-- :func:`drop_files_meta`: removes the whole
-  ``_meta["io.modelcontextprotocol/files"]`` entry from protocol metadata.
+- :func:`safe_resource_meta`: the entries of a resource ``_meta`` that are
+  forwarded structurally; every other entry is withheld whole.
 - :func:`admit_resource_contents`: bounds a read result and scans every blob
   for registered secrets, raising :class:`ResourceReadRefused` with a fixed
   reason. A blob is forwarded byte-identical or the whole response is refused;
@@ -21,8 +21,11 @@ its content is forwarded:
 - :func:`redact_resource_result`: registered-secret redaction of everything
   in a read result except the admitted blobs.
 
+The Files-key sanitizer is not here: it is
+``pmcp.client.result_guard.sanitize_files_metadata``, which the manager runs on
+every downstream result and listing before anything in this module sees it.
 Nothing here imports ``pmcp.client``: the manager and the server both import
-this module.
+this module, and ``pmcp.client.result_guard`` imports neither of them.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, get_args
 
 from pmcp import secret_registry
+from pmcp.types import FILES_META_KEY
 
 #: The scheme the gateway reserves for URIs it mints itself.
 GATEWAY_URI_SCHEME = "pmcp"
@@ -47,9 +51,6 @@ QUALIFIED_RESOURCE_PREFIX = "pmcp://resource/"
 #: The gateway-owned guidance resource and its policy ID.
 GUIDANCE_RESOURCE_URI = "pmcp://guidance/code-execution"
 GUIDANCE_RESOURCE_ID = "pmcp::pmcp://guidance/code-execution"
-
-#: The protocol-metadata key that is always removed (file-transfer targets).
-FILES_META_KEY = "io.modelcontextprotocol/files"
 
 # Hard limits of one `resources/read` response. Fixed constants, not settings:
 # no environment variable or policy field changes them. The encoded and decoded
@@ -302,59 +303,8 @@ def content_resource_uri(
 
 # --- protocol metadata --------------------------------------------------------
 
-#: Containers nested deeper than this are dropped, not walked.
+#: A metadata entry nested deeper than this is withheld, not walked.
 _MAX_META_DEPTH = 64
-
-
-def drop_files_meta(value: Any) -> tuple[Any, int]:
-    """``value`` without any ``_meta["io.modelcontextprotocol/files"]`` entry.
-
-    Walks mappings and lists only: a string is opaque and is never parsed as
-    JSON. The whole entry is removed, not its individual transfer values, and
-    every other metadata entry is kept. A ``_meta`` entry nested too deep to
-    walk is removed whole as well -- never forwarded cut short. Returns the
-    sanitized value and how many entries were dropped. ``value`` itself is
-    not modified.
-    """
-    counts = [0, 0]  # entries dropped, subtrees cut at the depth bound
-    return _drop_files(value, 0, counts), counts[0]
-
-
-def _drop_files(value: Any, depth: int, counts: list[int]) -> Any:
-    if isinstance(value, dict):
-        if depth > _MAX_META_DEPTH:
-            counts[1] += 1
-            return None
-        result: dict[Any, Any] = {}
-        for key, item in value.items():
-            if key == "_meta" and isinstance(item, dict):
-                result[key] = _drop_files_from_meta(item, depth + 1, counts)
-            else:
-                result[key] = _drop_files(item, depth + 1, counts)
-        return result
-    if isinstance(value, list):
-        if depth > _MAX_META_DEPTH:
-            counts[1] += 1
-            return None
-        return [_drop_files(item, depth + 1, counts) for item in value]
-    return value
-
-
-def _drop_files_from_meta(
-    meta: dict[Any, Any], depth: int, counts: list[int]
-) -> dict[Any, Any]:
-    kept: dict[Any, Any] = {}
-    for key, item in meta.items():
-        if key == FILES_META_KEY:
-            counts[0] += 1
-            continue
-        cut_before = counts[1]
-        cleaned = _drop_files(item, depth + 1, counts)
-        if counts[1] != cut_before:
-            counts[0] += 1
-            continue
-        kept[key] = cleaned
-    return kept
 
 
 def _is_walkable_meta(value: Any, depth: int) -> bool:

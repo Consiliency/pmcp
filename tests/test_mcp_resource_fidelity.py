@@ -41,8 +41,8 @@ import pmcp.client.manager as manager_module
 from pmcp import resource_routing as routing
 from pmcp import secret_registry as registry
 from pmcp.client.manager import ClientManager, ManagedClient, _parse_resource_entries
+from pmcp.client.result_guard import FILES_META_KEY, sanitize_files_metadata
 from pmcp.resource_routing import (
-    FILES_META_KEY,
     GUIDANCE_RESOURCE_URI,
     MAX_RESOURCE_BLOB_DECODED_BYTES,
     MAX_RESOURCE_BLOB_ENCODED_BYTES,
@@ -54,7 +54,6 @@ from pmcp.resource_routing import (
     UnknownResource,
     admit_resource_contents,
     content_resource_uri,
-    drop_files_meta,
     listed_resource_uris,
     qualify_resource_uri,
     redact_resource_result,
@@ -164,8 +163,12 @@ class Gateway:
             tool_count=0,
             protocol_version=_PROTOCOL_VERSION,
         )
+        # The result guard's audit observation names the server from its
+        # config, as a real connection's config does.
+        config = MagicMock()
+        config.name = name
         self.manager._clients[name] = ManagedClient(
-            config=MagicMock(),
+            config=config,
             process=MagicMock() if transport else None,
             status=server_status,
         )
@@ -1315,6 +1318,22 @@ async def test_files_key_dropped_before_r6(
             default=str,
         ),
     }
+    # The result guard records each read's drop: the key's name and a count,
+    # never a value. That marker is the only place the name may appear.
+    guard_events = [
+        e for e in gw.server._gateway_tools._audit_events if e.action == "result_guard"
+    ]
+    assert [
+        (e.method, e.server_name, e.outcome, e.dropped_meta_key, e.dropped_meta_count)
+        for e in guard_events
+    ] == [("resources/read", "A", "success", FILES_META_KEY, 3)] * 2
+    surfaces["audit"] = json.dumps(
+        [
+            e.model_dump(exclude={"dropped_meta_key"})
+            for e in gw.server._gateway_tools._audit_events
+        ],
+        default=str,
+    )
     for surface, text in surfaces.items():
         assert FILES_META_KEY not in text, surface
         for sentinel in _FILES_SENTINELS:
@@ -1331,10 +1350,166 @@ async def test_files_key_dropped_before_r6(
     # The sanitizer is pure, counts what it drops, and never parses text.
     opaque = json.dumps({"_meta": {FILES_META_KEY: _FILES_META}})
     source = {"_meta": {FILES_META_KEY: 1, "k": 2}, "contents": [{"text": opaque}]}
-    sanitized, dropped = drop_files_meta(source)
+    sanitized, dropped = sanitize_files_metadata(source)
     assert dropped == 1
     assert sanitized == {"_meta": {"k": 2}, "contents": [{"text": opaque}]}
     assert FILES_META_KEY in source["_meta"]
+
+
+async def test_read_guard_runs_once_before_admission_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One Files sanitizer, shared with every other downstream result: the
+    result guard runs once on the raw `resources/read` result, and admission
+    and redaction see only what it returned."""
+    import pmcp.client.result_guard as result_guard
+
+    # Nothing of the sanitizer is left in the routing module, and the manager
+    # calls the result guard's own function.
+    assert [name for name in vars(routing) if "files" in name.lower()] == [
+        "FILES_META_KEY"
+    ]
+    assert routing.FILES_META_KEY is result_guard.FILES_META_KEY
+    assert (
+        manager_module.sanitize_files_metadata is result_guard.sanitize_files_metadata
+    )
+
+    order: list[str] = []
+    sanitized_inputs: list[Any] = []
+    admitted: list[Any] = []
+    real_sanitize = result_guard.sanitize_files_metadata
+    real_admit = manager_module.admit_resource_contents
+    real_redact = manager_module.redact_resource_result
+
+    def sanitize(value: Any) -> tuple[Any, int]:
+        order.append("guard")
+        sanitized_inputs.append(value)
+        return real_sanitize(value)
+
+    async def admit(value: Any, **kwargs: Any) -> None:
+        order.append("admit")
+        admitted.append(value)
+        await real_admit(value, **kwargs)
+
+    def redact(value: Any) -> Any:
+        order.append("redact")
+        assert FILES_META_KEY not in json.dumps(value)
+        return real_redact(value)
+
+    uri = "file:///report.bin"
+    other = {"example.invalid/keep": True}
+    listing = [
+        _entry(
+            uri,
+            _meta={FILES_META_KEY: _FILES_META, **other},
+            # Metadata nested below the entry's own `_meta` is covered by the
+            # shared sanitizer alone.
+            annotations={
+                "audience": ["user"],
+                "_meta": {FILES_META_KEY: _FILES_META, "note": 1},
+            },
+        )
+    ]
+    gw = Gateway(tmp_path, monkeypatch, {"A": []})
+    monkeypatch.setattr(manager_module, "sanitize_files_metadata", sanitize)
+    monkeypatch.setattr(manager_module, "admit_resource_contents", admit)
+    monkeypatch.setattr(manager_module, "redact_resource_result", redact)
+
+    # The listing path: the same function, once per parse.
+    ((_, info),) = _parse_resource_entries("A", listing)
+    assert order == ["guard"] and sanitized_inputs == [listing]
+    assert info.raw_metadata == {"_meta": other}
+    assert info.annotations == {"audience": ["user"], "_meta": {"note": 1}}
+    for sentinel in (FILES_META_KEY, *_FILES_SENTINELS):
+        assert sentinel not in info.model_dump_json()
+    assert FILES_META_KEY in listing[0]["annotations"]["_meta"]  # input untouched
+    gw.manager._index_resources("A", listing)
+    order.clear()
+    sanitized_inputs.clear()
+
+    reply = {
+        "_meta": {FILES_META_KEY: _FILES_META, **other},
+        "contents": [
+            {
+                "uri": uri,
+                "blob": _b64(b"report bytes"),
+                "_meta": {FILES_META_KEY: _FILES_META, **other},
+            }
+        ],
+    }
+    gw.replies[("A", uri)] = reply
+    result = await gw.manager.read_resource(f"A::{uri}")
+    assert sanitized_inputs == [reply] and sanitized_inputs[0] is reply
+    assert order == ["guard", "admit", "redact"]
+    assert FILES_META_KEY not in json.dumps(admitted)
+    assert admitted[0]["contents"][0]["blob"] is reply["contents"][0]["blob"]
+    assert result == {
+        "_meta": other,
+        "contents": [{"uri": uri, "blob": _b64(b"report bytes"), "_meta": other}],
+    }
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"resultType": "input_required"},
+        {"resultType": "upload_required"},
+        {"requestState": _FILES_SENTINELS[1]},
+        {"resultType": "complete", "inputRequests": {}},
+        {"resultType": "task", "task": {"taskId": "t", "status": "working"}},
+        {"resultType": "zz-unknown"},
+    ],
+)
+async def test_unsupported_read_result_refused_before_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    admissions: list[Any],
+    scans: list[registry.RegisteredByteScan],
+    whole_scan_trap: list[Any],
+    unsupported: dict[str, Any],
+) -> None:
+    """A result the gateway cannot complete is refused by the result guard
+    before any blob is admitted, decoded, scanned or redacted, on the manager
+    path and through the server handler alike."""
+    from pmcp.client.result_guard import UnsupportedResult
+
+    registry.register_secret_value(SECRET)
+    uri = "file:///report.bin"
+    gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(uri)]})
+    gw.replies[("A", uri)] = {
+        **unsupported,
+        "_meta": {FILES_META_KEY: _FILES_META},
+        "contents": [{"uri": uri, "blob": _b64(b"clean report bytes")}],
+    }
+    redactions: list[Any] = []
+    monkeypatch.setattr(
+        manager_module, "redact_resource_result", lambda value: redactions.append(value)
+    )
+    whole_scan_trap.clear()
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(UnsupportedResult) as manager_refusal:
+            await gw.manager.read_resource(f"A::{uri}")
+        with pytest.raises(Exception) as served_refusal:
+            await gw.read(uri)
+
+    assert gw.calls == [("A", "resources/read", uri)] * 2
+    assert admissions == [] and scans == [] and redactions == []
+    assert whole_scan_trap == []
+    events = gw.server._gateway_tools._audit_events
+    assert [(e.method, e.action, e.outcome, e.dropped_meta_count) for e in events] == [
+        ("resources/read", "result_guard", "refused", 1)
+    ] * 2
+    assert {e.result_guard_reason for e in events} == {manager_refusal.value.reason}
+    surfaces = (
+        str(manager_refusal.value)
+        + str(served_refusal.value)
+        + caplog.text
+        + json.dumps([e.model_dump() for e in events], default=str)
+    )
+    for sentinel in _FILES_SENTINELS:
+        assert sentinel not in surfaces
 
 
 async def test_reconciled_resource_size_and_files_key(

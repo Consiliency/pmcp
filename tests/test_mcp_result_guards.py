@@ -386,18 +386,93 @@ async def test_invoke_refusal_precedes_success_conversion(wired, mocker):
     manager._send_request.assert_awaited_once()
 
 
+_IMPORT_ORDER_CHECK = """
+import sys
+
+import {first}
+
+# The routing module is below the client package: importing it first must not
+# pull the client package in (a partially initialized manager otherwise).
+if {first!r} == "pmcp.resource_routing":
+    loaded = sorted(name for name in sys.modules if name.startswith("pmcp.client"))
+    assert not loaded, loaded
+
+import pmcp.resource_routing as routing
+import pmcp.client.result_guard as guard
+import pmcp.client.manager as manager
+import pmcp.server as server
+import pmcp.tools.handlers as handlers
+
+# One sanitizer, defined in the result guard and used from there directly.
+assert guard.sanitize_files_metadata.__module__ == "pmcp.client.result_guard"
+assert manager.sanitize_files_metadata is guard.sanitize_files_metadata
+assert handlers.sanitize_files_metadata is guard.sanitize_files_metadata
+assert routing.FILES_META_KEY is guard.FILES_META_KEY is manager.FILES_META_KEY
+assert not hasattr(routing, "drop_files_meta")
+assert not hasattr(routing, "sanitize_files_metadata")
+for module in (guard, routing):
+    for value in vars(module).values():
+        assert value is not manager and value is not server, module.__name__
+assert all(value is not routing for value in vars(guard).values())
+clean, dropped = manager.sanitize_files_metadata(
+    {{"_meta": {{guard.FILES_META_KEY: {{"token": "t"}}, "safe": "keep"}}}}
+)
+assert (clean, dropped) == ({{"_meta": {{"safe": "keep"}}}}, 1)
+"""
+
+
 @pytest.mark.parametrize(
-    "first", ["pmcp.client.result_guard", "pmcp.client.manager", "pmcp.server"]
+    "first",
+    [
+        "pmcp.resource_routing",
+        "pmcp.client.result_guard",
+        "pmcp.client.manager",
+        "pmcp.server",
+    ],
 )
 def test_import_order_independent(first):
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"import {first}; import pmcp.client.result_guard; import pmcp.client.manager; import pmcp.server",
-        ],
-        check=True,
+    """Each module imports first in a fresh interpreter, with the Files
+    sanitizer wired to the one implementation whatever the order."""
+    done = subprocess.run(
+        [sys.executable, "-c", _IMPORT_ORDER_CHECK.format(first=first)],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    assert done.returncode == 0, done.stderr
+
+
+def test_result_guard_source_imports_neither_manager_nor_routing():
+    """Statically: the result guard imports neither the manager nor the
+    routing module, and the routing module imports nothing from the client
+    package, so no import order can find one of them half initialized."""
+    import ast
+    from pathlib import Path
+
+    import pmcp.client.result_guard as guard
+    import pmcp.resource_routing as routing
+
+    def imported_modules(module) -> set[str]:
+        names: set[str] = set()
+        for node in ast.walk(ast.parse(Path(module.__file__).read_text())):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, "relative import"
+                names.add(node.module or "")
+                names.update(f"{node.module}.{alias.name}" for alias in node.names)
+        return names
+
+    guard_imports = imported_modules(guard)
+    assert not {
+        name
+        for name in guard_imports
+        if name.startswith(("pmcp.client.manager", "pmcp.resource_routing"))
+    }
+    assert "pmcp.resource_routing" not in guard_imports
+    assert not {
+        name for name in imported_modules(routing) if name.startswith("pmcp.client")
+    }
 
 
 @pytest.mark.parametrize("requested", [False, True])
@@ -707,6 +782,115 @@ def test_deep_files_metadata_fails_closed_without_recursion():
     assert "[REDACTED]" in rendered
     assert FILES_META_KEY not in rendered
     assert "transfer-token-sentinel" not in rendered
+
+
+def _nested(depth, leaf="leaf"):
+    value = leaf
+    for index in range(depth):
+        value = {"k": value} if index % 2 else [value]
+    return value
+
+
+def test_files_sanitizer_treats_every_meta_mapping_alike():
+    """A `_meta` mapping directly under another `_meta` mapping is metadata
+    too: its Files entry goes, its other entries stay."""
+    from pmcp.client.result_guard import sanitize_files_metadata
+
+    files = files_payload()["_meta"][FILES_META_KEY]
+    payload = {
+        "_meta": {
+            FILES_META_KEY: files,
+            "_meta": {FILES_META_KEY: files, "inner": 1},
+            "entry": {"_meta": {FILES_META_KEY: files, "deeper": [2]}},
+            "safe": "keep",
+        },
+        "content": [{"annotations": {"_meta": {FILES_META_KEY: files}}}],
+        # Not protocol metadata: the key is only removed from a `_meta` mapping.
+        "data": {FILES_META_KEY: "application data"},
+        "_meta_text": json.dumps({"_meta": {FILES_META_KEY: 1}}),
+    }
+    original = deepcopy(payload)
+    clean, dropped = sanitize_files_metadata(payload)
+    assert payload == original
+    assert dropped == 4
+    assert clean == {
+        "_meta": {
+            "_meta": {"inner": 1},
+            "entry": {"_meta": {"deeper": [2]}},
+            "safe": "keep",
+        },
+        "content": [{"annotations": {"_meta": {}}}],
+        "data": {FILES_META_KEY: "application data"},
+        "_meta_text": original["_meta_text"],
+    }
+
+
+@pytest.mark.parametrize("where", ["result", "content", "nested_meta"])
+def test_files_sanitizer_withholds_unwalkable_meta_entry_whole(where):
+    """Nesting past the walk bound is never forwarded unread. Inside `_meta`
+    the entry holding it is withheld whole and counted -- never forwarded cut
+    short with a marker in it; the other entries are untouched."""
+    from pmcp.client.result_guard import _MAX_WALK_DEPTH, sanitize_files_metadata
+
+    def payload_with(entry):
+        meta = {"deep": entry, "safe": "keep"}
+        if where == "result":
+            return {"_meta": meta}, 2
+        if where == "content":
+            return {"content": [{"_meta": meta}]}, 4
+        return {"_meta": {"outer": {"_meta": meta}, "safe": "keep"}}, 4
+
+    # The bound is on a value's depth, leaves included. `entry_depth` is the
+    # depth of the entry's own value, so a value nested `n` containers deep
+    # has its leaf at `entry_depth + n`.
+    _, entry_depth = payload_with(None)
+    fits = _MAX_WALK_DEPTH - entry_depth
+    for extra, kept in ((-2, True), (0, True), (1, False), (40, False)):
+        leaf = {"_meta": {"x": 1}} if extra < 0 else "leaf"
+        entry = _nested(fits + extra, leaf=leaf)
+        payload, _ = payload_with(entry)
+        original = deepcopy(payload)
+        clean, dropped = sanitize_files_metadata(payload)
+        assert payload == original
+        rendered = json.dumps(clean)
+        assert "[REDACTED]" not in rendered, extra
+        if kept:
+            assert clean == original and dropped == 0, extra
+            continue
+        assert "leaf" not in rendered
+        if where == "nested_meta":
+            # The cut is under the outer entry too: that entry is unread as a
+            # whole, so it is withheld as a whole.
+            assert clean == {"_meta": {"safe": "keep"}} and dropped == 2, extra
+        else:
+            expected, _ = payload_with(None)
+            meta = (
+                expected["_meta"]
+                if where == "result"
+                else expected["content"][0]["_meta"]
+            )
+            del meta["deep"]
+            assert clean == expected and dropped == 1, extra
+
+
+def test_files_sanitizer_marks_unwalkable_data_outside_meta():
+    """Outside `_meta` the result keeps its shape and the unread nesting is
+    replaced by the redaction marker, uncounted, as before."""
+    from pmcp.client.result_guard import _MAX_WALK_DEPTH, sanitize_files_metadata
+
+    at_bound = {"content": _nested(_MAX_WALK_DEPTH - 1)}
+    assert sanitize_files_metadata(at_bound) == (at_bound, 0)
+    past = {"content": _nested(_MAX_WALK_DEPTH), **files_payload()}
+    clean, dropped = sanitize_files_metadata(past)
+    assert dropped == 1 and clean["_meta"] == {"safe": "keep"}
+    rendered = json.dumps(clean)
+    assert rendered.count("[REDACTED]") == 1 and "leaf" not in rendered
+    # A `_meta` mapping that itself lies past the bound is not read at all.
+    too_deep_meta = _nested(_MAX_WALK_DEPTH, leaf=files_payload())
+    clean, dropped = sanitize_files_metadata(too_deep_meta)
+    rendered = json.dumps(clean)
+    assert dropped == 0 and FILES_META_KEY not in rendered
+    assert "transfer-token-sentinel" not in rendered and "[REDACTED]" in rendered
 
 
 async def test_reconnect_protocol_refusal_is_terminal(wired, mocker):
