@@ -152,6 +152,33 @@ async def test_the_stdio_spawn_of_a_local_binary_emits_no_warning(
     assert SECRET not in caplog.text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command", ["npx", "uvx", "pnpx", "bunx", "C:\\tools\\npx.CMD", "python3"]
+)
+async def test_protocol_probe_logs_package_runner_before_each_spawn(
+    monkeypatch, caplog, command
+):
+    from pmcp.client.probe import probe_server
+
+    logger_name = "pmcp.client.probe"
+    seen = []
+    _refusing_spawn(monkeypatch, caplog, logger_name, seen)
+    argv = ["-y", "@scope/pkg@1.2.3", f"--token={SECRET}"]
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        await probe_server(_stdio(command, argv))
+    assert len(seen) == 2
+    if command == "python3":
+        assert seen == [[], []]
+    else:
+        expected = f"Spawning spawn-logging: {_render_install_argv([command, *argv])}"
+        assert [[record.getMessage() for record in records] for records in seen] == [
+            [expected],
+            [expected, expected],
+        ]
+    assert SECRET not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # update_server's probe
 # ---------------------------------------------------------------------------

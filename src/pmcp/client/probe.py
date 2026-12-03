@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -39,6 +40,7 @@ from pmcp.client.manager import (
     DownstreamError,
     ManagedClient,
     _is_protocol_version_initialize_error,
+    _PACKAGE_RUNNER_EXECUTABLES,
 )
 from pmcp.client.result_guard import (
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -47,8 +49,12 @@ from pmcp.client.result_guard import (
     require_complete_result,
 )
 from pmcp.env_store import bind_project_root, sanitized_subprocess_env
+from pmcp.manifest.installer import _operator_safe, _render_install_argv
 from pmcp.parsing import load_json
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+from pmcp.validation import normalized_executable_name
+
+logger = logging.getLogger(__name__)
 
 Transport = Literal["streamable-http", "sse", "stdio", "unknown"]
 Reason = Literal[
@@ -236,6 +242,11 @@ async def _connection(
 ) -> AsyncIterator[_Connection]:
     effective = config.config
     if isinstance(effective, LocalMcpServerConfig):
+        if normalized_executable_name(effective.command) in _PACKAGE_RUNNER_EXECUTABLES:
+            logger.warning(
+                f"Spawning {_operator_safe(config.name)}: "
+                f"{_render_install_argv([effective.command, *effective.args])}"
+            )
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 effective.command,
@@ -411,6 +422,20 @@ def _failure_reason(error: Exception) -> Reason:
     return "unavailable"
 
 
+def probe_transport(config: ResolvedServerConfig) -> Transport:
+    """Transport of a selected eligible definition, even if auth is unavailable."""
+    effective = config.config
+    return (
+        "stdio"
+        if isinstance(effective, LocalMcpServerConfig)
+        else (
+            "streamable-http"
+            if effective.type in ("http", "streamable-http")
+            else "sse"
+        )
+    )
+
+
 async def probe_server(
     config: ResolvedServerConfig,
     *,
@@ -424,16 +449,7 @@ async def probe_server(
     External cancellation propagates after disposal; our deadline returns a
     metadata-only timeout report, preserving earlier observations.
     """
-    effective = config.config
-    transport: Transport = (
-        "stdio"
-        if isinstance(effective, LocalMcpServerConfig)
-        else (
-            "streamable-http"
-            if effective.type in ("http", "streamable-http")
-            else "sse"
-        )
-    )
+    transport = probe_transport(config)
     if config.credential_unavailable is not None:
         return ProbeReport(config.name, transport, reason="credential_unavailable")
     if not math.isfinite(timeout) or timeout < 0:

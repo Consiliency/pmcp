@@ -31,12 +31,17 @@ async def probe_eligible_target(
 ) -> ProbeReport:
     """Resolve only the approved target, then probe a disposable effective copy."""
     from pmcp.client.probe import ProbeReport, probe_server
+    from pmcp.manifest.loader import (
+        is_usable_credential_value,
+        load_manifest,
+        requires_credential,
+    )
     from pmcp.secret_refs import (
         CredentialUnavailableError,
         apply_overlay,
         resolve_spawn_env,
     )
-    from pmcp.types import LocalMcpServerConfig
+    from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
     deadline = asyncio.get_running_loop().time() + timeout
     if isinstance(config.config, LocalMcpServerConfig):
@@ -45,12 +50,25 @@ async def probe_eligible_target(
         except CredentialUnavailableError:
             return ProbeReport(config.name, "stdio", reason="credential_unavailable")
         # Never mutate the loaded definition or persist the resolved credential.
-        config = config.model_copy(
-            update={
-                "config": config.config.model_copy(
-                    update={"env": apply_overlay(config.config.env, overlay)}
-                )
-            }
+        effective = LocalMcpServerConfig.model_validate(
+            {**dict(config.config), "env": apply_overlay(config.config.env, overlay)}
+        )
+        # The loader merges manifest credentials into the runtime env slot,
+        # but an absent value is not a typed lookup failure. Gate the effective
+        # child env too, including the shared optional-credential predicate.
+        server = load_manifest(project_root=project_root).get_server(config.name)
+        if (
+            server is not None
+            and requires_credential(server, child_env=effective.env)
+            and not is_usable_credential_value(
+                (effective.env or {}).get(server.env_var or "")
+            )
+        ):
+            return ProbeReport(config.name, "stdio", reason="credential_unavailable")
+        # dict(model) retains loader-only excluded fields; validation preserves
+        # those provenance fields while checking the new effective config.
+        config = ResolvedServerConfig.model_validate(
+            {**dict(config), "config": effective}
         )
     return await probe_server(
         config,

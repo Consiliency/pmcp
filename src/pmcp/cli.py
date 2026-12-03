@@ -1038,7 +1038,10 @@ Environment overrides:
         help="Package name, or name@version to drop only that version",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.command == "doctor" and args.probe is None and (args.config or args.policy):
+        parser.error("doctor --config and --policy require --probe")
+    return args
 
 
 # `check_staleness` reports each stale server as `(cached_version,
@@ -1488,12 +1491,11 @@ def _status_header_resolution(
             if resolution.missing_env_vars:
                 missing[config.name] = resolution.missing_env_vars
                 continue
-            config = config.model_copy(
-                update={
-                    "config": config.config.model_copy(
-                        update={"headers": resolution.resolved_headers}
-                    )
-                }
+            effective = RemoteMcpServerConfig.model_validate(
+                {**dict(config.config), "headers": resolution.resolved_headers}
+            )
+            config = ResolvedServerConfig.model_validate(
+                {**dict(config), "config": effective}
             )
         resolved[config.name] = config
     return resolved, missing, unavailable
@@ -1512,6 +1514,8 @@ async def run_status(args: argparse.Namespace) -> None:
     setup_logging(args.log_level)
     logger = logging.getLogger(__name__)
 
+    # Apply the same operator-provenance gate as serve before policy discovery.
+    resolve_env_config_and_policy(args)
     # Initialize components
     policy_path = args.policy if hasattr(args, "policy") else None
     policy_manager = PolicyManager(
@@ -2397,11 +2401,12 @@ async def run_doctor(args: argparse.Namespace) -> None:
         from dataclasses import asdict
 
         from pmcp.cli_commands.doctor import probe_eligible_target
-        from pmcp.client.probe import ProbeReport, Reason
+        from pmcp.client.probe import ProbeReport, Reason, probe_transport
         from pmcp.policy.policy import PolicyManager
 
         if not math.isfinite(args.timeout) or args.timeout < 0:
             raise SystemExit("probe timeout must be finite and nonnegative")
+        resolve_env_config_and_policy(args)
         project_root = getattr(args, "project", None)
         policy_manager = PolicyManager(
             getattr(args, "policy", None), project_root=project_root
@@ -2419,7 +2424,8 @@ async def run_doctor(args: argparse.Namespace) -> None:
                 if args.probe in missing or args.probe in unavailable
                 else "unavailable"
             )
-            report = ProbeReport(args.probe, "unknown", reason=reason)
+            transport = probe_transport(selected[0]) if selected else "unknown"
+            report = ProbeReport(args.probe, transport, reason=reason)
         else:
             report = await probe_eligible_target(
                 config, timeout=args.timeout, project_root=project_root
@@ -3782,6 +3788,8 @@ def human_output(args: argparse.Namespace) -> bool:
     command = getattr(args, "command", None)
     if command is None or command in _JSON_ONLY_COMMANDS:
         return False
+    if command == "doctor" and getattr(args, "probe", None) is not None:
+        return False
     return not getattr(args, "json", False)
 
 
@@ -3818,6 +3826,7 @@ def main() -> None:
     from pmcp.secret_registry import install_log_redaction
 
     install_log_redaction()
+    args: argparse.Namespace | None = None
     try:
         # Load .env from the current directory or project root, plus the PMCP
         # credential stores -- recording which keys the plain .env introduced
@@ -3841,7 +3850,11 @@ def main() -> None:
 
         asyncio.run(async_main(args))
     except KeyboardInterrupt:
-        pass
+        if args is not None and (
+            (args.command == "doctor" and getattr(args, "probe", None) is not None)
+            or (args.command == "status" and getattr(args, "probe", False))
+        ):
+            raise SystemExit(130) from None
     except Exception as e:
         # Anything that escapes -- startup loading, argument handling, the
         # project choice, `secrets set`'s value, the command itself -- is

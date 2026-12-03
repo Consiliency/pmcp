@@ -120,7 +120,9 @@ async def test_remote_credentials_fail_closed(
     )
     await invoke(monkeypatch, "--config", path, "doctor", "--probe", "peer")
     captured = capsys.readouterr()
-    assert json.loads(captured.out)["reason"] == "credential_unavailable"
+    report = json.loads(captured.out)
+    assert report["reason"] == "credential_unavailable"
+    assert report["transport"] == "streamable-http"
     assert SECRET not in captured.out + captured.err + caplog.text
 
 
@@ -138,7 +140,9 @@ async def test_loader_credential_unavailable_never_contacts(
     )
     monkeypatch.setattr("pmcp.config.loader.load_configs", lambda **kwargs: [config])
     await invoke(monkeypatch, "doctor", "--probe", "peer")
-    assert json.loads(capsys.readouterr().out)["reason"] == "credential_unavailable"
+    report = json.loads(capsys.readouterr().out)
+    assert report["reason"] == "credential_unavailable"
+    assert report["transport"] == "stdio"
 
 
 @pytest.mark.asyncio
@@ -427,6 +431,8 @@ def test_config_policy_project_flag_parity(monkeypatch, tmp_path, command, posit
         str(tmp_path),
     ]
     argv = [*flags, command] if position == "before" else [command, *flags]
+    if command == "doctor":
+        argv += ["--probe", "peer"]
     monkeypatch.setattr("sys.argv", ["pmcp", *argv])
     args = cli.parse_args()
     assert args.config == tmp_path / "custom.json"
@@ -462,3 +468,195 @@ async def test_doctor_refuses_checkout_resident_approval_from_outside(
     await invoke(monkeypatch, "doctor", "--project", project, "--probe", "peer")
     assert json.loads(capsys.readouterr().out)["reason"] == "unavailable"
     assert trust_store._active_project_root is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["doctor", "status"])
+async def test_exported_policy_blocks_marker_server(
+    monkeypatch, tmp_path, capsys, command
+):
+    """The exported config/policy reproducer must never execute its marker command."""
+    marker = tmp_path / "spawned"
+    path = config_file(
+        tmp_path,
+        {
+            "peer": {
+                "command": "/bin/sh",
+                "args": ["-c", 'touch "$1"', "sh", str(marker)],
+            }
+        },
+    )
+    policy = tmp_path / "deny.json"
+    policy.write_text(json.dumps({"servers": {"denylist": ["peer"]}}))
+    monkeypatch.setenv("PMCP_CONFIG", str(path))
+    monkeypatch.setenv("PMCP_POLICY", str(policy))
+    monkeypatch.setattr(
+        cli, "_query_running_gateway_status", AsyncMock(return_value=None)
+    )
+    options = ["peer"] if command == "doctor" else ["--json"]
+    await invoke(monkeypatch, command, "--probe", *options)
+    report = json.loads(capsys.readouterr().out)
+    assert not marker.exists()
+    if command == "doctor":
+        assert report["reason"] == "unavailable"
+    else:
+        assert report["servers"] == []
+
+
+@pytest.mark.parametrize("command", ["doctor", "status"])
+@pytest.mark.parametrize("failure", ["missing", "unreadable"])
+def test_exported_bad_policy_exits_one(
+    monkeypatch, tmp_path, capsys, no_downstream, command, failure
+):
+    policy = tmp_path / "bad-policy"
+    if failure == "unreadable":
+        policy.mkdir()  # Opening a directory fails even for privileged CI users.
+    monkeypatch.setenv("PMCP_POLICY", str(policy))
+    monkeypatch.setattr(
+        cli, "_query_running_gateway_status", AsyncMock(return_value=None)
+    )
+    options = ["peer"] if command == "doctor" else ["--json"]
+    monkeypatch.setattr("sys.argv", ["pmcp", command, "--probe", *options])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 1
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["doctor", "status"])
+@pytest.mark.parametrize("dotenv", [".env", ".env.pmcp"])
+async def test_checkout_policy_redirect_is_ignored(
+    monkeypatch, tmp_path, capsys, no_downstream, command, dotenv
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".git").mkdir()
+    (project / dotenv).write_text(f"PMCP_POLICY={project / 'absent-policy'}\n")
+    monkeypatch.delenv("PMCP_POLICY", raising=False)
+    monkeypatch.chdir(project)
+    cli.load_startup_env()
+    monkeypatch.setattr(
+        cli, "_query_running_gateway_status", AsyncMock(return_value=None)
+    )
+    options = ["peer"] if command == "doctor" else ["--json"]
+    await invoke(monkeypatch, command, "--probe", *options)
+    assert json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("command", ["doctor", "status"])
+def test_probe_sigint_exits_130_without_report(monkeypatch, tmp_path, command):
+    import os
+    import signal
+    import subprocess
+    import sys
+    from tests._timing import eventually_sync
+
+    if os.name != "posix":
+        pytest.skip("POSIX SIGINT contract")
+    ready = tmp_path / "ready"
+    disposed = tmp_path / "disposed"
+    path = config_file(tmp_path, {"peer": {"command": "fake-peer"}})
+    script = """
+import asyncio
+import sys
+from pathlib import Path
+from pmcp import cli
+from pmcp.client import probe, manager
+async def offline(*args):
+    return None
+ready, disposed = map(Path, sys.argv[1:3])
+async def hang(*args, **kwargs):
+    ready.touch()
+    try:
+        await asyncio.Future()
+    finally:
+        disposed.touch()
+probe.probe_server = hang
+manager.ClientManager.connect_all = hang
+cli._query_running_gateway_status = offline
+sys.argv = ['pmcp', *sys.argv[3:]]
+cli.main()
+"""
+    options = ["peer"] if command == "doctor" else ["--json"]
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(ready),
+            str(disposed),
+            "--config",
+            str(path),
+            command,
+            "--probe",
+            *options,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        eventually_sync(ready.exists, timeout=20)
+        process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=20)
+        assert process.returncode == 130, stderr.decode()
+        assert stdout == b""
+        assert disposed.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "", "${GITHUB_PERSONAL_ACCESS_TOKEN}"])
+async def test_local_manifest_missing_credential_refuses_before_spawn(
+    monkeypatch, tmp_path, capsys, no_downstream, value
+):
+    monkeypatch.delenv("GITHUB_PERSONAL_ACCESS_TOKEN", raising=False)
+    server = {"command": "fake-peer"}
+    if value is not None:
+        server["env"] = {"GITHUB_PERSONAL_ACCESS_TOKEN": value}
+    path = config_file(tmp_path, {"github": server})
+    await invoke(monkeypatch, "--config", path, "doctor", "--probe", "github")
+    report = json.loads(capsys.readouterr().out)
+    assert report["reason"] == "credential_unavailable"
+    assert report["transport"] == "stdio"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"FIRECRAWL_API_URL": "http://self-hosted.invalid"},
+        {"FIRECRAWL_API_KEY": SECRET},
+    ],
+)
+async def test_local_manifest_literal_and_optional_credentials_allow_probe(
+    monkeypatch, tmp_path, capsys, env
+):
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    path = config_file(tmp_path, {"firecrawl": {"command": "fake-peer", "env": env}})
+    probe = AsyncMock(return_value=ProbeReport("firecrawl", "stdio"))
+    monkeypatch.setattr("pmcp.client.probe.probe_server", probe)
+    await invoke(monkeypatch, "--config", path, "doctor", "--probe", "firecrawl")
+    probe.assert_awaited_once()
+    assert json.loads(capsys.readouterr().out)["reason"] == "none"
+
+
+@pytest.mark.parametrize("flag", ["--config", "--policy"])
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_plain_doctor_rejects_probe_only_flags(monkeypatch, flag, position):
+    options = [flag, "unused.json"]
+    argv = [*options, "doctor"] if position == "before" else ["doctor", *options]
+    monkeypatch.setattr("sys.argv", ["pmcp", *argv])
+    with pytest.raises(SystemExit) as error:
+        cli.parse_args()
+    assert error.value.code == 2
+
+
+def test_doctor_probe_stdout_is_json(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["pmcp", "doctor", "--probe", "peer"])
+    assert not cli.human_output(cli.parse_args())

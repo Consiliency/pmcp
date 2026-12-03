@@ -2520,10 +2520,15 @@ pmcp --project /path/to/project --config /path/to/servers.json --policy /path/to
 
 `--probe SERVER` selects an alias from the same configuration, project trust and
 server policy checks as `status --probe`. `--project`, `--config` and `--policy`
-can appear before or after either subcommand. Unknown, denied, self-referential
+can appear before or after either subcommand. Both commands honor operator-exported
+`PMCP_CONFIG` and `PMCP_POLICY` when the corresponding flag is absent; checkout
+dotenv values cannot select these files. A missing or unreadable explicit policy
+fails closed with exit 1. Unknown, denied, self-referential
 and untrusted targets produce `reason: unavailable` without a downstream
 connection. Missing or unavailable credentials produce
-`reason: credential_unavailable`. Only the selected eligible target's remote
+`reason: credential_unavailable`, retaining the eligible target's transport.
+Local targets matching a manifest entry must satisfy its credential requirement,
+including any declared optional-credential conditions. Only the selected eligible target's remote
 headers or local secret references are resolved, and resolution failure prevents
 the probe. Local references follow the existing source/opt-in rules.
 
@@ -2549,8 +2554,10 @@ rather than treating the exit code as proof of protocol support.
 Probe mode performs only this diagnostic, does not alter running gateway
 connections or caches, and cannot be combined with `--resolve`. Plain
 `pmcp doctor` retains the health checks above and does not probe downstream
-servers. External cancellation stops the probe and cleans up its connections;
-it does not print a completed report.
+servers; `--config` and `--policy` require `--probe` for doctor. Ctrl-C during
+`doctor --probe` or `status --probe` stops the command with exit 130 and no
+completed report, after connection cleanup. Package-runner spawns emit the same
+redacted WARNING argv line as ordinary server connections.
 
 ### Singleton Lock
 
