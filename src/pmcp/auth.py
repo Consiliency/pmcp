@@ -375,6 +375,20 @@ def _is_url_audience(audience: object) -> bool:
     return parts.scheme in {"http", "https"} and bool(parts.netloc)
 
 
+def _has_control_or_space(value: str) -> bool:
+    """True if `value` has a whitespace or other non-printable character."""
+    return any(not char.isprintable() or char.isspace() for char in value)
+
+
+def _is_url_audience_with_control_or_space(audience: str) -> bool:
+    """A URL audience once its whitespace and other non-printable characters
+    are removed, that had one: it names no one URL (v14 C4 r2)."""
+    visible = "".join(
+        char for char in audience if char.isprintable() and not char.isspace()
+    )
+    return _has_control_or_space(audience) and _is_url_audience(visible)
+
+
 def derive_protected_resource_metadata_url(audience: str) -> str | None:
     """RFC 9728 section 3.1, from the operator's audience only.
 
@@ -383,8 +397,14 @@ def derive_protected_resource_metadata_url(audience: str) -> str | None:
     query and fragment dropped. ``None`` for an opaque audience. The result is
     a candidate, not a validated URL: the caller checks it with
     `check_auth_config` before it is advertised or routed. Nothing of a
-    request (Host, Forwarded, the URL it came to) is an input."""
-    if not _is_url_audience(audience):
+    request (Host, Forwarded, the URL it came to) is an input.
+
+    An audience with a whitespace or other non-printable character (a tab,
+    CR, LF, NUL, DEL, C1...) gives ``None`` too, checked before `urlsplit`,
+    which drops a tab, CR or LF anywhere and strips a leading C0 control or
+    space: what it would derive from is not the audience tokens are checked
+    against (v14 C4 r2)."""
+    if _has_control_or_space(audience) or not _is_url_audience(audience):
         return None
     parts = urlsplit(audience)
     path = "" if parts.path in {"", "/"} else parts.path
@@ -404,11 +424,20 @@ GATEWAY_ROUTE_PATHS = ("/mcp", "/health", "/metrics")
 _SERVABLE_URL_CHARACTERS = re.compile(r"[!#-\[\]-~]+")
 
 
+#: Separators a client or proxy may map or decode before it resolves dot
+#: segments: a backslash and an encoded slash or backslash split segments, an
+#: encoded semicolon starts ``;params`` (v14 C4 r2).
+_DISGUISED_SEPARATORS = re.compile(r"\\|%2f|%5c|(%3b)", re.IGNORECASE)
+
+
 def has_dot_segment(path: str) -> bool:
     """True if a segment of `path` is ``.`` or ``..``, percent-encoded
     (``%2e``, any case) or not, ignoring a ``;params`` suffix (``..;x``):
     a client or proxy may resolve it to another path (RFC 3986 section
-    5.2.4), so the URL it is in does not name one route."""
+    5.2.4), so the URL it is in does not name one route. Before the split, a
+    backslash, ``%2f`` or ``%5c`` (any case) counts as ``/`` and ``%3b`` as
+    ``;`` (`_DISGUISED_SEPARATORS`)."""
+    path = _DISGUISED_SEPARATORS.sub(lambda match: ";" if match.group(1) else "/", path)
     for segment in path.split("/"):
         bare = segment.split(";", 1)[0].lower().replace("%2e", ".")
         if bare in {".", ".."}:
@@ -425,8 +454,10 @@ def metadata_url_servable(url: str) -> bool:
     (`urlsplit`, so a ``;params`` suffix is part of it, exactly the path the
     route serves) non-empty, without ``%`` -- the route matches the decoded
     request path, so an encoded configured path would never be reached, and
-    is never decoded either -- or a dot segment, and not one of
-    `GATEWAY_ROUTE_PATHS`, with or without a trailing slash."""
+    is never decoded either -- a dot segment or an empty segment (``//``: a
+    client or proxy that collapses it reaches another path, ``//mcp`` is
+    ``/mcp``), and not one of `GATEWAY_ROUTE_PATHS`, with or without a
+    trailing slash."""
     if not _SERVABLE_URL_CHARACTERS.fullmatch(url):
         return False
     try:
@@ -437,6 +468,7 @@ def metadata_url_servable(url: str) -> bool:
         bool(path)
         and "%" not in path
         and not has_dot_segment(path)
+        and "//" not in path
         and path not in GATEWAY_ROUTE_PATHS
         and path.rstrip("/") not in GATEWAY_ROUTE_PATHS
     )
@@ -469,25 +501,32 @@ def resolve_protected_resource_metadata_url(
     refuses is reported as ``derived_rejected`` -- no metadata, startup unchanged --
     and the rule is not relaxed for loopback or private audiences. An opaque
     audience refuses to start without an explicit URL. Outside resource-server
-    mode nothing is derived."""
+    mode nothing is derived. The URL returned is the one checked: as stored,
+    after `sanitize_public_auth_url` (v14 C4 r2)."""
     if explicit is not None:
         # Set but empty is a value, refused like whitespace (v14 C4 r1).
         check_auth_config(metadata_url=explicit)
-        if not metadata_url_servable(sanitize_public_auth_url(explicit)):
+        stored = sanitize_public_auth_url(explicit)
+        if not metadata_url_servable(stored):
             raise ValueError(render_auth_message(AuthMessage.METADATA_URL_NOT_SERVABLE))
-        return ProtectedResourceMetadataURL(explicit)
+        return ProtectedResourceMetadataURL(stored)
     if not resource_server or not audience:
         return ProtectedResourceMetadataURL(None)
+    if _is_url_audience_with_control_or_space(audience):
+        # A URL audience, not an opaque one, that names no one URL: warned
+        # and skipped like any derived URL that is refused (v14 C4 r2).
+        return ProtectedResourceMetadataURL(None, derived_rejected=True)
     derived = derive_protected_resource_metadata_url(audience)
     if derived is None:
         raise ValueError(render_auth_message(AuthMessage.METADATA_URL_REQUIRED))
     try:
         check_auth_config(metadata_url=derived)
+        stored = sanitize_public_auth_url(derived)
     except ValueError:
         return ProtectedResourceMetadataURL(None, derived_rejected=True)
-    if not metadata_url_servable(sanitize_public_auth_url(derived)):
+    if not metadata_url_servable(stored):
         return ProtectedResourceMetadataURL(None, derived_rejected=True)
-    return ProtectedResourceMetadataURL(derived)
+    return ProtectedResourceMetadataURL(stored)
 
 
 def _is_issuer_identity(value: object) -> bool:

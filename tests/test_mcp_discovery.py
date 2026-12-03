@@ -35,7 +35,9 @@ from pmcp.auth import (
     GATEWAY_ROUTE_PATHS,
     AuthMessage,
     ProtectedResourceMetadataURL,
+    derive_protected_resource_metadata_url,
     has_dot_segment,
+    metadata_url_servable,
     parse_www_authenticate,
     protected_resource_metadata_urls,
     resolve_protected_resource_metadata_url,
@@ -1298,3 +1300,151 @@ def test_issuer_syntax_checked_only_with_published_metadata(
             authorization_server_issuers=[issuer],
         )
     assert str(raised.value) == AuthMessage.AUTHORIZATION_SERVER_ISSUER_INVALID
+
+
+# Round 2, ruling A: a URL audience with a control or whitespace character
+# names no one URL. It is checked before `urlsplit`, which silently drops a
+# tab, CR or LF anywhere and strips a leading C0 control or space, so the
+# derived URL would not be derived from the audience tokens are checked
+# against. Warned and skipped, never an opaque audience.
+_CONTROL_URL_AUDIENCES = {
+    "tab": "https://pmcp.example/mcp\t",
+    "lf-in-host": "https://pmcp.exa\nmple/mcp",
+    "cr-in-path": "https://pmcp.example/m\rcp",
+    "leading-nul": "\x00https://pmcp.example/mcp",
+    "leading-space": " https://pmcp.example/mcp",
+    "del": "https://pmcp.example/mcp\x7f",
+    "c1": "https://pmcp.example/\x85mcp",
+}
+
+
+@pytest.mark.parametrize(
+    "audience",
+    list(_CONTROL_URL_AUDIENCES.values()),
+    ids=list(_CONTROL_URL_AUDIENCES),
+)
+def test_url_audience_with_control_characters_is_derived_rejected(
+    audience: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert derive_protected_resource_metadata_url(audience) is None
+    assert resolve_protected_resource_metadata_url(
+        None, resource_server=True, audience=audience
+    ) == ProtectedResourceMetadataURL(None, derived_rejected=True)
+    caplog.set_level(logging.WARNING, logger="pmcp.transport.http")
+    client = TestClient(_app(resource_server_audience=audience))
+    assert _http_warnings(caplog) == [DERIVED_REJECTED_WARNING]
+    assert not client.get("/health").json()["gateway_diagnostics"][
+        "auth_metadata_present"
+    ]
+    if audience.isascii():
+        # A non-ASCII audience in the pre-existing `resource="<audience>"`
+        # challenge fallback is out of scope here (as on main).
+        assert "resource_metadata" not in _challenge(client)
+
+
+@pytest.mark.parametrize("audience", ["api://pmcp\n", "urn:pmcp\tx", "\x00pmcp"])
+def test_opaque_audience_with_control_characters_still_needs_a_url(
+    audience: str,
+) -> None:
+    with pytest.raises(ValueError) as raised:
+        resolve_protected_resource_metadata_url(
+            None, resource_server=True, audience=audience
+        )
+    assert str(raised.value) == AuthMessage.METADATA_URL_REQUIRED
+
+
+# Ruling B: an empty segment ("//") makes the path another route to a client
+# or proxy that collapses it (//mcp is /mcp), so the path names no one route.
+@pytest.mark.parametrize(
+    "path",
+    [
+        "//mcp",
+        "//health",
+        "//metrics",
+        "//mcp/",
+        "//x" + WELL_KNOWN,
+        WELL_KNOWN + "//mcp",
+        "/a//b" + WELL_KNOWN,
+        WELL_KNOWN + "/mcp//",
+    ],
+)
+def test_metadata_path_with_an_empty_segment_is_refused(
+    path: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    url = _PUB + path
+    assert not metadata_url_servable(url)
+    for auth_mode in ("resource-server", "none"):
+        with pytest.raises(ValueError) as raised:
+            _app(protected_resource_metadata_url=url, auth_mode=auth_mode)
+        assert str(raised.value) == AuthMessage.METADATA_URL_NOT_SERVABLE
+    _cli_refuses(monkeypatch, capsys, url, AuthMessage.METADATA_URL_NOT_SERVABLE)
+
+
+@pytest.mark.parametrize("audience_path", ["//mcp", "/a//mcp", "/mcp//"])
+def test_derived_metadata_path_with_an_empty_segment_is_skipped(
+    audience_path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    audience = "https://pmcp.example" + audience_path
+    assert resolve_protected_resource_metadata_url(
+        None, resource_server=True, audience=audience
+    ) == ProtectedResourceMetadataURL(None, derived_rejected=True)
+    caplog.set_level(logging.WARNING, logger="pmcp.transport.http")
+    client = TestClient(_app(resource_server_audience=audience))
+    assert _http_warnings(caplog) == [DERIVED_REJECTED_WARNING]
+    assert "resource_metadata" not in _challenge(client)
+
+
+# Ruling C: a backslash or an encoded slash, backslash or semicolon can make
+# a dot segment to a client or proxy that maps or decodes it.
+_DISGUISED_DOT_SEGMENTS = [
+    "/a/..\\b",
+    "/a\\..\\b",
+    "/a/%2e%2e%2fb",
+    "/a/..%2Fb",
+    "/a/..%5cb",
+    "/a/..%5Cb",
+    "/a/..%3bx/b",
+    "/a/..%3Bx/b",
+]
+
+
+@pytest.mark.parametrize("segment", _DISGUISED_DOT_SEGMENTS)
+def test_downstream_disguised_dot_segment_drops_the_path_candidate(
+    segment: str,
+) -> None:
+    assert has_dot_segment(segment)
+    assert protected_resource_metadata_urls("https://mcp.example" + segment) == [
+        "https://mcp.example" + WELL_KNOWN
+    ]
+
+
+@pytest.mark.parametrize(
+    "segment", ["/a%2fb", "/a\\b", "/a%5cb", "/a%3bv=1", "/..x%2fy"]
+)
+def test_encoded_separators_without_a_dot_segment_keep_the_path(segment: str) -> None:
+    assert not has_dot_segment(segment)
+    root = "https://mcp.example" + WELL_KNOWN
+    assert protected_resource_metadata_urls("https://mcp.example" + segment) == [
+        root + segment,
+        root,
+    ]
+
+
+# Ruling D: the URL returned is the one validated -- as stored.
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _PUB + WELL_KNOWN + "\n",
+        _PUB + WELL_KNOWN + "\r\n",
+        "  " + _PUB + WELL_KNOWN,
+        "\t" + _PUB + WELL_KNOWN,
+    ],
+)
+def test_resolved_explicit_url_is_the_sanitized_one(raw: str) -> None:
+    for resource_server in (True, False):
+        assert resolve_protected_resource_metadata_url(
+            raw, resource_server=resource_server, audience=AUDIENCE
+        ) == ProtectedResourceMetadataURL(_PUB + WELL_KNOWN)

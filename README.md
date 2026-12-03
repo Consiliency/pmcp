@@ -345,22 +345,27 @@ set. The metadata route is served at the URL's literal path, path-scoped forms
 and a `;params` suffix included (`{` and `}` are literal characters, not route
 parameters), matched against the whole request path. A metadata URL must be
 printable ASCII with no quote, backslash or whitespace, and its path must be
-non-empty, without `%` or a `.`/`..` segment, and not a gateway route (`/mcp`,
-`/health`, `/metrics`): an explicit one (an empty value included) that breaks
-this stops startup, a derived one gets the same warning and no advertisement as
-a non-public one.
+non-empty, without `%`, an empty segment (`//`) or a `.`/`..` segment, and not
+a gateway route (`/mcp`, `/health`, `/metrics`): an explicit one (an empty value
+included) that breaks this stops startup, a derived one gets the same warning
+and no advertisement as a non-public one, as does a URL audience with a
+whitespace or other non-printable character (a tab, CR or LF included). The URL
+advertised is the one checked, as stored (a trailing newline or leading space
+removed).
 `authorization_servers` lists issuer identities: `--authorization-server-issuer`
 (repeatable) / `PMCP_AUTHORIZATION_SERVER_ISSUERS` (a JSON array of strings) /
 `authorization_server_issuers`, defaulting in resource-server mode to the
 validating issuer (`--oauth-issuer` / `PMCP_OAUTH_ISSUER`); outside
-resource-server mode it is published only when that list is set. These
-settings apply only when metadata is published: without it nothing is checked
-and startup is as before, and the variable is read only for the HTTP transport.
+resource-server mode it is published only when that list is set. The issuer
+URL syntax and agreement checks below apply only when metadata is published:
+without it they are skipped and startup is as before. The variable is read only
+for the HTTP transport, where, when set, it must still be a JSON array of
+strings whether or not metadata is published.
 Each issuer must be an absolute http(s) URL with no whitespace, user information, query or
 fragment, and is advertised exactly as written. In resource-server mode the
 advertised set must equal the validating issuer exactly -- compared as strings,
 so `https://issuer.example` and `https://issuer.example/` differ -- or PMCP
-refuses to start; a list that repeats the issuer is accepted, a list that adds
+refuses to start when metadata is published; a list that repeats the issuer is accepted, a list that adds
 another issuer is not, because PMCP validates tokens from one issuer. The
 `create_http_app` parameter `authorization_server_metadata_url` is deprecated:
 it is still accepted as a metadata-document hint, logs a fixed deprecation
@@ -374,7 +379,8 @@ never advertised in either, although a token still needs it when it is
 required. Shared-secret and `none` modes derive nothing and publish no issuer
 by default. When PMCP is the client of a downstream server, it now tries that
 server's path-scoped metadata URL first and the root URL second (the root
-only, once, for an endpoint with no path or with a dot segment in it).
+only, once, for an endpoint with no path or with a dot segment in it, where a
+backslash, `%2f` or `%5c` counts as `/` and `%3b` as `;`, any case).
 
 **Principal-bound sessions (resource-server mode).** Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. --principal-claim (default sub) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
 A session opened with one principal's token answers another principal's
