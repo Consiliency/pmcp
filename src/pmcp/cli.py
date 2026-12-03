@@ -2186,7 +2186,11 @@ def run_config(args: argparse.Namespace) -> None:
     """Run local config administration commands."""
     command = getattr(args, "config_command", None)
     # `pmcp config` takes no --project: the served project, said explicitly.
-    configs = load_configs(project_root=getattr(args, "project", None))
+    # The global `-c/--config` file is read too, as the gateway reads it.
+    configs = load_configs(
+        project_root=getattr(args, "project", None),
+        custom_config_path=getattr(args, "config", None),
+    )
     manifest = load_manifest().servers
     known_names = {config.name for config in configs} | set(manifest)
     if command == "startup-policy":
@@ -2239,15 +2243,42 @@ def run_config(args: argparse.Namespace) -> None:
             }
             for config in configs
         ]
-        status_output = {
+        status_output: dict[str, Any] = {
             "servers": rows,
             "diagnostics": [d.model_dump() for d in policy.diagnostics],
         }
+        # The operator's modern downstream peer: listed only when one is
+        # opted in (or an opt-in was refused), so defaults print as before.
+        from pmcp.config.modern import effective_modern_peer, modern_claim_refusals
+        from pmcp.identity import filter_self_references
+
+        # The same effective set gateway.refresh judges.
+        modern_configs = filter_self_references(configs, suppress_warnings=True)
+        modern = effective_modern_peer(modern_configs)
+        modern_refusals = modern_claim_refusals(modern_configs)
+        if modern is not None:
+            status_output["modern_peer"] = {
+                "server": modern.server_name,
+                "origin": modern.origin,
+                "revision": modern.revision,
+                "route_allowlist": sorted(modern.route_allowlist),
+                "credential_ref": modern.credential_ref,
+                "definition_id": modern.definition_id,
+            }
+        if modern_refusals:
+            status_output["modern_peer_refused"] = modern_refusals
         if args.json:
             print(json.dumps(status_output, indent=2))
             return
         for row in rows:
             print(f"{row['name']}: {row['startup_policy']} ({row['source']})")
+        if modern is not None:
+            print(
+                f"modern peer: {modern.server_name} {modern.origin} "
+                f"{modern.revision} ({', '.join(sorted(modern.route_allowlist))})"
+            )
+        if modern_refusals:
+            print(f"WARN modern_peer_refused: {', '.join(modern_refusals)}")
         for diagnostic in policy.diagnostics:
             print(f"WARN {diagnostic.code}: {diagnostic.message}")
         return

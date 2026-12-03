@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 from dataclasses import dataclass
 import logging
@@ -59,6 +60,7 @@ from pmcp.client.manager import (
     parse_request_id,
 )
 from pmcp.config.guidance import GuidanceConfig
+from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
     startup_skip_message,
     registry_allow_private_from_config,
@@ -274,6 +276,23 @@ from pmcp.secret_registry import (
 from pmcp.waits import bounded_wait
 
 logger = logging.getLogger(__name__)
+
+#: Fixed refresh error when the client manager could not apply a modern-peer
+#: definition change (no consumer detail is echoed).
+MODERN_CHANGE_NOT_APPLIED = (
+    "Modern downstream peer configuration change was not applied"
+)
+#: Fixed refusal of a gateway.refresh entered from inside a modern-peer
+#: configuration delivery (it would wait on the delivery running it).
+MODERN_REFRESH_REENTRANT = (
+    "Refresh refused: it was requested while a modern downstream peer "
+    "configuration change was being delivered"
+)
+#: Set while ``on_modern_config_changed`` runs; any refresh entered from that
+#: context (directly or through a task it awaits) is refused.
+_IN_MODERN_DELIVERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "pmcp_in_modern_delivery", default=False
+)
 
 
 def _has_references(config: ResolvedServerConfig) -> bool:
@@ -1038,6 +1057,17 @@ class GatewayTools:
             self._load_provisioned_registry()
         )
         self._startup_observations: StartupObservationSnapshot = {}
+        # The modern-peer definition last delivered to the client manager's
+        # ``on_modern_config_changed`` (IF-M2); ``None`` until an accepted
+        # refresh delivers one.
+        self._modern_config: ModernPeerConfig | None = None
+        # Delivery and commit are serialized; each refresh's config read takes
+        # the next generation, and a delivery whose read is older than one
+        # that already reached the lock is stale and skipped, so a slow
+        # consumer can never let an older read overwrite a newer one.
+        self._modern_lock = asyncio.Lock()
+        self._modern_read_generation = 0
+        self._modern_seen_generation = 0
         self._transport_diagnostics = GatewayDiagnosticsInfo(
             transport="gateway",
             audit_buffer_size=self._audit_events.maxlen or 0,
@@ -2322,6 +2352,24 @@ class GatewayTools:
         """gateway.refresh - Reload backend configs and reconnect."""
         audit_started_at = time.monotonic()
         parsed = RefreshInput.model_validate(input_data)
+        if _IN_MODERN_DELIVERY.get():
+            # Never wait on the delivery lock this context already holds.
+            revision_id, _ = self._client_manager.get_registry_meta()
+            self._audit(
+                method="gateway.refresh",
+                action="refresh",
+                outcome="refused",
+                started_at=audit_started_at,
+                error=MODERN_REFRESH_REENTRANT,
+            )
+            return RefreshOutput(
+                ok=False,
+                servers_seen=0,
+                servers_online=0,
+                tools_indexed=0,
+                revision_id=revision_id,
+                errors=[MODERN_REFRESH_REENTRANT],
+            )
 
         logger.info(f"Refresh requested: {parsed.reason or 'manual refresh'}")
         pending_seen = 0
@@ -2331,11 +2379,18 @@ class GatewayTools:
 
         try:
             self.begin_config_generation()
+            # Synchronous from here through the read: the generation orders
+            # this refresh's read among all others.
+            self._modern_read_generation += 1
+            modern_generation = self._modern_read_generation
             configs = self._read_configs()
 
             # Filter out the gateway itself to prevent recursive connection
             # Uses command-based detection, not just name matching
             configs = filter_self_references(configs)
+            # The operator's effective modern-peer definition, from this same
+            # read; delivered below only if the refresh is accepted.
+            modern_current = effective_modern_peer(configs)
 
             manifest_servers = {}
             try:
@@ -2466,6 +2521,10 @@ class GatewayTools:
                             self._client_manager.get_active_tasks()
                         ),
                     )
+
+            modern_errors = await self._deliver_modern_config(
+                modern_current, modern_generation
+            )
 
             self.set_startup_observations(
                 build_startup_observation_snapshot(resolution)
@@ -2622,7 +2681,7 @@ class GatewayTools:
             # fails before a new connection can be attempted.
             self._client_manager.prune_lazy_configs(set(keep_by_name))
 
-            errors: list[str] = list(disconnect_errors)
+            errors: list[str] = modern_errors + disconnect_errors
             if to_connect:
                 errors += (
                     await self._client_manager.connect_all(
@@ -2685,6 +2744,40 @@ class GatewayTools:
                 mcp_tasks_seen=active_tasks_seen,
                 mcp_tasks_cancelled=active_tasks_cancelled,
             )
+
+    async def _deliver_modern_config(
+        self, current: ModernPeerConfig | None, generation: int
+    ) -> list[str]:
+        """Deliver a modern-peer definition change of an accepted refresh.
+
+        Awaits the client manager's ``on_modern_config_changed(previous,
+        current)`` once when the effective definition changed; removal and
+        project shadowing deliver ``current=None``. Serialized under one lock;
+        ``generation`` is this refresh's config-read generation, and a read
+        older than one already delivered is skipped. A consumer failure leaves
+        the last delivered value in place, so the next accepted refresh
+        delivers the change again, and is reported as a fixed error.
+        """
+        async with self._modern_lock:
+            if generation < self._modern_seen_generation:
+                # A newer read already reached delivery: this view is stale.
+                return []
+            self._modern_seen_generation = generation
+            previous = self._modern_config
+            if current == previous:
+                return []
+            consumer = getattr(self._client_manager, "on_modern_config_changed", None)
+            if consumer is not None:
+                token = _IN_MODERN_DELIVERY.set(True)
+                try:
+                    await consumer(previous, current)
+                except Exception:
+                    logger.warning(MODERN_CHANGE_NOT_APPLIED)
+                    return [MODERN_CHANGE_NOT_APPLIED]
+                finally:
+                    _IN_MODERN_DELIVERY.reset(token)
+            self._modern_config = current
+            return []
 
     @staticmethod
     def _apply_credential_observation(info: ServerHealthInfo, observation: Any) -> None:
