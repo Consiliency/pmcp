@@ -4,7 +4,7 @@ phase: SKILLS
 acceptance_criteria_count: 4
 task_summary: Deliver digest-pinned first-party Skills, then qualify a policy-bound single-origin relay.
 roadmap: specs/phase-plans-v14.md
-roadmap_sha256: e31f80b65a4b0729a783bec6b6eb91f506e15f728c2a19d511926845d1cd8445
+roadmap_sha256: ed74b0e81b694c843ed0a4fe469f7b9e626f8b3b2f6ec04d53e784f5a95fc73a
 ---
 # SKILLS: Qualified Skills delivery
 
