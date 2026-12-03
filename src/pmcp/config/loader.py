@@ -598,11 +598,8 @@ def _parse_operator_config_or_warn(
     config = parse_config_bytes(content, path)
     if config is None:
         modern_claims.add((key, None))
-        _raw, error = _config_object_from_bytes(content)
-        logger.warning(
-            f"Ignoring malformed config {path} "
-            f"({error or 'invalid_mcp_config'}); its servers are disabled"
-        )
+        # Value-free: nothing derived from the file's bytes reaches the log.
+        logger.warning(f"Ignoring malformed config {path}; its servers are disabled")
     return config
 
 
