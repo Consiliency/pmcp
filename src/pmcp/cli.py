@@ -2186,7 +2186,11 @@ def run_config(args: argparse.Namespace) -> None:
     """Run local config administration commands."""
     command = getattr(args, "config_command", None)
     # `pmcp config` takes no --project: the served project, said explicitly.
-    configs = load_configs(project_root=getattr(args, "project", None))
+    # The global `-c/--config` file is read too, as the gateway reads it.
+    configs = load_configs(
+        project_root=getattr(args, "project", None),
+        custom_config_path=getattr(args, "config", None),
+    )
     manifest = load_manifest().servers
     known_names = {config.name for config in configs} | set(manifest)
     if command == "startup-policy":
@@ -2246,9 +2250,12 @@ def run_config(args: argparse.Namespace) -> None:
         # The operator's modern downstream peer: listed only when one is
         # opted in (or an opt-in was refused), so defaults print as before.
         from pmcp.config.modern import effective_modern_peer, modern_claim_refusals
+        from pmcp.identity import filter_self_references
 
-        modern = effective_modern_peer(configs)
-        modern_refusals = modern_claim_refusals(configs)
+        # The same effective set gateway.refresh judges.
+        modern_configs = filter_self_references(configs, suppress_warnings=True)
+        modern = effective_modern_peer(modern_configs)
+        modern_refusals = modern_claim_refusals(modern_configs)
         if modern is not None:
             status_output["modern_peer"] = {
                 "server": modern.server_name,

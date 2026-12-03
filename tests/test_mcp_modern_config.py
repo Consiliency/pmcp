@@ -73,11 +73,19 @@ class _Recorder:
     def __init__(self) -> None:
         self.calls: list[tuple[ModernPeerConfig | None, ModernPeerConfig | None]] = []
         self.fail = False
+        # When set, the next delivery parks until ``release`` is set.
+        self.gate: asyncio.Event | None = None
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
 
     async def __call__(
         self, previous: ModernPeerConfig | None, current: ModernPeerConfig | None
     ) -> None:
         self.calls.append((previous, current))
+        if self.gate is not None:
+            self.gate = None
+            self.entered.set()
+            await self.release.wait()
         if self.fail:
             raise RuntimeError(SENTINEL)
 
@@ -113,20 +121,26 @@ class _Env:
         return await self.gateway.refresh(arguments)
 
     def loaded(self) -> ModernPeerConfig | None:
+        # The same sources refresh reads: user scope (the test HOME) and -c.
         return load_modern_peer_config(
-            project_root=self.project,
-            user_config_paths=[],
-            custom_config_path=self.operator,
+            project_root=self.project, custom_config_path=self.operator
         )
 
-    async def cli_status(self, capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    def user_file(self) -> Path:
+        return Path(os.environ["HOME"]) / ".mcp.json"
+
+    async def cli_status(
+        self, capsys: pytest.CaptureFixture[str], *, flag: bool = False
+    ) -> dict[str, Any]:
+        """``pmcp config status --json``; the operator file through
+        ``PMCP_CONFIG``, or with ``flag`` through ``-c`` alone."""
         capsys.readouterr()
         self.monkeypatch.chdir(self.tmp_path)
-        self.monkeypatch.setattr(
-            sys,
-            "argv",
-            ["pmcp", "--project", str(self.project), "config", "status", "--json"],
-        )
+        argv = ["pmcp", "--project", str(self.project)]
+        if flag:
+            argv += ["-c", str(self.operator)]
+            self.monkeypatch.delenv("PMCP_CONFIG")
+        self.monkeypatch.setattr(sys, "argv", [*argv, "config", "status", "--json"])
 
         def run() -> None:
             # The CLI runs its own event loop: a thread of its own.
@@ -135,7 +149,11 @@ class _Env:
             except SystemExit as exc:  # pragma: no cover - exits only on error
                 assert not exc.code
 
-        await asyncio.to_thread(run)
+        try:
+            await asyncio.to_thread(run)
+        finally:
+            if flag:
+                self.monkeypatch.setenv("PMCP_CONFIG", str(self.operator))
         out = capsys.readouterr().out
         return json.loads(out[out.index("{") :])
 
@@ -207,6 +225,29 @@ async def _one_peer(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -> 
         "definition_id": current.definition_id,
     }
     assert "modern_peer_refused" not in status
+    # `pmcp -c FILE config status` reads the same operator file.
+    assert (await env.cli_status(capsys, flag=True))["modern_peer"] == status[
+        "modern_peer"
+    ]
+    # definition_id covers the entry name and the endpoint as well.
+    for servers in (
+        {"renamed": _peer(), "legacy": LEGACY},
+        {"peer": _peer(url=f"{ORIGIN}/other"), "legacy": LEGACY},
+    ):
+        env.write(servers)
+        moved = await env.assert_enabled(env.gateway._modern_config)
+        assert dataclasses.astuple(moved)[:4] == dataclasses.astuple(current)[:4]
+        assert moved.definition_id != current.definition_id
+    env.write({"peer": _peer(), "legacy": LEGACY})
+    assert await env.assert_enabled(moved) == current
+    # Neither the raw block nor an endpoint query reaches a repr.
+    entry = load_configs(project_root=env.project, custom_config_path=env.operator)
+    assert all("PEER_TOKEN" not in repr(config.config) for config in entry)
+    env.write({"peer": _peer(url=f"{ENDPOINT}?token={SENTINEL}")})
+    queried = await env.assert_enabled(current)
+    assert SENTINEL in queried.endpoint and SENTINEL not in repr(queried)
+    env.write({"peer": _peer(), "legacy": LEGACY})
+    assert await env.assert_enabled(queried) == current
     # The legacy sibling carries no claim and no serialized trace of one.
     legacy = {
         config.name: config
@@ -424,6 +465,50 @@ async def _peer_claim(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -
     assert env.recorder.calls == []
     assert env.gateway._modern_config is None and env.loaded() is None
     assert "modern_peer" not in (await env.cli_status(capsys))
+    # A definition set on a loaded entry without the operator's own block
+    # behind it: from a non-operator source, under another entry's name, or
+    # coerced from a plain mapping. Each alone opts nothing in.
+    real_read = env.gateway._read_configs
+    forged_url = RemoteMcpServerConfig(type="http", url=forged.endpoint)
+    for extra in (
+        ResolvedServerConfig(
+            name="discovered",
+            source="manifest",
+            config=forged_url,
+            modern_definition=forged,
+        ),
+        ResolvedServerConfig(
+            name="discovered",
+            source="project",
+            config=forged_url,
+            modern_definition=forged,
+        ),
+        ResolvedServerConfig(
+            name="renamed", source="user", config=forged_url, modern_definition=forged
+        ),
+        ResolvedServerConfig(
+            name="discovered",
+            source="user",
+            config=forged_url,
+            modern_definition=forged,
+        ),
+        ResolvedServerConfig.model_validate(
+            {
+                "name": "discovered",
+                "source": "custom",
+                "config": {"type": "http", "url": forged.endpoint},
+                "modern_definition": dataclasses.asdict(forged),
+            }
+        ),
+    ):
+        env.monkeypatch.setattr(
+            env.gateway, "_read_configs", lambda extra=extra: [*real_read(), extra]
+        )
+        output = await env.refresh()
+        assert output.ok
+        assert env.recorder.calls == []
+        assert env.gateway._modern_config is None
+    env.monkeypatch.setattr(env.gateway, "_read_configs", real_read)
     # Positive control: the operator's opt-in for that same peer.
     env.write({"peer": _peer()})
     current = await env.assert_enabled(None)
@@ -471,6 +556,34 @@ async def _bad_origin(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -
         _peer(url="http://peer.invalid/mcp", origin="http://peer.invalid"),
         _peer(url="https://user:pw@peer.invalid/mcp"),
         _peer(url="https://peer.invalid:notaport/mcp"),
+        # Canonical spelling only: no backslash or fragment, LDH labels,
+        # ports 1..65535 in plain decimal, compressed lowercase IPv6, no
+        # placeholder characters.
+        _peer(url="https://peer.invalid\\@other.invalid/mcp"),
+        _peer(url="https://peer.invalid/mcp#frag"),
+        _peer(origin=f"{ORIGIN}#"),
+        _peer(url="https://peer..invalid/mcp", origin="https://peer..invalid"),
+        _peer(url="https://peer.invalid./mcp", origin="https://peer.invalid."),
+        _peer(url="https://-peer.invalid/mcp", origin="https://-peer.invalid"),
+        _peer(url="https://peer_x.invalid/mcp", origin="https://peer_x.invalid"),
+        _peer(url="https://${HOSTV}/mcp", origin="https://${hostv}"),
+        _peer(url="https://${hostv}/mcp", origin="https://${hostv}"),
+        _peer(url="https://peer.invalid:0/mcp", origin="https://peer.invalid:0"),
+        _peer(
+            url="https://peer.invalid:65536/mcp", origin="https://peer.invalid:65536"
+        ),
+        _peer(
+            url="https://peer.invalid:08443/mcp", origin="https://peer.invalid:08443"
+        ),
+        _peer(url="https://peer.invalid:/mcp", origin="https://peer.invalid"),
+        _peer(url="https://010.0.0.1/mcp", origin="https://010.0.0.1"),
+        _peer(
+            url="http://[0:0:0:0:0:0:0:1]:8765/mcp",
+            origin="http://[0:0:0:0:0:0:0:1]:8765",
+        ),
+        _peer(url="https://[2001:DB8::1]/mcp", origin="https://[2001:DB8::1]"),
+        _peer(url="http://[::ffff:127.0.0.1]/mcp", origin="http://[::ffff:127.0.0.1]"),
+        _peer(url="http://[::1%25lo]/mcp", origin="http://[::1%25lo]"),
     ]
     for entry in refused:
         env.write({"peer": entry})
@@ -484,7 +597,9 @@ async def _bad_origin(env: _Env, capsys: pytest.CaptureFixture[str], **_: Any) -
     previous = None
     for url, origin in (
         (ENDPOINT, ORIGIN),
+        ("https://peer.invalid:443/mcp", ORIGIN),
         ("https://peer.invalid:8443/mcp", "https://peer.invalid:8443"),
+        ("https://[2001:db8::1]/mcp", "https://[2001:db8::1]"),
         ("http://127.0.0.1:8765/mcp", "http://127.0.0.1:8765"),
         ("http://[::1]:8765/mcp", "http://[::1]:8765"),
     ):
@@ -589,6 +704,119 @@ async def _removed_hook(
     assert env.gateway._modern_config is None
 
 
+async def _malformed_second_claim(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    """Every operator ``modern`` key is a claim, whatever happens to its entry."""
+    env.write({"peer": {**LEGACY, "modern": None}})
+    await env.assert_refused(capsys, "malformed_definition")
+    env.write({"peer": _peer()})
+    first = await env.assert_enabled(None)
+    other = "https://other.invalid/mcp"
+    seconds: list[dict[str, Any]] = [
+        {"other": {"type": "http", "url": other, "modern": None}},
+        {"other": {"type": "http", "modern": _block()}},
+        {"other": {"type": "typo", "url": other, "modern": _block()}},
+        {"other": {"command": "fake", "modern": None}},
+        {"other": {"type": "http", "url": other, "headers": 5, "modern": None}},
+    ]
+    for second in seconds:
+        for same_file in (True, False):
+            if same_file:
+                env.write({"peer": _peer(), **second})
+            else:
+                env.write(second, env.user_file())
+            output = await env.refresh()
+            assert output.ok
+            assert env.recorder.calls[-1] == (first, None)
+            assert env.gateway._modern_config is None and env.loaded() is None
+            assert "modern_peer" not in (await env.cli_status(capsys))
+            env.write({}, env.user_file())
+            env.write({"peer": _peer()})
+            assert await env.assert_enabled(None) == first
+
+
+async def _pruned_second_claim(
+    env: _Env,
+    capsys: pytest.CaptureFixture[str],
+    approve_project_file: Callable[[Path], None],
+    **_: Any,
+) -> None:
+    """Shadowing, self-reference and reserved-name pruning remove an opt-in;
+    they never cure a second claim."""
+    b = _peer(url="https://other.invalid/mcp", origin="https://other.invalid")
+    env.write({"b": b})
+    first = await env.assert_enabled(None)
+    project_file = env.project / ".mcp.json"
+    for name in ("a", "mcp-gateway", "pmcp"):
+        if name == "a":
+            env.write({"a": LEGACY}, project_file)
+            approve_project_file(project_file)
+        if name == "pmcp":
+            env.monkeypatch.setenv("PMCP_SKILLS_FIRST_PARTY", "1")
+            env.monkeypatch.setenv("PMCP_SKILLS_FIRST_PARTY_SHA256", "0" * 64)
+        env.write({name: _peer(), "b": b})
+        output = await env.refresh()
+        assert output.ok
+        assert env.recorder.calls[-1] == (first, None)
+        await env.assert_refused(capsys, "second_peer")
+        project_file.unlink(missing_ok=True)
+        env.monkeypatch.delenv("PMCP_SKILLS_FIRST_PARTY", raising=False)
+        env.monkeypatch.delenv("PMCP_SKILLS_FIRST_PARTY_SHA256", raising=False)
+        env.write({"b": b})
+        assert await env.assert_enabled(None) == first
+
+
+async def _refresh_race(
+    env: _Env, capsys: pytest.CaptureFixture[str], **_: Any
+) -> None:
+    """A refresh that reads while another is inside the consumer still ends on
+    the newest read."""
+    env.write({"peer": _peer()})
+    env.recorder.gate = asyncio.Event()
+    first = asyncio.create_task(env.refresh())
+    await asyncio.wait_for(env.recorder.entered.wait(), 10)
+    env.write({})
+    second = asyncio.create_task(env.refresh())
+    for _ in range(50):
+        await asyncio.sleep(0)
+    env.recorder.release.set()
+    outputs = await asyncio.wait_for(asyncio.gather(first, second), 10)
+    assert all(output.ok for output in outputs)
+    enabled = env.recorder.calls[0][1]
+    assert isinstance(enabled, ModernPeerConfig)
+    assert env.recorder.calls == [(None, enabled), (enabled, None)]
+    assert env.gateway._modern_config is None and env.loaded() is None
+    assert "modern_peer" not in (await env.cli_status(capsys))
+    # An older read that reaches delivery after a newer one is stale: refresh
+    # A reads the opt-in, then waits in forced task cancellation while
+    # refresh B reads the removal and delivers; A must not deliver after it.
+    env.write({"peer": _peer()})
+    release = asyncio.Event()
+    active: list[object] = [object()]
+    env.monkeypatch.setattr(env.manager, "get_active_tasks", lambda: list(active))
+
+    async def cancel_active_tasks() -> tuple[int, list[str]]:
+        active.clear()
+        await release.wait()
+        return 1, []
+
+    env.monkeypatch.setattr(env.manager, "cancel_active_tasks", cancel_active_tasks)
+    older = asyncio.create_task(env.refresh(force=True))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    env.write({})
+    newer = await env.refresh()
+    assert newer.ok
+    release.set()
+    assert (await asyncio.wait_for(older, 10)).ok
+    assert env.recorder.calls == [(None, enabled), (enabled, None)]
+    assert env.gateway._modern_config is None and env.loaded() is None
+    # Positive control: sequential refreshes.
+    env.write({"peer": _peer()})
+    assert await env.assert_enabled(None) == enabled
+
+
 _CASES = {
     "one_peer": _one_peer,
     "second_peer": _second_peer,
@@ -601,6 +829,10 @@ _CASES = {
     "bad_revision": _bad_revision,
     "route_allowlist": _route_allowlist,
     "removed_hook": _removed_hook,
+    # r1 panel additions.
+    "malformed_second_claim": _malformed_second_claim,
+    "pruned_second_claim": _pruned_second_claim,
+    "refresh_race": _refresh_race,
 }
 
 

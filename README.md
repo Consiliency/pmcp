@@ -1903,22 +1903,30 @@ the `-c`/`PMCP_CONFIG` file.
 
 - `origin` must be exactly `scheme://host[:port]` of `url`: lowercase, no
   path, no trailing slash and no default port. It must use `https`; `http` is
-  allowed only for a loopback host.
+  allowed only for `localhost`, `127.0.0.0/8` or `[::1]`. Both `origin` and
+  `url` must be spelled canonically: hostname labels of letters, digits and
+  hyphens, a dotted-quad IPv4 address, or a compressed lowercase IPv6
+  address. A port must be plain decimal from 1 to 65535. A backslash,
+  fragment, userinfo or zone ID is refused.
 - `revision` must be `2026-07-28`.
 - `route_allowlist` is a non-empty list without duplicates. Each entry must be
   `tools/call`, `resources/read` or `prompts/get`.
 - `credential_ref` is optional. It is the name of the environment variable
   that holds the downstream credential, not the credential itself.
-- Only one entry may opt in. A second opt-in from any operator source refuses
-  both, even when one of them is invalid. An invalid block refuses only the
-  opt-in, and the server entry still loads as a legacy peer.
+- Only one entry may opt in. Any `modern` key in an operator file is an
+  opt-in claim, including `"modern": null` and a key on an entry that does
+  not load. A second claim from any operator source refuses both, even when
+  one of them is invalid or its entry is dropped, shadowed or filtered out.
+  An invalid block refuses only the opt-in, and a valid server entry still
+  loads as a legacy peer.
 - A project `.mcp.json` cannot opt in. A project entry with the same name
   shadows your entry and removes the opt-in. Manifests, peers and gateway
   tool arguments cannot opt in either.
 - `gateway.refresh` applies a change. If downstream requests are pending, it
   needs `force=true`. Removing or shadowing the definition disables the peer.
-  `pmcp config status` shows the effective definition (`modern_peer`) or the
-  fixed refusal reasons (`modern_peer_refused`).
+  `pmcp config status` (with the same `-c` file as the gateway) shows the
+  effective definition (`modern_peer`) or the fixed refusal reasons
+  (`modern_peer_refused`).
 
 #### Tenant Code-Mode Server Registration
 

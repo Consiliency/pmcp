@@ -1049,6 +1049,13 @@ class GatewayTools:
         # ``on_modern_config_changed`` (IF-M2); ``None`` until an accepted
         # refresh delivers one.
         self._modern_config: ModernPeerConfig | None = None
+        # Delivery and commit are serialized; each refresh's config read takes
+        # the next generation, and a delivery whose read is older than one
+        # that already reached the lock is stale and skipped, so a slow
+        # consumer can never let an older read overwrite a newer one.
+        self._modern_lock = asyncio.Lock()
+        self._modern_read_generation = 0
+        self._modern_seen_generation = 0
         self._transport_diagnostics = GatewayDiagnosticsInfo(
             transport="gateway",
             audit_buffer_size=self._audit_events.maxlen or 0,
@@ -2342,6 +2349,10 @@ class GatewayTools:
 
         try:
             self.begin_config_generation()
+            # Synchronous from here through the read: the generation orders
+            # this refresh's read among all others.
+            self._modern_read_generation += 1
+            modern_generation = self._modern_read_generation
             configs = self._read_configs()
 
             # Filter out the gateway itself to prevent recursive connection
@@ -2481,7 +2492,9 @@ class GatewayTools:
                         ),
                     )
 
-            modern_errors = await self._deliver_modern_config(modern_current)
+            modern_errors = await self._deliver_modern_config(
+                modern_current, modern_generation
+            )
 
             self.set_startup_observations(
                 build_startup_observation_snapshot(resolution)
@@ -2703,28 +2716,35 @@ class GatewayTools:
             )
 
     async def _deliver_modern_config(
-        self, current: ModernPeerConfig | None
+        self, current: ModernPeerConfig | None, generation: int
     ) -> list[str]:
         """Deliver a modern-peer definition change of an accepted refresh.
 
         Awaits the client manager's ``on_modern_config_changed(previous,
         current)`` once when the effective definition changed; removal and
-        project shadowing deliver ``current=None``. A consumer failure leaves
+        project shadowing deliver ``current=None``. Serialized under one lock;
+        ``generation`` is this refresh's config-read generation, and a read
+        older than one already delivered is skipped. A consumer failure leaves
         the last delivered value in place, so the next accepted refresh
         delivers the change again, and is reported as a fixed error.
         """
-        previous = self._modern_config
-        if current == previous:
+        async with self._modern_lock:
+            if generation < self._modern_seen_generation:
+                # A newer read already reached delivery: this view is stale.
+                return []
+            self._modern_seen_generation = generation
+            previous = self._modern_config
+            if current == previous:
+                return []
+            consumer = getattr(self._client_manager, "on_modern_config_changed", None)
+            if consumer is not None:
+                try:
+                    await consumer(previous, current)
+                except Exception:
+                    logger.warning(MODERN_CHANGE_NOT_APPLIED)
+                    return [MODERN_CHANGE_NOT_APPLIED]
+            self._modern_config = current
             return []
-        consumer = getattr(self._client_manager, "on_modern_config_changed", None)
-        if consumer is not None:
-            try:
-                await consumer(previous, current)
-            except Exception:
-                logger.warning(MODERN_CHANGE_NOT_APPLIED)
-                return [MODERN_CHANGE_NOT_APPLIED]
-        self._modern_config = current
-        return []
 
     @staticmethod
     def _apply_credential_observation(info: ServerHealthInfo, observation: Any) -> None:

@@ -43,7 +43,6 @@ import logging
 import re
 from collections.abc import Iterable
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 
 from pmcp.types import ModernPeerConfig, ResolvedServerConfig
 
@@ -57,6 +56,7 @@ __all__ = [
     "effective_modern_peer",
     "modern_claim_refusals",
     "parse_modern_definition",
+    "raw_modern_claim_names",
 ]
 
 #: The one base revision a modern definition may name.
@@ -71,12 +71,14 @@ MODERN_ROUTES: frozenset[str] = frozenset(
 #: Server entry types that are streamable HTTP. ``remote`` (auto-detected),
 #: ``sse`` and local entries are ineligible: modern stdio stays disabled.
 _ELIGIBLE_TYPES = frozenset({"http", "streamable-http"})
+_OPERATOR_SOURCES = frozenset({"user", "custom"})
 
 _BLOCK_KEYS = frozenset({"origin", "revision", "route_allowlist", "credential_ref"})
 _REQUIRED_KEYS = frozenset({"origin", "revision", "route_allowlist"})
 _CREDENTIAL_REF = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _PRINTABLE_ASCII = re.compile(r"[!-~]+")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_LDH_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 #: Fixed refusal reasons (no value is ever attached).
 MALFORMED = "malformed_definition"
@@ -98,41 +100,104 @@ class ModernConfigConsumer(Protocol):
     ) -> None: ...
 
 
+def _canonical_host(host: str) -> bool:
+    """A host in its one canonical spelling: lowercase LDH labels (no empty
+    label, so no trailing dot), or a dotted-quad IPv4 address exactly as
+    ``ipaddress`` renders it. Anything else -- placeholders such as
+    ``${VAR}``, underscores, legacy numeric forms -- is refused, not
+    rewritten."""
+    if not host or len(host) > 253 or host != host.lower():
+        return False
+    labels = host.split(".")
+    if labels[-1][:1].isdigit():
+        try:
+            return str(ipaddress.IPv4Address(host)) == host
+        except ValueError:
+            return False
+    return labels[-1][:1].isalpha() and all(
+        _LDH_LABEL.fullmatch(label) for label in labels
+    )
+
+
+def _split_url(value: str) -> tuple[str, str, int | None, str] | None:
+    """``(scheme, host, port, rest)`` of an absolute ``http``/``https`` URL
+    spelled canonically, or ``None``.
+
+    Parsed by hand rather than with ``urlsplit``, which lowercases hosts and
+    accepts spellings other parsers read differently. Printable ASCII only;
+    no backslash, fragment or userinfo. A bracketed host must be IPv6 in the
+    compressed lowercase form ``ipaddress`` renders, without a zone. A port
+    is plain decimal from 1 to 65535. ``rest`` is the path and query.
+    """
+    if _PRINTABLE_ASCII.fullmatch(value) is None or "\\" in value or "#" in value:
+        return None
+    scheme, separator, remainder = value.partition("://")
+    if not separator or scheme not in _DEFAULT_PORTS:
+        return None
+    cut = min(
+        (index for index in (remainder.find("/"), remainder.find("?")) if index >= 0),
+        default=len(remainder),
+    )
+    authority, rest = remainder[:cut], remainder[cut:]
+    if "@" in authority:
+        return None
+    port_text: str | None
+    if authority.startswith("["):
+        close = authority.find("]")
+        if close < 0:
+            return None
+        host, after = authority[: close + 1], authority[close + 1 :]
+        inner = host[1:-1]
+        if "%" in inner:
+            return None
+        try:
+            if str(ipaddress.IPv6Address(inner)) != inner:
+                return None
+        except ValueError:
+            return None
+        if after and not after.startswith(":"):
+            return None
+        port_text = after[1:] if after else None
+    else:
+        host, colon, port_text_raw = authority.partition(":")
+        port_text = port_text_raw if colon else None
+        if not _canonical_host(host):
+            return None
+    port: int | None = None
+    if port_text is not None:
+        if not port_text.isdigit() or port_text != str(int(port_text)):
+            return None
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            return None
+    return scheme, host, port, rest
+
+
 def _canonical_origin(value: str) -> str | None:
     """``scheme://host[:port]`` of ``value``, or ``None`` when it has none.
 
-    ``https`` for any host, ``http`` for a loopback host only. Userinfo and
-    fragments refuse. Default ports are omitted, so one origin has exactly one
-    spelling.
+    ``https`` for any host, ``http`` for a loopback host only. Default ports
+    are omitted, so one origin has exactly one spelling.
     """
-    if _PRINTABLE_ASCII.fullmatch(value) is None:
+    parts = _split_url(value)
+    if parts is None:
         return None
-    try:
-        parts = urlsplit(value)
-        port = parts.port
-    except ValueError:
-        return None
-    scheme = parts.scheme
-    host = parts.hostname
-    if scheme not in _DEFAULT_PORTS or not host:
-        return None
-    if parts.username is not None or parts.password is not None or parts.fragment:
-        return None
-    if "%" in host:
-        return None
+    scheme, host, port, _rest = parts
     if scheme == "http" and not _is_loopback(host):
         return None
-    rendered_host = f"[{host}]" if ":" in host else host
     if port is None or port == _DEFAULT_PORTS[scheme]:
-        return f"{scheme}://{rendered_host}"
-    return f"{scheme}://{rendered_host}:{port}"
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
 
 
 def _is_loopback(host: str) -> bool:
-    if host == "localhost":
+    """``localhost``, ``127.0.0.0/8`` or ``[::1]``. IPv6 forms embedding an
+    IPv4 address (``[::ffff:127.0.0.1]``) are not loopback here: whether
+    ``ipaddress`` calls them loopback varies by Python release."""
+    if host in ("localhost", "[::1]"):
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return ipaddress.IPv4Address(host).is_loopback
     except ValueError:
         return False
 
@@ -141,10 +206,9 @@ def _origin_refusal(origin: Any, endpoint: str) -> str | None:
     if not isinstance(origin, str):
         return BAD_ORIGIN
     expected = _canonical_origin(endpoint)
-    if expected is None or _canonical_origin(origin) != origin:
-        return BAD_ORIGIN
-    # The origin names only an origin: no path, query or trailing slash.
-    if origin != expected:
+    # The origin names only an origin, in its one spelling: no path, query,
+    # trailing slash or default port -- and the endpoint's.
+    if expected is None or _canonical_origin(origin) != origin or origin != expected:
         return BAD_ORIGIN
     return None
 
@@ -224,21 +288,54 @@ def parse_modern_definition(
     )
 
 
+def raw_modern_claim_names(data: object) -> list[str]:
+    """Names of the entries in a parsed operator config document that carry a
+    ``modern`` key, whatever its value and whether or not the entry itself is
+    valid. Read from the raw document, before entry coercion or validation can
+    drop an entry, so a dropped entry still counts as an opt-in claim."""
+    if not isinstance(data, dict):
+        return []
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return []
+    return [
+        name
+        for name, entry in servers.items()
+        if isinstance(name, str) and isinstance(entry, dict) and "modern" in entry
+    ]
+
+
+def _claim(config: ResolvedServerConfig) -> ModernPeerConfig | str | None:
+    """This entry's opt-in claim: ``None`` for no claim, else the verified
+    definition or a fixed refusal reason.
+
+    Only an operator-source entry can claim. A definition counts only if it
+    is exactly what the entry's own ``modern`` block yields, so a definition
+    set on a config any other way (another name, another source, a plain
+    mapping coerced by validation) refuses.
+    """
+    if config.source not in _OPERATOR_SOURCES:
+        return None
+    if config.modern_refusal is not None:
+        return config.modern_refusal
+    definition = config.modern_definition
+    if definition is None:
+        return None
+    if parse_modern_definition(config.name, config.source, config.config) != definition:
+        return MALFORMED
+    return definition
+
+
 def modern_claim_refusals(configs: Iterable[ResolvedServerConfig]) -> list[str]:
     """The fixed refusal reasons of the effective configs' opt-in claims.
 
     Empty when no claim refuses. ``second_peer`` is listed once when more
-    than one entry claims an opt-in, valid or not.
+    than one entry claims an opt-in, valid or not. (The loader also counts
+    claims whose entries it dropped, and marks the survivors ``second_peer``.)
     """
-    claims = [
-        config
-        for config in configs
-        if config.modern_definition is not None or config.modern_refusal is not None
-    ]
-    reasons = sorted(
-        {config.modern_refusal for config in claims if config.modern_refusal}
-    )
-    if len(claims) > 1:
+    claims = [claim for claim in map(_claim, configs) if claim is not None]
+    reasons = sorted({claim for claim in claims if isinstance(claim, str)})
+    if len(claims) > 1 and SECOND_PEER not in reasons:
         reasons.append(SECOND_PEER)
     return reasons
 
@@ -249,8 +346,8 @@ def effective_modern_peer(
     """The single effective operator definition, or ``None``.
 
     ``configs`` is the loader's effective set (one entry per name, project
-    first). Exactly one claim, and it valid, selects that definition. No
-    claim selects none. A second claim refuses every claim atomically, and a
+    first). Exactly one verified claim selects that definition. No claim
+    selects none. A second claim refuses every claim atomically, and a
     refused claim selects none.
     """
     configs = list(configs)
@@ -258,7 +355,7 @@ def effective_modern_peer(
     if reasons:
         logger.warning("Modern downstream peer not enabled: %s", ", ".join(reasons))
         return None
-    for config in configs:
-        if config.modern_definition is not None:
-            return config.modern_definition
+    for claim in map(_claim, configs):
+        if isinstance(claim, ModernPeerConfig):
+            return claim
     return None

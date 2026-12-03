@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime
 from enum import Enum
 import math
@@ -378,7 +378,7 @@ class _RefusesAuthCheck(_DictLikeModel):
     #: modern downstream adapter (``pmcp.config.modern``). Any shape is kept
     #: so a malformed block refuses only the opt-in, never the whole file;
     #: the loader honours it only from an operator source. Not serialized.
-    modern: Any = Field(default=None, exclude=True)
+    modern: Any = Field(default=None, exclude=True, repr=False)
 
 
 class LocalMcpServerConfig(_RefusesAuthCheck):
@@ -468,7 +468,9 @@ class ModernPeerConfig:
     credential_ref: str | None
     definition_id: str
     server_name: str
-    endpoint: str
+    #: The configured ``url``. Left out of ``repr``: a query string can carry
+    #: a token.
+    endpoint: str = dataclass_field(repr=False)
 
 
 class ConfigSourceInfo(BaseModel):
