@@ -61,6 +61,7 @@ Reason = Literal[
     "unsupported",
 ]
 _MODERN = "2026-07-28"
+_MAX_SERVER_REQUESTS = 16
 
 
 @dataclass(frozen=True)
@@ -121,11 +122,21 @@ class _Connection(ClientManager):
             assert managed.process is not None and managed.process.stdin is not None
             managed.process.stdin.write((json.dumps(request) + "\n").encode())
             await managed.process.stdin.drain()
+        answered = 0
         while True:
             if managed.is_remote:
                 incoming = await self.read_stream.receive()
                 if isinstance(incoming, Exception):
-                    raise incoming
+                    # SDK errors can contain peer values, including prose that
+                    # R6 would interpret as permission to retry initialize.
+                    reason = _failure_reason(incoming)
+                    if reason == "timeout":
+                        raise TimeoutError("timeout probe stream") from None
+                    if reason == "malformed":
+                        raise ValueError("malformed probe stream") from None
+                    if reason == "unsupported":
+                        raise UnsupportedProtocolVersion() from None
+                    raise ConnectionError("unavailable probe stream") from None
                 frame = incoming.message.model_dump(by_alias=True, exclude_none=True)
             else:
                 assert (
@@ -144,7 +155,10 @@ class _Connection(ClientManager):
             if jsonrpc_envelope_problem(frame) is not None:
                 raise ValueError("malformed probe frame")
             if "method" in frame:
-                if "id" in frame:
+                if frame.get("id") is not None:
+                    if answered >= _MAX_SERVER_REQUESTS:
+                        raise ValueError("too many probe server requests")
+                    answered += 1
                     reply = {"jsonrpc": "2.0", "id": frame["id"]}
                     if frame["method"] == "ping":
                         reply["result"] = {}

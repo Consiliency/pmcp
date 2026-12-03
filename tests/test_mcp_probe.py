@@ -301,8 +301,13 @@ for line in sys.stdin:
         continue
     if sys.argv[1] == "banner":
         print("probe-private-sentinel", flush=True)
-    if sys.argv[1] in ("ping", "unknown_request"):
-        ping = sys.argv[1] == "ping"
+    if sys.argv[1] == "null_notification":
+        print(json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}), flush=True)
+    if sys.argv[1] == "ping_flood":
+        for index in range(17):
+            print(json.dumps({"jsonrpc": "2.0", "id": f"ping-{index}", "method": "ping"}), flush=True)
+    if sys.argv[1] in ("ping", "unknown_request", "null_notification"):
+        ping = sys.argv[1] != "unknown_request"
         print(json.dumps({"jsonrpc": "2.0", "id": "server", "method": "ping" if ping else "unsupported"}), flush=True)
         reply = json.loads(sys.stdin.readline())
         assert reply["id"] == "server"
@@ -471,11 +476,14 @@ async def test_r6_structured_legacy_fallback_is_reused(monkeypatch):
     assert len(clients) == 2 and all(c.is_closed for c in clients)
 
 
-@pytest.mark.parametrize("mode", ["dual", "silent", "cancelled", "malformed"])
+@pytest.mark.parametrize(
+    "mode",
+    ["dual", "silent", "cancelled", "malformed", "endpoint", "ping", "ping_flood"],
+)
 async def test_sse_disposable_connections(monkeypatch, caplog, mode):
     import pmcp.client.probe as probe
 
-    clients, streams, methods = [], [], []
+    clients, streams, methods, replies, offers = [], [], [], [], []
     entered = asyncio.Event()
     factory = httpx2.AsyncClient
 
@@ -483,6 +491,8 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
         def __init__(self):
             self.queue = asyncio.Queue()
             self.closed = False
+            self.result = None
+            self.replies = []
 
         async def __aiter__(self):
             yield b"event: endpoint\ndata: /messages\n\n"
@@ -502,7 +512,22 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
                     200, headers={"Content-Type": "text/event-stream"}, stream=stream
                 )
             body = json.loads(request.content)
+            if "method" not in body:
+                assert body["result"] == {}
+                replies.append(body)
+                stream.replies.append(body)
+                if mode == "ping":
+                    assert body["id"] == "ping-0"
+                    await stream.queue.put(stream.result)
+                return httpx2.Response(202)
             methods.append(body["method"])
+            if body["method"] == "initialize":
+                offers.append(body["params"]["protocolVersion"])
+                if mode == "endpoint":
+                    await stream.queue.put(
+                        f"event: endpoint\ndata: https://other.invalid/{SECRET}/unsupported-protocol-version\n\n".encode()
+                    )
+                    return httpx2.Response(202)
             if "id" in body:
                 entered.set()
                 if mode in ("silent", "cancelled"):
@@ -527,7 +552,17 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
                     data = json.dumps(
                         {"jsonrpc": "2.0", "id": body["id"], "result": result}
                     )
-                await stream.queue.put(f"event: message\ndata: {data}\n\n".encode())
+                stream.result = f"event: message\ndata: {data}\n\n".encode()
+                if mode in ("ping", "ping_flood"):
+                    for index in range(1 if mode == "ping" else 17):
+                        ping = json.dumps(
+                            {"jsonrpc": "2.0", "id": f"ping-{index}", "method": "ping"}
+                        )
+                        await stream.queue.put(
+                            f"event: message\ndata: {ping}\n\n".encode()
+                        )
+                if mode != "ping":
+                    await stream.queue.put(stream.result)
             return httpx2.Response(202)
 
         client = factory(transport=httpx2.MockTransport(respond), **kwargs)
@@ -560,20 +595,31 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
         return
     report = await task
     assert report.transport == "sse"
+    if mode == "endpoint":
+        assert offers == [LEGACY]
     assert (
         report.reason
         == {
             "dual": "none",
             "silent": "timeout",
-            "cancelled": "cancelled",
             "malformed": "malformed",
+            "endpoint": "malformed",
+            "ping": "none",
+            "ping_flood": "malformed",
         }[mode]
     )
-    assert report.modern_versions == ([MODERN] if mode == "dual" else [])
-    assert report.legacy_versions == ([LEGACY] if mode == "dual" else [])
+    assert report.modern_versions == (
+        [MODERN] if mode in ("dual", "endpoint", "ping") else []
+    )
+    assert report.legacy_versions == ([LEGACY] if mode in ("dual", "ping") else [])
+    if mode == "ping":
+        assert len(replies) == 2
+    if mode == "ping_flood":
+        assert methods == ["server/discover", "initialize"]
+        assert all(0 < len(s.replies) <= 16 for s in streams)
     assert all(c.is_closed for c in clients)
     assert all(s.closed for s in streams)
-    assert len(clients) == (2 if mode in ("dual", "malformed") else 1)
+    assert len(clients) == (1 if mode == "silent" else 2)
     assert SECRET not in caplog.text + repr(report)
 
 
@@ -724,7 +770,9 @@ async def test_probe_terminates_legacy_http_session(remote):
     assert peers[0].verbs.count("DELETE") == 0
 
 
-@pytest.mark.parametrize("mode", ["banner", "ping", "unknown_request", "null_error"])
+@pytest.mark.parametrize(
+    "mode", ["banner", "ping", "unknown_request", "null_error", "null_notification"]
+)
 async def test_stdio_protocol_interleaving(stdio, mode):
     config, children, _ = stdio
     report = await probe_server(config(mode), timeout=2)
@@ -932,3 +980,79 @@ async def test_incomplete_initialize_never_enters_prose_fallback(remote, marker)
     assert report.reason == "unsupported"
     assert report.legacy_versions == []
     assert peers[1].methods == ["initialize"]
+
+
+async def test_stdio_ping_flood_bounds_replies(stdio, monkeypatch):
+    import pmcp.client.probe as probe
+
+    config, children, _ = stdio
+    spawn = probe.spawn_owned
+    writes = []
+
+    class RecordingInput:
+        def __init__(self, stream):
+            self.stream = stream
+            self.frames = []
+            writes.append(self.frames)
+
+        def write(self, data):
+            self.frames.append(json.loads(data))
+            return self.stream.write(data)
+
+        async def drain(self):
+            await self.stream.drain()
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    async def record(start):
+        child = await spawn(start)
+        child.stdin = RecordingInput(child.stdin)
+        return child
+
+    monkeypatch.setattr(probe, "spawn_owned", record)
+    report = await probe_server(config("ping_flood"))
+    assert report.reason == "malformed"
+    assert report.modern_versions == report.legacy_versions == []
+    assert len(writes) == 2
+    for frames in writes:
+        replies = [f for f in frames if "method" not in f]
+        assert len(replies) == 16
+        assert [f["id"] for f in replies] == [f"ping-{i}" for i in range(16)]
+    await eventually(lambda: all(child.returncode is not None for child in children))
+
+
+@pytest.mark.parametrize(
+    "error,expected,reason",
+    [
+        (RuntimeError, ConnectionError, "unavailable"),
+        (ValueError, ValueError, "malformed"),
+        (httpx2.ReadTimeout, TimeoutError, "timeout"),
+    ],
+)
+async def test_stream_exception_is_fixed_and_has_no_context(
+    remote, error, expected, reason
+):
+    import pmcp.client.probe as probe
+
+    class ReadStream:
+        async def receive(self):
+            return error(f"{SECRET} unsupported-protocol-version")
+
+    class WriteStream:
+        async def send(self, message):
+            pass
+
+    config, _, _ = remote()
+    managed = probe.ManagedClient(
+        config=config, is_remote=True, write_stream=WriteStream()
+    )
+    connection = probe._Connection(managed, ReadStream())
+    with pytest.raises(expected) as caught:
+        await connection.observe(False)
+    assert connection.request_id == 1
+    assert str(caught.value) == f"{reason} probe stream"
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+    assert probe._failure_reason(caught.value) == reason
