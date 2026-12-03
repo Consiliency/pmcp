@@ -75,6 +75,7 @@ from pmcp.auth import (
 )
 from pmcp.redaction_additive import redact_additive
 from pmcp.transport import http as http_mod
+from pmcp.transport import principal as principal_mod
 from pmcp.transport.http import _auth_response, create_http_app
 
 _SAMPLE_FIELDS = {
@@ -82,7 +83,12 @@ _SAMPLE_FIELDS = {
     "scopes": "mcp:read mcp:write",
 }
 _MESSAGES = auth_messages()
-_MODULES = {"auth.py": auth_mod, "transport/http.py": http_mod}
+_MODULES = {
+    "auth.py": auth_mod,
+    "transport/http.py": http_mod,
+    # v14 C5: the principal bridge raises auth rejections and startup refusals.
+    "transport/principal.py": principal_mod,
+}
 
 
 def _layers(text: str) -> dict[str, str]:
@@ -113,7 +119,8 @@ def _rendered(member: AuthText) -> str:
 def test_the_registry_is_complete_and_typed() -> None:
     """The registry is the list now (no derivation to shrink): 29 members on
     the round-4 spike, each an `AuthText`, no two with the same text."""
-    assert len(_MESSAGES) == 35, sorted(_MESSAGES)  # +2 #341 rev 2, +1 rev 3
+    # +2 #341 rev 2, +1 rev 3, +5 v14 C5 (principal binding)
+    assert len(_MESSAGES) == 40, sorted(_MESSAGES)
     assert len(set(_MESSAGES.values())) == len(_MESSAGES)
     assert all(type(v) is AuthText for v in _MESSAGES.values())
     assert _MESSAGES["KEY_CANNOT_VERIFY_TOKEN"] == (
@@ -850,9 +857,9 @@ def test_the_site_check_sees_every_site() -> None:
                 counts["raise"] += 1
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_reject":
                 counts["_reject"] += 1
-    assert counts == {"raise": 43, "_reject": 7}, (
+    assert counts == {"raise": 49, "_reject": 7}, (
         counts
-    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard)
+    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +6 v14 C5
 
 
 _STATIC_SHAPES = {
@@ -1657,6 +1664,7 @@ def _spy_renderer(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, str]]:
 
     monkeypatch.setattr(auth_mod, "render_auth_message", spy)
     monkeypatch.setattr(http_mod, "render_auth_message", spy)
+    monkeypatch.setattr(principal_mod, "render_auth_message", spy)
     return calls
 
 
@@ -1740,6 +1748,16 @@ _STARTUP_REFUSALS: dict[str, tuple[Callable[[], Any], str, type[Exception]]] = {
         ValueError,
     ),
     "REDIRECTS_NOT_ALLOWED": (_redirect, "REDIRECTS_NOT_ALLOWED", Exception),
+    "PRINCIPAL_CLAIM_INVALID": (
+        lambda: _client(principal_claim=" sub"),
+        "PRINCIPAL_CLAIM_INVALID",
+        ValueError,
+    ),
+    "PRINCIPAL_CLAIM_RESERVED": (
+        lambda: _client(principal_claim="aud"),
+        "PRINCIPAL_CLAIM_RESERVED",
+        ValueError,
+    ),
 }
 
 

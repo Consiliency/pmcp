@@ -323,6 +323,16 @@ Environment overrides:
         "Also read from PMCP_REQUIRED_SCOPES (comma-separated).",
     )
     parser.add_argument(
+        "--principal-claim",
+        type=str,
+        default=None,
+        metavar="CLAIM",
+        help="Resource-server mode: the one top-level token claim that names the "
+        "principal each HTTP session is bound to, for every token (default: sub). "
+        "Choose a claim that is stable for one user; deployment constants such as "
+        "iss or aud are refused. Also read from PMCP_PRINCIPAL_CLAIM.",
+    )
+    parser.add_argument(
         "--allowed-origin",
         action="append",
         default=None,
@@ -2604,6 +2614,7 @@ def _check_auth_args(args: argparse.Namespace) -> None:
     """Exit with the registry's message if the resolved auth arguments fail
     `check_auth_config` (Consiliency/pmcp#326)."""
     from pmcp.auth import check_auth_config
+    from pmcp.transport.principal import validate_principal_claim
 
     # Only where the values are used: the HTTP transport in resource-server
     # mode. A stray PMCP_REQUIRED_SCOPES under stdio, or a JWKS URL under auth
@@ -2617,6 +2628,7 @@ def _check_auth_args(args: argparse.Namespace) -> None:
         if jwks_url:
             check_auth_config(jwks_url=jwks_url)
         check_auth_config(required_scopes=getattr(args, "required_scopes", None))
+        validate_principal_claim(getattr(args, "principal_claim", "sub"))
     except ValueError as exc:
         print(f"error: {exception_text(exc)}", file=sys.stderr)
         sys.exit(1)
@@ -2701,6 +2713,12 @@ async def run_server(args: argparse.Namespace) -> None:
             for s in os.environ["PMCP_REQUIRED_SCOPES"].split(",")
             if s.strip()
         ]
+    # The principal claim (v14 C5): an explicit flag wins, then the operator's
+    # environment, then `sub`. A set-but-empty variable is a value, so it is
+    # refused at startup rather than silently replaced by the default.
+    if getattr(args, "principal_claim", None) is None:
+        env_claim = os.environ.get("PMCP_PRINCIPAL_CLAIM")
+        args.principal_claim = env_claim if env_claim is not None else "sub"
     # Refuse, before anything starts, a JWKS URL or required scope a
     # rejection could not carry (Consiliency/pmcp#326): the same validators
     # `create_http_app` and the renderer use, for the CLI and env paths alike.
@@ -2765,6 +2783,7 @@ async def run_server(args: argparse.Namespace) -> None:
         resource_server_audience=getattr(args, "oauth_audience", None),
         required_scopes=getattr(args, "required_scopes", None),
         allowed_origins=getattr(args, "allowed_origins", None),
+        principal_claim=getattr(args, "principal_claim", "sub"),
     )
 
     # Handle graceful shutdown

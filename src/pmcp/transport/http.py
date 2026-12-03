@@ -55,6 +55,12 @@ from pmcp.transport.lifetimes import (
     http_request_cap_s,
     serve_within_lifetime,
 )
+from pmcp.transport.principal import (
+    DEFAULT_PRINCIPAL_CLAIM,
+    attach_principal,
+    principal_from_claims,
+    validate_principal_claim,
+)
 from pmcp.types import GatewayDiagnosticsInfo
 from pmcp.waits import bounded_wait
 
@@ -463,6 +469,7 @@ def create_http_app(
     required_scopes: list[str] | None = None,
     allowed_origins: list[str] | None = None,
     remote_header_names: Callable[[], list[str] | None] | None = None,
+    principal_claim: str = DEFAULT_PRINCIPAL_CLAIM,
 ) -> Starlette:
     """Create Starlette ASGI app with streamable-HTTP transport for MCP server.
 
@@ -473,6 +480,9 @@ def create_http_app(
         remote_header_names: The variables (names only) the gateway's remote
             servers use in headers now, for the ``secret_refs`` report;
             ``None`` when it cannot say.
+        principal_claim: Resource-server mode only: the one token claim that
+            names the principal each session is bound to (default ``sub``),
+            validated here at startup (``pmcp.transport.principal``).
 
     Returns:
         Starlette application with /mcp, /health, and /metrics endpoints.
@@ -509,6 +519,9 @@ def create_http_app(
             )
         sanitize_public_auth_url(resource_server_jwks_url)
         resource_jwks = AsyncJWKS(resource_server_jwks_url)
+        # Once, at startup (v14 C5): a reserved or unusable claim name refuses
+        # to start rather than binding every session to a shared value.
+        validate_principal_claim(principal_claim)
     # Every value a rejection may carry in a registry field must have that
     # field's shape, checked here at startup by the renderer's own validators
     # (Consiliency/pmcp#326): a request can then never fail to build its
@@ -796,10 +809,20 @@ def create_http_app(
                     required_scopes=required_scopes,
                     allowed_algorithms=resource_server_allowed_algorithms,
                 )
+                # Every request, a session's included: the token and its
+                # scopes were validated just above, and the principal it
+                # names is what the SDK compares with the session's owner. A
+                # session id never authorizes by itself (v14 C5).
+                attach_principal(
+                    request.scope,
+                    principal_from_claims(claims, claim_name=principal_claim),
+                )
+                # Value-safe diagnostics: configuration and the validated
+                # scopes, never the principal's value or the bearer.
                 request.scope["pmcp.auth"] = {
                     "issuer": claims.issuer,
-                    "subject": claims.subject,
-                    "audience": claims.audience,
+                    "principal_claim": principal_claim,
+                    "audience": _resource_audience(),
                     "scopes": claims.scopes,
                 }
             except ResourceServerJWKSUnavailable as exc:
