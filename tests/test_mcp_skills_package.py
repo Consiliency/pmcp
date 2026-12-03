@@ -1044,16 +1044,18 @@ def test_classification_bare(uri: str, claimed: bool, canonical: bool) -> None:
     ],
 )
 def test_classification_wrapped(inner: str, claimed: bool, canonical: bool) -> None:
-    for spelling in (
-        _wrap(inner),
-        "\t" + _wrap(inner),
-        _wrap(inner).replace(_W, "PMCP://RESOURCE/"),
+    # Only the exact wrapper spelling can be canonical; an ignored character
+    # or a folded prefix makes the wrapper itself noncanonical.
+    for spelling, exact in (
+        (_wrap(inner), True),
+        ("\t" + _wrap(inner), False),
+        (_wrap(inner).replace(_W, "PMCP://RESOURCE/"), False),
     ):
         claim = classify_skill_uri(spelling)
         assert (claim is not None) is claimed, spelling
         if claim is not None:
             assert claim.wrapped and claim.inner == inner
-            assert claim.canonical is canonical
+            assert claim.canonical is (canonical and exact)
 
 
 def test_reserved_server_names() -> None:

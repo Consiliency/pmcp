@@ -1948,6 +1948,24 @@ def resolve_startup_configs(
     begin_store_read_cycle()
     remote_header_env_lookup = build_remote_header_env_lookup(project_root)
 
+    from pmcp.env_store import first_party_skills_switch_on
+    from pmcp.skills.upstream import is_reserved_server_name
+
+    skills_on = first_party_skills_switch_on()
+
+    def reserved(name: str) -> bool:
+        # While the operator's S0 Skills switch is on, a definition whose
+        # name case-folds to a reserved first-party ID is dropped before its
+        # policy ID is looked up or anything is started for it.
+        if skills_on and is_reserved_server_name(name):
+            logger.warning(
+                "Startup: refused a server definition whose name is reserved "
+                "for first-party Skills"
+            )
+            classified_names.add(name)
+            return True
+        return False
+
     def add_config(
         config: ResolvedServerConfig,
         *,
@@ -1955,6 +1973,8 @@ def resolve_startup_configs(
         source: Literal["configured", "manifest", "provisioned"],
         manifest_server: "ManifestServerConfig" | None = None,
     ) -> None:
+        if reserved(config.name):
+            return
         if not is_server_allowed(config.name):
             skipped.append(
                 StartupSkip(
@@ -2097,6 +2117,8 @@ def resolve_startup_configs(
 
     for name, server in manifest_by_name.items():
         if name in configured_names or name in classified_names:
+            continue
+        if reserved(name):
             continue
 
         eager = name in enabled and name not in disabled

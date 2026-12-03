@@ -181,6 +181,9 @@ def qualify_resource_uri(server_name: str, downstream_uri: str) -> str:
     )
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
 def decode_qualified_resource_uri(uri: str) -> tuple[str, str] | None:
     """``(server_name, downstream_uri)`` of a ``pmcp://resource/`` wrapper,
     by canonical decoding only, or ``None``.
@@ -191,7 +194,10 @@ def decode_qualified_resource_uri(uri: str) -> tuple[str, str] | None:
     """
     if not isinstance(uri, str):
         return None
-    if uri[: len(QUALIFIED_RESOURCE_PREFIX)].lower() != QUALIFIED_RESOURCE_PREFIX:
+    # ASCII-only folding: ``str.lower`` would also fold non-ASCII lookalikes
+    # (KELVIN SIGN to ``k``), which no URI parser treats as the same scheme.
+    prefix = uri[: len(QUALIFIED_RESOURCE_PREFIX)]
+    if prefix.translate(_ASCII_LOWER) != QUALIFIED_RESOURCE_PREFIX:
         return None
     segments = uri[len(QUALIFIED_RESOURCE_PREFIX) :].split("/")
     if len(segments) != 2:

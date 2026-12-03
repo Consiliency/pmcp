@@ -2279,19 +2279,22 @@ def strict_tool_hints_enabled() -> bool:
 _SKILLS_IGNORED_WARNED: set[str] = set()
 
 
-def _operator_only_value(name: str) -> str | None:
+def _operator_only_value(name: str, operator_supplied: bool) -> str | None:
     """``os.environ[name]`` when the operator's own environment supplied it.
 
-    A value a project file, the user store or ``auth_connect`` put there is
-    ignored (one warning per name): an S0 switch is an operator decision, and
-    project settings, package manifests and peers cannot opt in.
+    ``operator_supplied`` is the caller's ``env_key_is_operator_supplied``
+    answer for ``name`` (asked where the variable is named, so the
+    provenance gate is visible at each read site). A value a project file,
+    the user store or ``auth_connect`` put there is ignored (one warning per
+    name): an S0 switch is an operator decision, and project settings,
+    package manifests and peers cannot opt in.
     """
     import logging
 
     value = os.environ.get(name)
     if value is None:
         return None
-    if not env_key_is_operator_supplied(name) or env_origin(name) not in (
+    if not operator_supplied or env_origin(name) not in (
         None,
         "external",
     ):
@@ -2318,12 +2321,18 @@ def first_party_skills_setting() -> FirstPartySkillsSetting:
     ``PMCP_SKILLS_FIRST_PARTY_SHA256`` (64 lowercase hex digits), operator
     environment only. Off unless explicitly exported as ``1``; an enabled
     switch requires a well-formed pin."""
-    switch = _operator_only_value("PMCP_SKILLS_FIRST_PARTY")
+    switch = _operator_only_value(
+        "PMCP_SKILLS_FIRST_PARTY",
+        env_key_is_operator_supplied("PMCP_SKILLS_FIRST_PARTY"),
+    )
     if switch is None or switch == "0":
         return FirstPartySkillsSetting(enabled=False, manifest_sha256=None)
     if switch != "1":
         raise ValueError("PMCP_SKILLS_FIRST_PARTY must be 0 or 1")
-    pin = _operator_only_value("PMCP_SKILLS_FIRST_PARTY_SHA256")
+    pin = _operator_only_value(
+        "PMCP_SKILLS_FIRST_PARTY_SHA256",
+        env_key_is_operator_supplied("PMCP_SKILLS_FIRST_PARTY_SHA256"),
+    )
     if pin is None or re.fullmatch(r"[0-9a-f]{64}", pin) is None:
         raise ValueError(
             "PMCP_SKILLS_FIRST_PARTY_SHA256 must be the 64 lowercase hex digit "
@@ -2336,7 +2345,10 @@ def first_party_skills_switch_on() -> bool:
     """Whether the operator switch is on. The reserved downstream server name
     keys on this alone, even when the SDK disables the route; an invalid
     setting reserves too (it never admits a peer the switch would refuse)."""
-    switch = _operator_only_value("PMCP_SKILLS_FIRST_PARTY")
+    switch = _operator_only_value(
+        "PMCP_SKILLS_FIRST_PARTY",
+        env_key_is_operator_supplied("PMCP_SKILLS_FIRST_PARTY"),
+    )
     return switch is not None and switch != "0"
 
 

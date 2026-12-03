@@ -1902,8 +1902,13 @@ class ClientManager:
         or a reconnect (#499 r1 G1). A config whose fingerprint differs from
         the published one bumps the generation, so every resolution in
         flight for the old one is discarded.
+
+        Raises ``ValueError`` for a name reserved for first-party Skills
+        while the operator's S0 switch is on: nothing is published for it.
         """
         name = config.name
+        if _reserved_name(name):
+            raise ValueError(RESERVED_NAME_REFUSAL)
         fingerprint = self._fingerprint(config)
         if self._config_fingerprints.get(name) != fingerprint:
             self._config_fingerprints[name] = fingerprint
@@ -6193,6 +6198,10 @@ class ClientManager:
             Exception: If MCP initialization fails
         """
         self._refuse_adoption_if_abandoned(name)
+        # A reserved first-party name is refused before anything is published
+        # or registered for it; the caller kills the handed-over process.
+        if _reserved_name(name) or _reserved_name(config.name):
+            raise ValueError(RESERVED_NAME_REFUSAL)
         # The adopted process runs this config: it is THE one for the name
         # (plan 3.5, #499 r1 G1).
         self.publish_config(config)
@@ -6222,7 +6231,14 @@ class ClientManager:
         start, adoption) awaits before it registers, and `abandon_all_now()`
         may have swept in that await: a client registered afterwards would
         outlive the shutdown with no owner. Refused, its process is killed
-        with its group and its pipes closed, and `_ManagerAbandoned` raised."""
+        with its group and its pipes closed, and `_ManagerAbandoned` raised.
+
+        A name reserved for first-party Skills (S0 switch on) is refused the
+        same way, with ``ValueError``: no path registers such a peer."""
+        if _reserved_name(name):
+            if managed.process is not None:
+                _kill_process_tree_now(managed.process, group_pgid=managed.group_pgid)
+            raise ValueError(RESERVED_NAME_REFUSAL)
         if self._abandoned:
             if managed.process is not None:
                 _kill_process_tree_now(managed.process, group_pgid=managed.group_pgid)

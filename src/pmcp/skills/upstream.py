@@ -48,6 +48,7 @@ from pmcp.resource_routing import (
     MAX_RESOURCE_BLOB_SCAN_WORK_BYTES,
     MAX_RESOURCE_SECRET_FORM_BYTES,
     MAX_RESOURCE_SECRET_FORMS,
+    QUALIFIED_RESOURCE_PREFIX,
     decode_qualified_resource_uri,
 )
 from pmcp.types import FILES_META_KEY
@@ -143,12 +144,19 @@ DEFAULT_LIMITS = SkillsLimits()
 
 
 class SkillsRefusal(Exception):
-    """A refusal with one fixed reason. Never carries a URI or a value."""
+    """A refusal with one fixed reason. Never carries a URI or a value.
 
-    def __init__(self, reason: str) -> None:
+    ``drift`` is set when the detections behind the refusal include a change
+    of the approved content (size, digest or frontmatter), whichever reason
+    won the total order: the owning entry's approval is invalidated either
+    way.
+    """
+
+    def __init__(self, reason: str, *, drift: bool = False) -> None:
         if reason not in _RANK:
             reason = "unavailable"
         self.reason = reason
+        self.drift = drift
         super().__init__(reason)
 
 
@@ -193,12 +201,13 @@ class _Core12Resolver(yaml.resolver.BaseResolver):
     (no 1.1 booleans, sexagesimals, timestamps, merge or value keys)."""
 
 
-_CORE_NULL = re.compile(r"^(?:~|null|Null|NULL|)$")
-_CORE_BOOL = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
-_CORE_INT = re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$")
+# ``\A``/``\Z``, not ``^``/``$``: ``$`` also matches before a final newline.
+_CORE_NULL = re.compile(r"\A(?:~|null|Null|NULL|)\Z")
+_CORE_BOOL = re.compile(r"\A(?:true|True|TRUE|false|False|FALSE)\Z")
+_CORE_INT = re.compile(r"\A(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)\Z")
 _CORE_FLOAT = re.compile(
-    r"^(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
-    r"|[-+]?(?:\.inf|\.Inf|\.INF)|\.nan|\.NaN|\.NAN)$"
+    r"\A(?:[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?"
+    r"|[-+]?(?:\.inf|\.Inf|\.INF)|\.nan|\.NaN|\.NAN)\Z"
 )
 _Core12Resolver.add_implicit_resolver(
     "tag:yaml.org,2002:null", _CORE_NULL, ["~", "n", "N", ""]
@@ -314,12 +323,22 @@ class Core12Loader(
         _Core12Resolver.__init__(self)
 
 
+#: NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR are line breaks in YAML 1.1
+#: (and to PyYAML's scanner) but ordinary characters in YAML 1.2. A host
+#: parsing the same bytes under 1.2 would see different structure, so a
+#: document containing any of them is refused rather than interpreted.
+_YAML11_BREAKS = ("\u0085", "\u2028", "\u2029")
+
+
 def _screen_yaml_events(text: str, max_depth: int) -> None:
     """One pass over the event stream before anything is composed: exactly one
-    document, no directives, anchors, aliases or explicit tags, and nesting no
-    deeper than ``max_depth`` (the document's top mapping is depth zero)."""
+    document, no YAML 1.1-only line breaks, no directives, anchors, aliases or
+    explicit tags, and nesting no deeper than ``max_depth`` (the document's
+    top mapping is depth zero)."""
     depth = -1
     documents = 0
+    if any(char in text for char in _YAML11_BREAKS):
+        raise UnsafeYaml()
     for event in yaml.parse(text, Loader=Core12Loader):  # type: ignore[arg-type]
         if isinstance(event, yaml_events.DocumentStartEvent):
             documents += 1
@@ -342,13 +361,16 @@ def _screen_yaml_events(text: str, max_depth: int) -> None:
             event, (yaml_events.MappingEndEvent, yaml_events.SequenceEndEvent)
         ):
             depth -= 1
+    if documents != 1:
+        raise UnsafeYaml()  # no document at all is not an object either
 
 
 def load_yaml_core12(text: str, *, max_depth: int = DEFAULT_LIMITS.max_depth) -> Any:
     """Load one YAML document under the YAML 1.2 core schema profile.
 
     Raises :class:`UnsafeYaml` for anything outside the profile: anchors,
-    aliases, explicit tags, directives, more than one document, duplicate or
+    aliases, explicit tags, directives, no document or more than one,
+    NEL/U+2028/U+2029 anywhere, duplicate or
     non-string keys at any depth, non-finite numbers, nesting past
     ``max_depth``, or a document that does not parse.
     """
@@ -487,7 +509,19 @@ def _json_screen(value: Any, max_depth: int, depth: int = 0) -> str | None:
 _IGNORED = {9: None, 10: None, 13: None}
 _EDGE = "".join(chr(code) for code in range(0x21))
 _AUTHORITY_END = re.compile(r"[/?#\\]")
-_UNRESERVED_SEGMENT = re.compile(r"^[A-Za-z0-9._~-]+$")
+_UNRESERVED_SEGMENT = re.compile(r"\A[A-Za-z0-9._~-]+\Z")
+#: The host grammar a ``skill://`` authority must match to be compared at
+#: all: ASCII unreserved characters (either case; folding happens after).
+#: Anything else -- whitespace, C0/DEL, sub-delimiters, IP literals,
+#: non-ASCII -- is malformed and claimed for refusal.
+_AUTHORITY_HOST = re.compile(r"\A[A-Za-z0-9._~-]+\Z")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_lower(text: str) -> str:
+    """Lowercase ASCII letters only: ``str.lower`` folds non-ASCII lookalikes
+    too (KELVIN SIGN to ``k``), which no URI parser does."""
+    return text.translate(_ASCII_LOWER)
 
 
 @dataclass(frozen=True)
@@ -518,7 +552,7 @@ def _reserved_authority(probe: str) -> tuple[bool, bool] | None:
     """For a normalized probe: ``(claimed, malformed)`` of a ``skill://``
     authority, or ``None`` when the URI is not ``skill://`` at all."""
     colon = probe.find(":")
-    if colon <= 0 or probe[:colon].lower() != "skill":
+    if colon <= 0 or _ascii_lower(probe[:colon]) != "skill":
         return None
     rest = probe[colon + 1 :]
     if not rest.startswith("//"):
@@ -533,9 +567,10 @@ def _reserved_authority(probe: str) -> tuple[bool, bool] | None:
         or ":" in authority
         or "%" in authority
         or boundary_backslash
+        or _AUTHORITY_HOST.fullmatch(authority) is None
     ):
         return True, True
-    return authority.lower() == FIRST_PARTY_AUTHORITY, False
+    return _ascii_lower(authority) == FIRST_PARTY_AUTHORITY, False
 
 
 def is_canonical_first_party(uri: str) -> bool:
@@ -557,9 +592,12 @@ def classify_skill_uri(uri: Any) -> SkillsClaim | None:
     Removes ASCII tab/LF/CR throughout, trims U+0000-U+0020 at both ends and
     folds the scheme and host to ASCII lowercase for the reservation check
     only; the raw spelling is what admission compares. A ``pmcp://resource/``
-    wrapper is classified on its canonically decoded inner URI. Malformed
-    ``skill://`` authorities (empty, userinfo, port, percent, a backslash at
-    the authority boundary) are claimed for refusal.
+    wrapper is classified on its canonically decoded inner URI, and is
+    canonical only when the wrapper itself is spelled exactly (lowercase
+    prefix, nothing ignored or trimmed). Malformed ``skill://`` authorities
+    (empty, userinfo, port, percent, a backslash at the authority boundary,
+    or any character outside the ASCII unreserved host grammar) are claimed
+    for refusal.
     """
     if not isinstance(uri, str):
         return None
@@ -580,9 +618,10 @@ def classify_skill_uri(uri: Any) -> SkillsClaim | None:
     inner_claim = classify_skill_uri(inner_uri)
     if inner_claim is None or inner_claim.wrapped:
         return inner_claim
+    wrapper_canonical = uri == probe and uri.startswith(QUALIFIED_RESOURCE_PREFIX)
     return SkillsClaim(
         malformed=inner_claim.malformed,
-        canonical=inner_claim.canonical,
+        canonical=inner_claim.canonical and wrapper_canonical,
         inner=inner_uri,
     )
 
@@ -652,6 +691,10 @@ class Entry:
     files: dict[str, FileRecord]
     discoverable: bool
     withheld: str | None = None
+    #: Every file row was parsed. An entry withheld before that (dynamic,
+    #: too many files, an oversize row) owns every URI under its root for
+    #: refusal purposes, since its member set is not known.
+    members_known: bool = False
 
     def wire(self) -> dict[str, Any]:
         return {
@@ -756,6 +799,7 @@ def _parse_entry(raw: Any, limits: SkillsLimits) -> Entry | str:
             mime_type=mime,
             representation=representation,
         )
+    entry.members_known = True
     if total > limits.max_skill_bytes:
         entry.withheld = "budget_exceeded"
         return entry
@@ -784,6 +828,9 @@ class FirstPartyPackage:
     entries: dict[str, Entry] = field(default_factory=dict)
     #: file URI -> owning entry URI (approved, non-withheld entries only)
     owners: dict[str, str] = field(default_factory=dict)
+    #: Every withheld entry in manifest order, duplicates included, so a
+    #: member of any of them reports that entry's reason.
+    withheld: list[Entry] = field(default_factory=list)
     catalog_reason: str | None = None
 
 
@@ -841,16 +888,22 @@ def load_package(
             return package
         entries.append(parsed)
     # Duplicate, equal or prefix-nested roots: no entry may claim another's
-    # files, so every entry involved is withheld.
+    # files, so every entry involved is withheld. ``ambiguous_uri`` joins any
+    # earlier withholding under the total order (it outranks the row-4
+    # reasons an entry can already carry).
     for entry in entries:
         for other in entries:
             if entry is other:
                 continue
             if entry.root == other.root or other.root.startswith(entry.root + "/"):
-                entry.withheld = entry.withheld or "ambiguous_uri"
-                other.withheld = other.withheld or "ambiguous_uri"
+                for party in (entry, other):
+                    party.withheld = first_reason(
+                        {"ambiguous_uri", party.withheld or "ambiguous_uri"}
+                    )
     package.state = "ready"
     for entry in entries:
+        if entry.withheld is not None:
+            package.withheld.append(entry)
         if entry.uri in package.entries:
             continue  # a duplicate is withheld above; keep the first record
         package.entries[entry.uri] = entry
@@ -890,17 +943,27 @@ def _read_bounded(root: _Node, record: FileRecord, limit: int) -> bytes:
         raise SkillsRefusal("unavailable") from None
 
 
+class ScanBudget:
+    """The cumulative registered-secret scan work one read or one list/get
+    evaluation may charge (contract, Manifest and read decisions 5). Every
+    scan in the evaluation draws from it; it is never refilled."""
+
+    def __init__(self, limit: int) -> None:
+        self.remaining = limit
+
+
 def _scan_job(
-    payloads: list[bytes], limits: SkillsLimits
+    payloads: list[bytes], limits: SkillsLimits, budget: ScanBudget
 ) -> Callable[[threading.Event], str | None]:
     def job(cancel: threading.Event) -> str | None:
         scan = secret_registry.scan_registered_bytes(
             payloads,
-            work_limit=limits.scan_work_bytes,
+            work_limit=budget.remaining,
             max_forms=limits.max_secret_forms,
             max_form_bytes=limits.max_secret_form_bytes,
             cancel=cancel,
         )
+        budget.remaining = max(0, budget.remaining - scan.work_charged)
         if scan.verdict == secret_registry.SCAN_CLEAN:
             return None
         if scan.verdict == secret_registry.SCAN_MATCH:
@@ -910,6 +973,14 @@ def _scan_job(
         return "unavailable"
 
     return job
+
+
+def _drifted(raw: bytes, record: FileRecord) -> bool:
+    """The bytes differ from the approved record in size or digest."""
+    return (
+        len(raw) != record.size
+        or "sha256:" + hashlib.sha256(raw).hexdigest() != record.digest
+    )
 
 
 def admit_blob(blob: str, limits: SkillsLimits) -> bytes:
@@ -932,7 +1003,11 @@ def admit_blob(blob: str, limits: SkillsLimits) -> bytes:
 
 
 async def verify_file(
-    root: _Node, entry: Entry, record: FileRecord, limits: SkillsLimits
+    root: _Node,
+    entry: Entry,
+    record: FileRecord,
+    limits: SkillsLimits,
+    budget: ScanBudget | None = None,
 ) -> VerifiedFile:
     """Read ``record`` within bounds and verify it exactly, or refuse.
 
@@ -942,10 +1017,19 @@ async def verify_file(
     ``unsafe_metadata`` (entry frontmatter that does not load or is not
     admissible), ``secret_match``, ``size_mismatch``, ``digest_mismatch``,
     ``frontmatter_mismatch``. Nothing is normalized or rewritten.
+
+    The scan covers the bytes and the read result's metadata (published URI
+    and approved MIME type) and draws from ``budget``, the read's shared
+    budget. A refusal whose detections show changed content carries
+    ``drift`` whatever reason wins, including the refusals decided before
+    verification (a file grown past the bound, text no longer UTF-8).
     """
+    if budget is None:
+        budget = ScanBudget(limits.scan_work_bytes)
     raw = _read_bounded(root, record, limits.max_file_bytes)
     if len(raw) > limits.max_file_bytes:
-        raise SkillsRefusal("budget_exceeded")
+        # The approved size is within the bound, so this is a size change.
+        raise SkillsRefusal("budget_exceeded", drift=True)
     text: str | None = None
     blob: str | None = None
     payloads: list[bytes]
@@ -953,13 +1037,19 @@ async def verify_file(
         try:
             text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
-            raise SkillsRefusal("invalid_content") from None
+            raise SkillsRefusal(
+                "invalid_content", drift=_drifted(raw, record)
+            ) from None
         payloads = [raw]
     else:
         encoded = base64.b64encode(raw)
         blob = encoded.decode("ascii")
-        admit_blob(blob, limits)
+        try:
+            admit_blob(blob, limits)
+        except SkillsRefusal as refusal:
+            raise SkillsRefusal(refusal.reason, drift=_drifted(raw, record)) from None
         payloads = [encoded, raw]
+    payloads += [record.uri.encode("utf-8"), record.mime_type.encode("utf-8")]
     detected: set[str] = set()
     parsed: Any = None
     if record.uri == entry.uri:
@@ -975,7 +1065,7 @@ async def verify_file(
                 frontmatter_is_admissible(parsed, entry.name)
             ):
                 detected.add("unsafe_metadata")
-    scanned = await secret_registry.run_scan_job(_scan_job(payloads, limits))
+    scanned = await secret_registry.run_scan_job(_scan_job(payloads, limits, budget))
     if scanned is not None:
         detected.add(scanned)
     if len(raw) != record.size:
@@ -990,7 +1080,7 @@ async def verify_file(
         detected.add("frontmatter_mismatch")
     reason = first_reason(detected)
     if reason is not None:
-        raise SkillsRefusal(reason)
+        raise SkillsRefusal(reason, drift=bool(detected & _LATCHING_REASONS))
     return VerifiedFile(
         uri=record.uri, mime_type=record.mime_type, text=text, blob=blob
     )
@@ -998,7 +1088,7 @@ async def verify_file(
 
 # --- the route ----------------------------------------------------------------
 
-RouteStatus = Literal["published", "disabled_sdk"]
+RouteStatus = Literal["published", "disabled_sdk", "not_installed"]
 
 #: The SDK registration and declaration facilities S0 needs. Removing any
 #: one disables the route whole.
@@ -1007,6 +1097,31 @@ REQUIRED_SDK_FACILITIES: tuple[str, ...] = (
     "extensions",
     "server/discover",
 )
+
+
+DISCOVER_METHOD = "server/discover"
+
+
+def _declaring(handler: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
+    """``server/discover`` that adds the Skills declaration on the qualified
+    route and leaves every other route's result unchanged."""
+
+    async def discover(ctx: Any, params: Any) -> Any:
+        result = await handler(ctx, params)
+        if not is_qualified_route(ctx):
+            return result
+        capabilities = result.capabilities
+        extensions = dict(capabilities.extensions or {})
+        extensions[SKILLS_EXTENSION] = {}
+        return result.model_copy(
+            update={
+                "capabilities": capabilities.model_copy(
+                    update={"extensions": extensions}
+                )
+            }
+        )
+
+    return discover
 
 
 def missing_sdk_facility(server: Any) -> str | None:
@@ -1023,7 +1138,12 @@ def missing_sdk_facility(server: Any) -> str | None:
 
 def is_qualified_route(ctx: Any) -> bool:
     """Modern streamable HTTP at the qualified revision. Legacy sessions,
-    stdio and any other revision are unqualified."""
+    stdio and any other revision are unqualified.
+
+    Both halves are needed: the SDK's stream runner (stdio) also serves the
+    modern era when a client opens with a ``2026-07-28`` envelope, and there
+    ``ctx.request`` (the HTTP request) is ``None``.
+    """
     return (
         getattr(ctx, "protocol_version", None) == QUALIFIED_PROTOCOL_VERSION
         and getattr(ctx, "request", None) is not None
@@ -1047,11 +1167,20 @@ def _params_model() -> tuple[type[Any], type[Any]]:
 
 @dataclass(frozen=True)
 class SkillsStatus:
-    """Typed S0 status for diagnostics: no URI, content or value."""
+    """Typed S0 status for diagnostics: no URI, content or value.
+
+    ``not_installed`` until the gateway builds its SDK server and installs
+    the route; ``disabled_sdk`` names the missing facility.
+    """
 
     status: RouteStatus
     manifest: ManifestState
     missing_facility: str | None = None
+
+
+#: How many times one list evaluation may be overtaken by an invalidation
+#: before the list is refused rather than chased.
+_MAX_EVALUATIONS = 3
 
 
 class FirstPartyRoute:
@@ -1086,6 +1215,9 @@ class FirstPartyRoute:
             limits=self._limits,
         )
         self._latched: set[str] = set()
+        #: Bumped by every invalidation, so an evaluation that started
+        #: before one does not publish what it computed.
+        self._generation = 0
         self._published = False
         self._missing: str | None = None
 
@@ -1097,10 +1229,15 @@ class FirstPartyRoute:
         return self._published
 
     def status(self) -> SkillsStatus:
+        status: RouteStatus
+        if self._published:
+            status = "published"
+        elif self._missing is not None:
+            status = "disabled_sdk"
+        else:
+            status = "not_installed"
         return SkillsStatus(
-            status="published" if self._published else "disabled_sdk",
-            manifest=self.held.state,
-            missing_facility=self._missing,
+            status=status, manifest=self.held.state, missing_facility=self._missing
         )
 
     # -- installation ----------------------------------------------------
@@ -1118,11 +1255,17 @@ class FirstPartyRoute:
             )
             return False
         list_params, get_params = _params_model()
+        discover = server.get_request_handler(DISCOVER_METHOD)
         server.add_request_handler(
             SKILLS_LIST_METHOD, list_params, wrap(self.handle_list)
         )
         server.add_request_handler(SKILLS_GET_METHOD, get_params, wrap(self.handle_get))
-        server.extensions[SKILLS_EXTENSION] = {}
+        # Not ``server.extensions``: that map is process-wide and every era
+        # and transport reads it. The declaration is added per request, on
+        # the qualified route only.
+        server.add_request_handler(
+            DISCOVER_METHOD, discover.params_type, _declaring(discover.handler)
+        )
         self._published = True
         logger.info("Skills first-party route published (manifest %s)", self.held.state)
         return True
@@ -1156,10 +1299,29 @@ class FirstPartyRoute:
             pass  # the audit sink is gone; the refusal stands
         return refusal_error(reason)
 
+    def _latch(self, entry_uri: str) -> None:
+        """Invalidate ``entry_uri``'s approval until restart, and every
+        evaluation in flight."""
+        self._latched.add(entry_uri)
+        self._generation += 1
+
+    def _latched_owner(self, uri: str) -> bool:
+        """``uri`` is an entry or member whose owning entry is latched."""
+        owner = self.held.owners.get(uri, uri)
+        return owner in self._latched
+
+    def _budget(self) -> ScanBudget:
+        return ScanBudget(self._limits.scan_work_bytes)
+
     async def _screen_entry(
-        self, entry: Entry
+        self, entry: Entry, budget: ScanBudget
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """The wire form of ``entry`` once it passes every listing check."""
+        """The wire form of ``entry`` once it passes every entry check.
+
+        ``secret_match``, ``unsafe_metadata`` and the entry JSON bound
+        withhold this entry alone. A scan stopped by the shared budget or
+        unable to complete raises: the whole operation is refused.
+        """
         if entry.withheld is not None:
             return None, entry.withheld
         if entry.uri in self._latched:
@@ -1172,31 +1334,43 @@ class FirstPartyRoute:
         )
         if len(encoded) > self._limits.max_entry_json_bytes:
             return None, "budget_exceeded"
-        scanned = await secret_registry.run_scan_job(_scan_job([encoded], self._limits))
-        if scanned is not None:
+        scanned = await secret_registry.run_scan_job(
+            _scan_job([encoded], self._limits, budget)
+        )
+        if scanned is None:
+            return wire, None
+        if scanned == "secret_match":
             return None, scanned
-        return wire, None
+        raise SkillsRefusal(scanned)
 
     async def _listed_entries(self) -> list[tuple[Entry, dict[str, Any]]]:
-        """Admitted, discoverable, authorized entries; a catalog failure that
-        cannot be isolated refuses the whole list."""
+        """Admitted, discoverable, authorized entries, from one evaluation
+        under one shared scan budget. A catalog failure that cannot be
+        isolated, or an incomplete or over-budget scan, refuses the whole
+        list. An evaluation overtaken by an invalidation is discarded and
+        run again; one overtaken every time is refused."""
         held = self.held
         if held.state in ("pin_mismatch", "version_mismatch"):
             return []
         if held.catalog_reason is not None:
             raise SkillsRefusal(held.catalog_reason)
-        listed: list[tuple[Entry, dict[str, Any]]] = []
-        for entry in held.entries.values():
-            if not entry.discoverable:
-                continue
-            if not self._is_resource_allowed(f"pmcp::{entry.uri}"):
-                continue
-            wire, reason = await self._screen_entry(entry)
-            if wire is None:
-                logger.info("Skills entry withheld from listing: %s", reason)
-                continue
-            listed.append((entry, wire))
-        return listed
+        for _attempt in range(_MAX_EVALUATIONS):
+            generation = self._generation
+            budget = self._budget()
+            listed: list[tuple[Entry, dict[str, Any]]] = []
+            for entry in held.entries.values():
+                if not entry.discoverable:
+                    continue
+                if not self._is_resource_allowed(f"pmcp::{entry.uri}"):
+                    continue
+                wire, reason = await self._screen_entry(entry, budget)
+                if wire is None:
+                    logger.info("Skills entry withheld from listing: %s", reason)
+                    continue
+                listed.append((entry, wire))
+            if generation == self._generation:
+                return listed
+        raise SkillsRefusal("unavailable")
 
     # -- skills/list -----------------------------------------------------
 
@@ -1238,14 +1412,17 @@ class FirstPartyRoute:
                 raise SkillsRefusal("invalid_content")
             if claim is not None and not claim.canonical:
                 raise SkillsRefusal("invalid_content")
-            if claim is not None and claim.wrapped:
-                raise SkillsRefusal("not_a_skill")  # an alias names no entry
             held = self.held
+            # approval_changed outranks the alias refusal below.
             if claim is not None and held.state in (
                 "pin_mismatch",
                 "version_mismatch",
             ):
                 raise SkillsRefusal("approval_changed")
+            if claim is not None and claim.wrapped:
+                if claim.inner is not None and self._latched_owner(claim.inner):
+                    raise SkillsRefusal("approval_changed")
+                raise SkillsRefusal("not_a_skill")  # an alias names no entry
             if claim is not None and held.catalog_reason is not None:
                 raise SkillsRefusal(held.catalog_reason)
             entry = held.entries.get(uri) if claim is not None else None
@@ -1253,9 +1430,12 @@ class FirstPartyRoute:
                 raise SkillsRefusal("approval_changed")
             if entry is None:
                 raise SkillsRefusal("not_a_skill")
-            wire, reason = await self._screen_entry(entry)
+            wire, reason = await self._screen_entry(entry, self._budget())
             if wire is None:
                 raise SkillsRefusal(reason or "unavailable")
+            # Invalidated while this evaluation ran: never publish it.
+            if entry.uri in self._latched:
+                raise SkillsRefusal("approval_changed")
             self._note(SKILLS_GET_METHOD, "allowed", None)
             return {
                 "resultType": "complete",
@@ -1286,13 +1466,16 @@ class FirstPartyRoute:
             self._admit_request(ctx, claim.resource_id(uri))
             if not claim.canonical:
                 raise SkillsRefusal("invalid_content")
+            held = self.held
+            # approval_changed outranks the alias refusal below.
+            if held.state in ("pin_mismatch", "version_mismatch"):
+                raise SkillsRefusal("approval_changed")
             if claim.wrapped:
+                if claim.inner is not None and self._latched_owner(claim.inner):
+                    raise SkillsRefusal("approval_changed")
                 # A wrapper cannot select a first-party file: only the exact
                 # published URI is served.
                 raise SkillsRefusal("unlisted_file")
-            held = self.held
-            if held.state in ("pin_mismatch", "version_mismatch"):
-                raise SkillsRefusal("approval_changed")
             if held.catalog_reason is not None:
                 raise SkillsRefusal(held.catalog_reason)
             owner_uri = held.owners.get(uri)
@@ -1302,14 +1485,23 @@ class FirstPartyRoute:
             entry = held.entries[owner_uri]
             if owner_uri in self._latched:
                 raise SkillsRefusal("approval_changed")
+            # The owning entry is screened exactly as get screens it, under
+            # the read's one scan budget, before any member byte is served.
+            budget = self._budget()
+            wire, reason = await self._screen_entry(entry, budget)
+            if wire is None:
+                raise SkillsRefusal(reason or "unavailable")
             try:
                 verified = await verify_file(
-                    self._root, entry, entry.files[uri], self._limits
+                    self._root, entry, entry.files[uri], self._limits, budget
                 )
             except SkillsRefusal as refusal:
-                if refusal.reason in _LATCHING_REASONS:
-                    self._latched.add(owner_uri)
+                if refusal.drift:
+                    self._latch(owner_uri)
                 raise
+            # Invalidated while this read ran: never serve it.
+            if owner_uri in self._latched:
+                raise SkillsRefusal("approval_changed")
             self._note(operation, "allowed", None)
             return verified
         except SkillsRefusal as refusal:
@@ -1320,13 +1512,20 @@ class FirstPartyRoute:
             raise internal_error() from None
 
     def _withheld_owner(self, uri: str) -> str | None:
-        """The withholding reason of an approved-but-withheld entry that
-        lists ``uri``, so a member of a known entry gets that entry's
-        refusal rather than ``unlisted_file``."""
-        for entry in self.held.entries.values():
-            if entry.withheld is not None and uri in entry.files:
-                return entry.withheld
-        return None
+        """The withholding reason of the approved-but-withheld entries that
+        own ``uri`` (duplicates included), so a member of a known entry gets
+        that entry's refusal rather than ``unlisted_file``. An entry withheld
+        before its member set was parsed owns every URI under its root."""
+        reasons = {
+            entry.withheld
+            for entry in self.held.withheld
+            if entry.withheld is not None
+            and (
+                uri in entry.files
+                or (not entry.members_known and uri.startswith(entry.root + "/"))
+            )
+        }
+        return first_reason(reasons)
 
     # -- resources/list --------------------------------------------------
 
