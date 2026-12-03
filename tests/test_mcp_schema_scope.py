@@ -201,3 +201,45 @@ async def test_gateway_argument_schema_gate_preserved(
     assert result.content[0].text.startswith("Input validation error:")
     client.call_tool_with_task.assert_not_awaited()
     assert no_network == []
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        {"$dynamicRef": "https://schemas.example.invalid/count.json#meta"},
+        {"$recursiveRef": "#"},
+        {"$id": "https://schemas.example.invalid/base/root.json", "type": "integer"},
+        {"$ref": 123},
+        {"$ref": "#/$defs/Missing"},
+    ],
+)
+def test_resource_keywords_refused_locally(fragment, no_network) -> None:
+    class Odd(BaseModel):
+        count: int
+
+        @classmethod
+        def model_json_schema(cls, **kwargs: Any) -> dict[str, Any]:
+            schema = super().model_json_schema(**kwargs)
+            schema["properties"]["count"] = dict(fragment)
+            return schema
+
+    with pytest.raises(ValueError, match="in gateway tool schema"):
+        input_schema_for(Odd)
+    assert no_network == []
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$ref": "https://schemas.example.invalid/x.json"},
+        {
+            "$id": "https://schemas.example.invalid/base/root.json",
+            "properties": {"count": {"$dynamicRef": "rel.json#meta"}},
+        },
+    ],
+)
+def test_gate_validator_never_retrieves(schema, no_network) -> None:
+    # Even a schema that bypassed derivation cannot make the gate fetch.
+    with pytest.raises(Exception, match="Unresolvable"):
+        gate_error_for({"count": 1}, schema)
+    assert no_network == []
