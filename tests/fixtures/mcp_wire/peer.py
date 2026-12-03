@@ -67,10 +67,13 @@ class WirePeer:
                 "resultType": "complete",
                 "_meta": {"io.modelcontextprotocol/serverInfo": SERVER_INFO},
             }
-        elif (
-            self.selected_version is None
-            or request.headers.get("Mcp-Session-Id") != "wire-session"
-        ):
+        elif self.selected_version is None:
+            return httpx2.Response(404)
+        elif "Mcp-Session-Id" not in request.headers:
+            # 2025-11-25: a session-requiring server returns 400 when the
+            # header is missing; 404 is reserved for an unknown session ID.
+            return httpx2.Response(400)
+        elif request.headers["Mcp-Session-Id"] != "wire-session":
             return httpx2.Response(404)
         elif method == "notifications/initialized":
             return httpx2.Response(202)

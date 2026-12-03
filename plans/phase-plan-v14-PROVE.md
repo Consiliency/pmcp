@@ -14,8 +14,8 @@ Deliver C3 (wire evidence) and C8 (operator diagnostics) in packets P1–P3. PMC
 
 ## Interface Freeze Gates
 
-- [ ] IF-0-PROVE-1 — Publish the SL-3 metadata-only JSON matrix at `docs/qualification/v14-wire-matrix.json`, keyed by PMCP role, peer protocol era, transport, actual SDK version and case. Record observed wire result or explicit unsupported/unknown, plus the proving selector. Doctor reports only versions observed on a fresh bounded probe for that server.
-- [ ] IF-0-VC-2 (plan-local) — The prepared interpreter asserts its SDK version before collection. Each supported matrix cell and the doctor entry point have an exercised control, a failing observable and a durable receipt.
+- [x] IF-0-PROVE-1 — Publish the SL-3 metadata-only JSON matrix at `docs/qualification/v14-wire-matrix.json`, keyed by PMCP role, peer protocol era, transport, actual SDK version and case. Record observed wire result or explicit unsupported/unknown, plus the proving selector. Doctor reports only versions observed on a fresh bounded probe for that server.
+- [x] IF-0-VC-2 (plan-local) — The prepared interpreter asserts its SDK version before collection. Each supported matrix cell and the doctor entry point have an exercised control, a failing observable and a durable receipt.
 
 ## Lane Index & Dependencies
 
@@ -129,7 +129,7 @@ External gates require admission before machine dispatch. Hold SL-1 for R2, SL-2
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-3.1 | test | SL-0.3, SL-1.3, SL-2.3, SL-4.3 | positive and negative matrix fixtures in private evidence | (none) | exercise checker |
+| SL-3.1 | test | SL-0.3, SL-1.3, SL-2.3, SL-4.3 | `tests/fixtures/wire_matrix/`, `tests/test_check_wire_matrix.py` | (none) | exercise checker |
 | SL-3.2 | impl | SL-3.1 | tracked matrix and checker | (none) | check_wire_matrix.py |
 | SL-3.3 | verify | SL-3.2 | matrix, receipts and docs | (none) | V4 |
 
@@ -208,11 +208,72 @@ V4 is the effective `automation.suite_command` after REPAIR and the three packet
 
 Land P1 and P2 separately. P3a can merge after R6, then P3b takes the CLI/docs slot after R4. SL-3 can publish the matrix in the final integration PR after consuming all producers. P2 hands its reviewed SDK receipt directly to early Skills design. Full DESIGN consumes the committed matrix. Repair writers have priority. An observed incompatibility requires an explicit outcome. Floor increases, lock promotion and host acceptance have separate gates.
 
+## SL-3 publication receipt
+
+- Matrix: `docs/qualification/v14-wire-matrix.json`, schema 1; 78 cells covering
+  both roles, both eras, exact SDK releases 2.2.0/2.3.0 and the applicable P1/P2
+  cases. The checker declares coverage and allowed observations independently.
+  `tests/fixtures/wire_matrix/complete.json` is the committed positive fixture;
+  `negative.json` contains copy-and-mutate negative fixtures exercised by
+  `tests/test_check_wire_matrix.py`.
+- P1/P2 source: successful `sdk-qualification` main push run `47140833476`,
+  attempt `1`, merged head `c84b2a94755f6a9256309100a3603c65af941e93`.
+  Its downloaded artifact records Python `3.10.22`, 33 passing floor cases and
+  72 passing candidate cases, with 21 observed P2 rows per release and no skips.
+  The matrix stores the artifact file digests and identity. Receipt reconciliation
+  compares all P2 wire observations and both versions' P1/P2 selectors against
+  sanitized JUnit hashes, exact SDK pins and runtime versions.
+- Current floor recheck after the peer correction: 30 passing cases across the
+  complete P1 and P2 files on SDK `2.2.0`, Python `3.10.21`, serial with isolated
+  HOME/config/cache/temp. The peer self-test first failed on the old missing-header
+  404; it now distinguishes missing session (400) from unknown session (404).
+  The downloaded main artifact predates that test-fixture correction; its rows
+  remain the published two-version observations, not a claim of a candidate
+  rerun of the corrected self-test.
+- P3: 147 passing cases, zero failures/errors/skips, across the complete
+  `tests/test_mcp_probe.py` and `tests/test_cli_doctor_probe.py` on SDK `2.2.0`,
+  Python `3.10.21`. The matrix records the fixed profile, 26 exercised controls
+  and a digest of the private JUnit receipt. These include modern/legacy/dual,
+  malformed, timeout/cancellation/cleanup, preserved live reads, ordinary doctor,
+  permitted CLI entry and denied/unknown/self/untrusted/credential refusals.
+  The existing CLI file's `probe or doctor or status` selection additionally
+  passes 48 cases (60 deselected), using the same isolated serial runner.
+- Panel qualifications: unsupported caller-settable SSE enforcement still uses
+  locked `httpx2` 2.12.0's own 1 MiB default. The explicitly labeled
+  `tolerated-unknown-selection` regression records the merged R6 refusal before
+  initialized, not modern downstream support. README doctor/probe invocation,
+  fields, refusals, deadline and exit behavior match P3b (`no_doc_delta`);
+  CHANGELOG's doctor/probe entry also matches (`no_doc_delta`).
+- Checker: 42 passing tests, including committed negative fixtures, duplicate
+  JSON members, malformed input and synthetic SDK receipt tampering. The
+  published matrix also passes reconciliation with the actual downloaded SDK
+  artifact and private P3 JUnit. Raw logs/JUnit remain private; only metadata
+  and repository selectors are published.
+- EC-PROVE-1..3 are checked against the receipts above. **V4 remains pending**:
+  the packet receipts do not substitute for the distinct two-version V4
+  integration run (including dependency bounds, client transport, server
+  handlers and CLI regressions). No full-phase V4 pass is asserted. The matrix
+  carries `integration: pending_v4`; arrange the exact V4 command in admitted
+  CI before claiming that gate. No lock promotion or host qualification follows
+  from this publication.
+
+Reconciliation commands (downloaded artifact and private JUnit supplied by the
+receipt owner; no operator configuration is needed by the standard-library
+checker):
+
+```bash
+python3 scripts/check_wire_matrix.py docs/qualification/v14-wire-matrix.json
+python3 scripts/check_wire_matrix.py docs/qualification/v14-wire-matrix.json \
+  --sdk-receipt "$SDK_RECEIPT_DIR" --probe-junit "$PROBE_JUNIT"
+# Prepared, isolated environment as in prove_test above:
+prove_narrow SL3-checker tests/test_check_wire_matrix.py
+```
+
 ## Acceptance Criteria
 
-- [ ] EC-PROVE-1 — proven by `V1 tests/mcp2x/test_wire_baseline.py`, falsified by accepting a mismatched envelope, serving an expired session or classifying a legacy-only downstream as modern. Path-entered controls send a matched request via the real gateway HTTP app and a fresh legacy read via ClientManager.
-- [ ] EC-PROVE-2 — proven by `V2 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py`, falsified by a wrong imported SDK, unsupported case labeled supported, replay after overflow, or a header result attributed to a hook that was unset. Path-entered controls use the real SDK HTTP transport and gateway tool listing under each asserted version.
-- [ ] EC-PROVE-3 — proven by `V3a tests/test_mcp_probe.py` and `V3b`, falsified by a dual-era claim after one observed handshake, a denied target spawned or contacted, surviving timed-out child, disrupted live call or secret in output. Path-entered controls invoke the doctor dispatch and complete an independent live request after probe cleanup.
+- [x] EC-PROVE-1 — proven by `V1 tests/mcp2x/test_wire_baseline.py`, falsified by accepting a mismatched envelope, serving an expired session or classifying a legacy-only downstream as modern. Path-entered controls send a matched request via the real gateway HTTP app and a fresh legacy read via ClientManager.
+- [x] EC-PROVE-2 — proven by `V2 tests/mcp2x/test_wire_baseline.py tests/mcp2x/test_sdk_qualification.py`, falsified by a wrong imported SDK, unsupported case labeled supported, replay after overflow, or a header result attributed to a hook that was unset. Path-entered controls use the real SDK HTTP transport and gateway tool listing under each asserted version.
+- [x] EC-PROVE-3 — proven by `V3a tests/test_mcp_probe.py` and `V3b`, falsified by a dual-era claim after one observed handshake, a denied target spawned or contacted, surviving timed-out child, disrupted live call or secret in output. Path-entered controls invoke the doctor dispatch and complete an independent live request after probe cleanup.
 
 ## Spec Closeout Plan
 

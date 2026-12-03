@@ -676,7 +676,13 @@ def test_wire_peer_applies_the_modern_ladder_and_session_errors() -> None:
             "error": {"code": -32601, "message": "Method not found"},
         }
         outside = wire.post("https://wire.invalid/mcp", json=unknown)
-        assert outside.status_code == 404
+        assert outside.status_code == 400
+        stale = wire.post(
+            "https://wire.invalid/mcp",
+            headers={"Mcp-Session-Id": "expired-session"},
+            json=unknown,
+        )
+        assert stale.status_code == 404
 
 
 async def test_modern_only_peer_is_refused_without_discovery(
