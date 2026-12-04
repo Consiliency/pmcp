@@ -742,6 +742,14 @@ class ModernCatalog:
     excluded: frozenset[str]
     resources: list[dict[str, Any]]
     prompts: list[dict[str, Any]]
+    #: When the catalog goes stale (on :attr:`ModernAdapter.clock`): the
+    #: earliest listing page's receipt plus its ``ttlMs``, or ``None``.
+    #: Checked on access, never on a timer.
+    expires_at: float | None = None
+    #: Bytes of the descriptor, every listing and the excluded names.
+    size_bytes: int = 0
+    #: This build's own discovery descriptor.
+    descriptor: ModernDescriptor | None = None
 
 
 @dataclass
@@ -771,7 +779,6 @@ class ModernAdapter:
         self._ids = itertools.count(1)
         self._pending: dict[int, ModernPending] = {}
         self._disabled = False
-        self.descriptor: ModernDescriptor | None = None
         self._loopback = _loopback_named(self.config.origin)
 
     # -- lifecycle --
@@ -792,7 +799,6 @@ class ModernAdapter:
         cancelled tasks so a caller that can await may drain them. Usable
         from a cancellation path, where nothing may be awaited."""
         self._disabled = True
-        self.descriptor = None
         current = asyncio.current_task()
         tasks = [
             entry.task
@@ -1023,7 +1029,9 @@ class ModernAdapter:
     # -- discovery and catalog --
 
     async def discover(self) -> ModernDescriptor:
-        """``server/discover`` once; install the descriptor on a valid answer.
+        """``server/discover`` once; the descriptor of a valid answer. It is
+        returned, never stored on the adapter: each caller's partition holds
+        its own.
 
         No retry, no fallback to ``initialize``, no other era probe."""
         result = await self._request(
@@ -1031,28 +1039,37 @@ class ModernAdapter:
         )
         if MODERN_REVISION not in result["supportedVersions"]:
             raise AdapterRefused("unqualified_route")
-        descriptor = ModernDescriptor(MODERN_REVISION, result["capabilities"])
         if self._disabled:
             raise AdapterRefused("unqualified_route")
-        self.descriptor = descriptor
-        return descriptor
+        return ModernDescriptor(MODERN_REVISION, result["capabilities"])
 
-    async def list_catalog(self, method: str) -> list[dict[str, Any]]:
+    async def list_catalog(
+        self, method: str
+    ) -> tuple[list[dict[str, Any]], float | None, int]:
         """Every page of one listing, or a refusal: a repeated cursor, too many
-        pages, entries or bytes publishes nothing."""
-        if self.descriptor is None:
-            raise AdapterRefused("unavailable")
+        pages, entries or bytes publishes nothing.
+
+        Returns the entries, the listing's freshness deadline (on
+        :attr:`clock`: each page's receipt plus its ``ttlMs``, the earliest
+        page winning, so a long multi-page fetch never widens it) and the
+        listing's bytes. Nothing is kept on the adapter."""
         key = _LIST_KEYS[method]
         entries: list[dict[str, Any]] = []
         seen: set[str] = set()
         cursor: str | None = None
         total_bytes = 0
+        deadline: float | None = None
         for _page in range(self.limits.catalog_pages):
             params: dict[str, Any] = {} if cursor is None else {"cursor": cursor}
             result = await self._request(
                 method, params, name=None, timeout_s=self.limits.control_seconds
             )
+            received = self.clock()
             items = result[key]
+            ttl = result.get("ttlMs")
+            if type(ttl) is int and ttl >= 0:
+                expiry = received + ttl / 1000
+                deadline = expiry if deadline is None else min(deadline, expiry)
             total_bytes += len(json.dumps(items, separators=(",", ":")).encode())
             if total_bytes > self.limits.catalog_bytes:
                 raise AdapterRefused("budget_exceeded")
@@ -1064,7 +1081,7 @@ class ModernAdapter:
                     raise AdapterRefused("budget_exceeded")
             cursor = result.get("nextCursor")
             if cursor is None:
-                return entries
+                return entries, deadline, total_bytes
             if cursor in seen:
                 raise AdapterRefused("malformed_peer")
             seen.add(cursor)
@@ -1094,11 +1111,22 @@ class ModernAdapter:
         return catalog
 
     async def _build(self) -> ModernCatalog:
-        await self.discover()
-        listings = {
-            method: await self.list_catalog(method)
-            for method in allowed_listings(self.config.route_allowlist)
-        }
+        """One build, all of its state local: concurrent builds for different
+        callers share nothing but the adapter's request plumbing."""
+        descriptor = await self.discover()
+        listings: dict[str, list[dict[str, Any]]] = {}
+        deadline: float | None = None
+        size = len(json.dumps(descriptor.capabilities, separators=(",", ":")).encode())
+        for method in allowed_listings(self.config.route_allowlist):
+            entries, expiry, listing_bytes = await self.list_catalog(method)
+            listings[method] = entries
+            if expiry is not None:
+                deadline = expiry if deadline is None else min(deadline, expiry)
+            # The byte bound is one partition's total, every listing and the
+            # descriptor included, checked as the build goes.
+            size += listing_bytes
+            if size > self.limits.catalog_bytes:
+                raise AdapterRefused("budget_exceeded")
         admitted: list[dict[str, Any]] = []
         excluded: set[str] = set()
         for tool in listings.get("tools/list", []):
@@ -1112,11 +1140,17 @@ class ModernAdapter:
                 admitted.append(tool)
             else:
                 excluded.add(name)
+                size += len(name.encode("utf-8"))
+        if size > self.limits.catalog_bytes:
+            raise AdapterRefused("budget_exceeded")
         return ModernCatalog(
             tools=admitted,
             excluded=frozenset(excluded),
             resources=listings.get("resources/list", []),
             prompts=listings.get("prompts/list", []),
+            expires_at=deadline,
+            size_bytes=size,
+            descriptor=descriptor,
         )
 
     # -- ordinary operations --
@@ -1134,8 +1168,6 @@ class ModernAdapter:
             raise AdapterRefused("unqualified_route")
         if method not in _OPERATIONS or method not in self.config.route_allowlist:
             raise AdapterRefused("unqualified_route")
-        if self.descriptor is None:
-            raise AdapterRefused("unavailable")
         name = params.get(_OPERATIONS[method][1])
         if not isinstance(name, str):
             raise AdapterRefused("malformed_peer")

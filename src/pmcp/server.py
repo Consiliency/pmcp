@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -56,6 +57,14 @@ from pmcp.secret_registry import (
 )
 from mcp.shared.exceptions import MCPError
 from pmcp.client.manager import ClientManager
+from pmcp.client.modern_partitions import (
+    OWNER,
+    RequestLocal,
+    bound_principal,
+    new_request_local,
+    principal_of,
+    request_scope,
+)
 from pmcp.client.modern_adapter import (
     ADAPTER_ERROR_CODE,
     ADAPTER_MESSAGE,
@@ -221,6 +230,27 @@ def _described_errors(handler: Any) -> Any:
 
     @functools.wraps(handler)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # The verified caller of this request selects its own partition of
+        # the modern peer's catalog (v14 MODERN M1c-1b); a request with no
+        # verified caller gets one of its own, dropped when it ends.
+        owner = getattr(handler, "__self__", None)
+        manager = getattr(owner, "_client_manager", None)
+        principal = principal_of(args[0]) if args else OWNER
+        if principal == OWNER and getattr(manager, "_modern_binding", None) != (
+            "local_stdio"
+        ):
+            # The process owner exists only on the stdio binding; elsewhere a
+            # request with no verified caller is a request of its own.
+            principal = new_request_local()
+        try:
+            with bound_principal(principal), request_scope():
+                return await _described(*args, **kwargs)
+        finally:
+            drop = getattr(manager, "drop_modern_partition", None)
+            if isinstance(principal, RequestLocal) and callable(drop):
+                drop(principal)
+
+    async def _described(*args: Any, **kwargs: Any) -> Any:
         replacement: Exception | None = None
         try:
             # Over HTTP the handler joins its request's lifetime: it marks
@@ -280,6 +310,19 @@ async def _modern_wire(work: Awaitable[Any]) -> Any:
     raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
 
 
+async def _ensure_modern(manager: Any, method: str) -> None:
+    """Fetch (or refresh, when stale) the calling principal's partition of
+    the modern catalog before a shared surface reads it -- only when the
+    route, binding and server policy allow ``method``: a request those
+    refuse sends nothing to the peer."""
+    ensure = getattr(manager, "ensure_modern_partition", None)
+    if callable(ensure):
+        pending = ensure(method)
+        # A stand-in manager answers something that is not awaitable.
+        if inspect.isawaitable(pending):
+            await pending
+
+
 def _is_modern_target(manager: Any, target_id: str) -> bool:
     """Does ``target_id`` (``server::name``) belong to the opted-in entry?
     A manager without the modern adapter (or a stand-in) answers no."""
@@ -288,7 +331,12 @@ def _is_modern_target(manager: Any, target_id: str) -> bool:
 
 
 def _modern_stage(
-    manager: ClientManager, target_id: str, *, allowed: bool, method: str
+    manager: ClientManager,
+    target_id: str,
+    *,
+    allowed: bool,
+    method: str,
+    before_fetch: bool = False,
 ) -> None:
     """The modern stage-2 refusal of a resource read or prompt get whose
     target is the opted-in entry's: -31004 with data.reason, in the same
@@ -297,7 +345,7 @@ def _modern_stage(
     if not _is_modern_target(manager, target_id):
         return
     reason = manager.modern_route_refusal(
-        target_id, tool_allowed=allowed, method=method
+        target_id, tool_allowed=allowed, method=method, before_fetch=before_fetch
     )
     if reason is not None:
         raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
@@ -413,6 +461,11 @@ class GatewayServer:
         # install and at every dispatch, like a legacy server.
         self._client_manager.set_modern_server_policy(
             self._policy_manager.is_server_allowed
+        )
+        # A partition of the modern catalog built under another policy is
+        # stale (v14 MODERN M1c-1b).
+        self._client_manager.set_modern_policy_generation(
+            lambda: self._policy_manager.policy_digest
         )
 
         # Initialize gateway tools handler
@@ -996,6 +1049,8 @@ class GatewayServer:
 
         async def list_resources() -> list[Resource]:
             self._require_scoped_audit()
+            # The audit first: a request it refuses sends nothing to the peer.
+            await _ensure_modern(self._client_manager, "resources/read")
             # The complete catalog decides which URIs collide, before policy
             # removes anything: what a caller may see must not change the URI
             # another entry is listed under.
@@ -1109,6 +1164,29 @@ class GatewayServer:
                         text=content,
                     )
                 ]
+
+            # The modern peer is contacted only for a URI that may be its own,
+            # and only after route and policy allow it: a qualified URI of the
+            # modern origin once its checks pass, a bare URI (which can only be
+            # resolved against the caller's partition) once route, binding and
+            # server policy allow it. The guidance URI above and a qualified
+            # URI of any other origin send nothing to the peer (M1c-1b).
+            qualified = decode_qualified_resource_uri(uri_str)
+            if qualified is not None:
+                origin, downstream = qualified
+                target = f"{origin}::{downstream}"
+                if _is_modern_target(self._client_manager, target):
+                    _modern_stage(
+                        self._client_manager,
+                        target,
+                        allowed=self._policy_manager.is_server_allowed(origin)
+                        and self._policy_manager.is_resource_allowed(target),
+                        method="resources/read",
+                        before_fetch=True,
+                    )
+                    await _ensure_modern(self._client_manager, "resources/read")
+            else:
+                await _ensure_modern(self._client_manager, "resources/read")
 
             # Otherwise, proxy to exactly one downstream origin. Resolution
             # reads the complete catalog (ambiguity does not depend on policy)
@@ -1230,6 +1308,8 @@ class GatewayServer:
 
         async def list_prompts() -> list[Prompt]:
             self._require_scoped_audit()
+            # The audit first: a request it refuses sends nothing to the peer.
+            await _ensure_modern(self._client_manager, "prompts/get")
             prompts = self._client_manager.get_all_prompts()
             # Filter by policy
             allowed_prompts = [
@@ -1281,6 +1361,19 @@ class GatewayServer:
                         ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
                     ) from None
                 raise
+            # Route and policy before anything reaches the peer; the caller's
+            # partition is fetched only after (v14 MODERN M1c-1b).
+            _modern_stage(
+                self._client_manager,
+                name,
+                allowed=self._policy_manager.is_prompt_allowed(name),
+                method="prompts/get",
+                before_fetch=True,
+            )
+            if _is_modern_target(self._client_manager, name):
+                # Only a prompt of the modern entry, its checks passed,
+                # reaches the peer.
+                await _ensure_modern(self._client_manager, "prompts/get")
             # name is the prompt_id (server::name format)
             # A modern-peer prompt: the stage-2 order, -31004 with data.reason.
             _modern_stage(

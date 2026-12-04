@@ -1,0 +1,126 @@
+"""Per-caller partitions of the modern peer's catalog (v14 MODERN M1c-1b).
+
+The modern peer's descriptors, catalog and schemas are cached per verified
+caller, never shared between callers. A partition belongs to one principal
+and one generation -- the effective definition, its revision and the policy
+digest -- so a change to any of them makes the partition stale; a stale
+partition is refetched on its next access (never on a timer) and served only
+when the refetch succeeds.
+
+The principal is taken only from what the gateway verified:
+
+* over stdio there is one caller, the process owner (:data:`OWNER`);
+* over HTTP in resource-server mode it is the subject the transport recorded
+  under ``scope["pmcp.principal"]`` when it bound a verified token -- the
+  canonical
+  ``[issuer, claim name, original value]`` encoding of
+  ``pmcp.transport.principal``, which distinguishes every triple exactly (no
+  normalisation, no case folding);
+* any other HTTP request (shared secret, unauthenticated loopback) has no
+  verified caller and gets a fresh partition of its own that dies with the
+  request (:class:`RequestLocal`).
+
+Nothing else -- Host, Origin, forwarded or peer addresses, requestor context,
+``clientInfo`` -- takes part, so none of it can select another caller's
+partition.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import itertools
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from pmcp.transport.principal import PRINCIPAL_SCOPE_KEY
+
+#: The one caller of a gateway serving stdio.
+OWNER = "local-owner"
+
+_REQUEST_IDS = itertools.count(1)
+
+
+@dataclass(frozen=True)
+class RequestLocal:
+    """A request with no verified caller: its partition is its own and is
+    dropped when the request ends."""
+
+    serial: int
+
+
+Principal = str | RequestLocal
+
+_PRINCIPAL: contextvars.ContextVar[Principal] = contextvars.ContextVar(
+    "pmcp_modern_principal", default=OWNER
+)
+
+
+def current_principal() -> Principal:
+    """The caller whose partition this context may use."""
+    return _PRINCIPAL.get()
+
+
+def principal_of(ctx: Any) -> Principal:
+    """The verified caller of one request context.
+
+    ``ctx.request`` is ``None`` over stdio: the process owner. Over HTTP only
+    a user pmcp attached from a verified token counts; everything else is a
+    request of its own."""
+    request = getattr(ctx, "request", None)
+    if request is None:
+        return OWNER
+    scope = getattr(request, "scope", None)
+    subject = scope.get(PRINCIPAL_SCOPE_KEY) if isinstance(scope, dict) else None
+    if isinstance(subject, str) and subject:
+        return "verified:" + subject
+    return new_request_local()
+
+
+def new_request_local() -> RequestLocal:
+    """A principal of one request's own (no verified caller)."""
+    return RequestLocal(next(_REQUEST_IDS))
+
+
+@contextmanager
+def bound_principal(principal: Principal) -> Iterator[Principal]:
+    """Bind ``principal`` for the duration of one request."""
+    token = _PRINCIPAL.set(principal)
+    try:
+        yield principal
+    finally:
+        _PRINCIPAL.reset(token)
+
+
+#: The partitions this request fetched, by principal: used for the whole
+#: request whatever the peer's freshness, and never kept past it.
+_PINS: contextvars.ContextVar[dict[Principal, Any] | None] = contextvars.ContextVar(
+    "pmcp_modern_pins", default=None
+)
+
+
+@contextmanager
+def request_scope() -> Iterator[None]:
+    """One request's pin scope (reused when one is already open)."""
+    if _PINS.get() is not None:
+        yield
+        return
+    token = _PINS.set({})
+    try:
+        yield
+    finally:
+        _PINS.reset(token)
+
+
+def pin_partition(principal: Principal, partition: Any) -> None:
+    """Pin ``partition`` for the rest of the current request, if any."""
+    pins = _PINS.get()
+    if pins is not None:
+        pins[principal] = partition
+
+
+def pinned_partition(principal: Principal) -> Any:
+    """The partition the current request fetched for ``principal``."""
+    pins = _PINS.get()
+    return None if pins is None else pins.get(principal)

@@ -152,8 +152,16 @@ def principal_from_claims(
     return AuthenticatedUser(access_token)
 
 
+#: Where a verified request carries its principal for the gateway's own use:
+#: the encoded ``[issuer, claim name, value]`` subject, never the bearer or
+#: the SDK user object (v14 MODERN M1c-1b per-caller partitions).
+PRINCIPAL_SCOPE_KEY = "pmcp.principal"
+
+
 def attach_principal(scope: MutableMapping[str, Any], user: AuthenticatedUser) -> None:
     """Put ``user`` where the SDK session manager reads it: ``scope["user"]``,
-    with its scopes as Starlette ``AuthCredentials`` in ``scope["auth"]``."""
+    with its scopes as Starlette ``AuthCredentials`` in ``scope["auth"]``;
+    and its encoded subject alone under :data:`PRINCIPAL_SCOPE_KEY`."""
     scope["user"] = user
     scope["auth"] = AuthCredentials(list(user.scopes))
+    scope[PRINCIPAL_SCOPE_KEY] = user.access_token.subject
