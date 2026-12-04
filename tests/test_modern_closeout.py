@@ -81,3 +81,45 @@ def test_production_and_sl2_require_explicit_execution(tmp_path: Path) -> None:
         row["status"]
         for row in compare(rows, [collection], [], require_slow=True, include_sl2=True)
     ] == ["not-executed", "not-executed"]
+
+
+def test_host_gate_requires_both_scaling_oracles(tmp_path: Path) -> None:
+    rows = [
+        row
+        for row in inventory(
+            (
+                Path(__file__).resolve().parents[1] / "plans/phase-plan-v14-MODERN.md"
+            ).read_text()
+        )
+        if row["id"] in ("json_scan_linear", "sse_long_line")
+    ]
+    assert len(rows) == 2
+    collection = tmp_path / "collection"
+    collection.write_text("\n".join(row["node"] for row in rows))
+    assert [r["status"] for r in compare(rows, [collection], [])] == [
+        "host-pending"
+    ] * 2
+    assert [
+        r["status"] for r in compare(rows, [collection], [], require_slow=True)
+    ] == ["not-executed"] * 2
+    report = tmp_path / "junit.xml"
+    for outcome, expected in (
+        ("<skipped/>", "skipped"),
+        ("<failure/>", "failure"),
+        ("", "done"),
+    ):
+        report.write_text(
+            "<testsuite>"
+            + "".join(
+                f'<testcase classname="tests.test_mcp_modern_adapter" name="test_limits[{row["id"]}]">{outcome}</testcase>'
+                for row in rows
+            )
+            + "</testsuite>"
+        )
+        assert [
+            r["status"]
+            for r in compare(rows, [collection], [report], require_slow=True)
+        ] == [expected] * 2
+    assert [r["status"] for r in compare(rows, [], [report], require_slow=True)] == [
+        "missing"
+    ] * 2

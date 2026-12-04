@@ -2651,6 +2651,7 @@ LIFECYCLE = [
     "cancel_no_writer",
     "cancel_with_writer",
     "cancel_retained_cleanup",
+    "bounded_cleanup",
     "cancel_completed_child",
     "distinct_ids",
     "owner_context",
@@ -2709,6 +2710,7 @@ async def test_request_lifecycle(
             "cancel_no_writer",
             "cancel_with_writer",
             "cancel_retained_cleanup",
+            "bounded_cleanup",
             "cancel_completed_child",
         }:
             await _m1d_lifecycle(case, gw, peer, monkeypatch)
@@ -7019,10 +7021,25 @@ async def _m1d_lifecycle(
             for _ in range(30):
                 yield b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}\n\n'
                 await asyncio.sleep(0.01)
+            yield (
+                b"data: "
+                + rpc(
+                    seen.body,
+                    {
+                        "resultType": "complete",
+                        "supportedVersions": [REVISION],
+                        "capabilities": {"tools": {}},
+                    },
+                )
+                + b"\n\n"
+            )
 
         peer.override["server/discover"] = endless
         gw.opt_in(peer.url)
+        started = asyncio.get_running_loop().time()
         await not_applied(gw)
+        elapsed = asyncio.get_running_loop().time() - started
+        assert 0.04 <= elapsed < 0.25
         assert len(peer.calls("server/discover")) == 1
         assert peer.calls("tools/list") == []
         del peer.override["server/discover"]
@@ -7129,7 +7146,15 @@ async def _m1d_lifecycle(
             assert (await gw.manager.call_tool("peer::echo", {}, timeout_ms=50))[
                 "resultType"
             ] == "complete"
-            peer.override["tools/call"] = progress(False)
+
+            async def silent(seen: Seen) -> AsyncIterator[bytes]:
+                yield sse_head()
+                await asyncio.sleep(0.15)
+                yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
+
+            peer.override["tools/call"] = (
+                silent if case == "inactivity" else progress(False)
+            )
             assert (
                 await refused(gw.manager.call_tool("peer::echo", {}, timeout_ms=50))
                 == "request_timeout"
@@ -7174,26 +7199,44 @@ async def _m1d_lifecycle(
             loop.set_exception_handler(previous)
             monkeypatch.setattr(adapter, "call", original)
         assert (await gw.invoke()).ok
-    elif case == "cancel_retained_cleanup":
-        entered, release = asyncio.Event(), asyncio.Event()
-        real = adapter_module.httpx2.Response.aclose
+    elif case in ("cancel_retained_cleanup", "bounded_cleanup"):
+        entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        real = adapter_module.httpx2.AsyncHTTPTransport.aclose
+        aborted: list[bool] = []
 
-        async def held_close(response: Any) -> None:
+        async def held_close(transport: Any) -> None:
             entered.set()
-            await release.wait()
-            await real(response)
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                aborted.append(True)
+                raise
+            await real(transport)
+            finished.set()
 
-        monkeypatch.setattr(adapter_module.httpx2.Response, "aclose", held_close)
+        monkeypatch.setattr(
+            adapter_module.httpx2.AsyncHTTPTransport, "aclose", held_close
+        )
+        monkeypatch.setattr(adapter_module, "_CLEANUP_SECONDS", 0.15, raising=False)
         caller = asyncio.create_task(
             gw.manager.call_tool("peer::echo", {}, timeout_ms=1000)
         )
-        await entered.wait()
-        caller.cancel()
+        await asyncio.wait_for(entered.wait(), timeout=1)
         try:
-            done, _ = await asyncio.wait({caller}, timeout=0.1)
-            assert caller in done, "a cancelled caller must not await cleanup"
-            assert caller.cancelled()
-            assert gw.manager.get_pending_requests(), "transport cleanup lost custody"
+            if case == "cancel_retained_cleanup":
+                caller.cancel()
+                done, _ = await asyncio.wait({caller}, timeout=0.1)
+                assert caller in done and caller.cancelled()
+                await asyncio.sleep(0.05)
+                assert gw.manager.get_pending_requests(), "transport close lost custody"
+                assert aborted == [] and not finished.is_set()
+                release.set()
+            else:
+                done, _ = await asyncio.wait({caller}, timeout=0.4)
+                assert caller in done, "transport cleanup exceeded its finite budget"
+                assert isinstance(caller.exception(), AdapterRefused)
+                assert caller.exception().reason == "request_timeout"
+                assert aborted == [True]
         finally:
             release.set()
             await asyncio.gather(caller, return_exceptions=True)
@@ -7203,7 +7246,9 @@ async def _m1d_lifecycle(
                     await asyncio.sleep(0.005)
 
             await asyncio.wait_for(drained(), 2)
-        monkeypatch.setattr(adapter_module.httpx2.Response, "aclose", real)
+        if case == "cancel_retained_cleanup":
+            assert finished.is_set()
+        monkeypatch.setattr(adapter_module.httpx2.AsyncHTTPTransport, "aclose", real)
         assert (await gw.invoke()).ok
     elif case == "retained_cleanup":
         entered, release = asyncio.Event(), asyncio.Event()
@@ -7827,3 +7872,73 @@ async def test_production_ingress_connection_close() -> None:
         server.should_exit = True
         await asyncio.wait_for(serving, 10)
         listener.close()
+
+
+async def test_r1_excluded_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from pmcp.secret_registry import register_secret_value
+
+    register_secret_value(SENTINEL)
+    async with Peer() as peer:
+        bad = f"bad-{SENTINEL}"
+        peer.tools = [
+            ECHO,
+            {
+                "name": bad,
+                "inputSchema": {"$schema": "https://invalid.example/dialect"},
+            },
+        ]
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        no_sentinel(repr(gw.manager._modern_partitions), caplog.text)
+        rejected = await gw.invoke(bad)
+        assert refusal(rejected) == "schema_unsupported"
+        assert peer.calls("tools/call") == []
+        accepted = await gw.invoke()
+        assert accepted.ok
+        catalog = await gw.tools.catalog_search({})
+        no_sentinel(
+            rejected.model_dump(mode="json"),
+            accepted.model_dump(mode="json"),
+            catalog.model_dump(mode="json"),
+            gw.manager.get_pending_requests(),
+            repr(gw.manager._modern_partitions),
+            caplog.text,
+        )
+
+
+@pytest.mark.parametrize("method", ["tools/list", "resources/list", "prompts/list"])
+async def test_r1_listing_expansion(
+    method: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.secret_registry import register_secret_value
+
+    secret = "d0cshort"
+    register_secret_value(secret)
+    async with Peer() as peer:
+        key = method.split("/")[0]
+        item = {"name": "entry", "description": (secret + " ") * 1000}
+        if key == "tools":
+            item["inputSchema"] = {"type": "object"}
+        elif key == "resources":
+            item["uri"] = "mem://doc"
+        peer.override[method] = answer_with({"resultType": "complete", key: [item]})
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.manager._modern_limits = dataclasses.replace(
+            AdapterLimits(), catalog_bytes=10_000
+        )
+        route = {
+            "tools": "tools/call",
+            "resources": "resources/read",
+            "prompts": "prompts/get",
+        }[key]
+        gw.opt_in(peer.url, (route,))
+        await not_applied(gw)
+        assert gw.manager._modern_partitions == {}
+        gw.manager._modern_limits = dataclasses.replace(
+            AdapterLimits(), catalog_bytes=12_000
+        )
+        assert (await gw.refresh()).ok
+        assert "[REDACTED]" in repr(gw.manager._modern_partitions)
+        assert secret not in repr(gw.manager._modern_partitions)

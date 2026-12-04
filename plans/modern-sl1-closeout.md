@@ -17,7 +17,9 @@ The full per-ID table is in [modern-sl1-inventory.md](modern-sl1-inventory.md).
 `done` means executed and passed on **both** SDK releases. `mapped` means the
 amended target executed and passed on both releases. `slow-pending` means
 collected on both releases, with no execution claim. It does not close the
-production gate.
+production gate. The two complexity checks outside the plan table are
+`host-pending` until the designated-host run executes them. They are mandatory
+in `--require-slow` mode, despite not carrying the slow marker.
 
 ## Initial audit and failing-first evidence
 
@@ -44,6 +46,15 @@ regressions also reproduced a cancelled caller waiting on delayed cleanup, an
 unretrieved child fault racing with caller cancellation, and cache admission
 that failed to count growth from short-secret redaction. The cancellation
 handler remains synchronous; the teardown guard's no-await rule is unchanged.
+
+Review regressions reproduced secret retention in excluded identities,
+uncharged listing redaction growth, cancellation interrupting transport close,
+and unbounded cleanup. These now exercise the transport's actual close hook.
+The control-deadline stream ends with a valid delayed result: raising the
+configured deadline from 0.06 to 60 seconds makes its refusal assertion fail.
+Silent inactivity and unrelated progress have distinct stream bodies.
+The closeout checker rejects absent, skipped or failed complexity-oracle
+evidence, and the designated-host commands enforce a memory cap.
 
 No live provider, real credential, or gateway manifest refresher is used.
 Production constructors have small-limit tests on the development host. The
@@ -74,6 +85,7 @@ chmod 700 "$test_evidence_dir"
 
 git rev-parse HEAD > "$test_evidence_dir/head.txt"
 verify_sl1() (
+  run_cap=(systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0)
   sdk=$1
   python=$2
   run_home=$(mktemp -d "$test_evidence_dir/home.XXXXXX")
@@ -89,23 +101,22 @@ verify_sl1() (
     export PYTHONPATH="$candidate_overlay:$PYTHONPATH"
   fi
   "$python" -c 'import sys; from importlib.metadata import version; assert version("mcp") == sys.argv[1]' "$sdk"
-  "$python" scripts/pytest_temp.py -- --collect-only -q -m 'not slow and not live' \
+  "${run_cap[@]}" "$python" scripts/pytest_temp.py -- --collect-only -q -m 'not slow and not live' \
     tests/test_mcp_modern_config.py tests/test_mcp_modern_adapter.py \
     > "$test_evidence_dir/$sdk-normal.collection"
-  "$python" scripts/pytest_temp.py -- --collect-only -q -m slow \
+  "${run_cap[@]}" "$python" scripts/pytest_temp.py -- --collect-only -q -m slow \
     tests/test_mcp_modern_adapter.py tests/test_mcp_skills_package.py \
     > "$test_evidence_dir/$sdk-slow.collection"
-  "$python" scripts/pytest_temp.py -- -q -m 'not slow and not live' \
+  "${run_cap[@]}" "$python" scripts/pytest_temp.py -- -q -m 'not slow and not live' \
     tests/test_mcp_modern_config.py tests/test_mcp_modern_adapter.py \
-    -k 'not json_scan_linear and not sse_long_line' \
     --junitxml="$test_evidence_dir/$sdk-normal.xml" \
     > "$test_evidence_dir/$sdk-normal.log" 2>&1
-  "$python" scripts/pytest_temp.py -- -q -m slow \
+  "${run_cap[@]}" "$python" scripts/pytest_temp.py -- -q -m slow \
     tests/test_mcp_modern_adapter.py::test_production_limits \
     tests/test_mcp_modern_adapter.py::test_production_ingress_connection_close \
     --junitxml="$test_evidence_dir/$sdk-production.xml" \
     > "$test_evidence_dir/$sdk-production.log" 2>&1
-  "$python" scripts/pytest_temp.py -- -q -m slow \
+  "${run_cap[@]}" "$python" scripts/pytest_temp.py -- -q -m slow \
     tests/test_mcp_skills_package.py \
     --junitxml="$test_evidence_dir/$sdk-skills-heavy.xml" \
     > "$test_evidence_dir/$sdk-skills-heavy.log" 2>&1
@@ -132,7 +143,11 @@ verify_sl1 2.3.0 "$candidate_python"
 Expected slow selection per SDK: **23 adapter bounds, one live pre-auth 413
 same-connection/fresh-connection check, and 18 Skills-heavy cases**. Inspect
 JUnit: none may skip. Keep execution logs and receipts outside runner scratch.
-A timeout, interruption, or failed case does not close this gate.
+A timeout, interruption, or failed case does not close this gate. The normal run
+also executes both complexity oracles, `json_scan_linear` and `sse_long_line`;
+`--require-slow` requires their passing JUnit records too. Each pytest process
+tree runs under an enforced 4 GiB memory cap with no swap. If the scope cannot
+apply that cap, stop; do not fall back to an uncapped run.
 
 For the later full MODERN closeout, collect and execute `test_peer_controls`
 on the pinned endpoint as SL-2 requires. Supply its collection and JUnit to

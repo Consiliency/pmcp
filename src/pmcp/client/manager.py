@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack, ExitStack, contextmanager
 import functools
+from hashlib import sha256
 import itertools
 import json
 import logging
@@ -6586,7 +6587,11 @@ class ClientManager:
         """``schema_unsupported`` for a modern tool the caller's partition
         excluded at ingestion."""
         partition = self._modern_view()
-        if partition is not None and tool_id in partition.excluded:
+        if (
+            partition is not None
+            and sha256(tool_id.encode("utf-8", errors="surrogatepass")).hexdigest()
+            in partition.excluded
+        ):
             return "schema_unsupported"
         return None
 
@@ -6613,6 +6618,22 @@ class ClientManager:
     ) -> _ModernPartition:
         name = adapter.config.server_name
         size_bytes = catalog.size_bytes
+        listings = []
+        for listing in (catalog.tools, catalog.resources, catalog.prompts):
+            clean = redact_registered_in(listing)
+            size_bytes += max(
+                0,
+                len(json.dumps(clean, separators=(",", ":")).encode())
+                - len(json.dumps(listing, separators=(",", ":")).encode()),
+            )
+            listings.append(clean)
+        # Keep exact exclusion lookup without retaining rejected peer names.
+        # Catalog admission already charged their raw UTF-8 bytes.
+        excluded = frozenset(
+            sha256(make_tool_id(name, tool).encode()).hexdigest()
+            for tool in catalog.excluded
+        )
+        size_bytes += sum(max(0, 64 - len(tool.encode())) for tool in catalog.excluded)
         descriptor = catalog.descriptor
         if descriptor is not None:
             clean_capabilities = redact_registered_in(descriptor.capabilities)
@@ -6629,14 +6650,14 @@ class ClientManager:
         return _ModernPartition(
             generation=generation,
             tools=dict(
-                _parse_tool_entries(name, catalog.tools, self._max_tools_per_server)
+                _parse_tool_entries(name, listings[0], self._max_tools_per_server)
             ),
             resources={
                 (info.server_name, info.uri): info
-                for _id, info in _parse_resource_entries(name, catalog.resources)
+                for _id, info in _parse_resource_entries(name, listings[1])
             },
-            prompts=dict(_parse_prompt_entries(name, catalog.prompts)),
-            excluded=frozenset(make_tool_id(name, tool) for tool in catalog.excluded),
+            prompts=dict(_parse_prompt_entries(name, listings[2])),
+            excluded=excluded,
             expires_at=catalog.expires_at,
             # The partition's own key counts too: principal and generation.
             size_bytes=size_bytes + _partition_key_bytes(principal, generation),
@@ -7124,7 +7145,8 @@ class ClientManager:
             if operation.done():
                 _retrieve_outcome(operation)
             else:
-                _cancel_without_waiting(operation)
+                adapter.cancel_operation(operation)
+                operation.add_done_callback(_retrieve_outcome)
             raise
         except (AdapterRefused, ModernPeerError):
             raise

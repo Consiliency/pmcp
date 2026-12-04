@@ -971,6 +971,9 @@ class ModernCatalog:
     descriptor: ModernDescriptor | None = None
 
 
+_CLEANUP_SECONDS = 5.0
+
+
 @dataclass
 class ModernPending:
     """One in-flight request: its own ID, owner task and stamps."""
@@ -986,6 +989,7 @@ class ModernPending:
     #: per-caller listings; ``principal`` is its accounting share.
     owner: Any = None
     scope: anyio.CancelScope | None = None
+    cancel_requested: bool = False
     absolute_deadline: float = float("inf")
 
 
@@ -1017,6 +1021,16 @@ class ModernAdapter:
 
     def pending_entries(self) -> list[ModernPending]:
         return list(self._pending.values())
+
+    def cancel_operation(self, task: asyncio.Task[Any]) -> None:
+        """Cancel work through its scope so bounded transport cleanup retains custody."""
+        for entry in self._pending.values():
+            if entry.task is task and entry.scope is not None:
+                entry.cancel_requested = True
+                entry.scope.cancel()
+                return
+        # An operation not yet admitted owns no transport.
+        task.cancel()
 
     def disable_now(self) -> list[asyncio.Task[Any]]:
         """Synchronously refuse new calls, drop the descriptor and cancel
@@ -1127,14 +1141,16 @@ class ModernAdapter:
         # along as the refusal's context.
         reason: str | None = None
         try:
-            async with httpx2.AsyncClient(
+            client = httpx2.AsyncClient(
                 follow_redirects=False,
                 # No environment proxy and no ``.netrc``: the request goes to
                 # the operator's origin with only the operator's credential.
                 trust_env=False,
                 timeout=None,
                 limits=httpx2.Limits(max_connections=1, max_keepalive_connections=0),
-            ) as client:
+            )
+            try:
+                await client.__aenter__()
                 request = client.build_request(
                     "POST",
                     self.config.endpoint,
@@ -1142,19 +1158,24 @@ class ModernAdapter:
                     headers=headers,
                     extensions={"trace": self._trace},
                 )
+                response = await client.send(request, stream=True)
+                dispatched = True
                 try:
-                    response = await client.send(request, stream=True)
-                    dispatched = True
-                    try:
-                        return await self._read_response(response, request_id)
-                    finally:
-                        with anyio.CancelScope(shield=True):
-                            await response.aclose()
+                    return await self._read_response(response, request_id)
                 finally:
-                    # Keep the request's admission and context owner until
-                    # its transport cleanup has finished, even at a deadline.
-                    with anyio.CancelScope(shield=True):
+                    with anyio.move_on_after(_CLEANUP_SECONDS, shield=True) as cleanup:
+                        await response.aclose()
+                    if cleanup.cancelled_caught:
+                        raise AdapterRefused("request_timeout")
+            finally:
+                # Exit exactly once, in the entering task, with finite custody.
+                with anyio.move_on_after(_CLEANUP_SECONDS, shield=True) as cleanup:
+                    try:
                         await client.aclose()
+                    finally:
+                        await client.__aexit__(None, None, None)
+                if cleanup.cancelled_caught:
+                    raise AdapterRefused("request_timeout")
         except (AdapterRefused, ModernPeerError):
             raise
         except _NotLoopback:
@@ -1319,6 +1340,8 @@ class ModernAdapter:
             self._pending.pop(request_id, None)
         if timed_out:
             raise AdapterRefused("request_timeout")
+        if entry.cancel_requested:
+            raise AdapterRefused("request_cancelled")
         if self._disabled:
             # A late response after the peer was disabled is discarded.
             raise AdapterRefused("unqualified_route")

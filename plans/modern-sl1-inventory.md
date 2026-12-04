@@ -1,15 +1,15 @@
 # MODERN SL-1 parameter closeout inventory
 
-Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` require collected IDs **and passing, non-skipped JUnit** on both releases. Production cases are collection-only. This table does not claim the designated-host or SL-2 gates passed.
+Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` require collected IDs **and passing, non-skipped JUnit** on both releases. Production and complexity cases are collection-only. This table does not claim the designated-host or SL-2 gates passed.
 
 | SDK | Complete development packet |
 |---|---|
-| 2.2.0 | 4279 passed, 3 skipped, 44 deselected in 543.48s (0:09:03) |
-| 2.3.0 | 4279 passed, 3 skipped, 44 deselected in 548.40s (0:09:08) |
+| 2.2.0 | 4285 passed, 3 skipped, 44 deselected in 547.03s (0:09:07) |
+| 2.3.0 | 4285 passed, 3 skipped, 44 deselected in 543.69s (0:09:03) |
 
 The three skips are existing Python 3.11-only lifetime/teardown cases in the prepared Python 3.10 environments. No active SL-1 row is skipped. The 44 deselections are 42 designated-host slow cases and two scaling checks excluded from the development packet.
 
-Status totals: **239 done, 11 mapped, 23 slow-pending, 16 SL2-pending, one struck** (290 planned rows). See [closeout commands and scope](modern-sl1-closeout.md).
+Status totals: **239 done, 11 mapped, 23 slow-pending, two host-pending, 16 SL2-pending, one struck** (290 planned rows plus two mandatory complexity oracles). See [closeout commands and scope](modern-sl1-closeout.md).
 
 | Family | ID | Status | Mapping / scope |
 |---|---|---|---|
@@ -303,10 +303,12 @@ Status totals: **239 done, 11 mapped, 23 slow-pending, 16 SL2-pending, one struc
 | `test_production_limits` | `outgoing_total` | slow-pending |  |
 | `test_production_limits` | `descriptor_count` | slow-pending |  |
 | `test_production_limits` | `descriptor_bytes` | slow-pending |  |
+| `test_limits` | `json_scan_linear` | host-pending | designated-host complexity oracle |
+| `test_limits` | `sse_long_line` | host-pending | designated-host complexity oracle |
 
 ## Additional closeout proofs
 
-`test_request_lifecycle[cancel_with_writer]`, `[cancel_retained_cleanup]`, and `[cancel_completed_child]` also execute and pass on both SDKs. They prove the M1b-deferred writable-upstream cancellation branch, prompt caller cancellation with retained cleanup, and retrieval of a child fault that completes in the same turn as caller cancellation.
+`test_request_lifecycle[cancel_with_writer]`, `[cancel_retained_cleanup]`, `[bounded_cleanup]`, and `[cancel_completed_child]` also execute and pass on both SDKs. They prove the M1b-deferred writable-upstream cancellation branch, prompt caller cancellation with retained transport-close custody, finite cleanup budgets, and retrieval of a child fault that completes in the same turn as caller cancellation.
 
 The following additional slow cases are collected on both SDKs, **not executed**:
 

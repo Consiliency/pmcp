@@ -15,6 +15,9 @@ import re
 import xml.etree.ElementTree as ET
 
 
+HOST_SCALING = {"json_scan_linear", "sse_long_line"}
+
+
 HTTP_CACHE = {
     "token_rotation",
     "scope_loss",
@@ -71,6 +74,17 @@ def inventory(plan: str) -> list[dict[str, str]]:
                     "note": note,
                 }
             )
+    for case in sorted(HOST_SCALING):
+        node = f"tests/test_mcp_modern_adapter.py::test_limits[{case}]"
+        rows.append(
+            {
+                "family": "test_limits",
+                "id": case,
+                "node": node,
+                "mapped": node,
+                "note": "designated-host complexity oracle",
+            }
+        )
     return rows
 
 
@@ -117,6 +131,12 @@ def compare(
             status = ",".join(sorted(observed - {"passed"}))
         elif observed == {"passed"}:
             status = "mapped" if node != row["node"] else "done"
+        elif (
+            row["family"] == "test_limits"
+            and row["id"] in HOST_SCALING
+            and not require_slow
+        ):
+            status = "host-pending"
         elif row["family"] == "test_production_limits" and not require_slow:
             status = "slow-pending"
         else:
@@ -153,7 +173,14 @@ def main() -> int:
         print(
             f"| {row['family']} | {row['id']} | {row['status']} | {mapping} {row['note']} |"
         )
-    allowed = {"done", "mapped", "struck", "slow-pending", "SL2-pending"}
+    allowed = {
+        "done",
+        "mapped",
+        "struck",
+        "slow-pending",
+        "host-pending",
+        "SL2-pending",
+    }
     return int(any(row["status"] not in allowed for row in rows))
 
 
