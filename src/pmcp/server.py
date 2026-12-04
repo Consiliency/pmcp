@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -155,6 +156,25 @@ def _env_int(name: str, default: int, *, minimum: int) -> int:
         return default
 
 
+def _literal_loopback_bind(host: str) -> bool:
+    """Is ``host`` a literal loopback address (127.0.0.0/8 or ``::1``)?
+
+    The HTTP gateway serves unauthenticated requests the modern peer only
+    when bound to such an address. Names -- ``localhost``, ``*.localhost`` --
+    are never trusted (they are loopback only if the resolver agrees), and an
+    IPv4-mapped IPv6 address is refused rather than classified per Python
+    version: both fail closed."""
+    try:
+        address = ipaddress.ip_address(host.strip().removeprefix("[").removesuffix("]"))
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and (
+        address.ipv4_mapped is not None or address.scope_id
+    ):
+        return False
+    return address.is_loopback
+
+
 def _manifest_for(project_root: Path | None) -> Any:
     """``load_manifest`` for ``project_root``; ``None`` is the served project.
 
@@ -239,20 +259,17 @@ def _described_errors(handler: Any) -> Any:
         # verified caller gets one of its own, dropped when it ends.
         owner = getattr(handler, "__self__", None)
         manager = getattr(owner, "_client_manager", None)
-        principal = principal_of(args[0]) if args else OWNER
+        loopback = getattr(manager, "modern_loopback_unauthenticated", None)
+        loopback_none = callable(loopback) and loopback() is True
+        principal = (
+            principal_of(args[0], loopback_none=loopback_none) if args else OWNER
+        )
         if principal == OWNER and getattr(manager, "_modern_binding", None) != (
             "local_stdio"
         ):
             # The process owner exists only on the stdio binding; elsewhere a
-            # request with no verified caller is a request of its own.
-            principal = new_request_local()
-        if isinstance(principal, Unauthenticated):
-            # An unauthenticated HTTP request is request-local on a gateway
-            # bound to a loopback host; elsewhere it stays unauthenticated,
-            # and the modern route refuses it before any fetch.
-            loopback = getattr(manager, "modern_loopback_unauthenticated", None)
-            if callable(loopback) and loopback() is True:
-                principal = new_request_local()
+            # request without a transport context has no standing at all.
+            principal = Unauthenticated()
         try:
             with bound_principal(principal), request_scope():
                 return await _described(*args, **kwargs)
@@ -1697,11 +1714,10 @@ class GatewayServer:
         try:
             # An HTTP-serving gateway serves the modern peer per caller (v14
             # MODERN M1c-2a); unauthenticated requests are served
-            # request-local only when the gateway is bound to loopback.
-            from pmcp.transport.http import _is_loopback_host
-
+            # request-local only when the gateway is bound to a literal
+            # loopback address.
             self._client_manager.set_modern_upstream_binding(
-                "http", loopback=_is_loopback_host(self._host)
+                "http", loopback=_literal_loopback_bind(self._host)
             )
             await self.initialize()
 

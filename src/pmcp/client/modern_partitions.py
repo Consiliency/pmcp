@@ -16,9 +16,10 @@ The principal is taken only from what the gateway verified:
   ``[issuer, claim name, original value]`` encoding of
   ``pmcp.transport.principal``, which distinguishes every triple exactly (no
   normalisation, no case folding);
-* any other HTTP request (shared secret, unauthenticated loopback) has no
-  verified caller and gets a fresh partition of its own that dies with the
-  request (:class:`RequestLocal`).
+* a shared-secret request, or an unauthenticated request to a gateway bound
+  to a literal loopback address, has no verified caller and gets a fresh
+  partition of its own that dies with the request (:class:`RequestLocal`);
+* anything else is :class:`Unauthenticated` and refused the modern route.
 
 Nothing else -- Host, Origin, forwarded or peer addresses, requestor context,
 ``clientInfo`` -- takes part, so none of it can select another caller's
@@ -52,9 +53,9 @@ class RequestLocal:
 
 @dataclass(frozen=True)
 class Unauthenticated:
-    """An HTTP request that passed no authentication (``none`` mode). It
-    becomes request-local only on a gateway bound to a loopback host;
-    otherwise the modern route is refused to it before any fetch."""
+    """An HTTP request with no verified caller and no request-local
+    standing: the modern route is refused to it before any fetch, and the
+    peer is never contacted on its behalf."""
 
 
 Principal = str | RequestLocal | Unauthenticated
@@ -69,23 +70,36 @@ def current_principal() -> Principal:
     return _PRINCIPAL.get()
 
 
-def principal_of(ctx: Any) -> Principal:
-    """The verified caller of one request context.
+def principal_of(ctx: Any, *, loopback_none: bool = False) -> Principal:
+    """The verified caller of one request context -- an allow-list.
 
-    ``ctx.request`` is ``None`` over stdio: the process owner. Over HTTP only
-    a user pmcp attached from a verified token counts; everything else is a
-    request of its own."""
+    ``ctx.request`` is ``None`` over stdio: the process owner. Over HTTP the
+    transport records its auth mode under ``scope["pmcp.auth_mode"]``:
+
+    * ``resource-server`` with a verified ``pmcp.principal``: that caller;
+    * ``shared-secret``: a request of its own;
+    * ``none``, when the gateway is bound to a literal loopback address
+      (``loopback_none``): a request of its own.
+
+    Anything else -- no or an unknown auth mode, ``resource-server`` without
+    a verified subject, ``none`` on any other bind -- is
+    :class:`Unauthenticated`, which the modern route refuses before any
+    fetch. A new entry path that forgets to record its mode fails closed."""
     request = getattr(ctx, "request", None)
     if request is None:
         return OWNER
     scope = getattr(request, "scope", None)
-    subject = scope.get(PRINCIPAL_SCOPE_KEY) if isinstance(scope, dict) else None
-    if isinstance(subject, str) and subject:
-        return "verified:" + subject
-    mode = scope.get(AUTH_MODE_SCOPE_KEY) if isinstance(scope, dict) else None
-    if mode == "none":
+    if not isinstance(scope, dict):
         return Unauthenticated()
-    return new_request_local()
+    mode = scope.get(AUTH_MODE_SCOPE_KEY)
+    if mode == "resource-server":
+        subject = scope.get(PRINCIPAL_SCOPE_KEY)
+        if isinstance(subject, str) and subject:
+            return "verified:" + subject
+        return Unauthenticated()
+    if mode == "shared-secret" or (mode == "none" and loopback_none):
+        return new_request_local()
+    return Unauthenticated()
 
 
 def new_request_local() -> RequestLocal:

@@ -40,7 +40,11 @@ from typing import Any
 import anyio
 import httpx2
 
-from pmcp.client.modern_partitions import RequestLocal, current_principal
+from pmcp.client.modern_partitions import (
+    RequestLocal,
+    Unauthenticated,
+    current_principal,
+)
 from pmcp.client.result_guard import sanitize_files_metadata
 from pmcp.types import ModernPeerConfig
 
@@ -767,6 +771,9 @@ class ModernPending:
     started_at: float
     timeout_s: float
     principal: Any = None
+    #: The caller itself (a request-local caller's own request), for
+    #: per-caller listings; ``principal`` is its accounting share.
+    owner: Any = None
 
 
 @dataclass
@@ -997,11 +1004,15 @@ class ModernAdapter:
         label: str = "",
     ) -> dict[str, Any]:
         """Admit, dispatch once and classify one request."""
-        if self._disabled:
+        owner: Any = current_principal()
+        if self._disabled or isinstance(owner, Unauthenticated):
+            # Nothing reaches the peer -- and so the operator's credential
+            # is never sent -- on behalf of an unauthenticated caller, whatever
+            # path led here (defence in depth behind the route stage).
             raise AdapterRefused("unqualified_route")
         if len(self._pending) >= self.limits.inflight:
             raise AdapterRefused("budget_exceeded")
-        principal: Any = current_principal()
+        principal: Any = owner
         # Every request without a verified caller shares one share of the
         # pool: a fresh request-local identity per request must not escape
         # the per-caller bound (partitions stay per request).
@@ -1021,6 +1032,7 @@ class ModernAdapter:
             self.clock(),
             timeout_s,
             principal,
+            owner,
         )
         timed_out = False
         try:

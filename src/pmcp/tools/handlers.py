@@ -7575,7 +7575,11 @@ class GatewayTools:
 
         parsed = ListPendingInput.model_validate(input_data)
 
-        pending_requests = self._client_manager.get_pending_requests(parsed.server)
+        # Per caller: another caller's in-flight modern requests are not
+        # listed (v14 MODERN M1c-2a).
+        pending_requests = self._client_manager.get_pending_requests(
+            parsed.server, caller=True
+        )
         now = time.time()
 
         requests: list[PendingRequestInfo] = []

@@ -812,6 +812,11 @@ def _server_wiring(gw: Gateway, peer: Peer, **_: Any) -> None:
         if isinstance(node, ast.Call) and ast.unparse(node.func) == bind
     ]
     assert [ast.unparse(b.args[0]) for b in http_binding] == ["'http'"]
+    # ... and its loopback flag is the literal-address classification of
+    # the bind host (behaviour pinned by test_http_guards[loopback_bind_literal]).
+    assert [[ast.unparse(k) for k in b.keywords] for b in http_binding] == [
+        ["loopback=_literal_loopback_bind(self._host)"]
+    ]
 
 
 async def _callback_disables(
@@ -3840,8 +3845,15 @@ class _Ctx:
         client: tuple[str, int] = ("192.0.2.1", 4000),
         requestor: str = "",
         client_info: str = "",
+        auth_mode: str | None = None,
     ) -> None:
+        # The transport records the authentication each request passed: a
+        # verified token is resource-server; a request without one is, by
+        # default here, a shared-secret request (request-local).
+        if auth_mode is None:
+            auth_mode = "resource-server" if user is not None else "shared-secret"
         scope: dict[str, Any] = {
+            "pmcp.auth_mode": auth_mode,
             "type": "http",
             "headers": [
                 (b"host", host.encode()),
@@ -4407,10 +4419,15 @@ async def _c_byte_bound_total(gw: Gateway, peer: Peer, _mp: Any) -> None:
 
 async def _c_owner_only_stdio(gw: Gateway, peer: Peer, mp: Any) -> None:
     # The process owner exists only on the stdio binding: a request with no
-    # HTTP request object on another binding is a request of its own.
+    # HTTP request object on another binding has no standing at all
+    # (Unauthenticated, fail closed -- #549 r1 ruling 2).
     from mcp.types import PaginatedRequestParams
 
-    from pmcp.client.modern_partitions import OWNER, RequestLocal, current_principal
+    from pmcp.client.modern_partitions import (
+        OWNER,
+        Unauthenticated,
+        current_principal,
+    )
 
     await enabled(gw, peer, ("tools/call", "prompts/get"))
     seen: list[Any] = []
@@ -4428,7 +4445,7 @@ async def _c_owner_only_stdio(gw: Gateway, peer: Peer, mp: Any) -> None:
     gw.manager.set_modern_upstream_binding(None)
     await handler.handler(_Ctx(None, http=False), PaginatedRequestParams())
     assert seen[0] == OWNER
-    assert isinstance(seen[1], RequestLocal)
+    assert len(seen) == 2 and isinstance(seen[1], Unauthenticated)
 
 
 async def _c_audit_before_listing(gw: Gateway, peer: Peer, mp: Any) -> None:
@@ -4862,6 +4879,22 @@ class _HttpGateway:
         self.client.__exit__(None, None, None)
         self._patch.stop()
 
+    def post(self, method: str, bearer: str | None = None, **params: Any) -> Any:
+        """One modern-era request; the reply message, or the HTTP status."""
+        from tests.test_mcp_skills_upstream import _message, _modern
+
+        headers, body = _modern(method, **params)
+        if bearer is not None:
+            headers["Authorization"] = f"Bearer {bearer}"
+        response = self.client.post("/mcp", headers=headers, json=body)
+        if response.status_code != 200:
+            return response.status_code
+        return _message(response)
+
+    def call(self, name: str, bearer: str | None = None, **arguments: Any) -> Any:
+        """One gateway tool over the wire."""
+        return self.post("tools/call", bearer, name=name, arguments=arguments)
+
     def invoke(self, bearer: str | None = None, tool: str = "echo") -> Any:
         from tests.test_mcp_skills_upstream import _message, _modern
 
@@ -4893,6 +4926,7 @@ HTTP_CACHE = [
     "no_personal_state",
     "unauth_refusal",
     "zero_ttl",
+    "approval_latch",
 ]
 
 
@@ -4900,6 +4934,9 @@ HTTP_CACHE = [
 async def test_cache_http(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if case == "approval_latch":
+        await _http_approval_latch(tmp_path, monkeypatch)
+        return
     with _PeerThread() as peer:
         if case == "zero_ttl":
             peer.override["tools/list"] = lambda seen: http(
@@ -4945,12 +4982,27 @@ async def test_cache_http(
                 wire_ok(wire.invoke(second))
                 assert _fetches(peer) == fetches + 1
             elif case == "scope_loss":
-                # A token that lost the required scope is refused at the
-                # transport, before anything reaches the peer.
+                # A token without the required scope is refused at the
+                # transport, before anything reaches the peer -- first with
+                # no partition, then after the caller's partition exists.
                 assert wire.invoke(_bearer("alice", scope="other")) == 403
                 assert _fetches(peer) == fetches
                 wire_ok(wire.invoke(_bearer("alice", scope="pmcp.read")))
-            elif case in ("shared_secret", "loopback_fetch_count", "no_personal_state"):
+                assert _fetches(peer) == fetches + 1
+                kept = dict(gw.manager._modern_partitions)
+                assert len(kept) == 1
+                requests = len(peer.requests)
+                # The scope is lost: refused, nothing sent to the peer, and
+                # the kept partition is neither used nor dropped.
+                assert wire.invoke(_bearer("alice", scope="other")) == 403
+                assert wire.invoke(_bearer("alice", scope="")) == 403
+                assert len(peer.requests) == requests
+                assert gw.manager._modern_partitions == kept
+                # The scope is back: served from the kept partition, no new
+                # fetch.
+                wire_ok(wire.invoke(_bearer("alice", scope="pmcp.read")))
+                assert _fetches(peer) == fetches + 1
+            elif case in ("shared_secret", "loopback_fetch_count"):
                 bearer = "shared-secret-value" if mode == "shared-secret" else None
                 for _ in range(2):
                     wire_ok(wire.invoke(bearer))
@@ -4959,8 +5011,32 @@ async def test_cache_http(
                 assert _fetches(peer) == fetches + 2
                 assert gw.manager._modern_partitions == {}
                 assert gw.manager._modern_partition_locks == {}
-                if case == "no_personal_state":
-                    assert gw.manager.get_tracked_tasks() == []
+            elif case == "no_personal_state":
+                # A shared-secret caller tries to leave state behind: a task
+                # request, a pending listing, a catalog search. None of it
+                # survives the request: no partition, lock, tracked task,
+                # pending entry or session.
+                secret = "shared-secret-value"
+                tasked = wire.call(
+                    "gateway.invoke",
+                    secret,
+                    tool_id="peer::echo",
+                    arguments={"text": "hi"},
+                    task={"ttl": 60000},
+                )
+                assert "error" in tasked or "result" in tasked, tasked
+                wire_ok(wire.invoke(secret))
+                search = wire.call("gateway.catalog_search", secret, query="echo")
+                assert "peer::echo" in json.dumps(search)
+                listed = wire.call("gateway.list_pending", secret)
+                assert "peer::" not in json.dumps(listed)
+                assert gw.manager._modern_partitions == {}
+                assert gw.manager._modern_partition_locks == {}
+                assert gw.manager.get_tracked_tasks() == []
+                adapter = gw.manager._modern
+                assert adapter is not None and adapter.pending_entries() == []
+                # Each request fetched for itself: nothing carried over.
+                assert _fetches(peer) >= fetches + 3
             elif case == "unauth_refusal":
                 # Unauthenticated, not on loopback: refused before any fetch.
                 reply = wire.invoke(None)
@@ -4975,6 +5051,56 @@ async def test_cache_http(
                 wire_ok(wire.invoke(_bearer("alice")))
                 assert _fetches(peer) == fetches + 2
                 assert gw.manager._modern_partitions == {}
+                # PMCP's own answers to a per-caller listing are private and
+                # never cacheable.
+                for method in ("tools/list", "resources/list", "prompts/list"):
+                    reply = wire.post(method, _bearer("alice"))
+                    result = reply["result"]
+                    assert result["cacheScope"] == "private", (method, result)
+                    assert result["ttlMs"] == 0, (method, result)
+        finally:
+            wire.close()
+
+
+async def _http_approval_latch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The S0 Skills approval latch is process-scoped: request-local modern
+    # fetches over loopback HTTP never reset it. A changed first-party entry
+    # latches approval_changed; restoring its bytes and running two
+    # request-local modern requests (two fresh fetches, nothing kept) leaves
+    # it latched on resources/read and skills/get alike. (The relay half --
+    # a relayed skill's later matching answer -- belongs to S1.)
+    import shutil
+
+    from pmcp.skills import upstream
+    from tests.test_mcp_skills_upstream import HEALTH, HEALTH_REF, _enable
+
+    root = tmp_path / "package"
+    shutil.copytree(str(upstream.packaged_root()), root)
+    monkeypatch.setattr(upstream, "packaged_root", lambda: root)
+    _enable(monkeypatch, upstream.packaged_manifest_sha256(root))
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.manager.set_modern_upstream_binding("http", loopback=True)
+        await enabled(gw, peer)
+        wire = _HttpGateway(gw, "none", loopback=True)
+        try:
+            base = _fetches(peer)
+            assert "result" in wire.post("resources/read", uri=HEALTH_REF)
+            target = root / "gateway-health" / "references" / "health-fields.md"
+            data = target.read_bytes()
+            target.write_bytes(data[:-2] + bytes([data[-2] ^ 1]) + data[-1:])
+            first = wire.post("resources/read", uri=HEALTH_REF)
+            assert first["error"]["data"]["reason"] == "digest_mismatch"
+            target.write_bytes(data)
+            wire_ok(wire.invoke(None))
+            middle = wire.post("resources/read", uri=HEALTH_REF)
+            wire_ok(wire.invoke(None))
+            last = wire.post("skills/get", uri=HEALTH)
+            assert middle["error"]["data"]["reason"] == "approval_changed"
+            assert last["error"]["data"]["reason"] == "approval_changed"
+            # Two request-local fetches, nothing kept.
+            assert _fetches(peer) == base + 2
+            assert gw.manager._modern_partitions == {}
         finally:
             wire.close()
 
@@ -5040,3 +5166,238 @@ async def test_refusal_order_http(
             assert len(peer.calls("tools/call")) == calls
         finally:
             wire.close()
+
+
+# --- HTTP caller guards (#549 r1) ------------------------------------------
+
+HTTP_GUARD = [
+    "unauth_refresh_no_contact",
+    "principal_allow_list",
+    "unrecorded_auth_mode",
+    "list_pending_per_caller",
+    "loopback_bind_literal",
+]
+
+
+def _scope_ctx(scope: Any) -> Any:
+    import types
+
+    return types.SimpleNamespace(request=types.SimpleNamespace(scope=scope))
+
+
+@pytest.mark.parametrize("case", HTTP_GUARD, ids=HTTP_GUARD)
+async def test_http_guards(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if case == "principal_allow_list":
+        # An allow-list: only a verified resource-server subject, a
+        # shared-secret request, or auth none on a literal loopback bind has
+        # standing; everything else is Unauthenticated.
+        from pmcp.client.modern_partitions import (
+            OWNER,
+            RequestLocal,
+            Unauthenticated,
+            principal_of,
+        )
+
+        mode, subject = "pmcp.auth_mode", "pmcp.principal"
+        table: list[tuple[Any, bool, Any]] = [
+            ({mode: "resource-server", subject: "s"}, False, "verified:s"),
+            ({mode: "resource-server", subject: "s"}, True, "verified:s"),
+            ({mode: "shared-secret"}, False, RequestLocal),
+            ({mode: "none"}, True, RequestLocal),
+            ({mode: "none"}, False, Unauthenticated),
+            ({mode: "resource-server"}, True, Unauthenticated),
+            ({mode: "resource-server", subject: ""}, True, Unauthenticated),
+            ({mode: "bogus", subject: "s"}, True, Unauthenticated),
+            ({subject: "s"}, True, Unauthenticated),
+            ({}, True, Unauthenticated),
+            ({}, False, Unauthenticated),
+            (None, True, Unauthenticated),
+        ]
+        for scope, loopback, expected in table:
+            got = principal_of(_scope_ctx(scope), loopback_none=loopback)
+            if isinstance(expected, str):
+                assert got == expected, (scope, loopback, got)
+            else:
+                assert isinstance(got, expected), (scope, loopback, got)
+        import types
+
+        assert principal_of(types.SimpleNamespace(request=None)) == OWNER
+        return
+    if case == "loopback_bind_literal":
+        # The loopback flag the HTTP run binds comes from the literal bind
+        # address, never a name: a wildcard or a *.localhost name never
+        # serves unauthenticated callers.
+        import pmcp.server as module
+
+        class _Stop(Exception):
+            pass
+
+        seen: dict[str, bool] = {}
+        monkeypatch.setattr(module, "acquire_singleton_lock", lambda *_a: True)
+        for host, expected in [
+            ("127.0.0.1", True),
+            ("127.3.2.1", True),
+            ("::1", True),
+            ("0.0.0.0", False),
+            ("::", False),
+            ("localhost", False),
+            ("gw.localhost", False),
+            ("::ffff:127.0.0.1", False),
+            ("192.0.2.7", False),
+        ]:
+            server = GatewayServer(
+                project_root=tmp_path, host=host, lock_dir=tmp_path / "lock"
+            )
+
+            async def stop(server: Any = server, host: str = host) -> None:
+                manager = server._client_manager
+                assert manager._modern_binding == "http"
+                seen[host] = manager.modern_loopback_unauthenticated()
+                raise _Stop
+
+            async def no_shutdown() -> None:
+                return None
+
+            monkeypatch.setattr(server, "initialize", stop)
+            monkeypatch.setattr(server, "shutdown", no_shutdown)
+            with pytest.raises(_Stop):
+                await server._run_http()
+            assert seen[host] is expected, (host, seen[host])
+        return
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        if case == "unauth_refresh_no_contact":
+            # Non-loopback auth none, the peer down at startup: the delivery
+            # stays pending. An unauthenticated gateway.refresh must not
+            # rebuild the peer -- no request, no operator Bearer sent -- and
+            # leaves the delivery pending for an authorized trigger.
+            monkeypatch.setenv("MODERN_PEER_TOKEN", "operator-secret-7e2a")
+            gw.manager.set_modern_upstream_binding("http", loopback=False)
+            peer.override["server/discover"] = lambda seen: http(503, b"down")
+            gw.opt_in(peer.url, credential_ref="MODERN_PEER_TOKEN")
+            await not_applied(gw)
+            assert gw.tools._modern_dirty is True
+            peer.override.pop("server/discover")
+            wire = _HttpGateway(gw, "none", loopback=False)
+            try:
+                before = len(peer.requests)
+                reply = wire.call("gateway.refresh")
+                assert "result" in reply or "error" in reply, reply
+                assert len(peer.requests) == before, [
+                    s.body for s in peer.requests[before:]
+                ]
+                assert gw.manager.modern_server_name() is None
+                assert gw.tools._modern_dirty is True
+                assert "operator-secret-7e2a" not in json.dumps(reply)
+                wire_refused(wire.invoke(None), "unqualified_route")
+                assert len(peer.requests) == before
+            finally:
+                wire.close()
+            # The authorized trigger (the owner, in-process) still applies it.
+            assert (await gw.refresh()).ok
+            assert gw.manager.modern_server_name() == "peer"
+            assert {tuple(s.header("authorization")) for s in peer.requests} == {
+                ("Bearer operator-secret-7e2a",)
+            }
+            # The adapter itself refuses an unauthenticated caller, whatever
+            # path reached it (defence in depth behind the route stage).
+            from pmcp.client.modern_partitions import (
+                Unauthenticated,
+                bound_principal,
+            )
+
+            adapter = gw.manager._modern
+            assert adapter is not None
+            before = len(peer.requests)
+            with bound_principal(Unauthenticated()):
+                with pytest.raises(AdapterRefused) as refused:
+                    await adapter.call(
+                        "tools/call",
+                        {"name": "echo", "arguments": {"text": "hi"}},
+                        timeout_s=5,
+                    )
+            assert refused.value.reason == "unqualified_route"
+            assert len(peer.requests) == before
+            # A definition change delivered by an unauthenticated refresh is
+            # refused before anything is touched: the installed peer stays
+            # in service, nothing is sent, and the change waits.
+            gw.opt_in(
+                peer.url,
+                ("tools/call", "prompts/get"),
+                credential_ref="MODERN_PEER_TOKEN",
+            )
+            wire = _HttpGateway(gw, "none", loopback=False)
+            try:
+                wire.call("gateway.refresh")
+            finally:
+                wire.close()
+            assert len(peer.requests) == before
+            assert gw.manager._modern is adapter and not adapter.disabled
+            assert gw.manager.modern_server_name() == "peer"
+            assert gw.tools._modern_dirty is True
+            assert (await gw.refresh()).ok
+            assert gw.manager._modern is not adapter
+            return
+        if case == "unrecorded_auth_mode":
+            # A request whose transport records no auth mode (a future entry
+            # path that forgets it) fails closed: refused before any fetch,
+            # even with a valid shared secret on a loopback gateway.
+            import pmcp.transport.http as transport
+
+            monkeypatch.setattr(transport, "AUTH_MODE_SCOPE_KEY", "pmcp.unrecorded")
+            gw.manager.set_modern_upstream_binding("http", loopback=True)
+            await enabled(gw, peer)
+            wire = _HttpGateway(gw, "shared-secret", loopback=True)
+            try:
+                before = len(peer.requests)
+                wire_refused(wire.invoke("shared-secret-value"), "unqualified_route")
+                assert len(peer.requests) == before
+            finally:
+                wire.close()
+            return
+        assert case == "list_pending_per_caller"
+        # gateway.list_pending shows a caller only its own in-flight modern
+        # requests: Bob never sees Alice's peer::echo, a request-local caller
+        # never sees another request's; the gateway-wide view keeps them all.
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+
+        async def slow(seen: Seen) -> bytes:
+            entered.set()
+            await asyncio.to_thread(release.wait, 10)
+            return _text_result(seen, "late")
+
+        peer.override["tools/call"] = slow
+        gw.manager.set_modern_upstream_binding("http", loopback=True)
+        await enabled(gw, peer)
+        for mode, mine, other in [
+            ("resource-server", _bearer("alice"), _bearer("bob")),
+            ("shared-secret", "shared-secret-value", "shared-secret-value"),
+        ]:
+            entered.clear()
+            release.clear()
+            wire = _HttpGateway(gw, mode, loopback=True)
+            try:
+                replies: list[Any] = []
+                worker = threading.Thread(
+                    target=lambda: replies.append(wire.invoke(mine)), daemon=True
+                )
+                worker.start()
+                assert entered.wait(10)
+                assert len(gw.manager.get_pending_requests()) == 1  # gateway-wide
+                theirs = json.dumps(wire.call("gateway.list_pending", other))
+                assert "peer::" not in theirs and '"server_name": "peer"' not in theirs
+                assert '"total_pending": 0' in theirs or 'total_pending\\": 0' in theirs
+                if mode == "resource-server":
+                    own = json.dumps(wire.call("gateway.list_pending", mine))
+                    assert "peer" in own, own
+                release.set()
+                worker.join(10)
+                assert not worker.is_alive()
+                wire_ok(replies[0])
+            finally:
+                release.set()
+                wire.close()

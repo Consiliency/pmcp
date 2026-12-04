@@ -6861,8 +6861,15 @@ class ClientManager:
             return configs
         return [config for config in configs if config.name != name]
 
-    def _modern_pending(self, server: str | None) -> list[PendingRequest]:
+    def _modern_pending(
+        self, server: str | None, *, caller: bool = False
+    ) -> list[PendingRequest]:
+        """The modern peer's in-flight requests; with ``caller``, only the
+        calling principal's own (none for an unauthenticated caller)."""
         pending: list[PendingRequest] = []
+        principal = current_principal()
+        if caller and isinstance(principal, Unauthenticated):
+            return pending
         for adapter in (self._modern, self._modern_building):
             if adapter is None or (server and server != adapter.config.server_name):
                 continue
@@ -6878,7 +6885,7 @@ class ClientManager:
                     method=entry.method,
                 )
                 for entry in adapter.pending_entries()
-                if entry.task is not None
+                if entry.task is not None and (not caller or entry.owner == principal)
             )
         return pending
 
@@ -6968,7 +6975,15 @@ class ClientManager:
         :class:`ModernConfigRefused` is raised (cancellation re-raises), so
         the caller marks the delivery for a retry. The entry the effective
         definition names stays off the legacy route either way.
+
+        An unauthenticated caller (a ``gateway.refresh`` on an HTTP gateway
+        that refuses it the modern route) never triggers a build: the change
+        is refused before anything is touched, so the delivery stays pending
+        for an authorized trigger and the peer is never contacted -- nor the
+        operator's credential sent -- on its behalf.
         """
+        if current is not None and isinstance(current_principal(), Unauthenticated):
+            raise ModernConfigRefused()
         self._modern_entry = current.server_name if current is not None else None
         self._modern_routes = (
             current.route_allowlist if current is not None else frozenset()
@@ -7903,14 +7918,21 @@ class ClientManager:
 
         return True
 
-    def get_pending_requests(self, server: str | None = None) -> list[PendingRequest]:
-        """Get all pending requests, optionally filtered by server."""
+    def get_pending_requests(
+        self, server: str | None = None, *, caller: bool = False
+    ) -> list[PendingRequest]:
+        """Get all pending requests, optionally filtered by server.
+
+        With ``caller`` (``gateway.list_pending``), the modern peer's entries
+        are only the calling principal's own: one caller never sees another's
+        in-flight modern requests. Gateway-wide callers (refresh, shutdown)
+        see them all."""
         result: list[PendingRequest] = []
         for name, managed in sorted(self._clients.items()):
             if server and name != server:
                 continue
             result.extend(list(managed.pending_requests.values()))
-        result.extend(self._modern_pending(server))
+        result.extend(self._modern_pending(server, caller=caller))
         return sorted(
             result, key=lambda pending: (pending.server_name, pending.request_id)
         )

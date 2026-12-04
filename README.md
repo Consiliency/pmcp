@@ -1883,9 +1883,13 @@ The adapter serves a gateway running over stdio (one local owner) and a
 gateway serving HTTP. Over HTTP the peer's catalog is kept per caller: a
 caller verified by a resource-server token has its own partition; a
 shared-secret request, and an unauthenticated request to a gateway bound to
-a loopback host, each get a partition of their own that is never kept or
-reused. An unauthenticated request to a gateway bound to any other host is
-refused `unqualified_route` before anything reaches the peer.
+a literal loopback address (`127.0.0.0/8` or `::1` -- not a name such as
+`localhost`, and not a wildcard such as `0.0.0.0`), each get a partition of
+their own that is never kept or reused. Any other request is unauthenticated
+for the peer and never reaches it: `gateway.invoke` and `prompts/get` answer
+`unqualified_route`, `resources/read` answers as for an unknown resource, and
+its `gateway.refresh` does not apply a pending modern-peer definition.
+`gateway.list_pending` shows each caller only its own modern-peer requests.
 
 To select the peer, add a `modern` block to one `type: "http"` (or
 `"streamable-http"`) entry in your own config: a user-scope `.mcp.json` or
