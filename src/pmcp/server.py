@@ -317,8 +317,16 @@ INTERNAL_ERROR_MESSAGE = "Internal error"
 
 class _ModernWireError(MCPError):
     """A modern-peer refusal or peer error answered as a JSON-RPC error by
-    gateway.invoke (v14 MODERN M1b). Built only from fixed text, a fixed
+    the modern gateway routes. Built only from fixed text, a fixed
     reason or the peer's integer code."""
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(code, message, data)
+        # A PMCP-owned, value-free audit field. The audit never inspects the
+        # SDK error envelope or retains its message/data.
+        self.audit_denied = code == ADAPTER_ERROR_CODE and data == {
+            "reason": "access_denied"
+        }
 
 
 async def _modern_wire(work: Awaitable[Any]) -> Any:
@@ -1067,6 +1075,36 @@ class GatewayServer:
             return False
         return True
 
+    async def _audited_modern_wire(self, method: str, work: Awaitable[Any]) -> Any:
+        """Record resource/prompt modern failures before exposing their wire error.
+
+        Use the existing invocation audit format, retaining only the operation
+        digest, error class and terminal status. No URI, prompt name, arguments
+        or peer error data enter the audit. Legacy errors pass through unchanged.
+        """
+        try:
+            return await _modern_wire(work)
+        except _ModernWireError as error:
+            error_type = (
+                "AdapterRefused"
+                if error.code == ADAPTER_ERROR_CODE
+                else "ModernInternalError"
+                if error.code == INTERNAL_ERROR
+                else "ModernPeerError"
+            )
+            if self._record_modern_failure(
+                method,
+                None,
+                error_type,
+                "denied" if error.audit_denied else "failure",
+            ):
+                raise
+        # As for gateway.invoke, a failed audit write withholds the original
+        # outcome. Raise outside the handler to retain no exception context.
+        raise _ModernWireError(
+            ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+        )
+
     async def _handle_list_resources(
         self,
         ctx: ServerRequestContext[Any, Any],
@@ -1350,7 +1388,11 @@ class GatewayServer:
                     )
             return converted
 
-        return ReadResourceResult(contents=await read_resource(params.uri))
+        return ReadResourceResult(
+            contents=await self._audited_modern_wire(
+                "resources/read", read_resource(params.uri)
+            )
+        )
 
     async def _handle_list_prompts(
         self,
@@ -1470,7 +1512,9 @@ class GatewayServer:
                 ],
             )
 
-        return await get_prompt(params.name, params.arguments)
+        return await self._audited_modern_wire(
+            "prompts/get", get_prompt(params.name, params.arguments)
+        )
 
     async def initialize(self) -> None:
         """Initialize connections to downstream servers and generate capability summary."""
