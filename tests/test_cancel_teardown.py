@@ -2325,6 +2325,12 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "records the cancelled handoff, kills only a process nothing tore "
         "down (synchronously), closes its pipes, then re-raises",
     ),
+    ("client/probe.py", "probe_modern_server", "reraises"): (
+        1,
+        "M3: synchronously retires the adapter through entry cancel scopes, "
+        "retains its child owner through bounded transport cleanup, then "
+        "re-raises without awaiting or force-cancelling that cleanup",
+    ),
     # (`GatewayTools._run_update_probe_command` has no cancellation handler
     # since Consiliency/pmcp#388 round 8: a `finally` SIGKILLs the probe
     # synchronously on every exit, a cancellation included.)

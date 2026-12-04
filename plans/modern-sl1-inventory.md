@@ -1,6 +1,6 @@
 # MODERN SL-1 parameter closeout inventory
 
-Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` require collected IDs **and passing, non-skipped JUnit** on both releases. Production and complexity cases are collection-only. This table does not claim the designated-host or SL-2 gates passed.
+Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` require collected IDs **and passing, non-skipped JUnit** on both releases. Production and complexity cases are now done, citing the designated-host run on the #554 merge commit, both SDK legs. The SL-2 gate remains open. Seven M3 controls now have passing JUnit on both SDKs in #555; see [the probe packet](modern-m3-probe.md) for the nine remaining IDs and owner qualification.
 
 | SDK | Complete development packet |
 |---|---|
@@ -9,7 +9,25 @@ Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` re
 
 The three skips are existing Python 3.11-only lifetime/teardown cases in the prepared Python 3.10 environments. No active SL-1 row is skipped. The 44 deselections are 42 designated-host slow cases and two scaling checks excluded from the development packet.
 
-Status totals: **239 done, 11 mapped, 23 slow-pending, two host-pending, 16 SL2-pending, one struck** (290 planned rows plus two mandatory complexity oracles). See [closeout commands and scope](modern-sl1-closeout.md).
+Status totals: **271 done, 11 mapped, nine SL2-pending, one struck** (290 planned rows plus two mandatory complexity oracles). See [closeout commands and scope](modern-sl1-closeout.md).
+
+## Designated-host closeout
+
+The designated-host run on the #554 merge commit, both SDK legs, completed on
+2026-12-04 against `cddcc33eb875af4c5799434064db193fc874db6d`:
+
+| Packet | SDK 2.2.0 | SDK 2.3.0 |
+|---|---|---|
+| Normal (including both complexity oracles) | 575 passed, 0 failed/errors/skipped | 575 passed, 0 failed/errors/skipped |
+| Production limits and ingress connection close | 24 passed, 0 failed/errors/skipped | 24 passed, 0 failed/errors/skipped |
+| Skills-heavy limits | 18 passed, 0 failed/errors/skipped | 18 passed, 0 failed/errors/skipped |
+
+JUnit count assertions and `modern_closeout.py --require-slow` passed on both
+legs. The two generated inventories were identical: 292 rows — 264 done,
+11 mapped, 16 SL2-pending and one struck. The current table additionally marks
+the seven #555 M3 controls done; those are separate from this SL-1 run. The run completed without interruption, timeout or OOM. Private
+receipts retain the execution details; this metadata summary closes SL-1,
+EC-MODERN-1 and EC-MODERN-2, not endpoint qualification or SL-2.
 
 | Family | ID | Status | Mapping / scope |
 |---|---|---|---|
@@ -273,38 +291,38 @@ Status totals: **239 done, 11 mapped, 23 slow-pending, two host-pending, 16 SL2-
 | `test_peer_controls` | `legacy_20250326` | SL2-pending | M3 / SL-2 |
 | `test_peer_controls` | `legacy_20241105` | SL2-pending | M3 / SL-2 |
 | `test_peer_controls` | `provenance` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `denial` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `probe_redaction` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `probe_installed_identity` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `probe_redirect` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `probe_cookie` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `probe_session_delete` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `probe_fresh_call` | SL2-pending | M3 / SL-2 |
-| `test_production_limits` | `json_bytes` | slow-pending |  |
-| `test_production_limits` | `event_bytes` | slow-pending |  |
-| `test_production_limits` | `response_bytes` | slow-pending |  |
-| `test_production_limits` | `json_depth` | slow-pending |  |
-| `test_production_limits` | `json_nodes` | slow-pending |  |
-| `test_production_limits` | `inflight` | slow-pending |  |
-| `test_production_limits` | `schema_bytes` | slow-pending |  |
-| `test_production_limits` | `schema_depth` | slow-pending |  |
-| `test_production_limits` | `schema_nodes` | slow-pending |  |
-| `test_production_limits` | `ref_edges` | slow-pending |  |
-| `test_production_limits` | `catalog_entries` | slow-pending |  |
-| `test_production_limits` | `catalog_pages` | slow-pending |  |
-| `test_production_limits` | `catalog_bytes` | slow-pending |  |
-| `test_production_limits` | `incoming_fields` | slow-pending |  |
-| `test_production_limits` | `incoming_name_bytes` | slow-pending |  |
-| `test_production_limits` | `incoming_value_bytes` | slow-pending |  |
-| `test_production_limits` | `incoming_total` | slow-pending |  |
-| `test_production_limits` | `outgoing_fields` | slow-pending |  |
-| `test_production_limits` | `outgoing_name_bytes` | slow-pending |  |
-| `test_production_limits` | `outgoing_value_bytes` | slow-pending |  |
-| `test_production_limits` | `outgoing_total` | slow-pending |  |
-| `test_production_limits` | `descriptor_count` | slow-pending |  |
-| `test_production_limits` | `descriptor_bytes` | slow-pending |  |
-| `test_limits` | `json_scan_linear` | host-pending | designated-host complexity oracle |
-| `test_limits` | `sse_long_line` | host-pending | designated-host complexity oracle |
+| `test_peer_controls` | `denial` | done | #555 M3 probe packet, both SDK legs |
+| `test_peer_controls` | `probe_redaction` | done | #555 M3 probe packet, both SDK legs |
+| `test_peer_controls` | `probe_installed_identity` | done | #555 M3 probe packet, both SDK legs |
+| `test_peer_controls` | `probe_redirect` | done | #555 M3 probe packet, both SDK legs |
+| `test_peer_controls` | `probe_cookie` | done | #555 M3 probe packet, both SDK legs |
+| `test_peer_controls` | `probe_session_delete` | done | #555 M3 probe packet, both SDK legs |
+| `test_peer_controls` | `probe_fresh_call` | done | #555 M3 probe packet, both SDK legs |
+| `test_production_limits` | `json_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `event_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `response_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `json_depth` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `json_nodes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `inflight` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `schema_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `schema_depth` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `schema_nodes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `ref_edges` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `catalog_entries` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `catalog_pages` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `catalog_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `incoming_fields` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `incoming_name_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `incoming_value_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `incoming_total` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `outgoing_fields` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `outgoing_name_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `outgoing_value_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `outgoing_total` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `descriptor_count` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_production_limits` | `descriptor_bytes` | done | designated-host run on the #554 merge commit, both SDK legs |
+| `test_limits` | `json_scan_linear` | done | designated-host run on the #554 merge commit, both SDK legs; complexity oracle |
+| `test_limits` | `sse_long_line` | done | designated-host run on the #554 merge commit, both SDK legs; complexity oracle |
 
 ## Additional closeout proofs
 
@@ -314,26 +332,26 @@ Status totals: **239 done, 11 mapped, 23 slow-pending, two host-pending, 16 SL2-
 
 The twelve `test_config_build_cancellation` combinations (held close / mid-stream, refresh / startup, release / timeout / force) pass on both SDKs. Cancelled callers return promptly, retired custody remains until close completes or its finite budget expires, explicit shutdown can force the drain, and refresh retries afterward.
 
-The following additional slow cases are collected on both SDKs, **not executed**:
+The following additional slow cases also executed and passed in the designated-host run on the #554 merge commit, both SDK legs:
 
 | Node ID | Status |
 |---|---|
-| `tests/test_mcp_modern_adapter.py::test_production_ingress_connection_close` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_files_per_skill[512-None]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_files_per_skill[513-budget_exceeded]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_total_bytes_per_skill[0-None]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_total_bytes_per_skill[1-budget_exceeded]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_file_bytes[0-None]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_file_bytes[1-budget_exceeded]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_yaml_depth[64-True]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_yaml_depth[65-False]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_candidates[128-None]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_candidates[129-budget_exceeded]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_entry_json_bound[0-1]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_entry_json_bound[1-0]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_page_bound[0-5]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_page_bound[1-budget_exceeded]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_secret_forms[4096-None]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_secret_forms[4097-budget_exceeded]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_secret_pattern_bytes[0-None]` | slow-pending |
-| `tests/test_mcp_skills_package.py::test_production_secret_pattern_bytes[1-budget_exceeded]` | slow-pending |
+| `tests/test_mcp_modern_adapter.py::test_production_ingress_connection_close` | done |
+| `tests/test_mcp_skills_package.py::test_production_files_per_skill[512-None]` | done |
+| `tests/test_mcp_skills_package.py::test_production_files_per_skill[513-budget_exceeded]` | done |
+| `tests/test_mcp_skills_package.py::test_production_total_bytes_per_skill[0-None]` | done |
+| `tests/test_mcp_skills_package.py::test_production_total_bytes_per_skill[1-budget_exceeded]` | done |
+| `tests/test_mcp_skills_package.py::test_production_file_bytes[0-None]` | done |
+| `tests/test_mcp_skills_package.py::test_production_file_bytes[1-budget_exceeded]` | done |
+| `tests/test_mcp_skills_package.py::test_production_yaml_depth[64-True]` | done |
+| `tests/test_mcp_skills_package.py::test_production_yaml_depth[65-False]` | done |
+| `tests/test_mcp_skills_package.py::test_production_candidates[128-None]` | done |
+| `tests/test_mcp_skills_package.py::test_production_candidates[129-budget_exceeded]` | done |
+| `tests/test_mcp_skills_package.py::test_production_entry_json_bound[0-1]` | done |
+| `tests/test_mcp_skills_package.py::test_production_entry_json_bound[1-0]` | done |
+| `tests/test_mcp_skills_package.py::test_production_page_bound[0-5]` | done |
+| `tests/test_mcp_skills_package.py::test_production_page_bound[1-budget_exceeded]` | done |
+| `tests/test_mcp_skills_package.py::test_production_secret_forms[4096-None]` | done |
+| `tests/test_mcp_skills_package.py::test_production_secret_forms[4097-budget_exceeded]` | done |
+| `tests/test_mcp_skills_package.py::test_production_secret_pattern_bytes[0-None]` | done |
+| `tests/test_mcp_skills_package.py::test_production_secret_pattern_bytes[1-budget_exceeded]` | done |

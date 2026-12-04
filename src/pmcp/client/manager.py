@@ -7039,9 +7039,9 @@ class ClientManager:
             credential = credential_value(
                 reference, root=self._project_root, startup_files=False
             )
-            if not credential:
-                # A named credential that resolves to nothing is never
-                # replaced by unauthenticated requests.
+            if not credential or _secret_refs.is_reference_shaped(credential):
+                # This binding accepts literal credentials only. Never send a
+                # secret reference as a bearer or fall back to unauthenticated.
                 raise ModernConfigRefused()
             register_secret_value(credential)
         return ModernAdapter(

@@ -30,7 +30,7 @@ async def probe_eligible_target(
     project_root: Path | None,
 ) -> ProbeReport:
     """Resolve only the approved target, then probe a disposable effective copy."""
-    from pmcp.client.probe import ProbeReport, probe_server
+    from pmcp.client.probe import ProbeReport, probe_modern_server, probe_server
     from pmcp.manifest.loader import (
         is_usable_credential_value,
         load_manifest,
@@ -39,11 +39,45 @@ async def probe_eligible_target(
     from pmcp.secret_refs import (
         CredentialUnavailableError,
         apply_overlay,
+        is_reference_shaped,
         resolve_spawn_env,
     )
     from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
     deadline = asyncio.get_running_loop().time() + timeout
+    if config.modern_definition is not None:
+        from pmcp.client.manager import _GATEWAY_INBOUND_CREDENTIALS
+
+        if config.source not in ("user", "custom") or config.modern_refusal is not None:
+            return ProbeReport(config.name, "streamable-http", reason="unavailable")
+        from pmcp.env_store import credential_value
+        from pmcp.secret_registry import register_secret_value
+
+        definition = config.modern_definition
+        credential = None
+        if definition.credential_ref is not None:
+            # Match the serving adapter: never borrow inbound gateway auth or
+            # project/startup credentials for an operator-selected peer.
+            if definition.credential_ref in _GATEWAY_INBOUND_CREDENTIALS:
+                return ProbeReport(
+                    config.name, "streamable-http", reason="credential_unavailable"
+                )
+            try:
+                credential = credential_value(
+                    definition.credential_ref, root=project_root, startup_files=False
+                )
+            except CredentialUnavailableError:
+                credential = None
+            if not credential or is_reference_shaped(credential):
+                return ProbeReport(
+                    config.name, "streamable-http", reason="credential_unavailable"
+                )
+            register_secret_value(credential)
+        return await probe_modern_server(
+            definition,
+            credential=credential,
+            timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+        )
     if isinstance(config.config, LocalMcpServerConfig):
         try:
             overlay = await resolve_spawn_env(config, timeout=timeout)
