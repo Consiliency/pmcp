@@ -7018,7 +7018,7 @@ async def _m1d_lifecycle(
 
         async def endless(seen: Seen) -> AsyncIterator[bytes]:
             yield sse_head()
-            for _ in range(30):
+            for _ in range(100):
                 yield b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}\n\n'
                 await asyncio.sleep(0.01)
             yield (
@@ -7039,7 +7039,7 @@ async def _m1d_lifecycle(
         started = asyncio.get_running_loop().time()
         await not_applied(gw)
         elapsed = asyncio.get_running_loop().time() - started
-        assert 0.04 <= elapsed < 0.25
+        assert 0.04 <= elapsed < 0.7
         assert len(peer.calls("server/discover")) == 1
         assert peer.calls("tools/list") == []
         del peer.override["server/discover"]
@@ -7052,13 +7052,13 @@ async def _m1d_lifecycle(
         real = adapter_module.httpx2.AsyncClient
 
         class ObservedClient(real):
-            async def __aenter__(self) -> Any:
-                events.append(("enter", id(self), asyncio.current_task()))
-                return await super().__aenter__()
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                events.append(("create", id(self), asyncio.current_task()))
+                super().__init__(*args, **kwargs)
 
-            async def __aexit__(self, *args: Any) -> None:
-                events.append(("exit", id(self), asyncio.current_task()))
-                await super().__aexit__(*args)
+            async def aclose(self) -> None:
+                events.append(("close", id(self), asyncio.current_task()))
+                await super().aclose()
 
         monkeypatch.setattr(adapter_module.httpx2, "AsyncClient", ObservedClient)
         release, ids = await _two_concurrent(gw, peer)
@@ -7073,9 +7073,9 @@ async def _m1d_lifecycle(
         assert len(clients) == 2
         for client in clients:
             owned = [(kind, task) for kind, ident, task in events if ident == client]
-            assert [kind for kind, _ in owned] == ["enter", "exit"]
+            assert [kind for kind, _ in owned] == ["create", "close"]
             assert owned[0][1] is owned[1][1]
-        assert len({task for kind, _, task in events if kind == "enter"}) == 2
+        assert len({task for kind, _, task in events if kind == "create"}) == 2
     elif case in ("disconnect_a", "no_resume"):
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -7942,3 +7942,129 @@ async def test_r1_listing_expansion(
         assert (await gw.refresh()).ok
         assert "[REDACTED]" in repr(gw.manager._modern_partitions)
         assert secret not in repr(gw.manager._modern_partitions)
+
+
+async def test_excluded_identity_is_keyed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from pmcp.secret_registry import register_secret_value
+
+    secret = "12345678"
+    register_secret_value(secret)
+    async with Peer() as peer:
+        bad = f"bad-{secret}"
+        peer.tools = [ECHO, {"name": bad, "inputSchema": {"$schema": "unsupported"}}]
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        excluded = next(iter(gw.manager._modern_partitions.values())).excluded
+        assert hashlib.sha256(f"peer::{bad}".encode()).hexdigest() not in excluded
+        key = gw.manager._modern_exclusion_key.key
+        assert len(key) == 32
+        surfaces = repr((gw.manager, vars(gw.manager), gw.manager._modern_partitions))
+        assert secret not in surfaces
+        assert repr(key) not in surfaces and key.hex() not in surfaces
+        assert refusal(await gw.invoke(bad)) == "schema_unsupported"
+
+
+async def test_partition_build_retains_cancelled_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.client import modern_adapter as adapter_module
+
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        gw.manager._modern_partitions.clear()
+        entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        aborted = []
+        real = adapter_module.httpx2.AsyncHTTPTransport.aclose
+
+        async def held_close(transport: Any) -> None:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                aborted.append(True)
+                raise
+            await real(transport)
+            finished.set()
+
+        monkeypatch.setattr(
+            adapter_module.httpx2.AsyncHTTPTransport, "aclose", held_close
+        )
+        caller = asyncio.create_task(gw.manager.ensure_modern_partition("tools/call"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            assert gw.manager.get_pending_requests()
+            caller.cancel()
+            done, _ = await asyncio.wait({caller}, timeout=0.1)
+            assert caller in done and caller.cancelled()
+            await asyncio.sleep(0.05)
+            assert gw.manager.get_pending_requests(), (
+                "build lost transport-close custody"
+            )
+            assert not aborted and not finished.is_set()
+        finally:
+            release.set()
+            await asyncio.gather(caller, return_exceptions=True)
+
+            async def drained() -> None:
+                while gw.manager.get_pending_requests():
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(drained(), 2)
+        assert finished.is_set()
+        assert gw.manager._modern_partitions == {}
+        assert await gw.manager.ensure_modern_partition("tools/call")
+
+
+@pytest.mark.parametrize("disable", [False, True], ids=["once", "disabled"])
+async def test_client_cleanup_once(
+    disable: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.client import modern_adapter as adapter_module
+
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        adapter = gw.manager._modern
+        assert adapter is not None
+        real_close = adapter_module.httpx2.AsyncHTTPTransport.aclose
+        real_exit = adapter_module.httpx2.AsyncHTTPTransport.__aexit__
+        calls = []
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def close(transport: Any) -> None:
+            calls.append("close")
+            await real_close(transport)
+
+        async def exit_transport(transport: Any, *args: Any) -> None:
+            calls.append("exit")
+            await real_exit(transport, *args)
+
+        monkeypatch.setattr(adapter_module.httpx2.AsyncHTTPTransport, "aclose", close)
+        monkeypatch.setattr(
+            adapter_module.httpx2.AsyncHTTPTransport, "__aexit__", exit_transport
+        )
+        if disable:
+
+            async def delayed(seen: Seen) -> AsyncIterator[bytes]:
+                yield sse_head()
+                entered.set()
+                await release.wait()
+                yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
+
+            peer.override["tools/call"] = delayed
+            caller = asyncio.create_task(gw.manager.call_tool("peer::echo", {}))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                adapter.disable_now()
+                await asyncio.gather(caller, return_exceptions=True)
+                assert calls == [], "disabled operation started another cleanup phase"
+            finally:
+                release.set()
+                await asyncio.gather(caller, return_exceptions=True)
+        else:
+            assert (await gw.invoke()).ok
+            assert calls == ["close"], "transport closed more than once"

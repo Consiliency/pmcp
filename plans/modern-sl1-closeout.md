@@ -50,9 +50,14 @@ handler remains synchronous; the teardown guard's no-await rule is unchanged.
 Review regressions reproduced secret retention in excluded identities,
 uncharged listing redaction growth, cancellation interrupting transport close,
 and unbounded cleanup. These now exercise the transport's actual close hook.
-The control-deadline stream ends with a valid delayed result: raising the
+The control-deadline stream ends with a valid result after roughly one second,
+with refresh overhead allowed inside a shorter elapsed-time bound. Raising the
 configured deadline from 0.06 to 60 seconds makes its refusal assertion fail.
 Silent inactivity and unrelated progress have distinct stream bodies.
+Partition builds retain cleanup in a child owner too; cancelling the caller
+signals its scope. Excluded identities use a random per-manager HMAC key
+that never appears in representations. The client closes once, and forced
+disable starts no later shielded cleanup phase.
 The closeout checker rejects absent, skipped or failed complexity-oracle
 evidence, and the designated-host commands enforce a memory cap.
 
@@ -197,7 +202,7 @@ lane_files=(
   tests/test_mcp_principal.py
 )
 "$python" scripts/pytest_temp.py -- "${lane_files[@]}" \
-  -k 'not json_scan_linear and not sse_long_line' -q \
+  -k 'not json_scan_linear and not sse_long_line' --timeout=45 -q \
   --junitxml="$test_evidence_dir/$sdk-closeout.xml"
 ```
 

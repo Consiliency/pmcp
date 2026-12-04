@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack, ExitStack, contextmanager
 import functools
-from hashlib import sha256
+import hmac
 import itertools
 import json
 import logging
@@ -722,6 +722,18 @@ def _partition_key_bytes(principal: Any, generation: tuple[str, str, str]) -> in
     return len(repr(principal).encode("utf-8")) + len(
         "\x00".join(generation).encode("utf-8")
     )
+
+
+@dataclass(frozen=True)
+class _ModernExclusionKey:
+    """Ephemeral per-manager key; neither the key nor raw exclusions enter repr."""
+
+    key: bytes = field(default_factory=lambda: os.urandom(32), repr=False)
+
+    def digest(self, tool_id: str) -> str:
+        return hmac.digest(
+            self.key, tool_id.encode("utf-8", errors="surrogatepass"), "sha256"
+        ).hex()
 
 
 @dataclass
@@ -1882,6 +1894,7 @@ class ClientManager:
         self._modern_limits: AdapterLimits = MODERN_DEFAULT_LIMITS
         # Per-caller partitions of the modern catalog, least recently used
         # first, and the gateway's policy generation (v14 MODERN M1c-1b).
+        self._modern_exclusion_key = _ModernExclusionKey()
         self._modern_partitions: OrderedDict[Principal, _ModernPartition] = (
             OrderedDict()
         )
@@ -6589,8 +6602,7 @@ class ClientManager:
         partition = self._modern_view()
         if (
             partition is not None
-            and sha256(tool_id.encode("utf-8", errors="surrogatepass")).hexdigest()
-            in partition.excluded
+            and self._modern_exclusion_key.digest(tool_id) in partition.excluded
         ):
             return "schema_unsupported"
         return None
@@ -6630,7 +6642,7 @@ class ClientManager:
         # Keep exact exclusion lookup without retaining rejected peer names.
         # Catalog admission already charged their raw UTF-8 bytes.
         excluded = frozenset(
-            sha256(make_tool_id(name, tool).encode()).hexdigest()
+            self._modern_exclusion_key.digest(make_tool_id(name, tool))
             for tool in catalog.excluded
         )
         size_bytes += sum(max(0, 64 - len(tool.encode())) for tool in catalog.excluded)
@@ -6766,8 +6778,17 @@ class ClientManager:
                     if method is not None and not self.modern_fetch_allowed(method):
                         return False
                     generation = self._modern_generation(adapter)
+                    operation = asyncio.create_task(adapter.build())
                     try:
-                        catalog = await adapter.build()
+                        await asyncio.wait({operation})
+                        catalog = operation.result()
+                    except asyncio.CancelledError:
+                        if operation.done():
+                            _retrieve_outcome(operation)
+                        else:
+                            adapter.cancel_operation(operation)
+                            operation.add_done_callback(_retrieve_outcome)
+                        raise
                     except AdapterRefused:
                         return False
                     if self._modern is not adapter:

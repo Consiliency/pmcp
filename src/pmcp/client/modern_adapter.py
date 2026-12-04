@@ -1150,7 +1150,6 @@ class ModernAdapter:
                 limits=httpx2.Limits(max_connections=1, max_keepalive_connections=0),
             )
             try:
-                await client.__aenter__()
                 request = client.build_request(
                     "POST",
                     self.config.endpoint,
@@ -1163,19 +1162,21 @@ class ModernAdapter:
                 try:
                     return await self._read_response(response, request_id)
                 finally:
+                    if not self._disabled:
+                        with anyio.move_on_after(
+                            _CLEANUP_SECONDS, shield=True
+                        ) as cleanup:
+                            await response.aclose()
+                        if cleanup.cancelled_caught:
+                            raise AdapterRefused("request_timeout")
+            finally:
+                # The creating task closes the client once. Forced disable
+                # must not enter another shield after consuming Task.cancel.
+                if not self._disabled:
                     with anyio.move_on_after(_CLEANUP_SECONDS, shield=True) as cleanup:
-                        await response.aclose()
+                        await client.aclose()
                     if cleanup.cancelled_caught:
                         raise AdapterRefused("request_timeout")
-            finally:
-                # Exit exactly once, in the entering task, with finite custody.
-                with anyio.move_on_after(_CLEANUP_SECONDS, shield=True) as cleanup:
-                    try:
-                        await client.aclose()
-                    finally:
-                        await client.__aexit__(None, None, None)
-                if cleanup.cancelled_caught:
-                    raise AdapterRefused("request_timeout")
         except (AdapterRefused, ModernPeerError):
             raise
         except _NotLoopback:
