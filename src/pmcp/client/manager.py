@@ -6751,6 +6751,22 @@ class ClientManager:
             and self._modern_server_allowed(adapter.config.server_name)
         )
 
+    async def _build_modern_catalog(self, adapter: ModernAdapter) -> ModernCatalog:
+        """Keep every build's transport in a child owner, including config delivery."""
+        operation = asyncio.create_task(adapter.build())
+        try:
+            await asyncio.wait({operation})
+            return operation.result()
+        except asyncio.CancelledError:
+            if operation.done():
+                _retrieve_outcome(operation)
+            else:
+                adapter.cancel_operation(operation)
+                operation.add_done_callback(_retrieve_outcome)
+            # Config delivery may now retire the candidate synchronously.
+            # The cancelled caller never awaits the child's cleanup.
+            raise
+
     async def ensure_modern_partition(self, method: str | None = None) -> bool:
         """Make sure the calling principal has a usable partition: fetched on
         its first access, refetched when stale. ``method`` (when given) must
@@ -6778,17 +6794,8 @@ class ClientManager:
                     if method is not None and not self.modern_fetch_allowed(method):
                         return False
                     generation = self._modern_generation(adapter)
-                    operation = asyncio.create_task(adapter.build())
                     try:
-                        await asyncio.wait({operation})
-                        catalog = operation.result()
-                    except asyncio.CancelledError:
-                        if operation.done():
-                            _retrieve_outcome(operation)
-                        else:
-                            adapter.cancel_operation(operation)
-                            operation.add_done_callback(_retrieve_outcome)
-                        raise
+                        catalog = await self._build_modern_catalog(adapter)
                     except AdapterRefused:
                         return False
                     if self._modern is not adapter:
@@ -7057,7 +7064,7 @@ class ClientManager:
                 if self._modern_binding_qualified():
                     # Validated at apply on every qualified binding; kept as
                     # the owner's partition only over stdio.
-                    catalog = await candidate.build()
+                    catalog = await self._build_modern_catalog(candidate)
                     # Admit the representation that would be stored,
                     # including its key and any expansion from redaction.
                     partition = self._make_partition(

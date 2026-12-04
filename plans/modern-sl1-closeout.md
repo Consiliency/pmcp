@@ -54,8 +54,11 @@ The control-deadline stream ends with a valid result after roughly one second,
 with refresh overhead allowed inside a shorter elapsed-time bound. Raising the
 configured deadline from 0.06 to 60 seconds makes its refusal assertion fail.
 Silent inactivity and unrelated progress have distinct stream bodies.
-Partition builds retain cleanup in a child owner too; cancelling the caller
-signals its scope. Excluded identities use a random per-manager HMAC key
+All catalog builds use one child-owner helper: partition fetch, refresh and
+startup seed. Cancelling the caller signals its scope before config delivery
+retires the candidate. Held-close and mid-stream cancellation proofs cover
+both refresh and startup, including a successful retry. Startup tests call
+the seed directly, without starting a gateway manifest refresher. Excluded identities use a random per-manager HMAC key
 that never appears in representations. The client closes once, and forced
 disable starts no later shielded cleanup phase.
 The closeout checker rejects absent, skipped or failed complexity-oracle

@@ -8068,3 +8068,113 @@ async def test_client_cleanup_once(
         else:
             assert (await gw.invoke()).ok
             assert calls == ["close"], "transport closed more than once"
+
+
+@pytest.mark.parametrize("trigger", ["refresh", "startup"])
+@pytest.mark.parametrize("stage", ["held_close", "mid_stream"])
+async def test_config_build_cancellation(
+    trigger: str, stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.client import modern_adapter as adapter_module
+
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.opt_in(peer.url)
+        entered, release = asyncio.Event(), asyncio.Event()
+        aborted: list[bool] = []
+        retirement: list[tuple[int, bool, bool]] = []
+        candidates = []
+        real_close = adapter_module.httpx2.AsyncHTTPTransport.aclose
+        real_disable = adapter_module.ModernAdapter.disable_now
+
+        async def held_close(transport: Any) -> None:
+            if stage == "held_close":
+                entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                aborted.append(True)
+                raise
+            await real_close(transport)
+
+        def observe_retirement(adapter: Any) -> Any:
+            if not adapter.disabled:
+                candidates.append(adapter)
+                retirement.append(
+                    (
+                        adapter.pending_count(),
+                        bool(aborted),
+                        any(
+                            entry.task is caller for entry in adapter.pending_entries()
+                        ),
+                    )
+                )
+            return real_disable(adapter)
+
+        monkeypatch.setattr(
+            adapter_module.httpx2.AsyncHTTPTransport, "aclose", held_close
+        )
+        monkeypatch.setattr(
+            adapter_module.ModernAdapter, "disable_now", observe_retirement
+        )
+        if stage == "mid_stream":
+
+            async def stream(seen: Seen) -> AsyncIterator[bytes]:
+                yield sse_head()
+                entered.set()
+                await release.wait()
+                yield (
+                    b"data: "
+                    + rpc(
+                        seen.body,
+                        {
+                            "resultType": "complete",
+                            "supportedVersions": [REVISION],
+                            "capabilities": {"tools": {}},
+                        },
+                    )
+                    + b"\n\n"
+                )
+
+            peer.override["server/discover"] = stream
+        if trigger == "refresh":
+            caller = asyncio.create_task(gw.refresh())
+        else:
+            configs = filter_self_references(
+                load_configs(project_root=gw.project, custom_config_path=gw.operator)
+            )
+            caller = asyncio.create_task(gw.tools.seed_modern_config(configs))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert gw.manager.get_pending_requests()
+            caller.cancel()
+            done, _ = await asyncio.wait({caller}, timeout=0.1)
+            assert caller in done and caller.cancelled(), (
+                "cancelled config caller waited on cleanup"
+            )
+            # Cancellation reaches retirement before it can pierce the close
+            # shield. Retirement then deliberately force-cancels that owner.
+            assert retirement == [(1, False, False)]
+        finally:
+            release.set()
+            await asyncio.gather(caller, return_exceptions=True)
+
+            async def drained() -> None:
+                while gw.manager.get_pending_requests() or any(
+                    a.pending_count() for a in candidates
+                ):
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(drained(), 2)
+        assert candidates and all(
+            a.disabled and not a.pending_count() for a in candidates
+        )
+        assert gw.manager.modern_server_name() is None
+        assert gw.manager._modern_partitions == {}
+        assert gw.tools._modern_dirty
+        monkeypatch.setattr(
+            adapter_module.httpx2.AsyncHTTPTransport, "aclose", real_close
+        )
+        peer.override.pop("server/discover", None)
+        assert (await gw.refresh()).ok
+        assert (await gw.invoke()).ok

@@ -2252,7 +2252,7 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "re-raise",
     ),
     ("client/manager.py", "ClientManager._send_request", "reraises"): (1, "re-raise"),
-    ("client/manager.py", "ClientManager.ensure_modern_partition", "reraises"): (
+    ("client/manager.py", "ClientManager._build_modern_catalog", "reraises"): (
         1,
         "caller cancellation signals the owned build scope synchronously and "
         "re-raises without awaiting cleanup; the adapter retains its pending "

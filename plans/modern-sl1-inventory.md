@@ -4,8 +4,8 @@ Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` re
 
 | SDK | Complete development packet |
 |---|---|
-| 2.2.0 | 4289 passed, 3 skipped, 44 deselected in 578.13s (0:09:38) |
-| 2.3.0 | 4289 passed, 3 skipped, 44 deselected in 613.74s (0:10:13) |
+| 2.2.0 | 4293 passed, 3 skipped, 44 deselected in 617.81s (0:10:17) |
+| 2.3.0 | 4293 passed, 3 skipped, 44 deselected in 568.35s (0:09:28) |
 
 The three skips are existing Python 3.11-only lifetime/teardown cases in the prepared Python 3.10 environments. No active SL-1 row is skipped. The 44 deselections are 42 designated-host slow cases and two scaling checks excluded from the development packet.
 
@@ -311,6 +311,8 @@ Status totals: **239 done, 11 mapped, 23 slow-pending, two host-pending, 16 SL2-
 `test_request_lifecycle[cancel_with_writer]`, `[cancel_retained_cleanup]`, `[bounded_cleanup]`, and `[cancel_completed_child]` also execute and pass on both SDKs. They prove the M1b-deferred writable-upstream cancellation branch, prompt caller cancellation with retained transport-close custody, finite cleanup budgets, and retrieval of a child fault that completes in the same turn as caller cancellation.
 
 `test_excluded_identity_is_keyed`, `test_partition_build_retains_cancelled_cleanup`, and `test_client_cleanup_once[once]` / `[disabled]` also pass on both SDKs: keyed secret-safe exclusions, build-path cancellation custody, and one client close with no later shielded phase after disable.
+
+`test_config_build_cancellation[held_close-refresh]`, `[held_close-startup]`, `[mid_stream-refresh]`, and `[mid_stream-startup]` also pass on both SDKs. Config callers cancel promptly; child custody remains intact until explicit candidate retirement, and refresh can retry.
 
 The following additional slow cases are collected on both SDKs, **not executed**:
 
