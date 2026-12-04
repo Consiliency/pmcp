@@ -2032,14 +2032,13 @@ class GatewayTools:
         )
         raise ModernInternalError() from None
 
-    @_reports_rejection
-    @_in_request_scope
-    async def invoke(self, input_data: dict[str, Any]) -> InvokeOutput:
-        """gateway.invoke - Call a downstream tool."""
-        audit_started_at = time.monotonic()
-        trace_context = self._extract_trace_context(input_data)
-        parsed = InvokeInput.model_validate(input_data)
-
+    async def admit_modern_invoke(
+        self,
+        parsed: InvokeInput,
+        audit_started_at: float,
+        trace_context: TraceContextInfo | None = None,
+    ) -> None:
+        """Admit route/policy/catalog before HTTP mirror validation or dispatch."""
         # A modern-peer tool takes the contract's stage-2 order before
         # anything else: route, then policy (server and tool), then an
         # installed adapter, then schema exclusion. The first that applies
@@ -2078,6 +2077,16 @@ class GatewayTools:
                     trace_context=trace_context,
                 )
                 raise AdapterRefused(reason)
+
+    @_reports_rejection
+    @_in_request_scope
+    async def invoke(self, input_data: dict[str, Any]) -> InvokeOutput:
+        """gateway.invoke - Call a downstream tool."""
+        audit_started_at = time.monotonic()
+        trace_context = self._extract_trace_context(input_data)
+        parsed = InvokeInput.model_validate(input_data)
+
+        await self.admit_modern_invoke(parsed, audit_started_at, trace_context)
 
         # Policy denial must happen before registry lookup or lazy-start so an
         # out-of-scope server cannot be started as a side effect of inspection.

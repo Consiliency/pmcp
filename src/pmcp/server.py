@@ -8,11 +8,15 @@ import ipaddress
 import json
 import logging
 import os
+import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from pathlib import Path
-from collections.abc import Awaitable
+from collections.abc import Awaitable, AsyncIterator
 from typing import Any, Literal
 
 import jsonschema
+from starlette.requests import Request
 import pydantic
 from mcp.server import Server
 from mcp.server.context import ServerRequestContext
@@ -63,6 +67,7 @@ from pmcp.client.modern_partitions import (
     RequestLocal,
     Unauthenticated,
     bound_principal,
+    bound_http_request,
     new_request_local,
     principal_of,
     request_scope,
@@ -573,6 +578,7 @@ class GatewayServer:
             # coroutine; it renders its own failures (Consiliency/pmcp#287).
             on_subscriptions_listen=self._listen_handler,
         )
+        self._server._pmcp_modern_http_scope = self._modern_http_scope  # type: ignore[attr-defined]
         if self._skills is not None:
             # Handlers, reservation and declaration together, or none of
             # them when the SDK lacks a required facility.
@@ -1003,6 +1009,182 @@ class GatewayServer:
         content = await call_tool(name, arguments)
         return CallToolResult(content=content)
 
+    @asynccontextmanager
+    async def _modern_http_scope(
+        self, request: Request, body: Any
+    ) -> AsyncIterator[dict[str, Any] | None]:
+        """Apply adapter refusal order after SDK transport/era admission.
+
+        Handle gateway.invoke and prompt gets targeting the opted-in entry,
+        and modern downstream resource reads (including unresolved bare URIs).
+        First-party Skills and guidance reads keep their own handling.
+        """
+        from mcp.shared.inbound import InboundModernRoute, classify_inbound_request
+        from pmcp.client.modern_adapter import validate_incoming_mirrors
+
+        params = body.get("params") if isinstance(body, dict) else None
+        if (
+            not isinstance(body, dict)
+            or body.get("jsonrpc") != "2.0"
+            or type(body.get("id")) not in (int, str)
+            or not isinstance(params, dict)
+        ):
+            yield None
+            return
+        route = classify_inbound_request(body)
+        if not isinstance(route, InboundModernRoute):
+            yield None
+            return
+        method = body.get("method")
+        principal = principal_of(
+            SimpleNamespace(request=request),
+            loopback_none=self._client_manager.modern_loopback_unauthenticated(),
+        )
+        error: dict[str, Any] | None = None
+        try:
+            with bound_http_request(request.scope, principal):
+                # Resolve only from this caller's view, never an owner's or
+                # another caller's cache. Qualified resource URIs name their
+                # origin directly and need no catalog fetch for admission.
+                audit_name = "gateway.invoke"
+                audited_arguments: dict[str, Any] | None = None
+                parsed: InvokeInput | None = None
+                target: str | None = None
+                name = params.get("name")
+                allowed = True
+                if (
+                    method == "tools/call"
+                    and name == "gateway.invoke"
+                    and self._targets_modern_peer(params.get("arguments"))
+                ):
+                    arguments = params["arguments"]
+                    parsed = InvokeInput.model_validate(arguments)
+                    target = parsed.tool_id
+                    audited_arguments = {
+                        key: value
+                        for key, value in arguments.items()
+                        if key != "arguments" and key in InvokeInput.model_fields
+                    }
+                elif method == "prompts/get":
+                    try:
+                        prompt = GetPromptRequestParams.model_validate(params)
+                    except pydantic.ValidationError:
+                        yield None
+                        return
+                    if _is_modern_target(self._client_manager, prompt.name):
+                        audit_name = "prompts/get"
+                        target = name = prompt.name
+                        allowed = self._policy_manager.is_prompt_allowed(target)
+                elif method == "resources/read":
+                    try:
+                        resource = ReadResourceRequestParams.model_validate(params)
+                    except pydantic.ValidationError:
+                        yield None
+                        return
+                    name = resource.uri
+                    audit_name = "resources/read"
+                    claimed = (
+                        self._skills is not None
+                        and self._skills.claim(name) is not None
+                    )
+                    # First-party ownership precedes downstream routing.
+                    # Their handlers retain their own audit/refusal contract.
+                    if claimed or name == GUIDANCE_RESOURCE_URI:
+                        yield None
+                        return
+                    if self._resource_targets_modern(name):
+                        resolved = resolve_resource_uri(
+                            name,
+                            self._client_manager.get_all_resources(),
+                            known_server_names=self._client_manager.known_server_names(),
+                        )
+                        audit_name = "resources/read"
+                        target = resolved.resource_id
+                        allowed = self._policy_manager.is_resource_allowed(target)
+                if (
+                    (target is None and method != "resources/read")
+                    or not isinstance(name, str)
+                    or not isinstance(method, str)
+                ):
+                    yield None
+                    return
+                # Even a cold caller partition must refuse resource mirrors
+                # before fetching. Apply the same resource envelope check to
+                # unresolved/legacy/hidden URIs, without discovering their
+                # origin or distinguishing a hidden URI from a missing one.
+                try:
+                    try:
+                        self._require_scoped_audit()
+                    except Exception:
+                        # Availability checks can fail outside the audit's
+                        # typed exception; never expose that as internal error.
+                        raise AdapterRefused("unavailable") from None
+                    if parsed is not None:
+                        await self._gateway_tools.admit_modern_invoke(
+                            parsed,
+                            time.monotonic(),
+                            self._gateway_tools._extract_trace_context(arguments),
+                        )
+                    elif target is not None:
+                        # Resources/prompts have no tool-schema exclusion to
+                        # fetch. Bound mirrors before the handler's catalog
+                        # refresh so a refusal makes no peer contact.
+                        reason = self._client_manager.modern_route_refusal(
+                            target,
+                            tool_allowed=allowed,
+                            method=method,
+                            before_fetch=True,
+                        )
+                        if reason is not None:
+                            raise AdapterRefused(reason)
+                    validate_incoming_mirrors(
+                        request.scope.get("headers", []),
+                        self._client_manager._modern_limits,
+                        method=method,
+                        name=name,
+                        version=route.protocol_version,
+                    )
+                except AdapterRefused as refused:
+                    reason, code = refused.reason, refused.code
+                    if not self._record_modern_failure(
+                        audit_name,
+                        audited_arguments,
+                        "AdapterRefused",
+                        "denied" if reason == "access_denied" else "failure",
+                    ):
+                        reason, code = "unavailable", ADAPTER_ERROR_CODE
+                    error = {
+                        "code": code,
+                        "message": ADAPTER_MESSAGE,
+                        "data": {"reason": reason},
+                    }
+                except ScopedAdvisorAuditError:
+                    error = {
+                        "code": ADAPTER_ERROR_CODE,
+                        "message": ADAPTER_MESSAGE,
+                        "data": {"reason": "unavailable"},
+                    }
+                except Exception:
+                    audited = self._record_modern_failure(
+                        audit_name, None, "ModernInternalError", "failure"
+                    )
+                    error = (
+                        {
+                            "code": INTERNAL_ERROR,
+                            "message": "Modern downstream adapter internal error",
+                        }
+                        if audited
+                        else {
+                            "code": ADAPTER_ERROR_CODE,
+                            "message": ADAPTER_MESSAGE,
+                            "data": {"reason": "unavailable"},
+                        }
+                    )
+                yield error
+        finally:
+            if isinstance(principal, RequestLocal):
+                self._client_manager.drop_modern_partition(principal)
+
     def _targets_modern_peer(self, arguments: Any) -> bool:
         """Is this gateway.invoke call one the allowed path would dispatch to
         the opted-in entry? Only a call that passes exactly the checks the
@@ -1072,7 +1254,7 @@ class GatewayServer:
                 arguments=arguments,
                 result={"error_type": error_type},
             )
-        except ScopedAdvisorAuditError:
+        except Exception:
             logger.error("Scoped advisor audit channel failed")
             return False
         return True

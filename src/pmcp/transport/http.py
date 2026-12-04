@@ -348,6 +348,12 @@ def _envelope_problem(request_body: bytes) -> str:
     return "the request is not a JSON-RPC message"
 
 
+def _validated_jsonrpc_id(body: Any) -> int | str | None:
+    """Only a parsed JSON-RPC body's scalar id can be echoed."""
+    value = body.get("id") if isinstance(body, dict) else None
+    return value if type(value) in (int, str) else None
+
+
 def value_free_rejection(body: bytes, request_body: bytes | None) -> bytes:
     """`body`, when it is a JSON-RPC error with `id: null` (one the SDK wrote
     outside any exchange), rebuilt value-free: a parse or envelope rejection
@@ -1023,6 +1029,7 @@ def create_http_app(
         # request is exempt from the request lifetime further down.
         # Stays None for DELETE and for any POST whose body doesn't parse.
         body_method: str | None = None
+        body_payload: Any = None
 
         # Read the POST body up front, counting bytes against _MAX_BODY_BYTES so
         # a chunked / mislabeled request cannot bypass the header-only cap above.
@@ -1051,7 +1058,8 @@ def create_http_app(
                 return Response("Payload Too Large", status_code=413)
 
             try:
-                body_method = load_json(body_bytes, source="request body").get("method")
+                body_payload = load_json(body_bytes, source="request body")
+                body_method = body_payload.get("method")
             except Exception:
                 pass
 
@@ -1173,9 +1181,62 @@ def create_http_app(
         else:
 
             async def serve() -> None:
-                await session_manager.handle_request(
-                    request.scope, request.receive, tracking_send
+                modern_http_preflight = getattr(
+                    mcp_server, "_pmcp_modern_http_scope", None
                 )
+                # Match the SDK manager's header-only era selector exactly.
+                # A body claiming modern metadata cannot hijack a legacy
+                # session or turn a missing-version session error into a fetch.
+                from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+                from mcp.server.streamable_http import check_accept_headers
+                from mcp.server.transport_security import TransportSecurityMiddleware
+
+                version = next(
+                    (
+                        value.decode("latin-1")
+                        for key, value in request.scope.get("headers", [])
+                        if key == b"mcp-protocol-version"
+                    ),
+                    None,
+                )
+                has_json, has_sse = check_accept_headers(request)
+                eligible = (
+                    callable(modern_http_preflight)
+                    and request.method == "POST"
+                    and version is not None
+                    and version not in HANDSHAKE_PROTOCOL_VERSIONS
+                    and has_json
+                    and (session_manager.json_response or has_sse)
+                )
+                if eligible:
+                    security = TransportSecurityMiddleware(
+                        session_manager.security_settings
+                    )
+                    eligible = (
+                        await security.validate_request(request, is_post=True) is None
+                    )
+                scope = (
+                    modern_http_preflight(request, body_payload)
+                    if eligible and callable(modern_http_preflight)
+                    else contextlib.nullcontext(None)
+                )
+                async with scope as error:
+                    if error is not None:
+                        modern_refusal_response = JSONResponse(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": _validated_jsonrpc_id(body_payload),
+                                "error": error,
+                            },
+                            status_code=400 if error["code"] == -32020 else 200,
+                        )
+                        await modern_refusal_response(
+                            request.scope, request.receive, tracking_send
+                        )
+                    else:
+                        await session_manager.handle_request(
+                            request.scope, request.receive, tracking_send
+                        )
 
             try:
                 # Every other request (Consiliency/pmcp#491): request_timeout

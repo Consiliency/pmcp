@@ -2158,6 +2158,9 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("restart_server", "_lifecycle_output.server"): _LOOKUP,
     ("invoke", "InvokeOutput.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.tool_id"): _LOOKUP,
+    # The shared HTTP preflight/invoke admission helper receives an already
+    # validated InvokeInput and retains the same accepted lookup identity.
+    ("admit_modern_invoke", "GatewayAuditEvent.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.error"): _LOOKUP,
     ("invoke", "InvokeOutput.task"): _DERIVED,
     ("invoke", "process_output.redact"): _DERIVED,
