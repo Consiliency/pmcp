@@ -160,6 +160,10 @@ For C5 vary issuer, claim name, original value and normalization-equivalent stri
 
 ### M3 endpoint controls
 
+The first M3 implementation slice and the owner-only qualification checklist /
+private receipt template are in [the M3 probe packet](modern-m3-probe.md).
+Its synthetic doctor observations do not close the endpoint qualification gate.
+
 Use the OQ11 `@modelcontextprotocol/server-everything@2.4.0` integrity pin in the [DESIGN pilot inputs](phase-plan-v14-DESIGN.md#pinned-external-pilot-inputs). Owner verifies package bytes and explicit loopback binds on distinct isolated ports. Run direct discovery and an ordinary read-only operation on the pinned HTTP endpoint, then repeat through the opted-in gateway with the same peer and operation. Compare observed version, method, metadata, result class and effect counts. A refused direct discovery remains unsupported and blocks qualification. Compare legacy initialize/initialized and actual ordinary calls for 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 via controlled peers. Exercise legacy tool provenance, auth denial and secret redaction. Keep pilot/host receipts private and record failures or unknowns explicitly. No host acceptance by proxy.
 
 ## Verification

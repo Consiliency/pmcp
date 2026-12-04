@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import logging
 import math
@@ -48,10 +48,16 @@ from pmcp.client.result_guard import (
     UnsupportedResult,
     require_complete_result,
 )
+from pmcp.client.modern_adapter import (
+    DEFAULT_LIMITS,
+    AdapterRefused,
+    ModernAdapter,
+    ModernDescriptor,
+)
 from pmcp.env_store import bind_project_root, sanitized_subprocess_env
 from pmcp.manifest.installer import _operator_safe, _render_install_argv
 from pmcp.parsing import load_json
-from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+from pmcp.types import LocalMcpServerConfig, ModernPeerConfig, ResolvedServerConfig
 from pmcp.validation import normalized_executable_name
 
 logger = logging.getLogger(__name__)
@@ -68,6 +74,68 @@ Reason = Literal[
 ]
 _MODERN = "2026-07-28"
 _MAX_SERVER_REQUESTS = 16
+# Strong ownership through bounded cleanup after an abandoned doctor call.
+# The cap includes retiring owners, so repeated cancellation cannot accumulate
+# unlimited clients. No descriptors or credentials are retained after exit.
+_modern_probes: set[asyncio.Task[ModernDescriptor]] = set()
+
+
+def _modern_probe_done(task: asyncio.Task[ModernDescriptor]) -> None:
+    _modern_probes.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def probe_modern_server(
+    config: ModernPeerConfig, *, credential: str | None, timeout: float
+) -> ProbeReport:
+    """Observe an operator-selected HTTP peer using its actual adapter wire.
+
+    Eligibility and credential resolution precede entry. Discovery only: no
+    legacy fallback, catalog, tool execution or live-manager mutation. The
+    child owns its transport; caller cancellation signals its entry scope and
+    leaves bounded cleanup in custody instead of piercing it with Task.cancel.
+    """
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("probe timeout must be finite and nonnegative")
+    report = ProbeReport(config.server_name, "streamable-http")
+    if timeout == 0:
+        return replace(report, reason="timeout")
+    if len(_modern_probes) >= DEFAULT_LIMITS.inflight:
+        return replace(report, reason="unavailable")
+    adapter = ModernAdapter(
+        config,
+        credential=credential,
+        limits=replace(
+            DEFAULT_LIMITS, control_seconds=min(timeout, DEFAULT_LIMITS.control_seconds)
+        ),
+    )
+    operation = asyncio.create_task(adapter.discover())
+    _modern_probes.add(operation)
+    operation.add_done_callback(_modern_probe_done)
+    try:
+        done, _ = await asyncio.wait({operation}, timeout=timeout)
+        if not done:
+            adapter.retire_now()
+            return replace(report, reason="timeout")
+        operation.result()
+    except asyncio.CancelledError:
+        adapter.retire_now()
+        raise
+    except AdapterRefused as error:
+        reasons: dict[str, Reason] = {
+            "request_timeout": "timeout",
+            "request_cancelled": "cancelled",
+            "malformed_peer": "malformed",
+            "budget_exceeded": "malformed",
+            "unsupported_result": "unsupported",
+            "unqualified_route": "unsupported",
+            "redirect_refused": "unsupported",
+        }
+        return replace(report, reason=reasons.get(error.reason, "unavailable"))
+    except Exception as error:
+        return replace(report, reason=_failure_reason(error))
+    return replace(report, modern_versions=[_MODERN], modern_status="observed")
 
 
 @dataclass(frozen=True)

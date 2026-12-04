@@ -427,7 +427,36 @@ def _consumers(
             return "operator sources only"
         return "read a project file"
 
+    def modern_probe_credential(p: Path | None) -> object:
+        from pmcp.cli_commands.doctor import probe_eligible_target
+        from pmcp.types import (
+            ModernPeerConfig,
+            RemoteMcpServerConfig,
+            ResolvedServerConfig,
+        )
+
+        config = ResolvedServerConfig(
+            name="peer",
+            source="custom",
+            config=RemoteMcpServerConfig(type="http", url="https://peer.invalid/mcp"),
+            modern_definition=ModernPeerConfig(
+                origin="https://peer.invalid",
+                revision="2026-07-28",
+                route_allowlist=frozenset({"tools/call"}),
+                credential_ref="BRAVE_API_KEY",
+                definition_id="grid",
+                server_name="peer",
+                endpoint="https://peer.invalid/mcp",
+            ),
+        )
+        # No network, even if the boundary regresses: zero time budget. The
+        # intended refusal is credential_unavailable, before probe admission.
+        return asyncio.run(
+            probe_eligible_target(config, timeout=0, project_root=p)
+        ).reason
+
     return {
+        "modern probe credential": modern_probe_credential,
         "modern credential": modern_credential,
         "install child": install_child,
         "provision gate": provision_gate,
@@ -449,6 +478,7 @@ def _consumers(
 
 #: What each consumer answers when it answers for B.
 B_ANSWERS: dict[str, object] = {
+    "modern probe credential": "credential_unavailable",
     # Not B's answer, nor A's: no project file is read at all.
     "modern credential": "operator sources only",
     "install child": "from-b",
@@ -581,6 +611,7 @@ GRID_COVERAGE = {
     "pmcp.remote_auth:resolve_remote_headers_for_tenant": "tenant headers",
     "pmcp.env_store:credential_lookup": "credential_lookup",
     "pmcp.client.manager:ClientManager._modern_candidate": "modern credential",
+    "pmcp.cli_commands.doctor:probe_eligible_target": "modern probe credential",
 }
 
 

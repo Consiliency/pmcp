@@ -2758,8 +2758,18 @@ The command prints one JSON report with exactly these fields:
 | `modern_status`, `legacy_status` | `observed` or `unknown` |
 | `reason` | `none`, `unavailable`, `credential_unavailable`, `timeout`, `cancelled`, `malformed`, or `unsupported` |
 
-Discovery and legacy initialization use separate disposable connections within
-one `--timeout` budget (default 3 seconds; finite and nonnegative), including any
+For an effective operator-opted-in modern HTTP peer, doctor uses the modern
+adapter for one bounded `server/discover` request. It sends installed `pmcp`
+identity and the definition’s own credential, with no legacy initialization,
+redirect following, cookie/session reuse or session DELETE. Discovery alone
+does not qualify an ordinary operation or the external pilot. The legacy fields
+remain empty/unknown. Missing operator credentials fail closed; arbitrary
+configured headers are not forwarded by this route. The timeout and caller
+cancellation leave bounded transport cleanup owned until it finishes; a process
+with 32 unfinished modern probes refuses another as `unavailable`.
+
+For other eligible entries, discovery and legacy initialization use separate
+disposable connections within one `--timeout` budget (default 3 seconds; finite and nonnegative), including any
 local credential resolution. Cleanup may finish after the deadline. Successful
 observations survive a later failed attempt; `reason` records the first failure
 in attempt order. Both exchanges must succeed to report both eras. The report
@@ -2772,7 +2782,8 @@ connections or caches, and cannot be combined with `--resolve`. Plain
 `pmcp doctor` retains the health checks above and does not probe downstream
 servers; `--config` and `--policy` require `--probe` for doctor. Ctrl-C during
 `doctor --probe` or `status --probe` stops the command with exit 130 and no
-completed report, after connection cleanup. Package-runner spawns emit the same
+completed report. Modern cleanup remains owned until completion or process
+shutdown; other probe connections are disposed before return. Package-runner spawns emit the same
 redacted WARNING argv line as ordinary server connections.
 
 ### Singleton Lock
