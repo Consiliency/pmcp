@@ -77,4 +77,6 @@ The OQ4 host receipt records direct Everything versus gateway behavior, exact bu
 
 ## Open items (nonblocking design follow-up)
 
+Route stage 2b currently exposes legacy-upstream/native-support facts before policy 2c; the adapter checks installed-peer availability after policy. Reconcile this potential denial oracle at implementation freeze with a reviewed amendment and collision controls; the accepted stage-order amendment remains unchanged in this round.
+
 T2's persisted UTC high-water-mark design is tracked separately. Standalone E1 uses process-monotonic expiry and has no durable restart semantics. Safe-integer endpoints and sentinel case-sensitivity follow the frozen adapter contract; this phase does not reopen them.
