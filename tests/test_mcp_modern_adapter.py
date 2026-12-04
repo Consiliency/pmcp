@@ -3708,6 +3708,16 @@ async def _c1_bare_uri_no_oracle(
             ADAPTER_MESSAGE,
             {"reason": "access_denied"},
         )
+        # While the scoped audit is unavailable the two still answer alike.
+        with _mp.context() as patch:
+            _audit_down(gw, patch)
+            down = []
+            for uri in ("mem://doc", "mem://none"):
+                try:
+                    down.append(repr(await _read_wire(gw, uri)).replace(uri, "<uri>"))
+                except BaseException as error:  # noqa: BLE001 - compared below
+                    down.append(f"{type(error).__name__}:{error}".replace(uri, "<uri>"))
+            assert down[0] == down[1], down
     resources.denylist.clear()
     result = await _read_wire(gw, "mem://doc")
     assert [c.text for c in result.contents] == ["doc-body"]

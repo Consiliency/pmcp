@@ -916,7 +916,7 @@ class GatewayServer:
         """Is this gateway.invoke call one the allowed path would dispatch to
         the opted-in entry? Only a call that passes exactly the checks the
         allowed path requires before dispatch -- gateway.invoke allowed by
-        the gateway_tools policy, the transport gate, the strict invoke model
+        the gateway_tools policy, the transport gate, the invoke model
         and, under the scoped-advisor audit, the correlation check -- and
         names a tool of the opted-in entry answers yes. Anything else is
         answered as a legacy call would be, so the answer discloses neither
@@ -950,7 +950,19 @@ class GatewayServer:
             )
         except Exception:
             return False
-        return _is_modern_target(self._client_manager, resolved.resource_id)
+        if not _is_modern_target(self._client_manager, resolved.resource_id):
+            return False
+        if decode_qualified_resource_uri(uri) is None:
+            # A bare URI names no origin: one the policy hides must be
+            # answered as a nonexistent URI is, also while the audit is
+            # unavailable, so it is not a modern target here.
+            policy = self._policy_manager
+            if not (
+                policy.is_server_allowed(resolved.server_name)
+                and policy.is_resource_allowed(resolved.resource_id)
+            ):
+                return False
+        return True
 
     def _record_modern_failure(
         self,
