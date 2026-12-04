@@ -2601,6 +2601,11 @@ REFUSAL_ORDER = [
     "audit_prompt",
     "internal_after_dispatch",
     "audit_malformed_args",
+    # #544 r2
+    "audit_coercible_args",
+    "audit_uncorrelated",
+    "internal_connection_error",
+    "internal_timeout_error",
 ]
 
 
@@ -3530,5 +3535,139 @@ PART2.update(
         "audit_prompt": lambda gw, peer, mp: _r1_audit_target(gw, peer, mp, "prompt"),
         "internal_after_dispatch": _r1_internal_after_dispatch,
         "audit_malformed_args": _r1_audit_malformed_args,
+    }
+)
+
+
+#: Gate-invalid shapes a lax model would coerce (#544 r2).
+COERCIBLE = {
+    "timeout_str": {"options": {"timeout_ms": "5000"}},
+    "redact_int": {"options": {"redact_secrets": 1}},
+    "redact_str": {"options": {"redact_secrets": "false"}},
+    "ttl_str": {"task": {"ttl": "10"}},
+    "poll_bool": {"task": {"poll_interval": True}},
+    "poll_str": {"task": {"poll_interval": "1.5"}},
+}
+
+
+async def _r2_audit_coercible_args(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # Audit unavailable: a call the allowed path would not dispatch (gate- or
+    # strict-model-invalid, or gateway.invoke denied by gateway_tools) is
+    # answered the same whichever entry it names.
+    await enabled(gw, peer)
+
+    def call(tool_id: str, extra: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        return (
+            "tools/call",
+            {
+                "name": "gateway.invoke",
+                "arguments": {"tool_id": tool_id, "arguments": {}, **extra},
+            },
+        )
+
+    policy = gw.server._policy_manager
+    real = policy.is_gateway_tool_allowed
+    for invoke_allowed in (True, False):
+        with mp.context() as patch:
+            _audit_down(gw, patch)
+            patch.setattr(
+                policy,
+                "is_gateway_tool_allowed",
+                lambda name: (invoke_allowed or name != "gateway.invoke")
+                and real(name),
+            )
+            for label, extra in COERCIBLE.items():
+                modern, legacy = await upstream(
+                    gw, [call("peer::echo", extra), call("other::echo", extra)]
+                )
+                modern.pop("id")
+                legacy.pop("id")
+                assert modern == legacy, (invoke_allowed, label, modern, legacy)
+            if not invoke_allowed:
+                # Even a well-formed call: the policy is not disclosed.
+                modern, legacy = await upstream(
+                    gw, [call("peer::echo", {}), call("other::echo", {})]
+                )
+                modern.pop("id")
+                legacy.pop("id")
+                assert modern == legacy
+    assert peer.calls("tools/call") == []
+
+
+async def _r2_audit_uncorrelated(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # Under the scoped-advisor audit an uncorrelated call never passes the
+    # allowed path's checks: its answer does not depend on the entry named.
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    class FailingAudit:
+        def require_available(self) -> None:
+            raise ScopedAdvisorAuditError("audit sink unavailable")
+
+        def record_invocation(self, **_fields: Any) -> None:
+            raise ScopedAdvisorAuditError("audit sink unavailable")
+
+        def record_rejected_arguments(self, **_fields: Any) -> None:
+            raise ScopedAdvisorAuditError("audit sink unavailable")
+
+    await enabled(gw, peer)
+    mp.setattr(gw.server, "_scoped_advisor_audit", FailingAudit())
+    modern, legacy = await upstream(
+        gw,
+        [
+            (
+                "tools/call",
+                {
+                    "name": "gateway.invoke",
+                    "arguments": {"tool_id": "peer::echo", "arguments": {}},
+                },
+            ),
+            (
+                "tools/call",
+                {
+                    "name": "gateway.invoke",
+                    "arguments": {"tool_id": "other::echo", "arguments": {}},
+                },
+            ),
+        ],
+    )
+    modern.pop("id")
+    legacy.pop("id")
+    assert modern == legacy
+    assert peer.calls("tools/call") == []
+
+
+async def _r2_internal_raised(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch, fault: BaseException
+) -> None:
+    # A connection or timeout error outside the adapter (here in output
+    # processing, after dispatch) is a fault on the modern route: bare -32603.
+    await enabled(gw, peer)
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise fault
+
+    with mp.context() as patch:
+        patch.setattr(gw.server._policy_manager, "process_output", broken)
+        (reply,) = await upstream(gw, [invoke_call()])
+    assert reply["error"] == {"code": -32603, "message": "Internal error"}
+    no_sentinel(reply)
+    assert len(peer.calls("tools/call")) == 1
+    wire_ok((await upstream(gw, [invoke_call()]))[0])
+
+
+PART2.update(
+    {
+        "audit_coercible_args": _r2_audit_coercible_args,
+        "audit_uncorrelated": _r2_audit_uncorrelated,
+        "internal_connection_error": lambda gw, peer, mp: _r2_internal_raised(
+            gw, peer, mp, ConnectionError(SENTINEL)
+        ),
+        "internal_timeout_error": lambda gw, peer, mp: _r2_internal_raised(
+            gw, peer, mp, TimeoutError(SENTINEL)
+        ),
     }
 )

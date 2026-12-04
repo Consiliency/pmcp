@@ -1949,6 +1949,32 @@ class GatewayTools:
             feedback_hint=None,
         )
 
+    def _raise_modern_fault(
+        self,
+        tool_id: str,
+        started_at: float,
+        trace_context: Any,
+    ) -> None:
+        """On the modern route any fault the adapter did not classify --
+        before or after dispatch, output processing included, whatever its
+        type -- is the bare internal error: audited with fixed text, raised as
+        ``ModernInternalError``. The fault's text never becomes a tool
+        result. A legacy tool returns, leaving its own handling in place."""
+        is_modern = getattr(self._client_manager, "is_modern_tool", None)
+        if not (callable(is_modern) and is_modern(tool_id) is True):
+            return
+        self._audit(
+            method="gateway.invoke",
+            action="invoke",
+            outcome="failure",
+            started_at=started_at,
+            server_name=self._client_manager.modern_entry_name(),
+            tool_id=tool_id,
+            error="Modern downstream adapter internal error",
+            trace_context=trace_context,
+        )
+        raise ModernInternalError() from None
+
     @_reports_rejection
     async def invoke(self, input_data: dict[str, Any]) -> InvokeOutput:
         """gateway.invoke - Call a downstream tool."""
@@ -2260,6 +2286,9 @@ class GatewayTools:
             )
             raise
         except TimeoutError:
+            # On the modern route a timeout outside the adapter (the adapter
+            # answers its own as request_timeout) is a fault: bare -32603.
+            self._raise_modern_fault(parsed.tool_id, audit_started_at, trace_context)
             self._record_feedback_event(
                 "invoke_failure",
                 {"tool_id": parsed.tool_id, "reason": "timeout"},
@@ -2294,6 +2323,7 @@ class GatewayTools:
             )
 
         except ConnectionError as e:
+            self._raise_modern_fault(parsed.tool_id, audit_started_at, trace_context)
             # `exception_text`: a ConnectionError built from a rejected value
             # is read as its description, never parsed for a challenge
             # (rev 21, round-19 codex F001).
@@ -2350,22 +2380,7 @@ class GatewayTools:
             )
 
         except Exception as e:
-            is_modern = getattr(self._client_manager, "is_modern_tool", None)
-            if callable(is_modern) and is_modern(parsed.tool_id) is True:
-                # Any other fault on the modern route, after dispatch included
-                # (output processing, auditing): the bare internal error. The
-                # fault's text never becomes a tool result.
-                self._audit(
-                    method="gateway.invoke",
-                    action="invoke",
-                    outcome="failure",
-                    started_at=audit_started_at,
-                    server_name=tool_info.server_name,
-                    tool_id=parsed.tool_id,
-                    error="Modern downstream adapter internal error",
-                    trace_context=trace_context,
-                )
-                raise ModernInternalError() from None
+            self._raise_modern_fault(parsed.tool_id, audit_started_at, trace_context)
             url_elicitations = parse_url_elicitation_error(e)
             if url_elicitations:
                 self._record_feedback_event(

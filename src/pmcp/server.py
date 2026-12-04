@@ -112,7 +112,7 @@ from pmcp.tools.handlers import (
     GatewayTools,
     get_gateway_tool_definitions,
 )
-from pmcp.tools.schema import validate_at_gate
+from pmcp.tools.schema import gate_error_for, validate_at_gate
 from pmcp.types import (
     DescriptionsCache,
     GatewayDiagnosticsInfo,
@@ -912,12 +912,26 @@ class GatewayServer:
         return CallToolResult(content=content)
 
     def _targets_modern_peer(self, arguments: Any) -> bool:
-        """Does a well-formed gateway.invoke call name a tool of the opted-in
-        entry? Arguments the gateway's own gate would reject answer no, so a
-        malformed call is answered the same whichever entry it names."""
+        """Is this gateway.invoke call one the allowed path would dispatch to
+        the opted-in entry? Only a call that passes exactly the checks the
+        allowed path requires before dispatch -- gateway.invoke allowed by
+        the gateway_tools policy, the transport gate, the strict invoke model
+        and, under the scoped-advisor audit, the correlation check -- and
+        names a tool of the opted-in entry answers yes. Anything else is
+        answered as a legacy call would be, so the answer discloses neither
+        the gateway_tools policy nor which entry is modern."""
+        if not self._policy_manager.is_gateway_tool_allowed("gateway.invoke"):
+            return False
+        tool = self._find_gateway_tool("gateway.invoke")
+        if tool is None:
+            return False
         try:
-            parsed = InvokeInput.model_validate(arguments)
+            if gate_error_for(arguments, tool.input_schema) is not None:
+                return False
+            parsed = InvokeInput.model_validate(arguments, strict=True)
         except Exception:
+            return False
+        if self._scoped_advisor_audit is not None and parsed.run_correlation_id is None:
             return False
         return _is_modern_target(self._client_manager, parsed.tool_id)
 
