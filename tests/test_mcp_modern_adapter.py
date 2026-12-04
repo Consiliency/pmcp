@@ -2591,6 +2591,16 @@ REFUSAL_ORDER = [
     "audit_route",
     "resource_route_policy",
     "prompt_policy_unavailable",
+    # #544 r1
+    "exclusion_tools_only",
+    "exclusion_no_cross_route_oracle",
+    "route_allowlist_resource_policy",
+    "route_allowlist_prompt_policy",
+    "route_allowlist_invoke_policy",
+    "audit_resource",
+    "audit_prompt",
+    "internal_after_dispatch",
+    "audit_malformed_args",
 ]
 
 
@@ -3201,15 +3211,57 @@ async def _p2_new_schema(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> No
 
 
 async def _p2_subscriptions(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
-    # The modern route claims no change propagation: an upstream listen is
-    # the gateway's own (P3B) and never opens anything toward the peer.
+    # The modern route claims no change propagation. A valid upstream listen
+    # opens PMCP's own (P3B) stream -- acknowledged with real notifications
+    # -- and never opens anything toward the peer.
+    import anyio
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.shared.message import SessionMessage
+    from mcp_types.jsonrpc import jsonrpc_message_adapter
+
     await enabled(gw, peer)
     before = list(peer.requests)
-    (reply,) = await upstream(gw, [("subscriptions/listen", {})])
-    assert "result" not in reply and "Adapter" not in json.dumps(reply)
+    if gw.server._server is None:
+        gw.server._create_server()
+    low = gw.server._server
+    seen: list[dict[str, Any]] = []
+    async with create_client_server_memory_streams() as (client, served):
+        read, write = client
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                low.run, served[0], served[1], low.create_initialization_options()
+            )
+            message = jsonrpc_message_adapter.validate_python(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "subscriptions/listen",
+                    "params": {
+                        "notifications": {"toolsListChanged": True},
+                        "_meta": dict(ENVELOPE),
+                    },
+                }
+            )
+            await write.send(SessionMessage(message))
+            with anyio.move_on_after(5):
+                while True:
+                    received = await read.receive()
+                    payload = received.message.model_dump(
+                        by_alias=True, exclude_none=True
+                    )
+                    seen.append(payload)
+                    if (
+                        payload.get("method")
+                        == "notifications/subscriptions/acknowledged"
+                    ):
+                        break
+            group.cancel_scope.cancel()
+    methods = [m.get("method") for m in seen]
+    assert "notifications/subscriptions/acknowledged" in methods, seen
+    assert not any("error" in m for m in seen), seen
     assert peer.requests == before
-    assert gw.manager._modern.pending_count() == 0
     assert peer.calls("subscriptions/listen") == []
+    assert gw.manager._modern.pending_count() == 0
 
 
 async def _p2_resource_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
@@ -3300,3 +3352,183 @@ PART2 = {
     "resource_route_policy": _p2_resource_route_policy,
     "prompt_policy_unavailable": _p2_prompt_policy_unavailable,
 }
+
+
+async def _r1_exclusion_tools_only(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # A tool named like a prompt and excluded at ingestion: the prompt of
+    # that name is still served; the exclusion is the tool's alone.
+    peer.tools = [{"name": "greet", "inputSchema": SCHEMAS["remote"][0]}, ECHO]
+    await enabled(gw, peer, ("tools/call", "prompts/get"))
+    (tool,) = await upstream(gw, [invoke_call("greet", a="x")])
+    wire_refused(tool, "schema_unsupported")
+    result = await _prompt_wire(gw, "peer::greet")
+    assert result.messages[0].content.text == "hi"
+
+
+async def _r1_exclusion_no_cross_route_oracle(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # With the tool hidden by policy, its exclusion does not change what the
+    # same-named prompt or resource answers: identical with and without it.
+    async def answers(tools: list[dict[str, Any]]) -> tuple[Any, Any]:
+        peer.tools = tools
+        gw.opt_in(
+            peer.url + f"?n={len(peer.requests)}",
+            ("tools/call", "prompts/get", "resources/read"),
+        )
+        assert (await gw.refresh()).ok
+        prompt = await _prompt_wire(gw, "peer::greet")
+        resource = await _read_wire(gw, "mem://doc")
+        return (
+            [m.content.text for m in prompt.messages],
+            [c.text for c in resource.contents],
+        )
+
+    deny_tool(gw, "peer::greet")
+    deny_tool(gw, "peer::mem://doc")
+    excluded = await answers(
+        [
+            {"name": "greet", "inputSchema": SCHEMAS["remote"][0]},
+            {"name": "mem://doc", "inputSchema": SCHEMAS["remote"][0]},
+            ECHO,
+        ]
+    )
+    plain = await answers([ECHO])
+    assert excluded == plain == (["hi"], ["doc-body"])
+
+
+async def _r1_route_allowlist(
+    gw: Gateway, peer: Peer, method: str, deny: Callable[[], None]
+) -> None:
+    from pmcp.resource_routing import qualify_resource_uri
+
+    routes = {
+        "resources/read": ("tools/call",),
+        "prompts/get": ("tools/call",),
+        "tools/call": ("prompts/get",),
+    }[method]
+    await enabled(gw, peer, routes)
+
+    async def answer() -> Any:
+        if method == "resources/read":
+            return await _read_wire(gw, qualify_resource_uri("peer", "mem://doc"))
+        if method == "prompts/get":
+            return await _prompt_wire(gw, "peer::greet")
+        (reply,) = await upstream(gw, [invoke_call()])
+        error = reply["error"]
+        return (error["code"], error["message"], error.get("data"))
+
+    allowed = await answer()
+    deny()
+    denied = await answer()
+    # Route first: the same unqualified_route whatever the policy says.
+    assert (
+        allowed
+        == denied
+        == (
+            -31004,
+            ADAPTER_MESSAGE,
+            {"reason": "unqualified_route"},
+        )
+    )
+    assert peer.calls(method) == []
+
+
+async def _r1_audit_target(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch, kind: str
+) -> None:
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    await enabled(gw, peer, ("resources/read", "prompts/get"))
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        if kind == "resource":
+            modern = await _read_wire(gw, "mem://doc")
+        else:
+            modern = await _prompt_wire(gw, "peer::greet")
+        assert modern == (-31004, ADAPTER_MESSAGE, {"reason": "unavailable"})
+        # A legacy target keeps its own answer.
+        with pytest.raises(ScopedAdvisorAuditError):
+            await _prompt_wire(gw, "other::greet")
+    assert peer.calls("resources/read") == [] and peer.calls("prompts/get") == []
+
+
+async def _r1_internal_after_dispatch(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # A fault after dispatch (output processing) is the bare -32603.
+    await enabled(gw, peer)
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError(SENTINEL)
+
+    with mp.context() as patch:
+        patch.setattr(gw.server._policy_manager, "process_output", broken)
+        (reply,) = await upstream(gw, [invoke_call()])
+    assert reply["error"] == {"code": -32603, "message": "Internal error"}
+    no_sentinel(reply)
+    assert len(peer.calls("tools/call")) == 1
+    wire_ok((await upstream(gw, [invoke_call()]))[0])
+
+
+async def _r1_audit_malformed_args(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # Audit unavailable and malformed invoke arguments: the answer is the
+    # same whichever entry the call names, so it discloses nothing.
+    await enabled(gw, peer)
+
+    def malformed(tool_id: str) -> tuple[str, dict[str, Any]]:
+        return (
+            "tools/call",
+            {
+                "name": "gateway.invoke",
+                # Malformed for the invoke model (`meta` must be an object).
+                "arguments": {"tool_id": tool_id, "arguments": {}, "meta": "x"},
+            },
+        )
+
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        modern, legacy = await upstream(
+            gw, [malformed("peer::echo"), malformed("other::echo")]
+        )
+    modern.pop("id")
+    legacy.pop("id")
+    assert modern == legacy
+    assert peer.calls("tools/call") == []
+
+
+PART2.update(
+    {
+        "exclusion_tools_only": _r1_exclusion_tools_only,
+        "exclusion_no_cross_route_oracle": _r1_exclusion_no_cross_route_oracle,
+        "route_allowlist_resource_policy": lambda gw, peer, mp: _r1_route_allowlist(
+            gw,
+            peer,
+            "resources/read",
+            lambda: gw.server._policy_manager._policy.resources.denylist.append(
+                "peer::mem://doc"
+            ),
+        ),
+        "route_allowlist_prompt_policy": lambda gw, peer, mp: _r1_route_allowlist(
+            gw,
+            peer,
+            "prompts/get",
+            lambda: gw.server._policy_manager._policy.prompts.denylist.append(
+                "peer::greet"
+            ),
+        ),
+        "route_allowlist_invoke_policy": lambda gw, peer, mp: _r1_route_allowlist(
+            gw, peer, "tools/call", lambda: deny_tool(gw, "peer::echo")
+        ),
+        "audit_resource": lambda gw, peer, mp: _r1_audit_target(
+            gw, peer, mp, "resource"
+        ),
+        "audit_prompt": lambda gw, peer, mp: _r1_audit_target(gw, peer, mp, "prompt"),
+        "internal_after_dispatch": _r1_internal_after_dispatch,
+        "audit_malformed_args": _r1_audit_malformed_args,
+    }
+)

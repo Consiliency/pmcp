@@ -2350,6 +2350,22 @@ class GatewayTools:
             )
 
         except Exception as e:
+            is_modern = getattr(self._client_manager, "is_modern_tool", None)
+            if callable(is_modern) and is_modern(parsed.tool_id) is True:
+                # Any other fault on the modern route, after dispatch included
+                # (output processing, auditing): the bare internal error. The
+                # fault's text never becomes a tool result.
+                self._audit(
+                    method="gateway.invoke",
+                    action="invoke",
+                    outcome="failure",
+                    started_at=audit_started_at,
+                    server_name=tool_info.server_name,
+                    tool_id=parsed.tool_id,
+                    error="Modern downstream adapter internal error",
+                    trace_context=trace_context,
+                )
+                raise ModernInternalError() from None
             url_elicitations = parse_url_elicitation_error(e)
             if url_elicitations:
                 self._record_feedback_event(

@@ -279,15 +279,25 @@ async def _modern_wire(work: Awaitable[Any]) -> Any:
     raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
 
 
-def _modern_stage(manager: ClientManager, target_id: str, *, allowed: bool) -> None:
+def _is_modern_target(manager: Any, target_id: str) -> bool:
+    """Does ``target_id`` (``server::name``) belong to the opted-in entry?
+    A manager without the modern adapter (or a stand-in) answers no."""
+    is_modern = getattr(manager, "is_modern_tool", None)
+    return callable(is_modern) and is_modern(target_id) is True
+
+
+def _modern_stage(
+    manager: ClientManager, target_id: str, *, allowed: bool, method: str
+) -> None:
     """The modern stage-2 refusal of a resource read or prompt get whose
     target is the opted-in entry's: -31004 with data.reason, in the same
     order as gateway.invoke (route, policy, installed peer). A legacy target
     is left to its own checks."""
-    is_modern = getattr(manager, "is_modern_tool", None)
-    if not callable(is_modern) or is_modern(target_id) is not True:
+    if not _is_modern_target(manager, target_id):
         return
-    reason = manager.modern_route_refusal(target_id, tool_allowed=allowed)
+    reason = manager.modern_route_refusal(
+        target_id, tool_allowed=allowed, method=method
+    )
     if reason is not None:
         raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
 
@@ -902,14 +912,26 @@ class GatewayServer:
         return CallToolResult(content=content)
 
     def _targets_modern_peer(self, arguments: Any) -> bool:
-        """Does a gateway.invoke call name a tool of the opted-in entry?"""
-        tool_id = arguments.get("tool_id") if isinstance(arguments, dict) else None
-        is_modern = getattr(self._client_manager, "is_modern_tool", None)
-        return (
-            isinstance(tool_id, str)
-            and callable(is_modern)
-            and is_modern(tool_id) is True
-        )
+        """Does a well-formed gateway.invoke call name a tool of the opted-in
+        entry? Arguments the gateway's own gate would reject answer no, so a
+        malformed call is answered the same whichever entry it names."""
+        try:
+            parsed = InvokeInput.model_validate(arguments)
+        except Exception:
+            return False
+        return _is_modern_target(self._client_manager, parsed.tool_id)
+
+    def _resource_targets_modern(self, uri: str) -> bool:
+        """Does a resource URI resolve to the opted-in entry's origin?"""
+        try:
+            resolved = resolve_resource_uri(
+                uri,
+                self._client_manager.get_all_resources(),
+                known_server_names=self._client_manager.known_server_names(),
+            )
+        except Exception:
+            return False
+        return _is_modern_target(self._client_manager, resolved.resource_id)
 
     def _record_modern_failure(
         self,
@@ -1020,8 +1042,16 @@ class GatewayServer:
         async def read_resource(
             uri: str,
         ) -> list[TextResourceContents | BlobResourceContents]:
-            self._require_scoped_audit()
             uri_str = str(uri)
+            try:
+                self._require_scoped_audit()
+            except ScopedAdvisorAuditError:
+                # Audit first on the modern route too: -31004 unavailable.
+                if self._resource_targets_modern(uri_str):
+                    raise _ModernWireError(
+                        ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+                    ) from None
+                raise
 
             # The exact gateway-owned guidance URI is served locally. A
             # downstream copy of it is reachable only in qualified form.
@@ -1070,6 +1100,7 @@ class GatewayServer:
                 resolved.resource_id,
                 allowed=self._policy_manager.is_server_allowed(resolved.server_name)
                 and self._policy_manager.is_resource_allowed(resolved.resource_id),
+                method="resources/read",
             )
             # Both policies, on the RESOLVED origin and ID, for a listed, a
             # legacy and an unlisted qualified read alike. Being listed is not
@@ -1194,13 +1225,22 @@ class GatewayServer:
         async def get_prompt(
             name: str, arguments: dict[str, str] | None = None
         ) -> GetPromptResult:
-            self._require_scoped_audit()
+            try:
+                self._require_scoped_audit()
+            except ScopedAdvisorAuditError:
+                # Audit first on the modern route too: -31004 unavailable.
+                if _is_modern_target(self._client_manager, name):
+                    raise _ModernWireError(
+                        ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+                    ) from None
+                raise
             # name is the prompt_id (server::name format)
             # A modern-peer prompt: the stage-2 order, -31004 with data.reason.
             _modern_stage(
                 self._client_manager,
                 name,
                 allowed=self._policy_manager.is_prompt_allowed(name),
+                method="prompts/get",
             )
             # Check policy
             if not self._policy_manager.is_prompt_allowed(name):

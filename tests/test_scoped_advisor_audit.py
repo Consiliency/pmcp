@@ -1925,18 +1925,20 @@ async def test_modern_refusals_answer_as_wire_errors(tmp_path: Path) -> None:
     await server.shutdown()
     from pmcp.scoped_advisor_audit import _digest
 
-    records = _call_records(audit_path)[-4:-1]
+    records = _call_records(audit_path)[-4:]
     # The stored fields themselves: the tool, the terminal status (a policy
     # refusal is "denied"), and a result digest of the exception class alone.
     assert [(r["event"], r["gateway_tool"], r["terminal_status"]) for r in records] == [
         ("audit.invocation", "gateway.invoke", "failure"),
         ("audit.invocation", "gateway.invoke", "failure"),
         ("audit.invocation", "gateway.invoke", "denied"),
+        ("audit.invocation", "gateway.invoke", "failure"),
     ]
     assert [r["redacted_result_digest"] for r in records] == [
         _digest({"error_type": "AdapterRefused"}),
         _digest({"error_type": "ModernPeerError"}),
         _digest({"error_type": "AdapterRefused"}),
+        _digest({"error_type": "ModernInternalError"}),
     ]
     text = audit_path.read_text()
     assert "schema_unsupported" not in text and "-32050" not in text
