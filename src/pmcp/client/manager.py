@@ -15,7 +15,7 @@ import re
 import signal
 import string
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
@@ -108,6 +108,11 @@ from pmcp.resource_routing import (
     with_safe_meta,
 )
 from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_terminal
+from pmcp.client.modern_partitions import (
+    OWNER,
+    Principal,
+    current_principal,
+)
 from pmcp.client.modern_adapter import (
     DEFAULT_LIMITS as MODERN_DEFAULT_LIMITS,
     AdapterLimits,
@@ -704,6 +709,20 @@ _MODERN_GUARD_METHODS = frozenset(
         "prompts/list",
     }
 )
+
+
+@dataclass
+class _ModernPartition:
+    """One caller's view of the modern peer: its catalog, schema exclusions
+    and freshness, for one generation (definition, revision, policy)."""
+
+    generation: tuple[str, str, str]
+    tools: dict[str, ToolInfo]
+    resources: dict[tuple[str, str], ResourceInfo]
+    prompts: dict[str, PromptInfo]
+    excluded: frozenset[str]
+    expires_at: float | None
+    size_bytes: int
 
 
 class ModernConfigRefused(Exception):
@@ -1847,6 +1866,13 @@ class ClientManager:
         self._modern_server_allowed: Callable[[str], bool] = lambda _name: True
         self._modern_limits: AdapterLimits = MODERN_DEFAULT_LIMITS
         self._modern_excluded: frozenset[str] = frozenset()
+        # Per-caller partitions of the modern catalog, least recently used
+        # first, and the gateway's policy generation (v14 MODERN M1c-1b).
+        self._modern_partitions: OrderedDict[Principal, _ModernPartition] = (
+            OrderedDict()
+        )
+        self._modern_partition_locks: dict[Principal, asyncio.Lock] = {}
+        self._modern_policy_generation: Callable[[], str] = lambda: ""
         self._tools: dict[str, ToolInfo] = {}
         #: Keyed by `(server_name, uri)`, the pair itself -- never by the
         #: `server_name::uri` policy ID, which two different pairs can spell
@@ -6529,8 +6555,113 @@ class ClientManager:
         return adapter.config.server_name if adapter is not None else None
 
     def modern_excluded_refusal(self, tool_id: str) -> str | None:
-        """``schema_unsupported`` for a modern tool excluded at ingestion."""
-        return "schema_unsupported" if tool_id in self._modern_excluded else None
+        """``schema_unsupported`` for a modern tool the caller's partition
+        excluded at ingestion."""
+        partition = self._modern_view()
+        if partition is not None and tool_id in partition.excluded:
+            return "schema_unsupported"
+        return None
+
+    # --- Per-caller partitions (v14 MODERN M1c-1b) ---------------------------
+
+    def set_modern_policy_generation(self, generation: Callable[[], str]) -> None:
+        """The gateway's policy generation (its digest): a partition built
+        under another policy is stale."""
+        self._modern_policy_generation = generation
+
+    def _modern_generation(self, adapter: ModernAdapter) -> tuple[str, str, str]:
+        return (
+            adapter.config.definition_id,
+            adapter.config.revision,
+            self._modern_policy_generation(),
+        )
+
+    def _store_partition(
+        self, principal: Principal, adapter: ModernAdapter, catalog: ModernCatalog
+    ) -> None:
+        name = adapter.config.server_name
+        tools = dict(
+            _parse_tool_entries(name, catalog.tools, self._max_tools_per_server)
+        )
+        resources = {
+            (info.server_name, info.uri): info
+            for _id, info in _parse_resource_entries(name, catalog.resources)
+        }
+        prompts = dict(_parse_prompt_entries(name, catalog.prompts))
+        expires = (
+            self._clock() + catalog.ttl_ms / 1000
+            if catalog.ttl_ms is not None
+            else None
+        )
+        self._modern_partitions[principal] = _ModernPartition(
+            generation=self._modern_generation(adapter),
+            tools=tools,
+            resources=resources,
+            prompts=prompts,
+            excluded=frozenset(make_tool_id(name, tool) for tool in catalog.excluded),
+            expires_at=expires,
+            size_bytes=catalog.size_bytes,
+        )
+        self._modern_partitions.move_to_end(principal)
+        # Bounded like one catalog: at most catalog_entries partitions and
+        # catalog_bytes in all. Only cache entries are evicted -- never task
+        # custody.
+        limits = adapter.limits
+        while len(self._modern_partitions) > limits.catalog_entries or (
+            len(self._modern_partitions) > 1
+            and sum(p.size_bytes for p in self._modern_partitions.values())
+            > limits.catalog_bytes
+        ):
+            self._modern_partitions.popitem(last=False)
+
+    def _modern_view(self) -> _ModernPartition | None:
+        """The calling principal's fresh partition, or ``None``. A partition
+        of another generation (definition, revision, policy) or past its
+        downstream freshness is stale: dropped here, refetched by the next
+        :meth:`ensure_modern_partition`. Nothing polls."""
+        adapter = self._modern
+        if adapter is None or self._modern_binding != "local_stdio":
+            return None
+        principal = current_principal()
+        partition = self._modern_partitions.get(principal)
+        if partition is None:
+            return None
+        stale = partition.generation != self._modern_generation(adapter) or (
+            partition.expires_at is not None and self._clock() >= partition.expires_at
+        )
+        if stale:
+            self._modern_partitions.pop(principal, None)
+            return None
+        self._modern_partitions.move_to_end(principal)
+        return partition
+
+    async def ensure_modern_partition(self) -> bool:
+        """Make sure the calling principal has a fresh partition: fetched on
+        its first access, refetched when stale. A failed fetch serves
+        nothing (no stale entries) and answers ``False``."""
+        adapter = self._modern
+        if adapter is None or self._modern_binding != "local_stdio":
+            return False
+        if self._modern_view() is not None:
+            return True
+        principal = current_principal()
+        lock = self._modern_partition_locks.setdefault(principal, asyncio.Lock())
+        async with lock:
+            if self._modern_view() is not None:
+                return True
+            try:
+                catalog = await adapter.build()
+            except AdapterRefused:
+                return False
+            if self._modern is not adapter:
+                return False
+            self._store_partition(principal, adapter, catalog)
+            return True
+
+    def drop_modern_partition(self, principal: Principal) -> None:
+        """End a request-local partition with its request."""
+        self._modern_partitions.pop(principal, None)
+        self._modern_partition_locks.pop(principal, None)
 
     def modern_entry_name(self) -> str | None:
         """The entry the effective modern definition names (installed or
@@ -6582,7 +6713,9 @@ class ClientManager:
         server = tool_id.partition("::")[0]
         if not tool_allowed or not self._modern_server_allowed(server):
             return "access_denied"
-        if self._modern_adapter_for(server) is None:
+        if self._modern_adapter_for(server) is None or self._modern_view() is None:
+            # No adapter, or no fresh partition for this caller (its fetch
+            # failed): nothing stale is served.
             return "unavailable"
         if method != "tools/call":
             return None
@@ -6662,6 +6795,10 @@ class ClientManager:
         self._modern = None
         self._modern_building = None
         self._modern_excluded = frozenset()
+        # Every caller's partition dies with the peer (disconnect, a new
+        # definition, shutdown): nothing cached survives it.
+        self._modern_partitions.clear()
+        self._modern_partition_locks.clear()
         tasks: list[asyncio.Task[Any]] = []
         if old is not None:
             self._remove_server_indexes(old.config.server_name, drop_tasks=False)
@@ -6767,18 +6904,13 @@ class ClientManager:
     def _install_modern(
         self, adapter: ModernAdapter, name: str, catalog: ModernCatalog | None
     ) -> None:
-        """Install ``adapter`` and its whole catalog, synchronously."""
+        """Install ``adapter``, synchronously. The catalog the install built
+        (under the qualified stdio binding) is the process owner's
+        partition: the shared catalog never holds modern entries."""
         self._modern = adapter
+        self._modern_partitions.clear()
         if catalog is not None:
-            self._modern_excluded = frozenset(
-                make_tool_id(name, tool) for tool in catalog.excluded
-            )
-            if catalog.tools:
-                self._index_tools(name, catalog.tools)
-            if catalog.resources:
-                self._index_resources(name, catalog.resources)
-            if catalog.prompts:
-                self._index_prompts(name, catalog.prompts)
+            self._store_partition(OWNER, adapter, catalog)
         if name not in self._clients:
             self._lazy_configs.pop(name, None)
             self._servers.pop(name, None)
@@ -6840,7 +6972,7 @@ class ClientManager:
         built from it when a task was requested (rev 6)."""
         if self.modern_excluded_refusal(tool_id) is not None:
             raise AdapterRefused("schema_unsupported")
-        tool_info = self._tools.get(tool_id)
+        tool_info = self.get_tool(tool_id)
         if not tool_info:
             raise ValueError(f"Unknown tool: {tool_id}")
 
@@ -7377,7 +7509,7 @@ class ClientManager:
         timeout_ms: int = 30000,
     ) -> Any:
         """Get a prompt from a downstream server."""
-        prompt_info = self._prompts.get(prompt_id)
+        prompt_info = self.get_prompt_info(prompt_id)
         if not prompt_info:
             raise ValueError(f"Unknown prompt: {prompt_id}")
 
@@ -7419,12 +7551,22 @@ class ClientManager:
         return redact_registered_in(result)
 
     def get_tool(self, tool_id: str) -> ToolInfo | None:
-        """Get tool info by ID."""
-        return self._tools.get(tool_id)
+        """Get tool info by ID: the shared catalog, or the calling
+        principal's modern partition."""
+        found = self._tools.get(tool_id)
+        if found is not None:
+            return found
+        partition = self._modern_view()
+        return partition.tools.get(tool_id) if partition is not None else None
 
     def get_all_tools(self) -> list[ToolInfo]:
-        """Get all tools."""
-        return sorted(self._tools.values(), key=lambda tool: tool.tool_id)
+        """Get all tools: the shared catalog and the calling principal's
+        modern partition (never another caller's)."""
+        partition = self._modern_view()
+        tools = dict(self._tools)
+        if partition is not None:
+            tools.update(partition.tools)
+        return sorted(tools.values(), key=lambda tool: tool.tool_id)
 
     def _resources_with_id(self, resource_id: str) -> list[ResourceInfo]:
         """Every catalog entry whose `server_name::uri` ID is `resource_id`.
@@ -7432,9 +7574,15 @@ class ClientManager:
         same ID."""
         return [
             resource
-            for resource in self._resources.values()
+            for resource in self._all_resource_entries().values()
             if resource.resource_id == resource_id
         ]
+
+    def _all_resource_entries(self) -> dict[tuple[str, str], ResourceInfo]:
+        partition = self._modern_view()
+        if partition is None:
+            return self._resources
+        return {**self._resources, **partition.resources}
 
     def get_resource(self, resource_id: str) -> ResourceInfo | None:
         """Get resource info by ID: the one catalog entry with that ID, or
@@ -7446,7 +7594,7 @@ class ClientManager:
         """Get all resources: every `(server_name, uri)` pair, in a stable
         order."""
         return sorted(
-            self._resources.values(),
+            self._all_resource_entries().values(),
             key=lambda resource: (
                 resource.resource_id,
                 resource.server_name,
@@ -7455,12 +7603,20 @@ class ClientManager:
         )
 
     def get_prompt_info(self, prompt_id: str) -> PromptInfo | None:
-        """Get prompt info by ID."""
-        return self._prompts.get(prompt_id)
+        """Get prompt info by ID (shared, or the caller's modern partition)."""
+        found = self._prompts.get(prompt_id)
+        if found is not None:
+            return found
+        partition = self._modern_view()
+        return partition.prompts.get(prompt_id) if partition is not None else None
 
     def get_all_prompts(self) -> list[PromptInfo]:
-        """Get all prompts."""
-        return sorted(self._prompts.values(), key=lambda prompt: prompt.prompt_id)
+        """Get all prompts: shared, and the caller's modern partition."""
+        partition = self._modern_view()
+        prompts = dict(self._prompts)
+        if partition is not None:
+            prompts.update(partition.prompts)
+        return sorted(prompts.values(), key=lambda prompt: prompt.prompt_id)
 
     def get_server_status(self, name: str) -> ServerStatus | None:
         """Get server status."""

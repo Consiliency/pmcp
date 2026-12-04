@@ -11,6 +11,7 @@ import os
 import re
 import json
 import asyncio
+import inspect
 import time
 import platform
 from collections import deque
@@ -1646,9 +1647,21 @@ class GatewayTools:
             candidates.append(candidate)
         return candidates
 
+    async def _ensure_modern(self) -> None:
+        """Fetch (or refresh, when stale) the calling principal's partition
+        of the modern catalog before a shared surface reads it (v14 MODERN
+        M1c-1b). A manager without the modern adapter does nothing."""
+        ensure = getattr(self._client_manager, "ensure_modern_partition", None)
+        if callable(ensure):
+            pending = ensure()
+            # A stand-in manager answers something that is not awaitable.
+            if inspect.isawaitable(pending):
+                await pending
+
     async def catalog_search(self, input_data: dict[str, Any]) -> CatalogSearchOutput:
         """gateway.catalog_search - Search for available tools."""
         parsed = CatalogSearchInput.model_validate(input_data)
+        await self._ensure_modern()
         cli_hints = []
         scoped_advisor = self._policy_manager.scoped_advisor_active is True
         query = parsed.query.strip() if parsed.query else ""
@@ -1819,6 +1832,7 @@ class GatewayTools:
     async def describe(self, input_data: dict[str, Any]) -> SchemaCard:
         """gateway.describe - Get detailed info about a tool."""
         parsed = DescribeInput.model_validate(input_data)
+        await self._ensure_modern()
 
         # Match invoke: deny before registry lookup or lazy-start side effects.
         if not self._policy_manager.is_tool_allowed(parsed.tool_id):
@@ -1991,6 +2005,8 @@ class GatewayTools:
         # stand-in for one) leaves the legacy path untouched.
         is_modern = getattr(self._client_manager, "is_modern_tool", None)
         if callable(is_modern) and is_modern(parsed.tool_id) is True:
+            # The caller's own partition, fetched or refreshed on access.
+            await self._ensure_modern()
             reason = self._client_manager.modern_route_refusal(
                 parsed.tool_id,
                 tool_allowed=self._policy_manager.is_tool_allowed(parsed.tool_id),

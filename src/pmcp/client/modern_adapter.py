@@ -742,6 +742,11 @@ class ModernCatalog:
     excluded: frozenset[str]
     resources: list[dict[str, Any]]
     prompts: list[dict[str, Any]]
+    #: The smallest ``ttlMs`` any listing page declared, or ``None``: the
+    #: catalog is stale after it (checked on access, never on a timer).
+    ttl_ms: int | None = None
+    #: Bytes of every listing page, for the partition cache's byte bound.
+    size_bytes: int = 0
 
 
 @dataclass
@@ -773,6 +778,7 @@ class ModernAdapter:
         self._disabled = False
         self.descriptor: ModernDescriptor | None = None
         self._loopback = _loopback_named(self.config.origin)
+        self.last_ttl_ms: int | None = None
 
     # -- lifecycle --
 
@@ -1053,6 +1059,11 @@ class ModernAdapter:
                 method, params, name=None, timeout_s=self.limits.control_seconds
             )
             items = result[key]
+            ttl = result.get("ttlMs")
+            if type(ttl) is int and ttl >= 0:
+                self.last_ttl_ms = (
+                    ttl if self.last_ttl_ms is None else min(self.last_ttl_ms, ttl)
+                )
             total_bytes += len(json.dumps(items, separators=(",", ":")).encode())
             if total_bytes > self.limits.catalog_bytes:
                 raise AdapterRefused("budget_exceeded")
@@ -1094,6 +1105,7 @@ class ModernAdapter:
         return catalog
 
     async def _build(self) -> ModernCatalog:
+        self.last_ttl_ms = None
         await self.discover()
         listings = {
             method: await self.list_catalog(method)
@@ -1117,6 +1129,11 @@ class ModernAdapter:
             excluded=frozenset(excluded),
             resources=listings.get("resources/list", []),
             prompts=listings.get("prompts/list", []),
+            ttl_ms=self.last_ttl_ms,
+            size_bytes=sum(
+                len(json.dumps(items, separators=(",", ":")).encode())
+                for items in listings.values()
+            ),
         )
 
     # -- ordinary operations --

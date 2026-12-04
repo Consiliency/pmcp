@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -56,6 +57,12 @@ from pmcp.secret_registry import (
 )
 from mcp.shared.exceptions import MCPError
 from pmcp.client.manager import ClientManager
+from pmcp.client.modern_partitions import (
+    OWNER,
+    RequestLocal,
+    bound_principal,
+    principal_of,
+)
 from pmcp.client.modern_adapter import (
     ADAPTER_ERROR_CODE,
     ADAPTER_MESSAGE,
@@ -221,6 +228,21 @@ def _described_errors(handler: Any) -> Any:
 
     @functools.wraps(handler)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # The verified caller of this request selects its own partition of
+        # the modern peer's catalog (v14 MODERN M1c-1b); a request with no
+        # verified caller gets one of its own, dropped when it ends.
+        principal = principal_of(args[0]) if args else OWNER
+        try:
+            with bound_principal(principal):
+                return await _described(*args, **kwargs)
+        finally:
+            owner = getattr(handler, "__self__", None)
+            manager = getattr(owner, "_client_manager", None)
+            drop = getattr(manager, "drop_modern_partition", None)
+            if isinstance(principal, RequestLocal) and callable(drop):
+                drop(principal)
+
+    async def _described(*args: Any, **kwargs: Any) -> Any:
         replacement: Exception | None = None
         try:
             # Over HTTP the handler joins its request's lifetime: it marks
@@ -278,6 +300,17 @@ async def _modern_wire(work: Awaitable[Any]) -> Any:
     except ModernInternalError:
         raise _ModernWireError(INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE) from None
     raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
+
+
+async def _ensure_modern(manager: Any) -> None:
+    """Fetch (or refresh, when stale) the calling principal's partition of
+    the modern catalog before a shared surface reads it."""
+    ensure = getattr(manager, "ensure_modern_partition", None)
+    if callable(ensure):
+        pending = ensure()
+        # A stand-in manager answers something that is not awaitable.
+        if inspect.isawaitable(pending):
+            await pending
 
 
 def _is_modern_target(manager: Any, target_id: str) -> bool:
@@ -413,6 +446,11 @@ class GatewayServer:
         # install and at every dispatch, like a legacy server.
         self._client_manager.set_modern_server_policy(
             self._policy_manager.is_server_allowed
+        )
+        # A partition of the modern catalog built under another policy is
+        # stale (v14 MODERN M1c-1b).
+        self._client_manager.set_modern_policy_generation(
+            lambda: self._policy_manager.policy_digest
         )
 
         # Initialize gateway tools handler
@@ -994,6 +1032,8 @@ class GatewayServer:
         """Adapter for `resources/list`: proxies downstream servers + L3 guidance."""
         skills = self._skills
 
+        await _ensure_modern(self._client_manager)
+
         async def list_resources() -> list[Resource]:
             self._require_scoped_audit()
             # The complete catalog decides which URIs collide, before policy
@@ -1074,6 +1114,7 @@ class GatewayServer:
             uri: str,
         ) -> list[TextResourceContents | BlobResourceContents]:
             uri_str = str(uri)
+            await _ensure_modern(self._client_manager)
             try:
                 self._require_scoped_audit()
             except ScopedAdvisorAuditError:
@@ -1228,6 +1269,8 @@ class GatewayServer:
     ) -> ListPromptsResult:
         """Adapter for `prompts/list`: proxies downstream servers."""
 
+        await _ensure_modern(self._client_manager)
+
         async def list_prompts() -> list[Prompt]:
             self._require_scoped_audit()
             prompts = self._client_manager.get_all_prompts()
@@ -1281,6 +1324,7 @@ class GatewayServer:
                         ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
                     ) from None
                 raise
+            await _ensure_modern(self._client_manager)
             # name is the prompt_id (server::name format)
             # A modern-peer prompt: the stage-2 order, -31004 with data.reason.
             _modern_stage(

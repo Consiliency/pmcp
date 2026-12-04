@@ -1961,6 +1961,11 @@ again. That entry never takes
 the legacy route while it is opted in, also when its definition could not
 be applied.
 
+The peer's catalog is kept per caller, never shared: each verified caller
+(over stdio, the one process owner) sees only its own partition, fetched on
+first access and refetched on access when a new definition, a policy change,
+a disconnect or the peer's own `ttlMs` makes it stale. Nothing polls the peer.
+
 Every modern request uses a fresh HTTP client: no redirects (a 3xx is
 refused), no cookies, no MCP session, no resume and no retry, no proxy or
 `.netrc` from the environment, and no compressed responses. An `http`

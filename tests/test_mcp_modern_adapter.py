@@ -3785,3 +3785,386 @@ PART2.update(
         "audit_integral_float": _c1_audit_integral_float,
     }
 )
+# --- test_cache (M1c-1b: per-caller partitions) ---------------------------
+#
+# The modern catalog lives in partitions keyed by the verified caller, the
+# effective definition, its revision and the policy generation. Callers are
+# made the way production makes them: a token's verified claims become the
+# SDK user (``principal_from_claims``) and the request's user selects the
+# partition (``principal_of``); over stdio the caller is the process owner.
+
+
+class _Request:
+    def __init__(self, scope: dict[str, Any]) -> None:
+        self.scope = scope
+
+
+class _Ctx:
+    """A request context as a handler sees it: the HTTP request (or None
+    over stdio) and the client's own claims, which select nothing."""
+
+    def __init__(
+        self,
+        user: Any = None,
+        *,
+        http: bool = True,
+        host: str = "gateway.invalid",
+        client: tuple[str, int] = ("192.0.2.1", 4000),
+        requestor: str = "",
+        client_info: str = "",
+    ) -> None:
+        scope: dict[str, Any] = {
+            "type": "http",
+            "headers": [
+                (b"host", host.encode()),
+                (b"x-forwarded-for", client[0].encode()),
+                (b"x-pmcp-requestor", requestor.encode()),
+            ],
+            "client": client,
+        }
+        if user is not None:
+            scope["user"] = user
+        self.request = _Request(scope) if http else None
+        self.client_info = {"name": client_info or "client", "version": "1"}
+
+
+def _user(
+    issuer: str = "https://issuer.invalid", claim: str = "sub", value: str = "alice"
+) -> Any:
+    from pmcp.auth import ResourceServerTokenClaims
+    from pmcp.transport.principal import principal_from_claims
+
+    claims = ResourceServerTokenClaims(
+        issuer=issuer,
+        subject=value if claim == "sub" else None,
+        audience=["pmcp"],
+        scopes=[],
+        claims={claim: value},
+    )
+    return principal_from_claims(claims, claim_name=claim)
+
+
+async def _as(principal: Any, work: Any) -> Any:
+    from pmcp.client.modern_partitions import bound_principal
+
+    with bound_principal(principal):
+        return await work()
+
+
+def _principal(ctx: _Ctx) -> Any:
+    from pmcp.client.modern_partitions import principal_of
+
+    return principal_of(ctx)
+
+
+async def _listed(gw: Gateway, principal: Any) -> list[str]:
+    async def search() -> list[str]:
+        await gw.tools._ensure_modern()
+        return sorted(
+            t.tool_id for t in gw.manager.get_all_tools() if t.server_name == "peer"
+        )
+
+    return await _as(principal, search)
+
+
+def _fetches(peer: Peer) -> int:
+    return len(peer.calls("tools/list"))
+
+
+async def _cache_identity_part(gw: Gateway, peer: Peer, users: list[Any]) -> None:
+    # Each distinct verified identity gets its own partition: its own fetch,
+    # and a later catalog change reaches it without reaching the others.
+    await enabled(gw, peer)
+    base = _fetches(peer)
+    principals = [_principal(_Ctx(user)) for user in users]
+    assert len(set(principals)) == len(principals)
+    first = await _listed(gw, principals[0])
+    assert first == ["peer::echo"] and _fetches(peer) == base + 1
+    peer.tools = [ECHO, {"name": "later", "inputSchema": {"type": "object"}}]
+    for index, principal in enumerate(principals[1:], start=1):
+        assert await _listed(gw, principal) == ["peer::echo", "peer::later"]
+        assert _fetches(peer) == base + 1 + index
+    # The first caller's partition is its own, still fresh: not reused, not
+    # refetched.
+    assert await _listed(gw, principals[0]) == first
+    assert _fetches(peer) == base + len(principals)
+
+
+async def _c_issuer(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    await _cache_identity_part(
+        gw, peer, [_user(issuer="https://a.invalid"), _user(issuer="https://b.invalid")]
+    )
+
+
+async def _c_claim_name(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    await _cache_identity_part(gw, peer, [_user(claim="sub"), _user(claim="oid")])
+
+
+async def _c_original_value(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    await _cache_identity_part(gw, peer, [_user(value="alice"), _user(value="bob")])
+
+
+async def _c_normalization(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # Values a normaliser would merge stay distinct callers.
+    await _cache_identity_part(
+        gw,
+        peer,
+        [
+            _user(value="alice"),
+            _user(value="Alice"),
+            _user(value="alice "),
+            _user(value="café"),
+            _user(value="café"),
+        ],
+    )
+
+
+async def _c_spoof(gw: Gateway, peer: Peer, field: str) -> None:
+    # What a caller controls besides its token selects nothing: the same
+    # verified user with spoofed metadata is the same caller, and another
+    # user sending the first user's metadata is another caller.
+    spoof = {
+        "host": {"host": "victim.invalid"},
+        "ip": {"client": ("203.0.113.9", 1)},
+        "requestor": {"requestor": "victim"},
+        "clientinfo": {"client_info": "victim-client"},
+    }[field]
+    alice, mallory = _user(value="alice"), _user(value="mallory")
+    assert _principal(_Ctx(alice)) == _principal(_Ctx(alice, **spoof))
+    assert _principal(_Ctx(mallory, **spoof)) != _principal(_Ctx(alice, **spoof))
+    # No verified user: a partition of the request's own, never another's.
+    assert _principal(_Ctx(None, **spoof)) != _principal(_Ctx(alice))
+    await enabled(gw, peer)
+    base = _fetches(peer)
+    await _listed(gw, _principal(_Ctx(alice)))
+    peer.tools = [ECHO, {"name": "later", "inputSchema": {"type": "object"}}]
+    assert await _listed(gw, _principal(_Ctx(mallory, **spoof))) == [
+        "peer::echo",
+        "peer::later",
+    ]
+    assert await _listed(gw, _principal(_Ctx(alice, **spoof))) == ["peer::echo"]
+    assert _fetches(peer) == base + 2
+
+
+async def _c_origin(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # A new effective definition (another endpoint) ends every partition.
+    await enabled(gw, peer)
+    alice = _principal(_Ctx(_user()))
+    await _listed(gw, alice)
+    base = _fetches(peer)
+    gw.opt_in(peer.url + "?v=2")
+    assert (await gw.refresh()).ok
+    assert gw.manager._modern_partitions.keys() <= {"local-owner"}
+    await _listed(gw, alice)
+    assert _fetches(peer) == base + 2  # the owner's install, then alice's
+
+
+async def _c_revision(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # The revision is part of every partition's generation.
+    await enabled(gw, peer)
+    partition = gw.manager._modern_partitions["local-owner"]
+    config = gw.manager._modern.config
+    assert partition.generation[:2] == (config.definition_id, config.revision)
+
+
+async def _c_policy_generation(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # A policy change makes every partition stale: refetched on access.
+    await enabled(gw, peer)
+    alice = _principal(_Ctx(_user()))
+    await _listed(gw, alice)
+    base = _fetches(peer)
+    await _listed(gw, alice)
+    assert _fetches(peer) == base
+    gw.server._policy_manager._policy.tools.denylist.append("unrelated::tool")
+    await _listed(gw, alice)
+    assert _fetches(peer) == base + 1
+
+
+async def _c_disconnect(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    await enabled(gw, peer)
+    await _listed(gw, _principal(_Ctx(_user())))
+    assert len(gw.manager._modern_partitions) == 2
+    await gw.manager.disconnect_all()
+    assert gw.manager._modern_partitions == {}
+
+
+async def _c_invalidate(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    await enabled(gw, peer)
+    await _listed(gw, _principal(_Ctx(_user())))
+    gw.opt_out()
+    assert (await gw.refresh()).ok
+    assert gw.manager._modern_partitions == {}
+
+
+async def _ttl_peer(peer: Peer, ttl: int) -> None:
+    peer.override["tools/list"] = lambda seen: http(
+        200,
+        rpc(seen.body, {"resultType": "complete", "tools": peer.tools, "ttlMs": ttl}),
+    )
+
+
+async def _c_expired(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # Past the peer's declared freshness the partition is refetched on
+    # access; before it, never.
+    await _ttl_peer(peer, 300)
+    await enabled(gw, peer)
+    alice = _principal(_Ctx(_user()))
+    await _listed(gw, alice)
+    base = _fetches(peer)
+    await _listed(gw, alice)
+    assert _fetches(peer) == base
+    await asyncio.sleep(0.35)
+    await _listed(gw, alice)
+    assert _fetches(peer) == base + 1
+
+
+async def _c_stale_failure(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # A stale partition whose refetch fails serves nothing, never the stale
+    # entries: the call refuses unavailable.
+    await _ttl_peer(peer, 100)
+    await enabled(gw, peer)
+    await asyncio.sleep(0.15)
+    peer.override["tools/list"] = answer_with({"resultType": "mystery"})
+    assert await _listed(gw, "local-owner") == []
+    (reply,) = await upstream(gw, [invoke_call()])
+    wire_refused(reply, "unavailable")
+    assert peer.calls("tools/call") == []
+
+
+async def _c_zero_polls(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # Nothing refetches on a timer: past the freshness, with no access, the
+    # peer sees nothing.
+    await _ttl_peer(peer, 50)
+    await enabled(gw, peer)
+    before = len(peer.requests)
+    await asyncio.sleep(0.2)
+    assert len(peer.requests) == before
+
+
+async def _c_listing_refused(gw: Gateway, peer: Peer, kind: str) -> None:
+    # A caller's partition is published whole or not at all.
+    await enabled(gw, peer)
+    if kind == "repeated_cursor":
+        peer.list_pages["tools/list"] = [([ECHO], "c-0"), ([ECHO], "c-0")]
+    else:
+        peer.override["tools/list"] = _peer_closes
+    alice = _principal(_Ctx(_user()))
+    assert await _listed(gw, alice) == []
+    assert alice not in gw.manager._modern_partitions
+
+
+async def _c_eviction(gw: Gateway, peer: Peer, mp: Any) -> None:
+    # At the partition bound only the least recently used cache entry goes;
+    # task custody is never touched.
+    deleted: list[Any] = []
+    mp.setattr(gw.manager._tasks, "drop_server", lambda *a, **k: deleted.append(a))
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, catalog_entries=3
+    )
+    await enabled(gw, peer)
+    users = [_principal(_Ctx(_user(value=name))) for name in ("a", "b", "c")]
+    for principal in users:
+        await _listed(gw, principal)
+    assert list(gw.manager._modern_partitions) == users
+    assert "local-owner" not in gw.manager._modern_partitions
+    base = _fetches(peer)
+    await _listed(gw, users[-1])
+    assert _fetches(peer) == base
+    assert deleted == []
+
+
+async def _c_local_restart(gw: Gateway, peer: Peer, mp: Any) -> None:
+    # The stdio owner's partition is the process's: a new process (a new
+    # manager) starts with none.
+    await enabled(gw, peer)
+    assert "local-owner" in gw.manager._modern_partitions
+    restart = gw.project.parent / "restart"
+    restart.mkdir()
+    other = Gateway(restart, mp)
+    assert other.manager._modern_partitions == {}
+
+
+async def _c_tighter_ceiling(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # An existing tighter ceiling (tools per server) wins over the adapter's.
+    peer.tools = [
+        {"name": f"t{i}", "inputSchema": {"type": "object"}} for i in range(5)
+    ]
+    gw.manager._max_tools_per_server = 2
+    await enabled(gw, peer)
+    assert len(await _listed(gw, "local-owner")) == 2
+
+
+async def _c_request_local(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # A request with no verified caller (shared secret, unauthenticated
+    # loopback) fetches a partition of its own, which dies with the request
+    # -- through the registered handler, as production runs it.
+    from mcp.types import PaginatedRequestParams
+
+    await enabled(gw, peer, ("tools/call", "prompts/get"))
+    if gw.server._server is None:
+        gw.server._create_server()
+    handler = gw.server._server.get_request_handler("prompts/list")
+    base = len(peer.calls("prompts/list"))
+    for _ in range(2):
+        result = await handler.handler(_Ctx(None), PaginatedRequestParams())
+        assert "peer::greet" in [p.name for p in result.prompts]
+    assert len(peer.calls("prompts/list")) == base + 2
+    assert set(gw.manager._modern_partitions) == {"local-owner"}
+
+
+async def _c_verified_handler(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # Through the registered handler a verified caller keeps its partition
+    # across requests (one fetch), and another caller gets its own.
+    from mcp.types import PaginatedRequestParams
+
+    await enabled(gw, peer, ("tools/call", "prompts/get"))
+    if gw.server._server is None:
+        gw.server._create_server()
+    handler = gw.server._server.get_request_handler("prompts/list")
+    base = len(peer.calls("prompts/list"))
+    for user in (_user(value="alice"), _user(value="alice"), _user(value="bob")):
+        await handler.handler(_Ctx(user), PaginatedRequestParams())
+    assert len(peer.calls("prompts/list")) == base + 2
+
+
+CACHE = {
+    "issuer": _c_issuer,
+    "claim_name": _c_claim_name,
+    "original_value": _c_original_value,
+    "normalization": _c_normalization,
+    "host_spoof": lambda gw, peer, mp: _c_spoof(gw, peer, "host"),
+    "requestor_spoof": lambda gw, peer, mp: _c_spoof(gw, peer, "requestor"),
+    "ip_spoof": lambda gw, peer, mp: _c_spoof(gw, peer, "ip"),
+    "clientinfo_spoof": lambda gw, peer, mp: _c_spoof(gw, peer, "clientinfo"),
+    "origin": _c_origin,
+    "definition": _c_origin,
+    "revision": _c_revision,
+    "policy_generation": _c_policy_generation,
+    "disconnect": _c_disconnect,
+    "invalidate": _c_invalidate,
+    "expired": _c_expired,
+    "stale_refresh": _c_expired,
+    "stale_failure": _c_stale_failure,
+    "zero_polls": _c_zero_polls,
+    "repeated_cursor": lambda gw, peer, mp: _c_listing_refused(
+        gw, peer, "repeated_cursor"
+    ),
+    "incomplete_catalog": lambda gw, peer, mp: _c_listing_refused(
+        gw, peer, "incomplete"
+    ),
+    "eviction": _c_eviction,
+    "no_custody_delete": _c_eviction,
+    "local_restart": _c_local_restart,
+    "tighter_ceiling": _c_tighter_ceiling,
+    "request_local": _c_request_local,
+    "verified_handler": _c_verified_handler,
+}
+
+
+@pytest.mark.parametrize("case", list(CACHE), ids=list(CACHE))
+async def test_cache(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await CACHE[case](gw, peer, monkeypatch)
