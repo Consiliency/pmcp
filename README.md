@@ -1977,8 +1977,13 @@ fixed message `Adapter request refused` and only `data.reason` (one of
 `unsupported_result`, `request_timeout`, `request_cancelled`,
 `outcome_uncertain`); a valid downstream JSON-RPC error answers with its own
 code and the fixed message `Downstream request failed`. Neither carries peer
-text. A modern-peer tool the policy denies or hides answers `access_denied`
-before any lookup. Tools whose schemas declare `x-mcp-header` mirrors are not
+text; a downstream code PMCP or the protocol reserves, or one outside signed
+32 bits, answers `malformed_peer` instead. Before dispatch the checks run in
+one order -- route, then policy (the `servers` lists and the tool's own),
+then an installed peer, then schema exclusion -- so a later check never
+reveals what an earlier one hides. A server the `servers` policy denies is
+never installed or called. If the scoped-advisor audit cannot record a
+refusal, the answer is `unavailable`. Tools whose schemas declare `x-mcp-header` mirrors are not
 yet admitted. Disabling the peer withdraws its entries, cancels its pending
 calls and refuses new ones without replaying anything.
 

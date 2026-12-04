@@ -1955,28 +1955,41 @@ class GatewayTools:
         trace_context = self._extract_trace_context(input_data)
         parsed = InvokeInput.model_validate(input_data)
 
-        # Policy denial must happen before registry lookup or lazy-start so an
-        # out-of-scope server cannot be started as a side effect of inspection.
-        if not self._policy_manager.is_tool_allowed(parsed.tool_id):
-            server_name = parsed.tool_id.split("::", 1)[0]
-            is_modern = getattr(self._client_manager, "is_modern_tool", None)
-            if callable(is_modern) and is_modern(parsed.tool_id) is True:
-                # A modern-peer tool the policy denies or hides: the adapter
-                # refusal, before any lookup, mirror or schema use.
-                refused = AdapterRefused("access_denied")
+        # A modern-peer tool takes the contract's stage-2 order before
+        # anything else: route, then policy (server and tool), then an
+        # installed adapter, then schema exclusion. The first that applies
+        # answers -31004 with data.reason through the upstream handler, so a
+        # later stage cannot reveal what an earlier one hides. Only a real
+        # reason string refuses: a manager without the modern adapter (or a
+        # stand-in for one) leaves the legacy path untouched.
+        is_modern = getattr(self._client_manager, "is_modern_tool", None)
+        if callable(is_modern) and is_modern(parsed.tool_id) is True:
+            reason = self._client_manager.modern_route_refusal(
+                parsed.tool_id,
+                tool_allowed=self._policy_manager.is_tool_allowed(parsed.tool_id),
+            )
+            if isinstance(reason, str):
+                denied = reason == "access_denied"
                 self._audit(
                     method="gateway.invoke",
                     action="invoke",
                     outcome="refused",
                     started_at=audit_started_at,
-                    server_name=server_name,
+                    # The operator's entry name (the match above), not the
+                    # caller's spelling.
+                    server_name=self._client_manager.modern_entry_name(),
                     tool_id=parsed.tool_id,
-                    auth_state="policy_denied",
-                    auth_event="policy_denied",
-                    error=f"{ADAPTER_MESSAGE} (access_denied)",
+                    auth_state="policy_denied" if denied else "none",
+                    auth_event="policy_denied" if denied else None,
+                    error=f"{ADAPTER_MESSAGE} ({reason})",
                     trace_context=trace_context,
                 )
-                raise refused
+                raise AdapterRefused(reason)
+
+        # Policy denial must happen before registry lookup or lazy-start so an
+        # out-of-scope server cannot be started as a side effect of inspection.
+        if not self._policy_manager.is_tool_allowed(parsed.tool_id):
+            server_name = parsed.tool_id.split("::", 1)[0]
             error = make_error(
                 ErrorCode.E402_TOOL_DENIED,
                 tool_id=parsed.tool_id,
@@ -2002,26 +2015,6 @@ class GatewayTools:
                 auth_state="policy_denied",
                 feedback_hint=self._feedback_hint(),
             )
-
-        # A modern-peer tool excluded at schema ingestion refuses after
-        # authorization and before any lookup or mirror use (v14 MODERN).
-        # Only a real reason string refuses: a manager without the modern
-        # adapter (or a stand-in for one) leaves the legacy path untouched.
-        route_refusal = getattr(self._client_manager, "modern_route_refusal", None)
-        reason = route_refusal(parsed.tool_id) if callable(route_refusal) else None
-        if isinstance(reason, str):
-            refused = AdapterRefused(reason)
-            self._audit(
-                method="gateway.invoke",
-                action="invoke",
-                outcome="refused",
-                started_at=audit_started_at,
-                tool_id=parsed.tool_id,
-                error=f"{ADAPTER_MESSAGE} ({reason})",
-                trace_context=trace_context,
-            )
-            # The upstream handler answers -31004 with data.reason.
-            raise refused
 
         # Check if tool exists in registry
         tool_info = self._client_manager.get_tool(parsed.tool_id)

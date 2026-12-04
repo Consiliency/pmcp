@@ -532,6 +532,80 @@ class TestModernRawIngress:
         if status == 413:
             assert r.text == "Payload Too Large"
 
+    @pytest.mark.parametrize(
+        ("content_length", "extra", "status"),
+        [
+            # Leading zeros are stripped before the bounded comparison.
+            ("000000000000000000011", [], 413),
+            ("000000000000000000010", [], 401),
+            ("000000000000000000000", [], 401),
+            ("1" + "0" * 40, [], 413),
+            # Transfer-Encoding present: the length is not the framing, so
+            # authentication comes first.
+            ("11", [(b"transfer-encoding", b"chunked")], 401),
+            # Not plain decimal: the ordinary order.
+            ("+11", [], 401),
+            ("1_1", [], 401),
+        ],
+        ids=[
+            "zero_padded_over",
+            "zero_padded_at_cap",
+            "zero_padded_zero",
+            "huge",
+            "transfer_encoding",
+            "signed",
+            "underscore",
+        ],
+    )
+    async def test_modern_raw_ingress_reads_no_body(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        content_length: str,
+        extra: list[tuple[bytes, bytes]],
+        status: int,
+    ) -> None:
+        """At the endpoint itself: the decision reads not one body byte, and
+        the 413 closes the connection so the declared body is never drained."""
+        from starlette.requests import Request
+
+        client = self._client(monkeypatch)
+        endpoint = next(
+            route.endpoint for route in client.app.routes if route.path == "/mcp"
+        )
+        reads = 0
+
+        async def receive() -> dict:
+            nonlocal reads
+            reads += 1
+            raise AssertionError("body read")
+
+        headers = [
+            (b"mcp-protocol-version", b"2026-07-28"),
+            (b"content-length", content_length.encode()),
+            *extra,
+        ]
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp",
+                "root_path": "",
+                "scheme": "http",
+                "query_string": b"",
+                "http_version": "1.1",
+                "headers": headers,
+                "server": ("localhost", 80),
+                "client": ("127.0.0.1", 1234),
+            },
+            receive,
+        )
+        reply = await endpoint(request)
+        assert reply.status_code == status
+        assert reads == 0
+        if status == 413:
+            assert reply.headers["connection"] == "close"
+            assert reply.body == b"Payload Too Large"
+
     def test_authenticated_over_cap_still_413(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

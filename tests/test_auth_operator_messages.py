@@ -1024,7 +1024,9 @@ _LOG_TEMPLATES = _log_templates()
 def test_the_log_templates_are_collected() -> None:
     assert _NON_CONSTANT_LOGS == [], f"non-constant log templates: {_NON_CONSTANT_LOGS}"
     # +2 v14 C4: the derived-metadata and deprecated-parameter warnings
-    assert len(_LOG_TEMPLATES) == 18, _LOG_TEMPLATES
+    # +1 v14 MODERN M1b: the pre-authentication modern 413 (a constant)
+    assert len(_LOG_TEMPLATES) == 19, _LOG_TEMPLATES
+    assert "handle_mcp [%s]: 413 modern raw ingress" in _LOG_TEMPLATES
     assert "Streamable-HTTP session manager started" in _LOG_TEMPLATES
 
 

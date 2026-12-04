@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from collections.abc import Awaitable
 from typing import Any, Literal
 
 import jsonschema
@@ -255,6 +256,21 @@ class _ModernWireError(MCPError):
     reason or the peer's integer code."""
 
 
+async def _modern_wire(work: Awaitable[Any]) -> Any:
+    """Await a resource read or prompt get, answering a modern-peer refusal
+    as -31004 with data.reason and a relayable peer error under its own
+    code, each with a fixed message (v14 MODERN M1b). Anything else is
+    raised unchanged."""
+    try:
+        return await work
+    except AdapterRefused as refused:
+        reason = refused.reason
+    except ModernPeerError as peer_error:
+        code = peer_error.code
+        raise _ModernWireError(code, DOWNSTREAM_PEER_ERROR_MESSAGE) from None
+    raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
+
+
 class GatewayServer:
     """MCP Gateway Server."""
 
@@ -360,6 +376,11 @@ class GatewayServer:
             max_concurrent_spawns=self._max_concurrent_spawns,
             project_root=self._project_root,
             catalog_events=self._catalog_events,
+        )
+        # The modern downstream peer honours the server-level policy at
+        # install and at every dispatch, like a legacy server.
+        self._client_manager.set_modern_server_policy(
+            self._policy_manager.is_server_allowed
         )
 
         # Initialize gateway tools handler
@@ -617,23 +638,39 @@ class GatewayServer:
                         result = await self._gateway_tools.invoke(arguments)
                     except AdapterRefused as refused:
                         # The modern downstream adapter's closed refusal:
-                        # -31004, the fixed message and only data.reason.
-                        self._record_modern_failure(
-                            audited_name, audited_arguments, "AdapterRefused"
+                        # -31004, the fixed message and only data.reason. A
+                        # policy refusal is recorded "denied". If the record
+                        # cannot be written, the answer is withheld: the
+                        # refusal is "unavailable", whatever the real reason.
+                        reason = refused.reason
+                        audited = self._record_modern_failure(
+                            audited_name,
+                            audited_arguments,
+                            "AdapterRefused",
+                            "denied" if reason == "access_denied" else "failure",
                         )
                         raise _ModernWireError(
                             ADAPTER_ERROR_CODE,
                             ADAPTER_MESSAGE,
-                            {"reason": refused.reason},
+                            {"reason": reason if audited else "unavailable"},
                         ) from None
                     except ModernPeerError as peer_error:
-                        # A valid downstream error keeps its code, under a
-                        # fixed message.
-                        self._record_modern_failure(
-                            audited_name, audited_arguments, "ModernPeerError"
-                        )
+                        # A relayable downstream error keeps its code, under
+                        # a fixed message -- once its record is written.
+                        code = peer_error.code
+                        if not self._record_modern_failure(
+                            audited_name,
+                            audited_arguments,
+                            "ModernPeerError",
+                            "failure",
+                        ):
+                            raise _ModernWireError(
+                                ADAPTER_ERROR_CODE,
+                                ADAPTER_MESSAGE,
+                                {"reason": "unavailable"},
+                            ) from None
                         raise _ModernWireError(
-                            peer_error.code, DOWNSTREAM_PEER_ERROR_MESSAGE
+                            code, DOWNSTREAM_PEER_ERROR_MESSAGE
                         ) from None
                 elif name == "gateway.refresh":
                     result = await self._gateway_tools.refresh(arguments)
@@ -825,17 +862,22 @@ class GatewayServer:
         gateway_tool: str | None,
         arguments: Any,
         error_type: str,
-    ) -> None:
-        """The scoped audit record of a modern refusal: its class only."""
+        terminal_status: Literal["denied", "failure"],
+    ) -> bool:
+        """The scoped audit record of a modern refusal: its class and
+        terminal status only. ``False`` when the record could not be
+        written."""
         try:
             self._record_scoped_invocation(
                 gateway_tool=gateway_tool,
-                terminal_status="failure",
+                terminal_status=terminal_status,
                 arguments=arguments,
                 result={"error_type": error_type},
             )
         except ScopedAdvisorAuditError:
             logger.error("Scoped advisor audit channel failed")
+            return False
+        return True
 
     async def _handle_list_resources(
         self,
@@ -981,7 +1023,7 @@ class GatewayServer:
             if not self._client_manager.is_resource_origin_online(resolved.server_name):
                 raise ResourceReadRefused("not_connected")
 
-            result = await self._client_manager.read_resource(resolved)
+            result = await _modern_wire(self._client_manager.read_resource(resolved))
             # Exact-value redaction of resolved secrets (Consiliency/pmcp#487
             # plan 3.7), unconditional -- of everything but the blobs the
             # manager admitted, which are forwarded byte-identical.
@@ -1095,7 +1137,9 @@ class GatewayServer:
             if not self._policy_manager.is_prompt_allowed(name):
                 raise ValueError(f"Prompt blocked by policy: {name}")
 
-            result = await self._client_manager.get_prompt(name, arguments)
+            result = await _modern_wire(
+                self._client_manager.get_prompt(name, arguments)
+            )
             result = redact_registered_in(result)
 
             # Convert result to GetPromptResult

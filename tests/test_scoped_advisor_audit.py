@@ -1889,6 +1889,7 @@ async def test_modern_refusals_answer_as_wire_errors(tmp_path: Path) -> None:
     errors: list[Exception] = [
         AdapterRefused("schema_unsupported"),
         ModernPeerError(-32050),
+        AdapterRefused("access_denied"),
     ]
     server._gateway_tools.invoke = refusing  # type: ignore[method-assign]
     with pytest.raises(MCPError) as refused:
@@ -1904,10 +1905,61 @@ async def test_modern_refusals_answer_as_wire_errors(tmp_path: Path) -> None:
         -32050,
         "Downstream request failed",
     )
+    with pytest.raises(MCPError) as denied:
+        await _call(server, "gateway.invoke", baseline)
+    assert denied.value.error.data == {"reason": "access_denied"}
     await server.shutdown()
-    records = _call_records(audit_path)
-    assert [r["terminal_status"] for r in records[-2:]] == ["failure", "failure"]
-    assert "schema_unsupported" not in audit_path.read_text()
+    from pmcp.scoped_advisor_audit import _digest
+
+    records = _call_records(audit_path)[-3:]
+    # The stored fields themselves: the tool, the terminal status (a policy
+    # refusal is "denied"), and a result digest of the exception class alone.
+    assert [(r["event"], r["gateway_tool"], r["terminal_status"]) for r in records] == [
+        ("audit.invocation", "gateway.invoke", "failure"),
+        ("audit.invocation", "gateway.invoke", "failure"),
+        ("audit.invocation", "gateway.invoke", "denied"),
+    ]
+    assert [r["redacted_result_digest"] for r in records] == [
+        _digest({"error_type": "AdapterRefused"}),
+        _digest({"error_type": "ModernPeerError"}),
+        _digest({"error_type": "AdapterRefused"}),
+    ]
+    text = audit_path.read_text()
+    assert "schema_unsupported" not in text and "-32050" not in text
+
+
+@pytest.mark.asyncio
+async def test_modern_refusal_withheld_when_audit_fails(tmp_path: Path) -> None:
+    """v14 MODERN M1b r1: if the refusal's record cannot be written, the
+    answer is withheld -- -31004 unavailable, never the real reason."""
+    from mcp.shared.exceptions import MCPError
+
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    tool = _gateway_tools_by_name()["gateway.invoke"]
+    baseline = _declared_baseline(tool, correlated=True)
+    server, _audit_path = _scoped_server(tmp_path)
+
+    async def refusing(arguments: dict) -> dict:
+        raise errors.pop(0)
+
+    def failing_record(**_fields: Any) -> None:
+        raise ScopedAdvisorAuditError("audit sink failed")
+
+    errors: list[Exception] = [
+        AdapterRefused("schema_unsupported"),
+        ModernPeerError(-32050),
+    ]
+    server._gateway_tools.invoke = refusing  # type: ignore[method-assign]
+    server._record_scoped_invocation = failing_record  # type: ignore[method-assign]
+    for _ in range(2):
+        with pytest.raises(MCPError) as withheld:
+            await _call(server, "gateway.invoke", baseline)
+        assert (withheld.value.error.code, withheld.value.error.data) == (
+            -31004,
+            {"reason": "unavailable"},
+        )
+    await server.shutdown()
 
 
 @pytest.mark.asyncio
