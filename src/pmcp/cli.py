@@ -2446,7 +2446,10 @@ async def run_doctor(args: argparse.Namespace) -> None:
         selected = [config for config in configs if config.name == args.probe]
         # Modern definitions use their own operator credential. Even resolving
         # unused legacy headers would let project placeholders gate this probe.
-        if selected and selected[0].modern_definition is not None:
+        if selected and (
+            selected[0].modern_definition is not None
+            or selected[0].modern_refusal is not None
+        ):
             config: ResolvedServerConfig | None = selected[0]
             missing: dict[str, list[str]] = {}
             unavailable: dict[str, str] = {}
