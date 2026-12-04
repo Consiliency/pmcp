@@ -40,6 +40,7 @@ from typing import Any
 import anyio
 import httpx2
 
+from pmcp.client.modern_partitions import current_principal
 from pmcp.client.result_guard import sanitize_files_metadata
 from pmcp.types import ModernPeerConfig
 
@@ -163,6 +164,9 @@ class AdapterLimits:
     json_depth: int = 64
     json_nodes: int = 65_536
     inflight: int = 32
+    #: Of those, at most this many for one caller: the shared pool is not a
+    #: channel one caller can fill to starve or observe the others.
+    inflight_per_caller: int = 8
     schema_bytes: int = 256 << 10
     schema_depth: int = 64
     schema_nodes: int = 16_384
@@ -762,6 +766,7 @@ class ModernPending:
     label: str
     started_at: float
     timeout_s: float
+    principal: Any = None
 
 
 @dataclass
@@ -996,6 +1001,12 @@ class ModernAdapter:
             raise AdapterRefused("unqualified_route")
         if len(self._pending) >= self.limits.inflight:
             raise AdapterRefused("budget_exceeded")
+        principal = current_principal()
+        mine = sum(
+            1 for entry in self._pending.values() if entry.principal == principal
+        )
+        if mine >= self.limits.inflight_per_caller:
+            raise AdapterRefused("budget_exceeded")
         request_id = next(self._ids)
         self._pending[request_id] = ModernPending(
             request_id,
@@ -1004,6 +1015,7 @@ class ModernAdapter:
             label,
             self.clock(),
             timeout_s,
+            principal,
         )
         timed_out = False
         try:

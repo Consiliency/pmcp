@@ -2622,6 +2622,13 @@ REFUSAL_ORDER = [
     "bare_uri_no_oracle",
     "prompts_list_server_policy",
     "audit_integral_float",
+    # #545 (M1c-2a)
+    "reserved_uri_before_fetch",
+    "catalog_search_server_filter",
+    "all_hidden_ambiguous",
+    "legacy_prompt_server_policy",
+    "inflight_per_caller",
+    "initialize_instructions_shared",
 ]
 
 
@@ -4550,3 +4557,154 @@ async def test_cache(
     async with Peer() as peer:
         gw = Gateway(tmp_path, monkeypatch)
         await CACHE[case](gw, peer, monkeypatch)
+
+
+async def _c2_reserved_uri_before_fetch(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # A malformed or non-canonical reserved URI is refused invalid_uri before
+    # anything reaches the peer.
+    from pmcp.resource_routing import ResourceReadRefused
+
+    # Nothing kept: every request would refetch the resources listing.
+    peer.override["resources/list"] = lambda seen: http(
+        200,
+        rpc(
+            seen.body,
+            {
+                "resultType": "complete",
+                "resources": [{"uri": "mem://doc", "name": "doc"}],
+                "ttlMs": 0,
+            },
+        ),
+    )
+    await enabled(gw, peer, ("resources/read",))
+    assert gw.manager._modern_partitions == {}
+    before = len(peer.requests)
+    for uri in ("pmcp://other/x", "pmcp://resource/bad", "PMCP://resource/abc"):
+        with pytest.raises(ResourceReadRefused) as caught:
+            await _read_wire(gw, uri)
+        assert caught.value.reason == "invalid_uri"
+    assert len(peer.requests) == before
+
+
+async def _c2_catalog_search_server_filter(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # A search narrowed to another server does not fetch the modern
+    # partition; an unfiltered one does.
+    await _ttl_peer(peer, 0)
+    await enabled(gw, peer)
+    before = len(peer.requests)
+    await gw.tools.catalog_search({"query": "echo", "filters": {"server": "other"}})
+    assert len(peer.requests) == before
+    result = await gw.tools.catalog_search({"query": "echo"})
+    assert len(peer.requests) > before
+    assert "peer::echo" in json.dumps(result.model_dump(mode="json"))
+
+
+async def _c2_all_hidden_ambiguous(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # A bare URI two origins list, both hidden, answers what a nonexistent
+    # URI answers -- not ambiguous_uri.
+    from pmcp.resource_routing import ResourceReadRefused
+
+    await enabled(gw, peer, ("resources/read",))
+    gw.manager._index_resources("legacy", [{"uri": "mem://doc", "name": "doc"}])
+    with pytest.raises(ResourceReadRefused) as visible:
+        await _read_wire(gw, "mem://doc")
+    assert visible.value.reason == "ambiguous_uri"
+    gw.server._policy_manager._policy.resources.denylist[:] = ["*"]
+    answers = []
+    for uri in ("mem://doc", "mem://none"):
+        with pytest.raises(ValueError) as caught:
+            await _read_wire(gw, uri)
+        answers.append(str(caught.value).replace(uri, "<uri>"))
+    assert answers == ["Unknown resource: <uri>"] * 2
+    assert peer.calls("resources/read") == []
+
+
+async def _c2_legacy_prompt_server_policy(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # prompts/get applies the server-level policy to legacy prompts too.
+    gw.manager._index_prompts("legacy", [{"name": "hello"}])
+    deny_server(gw, deny=("legacy",))
+    with pytest.raises(ValueError, match="Prompt blocked by policy"):
+        await _prompt_wire(gw, "legacy::hello")
+    deny_server(gw)
+    with pytest.raises(Exception) as caught:
+        await _prompt_wire(gw, "legacy::hello")
+    assert "blocked by policy" not in str(caught.value)
+
+
+async def _c2_inflight_per_caller(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # One caller cannot fill the shared pool: past its own share it is
+    # refused budget_exceeded while another caller is still served.
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, inflight_per_caller=1
+    )
+    await enabled(gw, peer)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(seen: Seen) -> bytes:
+        if seen.body["params"]["arguments"].get("text") == "held":
+            entered.set()
+            await release.wait()
+        return _text_result(seen, "ok")
+
+    peer.override["tools/call"] = held
+    first = asyncio.create_task(gw.invoke(text="held"))
+    await asyncio.wait_for(entered.wait(), 5)
+    assert refusal(await gw.invoke(text="second")) == "budget_exceeded"
+    bob = _principal(_Ctx(_user(value="bob")))
+    other = await _as(bob, lambda: gw.invoke(text="bob"))
+    assert other.ok
+    release.set()
+    assert (await asyncio.wait_for(first, 5)).ok
+
+
+async def _c2_initialize_instructions_shared(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # The capability summary (the initialize instructions every caller
+    # receives) is computed from the shared catalog only: under a
+    # request-local principal no modern partition, the owner's included,
+    # contributes.
+    import ast
+    import inspect
+
+    import pmcp.server as module
+    from pmcp.client.modern_partitions import bound_principal, new_request_local
+
+    await enabled(gw, peer)
+    assert gw.manager.get_tool("peer::echo") is not None
+    with bound_principal(new_request_local()):
+        assert [t for t in gw.manager.get_all_tools() if t.server_name == "peer"] == []
+    source = inspect.getsource(module.GatewayServer.initialize)
+    tree = ast.parse(source.lstrip())
+    bound = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        and any(
+            "new_request_local" in ast.unparse(item.context_expr) for item in node.items
+        )
+        and "get_all_tools" in ast.unparse(node)
+    ]
+    assert bound, "initialize computes its tools under a request-local principal"
+
+
+PART2.update(
+    {
+        "reserved_uri_before_fetch": _c2_reserved_uri_before_fetch,
+        "catalog_search_server_filter": _c2_catalog_search_server_filter,
+        "all_hidden_ambiguous": _c2_all_hidden_ambiguous,
+        "legacy_prompt_server_policy": _c2_legacy_prompt_server_policy,
+        "inflight_per_caller": _c2_inflight_per_caller,
+        "initialize_instructions_shared": _c2_initialize_instructions_shared,
+    }
+)

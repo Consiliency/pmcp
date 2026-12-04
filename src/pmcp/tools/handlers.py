@@ -1680,7 +1680,14 @@ class GatewayTools:
             return await self._catalog_search(parsed)
 
     async def _catalog_search(self, parsed: CatalogSearchInput) -> CatalogSearchOutput:
-        await self._ensure_modern()
+        server_filter = parsed.filters.server if parsed.filters else None
+        modern_entry = getattr(self._client_manager, "modern_entry_name", None)
+        if not (
+            server_filter and callable(modern_entry) and server_filter != modern_entry()
+        ):
+            # A search narrowed to another server never fetches the modern
+            # partition (#545); its total then counts only what is cached.
+            await self._ensure_modern()
         cli_hints = []
         scoped_advisor = self._policy_manager.scoped_advisor_active is True
         query = parsed.query.strip() if parsed.query else ""

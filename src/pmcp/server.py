@@ -104,6 +104,8 @@ from pmcp.resource_routing import (
     UnknownResource,
     content_resource_uri,
     decode_qualified_resource_uri,
+    has_utf8_encoding,
+    is_reserved_resource_uri,
     listed_resource_uris,
     redact_resource_result,
     resolve_resource_uri,
@@ -1185,6 +1187,11 @@ class GatewayServer:
                         before_fetch=True,
                     )
                     await _ensure_modern(self._client_manager, "resources/read")
+            elif is_reserved_resource_uri(uri_str) or not has_utf8_encoding(uri_str):
+                # A malformed or non-canonical reserved URI is refused exactly
+                # as resolution would refuse it, before anything reaches the
+                # peer (#545).
+                raise ResourceReadRefused("invalid_uri")
             else:
                 await _ensure_modern(self._client_manager, "resources/read")
 
@@ -1200,6 +1207,19 @@ class GatewayServer:
                 )
             except UnknownResource:
                 raise ValueError(f"Unknown resource: {uri_str}") from None
+            except ResourceReadRefused as refused:
+                # Two origins list this bare URI. If the policy hides every
+                # one of them, the answer is what a nonexistent URI gets: an
+                # all-hidden collision is not distinguishable (#545).
+                hidden = refused.reason == "ambiguous_uri" and not any(
+                    self._policy_manager.is_server_allowed(entry.server_name)
+                    and self._policy_manager.is_resource_allowed(entry.resource_id)
+                    for entry in self._client_manager.get_all_resources()
+                    if entry.uri == uri_str
+                )
+                if hidden:
+                    raise ValueError(f"Unknown resource: {uri_str}") from None
+                raise
 
             # A bare (unqualified) URI resolves from the whole catalog, so a
             # modern resource the policy hides answers exactly what a
@@ -1383,7 +1403,18 @@ class GatewayServer:
                 method="prompts/get",
             )
             # Check policy
-            if not self._policy_manager.is_prompt_allowed(name):
+            prompt_info = self._client_manager.get_prompt_info(name)
+            prompt_server = (
+                prompt_info.server_name
+                if prompt_info is not None
+                else name.partition("::")[0]
+            )
+            # The server-level policy too, as resources/read applies it
+            # (#545): a denied server's prompt is refused.
+            if not (
+                self._policy_manager.is_prompt_allowed(name)
+                and self._policy_manager.is_server_allowed(prompt_server)
+            ):
                 raise ValueError(f"Prompt blocked by policy: {name}")
 
             result = await _modern_wire(
@@ -1523,9 +1554,14 @@ class GatewayServer:
 
         statuses = self._client_manager.get_all_server_statuses()
         online = sum(1 for s in statuses if s.status.value == "online")
+        # The shared catalog only: the capability summary becomes the
+        # initialize instructions every caller receives, so no caller's
+        # modern partition (the owner's included) may contribute to it.
+        with bound_principal(new_request_local()):
+            shared_tools = self._client_manager.get_all_tools()
         tools = [
             tool
-            for tool in self._client_manager.get_all_tools()
+            for tool in shared_tools
             if self._policy_manager.is_server_allowed(tool.server_name)
             and self._policy_manager.is_tool_allowed(tool.tool_id)
         ]
