@@ -66,6 +66,15 @@ def discovery(seen, **extra):
 @pytest.mark.parametrize(
     "case",
     [
+        "pinned_direct_control",
+        "gateway_control",
+        "coexist_http_stdio",
+        "legacy_20251125",
+        "legacy_20250618",
+        "legacy_20250326",
+        "legacy_20241105",
+        "provenance",
+        "modern_stdio_refused",
         "probe_redaction",
         "probe_installed_identity",
         "probe_redirect",
@@ -76,6 +85,15 @@ def discovery(seen, **extra):
     ],
 )
 async def test_peer_controls(case, tmp_path, monkeypatch, capsys, caplog):
+    if case in {"pinned_direct_control", "gateway_control"}:
+        await direct_gateway_control(case, tmp_path, monkeypatch, capsys)
+        return
+    if case.startswith("legacy_") or case in {"coexist_http_stdio", "provenance"}:
+        await legacy_control(case, tmp_path, monkeypatch, capsys)
+        return
+    if case == "modern_stdio_refused":
+        await modern_stdio_refused(tmp_path, monkeypatch, capsys)
+        return
     gateway = Gateway(tmp_path, monkeypatch)
     async with Peer() as peer, Peer() as target:
         gateway.opt_in(peer.url)
@@ -365,3 +383,199 @@ async def test_modern_probe_rechecks_operator_source(gate, tmp_path, monkeypatch
         assert (
             await probe_eligible_target(config, timeout=3, project_root=gateway.project)
         ).reason == "none"
+
+
+async def modern_stdio_refused(tmp_path, monkeypatch, capsys):
+    from pmcp import cli
+    from pmcp.config.loader import load_configs
+
+    gateway = Gateway(tmp_path, monkeypatch)
+    async with Peer() as peer:
+        gateway.opt_in(peer.url)
+        data = json.loads(gateway.operator.read_text())
+        entry = data["mcpServers"]["peer"]
+        entry.pop("url")
+        entry.update(type="local", command="fixture-no-spawn")
+        gateway.operator.write_text(json.dumps(data))
+        config = next(
+            c
+            for c in load_configs(
+                project_root=gateway.project, custom_config_path=gateway.operator
+            )
+            if c.name == "peer"
+        )
+        assert config.modern_refusal is not None
+        assert config.modern_definition is None
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("refused modern entry entered legacy resolution/probe")
+
+        with monkeypatch.context() as gate:
+            gate.setattr(cli, "_status_header_resolution", forbidden)
+            gate.setattr(probe, "probe_server", forbidden)
+            gate.setattr(asyncio, "create_subprocess_exec", forbidden)
+            report = await doctor(gateway, monkeypatch, capsys)
+        assert report["reason"] == "unavailable"
+        assert peer.requests == []
+        gateway.opt_in(peer.url)
+        assert (await doctor(gateway, monkeypatch, capsys))["reason"] == "none"
+        assert (await gateway.refresh()).ok
+        assert (await gateway.invoke()).ok
+        await gateway.manager.disconnect_all()
+
+
+async def direct_gateway_control(case, tmp_path, monkeypatch, capsys):
+    """Fixture stand-in only; this is not qualification of the pinned package."""
+    gateway = Gateway(tmp_path, monkeypatch)
+    async with Peer() as peer:
+        gateway.opt_in(peer.url)
+        meta = {
+            META_VERSION: REVISION,
+            META_INFO: {"name": "pmcp", "version": version("pmcp")},
+            META_CAPS: {},
+        }
+
+        async def direct(method, params):
+            headers = {
+                "MCP-Protocol-Version": REVISION,
+                "Mcp-Method": method,
+                "Accept": "application/json, text/event-stream",
+            }
+            if "name" in params:
+                headers["Mcp-Name"] = params["name"]
+            async with httpx2.AsyncClient(follow_redirects=False) as client:
+                response = await client.post(
+                    peer.url,
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 17,
+                        "method": method,
+                        "params": {**params, "_meta": meta},
+                    },
+                )
+            assert response.status_code == 200
+            return response.json()["result"]
+
+        # A direct endpoint-only/invalid discovery must not authorize dispatch.
+        peer.override["server/discover"] = lambda seen: http(200, b"{")
+        assert (await doctor(gateway, monkeypatch, capsys))["reason"] == "malformed"
+        assert not (await gateway.refresh()).ok
+        assert not peer.calls("tools/call")
+        peer.override.clear()
+        try:
+            discovered = await direct("server/discover", {})
+            assert discovered["supportedVersions"] == [REVISION]
+            listed = await direct("tools/list", {})
+            assert listed["tools"][0]["name"] == "echo"
+            result = await direct(
+                "tools/call",
+                {"name": "echo", "arguments": {"text": "read-only-control"}},
+            )
+            assert result["resultType"] == "complete"
+            direct_seen = peer.calls("tools/call")[-1]
+            assert (await doctor(gateway, monkeypatch, capsys))["reason"] == "none"
+            assert (await gateway.refresh()).ok
+            out = await gateway.invoke(text="read-only-control")
+            assert out.ok
+            assert len(peer.calls("tools/call")) == 2
+            via_gateway = peer.calls("tools/call")[-1]
+            for key in ("name", "arguments"):
+                assert (
+                    via_gateway.body["params"][key] == direct_seen.body["params"][key]
+                )
+            assert {
+                k: v
+                for k, v in via_gateway.body["params"]["_meta"].items()
+                if k != "progressToken"
+            } == meta
+            assert type(via_gateway.body["params"]["_meta"]["progressToken"]) is int
+            assert via_gateway.header("mcp-name") == ["echo"]
+            assert via_gateway.header("mcp-method") == ["tools/call"]
+            assert via_gateway.header("mcp-protocol-version") == [REVISION]
+            assert not peer.calls("initialize")
+            assert out.result == result
+            assert out.result["resultType"] == "complete"
+        finally:
+            await gateway.manager.disconnect_all()
+
+
+async def legacy_control(case, tmp_path, monkeypatch, capsys):
+    from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+    from tests.fixtures.mcp_wire.stdio import StdioPeer
+
+    revision = {
+        "legacy_20251125": "2025-11-25",
+        "legacy_20250618": "2025-06-18",
+        "legacy_20250326": "2025-03-26",
+        "legacy_20241105": "2024-11-05",
+    }.get(case, "2025-11-25")
+    gateway = Gateway(tmp_path, monkeypatch)
+    legacy = StdioPeer(revision)
+    legacy.install(monkeypatch)
+    config = ResolvedServerConfig(
+        name="legacy",
+        source="custom",
+        config=LocalMcpServerConfig(command="fixture-no-spawn"),
+    )
+    async with Peer() as peer:
+        gateway.opt_in(peer.url)
+        try:
+            assert (await gateway.refresh()).ok
+            assert await gateway.manager.connect_server(config, retry=False) == []
+            managed = gateway.manager._clients["legacy"]
+            assert managed.status.protocol_version == revision
+            assert [f["method"] for f in legacy.frames] == [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "resources/list",
+                "prompts/list",
+            ]
+            before = gateway.manager.get_tool("legacy::echo").model_dump()
+            assert before["server_name"] == "legacy" and before["tool_name"] == "echo"
+            assert before["risk_hint_source"] == "server"
+            assert before["risk_hint_trusted"] is False
+            public_before = (
+                await gateway.tools.catalog_search({"filters": {"server": "legacy"}})
+            ).results
+            assert len(public_before) == 1
+            card = public_before[0]
+            assert (card.tool_id, card.server, card.tool_name) == (
+                "legacy::echo",
+                "legacy",
+                "echo",
+            )
+            assert card.risk_hint_source == card.risk_hint_basis == "server"
+            assert card.risk_hint_trusted is False
+            assert (await doctor(gateway, monkeypatch, capsys))["reason"] == "none"
+            outputs = await asyncio.gather(
+                gateway.invoke(text="modern-control"),
+                gateway.invoke_raw(
+                    {"tool_id": "legacy::echo", "arguments": {"text": "control"}}
+                ),
+            )
+            assert all(o.ok for o in outputs), outputs
+            assert "legacy:control" in str(outputs[1].result)
+            assert "legacy:control" not in str(outputs[0].result)
+            assert gateway.manager.get_tool("legacy::echo").model_dump() == before
+            public_after = (
+                await gateway.tools.catalog_search({"filters": {"server": "legacy"}})
+            ).results
+            assert public_after == public_before
+            assert gateway.manager._clients["legacy"] is managed
+            assert len([f for f in legacy.frames if f["method"] == "tools/call"]) == 1
+            assert len(peer.calls("tools/call")) == 1
+            assert not peer.calls("initialize")
+            assert all(f["method"] != "server/discover" for f in legacy.frames)
+            # The same bare tool name belongs to two different catalog owners.
+            assert gateway.manager.get_tool("peer::echo").server_name == "peer"
+            assert not (
+                await gateway.invoke_raw({"tool_id": "missing::echo", "arguments": {}})
+            ).ok
+            assert len(peer.calls("tools/call")) == 1
+            assert len([f for f in legacy.frames if f["method"] == "tools/call"]) == 1
+        finally:
+            await gateway.manager.disconnect_all()
+            legacy.close()
+        assert legacy.returncode == 0

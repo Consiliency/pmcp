@@ -14,8 +14,8 @@ Implement Phase 4 against the [ratified adapter contract](../specs/mcp-downstrea
 
 ## Interface Freeze Gates
 
-- [ ] IF-0-MODERN-1 — Freeze the qualified config, manager dispatch, result admission and probe interfaces after M3 records both endpoint paths, SDK versions and legacy controls. Downstream lanes consume only the qualified routes.
-- [ ] IF-M2 (plan-local, before SL-1 starts) — Freeze the proposed immutable `ModernPeerConfig(origin, revision, route_allowlist, credential_ref, definition_id, server_name, endpoint)` (amended at SL-0 review: `server_name` and `endpoint` locate the configured entry and its POST path, and feed `definition_id`), the operator-only loader result `ModernPeerConfig | None` and the async manager callback `on_modern_config_changed(previous, current)`. Removal and project shadowing deliver `current=None`. Enter via authorized `gateway.refresh` (`GatewayTools.refresh`), which rereads effective configuration. Wire change delivery into accepted refreshes. V0 replaces only the consumer with a recorder. V1 invokes the same route with force when work is pending and observes the real callback effects. Calling the callback directly cannot satisfy either gate. SL-1 implements the runtime consumer.
+- [x] IF-0-MODERN-1 — M3 freezes the implemented config, manager dispatch, result admission and probe interfaces against both SDK legs and direct/gateway fixture paths plus all four legacy controls. This implementation interface freeze does not qualify the external endpoint: the owner receipt remains pending under EC-MODERN-3. Downstream lanes consume only these routes within their own gates. See the [canonical contract freeze](../specs/mcp-downstream-adapter.md#m3-interface-freeze-and-evidence-boundary).
+- [x] IF-M2 (plan-local, before SL-1 starts) — Freeze the proposed immutable `ModernPeerConfig(origin, revision, route_allowlist, credential_ref, definition_id, server_name, endpoint)` (amended at SL-0 review: `server_name` and `endpoint` locate the configured entry and its POST path, and feed `definition_id`), the operator-only loader result `ModernPeerConfig | None` and the async manager callback `on_modern_config_changed(previous, current)`. Removal and project shadowing deliver `current=None`. Enter via authorized `gateway.refresh` (`GatewayTools.refresh`), which rereads effective configuration. Wire change delivery into accepted refreshes. V0 replaces only the consumer with a recorder. V1 invokes the same route with force when work is pending and observes the real callback effects. Calling the callback directly cannot satisfy either gate. SL-1 implements the runtime consumer.
 - [ ] IF-0-VC-2 (plan-local) — Every oracle below has a production-entry positive control and a named negative parameter. Packet receipts record collected node IDs, actual counts, bytes/dispatches and fixed outcomes. An absent parameter or direct qualification leaves the corresponding EC open.
 
 ## Lane Index & Dependencies
@@ -84,16 +84,16 @@ legs, passed the normal, production-limit and Skills-heavy packets and
 
 - **Owned files**: `src/pmcp/client/probe.py`, `src/pmcp/cli_commands/doctor.py`, `tests/test_mcp_modern_probe.py`, `README.md`, `CHANGELOG.md`, `specs/mcp-downstream-adapter.md`
 - **Interfaces consumed**: manager dispatch from SL-1
-- **Interfaces provided**: IF-0-MODERN-1 after pilot qualification
+- **Interfaces provided**: IF-0-MODERN-1 implementation freeze; external pilot qualification remains EC-MODERN-3
 - test: Write the named production-path pairs first and record their intended failures.
 - impl: Exercise the probe through doctor. Pair each synthetic outcome with a successful fresh call. The owner separately compares direct and gateway observations on the exact pilot, recording effective host build, runtime, flags, approval mode, eligibility, binds and package integrity privately.
 - verify: V2 below.
 
-| Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
-|---|---|---|---|---|---|
-| SL-2.1 | test | SL-1.3 | tests/test_mcp_modern_probe.py | `test_peer_controls` | V2 |
-| SL-2.2 | impl | SL-2.1 | lane-owned integration files | (none) | V2 |
-| SL-2.3 | verify | SL-2.2 | packet evidence | (none) | V2 |
+| Task ID | Type | Depends on | Files in scope | Tests owned | Test command | Status |
+|---|---|---|---|---|---|---|
+| SL-2.1 | test | SL-1.3 | tests/test_mcp_modern_probe.py | `test_peer_controls` | V2 | Done: all 16 fixture IDs, both SDK legs |
+| SL-2.2 | impl | SL-2.1 | lane-owned integration files | (none) | V2 | Done: doctor integration and canonical contract |
+| SL-2.3 | verify | SL-2.2 | packet evidence | (none) | V2 | Fixture packet done; owner endpoint receipt pending |
 
 ### M1 production-path oracles
 
@@ -188,7 +188,13 @@ Compare the selected JUnit case IDs with the inventory as well: every required c
 
 - [x] EC-MODERN-1 — A valid route reaches the peer once. Unauthorized metadata, network schema retrieval, partial catalogs or any incorrect refusal falsify the gate. Proving and falsifying pairs: `tests/test_mcp_modern_config.py::test_operator_gate`, `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_mirrors`, `tests/test_mcp_modern_adapter.py::test_schema`, `tests/test_mcp_modern_adapter.py::test_limits`, `tests/test_mcp_modern_adapter.py::test_production_limits`, `tests/test_mcp_modern_adapter.py::test_refusal_order`.
 - [x] EC-MODERN-2 — One complete result reaches its authorized caller. Replay, cross-request leakage, an enabled extension or failed independent call falsifies the gate. Proving and falsifying pairs: `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_results`, `tests/test_mcp_modern_adapter.py::test_request_lifecycle`, `tests/test_mcp_modern_adapter.py::test_cache`.
-- [ ] EC-MODERN-3 — Both direct and gateway pilot receipts and all legacy controls are required. A missing direct observation, changed authorization/redaction/provenance or inferred support leaves the gate open. Proving and falsifying pairs: `tests/test_mcp_modern_probe.py::test_peer_controls`.
+- [ ] EC-MODERN-3 — All 16 fixture controls are complete on both SDK legs, including direct/gateway comparison and all four legacy revisions. The owner-only pinned endpoint receipt is still pending; both direct and gateway pilot receipts and all legacy controls are required. A missing direct observation, changed authorization/redaction/provenance or inferred support leaves the gate open. Proving and falsifying pairs: `tests/test_mcp_modern_probe.py::test_peer_controls`.
+
+### M3 fixture closeout
+
+The nine remaining `test_peer_controls` IDs use in-process fixture peers: `pinned_direct_control`, `gateway_control`, `coexist_http_stdio`, `modern_stdio_refused`, `legacy_20251125`, `legacy_20250618`, `legacy_20250326`, `legacy_20241105`, and `provenance`. “Pinned” names the intended candidate control, not verified package bytes: no external package is fetched or started by these tests. The [M3 packet](modern-m3-probe.md) records both SDK legs and the separate owner checklist.
+
+Closeout scope amendment: IF-0-MODERN-1 freezes implementation interfaces from this fixture evidence while EC-MODERN-3 continues to require the actual endpoint receipt. This does not promote fixture support into runtime qualification. IF-0-VC-2 remains open for that direct qualification requirement.
 
 ## Spec Closeout Plan
 
@@ -199,4 +205,4 @@ Compare the selected JUnit case IDs with the inventory as well: every required c
 - redaction posture: `metadata_only`
 - downstream handling: document the exact qualified route, bounds, revisions and explicit refusals, then hand IF-0-MODERN-1 to feature owners. Missing or malformed evidence is non-human `blocker_class=contract_bug`. A changed contract requires review before reliance.
 
-Record the peer error code rule in the adapter contract at closeout: a downstream JSON-RPC error code is relayed only if it is a signed 32-bit integer outside the reserved set (-31001..-31004, -32020..-32022, -32700, -32600..-32603); otherwise the answer is -31004 malformed_peer. Edit the raw-ingress wording: the pre-auth 413 applies to a declared Content-Length without Transfer-Encoding; a chunked body is authenticated first. Record the metaschema clarification in the adapter contract at closeout: the offline metaschemas bundled with the locked `jsonschema` release satisfy the bundled-metaschema requirement (no copied directory); remote or file `$ref` resolution stays refused. Record the mirror clarification in the adapter contract at closeout: wrong argument type or unsafe integer yields HTTP 400 / -32020 header_mismatch. Invalid JSON numbers and duplicate members yield -31004 malformed_peer.
+Canonical update applied in M3 slice 2, including amendments 1–5 (audit-first stage 2, config gates and struck era row, explicit literal-loopback mode, inbound preflight scope and the Skills relay handoff). The adapter contract now records the peer error code rule: a downstream JSON-RPC error code is relayed only if it is a signed 32-bit integer outside the reserved set (-31001..-31004, -32020..-32022, -32700, -32600..-32603); otherwise the answer is -31004 malformed_peer. The raw-ingress wording now states: the pre-auth 413 applies to a declared Content-Length without Transfer-Encoding; a chunked body is authenticated first. The metaschema clarification is recorded: the offline metaschemas bundled with the locked `jsonschema` release satisfy the bundled-metaschema requirement (no copied directory); remote or file `$ref` resolution stays refused. The mirror clarification is recorded: wrong argument type or unsafe integer yields HTTP 400 / -32020 header_mismatch. Invalid JSON numbers and duplicate members yield -31004 malformed_peer.

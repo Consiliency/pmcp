@@ -44,6 +44,9 @@ async def probe_eligible_target(
     )
     from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
+    if config.modern_refusal is not None:
+        return ProbeReport(config.name, "unknown", reason="unavailable")
+
     deadline = asyncio.get_running_loop().time() + timeout
     if config.modern_definition is not None:
         from pmcp.client.manager import _GATEWAY_INBOUND_CREDENTIALS

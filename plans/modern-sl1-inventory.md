@@ -1,15 +1,15 @@
 # MODERN SL-1 parameter closeout inventory
 
-Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` require collected IDs **and passing, non-skipped JUnit** on both releases. Production and complexity cases are now done, citing the designated-host run on the #554 merge commit, both SDK legs. The SL-2 gate remains open. Seven M3 controls now have passing JUnit on both SDKs in #555; see [the probe packet](modern-m3-probe.md) for the nine remaining IDs and owner qualification.
+Both SDK 2.2.0 and SDK 2.3.0 have the same results below. `done` and `mapped` require collected IDs **and passing, non-skipped JUnit** on both releases. Production and complexity cases are now done, citing the designated-host run on the #554 merge commit, both SDK legs. The SL-2 gate remains open. All sixteen M3 fixture controls now have passing JUnit on both SDKs; see [the probe packet](modern-m3-probe.md) for the separate pending owner endpoint qualification.
 
-| SDK | Complete development packet |
+| SDK | Historical M1d development packet |
 |---|---|
 | 2.2.0 | 4301 passed, 3 skipped, 44 deselected in 572.18s (0:09:32) |
 | 2.3.0 | 4301 passed, 3 skipped, 44 deselected in 559.43s (0:09:19) |
 
 The three skips are existing Python 3.11-only lifetime/teardown cases in the prepared Python 3.10 environments. No active SL-1 row is skipped. The 44 deselections are 42 designated-host slow cases and two scaling checks excluded from the development packet.
 
-Status totals: **271 done, 11 mapped, nine SL2-pending, one struck** (290 planned rows plus two mandatory complexity oracles). See [closeout commands and scope](modern-sl1-closeout.md).
+Status totals: **280 done, 11 mapped, one struck** (290 planned rows plus two mandatory complexity oracles). See [closeout commands and scope](modern-sl1-closeout.md).
 
 ## Designated-host closeout
 
@@ -25,7 +25,7 @@ The designated-host run on the #554 merge commit, both SDK legs, completed on
 JUnit count assertions and `modern_closeout.py --require-slow` passed on both
 legs. The two generated inventories were identical: 292 rows — 264 done,
 11 mapped, 16 SL2-pending and one struck. The current table additionally marks
-the seven #555 M3 controls done; those are separate from this SL-1 run. The run completed without interruption, timeout or OOM. Private
+all sixteen M3 fixture controls done; those are separate from this SL-1 run. The run completed without interruption, timeout or OOM. Private
 receipts retain the execution details; this metadata summary closes SL-1,
 EC-MODERN-1 and EC-MODERN-2, not endpoint qualification or SL-2.
 
@@ -282,15 +282,15 @@ EC-MODERN-1 and EC-MODERN-2, not endpoint qualification or SL-2.
 | `test_cache` | `unauth_refusal` | mapped | `tests/test_mcp_modern_adapter.py::test_cache_http[unauth_refusal]`; amendment 5: HTTP proof |
 | `test_cache` | `local_restart` | done |  |
 | `test_cache` | `tighter_ceiling` | done |  |
-| `test_peer_controls` | `pinned_direct_control` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `gateway_control` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `coexist_http_stdio` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `modern_stdio_refused` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `legacy_20251125` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `legacy_20250618` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `legacy_20250326` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `legacy_20241105` | SL2-pending | M3 / SL-2 |
-| `test_peer_controls` | `provenance` | SL2-pending | M3 / SL-2 |
+| `test_peer_controls` | `pinned_direct_control` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `gateway_control` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `coexist_http_stdio` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `modern_stdio_refused` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `legacy_20251125` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `legacy_20250618` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `legacy_20250326` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `legacy_20241105` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
+| `test_peer_controls` | `provenance` | done | M3 fixture evidence, both SDK legs; owner endpoint receipt separate |
 | `test_peer_controls` | `denial` | done | #555 M3 probe packet, both SDK legs |
 | `test_peer_controls` | `probe_redaction` | done | #555 M3 probe packet, both SDK legs |
 | `test_peer_controls` | `probe_installed_identity` | done | #555 M3 probe packet, both SDK legs |
