@@ -16,6 +16,8 @@ from unittest.mock import MagicMock
 
 import jsonschema
 import pytest
+
+from pmcp.client.modern_adapter import AdapterRefused, ModernPeerError
 from mcp.server.connection import Connection
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
@@ -1512,6 +1514,8 @@ def test_open_containers_see_every_nullable_object_argument() -> None:
 #: Constructor arguments for raised exception classes whose `__init__` needs
 #: more than a message. A new such class fails `_raised_exceptions` loudly.
 _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
+    # v14 MODERN M1b: gateway.invoke's wire answer for a modern refusal.
+    "_ModernWireError": (-31004, "Adapter request refused", {"reason": "unavailable"}),
     "UnsupportedProtocolVersion": (),
     "UnsupportedResult": ("interaction_required",),
     "HTTPError": ("https://example.invalid/", 500, "stub handler failed", None, None),
@@ -1807,7 +1811,21 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
             )
 
     records_per_case = []
-    for error in [None, *_raised_exceptions()]:
+    raised_errors = _raised_exceptions()
+    # gateway.invoke answers a modern-peer refusal or peer error as a
+    # JSON-RPC error, not as tool content (v14 MODERN M1b): that wire error
+    # passes through every handler unchanged, and the invoke refusals take
+    # their own exit -- both in `test_modern_refusals_answer_as_wire_errors`.
+    raised_errors = [
+        error
+        for error in raised_errors
+        if type(error).__name__ != "_ModernWireError"
+        and not (
+            tool_name == "gateway.invoke"
+            and isinstance(error, (AdapterRefused, ModernPeerError))
+        )
+    ]
+    for error in [None, *raised_errors]:
         stub.error = error
         reference = await _call(server, tool_name, baseline)
         del reference
@@ -1852,6 +1870,96 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
         len(_generated_keys(declared, _TAGS[1])),
         url_hash=not containers,
     )
+
+
+@pytest.mark.asyncio
+async def test_modern_refusals_answer_as_wire_errors(tmp_path: Path) -> None:
+    """v14 MODERN M1b: a modern-peer refusal from gateway.invoke answers
+    -31004 with only data.reason, a peer error its own code; each writes one
+    record carrying the exception class only, and no caller value."""
+    from mcp.shared.exceptions import MCPError
+
+    tool = _gateway_tools_by_name()["gateway.invoke"]
+    baseline = _declared_baseline(tool, correlated=True)
+    server, audit_path = _scoped_server(tmp_path)
+
+    async def refusing(arguments: dict) -> dict:
+        raise errors.pop(0)
+
+    errors: list[Exception] = [
+        AdapterRefused("schema_unsupported"),
+        ModernPeerError(-32050),
+        AdapterRefused("access_denied"),
+    ]
+    server._gateway_tools.invoke = refusing  # type: ignore[method-assign]
+    with pytest.raises(MCPError) as refused:
+        await _call(server, "gateway.invoke", baseline)
+    assert (refused.value.error.code, refused.value.error.message) == (
+        -31004,
+        "Adapter request refused",
+    )
+    assert refused.value.error.data == {"reason": "schema_unsupported"}
+    with pytest.raises(MCPError) as peer:
+        await _call(server, "gateway.invoke", baseline)
+    assert (peer.value.error.code, peer.value.error.message) == (
+        -32050,
+        "Downstream request failed",
+    )
+    with pytest.raises(MCPError) as denied:
+        await _call(server, "gateway.invoke", baseline)
+    assert denied.value.error.data == {"reason": "access_denied"}
+    await server.shutdown()
+    from pmcp.scoped_advisor_audit import _digest
+
+    records = _call_records(audit_path)[-3:]
+    # The stored fields themselves: the tool, the terminal status (a policy
+    # refusal is "denied"), and a result digest of the exception class alone.
+    assert [(r["event"], r["gateway_tool"], r["terminal_status"]) for r in records] == [
+        ("audit.invocation", "gateway.invoke", "failure"),
+        ("audit.invocation", "gateway.invoke", "failure"),
+        ("audit.invocation", "gateway.invoke", "denied"),
+    ]
+    assert [r["redacted_result_digest"] for r in records] == [
+        _digest({"error_type": "AdapterRefused"}),
+        _digest({"error_type": "ModernPeerError"}),
+        _digest({"error_type": "AdapterRefused"}),
+    ]
+    text = audit_path.read_text()
+    assert "schema_unsupported" not in text and "-32050" not in text
+
+
+@pytest.mark.asyncio
+async def test_modern_refusal_withheld_when_audit_fails(tmp_path: Path) -> None:
+    """v14 MODERN M1b r1: if the refusal's record cannot be written, the
+    answer is withheld -- -31004 unavailable, never the real reason."""
+    from mcp.shared.exceptions import MCPError
+
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    tool = _gateway_tools_by_name()["gateway.invoke"]
+    baseline = _declared_baseline(tool, correlated=True)
+    server, _audit_path = _scoped_server(tmp_path)
+
+    async def refusing(arguments: dict) -> dict:
+        raise errors.pop(0)
+
+    def failing_record(**_fields: Any) -> None:
+        raise ScopedAdvisorAuditError("audit sink failed")
+
+    errors: list[Exception] = [
+        AdapterRefused("schema_unsupported"),
+        ModernPeerError(-32050),
+    ]
+    server._gateway_tools.invoke = refusing  # type: ignore[method-assign]
+    server._record_scoped_invocation = failing_record  # type: ignore[method-assign]
+    for _ in range(2):
+        with pytest.raises(MCPError) as withheld:
+            await _call(server, "gateway.invoke", baseline)
+        assert (withheld.value.error.code, withheld.value.error.data) == (
+            -31004,
+            {"reason": "unavailable"},
+        )
+    await server.shutdown()
 
 
 @pytest.mark.asyncio

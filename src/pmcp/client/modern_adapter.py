@@ -46,7 +46,9 @@ from pmcp.types import ModernPeerConfig
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ADAPTER_ERROR_CODE",
     "ADAPTER_MESSAGE",
+    "DOWNSTREAM_PEER_ERROR_MESSAGE",
     "ADAPTER_REASONS",
     "AdapterLimits",
     "AdapterRefused",
@@ -86,6 +88,9 @@ ADAPTER_REASONS: frozenset[str] = frozenset(
 
 #: JSON-RPC code of an adapter refusal on the upstream wire.
 ADAPTER_ERROR_CODE = -31004
+#: The fixed message of a valid downstream JSON-RPC error relayed upstream
+#: under its own code (the peer's message is never kept).
+DOWNSTREAM_PEER_ERROR_MESSAGE = "Downstream request failed"
 
 _META_VERSION = "io.modelcontextprotocol/protocolVersion"
 _META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
@@ -423,6 +428,20 @@ def check_generated_headers(
 # --- Result admission ----------------------------------------------------
 
 
+#: Codes a downstream error may not be relayed under: PMCP's own refusals
+#: (-31001..-31004), the protocol's header/version errors (-32020..-32022)
+#: and JSON-RPC's reserved errors (-32700, -32600..-32603).
+_RESERVED_PEER_CODES = frozenset(
+    {*range(-31004, -31000), *range(-32022, -32019), -32700, *range(-32603, -32599)}
+)
+
+
+def relayable_peer_code(code: int) -> bool:
+    """A downstream JSON-RPC error code PMCP may relay as its own: a signed
+    32-bit integer outside the reserved codes."""
+    return -(2**31) <= code < 2**31 and code not in _RESERVED_PEER_CODES
+
+
 def admit_envelope(message: Any, request_id: int) -> dict[str, Any]:
     """The ``result`` of a JSON-RPC response to ``request_id``.
 
@@ -445,7 +464,12 @@ def admit_envelope(message: Any, request_id: int) -> dict[str, Any]:
             or not isinstance(error.get("message"), str)
         ):
             raise AdapterRefused("malformed_peer")
-        raise ModernPeerError(error["code"])
+        code = error["code"]
+        if not relayable_peer_code(code):
+            # Out of range, or a code PMCP or the protocol reserves: relaying
+            # it would let the peer speak for the gateway.
+            raise AdapterRefused("malformed_peer")
+        raise ModernPeerError(code)
     result = message["result"]
     if not isinstance(result, dict):
         raise AdapterRefused("malformed_peer")

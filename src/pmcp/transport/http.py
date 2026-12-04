@@ -476,6 +476,39 @@ def _literal_route(path: str, *, endpoint: Any, name: str) -> Route:
     return route
 
 
+#: The one raw ``MCP-Protocol-Version`` value that selects the modern
+#: pre-authentication size refusal (compared byte for byte).
+_MODERN_MARKER = b"2026-07-28"
+
+
+def _modern_marker(raw_headers: Any) -> bool:
+    """Exactly one ``MCP-Protocol-Version`` field (name compared as ASCII,
+    case-insensitively) whose raw value is the modern revision's bytes."""
+    values = [
+        value
+        for name, value in raw_headers
+        if isinstance(name, bytes) and name.lower() == b"mcp-protocol-version"
+    ]
+    return len(values) == 1 and values[0] == _MODERN_MARKER
+
+
+def _declared_over_cap(content_length: str | None, chunked: bool) -> bool:
+    """A declared ``Content-Length`` over the body cap. Only plain decimal
+    digits count, leading zeros stripped before a bounded comparison (no
+    big-number parse), and only when no ``Transfer-Encoding`` is present:
+    then the length is not the framing, so authentication comes first. An
+    unparseable value leaves the ordinary order too."""
+    if chunked or not content_length:
+        return False
+    if not content_length.isascii() or not content_length.isdigit():
+        return False
+    digits = content_length.lstrip("0") or "0"
+    cap = str(_MAX_BODY_BYTES)
+    if len(digits) != len(cap):
+        return len(digits) > len(cap)
+    return digits > cap
+
+
 def create_http_app(
     mcp_server: Server,
     auth_token: str | None = None,
@@ -846,6 +879,30 @@ def create_http_app(
         if _host_rejected(request):
             logger.debug("handle_mcp [%s]: 403 invalid host", request_id)
             return _reject(403, AuthMessage.FORBIDDEN)
+
+        # The modern raw-ingress cap (v14 MODERN M1b): a POST that carries
+        # exactly one MCP-Protocol-Version field whose bytes are the modern
+        # revision, and declares a body over the cap, gets the value-free 413
+        # before authentication. The marker selects only this early size
+        # refusal and grants nothing; no body byte is read to select it.
+        # Anything else -- no marker, a duplicate, another value -- keeps the
+        # ordinary order (authentication first).
+        if (
+            request.method == "POST"
+            and _modern_marker(request.scope.get("headers", ()))
+            and _declared_over_cap(
+                request.headers.get("content-length"),
+                "transfer-encoding" in request.headers,
+            )
+        ):
+            # Not one body byte is read, and the connection is closed: the
+            # declared body is never drained into the server.
+            logger.debug("handle_mcp [%s]: 413 modern raw ingress", request_id)
+            return Response(
+                "Payload Too Large",
+                status_code=413,
+                headers={"Connection": "close"},
+            )
 
         if effective_auth_mode == "shared-secret":
             incoming = request.headers.get("authorization", "")

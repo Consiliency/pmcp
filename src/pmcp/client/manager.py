@@ -1838,6 +1838,9 @@ class ClientManager:
         self._modern_building: ModernAdapter | None = None
         self._modern_entry: str | None = None
         self._modern_binding: str | None = None
+        # The gateway's server-level policy, as wired by GatewayServer; a
+        # manager used on its own allows every server, as legacy does.
+        self._modern_server_allowed: Callable[[str], bool] = lambda _name: True
         self._modern_limits: AdapterLimits = MODERN_DEFAULT_LIMITS
         self._modern_excluded: frozenset[str] = frozenset()
         self._tools: dict[str, ToolInfo] = {}
@@ -6525,6 +6528,50 @@ class ClientManager:
         """``schema_unsupported`` for a modern tool excluded at ingestion."""
         return "schema_unsupported" if tool_id in self._modern_excluded else None
 
+    def modern_entry_name(self) -> str | None:
+        """The entry the effective modern definition names (installed or
+        not); the operator's own name, never a caller's."""
+        return self._modern_entry
+
+    def is_modern_tool(self, tool_id: str) -> bool:
+        """Does ``tool_id`` name a tool of the entry the effective modern
+        definition occupies (installed or not)?"""
+        server, separator, _name = tool_id.partition("::")
+        return bool(separator) and server == self._modern_entry
+
+    def set_modern_server_policy(self, allowed: Callable[[str], bool]) -> None:
+        """The gateway's server-level policy (``servers`` allow/deny): a
+        modern peer it denies is never installed and never dispatched to."""
+        self._modern_server_allowed = allowed
+
+    def modern_route_refusal(
+        self, tool_id: str, *, tool_allowed: bool = True
+    ) -> str | None:
+        """The stage-2 adapter refusal a call to ``tool_id`` gets, before any
+        lookup, mirror or schema use, in the contract's order (the first that
+        applies wins, so no later stage can reveal what an earlier one
+        hides):
+
+        1. ``unqualified_route`` -- the opted-in entry under an upstream
+           binding this slice does not qualify (HTTP-serving gateways);
+        2. ``access_denied`` -- the server or the tool is denied or hidden by
+           the current policy (``tool_allowed`` is the caller's tool check);
+        3. ``unavailable`` -- no adapter is installed for the entry (its
+           definition could not be applied, or the peer is gone);
+        4. ``schema_unsupported`` -- a tool excluded at schema ingestion.
+
+        ``None`` for a legacy tool, which is never refused here."""
+        if not self.is_modern_tool(tool_id):
+            return None
+        if self._modern_binding != "local_stdio":
+            return "unqualified_route"
+        server = tool_id.partition("::")[0]
+        if not tool_allowed or not self._modern_server_allowed(server):
+            return "access_denied"
+        if self._modern_adapter_for(server) is None:
+            return "unavailable"
+        return self.modern_excluded_refusal(tool_id)
+
     def _modern_adapter_for(self, server_name: str) -> ModernAdapter | None:
         adapter = self._modern
         if adapter is not None and adapter.config.server_name == server_name:
@@ -6612,6 +6659,9 @@ class ClientManager:
         fixed refusal. Never contacts the peer."""
         credential: str | None = None
         reference = current.credential_ref
+        if not self._modern_server_allowed(current.server_name):
+            # The server-level policy denies the entry: not applied.
+            raise ModernConfigRefused()
         if reference is not None:
             if reference in _GATEWAY_INBOUND_CREDENTIALS:
                 raise ModernConfigRefused()
@@ -6725,6 +6775,8 @@ class ClientManager:
     ) -> dict[str, Any]:
         if self._modern_binding != "local_stdio":
             raise AdapterRefused("unqualified_route")
+        if not self._modern_server_allowed(adapter.config.server_name):
+            raise AdapterRefused("access_denied")
         return await adapter.call(
             method, params, timeout_s=timeout_ms / 1000, label=label
         )

@@ -33,6 +33,7 @@ from pmcp.client.modern_adapter import (
     ADAPTER_MESSAGE,
     AdapterLimits,
     AdapterRefused,
+    ModernPeerError,
     admit_tool_schema,
     parse_bounded_json,
 )
@@ -266,9 +267,33 @@ class Gateway:
         return await self.tools.refresh(arguments)
 
     async def invoke(self, tool: str = "echo", **arguments: Any) -> Any:
-        return await self.tools.invoke(
-            {"tool_id": f"peer::{tool}", "arguments": arguments or {"text": "hi"}}
-        )
+        """``gateway.invoke``. A modern refusal or peer error is raised to the
+        upstream handler (M1b: it answers -31004 / the peer's code, pinned by
+        ``test_refusal_order``); here it is read back as a failed output."""
+        try:
+            return await self.tools.invoke(
+                {"tool_id": f"peer::{tool}", "arguments": arguments or {"text": "hi"}}
+            )
+        except (AdapterRefused, ModernPeerError) as refused:
+            return Failed(errors=[str(refused)])
+
+    async def invoke_raw(self, payload: dict[str, Any]) -> Any:
+        try:
+            return await self.tools.invoke(payload)
+        except (AdapterRefused, ModernPeerError) as refused:
+            return Failed(errors=[str(refused)])
+
+
+@dataclass
+class Failed:
+    """A modern refusal as ``gateway.invoke`` callers see it in-process."""
+
+    errors: list[str]
+    ok: bool = False
+    result: Any = None
+
+    def model_dump(self, mode: str = "json") -> dict[str, Any]:
+        return {"ok": self.ok, "errors": self.errors, "result": self.result}
 
 
 def refusal(output: Any) -> str | None:
@@ -547,7 +572,7 @@ async def _http_binding(gw: Gateway, peer: Peer, **_: Any) -> None:
     await enabled(gw, peer)
     assert peer.requests == [] and gw.manager.get_tool("peer::echo") is None
     out = await gw.invoke()
-    assert not out.ok and "E301" in " ".join(out.errors)
+    assert refusal(out) == "unqualified_route"
     connect = await gw.tools.connect_server({"server_name": "peer"})
     assert not connect.ok or not peer.requests
     assert peer.requests == []
@@ -1553,6 +1578,7 @@ def _schema_case(kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 LIMITS = [
+    "sse_split_crlf",
     "sse_long_line",
     "json_scan_linear",
     "nodes_before_parse",
@@ -1577,6 +1603,29 @@ LIMITS = [
 async def test_limits(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if case == "sse_split_crlf":
+        # CRLF framing one byte per chunk: every CR arrives alone at the end
+        # of the buffer and must be looked at again with the next byte, or
+        # the blank line is never seen and the stream ends inside an event.
+        from pmcp.client.modern_adapter import decode_sse
+
+        first = b'{"jsonrpc":"2.0","method":"notifications/message"}'
+        second = b'{"jsonrpc":"2.0","id":1,"result":{}}'
+        body = b"event: message\r\ndata: " + first + b"\r\n\r\n"
+        body += b"data: " + second + b"\r\n\r\n"
+
+        async def one_byte() -> AsyncIterator[bytes]:
+            for index in range(len(body)):
+                yield body[index : index + 1]
+
+        events = [
+            event
+            async for event in decode_sse(
+                one_byte(), event_bytes=1 << 16, response_bytes=1 << 16
+            )
+        ]
+        assert events == [first, second]
+        return
     if case == "sse_long_line":
         # One long line delivered in tiny chunks is scanned once: 4x the
         # bytes must cost well under 16x the time, for 1- and 64-byte chunks.
@@ -2062,19 +2111,27 @@ async def test_results(
             assert (await gw.invoke()).ok
         elif case == "non_200_error":
             await enabled(gw, peer)
-            peer.override["tools/call"] = lambda s: http(
-                400,
-                json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": s.body["id"],
-                        "error": {"code": -32020, "message": SENTINEL},
-                    }
-                ).encode(),
-            )
+
+            def status_400(code: int) -> Responder:
+                return lambda s: http(
+                    400,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": s.body["id"],
+                            "error": {"code": code, "message": SENTINEL},
+                        }
+                    ).encode(),
+                )
+
+            # A relayable code keeps its code; a reserved one (-32020, the
+            # header-mismatch code) is refused rather than relayed (M1b r1).
+            peer.override["tools/call"] = status_400(-32050)
             out = await gw.invoke()
-            assert not out.ok and "-32020" in " ".join(out.errors)
+            assert not out.ok and "-32050" in " ".join(out.errors)
             no_sentinel(out.model_dump(mode="json"), caplog.text)
+            peer.override["tools/call"] = status_400(-32020)
+            assert refusal(await gw.invoke()) == "malformed_peer"
             del peer.override["tools/call"]
             assert (await gw.invoke()).ok
         elif case == "peer_error":
@@ -2243,7 +2300,7 @@ async def test_request_lifecycle(
             release, ids = await _two_concurrent(gw, peer)
             if case in ("timeout_a", "release_timeout", "late_response"):
                 a = asyncio.create_task(
-                    gw.tools.invoke(
+                    gw.invoke_raw(
                         {
                             "tool_id": "peer::echo",
                             "arguments": {"text": "A"},
@@ -2382,3 +2439,594 @@ async def test_decode_sse_lone_cr_blank_line_at_eof(tail: bytes) -> None:
         async for item in decode_sse(chunks(), event_bytes=1024, response_bytes=4096)
     ]
     assert got == [b"a"]
+
+
+# --- test_refusal_order (M1b: the upstream wire) --------------------------
+#
+# Each case enters through the gateway's own low-level server, as a modern
+# stdio client does (2026-07-28 envelope, no initialize), calls
+# gateway.invoke on the opted-in peer's tool, and reads the JSON-RPC answer:
+# -31004, the fixed message and only data.reason for an adapter refusal. The
+# paired successful sibling runs on the same stream right after.
+
+ENVELOPE = {
+    META_VERSION: REVISION,
+    META_INFO: {"name": "modern-test", "version": "1"},
+    META_CAPS: {},
+}
+
+
+async def upstream(gw: Gateway, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+    import anyio
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.shared.message import SessionMessage
+    from mcp_types.jsonrpc import jsonrpc_message_adapter
+
+    if gw.server._server is None:
+        gw.server._create_server()
+    low = gw.server._server
+    replies: list[Any] = []
+    async with create_client_server_memory_streams() as (client, served):
+        read, write = client
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                low.run, served[0], served[1], low.create_initialization_options()
+            )
+            for rid, (method, params) in enumerate(calls, start=1):
+                message = jsonrpc_message_adapter.validate_python(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "method": method,
+                        "params": {**params, "_meta": dict(ENVELOPE)},
+                    }
+                )
+                await write.send(SessionMessage(message))
+                with anyio.fail_after(20):
+                    while True:
+                        received = await read.receive()
+                        payload = received.message.model_dump(
+                            by_alias=True, exclude_none=True
+                        )
+                        if payload.get("id") == rid:
+                            replies.append(payload)
+                            break
+            group.cancel_scope.cancel()
+    return replies
+
+
+def invoke_call(
+    tool: str = "echo", timeout_ms: int | None = None, **arguments: Any
+) -> tuple[str, dict[str, Any]]:
+    invoke: dict[str, Any] = {
+        "tool_id": f"peer::{tool}",
+        "arguments": arguments or {"text": "hi"},
+    }
+    if timeout_ms is not None:
+        invoke["options"] = {"timeout_ms": timeout_ms}
+    return ("tools/call", {"name": "gateway.invoke", "arguments": invoke})
+
+
+def wire_refused(reply: dict[str, Any], reason: str) -> None:
+    assert "result" not in reply, reply
+    error = reply["error"]
+    assert (error["code"], error["message"], error.get("data")) == (
+        -31004,
+        ADAPTER_MESSAGE,
+        {"reason": reason},
+    ), reply
+    no_sentinel(reply)
+
+
+def wire_ok(reply: dict[str, Any]) -> None:
+    assert "result" in reply, reply
+    output = json.loads(reply["result"]["content"][0]["text"])
+    assert output["ok"] is True, output
+
+
+def _peer_closes(seen: Seen) -> bytes:
+    # The request was read; the connection closes with no answer.
+    return b""
+
+
+async def _order_stage5(
+    gw: Gateway, peer: Peer, responder: Responder, reason: str, **call: Any
+) -> None:
+    await enabled(gw, peer)
+    peer.override["tools/call"] = responder
+
+    bad, good_call = invoke_call(**call), invoke_call()
+    first = await upstream(gw, [bad])
+    wire_refused(first[0], reason)
+    del peer.override["tools/call"]
+    second = await upstream(gw, [good_call])
+    wire_ok(second[0])
+    # Dispatched once each, never replayed.
+    assert len(peer.calls("tools/call")) == 2
+
+
+async def _maybe(responder: Responder, seen: Seen) -> Any:
+    answer = responder(seen)
+    if asyncio.iscoroutine(answer):
+        answer = await answer
+    return answer
+
+
+async def _held(seen: Seen) -> bytes:
+    await asyncio.sleep(5)
+    return _text_result(seen, "late")
+
+
+REFUSAL_ORDER = [
+    "raw_ingress",
+    "auth",
+    "ineligible_transport",
+    "policy",
+    "excluded",
+    "admission_budget",
+    "redirect",
+    "malformed",
+    "variant",
+    "deadline",
+    "uncertain",
+    "unavailable",
+    "peer_error",
+    "cancel",
+]
+
+
+@pytest.mark.parametrize("case", REFUSAL_ORDER, ids=REFUSAL_ORDER)
+async def test_refusal_order(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    if case in ("raw_ingress", "auth"):
+        # Stage 0/1 on the HTTP transport: the exact modern marker selects a
+        # value-free 413 before authentication; without it authentication
+        # comes first (tests/test_transport_http.py pins every variant).
+        import pmcp.transport.http as http_mod
+        from tests.test_transport_http import _make_app
+
+        monkeypatch.setattr(http_mod, "_MAX_BODY_BYTES", 10)
+        client = _make_app(auth_token="secret-token-7d2e")
+        marker = [("MCP-Protocol-Version", REVISION)]
+        if case == "raw_ingress":
+            over = client.post("/mcp", content=b"x" * 11, headers=marker)
+            assert (over.status_code, over.text) == (413, "Payload Too Large")
+            at = client.post("/mcp", content=b"x" * 10, headers=marker)
+            assert at.status_code == 401
+        else:
+            missing = client.post("/mcp", content=b"x" * 11)
+            assert missing.status_code == 401
+            wrong = client.post(
+                "/mcp",
+                content=b"x" * 11,
+                headers=[("Authorization", "Bearer wrong"), *marker],
+            )
+            assert wrong.status_code == 413
+            plain = client.post(
+                "/mcp", content=b"x" * 11, headers=[("Authorization", "Bearer wrong")]
+            )
+            assert plain.status_code == 401 and "adapter" not in plain.text.lower()
+        return
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        if case == "ineligible_transport":
+            # An HTTP-serving gateway: the opted-in entry is an unqualified
+            # route, refused before any lookup and never contacted.
+            gw.manager.set_modern_upstream_binding(None)
+            await enabled(gw, peer)
+            (reply,) = await upstream(gw, [invoke_call()])
+            wire_refused(reply, "unqualified_route")
+            assert peer.requests == []
+            gw.manager.set_modern_upstream_binding("local_stdio")
+            gw.opt_in(peer.url + "?v=2")
+            assert (await gw.refresh()).ok
+            wire_ok((await upstream(gw, [invoke_call()]))[0])
+        elif case == "policy":
+            await enabled(gw, peer)
+            real = gw.server._policy_manager.is_tool_allowed
+            monkeypatch.setattr(
+                gw.server._policy_manager,
+                "is_tool_allowed",
+                lambda tool_id: tool_id != "peer::echo" and real(tool_id),
+            )
+            peer.tools.append({"name": "other", "inputSchema": {"type": "object"}})
+            gw.opt_in(peer.url + "?v=2")
+            assert (await gw.refresh()).ok
+            denied, allowed = await upstream(
+                gw, [invoke_call(), invoke_call("other", a="x")]
+            )
+            wire_refused(denied, "access_denied")
+            wire_ok(allowed)
+            assert [s.body["params"]["name"] for s in peer.calls("tools/call")] == [
+                "other"
+            ]
+        elif case == "excluded":
+            peer.tools = [
+                {"name": "bad", "inputSchema": SCHEMAS["remote"][0]},
+                ECHO,
+            ]
+            await enabled(gw, peer)
+            bad, good = await upstream(gw, [invoke_call("bad", a="x"), invoke_call()])
+            wire_refused(bad, "schema_unsupported")
+            wire_ok(good)
+            assert len(peer.calls("tools/call")) == 1
+        elif case == "admission_budget":
+            gw.manager._modern_limits = dataclasses.replace(SMALL, inflight=1)
+            await enabled(gw, peer)
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def held(seen: Seen) -> bytes:
+                entered.set()
+                await release.wait()
+                return _text_result(seen, "held")
+
+            peer.override["tools/call"] = held
+            first = asyncio.create_task(gw.invoke())
+            await entered.wait()
+            (over,) = await upstream(gw, [invoke_call()])
+            wire_refused(over, "budget_exceeded")
+            assert len(peer.calls("tools/call")) == 1
+            release.set()
+            assert (await first).ok
+        elif case == "redirect":
+            await _order_stage5(
+                gw,
+                peer,
+                lambda s: http(307, b"", extra=(("Location", "http://127.0.0.1:9/x"),)),
+                "redirect_refused",
+            )
+        elif case == "malformed":
+            await _order_stage5(
+                gw,
+                peer,
+                answer_with({"resultType": "complete", "content": SENTINEL}),
+                "malformed_peer",
+            )
+        elif case == "variant":
+            await _order_stage5(
+                gw,
+                peer,
+                answer_with({"resultType": "input_required", "inputRequests": {}}),
+                "unsupported_result",
+            )
+        elif case == "deadline":
+            await _order_stage5(gw, peer, _held, "request_timeout", timeout_ms=1000)
+        elif case == "uncertain":
+            await _order_stage5(gw, peer, _peer_closes, "outcome_uncertain")
+        elif case == "unavailable":
+            await enabled(gw, peer)
+            gone = Peer()
+            async with gone:
+                dead_url = gone.url
+            # The definition now points at a closed port: nothing dispatched.
+            gw.manager._modern.config = dataclasses.replace(
+                gw.manager._modern.config, endpoint=dead_url
+            )
+            (reply,) = await upstream(gw, [invoke_call()])
+            wire_refused(reply, "unavailable")
+            assert peer.calls("tools/call") == []
+        elif case == "peer_error":
+            # A valid downstream JSON-RPC error keeps its code under a fixed
+            # message; no peer text survives.
+            await enabled(gw, peer)
+            peer.override["tools/call"] = lambda s: http(
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": s.body["id"],
+                        "error": {"code": -32050, "message": SENTINEL},
+                    }
+                ).encode(),
+            )
+            (reply,) = await upstream(gw, [invoke_call()])
+            assert (reply["error"]["code"], reply["error"]["message"]) == (
+                -32050,
+                "Downstream request failed",
+            )
+            no_sentinel(reply, caplog.text)
+            del peer.override["tools/call"]
+            wire_ok((await upstream(gw, [invoke_call()]))[0])
+        elif case == "cancel":
+            # Caller cancellation with no usable writer: cleanup only. The
+            # pending request is released, no legacy cancel is sent downstream,
+            # nothing is replayed, and a fresh call succeeds.
+            await enabled(gw, peer)
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def held(seen: Seen) -> bytes:
+                entered.set()
+                await release.wait()
+                return _text_result(seen, "late")
+
+            peer.override["tools/call"] = held
+            pending = asyncio.create_task(upstream(gw, [invoke_call()]))
+            await entered.wait()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            release.set()
+            assert gw.manager.get_pending_requests() == []
+            del peer.override["tools/call"]
+            wire_ok((await upstream(gw, [invoke_call()]))[0])
+            assert peer.calls("notifications/cancelled") == []
+            assert len(peer.calls("tools/call")) == 2
+        no_sentinel(caplog.text)
+
+
+# --- #543 r1: server policy, stage-2 order, audit, peer codes, other routes
+
+
+def deny_server(
+    gw: Gateway, *, deny: tuple[str, ...] = (), allow: tuple[str, ...] = ()
+) -> None:
+    policy = gw.server._policy_manager._policy
+    policy.servers.denylist[:] = list(deny)
+    policy.servers.allowlist[:] = list(allow)
+
+
+def deny_tool(gw: Gateway, tool_id: str) -> None:
+    gw.server._policy_manager._policy.tools.denylist.append(tool_id)
+
+
+async def _read_wire(gw: Gateway, uri: str) -> Any:
+    """resources/read through the upstream handler: the result, or the
+    MCPError's (code, message, data)."""
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import ReadResourceRequestParams
+
+    try:
+        return await gw.server._handle_read_resource(
+            None,  # type: ignore[arg-type]
+            ReadResourceRequestParams(uri=uri),
+        )
+    except MCPError as error:
+        return (error.error.code, error.error.message, error.error.data)
+
+
+async def _prompt_wire(gw: Gateway, name: str) -> Any:
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import GetPromptRequestParams
+
+    try:
+        return await gw.server._handle_get_prompt(
+            None,  # type: ignore[arg-type]
+            GetPromptRequestParams(name=name),
+        )
+    except MCPError as error:
+        return (error.error.code, error.error.message, error.error.data)
+
+
+R1 = [
+    "server_deny_install",
+    "server_allowlist_install",
+    "server_deny_dispatch",
+    "route_policy",
+    "policy_excluded",
+    "route_excluded",
+    "hidden_excluded_vs_nonexistent",
+    "audit_withheld",
+    "audit_denied_status",
+    "peer_reserved_code",
+    "peer_error_data",
+    "resources_wire",
+    "prompts_wire",
+    "peer_down_at_apply",
+]
+
+
+@pytest.mark.parametrize("case", R1, ids=R1)
+async def test_refusal_order_r1(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        if case in ("server_deny_install", "server_allowlist_install"):
+            # A server the policy denies is never installed: not applied,
+            # never contacted, and its calls answer access_denied.
+            if case == "server_deny_install":
+                deny_server(gw, deny=("peer",))
+            else:
+                deny_server(gw, allow=("other",))
+            gw.opt_in(peer.url)
+            await not_applied(gw)
+            assert peer.requests == []
+            (reply,) = await upstream(gw, [invoke_call()])
+            wire_refused(reply, "access_denied")
+            # The sibling: allowed by name, installed and served.
+            deny_server(
+                gw, allow=("peer",) if case.endswith("allowlist_install") else ()
+            )
+            assert (await gw.refresh()).ok
+            wire_ok((await upstream(gw, [invoke_call()]))[0])
+        elif case == "server_deny_dispatch":
+            from mcp.types import ReadResourceRequestParams
+
+            # Policy changed after install: every route refuses before
+            # dispatch.
+            peer.tools = [ECHO]
+            await enabled(gw, peer, ("tools/call", "resources/read", "prompts/get"))
+            deny_server(gw, deny=("peer",))
+            (reply,) = await upstream(gw, [invoke_call()])
+            wire_refused(reply, "access_denied")
+            assert await _prompt_wire(gw, "peer::greet") == (
+                -31004,
+                ADAPTER_MESSAGE,
+                {"reason": "access_denied"},
+            )
+            with pytest.raises(Exception, match="blocked by policy"):
+                await gw.server._handle_read_resource(
+                    None,  # type: ignore[arg-type]
+                    ReadResourceRequestParams(uri="mem://doc"),
+                )
+            assert peer.calls("tools/call") == []
+            assert (
+                peer.calls("prompts/get") == [] and peer.calls("resources/read") == []
+            )
+            deny_server(gw)
+            wire_ok((await upstream(gw, [invoke_call()]))[0])
+        elif case == "route_policy":
+            # Route before policy: an unqualified route never reveals policy.
+            gw.manager.set_modern_upstream_binding(None)
+            await enabled(gw, peer)
+            deny_tool(gw, "peer::echo")
+            denied, allowed = await upstream(
+                gw, [invoke_call(), invoke_call("other", a="x")]
+            )
+            wire_refused(denied, "unqualified_route")
+            wire_refused(allowed, "unqualified_route")
+            assert peer.requests == []
+        elif case in ("policy_excluded", "route_excluded"):
+            peer.tools = [{"name": "bad", "inputSchema": SCHEMAS["remote"][0]}, ECHO]
+            await enabled(gw, peer)
+            if case == "policy_excluded":
+                deny_tool(gw, "peer::bad")
+                expected = "access_denied"
+            else:
+                gw.manager.set_modern_upstream_binding(None)
+                expected = "unqualified_route"
+            (reply,) = await upstream(gw, [invoke_call("bad", a="x")])
+            wire_refused(reply, expected)
+            assert peer.calls("tools/call") == []
+        elif case == "hidden_excluded_vs_nonexistent":
+            # A hidden excluded tool and a hidden name that does not exist
+            # answer the same: no existence oracle.
+            peer.tools = [{"name": "bad", "inputSchema": SCHEMAS["remote"][0]}, ECHO]
+            await enabled(gw, peer)
+            deny_tool(gw, "peer::bad")
+            deny_tool(gw, "peer::nothing")
+            excluded, missing = await upstream(
+                gw, [invoke_call("bad", a="x"), invoke_call("nothing", a="x")]
+            )
+            assert excluded["error"] == missing["error"]
+            wire_refused(excluded, "access_denied")
+        elif case in ("audit_withheld", "audit_denied_status"):
+            from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+            recorded: list[str] = []
+
+            def record(**fields: Any) -> None:
+                recorded.append(fields["terminal_status"])
+                if case == "audit_withheld":
+                    raise ScopedAdvisorAuditError("audit sink failed")
+
+            monkeypatch.setattr(gw.server, "_record_scoped_invocation", record)
+            peer.tools = [{"name": "bad", "inputSchema": SCHEMAS["remote"][0]}, ECHO]
+            await enabled(gw, peer)
+            deny_tool(gw, "peer::echo")
+            excluded, denied = await upstream(
+                gw, [invoke_call("bad", a="x"), invoke_call()]
+            )
+            if case == "audit_withheld":
+                # The record could not be written: the real reason is withheld.
+                wire_refused(excluded, "unavailable")
+                wire_refused(denied, "unavailable")
+            else:
+                wire_refused(excluded, "schema_unsupported")
+                wire_refused(denied, "access_denied")
+                assert recorded == ["failure", "denied"]
+        elif case in ("peer_reserved_code", "peer_error_data"):
+            await enabled(gw, peer)
+
+            def error_with(code: int) -> Responder:
+                return lambda s: http(
+                    200,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": s.body["id"],
+                            "error": {
+                                "code": code,
+                                "message": SENTINEL,
+                                "data": SENTINEL,
+                            },
+                        }
+                    ).encode(),
+                )
+
+            if case == "peer_reserved_code":
+                for code in (
+                    -32603,
+                    -32600,
+                    -32700,
+                    -31004,
+                    -31001,
+                    -32020,
+                    -32022,
+                    2**31,
+                    -(2**31) - 1,
+                ):
+                    peer.override["tools/call"] = error_with(code)
+                    (reply,) = await upstream(gw, [invoke_call()])
+                    wire_refused(reply, "malformed_peer")
+                peer.override["tools/call"] = error_with(-(2**31))
+                (reply,) = await upstream(gw, [invoke_call()])
+                assert reply["error"]["code"] == -(2**31)
+            else:
+                peer.override["tools/call"] = error_with(-32050)
+                (reply,) = await upstream(gw, [invoke_call()])
+                assert reply["error"] == {
+                    "code": -32050,
+                    "message": "Downstream request failed",
+                }
+                no_sentinel(reply, caplog.text)
+        elif case == "resources_wire":
+            await enabled(gw, peer, ("resources/read",))
+            peer.override["resources/read"] = answer_with(
+                {"resultType": "complete", "contents": SENTINEL}
+            )
+            assert await _read_wire(gw, "mem://doc") == (
+                -31004,
+                ADAPTER_MESSAGE,
+                {"reason": "malformed_peer"},
+            )
+            peer.override["resources/read"] = lambda s: http(
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": s.body["id"],
+                        "error": {"code": -32050, "message": SENTINEL},
+                    }
+                ).encode(),
+            )
+            assert await _read_wire(gw, "mem://doc") == (
+                -32050,
+                "Downstream request failed",
+                None,
+            )
+            del peer.override["resources/read"]
+            result = await _read_wire(gw, "mem://doc")
+            assert [c.text for c in result.contents] == ["doc-body"]
+        elif case == "prompts_wire":
+            await enabled(gw, peer, ("prompts/get",))
+            peer.override["prompts/get"] = answer_with({"resultType": "input_required"})
+            assert await _prompt_wire(gw, "peer::greet") == (
+                -31004,
+                ADAPTER_MESSAGE,
+                {"reason": "unsupported_result"},
+            )
+            del peer.override["prompts/get"]
+            result = await _prompt_wire(gw, "peer::greet")
+            assert result.messages[0].content.text == "hi"
+        elif case == "peer_down_at_apply":
+            # The peer was down when the definition was applied: its calls
+            # answer unavailable, not "Tool not found".
+            peer.override["server/discover"] = _peer_closes
+            gw.opt_in(peer.url)
+            await not_applied(gw)
+            (reply,) = await upstream(gw, [invoke_call()])
+            wire_refused(reply, "unavailable")
+            del peer.override["server/discover"]
+            assert (await gw.refresh()).ok
+            wire_ok((await upstream(gw, [invoke_call()]))[0])
+        no_sentinel(caplog.text)
