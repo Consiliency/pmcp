@@ -8,8 +8,11 @@ import ipaddress
 import json
 import logging
 import os
+import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from pathlib import Path
-from collections.abc import Awaitable
+from collections.abc import Awaitable, AsyncIterator
 from typing import Any, Literal
 
 import jsonschema
@@ -63,6 +66,7 @@ from pmcp.client.modern_partitions import (
     RequestLocal,
     Unauthenticated,
     bound_principal,
+    bound_http_request,
     new_request_local,
     principal_of,
     request_scope,
@@ -573,6 +577,7 @@ class GatewayServer:
             # coroutine; it renders its own failures (Consiliency/pmcp#287).
             on_subscriptions_listen=self._listen_handler,
         )
+        self._server._pmcp_modern_http_scope = self._modern_http_scope  # type: ignore[attr-defined]
         if self._skills is not None:
             # Handlers, reservation and declaration together, or none of
             # them when the SDK lacks a required facility.
@@ -1002,6 +1007,97 @@ class GatewayServer:
 
         content = await call_tool(name, arguments)
         return CallToolResult(content=content)
+
+    @asynccontextmanager
+    async def _modern_http_scope(
+        self, request: Any, body: Any
+    ) -> AsyncIterator[dict[str, Any] | None]:
+        """Apply adapter refusal order before the SDK's HTTP mirror ladder.
+
+        Only a valid modern gateway.invoke targeting the opted-in peer enters
+        this path. Other routes retain their existing SDK validation.
+        """
+        from mcp.shared.inbound import InboundModernRoute, classify_inbound_request
+        from pmcp.client.modern_adapter import validate_incoming_mirrors
+
+        params = body.get("params") if isinstance(body, dict) else None
+        if (
+            not isinstance(body, dict)
+            or body.get("jsonrpc") != "2.0"
+            or type(body.get("id")) not in (int, str)
+            or body.get("method") != "tools/call"
+            or not isinstance(params, dict)
+            or params.get("name") != "gateway.invoke"
+            or not isinstance(classify_inbound_request(body), InboundModernRoute)
+            or not self._targets_modern_peer(params.get("arguments"))
+        ):
+            yield None
+            return
+        arguments = params["arguments"]
+        parsed = InvokeInput.model_validate(arguments)
+        principal = principal_of(
+            SimpleNamespace(request=request),
+            loopback_none=self._client_manager.modern_loopback_unauthenticated(),
+        )
+        error: dict[str, Any] | None = None
+        try:
+            with bound_http_request(request.scope, principal):
+                try:
+                    self._require_scoped_audit()
+                    await self._gateway_tools.admit_modern_invoke(
+                        parsed, time.monotonic()
+                    )
+                    validate_incoming_mirrors(
+                        request.scope.get("headers", []),
+                        self._client_manager._modern_limits,
+                    )
+                except AdapterRefused as refused:
+                    reason, code = refused.reason, refused.code
+                    # Schema-validated invocation metadata only; never header
+                    # octets or nested downstream arguments in the audit.
+                    audited_arguments = {
+                        key: value
+                        for key, value in arguments.items()
+                        if key != "arguments" and key in InvokeInput.model_fields
+                    }
+                    if not self._record_modern_failure(
+                        "gateway.invoke",
+                        audited_arguments,
+                        "AdapterRefused",
+                        "denied" if reason == "access_denied" else "failure",
+                    ):
+                        reason, code = "unavailable", ADAPTER_ERROR_CODE
+                    error = {
+                        "code": code,
+                        "message": ADAPTER_MESSAGE,
+                        "data": {"reason": reason},
+                    }
+                except ScopedAdvisorAuditError:
+                    error = {
+                        "code": ADAPTER_ERROR_CODE,
+                        "message": ADAPTER_MESSAGE,
+                        "data": {"reason": "unavailable"},
+                    }
+                except Exception:
+                    audited = self._record_modern_failure(
+                        "gateway.invoke", None, "ModernInternalError", "failure"
+                    )
+                    error = (
+                        {
+                            "code": INTERNAL_ERROR,
+                            "message": "Modern downstream adapter internal error",
+                        }
+                        if audited
+                        else {
+                            "code": ADAPTER_ERROR_CODE,
+                            "message": ADAPTER_MESSAGE,
+                            "data": {"reason": "unavailable"},
+                        }
+                    )
+                yield error
+        finally:
+            if isinstance(principal, RequestLocal):
+                self._client_manager.drop_modern_partition(principal)
 
     def _targets_modern_peer(self, arguments: Any) -> bool:
         """Is this gateway.invoke call one the allowed path would dispatch to

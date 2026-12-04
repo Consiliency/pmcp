@@ -65,6 +65,22 @@ _PRINCIPAL: contextvars.ContextVar[Principal] = contextvars.ContextVar(
 )
 
 
+_HTTP_REQUEST: contextvars.ContextVar[tuple[dict[str, Any], Principal] | None] = (
+    contextvars.ContextVar("pmcp_modern_http_request", default=None)
+)
+
+
+@contextmanager
+def bound_http_request(scope: dict[str, Any], principal: Principal) -> Iterator[None]:
+    """A trusted request scope identity, never a caller-supplied partition key."""
+    token = _HTTP_REQUEST.set((scope, principal))
+    try:
+        with bound_principal(principal), request_scope():
+            yield
+    finally:
+        _HTTP_REQUEST.reset(token)
+
+
 def current_principal() -> Principal:
     """The caller whose partition this context may use."""
     return _PRINCIPAL.get()
@@ -91,6 +107,9 @@ def principal_of(ctx: Any, *, loopback_none: bool = False) -> Principal:
     scope = getattr(request, "scope", None)
     if not isinstance(scope, dict):
         return Unauthenticated()
+    bound = _HTTP_REQUEST.get()
+    if bound is not None and bound[0] is scope:
+        return bound[1]
     mode = scope.get(AUTH_MODE_SCOPE_KEY)
     if mode == "resource-server":
         subject = scope.get(PRINCIPAL_SCOPE_KEY)

@@ -2006,7 +2006,9 @@ boolean or integer leaves are admitted and mirror their arguments into
 `$defs` annotations, invalid suffixes and case-folded collisions are excluded.
 Null or absent values omit the header; wrong types and unsafe integers refuse
 with `header_mismatch`. Unsafe text uses UTF-8/base64 sentinel encoding.
-Inbound parameter-mirror validation remains pending. Disabling the peer
+Gateway tools declare no inbound parameter mirrors. For these modern
+downstream invocations, extraneous `Mcp-Param-*` headers are refused after
+audit, route/policy, schema exclusion and raw-header budget checks, before dispatch. Disabling the peer
 withdraws its entries, cancels its pending
 calls and refuses new ones without replaying anything.
 

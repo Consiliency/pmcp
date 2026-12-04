@@ -1023,6 +1023,7 @@ def create_http_app(
         # request is exempt from the request lifetime further down.
         # Stays None for DELETE and for any POST whose body doesn't parse.
         body_method: str | None = None
+        body_payload: Any = None
 
         # Read the POST body up front, counting bytes against _MAX_BODY_BYTES so
         # a chunked / mislabeled request cannot bypass the header-only cap above.
@@ -1051,7 +1052,8 @@ def create_http_app(
                 return Response("Payload Too Large", status_code=413)
 
             try:
-                body_method = load_json(body_bytes, source="request body").get("method")
+                body_payload = load_json(body_bytes, source="request body")
+                body_method = body_payload.get("method")
             except Exception:
                 pass
 
@@ -1173,9 +1175,27 @@ def create_http_app(
         else:
 
             async def serve() -> None:
-                await session_manager.handle_request(
-                    request.scope, request.receive, tracking_send
+                preflight = getattr(mcp_server, "_pmcp_modern_http_scope", None)
+                scope = (
+                    preflight(request, body_payload)
+                    if callable(preflight)
+                    else contextlib.nullcontext(None)
                 )
+                async with scope as error:
+                    if error is not None:
+                        response = JSONResponse(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": body_payload["id"],
+                                "error": error,
+                            },
+                            status_code=400 if error["code"] == -32020 else 200,
+                        )
+                        await response(request.scope, request.receive, tracking_send)
+                    else:
+                        await session_manager.handle_request(
+                            request.scope, request.receive, tracking_send
+                        )
 
             try:
                 # Every other request (Consiliency/pmcp#491): request_timeout

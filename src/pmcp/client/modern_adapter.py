@@ -446,6 +446,59 @@ def check_generated_headers(
         raise AdapterRefused("budget_exceeded")
 
 
+def decode_mirror_value(raw: bytes) -> str:
+    """Decode a bounded routing mirror without retaining invalid wire data."""
+    if any(byte < 0x20 or byte > 0x7E for byte in raw):
+        raise AdapterRefused("header_mismatch")
+    try:
+        text = raw.decode("ascii")
+        if text.startswith(_SENTINEL_OPEN) and text.endswith(_SENTINEL_CLOSE):
+            return base64.b64decode(
+                text[len(_SENTINEL_OPEN) : -len(_SENTINEL_CLOSE)], validate=True
+            ).decode("utf-8")
+        return text
+    except (ValueError, UnicodeError):
+        raise AdapterRefused("header_mismatch") from None
+
+
+def validate_incoming_mirrors(
+    headers: list[tuple[bytes, bytes]], limits: AdapterLimits
+) -> None:
+    """Raw budgets precede decoding; gateway.invoke declares no param mirrors."""
+    total = count = 0
+    routing: dict[bytes, list[bytes]] = {}
+    for name, value in headers:
+        is_param = name[:10].lower() == b"mcp-param-"
+        folded = name.lower() if len(name) <= 20 else b""
+        if folded == b"mcp-name" or is_param:
+            if (
+                len(name) > limits.header_name_bytes
+                or len(value) > limits.header_value_bytes
+            ):
+                raise AdapterRefused("budget_exceeded")
+            total += len(name) + len(value)
+            if total > limits.header_total:
+                raise AdapterRefused("budget_exceeded")
+            count += is_param
+        if folded in (b"mcp-name", b"mcp-method", b"mcp-protocol-version"):
+            values = routing.setdefault(folded, [])
+            if len(values) < 2:  # two suffice to prove a duplicate
+                values.append(value)
+    if count > limits.header_fields:
+        raise AdapterRefused("budget_exceeded")
+    if count or any(
+        len(routing.get(key, [])) != 1
+        for key in (b"mcp-name", b"mcp-method", b"mcp-protocol-version")
+    ):
+        raise AdapterRefused("header_mismatch")
+    if (
+        routing[b"mcp-method"][0] != b"tools/call"
+        or routing[b"mcp-protocol-version"][0] != MODERN_REVISION.encode("ascii")
+        or decode_mirror_value(routing[b"mcp-name"][0]) != "gateway.invoke"
+    ):
+        raise AdapterRefused("header_mismatch")
+
+
 # --- Result admission ----------------------------------------------------
 
 
