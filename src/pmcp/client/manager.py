@@ -715,6 +715,13 @@ _MODERN_GUARD_METHODS = frozenset(
 )
 
 
+def _partition_key_bytes(principal: Any, generation: tuple[str, str, str]) -> int:
+    """Bytes of a partition's key: its principal and its generation."""
+    return len(repr(principal).encode("utf-8")) + len(
+        "\x00".join(generation).encode("utf-8")
+    )
+
+
 @dataclass
 class _ModernPartition:
     """One caller's view of the modern peer: its catalog, schema exclusions
@@ -6587,6 +6594,7 @@ class ClientManager:
         adapter: ModernAdapter,
         catalog: ModernCatalog,
         generation: tuple[str, str, str],
+        principal: Principal = OWNER,
     ) -> _ModernPartition:
         name = adapter.config.server_name
         return _ModernPartition(
@@ -6601,7 +6609,8 @@ class ClientManager:
             prompts=dict(_parse_prompt_entries(name, catalog.prompts)),
             excluded=frozenset(make_tool_id(name, tool) for tool in catalog.excluded),
             expires_at=catalog.expires_at,
-            size_bytes=catalog.size_bytes,
+            # The partition's own key counts too: principal and generation.
+            size_bytes=catalog.size_bytes + _partition_key_bytes(principal, generation),
             descriptor=catalog.descriptor,
         )
 
@@ -6699,6 +6708,10 @@ class ClientManager:
                 if self._modern_view() is not None:
                     return True
                 for _attempt in range(2):
+                    # Re-checked before every fetch: a route or server the
+                    # policy denied meanwhile gets no further request.
+                    if method is not None and not self.modern_fetch_allowed(method):
+                        return False
                     generation = self._modern_generation(adapter)
                     try:
                         catalog = await adapter.build()
@@ -6708,9 +6721,14 @@ class ClientManager:
                         return False
                     if self._modern_generation(adapter) != generation:
                         continue  # the policy changed during the fetch
-                    self._publish_partition(
-                        principal, self._make_partition(adapter, catalog, generation)
+                    if method is not None and not self.modern_fetch_allowed(method):
+                        return False  # denied during the fetch: nothing kept
+                    partition = self._make_partition(
+                        adapter, catalog, generation, principal
                     )
+                    if partition.size_bytes > adapter.limits.catalog_bytes:
+                        return False  # over the bound, its key included
+                    self._publish_partition(principal, partition)
                     return True
                 return False
         finally:
@@ -6945,6 +6963,12 @@ class ClientManager:
                 self._modern_building = candidate
                 if self._modern_binding == "local_stdio":
                     catalog = await candidate.build()
+                    # One partition's bound includes its own key.
+                    key = _partition_key_bytes(
+                        OWNER, self._modern_generation(candidate)
+                    )
+                    if catalog.size_bytes + key > candidate.limits.catalog_bytes:
+                        raise AdapterRefused("budget_exceeded")
                 if current.server_name in self._clients:
                     # The same entry connected on the legacy route before it
                     # was opted in: it leaves that route before the modern
@@ -6987,7 +7011,8 @@ class ClientManager:
             partition = self._make_partition(
                 adapter, catalog, self._modern_generation(adapter)
             )
-            if partition.expires_at is None or self._clock() < partition.expires_at:
+            fresh = partition.expires_at is None or self._clock() < partition.expires_at
+            if fresh and partition.size_bytes <= adapter.limits.catalog_bytes:
                 self._modern_partitions[OWNER] = partition
         if name not in self._clients:
             self._lazy_configs.pop(name, None)

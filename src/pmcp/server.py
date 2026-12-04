@@ -1047,10 +1047,10 @@ class GatewayServer:
         """Adapter for `resources/list`: proxies downstream servers + L3 guidance."""
         skills = self._skills
 
-        await _ensure_modern(self._client_manager, "resources/read")
-
         async def list_resources() -> list[Resource]:
             self._require_scoped_audit()
+            # The audit first: a request it refuses sends nothing to the peer.
+            await _ensure_modern(self._client_manager, "resources/read")
             # The complete catalog decides which URIs collide, before policy
             # removes anything: what a caller may see must not change the URI
             # another entry is listed under.
@@ -1139,23 +1139,6 @@ class GatewayServer:
                     ) from None
                 raise
 
-            # A qualified URI of the modern origin is refused before anything
-            # reaches the peer when route or policy would refuse it; the
-            # caller's partition is fetched only after (v14 MODERN M1c-1b).
-            qualified = decode_qualified_resource_uri(uri_str)
-            if qualified is not None:
-                origin, downstream = qualified
-                target = f"{origin}::{downstream}"
-                _modern_stage(
-                    self._client_manager,
-                    target,
-                    allowed=self._policy_manager.is_server_allowed(origin)
-                    and self._policy_manager.is_resource_allowed(target),
-                    method="resources/read",
-                    before_fetch=True,
-                )
-            await _ensure_modern(self._client_manager, "resources/read")
-
             # The exact gateway-owned guidance URI is served locally. A
             # downstream copy of it is reachable only in qualified form.
             if uri_str == GUIDANCE_RESOURCE_URI:
@@ -1181,6 +1164,29 @@ class GatewayServer:
                         text=content,
                     )
                 ]
+
+            # The modern peer is contacted only for a URI that may be its own,
+            # and only after route and policy allow it: a qualified URI of the
+            # modern origin once its checks pass, a bare URI (which can only be
+            # resolved against the caller's partition) once route, binding and
+            # server policy allow it. The guidance URI above and a qualified
+            # URI of any other origin send nothing to the peer (M1c-1b).
+            qualified = decode_qualified_resource_uri(uri_str)
+            if qualified is not None:
+                origin, downstream = qualified
+                target = f"{origin}::{downstream}"
+                if _is_modern_target(self._client_manager, target):
+                    _modern_stage(
+                        self._client_manager,
+                        target,
+                        allowed=self._policy_manager.is_server_allowed(origin)
+                        and self._policy_manager.is_resource_allowed(target),
+                        method="resources/read",
+                        before_fetch=True,
+                    )
+                    await _ensure_modern(self._client_manager, "resources/read")
+            else:
+                await _ensure_modern(self._client_manager, "resources/read")
 
             # Otherwise, proxy to exactly one downstream origin. Resolution
             # reads the complete catalog (ambiguity does not depend on policy)
@@ -1300,10 +1306,10 @@ class GatewayServer:
     ) -> ListPromptsResult:
         """Adapter for `prompts/list`: proxies downstream servers."""
 
-        await _ensure_modern(self._client_manager, "prompts/get")
-
         async def list_prompts() -> list[Prompt]:
             self._require_scoped_audit()
+            # The audit first: a request it refuses sends nothing to the peer.
+            await _ensure_modern(self._client_manager, "prompts/get")
             prompts = self._client_manager.get_all_prompts()
             # Filter by policy
             allowed_prompts = [
@@ -1364,7 +1370,10 @@ class GatewayServer:
                 method="prompts/get",
                 before_fetch=True,
             )
-            await _ensure_modern(self._client_manager, "prompts/get")
+            if _is_modern_target(self._client_manager, name):
+                # Only a prompt of the modern entry, its checks passed,
+                # reaches the peer.
+                await _ensure_modern(self._client_manager, "prompts/get")
             # name is the prompt_id (server::name format)
             # A modern-peer prompt: the stage-2 order, -31004 with data.reason.
             _modern_stage(

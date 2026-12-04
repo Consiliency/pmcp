@@ -1510,9 +1510,13 @@ def _catalog_case(kind: str) -> tuple[Callable[[Peer], None], Callable[[Peer], N
     descriptor = len(
         json.dumps({"tools": {}, "resources": {}, "prompts": {}}, separators=(",", ":"))
     )
+    # And the partition's own key (#547 r2): the owner's repr (13 bytes) and
+    # its generation -- a 71-byte definition id, the 10-byte revision and the
+    # 64-byte policy digest, joined by two separators -- 162 bytes in all.
+    key = len(repr("local-owner")) + 71 + 10 + 64 + 2
     return (
-        lambda p: setattr(p, "tools", [tool(0, 1024 - one - descriptor)]),
-        lambda p: setattr(p, "tools", [tool(0, 1025 - one - descriptor)]),
+        lambda p: setattr(p, "tools", [tool(0, 1024 - one - descriptor - key)]),
+        lambda p: setattr(p, "tools", [tool(0, 1025 - one - descriptor - key)]),
     )
 
 
@@ -4328,10 +4332,13 @@ async def _c_request_local_no_evict(gw: Gateway, peer: Peer, mp: Any) -> None:
     peer.override["prompts/list"] = slow
     base = len(peer.calls("prompts/list"))
     first = asyncio.create_task(handler.handler(_Ctx(None), PaginatedRequestParams()))
-    await entered.wait()
-    second = await handler.handler(_Ctx(None), PaginatedRequestParams())
+    # Bounded waits: a regression fails by assertion, never by a long hang.
+    await asyncio.wait_for(entered.wait(), 5)
+    second = await asyncio.wait_for(
+        handler.handler(_Ctx(None), PaginatedRequestParams()), 5
+    )
     held.set()
-    results = [await first, second]
+    results = [await asyncio.wait_for(first, 5), second]
     assert all("peer::greet" in [p.name for p in r.prompts] for r in results)
     assert len(peer.calls("prompts/list")) == base + 2
     assert set(gw.manager._modern_partitions) == {"local-owner", alice}
@@ -4408,6 +4415,85 @@ async def _c_owner_only_stdio(gw: Gateway, peer: Peer, mp: Any) -> None:
     assert isinstance(seen[1], RequestLocal)
 
 
+async def _c_audit_before_listing(gw: Gateway, peer: Peer, mp: Any) -> None:
+    # The audit comes first on the listings too: while it is unavailable a
+    # listing sends nothing to the peer (ttlMs 0, so nothing is cached).
+    from mcp.types import PaginatedRequestParams
+
+    await _ttl_peer(peer, 0)
+    await enabled(gw, peer, ("tools/call", "resources/read", "prompts/get"))
+    before = len(peer.requests)
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        for call in (gw.server._handle_list_resources, gw.server._handle_list_prompts):
+            with pytest.raises(Exception):
+                await call(None, PaginatedRequestParams())  # type: ignore[arg-type]
+    assert len(peer.requests) == before
+
+
+async def _c_fetch_only_modern_targets(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # Only a target of the modern entry reaches the peer: a legacy prompt, a
+    # qualified URI of another origin and the gateway's own guidance resource
+    # send nothing, allowed or denied.
+    from pmcp.resource_routing import qualify_resource_uri
+    from pmcp.server import GUIDANCE_RESOURCE_URI
+
+    await _ttl_peer(peer, 0)
+    await enabled(gw, peer, ("tools/call", "resources/read", "prompts/get"))
+    before = len(peer.requests)
+    for denied in (False, True):
+        if denied:
+            policy = gw.server._policy_manager._policy
+            policy.prompts.denylist.append("other::greet")
+            policy.resources.denylist.append("other::mem://doc")
+        with pytest.raises(Exception):
+            await _prompt_wire(gw, "other::greet")
+        with pytest.raises(Exception):
+            await _read_wire(gw, qualify_resource_uri("other", "mem://doc"))
+        try:
+            await _read_wire(gw, GUIDANCE_RESOURCE_URI)
+        except Exception:
+            pass
+    assert len(peer.requests) == before
+
+
+async def _c_deny_server_during_fetch(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # A server denied while its partition is being fetched gets no second
+    # fetch, and nothing is kept.
+    await enabled(gw, peer)
+    held, entered = asyncio.Event(), asyncio.Event()
+
+    async def slow(seen: Seen) -> bytes:
+        entered.set()
+        await held.wait()
+        return peer._default(seen)
+
+    peer.override["tools/list"] = slow
+    alice = _principal(_Ctx(_user()))
+    base = _fetches(peer)
+    task = asyncio.create_task(_listed(gw, alice))
+    await asyncio.wait_for(entered.wait(), 5)
+    deny_server(gw, deny=("peer",))
+    held.set()
+    assert await asyncio.wait_for(task, 5) == []
+    assert _fetches(peer) == base + 1
+    assert alice not in gw.manager._modern_partitions
+
+
+async def _c_key_bytes(gw: Gateway, peer: Peer, _mp: Any) -> None:
+    # A partition's size counts its own key: the same catalog under a longer
+    # principal is larger by exactly the principal's extra bytes.
+    await enabled(gw, peer)
+    short = _principal(_Ctx(_user(value="a")))
+    long = _principal(_Ctx(_user(value="a" * 50)))
+    await _listed(gw, short)
+    await _listed(gw, long)
+    parts = gw.manager._modern_partitions
+    assert parts[long].size_bytes - parts[short].size_bytes == len(repr(long)) - len(
+        repr(short)
+    )
+
+
 CACHE = {
     "issuer": _c_issuer,
     "claim_name": _c_claim_name,
@@ -4449,6 +4535,11 @@ CACHE = {
     "lock_reclaim": _c_lock_reclaim,
     "byte_bound_total": _c_byte_bound_total,
     "owner_only_stdio": _c_owner_only_stdio,
+    # #547 r2
+    "audit_before_listing": _c_audit_before_listing,
+    "fetch_only_modern_targets": _c_fetch_only_modern_targets,
+    "deny_server_during_fetch": _c_deny_server_during_fetch,
+    "key_bytes": _c_key_bytes,
 }
 
 
