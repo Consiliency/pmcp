@@ -54,6 +54,7 @@ from pmcp.client.modern_adapter import (
     ADAPTER_MESSAGE,
     DOWNSTREAM_PEER_ERROR_MESSAGE,
     AdapterRefused,
+    ModernInternalError,
     ModernPeerError,
 )
 from pmcp.client.manager import (
@@ -2228,6 +2229,20 @@ class GatewayTools:
                 server_name=tool_info.server_name,
                 tool_id=parsed.tool_id,
                 error=f"{ADAPTER_MESSAGE} ({refused.reason})",
+                trace_context=trace_context,
+            )
+            raise
+        except ModernInternalError:
+            # A fault on the modern route: answered upstream as the
+            # value-free internal error.
+            self._audit(
+                method="gateway.invoke",
+                action="invoke",
+                outcome="failure",
+                started_at=audit_started_at,
+                server_name=tool_info.server_name,
+                tool_id=parsed.tool_id,
+                error="Modern downstream adapter internal error",
                 trace_context=trace_context,
             )
             raise

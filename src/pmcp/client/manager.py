@@ -114,6 +114,8 @@ from pmcp.client.modern_adapter import (
     AdapterRefused,
     ModernAdapter,
     ModernCatalog,
+    ModernInternalError,
+    ModernPeerError,
 )
 from pmcp.subscriptions import CatalogEventSink
 from pmcp.validation import normalized_executable_name
@@ -6777,9 +6779,21 @@ class ClientManager:
             raise AdapterRefused("unqualified_route")
         if not self._modern_server_allowed(adapter.config.server_name):
             raise AdapterRefused("access_denied")
-        return await adapter.call(
-            method, params, timeout_s=timeout_ms / 1000, label=label
-        )
+        faulted = False
+        try:
+            return await adapter.call(
+                method, params, timeout_s=timeout_ms / 1000, label=label
+            )
+        except (AdapterRefused, ModernPeerError):
+            raise
+        except Exception:
+            # Anything else is a fault of the route, not an answer: a fixed,
+            # value-free internal error (raised below, outside the handler,
+            # so no cause rides along).
+            faulted = True
+        if faulted:
+            raise ModernInternalError()
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def call_tool(
         self,
@@ -7241,6 +7255,11 @@ class ClientManager:
             if modern is not None and self._modern_origin_qualified(modern)
             else set()
         )
+        # The entry the effective modern definition names is known even when
+        # its route is refused, so a qualified read of it reaches the route
+        # check (and its fixed refusal) rather than "Unknown resource".
+        if self._modern_entry is not None:
+            qualified.add(self._modern_entry)
         return frozenset(
             {*self._clients, *self._servers, *self._lazy_configs, *qualified}
         )

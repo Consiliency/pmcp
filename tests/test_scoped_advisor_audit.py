@@ -17,7 +17,11 @@ from unittest.mock import MagicMock
 import jsonschema
 import pytest
 
-from pmcp.client.modern_adapter import AdapterRefused, ModernPeerError
+from pmcp.client.modern_adapter import (
+    AdapterRefused,
+    ModernInternalError,
+    ModernPeerError,
+)
 from mcp.server.connection import Connection
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
@@ -1822,7 +1826,9 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
         if type(error).__name__ != "_ModernWireError"
         and not (
             tool_name == "gateway.invoke"
-            and isinstance(error, (AdapterRefused, ModernPeerError))
+            and isinstance(
+                error, (AdapterRefused, ModernPeerError, ModernInternalError)
+            )
         )
     ]
     for error in [None, *raised_errors]:
@@ -1890,6 +1896,7 @@ async def test_modern_refusals_answer_as_wire_errors(tmp_path: Path) -> None:
         AdapterRefused("schema_unsupported"),
         ModernPeerError(-32050),
         AdapterRefused("access_denied"),
+        ModernInternalError(),
     ]
     server._gateway_tools.invoke = refusing  # type: ignore[method-assign]
     with pytest.raises(MCPError) as refused:
@@ -1908,10 +1915,17 @@ async def test_modern_refusals_answer_as_wire_errors(tmp_path: Path) -> None:
     with pytest.raises(MCPError) as denied:
         await _call(server, "gateway.invoke", baseline)
     assert denied.value.error.data == {"reason": "access_denied"}
+    with pytest.raises(MCPError) as internal:
+        await _call(server, "gateway.invoke", baseline)
+    assert (internal.value.error.code, internal.value.error.message) == (
+        -32603,
+        "Internal error",
+    )
+    assert internal.value.error.data is None
     await server.shutdown()
     from pmcp.scoped_advisor_audit import _digest
 
-    records = _call_records(audit_path)[-3:]
+    records = _call_records(audit_path)[-4:-1]
     # The stored fields themselves: the tool, the terminal status (a policy
     # refusal is "denied"), and a result digest of the exception class alone.
     assert [(r["event"], r["gateway_tool"], r["terminal_status"]) for r in records] == [

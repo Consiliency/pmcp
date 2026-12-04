@@ -61,6 +61,7 @@ from pmcp.client.modern_adapter import (
     ADAPTER_MESSAGE,
     DOWNSTREAM_PEER_ERROR_MESSAGE,
     AdapterRefused,
+    ModernInternalError,
     ModernPeerError,
 )
 from pmcp.config.guidance import GuidanceConfig, load_guidance_config
@@ -250,6 +251,11 @@ def _described_errors(handler: Any) -> Any:
     return wrapper
 
 
+#: The value-free internal error of the modern route.
+INTERNAL_ERROR = -32603
+INTERNAL_ERROR_MESSAGE = "Internal error"
+
+
 class _ModernWireError(MCPError):
     """A modern-peer refusal or peer error answered as a JSON-RPC error by
     gateway.invoke (v14 MODERN M1b). Built only from fixed text, a fixed
@@ -268,7 +274,22 @@ async def _modern_wire(work: Awaitable[Any]) -> Any:
     except ModernPeerError as peer_error:
         code = peer_error.code
         raise _ModernWireError(code, DOWNSTREAM_PEER_ERROR_MESSAGE) from None
+    except ModernInternalError:
+        raise _ModernWireError(INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE) from None
     raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
+
+
+def _modern_stage(manager: ClientManager, target_id: str, *, allowed: bool) -> None:
+    """The modern stage-2 refusal of a resource read or prompt get whose
+    target is the opted-in entry's: -31004 with data.reason, in the same
+    order as gateway.invoke (route, policy, installed peer). A legacy target
+    is left to its own checks."""
+    is_modern = getattr(manager, "is_modern_tool", None)
+    if not callable(is_modern) or is_modern(target_id) is not True:
+        return
+    reason = manager.modern_route_refusal(target_id, tool_allowed=allowed)
+    if reason is not None:
+        raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
 
 
 class GatewayServer:
@@ -654,6 +675,23 @@ class GatewayServer:
                             ADAPTER_MESSAGE,
                             {"reason": reason if audited else "unavailable"},
                         ) from None
+                    except ModernInternalError:
+                        # A fault on the modern route: the value-free
+                        # internal error, once its record is written.
+                        if not self._record_modern_failure(
+                            audited_name,
+                            audited_arguments,
+                            "ModernInternalError",
+                            "failure",
+                        ):
+                            raise _ModernWireError(
+                                ADAPTER_ERROR_CODE,
+                                ADAPTER_MESSAGE,
+                                {"reason": "unavailable"},
+                            ) from None
+                        raise _ModernWireError(
+                            INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE
+                        ) from None
                     except ModernPeerError as peer_error:
                         # A relayable downstream error keeps its code, under
                         # a fixed message -- once its record is written.
@@ -750,6 +788,12 @@ class GatewayServer:
 
             except ScopedAdvisorAuditError:
                 logger.error("Scoped advisor audit channel failed")
+                if name == "gateway.invoke" and self._targets_modern_peer(arguments):
+                    # Required audit unavailable on the modern route: the
+                    # fixed refusal, and nothing is dispatched or revealed.
+                    raise _ModernWireError(
+                        ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+                    ) from None
                 return [
                     TextContent(
                         type="text",
@@ -856,6 +900,16 @@ class GatewayServer:
 
         content = await call_tool(name, arguments)
         return CallToolResult(content=content)
+
+    def _targets_modern_peer(self, arguments: Any) -> bool:
+        """Does a gateway.invoke call name a tool of the opted-in entry?"""
+        tool_id = arguments.get("tool_id") if isinstance(arguments, dict) else None
+        is_modern = getattr(self._client_manager, "is_modern_tool", None)
+        return (
+            isinstance(tool_id, str)
+            and callable(is_modern)
+            and is_modern(tool_id) is True
+        )
 
     def _record_modern_failure(
         self,
@@ -1008,6 +1062,15 @@ class GatewayServer:
             except UnknownResource:
                 raise ValueError(f"Unknown resource: {uri_str}") from None
 
+            # The modern origin's stage-2 order first: route, then policy
+            # (server and resource), then an installed peer -- -31004 with
+            # data.reason (v14 MODERN M1b part 2).
+            _modern_stage(
+                self._client_manager,
+                resolved.resource_id,
+                allowed=self._policy_manager.is_server_allowed(resolved.server_name)
+                and self._policy_manager.is_resource_allowed(resolved.resource_id),
+            )
             # Both policies, on the RESOLVED origin and ID, for a listed, a
             # legacy and an unlisted qualified read alike. Being listed is not
             # authorization, and a denied server is refused even when the
@@ -1133,6 +1196,12 @@ class GatewayServer:
         ) -> GetPromptResult:
             self._require_scoped_audit()
             # name is the prompt_id (server::name format)
+            # A modern-peer prompt: the stage-2 order, -31004 with data.reason.
+            _modern_stage(
+                self._client_manager,
+                name,
+                allowed=self._policy_manager.is_prompt_allowed(name),
+            )
             # Check policy
             if not self._policy_manager.is_prompt_allowed(name):
                 raise ValueError(f"Prompt blocked by policy: {name}")

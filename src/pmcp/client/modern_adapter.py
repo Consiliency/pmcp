@@ -55,6 +55,7 @@ __all__ = [
     "DEFAULT_LIMITS",
     "ModernAdapter",
     "ModernCatalog",
+    "ModernInternalError",
     "ModernPeerError",
     "admit_result",
     "admit_tool_schema",
@@ -134,6 +135,14 @@ class AdapterRefused(Exception):
         self.reason = reason
         self.code = ADAPTER_ERROR_CODE
         super().__init__(f"{ADAPTER_MESSAGE} ({reason})")
+
+
+class ModernInternalError(Exception):
+    """An unexpected fault on the modern route: answered upstream as the
+    value-free JSON-RPC internal error. Fixed text; the cause is dropped."""
+
+    def __init__(self, *_ignored: object) -> None:
+        super().__init__("Modern downstream adapter internal error")
 
 
 class ModernPeerError(Exception):
