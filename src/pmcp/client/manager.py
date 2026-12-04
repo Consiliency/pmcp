@@ -112,6 +112,7 @@ from pmcp.client.modern_partitions import (
     OWNER,
     Principal,
     RequestLocal,
+    Unauthenticated,
     current_principal,
     pin_partition,
     pinned_partition,
@@ -1873,6 +1874,7 @@ class ClientManager:
         # The effective definition's route allowlist (stage 1 on every route).
         self._modern_routes: frozenset[str] = frozenset()
         self._modern_binding: str | None = None
+        self._modern_loopback = False
         # The gateway's server-level policy, as wired by GatewayServer; a
         # manager used on its own allows every server, as legacy does.
         self._modern_server_allowed: Callable[[str], bool] = lambda _name: True
@@ -6551,16 +6553,29 @@ class ClientManager:
 
     # --- Modern downstream peer (v14 MODERN, M1) ----------------------------
 
-    def set_modern_upstream_binding(self, binding: str | None) -> None:
+    def set_modern_upstream_binding(
+        self, binding: str | None, *, loopback: bool = False
+    ) -> None:
         """Record the upstream binding the gateway serves.
 
-        Only ``local_stdio`` -- one local owner over stdio, process-scoped --
-        is qualified in this slice: its adapter descriptors and catalog die
-        with the process. Under any other binding (HTTP upstream, where
-        descriptors must be partitioned by verified principal or kept
-        request-local) the modern peer is never contacted and every modern
-        dispatch refuses ``unqualified_route``."""
+        ``local_stdio`` -- one local owner over stdio, process-scoped -- and
+        ``http`` (v14 MODERN M1c-2a) are qualified. Over HTTP each verified
+        caller has its own partition; shared-secret requests, and
+        unauthenticated requests to a gateway bound to a loopback host
+        (``loopback``), each have a request-local one; any other
+        unauthenticated request is refused ``unqualified_route`` before
+        anything reaches the peer. Under any other binding the modern peer is
+        never contacted and every modern dispatch refuses
+        ``unqualified_route``."""
         self._modern_binding = binding
+        self._modern_loopback = loopback
+
+    def _modern_binding_qualified(self) -> bool:
+        return self._modern_binding in ("local_stdio", "http")
+
+    def modern_loopback_unauthenticated(self) -> bool:
+        """Do unauthenticated HTTP requests get request-local partitions?"""
+        return self._modern_binding == "http" and self._modern_loopback
 
     def modern_server_name(self) -> str | None:
         """The server entry the modern peer occupies, while it is installed."""
@@ -6654,10 +6669,12 @@ class ClientManager:
         refetched by the next :meth:`ensure_modern_partition`. Nothing
         polls."""
         adapter = self._modern
-        if adapter is None or self._modern_binding != "local_stdio":
+        if adapter is None or not self._modern_binding_qualified():
             return None
         generation = self._modern_generation(adapter)
         principal = current_principal()
+        if isinstance(principal, Unauthenticated):
+            return None
         pinned = pinned_partition(principal)
         if isinstance(pinned, _ModernPartition) and pinned.generation == generation:
             return pinned
@@ -6681,7 +6698,8 @@ class ClientManager:
         adapter = self._modern
         return (
             adapter is not None
-            and self._modern_binding == "local_stdio"
+            and self._modern_binding_qualified()
+            and not isinstance(current_principal(), Unauthenticated)
             and method in self._modern_routes
             and self._modern_server_allowed(adapter.config.server_name)
         )
@@ -6694,7 +6712,7 @@ class ClientManager:
         published and is refetched once. A failed fetch serves nothing (no
         stale entries) and answers ``False``."""
         adapter = self._modern
-        if adapter is None or self._modern_binding != "local_stdio":
+        if adapter is None or not self._modern_binding_qualified():
             return False
         if method is not None and not self.modern_fetch_allowed(method):
             return False
@@ -6791,7 +6809,11 @@ class ClientManager:
         ``None`` for a legacy target, which is never refused here."""
         if not self.is_modern_tool(tool_id):
             return None
-        if self._modern_binding != "local_stdio":
+        if not self._modern_binding_qualified():
+            return "unqualified_route"
+        if isinstance(current_principal(), Unauthenticated):
+            # An unauthenticated HTTP request outside the loopback mode: the
+            # modern route is not served to it at all.
             return "unqualified_route"
         if method not in self._modern_routes:
             return "unqualified_route"
@@ -6825,7 +6847,7 @@ class ClientManager:
         return (
             adapter is not None
             and not adapter.disabled
-            and self._modern_binding == "local_stdio"
+            and self._modern_binding_qualified()
         )
 
     def _without_modern_entry(
@@ -6839,8 +6861,15 @@ class ClientManager:
             return configs
         return [config for config in configs if config.name != name]
 
-    def _modern_pending(self, server: str | None) -> list[PendingRequest]:
+    def _modern_pending(
+        self, server: str | None, *, caller: bool = False
+    ) -> list[PendingRequest]:
+        """The modern peer's in-flight requests; with ``caller``, only the
+        calling principal's own (none for an unauthenticated caller)."""
         pending: list[PendingRequest] = []
+        principal = current_principal()
+        if caller and isinstance(principal, Unauthenticated):
+            return pending
         for adapter in (self._modern, self._modern_building):
             if adapter is None or (server and server != adapter.config.server_name):
                 continue
@@ -6856,7 +6885,7 @@ class ClientManager:
                     method=entry.method,
                 )
                 for entry in adapter.pending_entries()
-                if entry.task is not None
+                if entry.task is not None and (not caller or entry.owner == principal)
             )
         return pending
 
@@ -6946,7 +6975,15 @@ class ClientManager:
         :class:`ModernConfigRefused` is raised (cancellation re-raises), so
         the caller marks the delivery for a retry. The entry the effective
         definition names stays off the legacy route either way.
+
+        An unauthenticated caller (a ``gateway.refresh`` on an HTTP gateway
+        that refuses it the modern route) never triggers a build: the change
+        is refused before anything is touched, so the delivery stays pending
+        for an authorized trigger and the peer is never contacted -- nor the
+        operator's credential sent -- on its behalf.
         """
+        if current is not None and isinstance(current_principal(), Unauthenticated):
+            raise ModernConfigRefused()
         self._modern_entry = current.server_name if current is not None else None
         self._modern_routes = (
             current.route_allowlist if current is not None else frozenset()
@@ -6961,7 +6998,9 @@ class ClientManager:
             if current is not None:
                 candidate = self._modern_candidate(current)
                 self._modern_building = candidate
-                if self._modern_binding == "local_stdio":
+                if self._modern_binding_qualified():
+                    # Validated at apply on every qualified binding; kept as
+                    # the owner's partition only over stdio.
                     catalog = await candidate.build()
                     # One partition's bound includes its own key.
                     key = _partition_key_bytes(
@@ -7012,7 +7051,11 @@ class ClientManager:
                 adapter, catalog, self._modern_generation(adapter)
             )
             fresh = partition.expires_at is None or self._clock() < partition.expires_at
-            if fresh and partition.size_bytes <= adapter.limits.catalog_bytes:
+            if (
+                fresh
+                and partition.size_bytes <= adapter.limits.catalog_bytes
+                and self._modern_binding == "local_stdio"
+            ):
                 self._modern_partitions[OWNER] = partition
         if name not in self._clients:
             self._lazy_configs.pop(name, None)
@@ -7027,7 +7070,9 @@ class ClientManager:
         *,
         label: str = "",
     ) -> dict[str, Any]:
-        if self._modern_binding != "local_stdio":
+        if not self._modern_binding_qualified() or isinstance(
+            current_principal(), Unauthenticated
+        ):
             raise AdapterRefused("unqualified_route")
         if not self._modern_server_allowed(adapter.config.server_name):
             raise AdapterRefused("access_denied")
@@ -7873,14 +7918,21 @@ class ClientManager:
 
         return True
 
-    def get_pending_requests(self, server: str | None = None) -> list[PendingRequest]:
-        """Get all pending requests, optionally filtered by server."""
+    def get_pending_requests(
+        self, server: str | None = None, *, caller: bool = False
+    ) -> list[PendingRequest]:
+        """Get all pending requests, optionally filtered by server.
+
+        With ``caller`` (``gateway.list_pending``), the modern peer's entries
+        are only the calling principal's own: one caller never sees another's
+        in-flight modern requests. Gateway-wide callers (refresh, shutdown)
+        see them all."""
         result: list[PendingRequest] = []
         for name, managed in sorted(self._clients.items()):
             if server and name != server:
                 continue
             result.extend(list(managed.pending_requests.values()))
-        result.extend(self._modern_pending(server))
+        result.extend(self._modern_pending(server, caller=caller))
         return sorted(
             result, key=lambda pending: (pending.server_name, pending.request_id)
         )

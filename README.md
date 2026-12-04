@@ -1872,20 +1872,24 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 **Important**: Don't add `pmcp` itself to this file. PMCP is configured
 in your MCP client config, not in the downstream server list.
 
-#### Modern downstream peer (operator opt-in, stdio gateway only)
+#### Modern downstream peer (operator opt-in)
 
 PMCP has an adapter for one downstream streamable HTTP server at the
 `2026-07-28` protocol revision ([adapter contract](specs/mcp-downstream-adapter.md)).
 It is not yet qualified against a real peer or host. Default configuration
 selects no modern peer, declares nothing new and writes no state.
 
-In this release the adapter is used only when the gateway itself runs over
-stdio (one local owner). A gateway serving HTTP never contacts the modern
-peer and publishes no catalog for it, so `gateway.invoke` of its tools
-answers `-31004` with `data.reason` `unqualified_route`; the opted-in entry
-is reachable by no route there,
-not even the legacy one, until a later release partitions adapter
-descriptors and catalogs per verified caller.
+The adapter serves a gateway running over stdio (one local owner) and a
+gateway serving HTTP. Over HTTP the peer's catalog is kept per caller: a
+caller verified by a resource-server token has its own partition; a
+shared-secret request, and an unauthenticated request to a gateway bound to
+a literal loopback address (`127.0.0.0/8` or `::1` -- not a name such as
+`localhost`, and not a wildcard such as `0.0.0.0`), each get a partition of
+their own that is never kept or reused. Any other request is unauthenticated
+for the peer and never reaches it: `gateway.invoke` and `prompts/get` answer
+`unqualified_route`, `resources/read` answers as for an unknown resource, and
+its `gateway.refresh` does not apply a pending modern-peer definition.
+`gateway.list_pending` shows each caller only its own modern-peer requests.
 
 To select the peer, add a `modern` block to one `type: "http"` (or
 `"streamable-http"`) entry in your own config: a user-scope `.mcp.json` or

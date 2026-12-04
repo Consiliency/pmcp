@@ -157,6 +157,11 @@ def principal_from_claims(
 #: the SDK user object (v14 MODERN M1c-1b per-caller partitions).
 PRINCIPAL_SCOPE_KEY = "pmcp.principal"
 
+#: The authentication mode a request passed (``resource-server``,
+#: ``shared-secret`` or ``none``), recorded by the transport once it is
+#: admitted: a fixed word, never a credential.
+AUTH_MODE_SCOPE_KEY = "pmcp.auth_mode"
+
 
 def attach_principal(scope: MutableMapping[str, Any], user: AuthenticatedUser) -> None:
     """Put ``user`` where the SDK session manager reads it: ``scope["user"]``,

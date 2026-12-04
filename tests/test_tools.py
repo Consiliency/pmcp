@@ -461,7 +461,9 @@ class MockClientManager(TaskReplyDouble):
         self.pending_requests.append(request)
         return request
 
-    def get_pending_requests(self, server: str | None = None) -> list[Any]:
+    def get_pending_requests(
+        self, server: str | None = None, *, caller: bool = False
+    ) -> list[Any]:
         if server is None:
             return list(self.pending_requests)
         return [

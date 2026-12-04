@@ -60,6 +60,7 @@ from pmcp.transport.lifetimes import (
     serve_within_lifetime,
 )
 from pmcp.transport.principal import (
+    AUTH_MODE_SCOPE_KEY,
     DEFAULT_PRINCIPAL_CLAIM,
     attach_principal,
     principal_from_claims,
@@ -993,6 +994,10 @@ def create_http_app(
                 # `X-Forwarded-For` (rev 29).
                 logger.debug("handle_mcp [%s]: 429 rate limited", request_id)
                 return Response("Too Many Requests", status_code=429)
+
+        # Admitted: the gateway's own per-caller modern partitions read which
+        # authentication this request passed (a fixed word, no credential).
+        request.scope[AUTH_MODE_SCOPE_KEY] = effective_auth_mode
 
         # Input size guard — fast-path reject when the advertised Content-Length
         # already exceeds the cap. This is only a hint: a chunked or mislabeled
