@@ -111,7 +111,10 @@ from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_termina
 from pmcp.client.modern_partitions import (
     OWNER,
     Principal,
+    RequestLocal,
     current_principal,
+    pin_partition,
+    pinned_partition,
 )
 from pmcp.client.modern_adapter import (
     DEFAULT_LIMITS as MODERN_DEFAULT_LIMITS,
@@ -119,6 +122,7 @@ from pmcp.client.modern_adapter import (
     AdapterRefused,
     ModernAdapter,
     ModernCatalog,
+    ModernDescriptor,
     ModernInternalError,
     ModernPeerError,
 )
@@ -723,6 +727,7 @@ class _ModernPartition:
     excluded: frozenset[str]
     expires_at: float | None
     size_bytes: int
+    descriptor: ModernDescriptor | None
 
 
 class ModernConfigRefused(Exception):
@@ -1865,13 +1870,14 @@ class ClientManager:
         # manager used on its own allows every server, as legacy does.
         self._modern_server_allowed: Callable[[str], bool] = lambda _name: True
         self._modern_limits: AdapterLimits = MODERN_DEFAULT_LIMITS
-        self._modern_excluded: frozenset[str] = frozenset()
         # Per-caller partitions of the modern catalog, least recently used
         # first, and the gateway's policy generation (v14 MODERN M1c-1b).
         self._modern_partitions: OrderedDict[Principal, _ModernPartition] = (
             OrderedDict()
         )
-        self._modern_partition_locks: dict[Principal, asyncio.Lock] = {}
+        # One lock per principal with a fetch in flight, and how many hold or
+        # wait for it: reclaimed when that drops to zero.
+        self._modern_partition_locks: dict[Principal, list[Any]] = {}
         self._modern_policy_generation: Callable[[], str] = lambda: ""
         self._tools: dict[str, ToolInfo] = {}
         #: Keyed by `(server_name, uri)`, the pair itself -- never by the
@@ -6576,57 +6582,80 @@ class ClientManager:
             self._modern_policy_generation(),
         )
 
-    def _store_partition(
-        self, principal: Principal, adapter: ModernAdapter, catalog: ModernCatalog
-    ) -> None:
+    def _make_partition(
+        self,
+        adapter: ModernAdapter,
+        catalog: ModernCatalog,
+        generation: tuple[str, str, str],
+    ) -> _ModernPartition:
         name = adapter.config.server_name
-        tools = dict(
-            _parse_tool_entries(name, catalog.tools, self._max_tools_per_server)
-        )
-        resources = {
-            (info.server_name, info.uri): info
-            for _id, info in _parse_resource_entries(name, catalog.resources)
-        }
-        prompts = dict(_parse_prompt_entries(name, catalog.prompts))
-        expires = (
-            self._clock() + catalog.ttl_ms / 1000
-            if catalog.ttl_ms is not None
-            else None
-        )
-        self._modern_partitions[principal] = _ModernPartition(
-            generation=self._modern_generation(adapter),
-            tools=tools,
-            resources=resources,
-            prompts=prompts,
+        return _ModernPartition(
+            generation=generation,
+            tools=dict(
+                _parse_tool_entries(name, catalog.tools, self._max_tools_per_server)
+            ),
+            resources={
+                (info.server_name, info.uri): info
+                for _id, info in _parse_resource_entries(name, catalog.resources)
+            },
+            prompts=dict(_parse_prompt_entries(name, catalog.prompts)),
             excluded=frozenset(make_tool_id(name, tool) for tool in catalog.excluded),
-            expires_at=expires,
+            expires_at=catalog.expires_at,
             size_bytes=catalog.size_bytes,
+            descriptor=catalog.descriptor,
         )
+
+    def _publish_partition(
+        self, principal: Principal, partition: _ModernPartition
+    ) -> None:
+        """Pin ``partition`` for the request that fetched it, and keep it for
+        later requests only when the caller is verified (or the stdio owner)
+        and it is still fresh. A request-local partition never enters the
+        shared store, so an unverified request can never evict a verified
+        caller's."""
+        pin_partition(principal, partition)
+        if isinstance(principal, RequestLocal):
+            return
+        if partition.expires_at is not None and self._clock() >= partition.expires_at:
+            return
+        self._modern_partitions[principal] = partition
         self._modern_partitions.move_to_end(principal)
-        # Bounded like one catalog: at most catalog_entries partitions and
-        # catalog_bytes in all. Only cache entries are evicted -- never task
-        # custody.
+        # At most catalog_entries partitions and catalog_bytes in all; each
+        # partition is already within catalog_bytes (an over-cap one is
+        # refused while it is built). Only cache entries are evicted -- never
+        # task custody.
+        adapter = self._modern
+        if adapter is None:
+            return
         limits = adapter.limits
         while len(self._modern_partitions) > limits.catalog_entries or (
-            len(self._modern_partitions) > 1
-            and sum(p.size_bytes for p in self._modern_partitions.values())
+            sum(p.size_bytes for p in self._modern_partitions.values())
             > limits.catalog_bytes
         ):
-            self._modern_partitions.popitem(last=False)
+            evicted, _ = self._modern_partitions.popitem(last=False)
+            self._reclaim_partition_lock(evicted)
 
     def _modern_view(self) -> _ModernPartition | None:
-        """The calling principal's fresh partition, or ``None``. A partition
-        of another generation (definition, revision, policy) or past its
-        downstream freshness is stale: dropped here, refetched by the next
-        :meth:`ensure_modern_partition`. Nothing polls."""
+        """The calling principal's usable partition, or ``None``.
+
+        The partition this request already fetched is used for the whole
+        request, however short the peer's freshness. Otherwise the kept
+        partition, unless stale: another generation (definition, revision,
+        policy) or past the peer's freshness. A stale one is dropped here and
+        refetched by the next :meth:`ensure_modern_partition`. Nothing
+        polls."""
         adapter = self._modern
         if adapter is None or self._modern_binding != "local_stdio":
             return None
+        generation = self._modern_generation(adapter)
         principal = current_principal()
+        pinned = pinned_partition(principal)
+        if isinstance(pinned, _ModernPartition) and pinned.generation == generation:
+            return pinned
         partition = self._modern_partitions.get(principal)
         if partition is None:
             return None
-        stale = partition.generation != self._modern_generation(adapter) or (
+        stale = partition.generation != generation or (
             partition.expires_at is not None and self._clock() >= partition.expires_at
         )
         if stale:
@@ -6635,33 +6664,70 @@ class ClientManager:
         self._modern_partitions.move_to_end(principal)
         return partition
 
-    async def ensure_modern_partition(self) -> bool:
-        """Make sure the calling principal has a fresh partition: fetched on
-        its first access, refetched when stale. A failed fetch serves
-        nothing (no stale entries) and answers ``False``."""
+    def modern_fetch_allowed(self, method: str) -> bool:
+        """May a shared surface fetch the caller's partition for ``method``?
+        Only under the qualified binding, with an installed peer, the method
+        on the definition's route allowlist and the server allowed by policy:
+        a request those would refuse sends nothing to the peer."""
+        adapter = self._modern
+        return (
+            adapter is not None
+            and self._modern_binding == "local_stdio"
+            and method in self._modern_routes
+            and self._modern_server_allowed(adapter.config.server_name)
+        )
+
+    async def ensure_modern_partition(self, method: str | None = None) -> bool:
+        """Make sure the calling principal has a usable partition: fetched on
+        its first access, refetched when stale. ``method`` (when given) must
+        pass :meth:`modern_fetch_allowed` first. The policy generation is
+        captured before the fetch; a fetch that saw the policy change is not
+        published and is refetched once. A failed fetch serves nothing (no
+        stale entries) and answers ``False``."""
         adapter = self._modern
         if adapter is None or self._modern_binding != "local_stdio":
+            return False
+        if method is not None and not self.modern_fetch_allowed(method):
             return False
         if self._modern_view() is not None:
             return True
         principal = current_principal()
-        lock = self._modern_partition_locks.setdefault(principal, asyncio.Lock())
-        async with lock:
-            if self._modern_view() is not None:
-                return True
-            try:
-                catalog = await adapter.build()
-            except AdapterRefused:
+        entry = self._modern_partition_locks.setdefault(principal, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                if self._modern_view() is not None:
+                    return True
+                for _attempt in range(2):
+                    generation = self._modern_generation(adapter)
+                    try:
+                        catalog = await adapter.build()
+                    except AdapterRefused:
+                        return False
+                    if self._modern is not adapter:
+                        return False
+                    if self._modern_generation(adapter) != generation:
+                        continue  # the policy changed during the fetch
+                    self._publish_partition(
+                        principal, self._make_partition(adapter, catalog, generation)
+                    )
+                    return True
                 return False
-            if self._modern is not adapter:
-                return False
-            self._store_partition(principal, adapter, catalog)
-            return True
+        finally:
+            entry[1] -= 1
+            self._reclaim_partition_lock(principal)
+
+    def _reclaim_partition_lock(self, principal: Principal) -> None:
+        """Drop a principal's lock once nothing holds or waits for it."""
+        entry = self._modern_partition_locks.get(principal)
+        if entry is not None and entry[1] <= 0 and not entry[0].locked():
+            del self._modern_partition_locks[principal]
 
     def drop_modern_partition(self, principal: Principal) -> None:
-        """End a request-local partition with its request."""
+        """End a request-local partition with its request (it was only ever
+        pinned there; nothing shared to drop but its lock)."""
         self._modern_partitions.pop(principal, None)
-        self._modern_partition_locks.pop(principal, None)
+        self._reclaim_partition_lock(principal)
 
     def modern_entry_name(self) -> str | None:
         """The entry the effective modern definition names (installed or
@@ -6685,6 +6751,7 @@ class ClientManager:
         *,
         tool_allowed: bool = True,
         method: str = "tools/call",
+        before_fetch: bool = False,
     ) -> str | None:
         """The stage-2 adapter refusal a call to ``tool_id`` gets, before any
         lookup, mirror or schema use, in the contract's order (the first that
@@ -6713,7 +6780,13 @@ class ClientManager:
         server = tool_id.partition("::")[0]
         if not tool_allowed or not self._modern_server_allowed(server):
             return "access_denied"
-        if self._modern_adapter_for(server) is None or self._modern_view() is None:
+        if self._modern_adapter_for(server) is None:
+            return "unavailable"
+        if before_fetch:
+            # Everything a refusal can say without the caller's partition:
+            # answered before any request reaches the peer.
+            return None
+        if self._modern_view() is None:
             # No adapter, or no fresh partition for this caller (its fetch
             # failed): nothing stale is served.
             return "unavailable"
@@ -6734,7 +6807,6 @@ class ClientManager:
         return (
             adapter is not None
             and not adapter.disabled
-            and adapter.descriptor is not None
             and self._modern_binding == "local_stdio"
         )
 
@@ -6794,11 +6866,11 @@ class ClientManager:
         old, building = self._modern, self._modern_building
         self._modern = None
         self._modern_building = None
-        self._modern_excluded = frozenset()
         # Every caller's partition dies with the peer (disconnect, a new
         # definition, shutdown): nothing cached survives it.
         self._modern_partitions.clear()
-        self._modern_partition_locks.clear()
+        for principal in list(self._modern_partition_locks):
+            self._reclaim_partition_lock(principal)
         tasks: list[asyncio.Task[Any]] = []
         if old is not None:
             self._remove_server_indexes(old.config.server_name, drop_tasks=False)
@@ -6910,7 +6982,13 @@ class ClientManager:
         self._modern = adapter
         self._modern_partitions.clear()
         if catalog is not None:
-            self._store_partition(OWNER, adapter, catalog)
+            # Kept only while fresh: a peer declaring ttlMs 0 is refetched by
+            # the owner's next request.
+            partition = self._make_partition(
+                adapter, catalog, self._modern_generation(adapter)
+            )
+            if partition.expires_at is None or self._clock() < partition.expires_at:
+                self._modern_partitions[OWNER] = partition
         if name not in self._clients:
             self._lazy_configs.pop(name, None)
             self._servers.pop(name, None)
@@ -7659,7 +7737,11 @@ class ClientManager:
         return (self._revision_id, self._last_refresh_ts)
 
     def is_server_online(self, name: str) -> bool:
-        """Check if server is online."""
+        """Check if server is online. The opted-in modern entry is online
+        while its adapter is installed under the qualified binding (its
+        tools are reachable through the caller's partition)."""
+        if self._modern_origin_qualified(name):
+            return True
         status = self._servers.get(name)
         return status is not None and status.status == ServerStatusEnum.ONLINE
 

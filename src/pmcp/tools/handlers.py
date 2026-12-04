@@ -51,6 +51,7 @@ from pmcp.client.result_guard import (
     ResultGuardObservation,
     sanitize_files_metadata,
 )
+from pmcp.client.modern_partitions import request_scope
 from pmcp.client.modern_adapter import (
     ADAPTER_MESSAGE,
     DOWNSTREAM_PEER_ERROR_MESSAGE,
@@ -1011,6 +1012,19 @@ class _CapabilityRequest:
     unknown_service: bool
 
 
+def _in_request_scope(method: Any) -> Any:
+    """Run a gateway tool in one request's pin scope (reused when the
+    upstream handler already opened one): the modern partition a call
+    fetches is used for that whole call (v14 MODERN M1c-1b)."""
+
+    @functools.wraps(method)
+    async def scoped(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with request_scope():
+            return await method(self, *args, **kwargs)
+
+    return scoped
+
+
 class GatewayTools:
     """Gateway tool handler implementations."""
 
@@ -1647,13 +1661,14 @@ class GatewayTools:
             candidates.append(candidate)
         return candidates
 
-    async def _ensure_modern(self) -> None:
+    async def _ensure_modern(self, method: str = "tools/call") -> None:
         """Fetch (or refresh, when stale) the calling principal's partition
         of the modern catalog before a shared surface reads it (v14 MODERN
-        M1c-1b). A manager without the modern adapter does nothing."""
+        M1c-1b) -- only when route, binding and server policy allow
+        ``method``. A manager without the modern adapter does nothing."""
         ensure = getattr(self._client_manager, "ensure_modern_partition", None)
         if callable(ensure):
-            pending = ensure()
+            pending = ensure(method)
             # A stand-in manager answers something that is not awaitable.
             if inspect.isawaitable(pending):
                 await pending
@@ -1661,6 +1676,10 @@ class GatewayTools:
     async def catalog_search(self, input_data: dict[str, Any]) -> CatalogSearchOutput:
         """gateway.catalog_search - Search for available tools."""
         parsed = CatalogSearchInput.model_validate(input_data)
+        with request_scope():
+            return await self._catalog_search(parsed)
+
+    async def _catalog_search(self, parsed: CatalogSearchInput) -> CatalogSearchOutput:
         await self._ensure_modern()
         cli_hints = []
         scoped_advisor = self._policy_manager.scoped_advisor_active is True
@@ -1832,8 +1851,25 @@ class GatewayTools:
     async def describe(self, input_data: dict[str, Any]) -> SchemaCard:
         """gateway.describe - Get detailed info about a tool."""
         parsed = DescribeInput.model_validate(input_data)
-        await self._ensure_modern()
+        is_modern = getattr(self._client_manager, "is_modern_tool", None)
+        if callable(is_modern) and is_modern(parsed.tool_id) is True:
+            with request_scope():
+                # Route and policy before anything reaches the peer.
+                if (
+                    self._client_manager.modern_route_refusal(
+                        parsed.tool_id,
+                        tool_allowed=self._policy_manager.is_tool_allowed(
+                            parsed.tool_id
+                        ),
+                        before_fetch=True,
+                    )
+                    is None
+                ):
+                    await self._ensure_modern()
+                return await self._describe(parsed)
+        return await self._describe(parsed)
 
+    async def _describe(self, parsed: DescribeInput) -> SchemaCard:
         # Match invoke: deny before registry lookup or lazy-start side effects.
         if not self._policy_manager.is_tool_allowed(parsed.tool_id):
             raise GatewayException(
@@ -1990,6 +2026,7 @@ class GatewayTools:
         raise ModernInternalError() from None
 
     @_reports_rejection
+    @_in_request_scope
     async def invoke(self, input_data: dict[str, Any]) -> InvokeOutput:
         """gateway.invoke - Call a downstream tool."""
         audit_started_at = time.monotonic()
@@ -2005,12 +2042,18 @@ class GatewayTools:
         # stand-in for one) leaves the legacy path untouched.
         is_modern = getattr(self._client_manager, "is_modern_tool", None)
         if callable(is_modern) and is_modern(parsed.tool_id) is True:
-            # The caller's own partition, fetched or refreshed on access.
-            await self._ensure_modern()
+            tool_allowed = self._policy_manager.is_tool_allowed(parsed.tool_id)
+            # Route and policy first: a refused call sends nothing to the
+            # peer. Only then the caller's own partition, fetched or
+            # refreshed on access, and the checks that need it.
             reason = self._client_manager.modern_route_refusal(
-                parsed.tool_id,
-                tool_allowed=self._policy_manager.is_tool_allowed(parsed.tool_id),
+                parsed.tool_id, tool_allowed=tool_allowed, before_fetch=True
             )
+            if reason is None:
+                await self._ensure_modern()
+                reason = self._client_manager.modern_route_refusal(
+                    parsed.tool_id, tool_allowed=tool_allowed
+                )
             if isinstance(reason, str):
                 denied = reason == "access_denied"
                 self._audit(

@@ -10,8 +10,9 @@ when the refetch succeeds.
 The principal is taken only from what the gateway verified:
 
 * over stdio there is one caller, the process owner (:data:`OWNER`);
-* over HTTP in resource-server mode it is the SDK subject pmcp attached to
-  ``scope["user"]`` from a verified token -- the canonical
+* over HTTP in resource-server mode it is the subject the transport recorded
+  under ``scope["pmcp.principal"]`` when it bound a verified token -- the
+  canonical
   ``[issuer, claim name, original value]`` encoding of
   ``pmcp.transport.principal``, which distinguishes every triple exactly (no
   normalisation, no case folding);
@@ -32,6 +33,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
+
+from pmcp.transport.principal import PRINCIPAL_SCOPE_KEY
 
 #: The one caller of a gateway serving stdio.
 OWNER = "local-owner"
@@ -69,24 +72,15 @@ def principal_of(ctx: Any) -> Principal:
     if request is None:
         return OWNER
     scope = getattr(request, "scope", None)
-    user = scope.get("user") if isinstance(scope, dict) else None
-    subject = _verified_subject(user)
-    if subject is not None:
-        return subject
+    subject = scope.get(PRINCIPAL_SCOPE_KEY) if isinstance(scope, dict) else None
+    if isinstance(subject, str) and subject:
+        return "verified:" + subject
+    return new_request_local()
+
+
+def new_request_local() -> RequestLocal:
+    """A principal of one request's own (no verified caller)."""
     return RequestLocal(next(_REQUEST_IDS))
-
-
-def _verified_subject(user: Any) -> str | None:
-    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-
-    from pmcp.transport.principal import GATEWAY_CLIENT_ID
-
-    if not isinstance(user, AuthenticatedUser):
-        return None
-    token = user.access_token
-    if token.client_id != GATEWAY_CLIENT_ID or not isinstance(token.subject, str):
-        return None
-    return "verified:" + token.subject
 
 
 @contextmanager
@@ -97,3 +91,36 @@ def bound_principal(principal: Principal) -> Iterator[Principal]:
         yield principal
     finally:
         _PRINCIPAL.reset(token)
+
+
+#: The partitions this request fetched, by principal: used for the whole
+#: request whatever the peer's freshness, and never kept past it.
+_PINS: contextvars.ContextVar[dict[Principal, Any] | None] = contextvars.ContextVar(
+    "pmcp_modern_pins", default=None
+)
+
+
+@contextmanager
+def request_scope() -> Iterator[None]:
+    """One request's pin scope (reused when one is already open)."""
+    if _PINS.get() is not None:
+        yield
+        return
+    token = _PINS.set({})
+    try:
+        yield
+    finally:
+        _PINS.reset(token)
+
+
+def pin_partition(principal: Principal, partition: Any) -> None:
+    """Pin ``partition`` for the rest of the current request, if any."""
+    pins = _PINS.get()
+    if pins is not None:
+        pins[principal] = partition
+
+
+def pinned_partition(principal: Principal) -> Any:
+    """The partition the current request fetched for ``principal``."""
+    pins = _PINS.get()
+    return None if pins is None else pins.get(principal)
