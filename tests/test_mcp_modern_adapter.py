@@ -2456,7 +2456,11 @@ ENVELOPE = {
 }
 
 
-async def upstream(gw: Gateway, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+async def upstream(
+    gw: Gateway,
+    calls: list[tuple[str, dict[str, Any]]],
+    envelope: dict[str, Any] | None = None,
+) -> list[Any]:
     import anyio
     from mcp.shared.memory import create_client_server_memory_streams
     from mcp.shared.message import SessionMessage
@@ -2478,7 +2482,7 @@ async def upstream(gw: Gateway, calls: list[tuple[str, dict[str, Any]]]) -> list
                         "jsonrpc": "2.0",
                         "id": rid,
                         "method": method,
-                        "params": {**params, "_meta": dict(ENVELOPE)},
+                        "params": {**params, "_meta": dict(envelope or ENVELOPE)},
                     }
                 )
                 await write.send(SessionMessage(message))
@@ -2572,6 +2576,36 @@ REFUSAL_ORDER = [
     "unavailable",
     "peer_error",
     "cancel",
+    # M1b part 2 (stdio-reachable rows)
+    "method",
+    "wire_version",
+    "internal",
+    "audit",
+    "classified",
+    "new_schema",
+    "subscriptions",
+    "resource_policy",
+    "prompt_policy",
+    # adjacent-stage collisions among those rows
+    "audit_policy",
+    "audit_route",
+    "resource_route_policy",
+    "prompt_policy_unavailable",
+    # #544 r1
+    "exclusion_tools_only",
+    "exclusion_no_cross_route_oracle",
+    "route_allowlist_resource_policy",
+    "route_allowlist_prompt_policy",
+    "route_allowlist_invoke_policy",
+    "audit_resource",
+    "audit_prompt",
+    "internal_after_dispatch",
+    "audit_malformed_args",
+    # #544 r2
+    "audit_coercible_args",
+    "audit_uncorrelated",
+    "internal_connection_error",
+    "internal_timeout_error",
 ]
 
 
@@ -2614,6 +2648,10 @@ async def test_refusal_order(
         return
     async with Peer() as peer:
         gw = Gateway(tmp_path, monkeypatch)
+        if case in PART2:
+            await PART2[case](gw, peer, monkeypatch)
+            no_sentinel(caplog.text)
+            return
         if case == "ineligible_transport":
             # An HTTP-serving gateway: the opted-in entry is an unqualified
             # route, refused before any lookup and never contacted.
@@ -2849,8 +2887,6 @@ async def test_refusal_order_r1(
             assert (await gw.refresh()).ok
             wire_ok((await upstream(gw, [invoke_call()]))[0])
         elif case == "server_deny_dispatch":
-            from mcp.types import ReadResourceRequestParams
-
             # Policy changed after install: every route refuses before
             # dispatch.
             peer.tools = [ECHO]
@@ -2863,11 +2899,13 @@ async def test_refusal_order_r1(
                 ADAPTER_MESSAGE,
                 {"reason": "access_denied"},
             )
-            with pytest.raises(Exception, match="blocked by policy"):
-                await gw.server._handle_read_resource(
-                    None,  # type: ignore[arg-type]
-                    ReadResourceRequestParams(uri="mem://doc"),
-                )
+            # The modern origin's resource read answers the adapter refusal
+            # too (M1b part 2; it was "Resource blocked by policy").
+            assert await _read_wire(gw, "mem://doc") == (
+                -31004,
+                ADAPTER_MESSAGE,
+                {"reason": "access_denied"},
+            )
             assert peer.calls("tools/call") == []
             assert (
                 peer.calls("prompts/get") == [] and peer.calls("resources/read") == []
@@ -3030,3 +3068,606 @@ async def test_refusal_order_r1(
             assert (await gw.refresh()).ok
             wire_ok((await upstream(gw, [invoke_call()]))[0])
         no_sentinel(caplog.text)
+
+
+# --- test_refusal_order, M1b part 2 ---------------------------------------
+
+
+def _wire_error(reply: dict[str, Any]) -> tuple[int, str, Any]:
+    assert "result" not in reply, reply
+    error = reply["error"]
+    return error["code"], error["message"], error.get("data")
+
+
+async def _p2_method(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
+    # An unknown method is the base -32601, never an adapter reason, and
+    # nothing reaches the peer.
+    await enabled(gw, peer)
+    before = len(peer.requests)
+    unknown, good = await upstream(gw, [("tools/nope", {}), invoke_call()])
+    assert _wire_error(unknown)[0] == -32601
+    assert "Adapter" not in json.dumps(unknown)
+    wire_ok(good)
+    assert len(peer.requests) == before + 1
+
+
+async def _p2_wire_version(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
+    # An unsupported upstream revision is the base -32022 before any
+    # dispatch; the same call at the supported revision succeeds.
+    await enabled(gw, peer)
+    (old,) = await upstream(
+        gw, [invoke_call()], envelope={**ENVELOPE, META_VERSION: "2099-01-01"}
+    )
+    assert _wire_error(old)[0] == -32022
+    assert peer.calls("tools/call") == []
+    wire_ok((await upstream(gw, [invoke_call()]))[0])
+
+
+async def _p2_internal(gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch) -> None:
+    # A fault on the modern route is the value-free -32603: no cause, no data.
+    await enabled(gw, peer)
+    adapter = gw.manager._modern
+
+    async def broken(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError(SENTINEL)
+
+    with mp.context() as patch:
+        patch.setattr(adapter, "call", broken)
+        (reply,) = await upstream(gw, [invoke_call()])
+    assert reply["error"] == {"code": -32603, "message": "Internal error"}
+    no_sentinel(reply)
+    wire_ok((await upstream(gw, [invoke_call()]))[0])
+
+
+def _audit_down(gw: Gateway, mp: pytest.MonkeyPatch) -> None:
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    def unavailable() -> None:
+        raise ScopedAdvisorAuditError("audit sink unavailable")
+
+    mp.setattr(gw.server, "_require_scoped_audit", unavailable)
+
+
+async def _p2_audit(gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch) -> None:
+    # Required audit unavailable: the modern call answers -31004
+    # unavailable before dispatch; a gateway-only call keeps its own answer.
+    await enabled(gw, peer)
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        refused, local = await upstream(
+            gw,
+            [
+                invoke_call(),
+                ("tools/call", {"name": "gateway.health", "arguments": {}}),
+            ],
+        )
+    wire_refused(refused, "unavailable")
+    assert "result" in local
+    assert peer.calls("tools/call") == []
+    wire_ok((await upstream(gw, [invoke_call()]))[0])
+
+
+async def _p2_audit_policy(gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch) -> None:
+    # Audit unavailable and the tool denied: nothing is recorded, so nothing
+    # is revealed -- the policy reason is withheld as unavailable too.
+    await enabled(gw, peer)
+    deny_tool(gw, "peer::echo")
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        (reply,) = await upstream(gw, [invoke_call()])
+    wire_refused(reply, "unavailable")
+    (denied,) = await upstream(gw, [invoke_call()])
+    wire_refused(denied, "access_denied")
+
+
+async def _p2_audit_route(gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch) -> None:
+    gw.manager.set_modern_upstream_binding(None)
+    await enabled(gw, peer)
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        (reply,) = await upstream(gw, [invoke_call()])
+    wire_refused(reply, "unavailable")
+    (route,) = await upstream(gw, [invoke_call()])
+    wire_refused(route, "unqualified_route")
+    assert peer.requests == []
+
+
+async def _p2_classified(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
+    # A classified resource refusal keeps its own contract on the modern
+    # route (whole-response blob admission), not an adapter reason.
+    from mcp.types import ReadResourceRequestParams
+
+    from pmcp.resource_routing import ResourceReadRefused
+
+    await enabled(gw, peer, ("resources/read",))
+    peer.override["resources/read"] = answer_with(
+        {
+            "resultType": "complete",
+            "contents": [{"uri": "mem://doc", "blob": "not base64!"}],
+        }
+    )
+    with pytest.raises(ResourceReadRefused) as caught:
+        await gw.server._handle_read_resource(
+            None,  # type: ignore[arg-type]
+            ReadResourceRequestParams(uri="mem://doc"),
+        )
+    assert caught.value.reason == "invalid_blob"
+    del peer.override["resources/read"]
+    result = await _read_wire(gw, "mem://doc")
+    assert [c.text for c in result.contents] == ["doc-body"]
+
+
+async def _p2_new_schema(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
+    # A schema admitted before and rejected on the next listing: refused
+    # schema_unsupported before dispatch; the sibling stays served.
+    peer.tools = [{"name": "shift", "inputSchema": {"type": "object"}}, ECHO]
+    await enabled(gw, peer)
+    wire_ok((await upstream(gw, [invoke_call("shift", a="x")]))[0])
+    peer.tools = [{"name": "shift", "inputSchema": SCHEMAS["remote"][0]}, ECHO]
+    gw.opt_in(peer.url + "?v=2")
+    assert (await gw.refresh()).ok
+    rejected, sibling = await upstream(gw, [invoke_call("shift", a="x"), invoke_call()])
+    wire_refused(rejected, "schema_unsupported")
+    wire_ok(sibling)
+    assert [s.body["params"]["name"] for s in peer.calls("tools/call")] == [
+        "shift",
+        "echo",
+    ]
+
+
+async def _p2_subscriptions(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
+    # The modern route claims no change propagation. A valid upstream listen
+    # opens PMCP's own (P3B) stream -- acknowledged with real notifications
+    # -- and never opens anything toward the peer.
+    import anyio
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.shared.message import SessionMessage
+    from mcp_types.jsonrpc import jsonrpc_message_adapter
+
+    await enabled(gw, peer)
+    before = list(peer.requests)
+    if gw.server._server is None:
+        gw.server._create_server()
+    low = gw.server._server
+    seen: list[dict[str, Any]] = []
+    async with create_client_server_memory_streams() as (client, served):
+        read, write = client
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                low.run, served[0], served[1], low.create_initialization_options()
+            )
+            message = jsonrpc_message_adapter.validate_python(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "subscriptions/listen",
+                    "params": {
+                        "notifications": {"toolsListChanged": True},
+                        "_meta": dict(ENVELOPE),
+                    },
+                }
+            )
+            await write.send(SessionMessage(message))
+            with anyio.move_on_after(5):
+                while True:
+                    received = await read.receive()
+                    payload = received.message.model_dump(
+                        by_alias=True, exclude_none=True
+                    )
+                    seen.append(payload)
+                    if (
+                        payload.get("method")
+                        == "notifications/subscriptions/acknowledged"
+                    ):
+                        break
+            group.cancel_scope.cancel()
+    methods = [m.get("method") for m in seen]
+    assert "notifications/subscriptions/acknowledged" in methods, seen
+    assert not any("error" in m for m in seen), seen
+    assert peer.requests == before
+    assert peer.calls("subscriptions/listen") == []
+    assert gw.manager._modern.pending_count() == 0
+
+
+async def _p2_resource_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
+    # A modern origin's resource the policy denies: -31004 access_denied
+    # (it was "Resource blocked by policy", an internal error on the wire).
+    from pmcp.resource_routing import qualify_resource_uri
+
+    await enabled(gw, peer, ("resources/read",))
+    gw.server._policy_manager._policy.resources.denylist.append("peer::mem://doc")
+    for uri in ("mem://doc", qualify_resource_uri("peer", "mem://doc")):
+        assert await _read_wire(gw, uri) == (
+            -31004,
+            ADAPTER_MESSAGE,
+            {"reason": "access_denied"},
+        )
+    assert peer.calls("resources/read") == []
+    gw.server._policy_manager._policy.resources.denylist.clear()
+    result = await _read_wire(gw, "mem://doc")
+    assert [c.text for c in result.contents] == ["doc-body"]
+
+
+async def _p2_prompt_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
+    await enabled(gw, peer, ("prompts/get",))
+    gw.server._policy_manager._policy.prompts.denylist.append("peer::greet")
+    assert await _prompt_wire(gw, "peer::greet") == (
+        -31004,
+        ADAPTER_MESSAGE,
+        {"reason": "access_denied"},
+    )
+    assert peer.calls("prompts/get") == []
+    gw.server._policy_manager._policy.prompts.denylist.clear()
+    result = await _prompt_wire(gw, "peer::greet")
+    assert result.messages[0].content.text == "hi"
+
+
+async def _p2_resource_route_policy(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # Route before policy on resources too: an unqualified route never
+    # reveals the resource policy.
+    from pmcp.resource_routing import qualify_resource_uri
+
+    gw.manager.set_modern_upstream_binding(None)
+    await enabled(gw, peer, ("resources/read",))
+    gw.server._policy_manager._policy.resources.denylist.append("peer::mem://doc")
+    uri = qualify_resource_uri("peer", "mem://doc")
+    denied = await _read_wire(gw, uri)
+    gw.server._policy_manager._policy.resources.denylist.clear()
+    allowed = await _read_wire(gw, uri)
+    assert (
+        denied
+        == allowed
+        == (
+            -31004,
+            ADAPTER_MESSAGE,
+            {"reason": "unqualified_route"},
+        )
+    )
+    assert peer.requests == []
+
+
+async def _p2_prompt_policy_unavailable(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # Policy before "installed": a denied prompt of a peer that could not be
+    # installed answers access_denied; an allowed one answers unavailable.
+    peer.override["server/discover"] = _peer_closes
+    gw.opt_in(peer.url, ("prompts/get",))
+    await not_applied(gw)
+    gw.server._policy_manager._policy.prompts.denylist.append("peer::greet")
+    assert (await _prompt_wire(gw, "peer::greet"))[2] == {"reason": "access_denied"}
+    gw.server._policy_manager._policy.prompts.denylist.clear()
+    assert (await _prompt_wire(gw, "peer::greet"))[2] == {"reason": "unavailable"}
+
+
+PART2 = {
+    "method": _p2_method,
+    "wire_version": _p2_wire_version,
+    "internal": _p2_internal,
+    "audit": _p2_audit,
+    "classified": _p2_classified,
+    "new_schema": _p2_new_schema,
+    "subscriptions": _p2_subscriptions,
+    "resource_policy": _p2_resource_policy,
+    "prompt_policy": _p2_prompt_policy,
+    "audit_policy": _p2_audit_policy,
+    "audit_route": _p2_audit_route,
+    "resource_route_policy": _p2_resource_route_policy,
+    "prompt_policy_unavailable": _p2_prompt_policy_unavailable,
+}
+
+
+async def _r1_exclusion_tools_only(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # A tool named like a prompt and excluded at ingestion: the prompt of
+    # that name is still served; the exclusion is the tool's alone.
+    peer.tools = [{"name": "greet", "inputSchema": SCHEMAS["remote"][0]}, ECHO]
+    await enabled(gw, peer, ("tools/call", "prompts/get"))
+    (tool,) = await upstream(gw, [invoke_call("greet", a="x")])
+    wire_refused(tool, "schema_unsupported")
+    result = await _prompt_wire(gw, "peer::greet")
+    assert result.messages[0].content.text == "hi"
+
+
+async def _r1_exclusion_no_cross_route_oracle(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # With the tool hidden by policy, its exclusion does not change what the
+    # same-named prompt or resource answers: identical with and without it.
+    async def answers(tools: list[dict[str, Any]]) -> tuple[Any, Any]:
+        peer.tools = tools
+        gw.opt_in(
+            peer.url + f"?n={len(peer.requests)}",
+            ("tools/call", "prompts/get", "resources/read"),
+        )
+        assert (await gw.refresh()).ok
+        prompt = await _prompt_wire(gw, "peer::greet")
+        resource = await _read_wire(gw, "mem://doc")
+        return (
+            [m.content.text for m in prompt.messages],
+            [c.text for c in resource.contents],
+        )
+
+    deny_tool(gw, "peer::greet")
+    deny_tool(gw, "peer::mem://doc")
+    excluded = await answers(
+        [
+            {"name": "greet", "inputSchema": SCHEMAS["remote"][0]},
+            {"name": "mem://doc", "inputSchema": SCHEMAS["remote"][0]},
+            ECHO,
+        ]
+    )
+    plain = await answers([ECHO])
+    assert excluded == plain == (["hi"], ["doc-body"])
+
+
+async def _r1_route_allowlist(
+    gw: Gateway, peer: Peer, method: str, deny: Callable[[], None]
+) -> None:
+    from pmcp.resource_routing import qualify_resource_uri
+
+    routes = {
+        "resources/read": ("tools/call",),
+        "prompts/get": ("tools/call",),
+        "tools/call": ("prompts/get",),
+    }[method]
+    await enabled(gw, peer, routes)
+
+    async def answer() -> Any:
+        if method == "resources/read":
+            return await _read_wire(gw, qualify_resource_uri("peer", "mem://doc"))
+        if method == "prompts/get":
+            return await _prompt_wire(gw, "peer::greet")
+        (reply,) = await upstream(gw, [invoke_call()])
+        error = reply["error"]
+        return (error["code"], error["message"], error.get("data"))
+
+    allowed = await answer()
+    deny()
+    denied = await answer()
+    # Route first: the same unqualified_route whatever the policy says.
+    assert (
+        allowed
+        == denied
+        == (
+            -31004,
+            ADAPTER_MESSAGE,
+            {"reason": "unqualified_route"},
+        )
+    )
+    assert peer.calls(method) == []
+
+
+async def _r1_audit_target(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch, kind: str
+) -> None:
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    await enabled(gw, peer, ("resources/read", "prompts/get"))
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        if kind == "resource":
+            modern = await _read_wire(gw, "mem://doc")
+        else:
+            modern = await _prompt_wire(gw, "peer::greet")
+        assert modern == (-31004, ADAPTER_MESSAGE, {"reason": "unavailable"})
+        # A legacy target keeps its own answer.
+        with pytest.raises(ScopedAdvisorAuditError):
+            await _prompt_wire(gw, "other::greet")
+    assert peer.calls("resources/read") == [] and peer.calls("prompts/get") == []
+
+
+async def _r1_internal_after_dispatch(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # A fault after dispatch (output processing) is the bare -32603.
+    await enabled(gw, peer)
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError(SENTINEL)
+
+    with mp.context() as patch:
+        patch.setattr(gw.server._policy_manager, "process_output", broken)
+        (reply,) = await upstream(gw, [invoke_call()])
+    assert reply["error"] == {"code": -32603, "message": "Internal error"}
+    no_sentinel(reply)
+    assert len(peer.calls("tools/call")) == 1
+    wire_ok((await upstream(gw, [invoke_call()]))[0])
+
+
+async def _r1_audit_malformed_args(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # Audit unavailable and malformed invoke arguments: the answer is the
+    # same whichever entry the call names, so it discloses nothing.
+    await enabled(gw, peer)
+
+    def malformed(tool_id: str) -> tuple[str, dict[str, Any]]:
+        return (
+            "tools/call",
+            {
+                "name": "gateway.invoke",
+                # Malformed for the invoke model (`meta` must be an object).
+                "arguments": {"tool_id": tool_id, "arguments": {}, "meta": "x"},
+            },
+        )
+
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        modern, legacy = await upstream(
+            gw, [malformed("peer::echo"), malformed("other::echo")]
+        )
+    modern.pop("id")
+    legacy.pop("id")
+    assert modern == legacy
+    assert peer.calls("tools/call") == []
+
+
+PART2.update(
+    {
+        "exclusion_tools_only": _r1_exclusion_tools_only,
+        "exclusion_no_cross_route_oracle": _r1_exclusion_no_cross_route_oracle,
+        "route_allowlist_resource_policy": lambda gw, peer, mp: _r1_route_allowlist(
+            gw,
+            peer,
+            "resources/read",
+            lambda: gw.server._policy_manager._policy.resources.denylist.append(
+                "peer::mem://doc"
+            ),
+        ),
+        "route_allowlist_prompt_policy": lambda gw, peer, mp: _r1_route_allowlist(
+            gw,
+            peer,
+            "prompts/get",
+            lambda: gw.server._policy_manager._policy.prompts.denylist.append(
+                "peer::greet"
+            ),
+        ),
+        "route_allowlist_invoke_policy": lambda gw, peer, mp: _r1_route_allowlist(
+            gw, peer, "tools/call", lambda: deny_tool(gw, "peer::echo")
+        ),
+        "audit_resource": lambda gw, peer, mp: _r1_audit_target(
+            gw, peer, mp, "resource"
+        ),
+        "audit_prompt": lambda gw, peer, mp: _r1_audit_target(gw, peer, mp, "prompt"),
+        "internal_after_dispatch": _r1_internal_after_dispatch,
+        "audit_malformed_args": _r1_audit_malformed_args,
+    }
+)
+
+
+#: Gate-invalid shapes a lax model would coerce (#544 r2).
+COERCIBLE = {
+    "timeout_str": {"options": {"timeout_ms": "5000"}},
+    "redact_int": {"options": {"redact_secrets": 1}},
+    "redact_str": {"options": {"redact_secrets": "false"}},
+    "ttl_str": {"task": {"ttl": "10"}},
+    "poll_bool": {"task": {"poll_interval": True}},
+    "poll_str": {"task": {"poll_interval": "1.5"}},
+}
+
+
+async def _r2_audit_coercible_args(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # Audit unavailable: a call the allowed path would not dispatch (gate- or
+    # strict-model-invalid, or gateway.invoke denied by gateway_tools) is
+    # answered the same whichever entry it names.
+    await enabled(gw, peer)
+
+    def call(tool_id: str, extra: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        return (
+            "tools/call",
+            {
+                "name": "gateway.invoke",
+                "arguments": {"tool_id": tool_id, "arguments": {}, **extra},
+            },
+        )
+
+    policy = gw.server._policy_manager
+    real = policy.is_gateway_tool_allowed
+    for invoke_allowed in (True, False):
+        with mp.context() as patch:
+            _audit_down(gw, patch)
+            patch.setattr(
+                policy,
+                "is_gateway_tool_allowed",
+                lambda name: (invoke_allowed or name != "gateway.invoke")
+                and real(name),
+            )
+            for label, extra in COERCIBLE.items():
+                modern, legacy = await upstream(
+                    gw, [call("peer::echo", extra), call("other::echo", extra)]
+                )
+                modern.pop("id")
+                legacy.pop("id")
+                assert modern == legacy, (invoke_allowed, label, modern, legacy)
+            if not invoke_allowed:
+                # Even a well-formed call: the policy is not disclosed.
+                modern, legacy = await upstream(
+                    gw, [call("peer::echo", {}), call("other::echo", {})]
+                )
+                modern.pop("id")
+                legacy.pop("id")
+                assert modern == legacy
+    assert peer.calls("tools/call") == []
+
+
+async def _r2_audit_uncorrelated(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # Under the scoped-advisor audit an uncorrelated call never passes the
+    # allowed path's checks: its answer does not depend on the entry named.
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    class FailingAudit:
+        def require_available(self) -> None:
+            raise ScopedAdvisorAuditError("audit sink unavailable")
+
+        def record_invocation(self, **_fields: Any) -> None:
+            raise ScopedAdvisorAuditError("audit sink unavailable")
+
+        def record_rejected_arguments(self, **_fields: Any) -> None:
+            raise ScopedAdvisorAuditError("audit sink unavailable")
+
+    await enabled(gw, peer)
+    mp.setattr(gw.server, "_scoped_advisor_audit", FailingAudit())
+    modern, legacy = await upstream(
+        gw,
+        [
+            (
+                "tools/call",
+                {
+                    "name": "gateway.invoke",
+                    "arguments": {"tool_id": "peer::echo", "arguments": {}},
+                },
+            ),
+            (
+                "tools/call",
+                {
+                    "name": "gateway.invoke",
+                    "arguments": {"tool_id": "other::echo", "arguments": {}},
+                },
+            ),
+        ],
+    )
+    modern.pop("id")
+    legacy.pop("id")
+    assert modern == legacy
+    assert peer.calls("tools/call") == []
+
+
+async def _r2_internal_raised(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch, fault: BaseException
+) -> None:
+    # A connection or timeout error outside the adapter (here in output
+    # processing, after dispatch) is a fault on the modern route: bare -32603.
+    await enabled(gw, peer)
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise fault
+
+    with mp.context() as patch:
+        patch.setattr(gw.server._policy_manager, "process_output", broken)
+        (reply,) = await upstream(gw, [invoke_call()])
+    assert reply["error"] == {"code": -32603, "message": "Internal error"}
+    no_sentinel(reply)
+    assert len(peer.calls("tools/call")) == 1
+    wire_ok((await upstream(gw, [invoke_call()]))[0])
+
+
+PART2.update(
+    {
+        "audit_coercible_args": _r2_audit_coercible_args,
+        "audit_uncorrelated": _r2_audit_uncorrelated,
+        "internal_connection_error": lambda gw, peer, mp: _r2_internal_raised(
+            gw, peer, mp, ConnectionError(SENTINEL)
+        ),
+        "internal_timeout_error": lambda gw, peer, mp: _r2_internal_raised(
+            gw, peer, mp, TimeoutError(SENTINEL)
+        ),
+    }
+)

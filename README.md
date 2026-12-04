@@ -1982,8 +1982,14 @@ text; a downstream code PMCP or the protocol reserves, or one outside signed
 one order -- route, then policy (the `servers` lists and the tool's own),
 then an installed peer, then schema exclusion -- so a later check never
 reveals what an earlier one hides. A server the `servers` policy denies is
-never installed or called. If the scoped-advisor audit cannot record a
-refusal, the answer is `unavailable`. Tools whose schemas declare `x-mcp-header` mirrors are not
+never installed or called. Resource reads and prompt gets of the peer take
+the same order and answer the same way; a method outside the definition's
+`route_allowlist` is `unqualified_route` before any policy check, and a
+tool's schema exclusion never affects a resource or prompt. The scoped-advisor
+audit comes first on all three routes: if it is unavailable or cannot record a
+refusal, the answer is `unavailable`. An
+unexpected fault answers the JSON-RPC internal error (`-32603`) with no
+detail. Tools whose schemas declare `x-mcp-header` mirrors are not
 yet admitted. Disabling the peer withdraws its entries, cancels its pending
 calls and refuses new ones without replaying anything.
 

@@ -114,6 +114,8 @@ from pmcp.client.modern_adapter import (
     AdapterRefused,
     ModernAdapter,
     ModernCatalog,
+    ModernInternalError,
+    ModernPeerError,
 )
 from pmcp.subscriptions import CatalogEventSink
 from pmcp.validation import normalized_executable_name
@@ -1837,6 +1839,8 @@ class ClientManager:
         # effective definition names (kept off the legacy route).
         self._modern_building: ModernAdapter | None = None
         self._modern_entry: str | None = None
+        # The effective definition's route allowlist (stage 1 on every route).
+        self._modern_routes: frozenset[str] = frozenset()
         self._modern_binding: str | None = None
         # The gateway's server-level policy, as wired by GatewayServer; a
         # manager used on its own allows every server, as legacy does.
@@ -6545,7 +6549,11 @@ class ClientManager:
         self._modern_server_allowed = allowed
 
     def modern_route_refusal(
-        self, tool_id: str, *, tool_allowed: bool = True
+        self,
+        tool_id: str,
+        *,
+        tool_allowed: bool = True,
+        method: str = "tools/call",
     ) -> str | None:
         """The stage-2 adapter refusal a call to ``tool_id`` gets, before any
         lookup, mirror or schema use, in the contract's order (the first that
@@ -6553,23 +6561,31 @@ class ClientManager:
         hides):
 
         1. ``unqualified_route`` -- the opted-in entry under an upstream
-           binding this slice does not qualify (HTTP-serving gateways);
+           binding this slice does not qualify (HTTP-serving gateways), or
+           ``method`` (``tools/call``, ``resources/read`` or ``prompts/get``)
+           outside the definition's route allowlist;
         2. ``access_denied`` -- the server or the tool is denied or hidden by
            the current policy (``tool_allowed`` is the caller's tool check);
         3. ``unavailable`` -- no adapter is installed for the entry (its
            definition could not be applied, or the peer is gone);
-        4. ``schema_unsupported`` -- a tool excluded at schema ingestion.
+        4. ``schema_unsupported`` -- a tool excluded at schema ingestion
+           (``tools/call`` only: a tool's exclusion says nothing about a
+           resource or prompt of the same name).
 
-        ``None`` for a legacy tool, which is never refused here."""
+        ``None`` for a legacy target, which is never refused here."""
         if not self.is_modern_tool(tool_id):
             return None
         if self._modern_binding != "local_stdio":
+            return "unqualified_route"
+        if method not in self._modern_routes:
             return "unqualified_route"
         server = tool_id.partition("::")[0]
         if not tool_allowed or not self._modern_server_allowed(server):
             return "access_denied"
         if self._modern_adapter_for(server) is None:
             return "unavailable"
+        if method != "tools/call":
+            return None
         return self.modern_excluded_refusal(tool_id)
 
     def _modern_adapter_for(self, server_name: str) -> ModernAdapter | None:
@@ -6705,6 +6721,9 @@ class ClientManager:
         definition names stays off the legacy route either way.
         """
         self._modern_entry = current.server_name if current is not None else None
+        self._modern_routes = (
+            current.route_allowlist if current is not None else frozenset()
+        )
         catalog: ModernCatalog | None = None
         candidate: ModernAdapter | None = None
         # The whole callback is one cleanup scope: a failure or cancellation
@@ -6777,9 +6796,21 @@ class ClientManager:
             raise AdapterRefused("unqualified_route")
         if not self._modern_server_allowed(adapter.config.server_name):
             raise AdapterRefused("access_denied")
-        return await adapter.call(
-            method, params, timeout_s=timeout_ms / 1000, label=label
-        )
+        faulted = False
+        try:
+            return await adapter.call(
+                method, params, timeout_s=timeout_ms / 1000, label=label
+            )
+        except (AdapterRefused, ModernPeerError):
+            raise
+        except Exception:
+            # Anything else is a fault of the route, not an answer: a fixed,
+            # value-free internal error (raised below, outside the handler,
+            # so no cause rides along).
+            faulted = True
+        if faulted:
+            raise ModernInternalError()
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def call_tool(
         self,
@@ -7241,6 +7272,11 @@ class ClientManager:
             if modern is not None and self._modern_origin_qualified(modern)
             else set()
         )
+        # The entry the effective modern definition names is known even when
+        # its route is refused, so a qualified read of it reaches the route
+        # check (and its fixed refusal) rather than "Unknown resource".
+        if self._modern_entry is not None:
+            qualified.add(self._modern_entry)
         return frozenset(
             {*self._clients, *self._servers, *self._lazy_configs, *qualified}
         )
