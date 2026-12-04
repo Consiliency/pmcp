@@ -971,6 +971,9 @@ class ModernCatalog:
     descriptor: ModernDescriptor | None = None
 
 
+_CLEANUP_SECONDS = 5.0
+
+
 @dataclass
 class ModernPending:
     """One in-flight request: its own ID, owner task and stamps."""
@@ -985,6 +988,9 @@ class ModernPending:
     #: The caller itself (a request-local caller's own request), for
     #: per-caller listings; ``principal`` is its accounting share.
     owner: Any = None
+    scope: anyio.CancelScope | None = None
+    cancel_requested: bool = False
+    absolute_deadline: float = float("inf")
 
 
 @dataclass
@@ -1002,6 +1008,7 @@ class ModernAdapter:
         self._ids = itertools.count(1)
         self._pending: dict[int, ModernPending] = {}
         self._disabled = False
+        self._force_disabled = False
         self._loopback = _loopback_named(self.config.origin)
 
     # -- lifecycle --
@@ -1016,12 +1023,35 @@ class ModernAdapter:
     def pending_entries(self) -> list[ModernPending]:
         return list(self._pending.values())
 
+    def cancel_operation(self, task: asyncio.Task[Any]) -> None:
+        """Cancel work through its scope so bounded transport cleanup retains custody."""
+        for entry in self._pending.values():
+            if entry.task is task and entry.scope is not None:
+                entry.cancel_requested = True
+                entry.scope.cancel()
+                return
+        # An operation not yet admitted owns no transport.
+        task.cancel()
+
+    def retire_now(self) -> list[asyncio.Task[Any]]:
+        """Refuse new work and cancel through scopes, preserving bounded cleanup."""
+        self._disabled = True
+        tasks = [
+            entry.task
+            for entry in self._pending.values()
+            if entry.task is not None and not entry.task.done()
+        ]
+        for task in tasks:
+            self.cancel_operation(task)
+        return tasks
+
     def disable_now(self) -> list[asyncio.Task[Any]]:
         """Synchronously refuse new calls, drop the descriptor and cancel
         every pending request (other than the caller's own task). Returns the
         cancelled tasks so a caller that can await may drain them. Usable
         from a cancellation path, where nothing may be awaited."""
         self._disabled = True
+        self._force_disabled = True
         current = asyncio.current_task()
         tasks = [
             entry.task
@@ -1109,12 +1139,14 @@ class ModernAdapter:
     ) -> dict[str, Any]:
         """One POST: its own client, response context and cleanup, all in
         this task. Returns the admitted ``result``."""
-        body = {
+        body: dict[str, Any] = {
             "jsonrpc": "2.0",
             "id": request_id,
             "method": method,
             "params": {**params, "_meta": self._meta()},
         }
+        if method == "tools/call":
+            body["params"]["_meta"]["progressToken"] = request_id
         content = json.dumps(body, separators=(",", ":")).encode("utf-8")
         headers = self._headers(method, name, argument_headers)
         dispatched = False
@@ -1123,14 +1155,15 @@ class ModernAdapter:
         # along as the refusal's context.
         reason: str | None = None
         try:
-            async with httpx2.AsyncClient(
+            client = httpx2.AsyncClient(
                 follow_redirects=False,
                 # No environment proxy and no ``.netrc``: the request goes to
                 # the operator's origin with only the operator's credential.
                 trust_env=False,
                 timeout=None,
                 limits=httpx2.Limits(max_connections=1, max_keepalive_connections=0),
-            ) as client:
+            )
+            try:
                 request = client.build_request(
                     "POST",
                     self.config.endpoint,
@@ -1143,7 +1176,21 @@ class ModernAdapter:
                 try:
                     return await self._read_response(response, request_id)
                 finally:
-                    await response.aclose()
+                    if not self._force_disabled:
+                        with anyio.move_on_after(
+                            _CLEANUP_SECONDS, shield=True
+                        ) as cleanup:
+                            await response.aclose()
+                        if cleanup.cancelled_caught:
+                            raise AdapterRefused("request_timeout")
+            finally:
+                # The creating task closes the client once. Forced disable
+                # must not enter another shield after consuming Task.cancel.
+                if not self._force_disabled:
+                    with anyio.move_on_after(_CLEANUP_SECONDS, shield=True) as cleanup:
+                        await client.aclose()
+                    if cleanup.cancelled_caught:
+                        raise AdapterRefused("request_timeout")
         except (AdapterRefused, ModernPeerError):
             raise
         except _NotLoopback:
@@ -1161,6 +1208,13 @@ class ModernAdapter:
             else:
                 reason = "outcome_uncertain"
         raise AdapterRefused(reason or "outcome_uncertain")
+
+    def _sanitize_envelope(self, message: Any, request_id: int) -> Any:
+        clean, dropped = sanitize_files_metadata(message)
+        entry = self._pending.get(request_id)
+        if dropped and self.drop_sink is not None and entry is not None:
+            self.drop_sink(entry.method, dropped)
+        return clean
 
     async def _read_response(
         self, response: httpx2.Response, request_id: int
@@ -1190,8 +1244,26 @@ class ModernAdapter:
                     max_depth=limits.json_depth,
                     max_nodes=limits.json_nodes,
                 )
+                message = self._sanitize_envelope(message, request_id)
                 if isinstance(message, dict) and "id" not in message:
-                    # A notification: never attributed to this request here.
+                    entry = self._pending.get(request_id)
+                    params = message.get("params")
+                    if (
+                        entry is not None
+                        and entry.method == "tools/call"
+                        and entry.scope is not None
+                        and anyio.current_time() < entry.scope.deadline
+                        and message.get("jsonrpc") == "2.0"
+                        and message.get("method") == "notifications/progress"
+                        and isinstance(params, dict)
+                        and type(params.get("progressToken")) is int
+                        and params["progressToken"] == request_id
+                        and type(params.get("progress")) in (int, float)
+                    ):
+                        entry.scope.deadline = min(
+                            anyio.current_time() + entry.timeout_s,
+                            entry.absolute_deadline,
+                        )
                     continue
                 return admit_envelope(message, request_id)
             # The stream ended cleanly without this request's response.
@@ -1210,6 +1282,7 @@ class ModernAdapter:
             max_depth=limits.json_depth,
             max_nodes=limits.json_nodes,
         )
+        message = self._sanitize_envelope(message, request_id)
         result = admit_envelope(message, request_id)
         if status != 200:
             # A result under a non-200 status is not a result.
@@ -1225,6 +1298,7 @@ class ModernAdapter:
         timeout_s: float,
         label: str = "",
         argument_headers: dict[str, str] | None = None,
+        absolute_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Admit, dispatch once and classify one request."""
         owner: Any = current_principal()
@@ -1259,10 +1333,20 @@ class ModernAdapter:
         )
         timed_out = False
         try:
-            with anyio.fail_after(timeout_s):
+            entry = self._pending[request_id]
+            entry.absolute_deadline = anyio.current_time() + (
+                absolute_timeout_s if absolute_timeout_s is not None else timeout_s
+            )
+            with anyio.fail_after(
+                min(timeout_s, entry.absolute_deadline - anyio.current_time())
+            ) as scope:
+                entry.scope = scope
                 result = await self._exchange(
                     method, params, name, request_id, argument_headers
                 )
+                # A shielded cleanup may finish after the terminal deadline
+                # without another cancellation checkpoint. Discard that reply.
+                timed_out = anyio.current_time() >= scope.deadline
         except TimeoutError:
             timed_out = True
         finally:
@@ -1271,6 +1355,8 @@ class ModernAdapter:
             self._pending.pop(request_id, None)
         if timed_out:
             raise AdapterRefused("request_timeout")
+        if entry.cancel_requested:
+            raise AdapterRefused("request_cancelled")
         if self._disabled:
             # A late response after the peer was disabled is discarded.
             raise AdapterRefused("unqualified_route")
@@ -1417,6 +1503,7 @@ class ModernAdapter:
         timeout_s: float,
         label: str = "",
         input_schema: dict[str, Any] | None = None,
+        absolute_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """One ordinary operation on an allowed route."""
         if self._disabled:
@@ -1438,6 +1525,7 @@ class ModernAdapter:
             timeout_s=timeout_s,
             label=label,
             argument_headers=mirrors,
+            absolute_timeout_s=absolute_timeout_s,
         )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack, ExitStack, contextmanager
 import functools
+import hmac
 import itertools
 import json
 import logging
@@ -721,6 +722,18 @@ def _partition_key_bytes(principal: Any, generation: tuple[str, str, str]) -> in
     return len(repr(principal).encode("utf-8")) + len(
         "\x00".join(generation).encode("utf-8")
     )
+
+
+@dataclass(frozen=True)
+class _ModernExclusionKey:
+    """Ephemeral per-manager key; neither the key nor raw exclusions enter repr."""
+
+    key: bytes = field(default_factory=lambda: os.urandom(32), repr=False)
+
+    def digest(self, tool_id: str) -> str:
+        return hmac.digest(
+            self.key, tool_id.encode("utf-8", errors="surrogatepass"), "sha256"
+        ).hex()
 
 
 @dataclass
@@ -1870,6 +1883,7 @@ class ClientManager:
         # are visible, and a forced refresh cancels them), and the entry the
         # effective definition names (kept off the legacy route).
         self._modern_building: ModernAdapter | None = None
+        self._modern_retiring: dict[int, ModernAdapter] = {}
         self._modern_entry: str | None = None
         # The effective definition's route allowlist (stage 1 on every route).
         self._modern_routes: frozenset[str] = frozenset()
@@ -1881,6 +1895,7 @@ class ClientManager:
         self._modern_limits: AdapterLimits = MODERN_DEFAULT_LIMITS
         # Per-caller partitions of the modern catalog, least recently used
         # first, and the gateway's policy generation (v14 MODERN M1c-1b).
+        self._modern_exclusion_key = _ModernExclusionKey()
         self._modern_partitions: OrderedDict[Principal, _ModernPartition] = (
             OrderedDict()
         )
@@ -6586,7 +6601,10 @@ class ClientManager:
         """``schema_unsupported`` for a modern tool the caller's partition
         excluded at ingestion."""
         partition = self._modern_view()
-        if partition is not None and tool_id in partition.excluded:
+        if (
+            partition is not None
+            and self._modern_exclusion_key.digest(tool_id) in partition.excluded
+        ):
             return "schema_unsupported"
         return None
 
@@ -6612,21 +6630,51 @@ class ClientManager:
         principal: Principal = OWNER,
     ) -> _ModernPartition:
         name = adapter.config.server_name
+        size_bytes = catalog.size_bytes
+        listings = []
+        for listing in (catalog.tools, catalog.resources, catalog.prompts):
+            clean = redact_registered_in(listing)
+            size_bytes += max(
+                0,
+                len(json.dumps(clean, separators=(",", ":")).encode())
+                - len(json.dumps(listing, separators=(",", ":")).encode()),
+            )
+            listings.append(clean)
+        # Keep exact exclusion lookup without retaining rejected peer names.
+        # Catalog admission already charged their raw UTF-8 bytes.
+        excluded = frozenset(
+            self._modern_exclusion_key.digest(make_tool_id(name, tool))
+            for tool in catalog.excluded
+        )
+        size_bytes += sum(max(0, 64 - len(tool.encode())) for tool in catalog.excluded)
+        descriptor = catalog.descriptor
+        if descriptor is not None:
+            clean_capabilities = redact_registered_in(descriptor.capabilities)
+            original_bytes = len(
+                json.dumps(descriptor.capabilities, separators=(",", ":")).encode()
+            )
+            clean_bytes = len(
+                json.dumps(clean_capabilities, separators=(",", ":")).encode()
+            )
+            # Preserve the original admission charge, but count any expansion
+            # caused by redaction before this partition can be published.
+            size_bytes += max(0, clean_bytes - original_bytes)
+            descriptor = ModernDescriptor(descriptor.revision, clean_capabilities)
         return _ModernPartition(
             generation=generation,
             tools=dict(
-                _parse_tool_entries(name, catalog.tools, self._max_tools_per_server)
+                _parse_tool_entries(name, listings[0], self._max_tools_per_server)
             ),
             resources={
                 (info.server_name, info.uri): info
-                for _id, info in _parse_resource_entries(name, catalog.resources)
+                for _id, info in _parse_resource_entries(name, listings[1])
             },
-            prompts=dict(_parse_prompt_entries(name, catalog.prompts)),
-            excluded=frozenset(make_tool_id(name, tool) for tool in catalog.excluded),
+            prompts=dict(_parse_prompt_entries(name, listings[2])),
+            excluded=excluded,
             expires_at=catalog.expires_at,
             # The partition's own key counts too: principal and generation.
-            size_bytes=catalog.size_bytes + _partition_key_bytes(principal, generation),
-            descriptor=catalog.descriptor,
+            size_bytes=size_bytes + _partition_key_bytes(principal, generation),
+            descriptor=descriptor,
         )
 
     def _publish_partition(
@@ -6704,6 +6752,22 @@ class ClientManager:
             and self._modern_server_allowed(adapter.config.server_name)
         )
 
+    async def _build_modern_catalog(self, adapter: ModernAdapter) -> ModernCatalog:
+        """Keep every build's transport in a child owner, including config delivery."""
+        operation = asyncio.create_task(adapter.build())
+        try:
+            await asyncio.wait({operation})
+            return operation.result()
+        except asyncio.CancelledError:
+            if operation.done():
+                _retrieve_outcome(operation)
+            else:
+                adapter.cancel_operation(operation)
+                operation.add_done_callback(_retrieve_outcome)
+            # Config delivery may now withdraw the candidate gracefully.
+            # The cancelled caller never awaits the child's cleanup.
+            raise
+
     async def ensure_modern_partition(self, method: str | None = None) -> bool:
         """Make sure the calling principal has a usable partition: fetched on
         its first access, refetched when stale. ``method`` (when given) must
@@ -6732,7 +6796,7 @@ class ClientManager:
                         return False
                     generation = self._modern_generation(adapter)
                     try:
-                        catalog = await adapter.build()
+                        catalog = await self._build_modern_catalog(adapter)
                     except AdapterRefused:
                         return False
                     if self._modern is not adapter:
@@ -6870,8 +6934,17 @@ class ClientManager:
         principal = current_principal()
         if caller and isinstance(principal, Unauthenticated):
             return pending
-        for adapter in (self._modern, self._modern_building):
-            if adapter is None or (server and server != adapter.config.server_name):
+        adapters = {
+            id(adapter): adapter
+            for adapter in (
+                self._modern,
+                self._modern_building,
+                *self._modern_retiring.values(),
+            )
+            if adapter is not None
+        }
+        for adapter in adapters.values():
+            if server and server != adapter.config.server_name:
                 continue
             pending.extend(
                 PendingRequest(
@@ -6904,12 +6977,15 @@ class ClientManager:
             )
         )
 
-    def _retire_modern_now(self) -> list[asyncio.Task[Any]]:
+    def _retire_modern_now(
+        self, *, graceful: bool = False, candidate: ModernAdapter | None = None
+    ) -> list[asyncio.Task[Any]]:
         """Synchronously take the modern peer out of service: withdraw its
         catalog entries (task custody kept, ``drop_tasks=False``), refuse new
-        calls and cancel every pending one, of the installed adapter and of
-        one being built. Returns the cancelled tasks for a caller that can
-        drain them; safe on a cancellation path."""
+        calls and cancel every pending one, including retired owners. Caller
+        abandonment uses scope cancellation; explicit disable uses Task.cancel.
+        Both retain pending custody until the owner exits. Returns the tasks
+        for a caller that can drain them; never awaits on a cancellation path."""
         old, building = self._modern, self._modern_building
         self._modern = None
         self._modern_building = None
@@ -6921,10 +6997,31 @@ class ClientManager:
         tasks: list[asyncio.Task[Any]] = []
         if old is not None:
             self._remove_server_indexes(old.config.server_name, drop_tasks=False)
-            tasks += old.disable_now()
-        if building is not None:
-            tasks += building.disable_now()
+        adapters = {
+            id(adapter): adapter
+            for adapter in (old, building, candidate, *self._modern_retiring.values())
+            if adapter is not None
+        }
+        for adapter in adapters.values():
+            owned = adapter.retire_now() if graceful else adapter.disable_now()
+            tasks.extend(owned)
+            if owned and id(adapter) not in self._modern_retiring:
+                self._modern_retiring[id(adapter)] = adapter
+                self._observe_modern_retirement(adapter, owned)
         return tasks
+
+    def _observe_modern_retirement(
+        self, adapter: ModernAdapter, tasks: list[asyncio.Task[Any]]
+    ) -> None:
+        """Release retired adapters only after their transport owners have exited."""
+
+        def completed(task: asyncio.Task[Any]) -> None:
+            _retrieve_outcome(task)
+            if not adapter.pending_count():
+                self._modern_retiring.pop(id(adapter), None)
+
+        for task in tasks:
+            task.add_done_callback(completed)
 
     def _modern_candidate(self, current: ModernPeerConfig) -> ModernAdapter:
         """A fresh adapter for ``current``, its credential resolved, or a
@@ -6984,6 +7081,12 @@ class ClientManager:
         """
         if current is not None and isinstance(current_principal(), Unauthenticated):
             raise ModernConfigRefused()
+        if current is not None and any(
+            adapter.pending_count() for adapter in self._modern_retiring.values()
+        ):
+            # Do not accumulate abandoned generations while bounded cleanup
+            # is still running. Explicit removal/shutdown may force the drain.
+            raise ModernConfigRefused()
         self._modern_entry = current.server_name if current is not None else None
         self._modern_routes = (
             current.route_allowlist if current is not None else frozenset()
@@ -7001,12 +7104,13 @@ class ClientManager:
                 if self._modern_binding_qualified():
                     # Validated at apply on every qualified binding; kept as
                     # the owner's partition only over stdio.
-                    catalog = await candidate.build()
-                    # One partition's bound includes its own key.
-                    key = _partition_key_bytes(
-                        OWNER, self._modern_generation(candidate)
+                    catalog = await self._build_modern_catalog(candidate)
+                    # Admit the representation that would be stored,
+                    # including its key and any expansion from redaction.
+                    partition = self._make_partition(
+                        candidate, catalog, self._modern_generation(candidate)
                     )
-                    if catalog.size_bytes + key > candidate.limits.catalog_bytes:
+                    if partition.size_bytes > candidate.limits.catalog_bytes:
                         raise AdapterRefused("budget_exceeded")
                 if current.server_name in self._clients:
                     # The same entry connected on the legacy route before it
@@ -7028,9 +7132,7 @@ class ClientManager:
             if drained:
                 await asyncio.gather(*drained, return_exceptions=True)
         except BaseException as exc:
-            if candidate is not None:
-                candidate.disable_now()
-            self._retire_modern_now()
+            self._retire_modern_now(graceful=True, candidate=candidate)
             if isinstance(exc, Exception):
                 logger.warning(MODERN_CHANGE_FAILED)
                 raise ModernConfigRefused() from None
@@ -7078,14 +7180,40 @@ class ClientManager:
         if not self._modern_server_allowed(adapter.config.server_name):
             raise AdapterRefused("access_denied")
         faulted = False
-        try:
-            return await adapter.call(
+        cancelled = False
+        # The transport owns its context in a child. Cancelling that operation
+        # leaves the upstream writer alive to carry a closed refusal.
+        operation = asyncio.create_task(
+            adapter.call(
                 method,
                 params,
                 timeout_s=timeout_ms / 1000,
                 label=label,
                 input_schema=input_schema,
+                absolute_timeout_s=_request_ceiling_ms() / 1000
+                if method == "tools/call"
+                else None,
             )
+        )
+        try:
+            # wait never raises the child's outcome: cancellation here is
+            # unambiguously the caller's, including simultaneous completion.
+            await asyncio.wait({operation})
+            if operation.cancelled():
+                if adapter.disabled:
+                    raise asyncio.CancelledError()
+                cancelled = True
+            else:
+                return operation.result()
+        except asyncio.CancelledError:
+            # The adapter retains this operation in its pending table until
+            # cleanup ends. A cancelled caller never waits on that cleanup.
+            if operation.done():
+                _retrieve_outcome(operation)
+            else:
+                adapter.cancel_operation(operation)
+                operation.add_done_callback(_retrieve_outcome)
+            raise
         except (AdapterRefused, ModernPeerError):
             raise
         except Exception:
@@ -7093,6 +7221,8 @@ class ClientManager:
             # value-free internal error (raised below, outside the handler,
             # so no cause rides along).
             faulted = True
+        if cancelled:
+            raise AdapterRefused("request_cancelled")
         if faulted:
             raise ModernInternalError()
         raise AssertionError("unreachable")  # pragma: no cover

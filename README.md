@@ -1890,6 +1890,13 @@ for the peer and never reaches it: `gateway.invoke` and `prompts/get` answer
 `unqualified_route`, `resources/read` answers as for an unknown resource, and
 its `gateway.refresh` does not apply a pending modern-peer definition.
 `gateway.list_pending` shows each caller only its own modern-peer requests.
+Matching progress from a modern tool extends that call's inactivity timeout,
+up to `PMCP_REQUEST_CEILING_MS`; unrelated progress extends nothing. Discovery
+and listing calls keep their fixed control deadline. Cancellation closes only
+that operation's response, with no retry or SSE resume. A cancelled operation
+returns `request_cancelled` when its upstream writer is still available.
+Pending admission remains held while transport cleanup finishes, and a reply
+that arrives after the deadline is discarded.
 
 To select the peer, add a `modern` block to one `type: "http"` (or
 `"streamable-http"`) entry in your own config: a user-scope `.mcp.json` or
