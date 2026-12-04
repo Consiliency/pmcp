@@ -2172,7 +2172,7 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("client/manager.py", "ClientManager.on_modern_config_changed", "reraises"): (
         1,
         "v14 MODERN M1: a cancelled build retires the candidate and the "
-        "previous modern peer synchronously (`disable_now`, no await), then "
+        "previous modern peer through entry scopes (no await), preserving bounded cleanup, then "
         "re-raises; the gateway marks the delivery for a retry",
     ),
     ("waits.py", "bounded_wait", "reraises"): (

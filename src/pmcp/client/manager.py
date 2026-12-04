@@ -1883,6 +1883,7 @@ class ClientManager:
         # are visible, and a forced refresh cancels them), and the entry the
         # effective definition names (kept off the legacy route).
         self._modern_building: ModernAdapter | None = None
+        self._modern_retiring: dict[int, ModernAdapter] = {}
         self._modern_entry: str | None = None
         # The effective definition's route allowlist (stage 1 on every route).
         self._modern_routes: frozenset[str] = frozenset()
@@ -6763,7 +6764,7 @@ class ClientManager:
             else:
                 adapter.cancel_operation(operation)
                 operation.add_done_callback(_retrieve_outcome)
-            # Config delivery may now retire the candidate synchronously.
+            # Config delivery may now withdraw the candidate gracefully.
             # The cancelled caller never awaits the child's cleanup.
             raise
 
@@ -6933,8 +6934,17 @@ class ClientManager:
         principal = current_principal()
         if caller and isinstance(principal, Unauthenticated):
             return pending
-        for adapter in (self._modern, self._modern_building):
-            if adapter is None or (server and server != adapter.config.server_name):
+        adapters = {
+            id(adapter): adapter
+            for adapter in (
+                self._modern,
+                self._modern_building,
+                *self._modern_retiring.values(),
+            )
+            if adapter is not None
+        }
+        for adapter in adapters.values():
+            if server and server != adapter.config.server_name:
                 continue
             pending.extend(
                 PendingRequest(
@@ -6967,12 +6977,15 @@ class ClientManager:
             )
         )
 
-    def _retire_modern_now(self) -> list[asyncio.Task[Any]]:
+    def _retire_modern_now(
+        self, *, graceful: bool = False, candidate: ModernAdapter | None = None
+    ) -> list[asyncio.Task[Any]]:
         """Synchronously take the modern peer out of service: withdraw its
         catalog entries (task custody kept, ``drop_tasks=False``), refuse new
-        calls and cancel every pending one, of the installed adapter and of
-        one being built. Returns the cancelled tasks for a caller that can
-        drain them; safe on a cancellation path."""
+        calls and cancel every pending one, including retired owners. Caller
+        abandonment uses scope cancellation; explicit disable uses Task.cancel.
+        Both retain pending custody until the owner exits. Returns the tasks
+        for a caller that can drain them; never awaits on a cancellation path."""
         old, building = self._modern, self._modern_building
         self._modern = None
         self._modern_building = None
@@ -6984,10 +6997,31 @@ class ClientManager:
         tasks: list[asyncio.Task[Any]] = []
         if old is not None:
             self._remove_server_indexes(old.config.server_name, drop_tasks=False)
-            tasks += old.disable_now()
-        if building is not None:
-            tasks += building.disable_now()
+        adapters = {
+            id(adapter): adapter
+            for adapter in (old, building, candidate, *self._modern_retiring.values())
+            if adapter is not None
+        }
+        for adapter in adapters.values():
+            owned = adapter.retire_now() if graceful else adapter.disable_now()
+            tasks.extend(owned)
+            if owned and id(adapter) not in self._modern_retiring:
+                self._modern_retiring[id(adapter)] = adapter
+                self._observe_modern_retirement(adapter, owned)
         return tasks
+
+    def _observe_modern_retirement(
+        self, adapter: ModernAdapter, tasks: list[asyncio.Task[Any]]
+    ) -> None:
+        """Release retired adapters only after their transport owners have exited."""
+
+        def completed(task: asyncio.Task[Any]) -> None:
+            _retrieve_outcome(task)
+            if not adapter.pending_count():
+                self._modern_retiring.pop(id(adapter), None)
+
+        for task in tasks:
+            task.add_done_callback(completed)
 
     def _modern_candidate(self, current: ModernPeerConfig) -> ModernAdapter:
         """A fresh adapter for ``current``, its credential resolved, or a
@@ -7047,6 +7081,12 @@ class ClientManager:
         """
         if current is not None and isinstance(current_principal(), Unauthenticated):
             raise ModernConfigRefused()
+        if current is not None and any(
+            adapter.pending_count() for adapter in self._modern_retiring.values()
+        ):
+            # Do not accumulate abandoned generations while bounded cleanup
+            # is still running. Explicit removal/shutdown may force the drain.
+            raise ModernConfigRefused()
         self._modern_entry = current.server_name if current is not None else None
         self._modern_routes = (
             current.route_allowlist if current is not None else frozenset()
@@ -7092,9 +7132,7 @@ class ClientManager:
             if drained:
                 await asyncio.gather(*drained, return_exceptions=True)
         except BaseException as exc:
-            if candidate is not None:
-                candidate.disable_now()
-            self._retire_modern_now()
+            self._retire_modern_now(graceful=True, candidate=candidate)
             if isinstance(exc, Exception):
                 logger.warning(MODERN_CHANGE_FAILED)
                 raise ModernConfigRefused() from None

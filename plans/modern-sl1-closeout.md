@@ -56,8 +56,12 @@ configured deadline from 0.06 to 60 seconds makes its refusal assertion fail.
 Silent inactivity and unrelated progress have distinct stream bodies.
 All catalog builds use one child-owner helper: partition fetch, refresh and
 startup seed. Cancelling the caller signals its scope before config delivery
-retires the candidate. Held-close and mid-stream cancellation proofs cover
-both refresh and startup, including a successful retry. Startup tests call
+withdraws the candidate gracefully. Retired adapters retain pending custody
+until bounded cleanup completes, without raw task cancellation. New config
+builds refuse while those owners drain; explicit opt-out or shutdown may still
+force-cancel them. Held-close and mid-stream cancellation proofs cover both
+refresh and startup, asserting real close completion after release, bounded
+cleanup expiry, explicit shutdown, and a successful retry after the drain. Startup tests call
 the seed directly, without starting a gateway manifest refresher. Excluded identities use a random per-manager HMAC key
 that never appears in representations. The client closes once, and forced
 disable starts no later shielded cleanup phase.

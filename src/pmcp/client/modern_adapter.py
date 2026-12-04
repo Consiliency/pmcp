@@ -1008,6 +1008,7 @@ class ModernAdapter:
         self._ids = itertools.count(1)
         self._pending: dict[int, ModernPending] = {}
         self._disabled = False
+        self._force_disabled = False
         self._loopback = _loopback_named(self.config.origin)
 
     # -- lifecycle --
@@ -1032,12 +1033,25 @@ class ModernAdapter:
         # An operation not yet admitted owns no transport.
         task.cancel()
 
+    def retire_now(self) -> list[asyncio.Task[Any]]:
+        """Refuse new work and cancel through scopes, preserving bounded cleanup."""
+        self._disabled = True
+        tasks = [
+            entry.task
+            for entry in self._pending.values()
+            if entry.task is not None and not entry.task.done()
+        ]
+        for task in tasks:
+            self.cancel_operation(task)
+        return tasks
+
     def disable_now(self) -> list[asyncio.Task[Any]]:
         """Synchronously refuse new calls, drop the descriptor and cancel
         every pending request (other than the caller's own task). Returns the
         cancelled tasks so a caller that can await may drain them. Usable
         from a cancellation path, where nothing may be awaited."""
         self._disabled = True
+        self._force_disabled = True
         current = asyncio.current_task()
         tasks = [
             entry.task
@@ -1162,7 +1176,7 @@ class ModernAdapter:
                 try:
                     return await self._read_response(response, request_id)
                 finally:
-                    if not self._disabled:
+                    if not self._force_disabled:
                         with anyio.move_on_after(
                             _CLEANUP_SECONDS, shield=True
                         ) as cleanup:
@@ -1172,7 +1186,7 @@ class ModernAdapter:
             finally:
                 # The creating task closes the client once. Forced disable
                 # must not enter another shield after consuming Task.cancel.
-                if not self._disabled:
+                if not self._force_disabled:
                     with anyio.move_on_after(_CLEANUP_SECONDS, shield=True) as cleanup:
                         await client.aclose()
                     if cleanup.cancelled_caught:

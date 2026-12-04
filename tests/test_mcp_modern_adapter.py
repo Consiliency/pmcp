@@ -8070,10 +8070,15 @@ async def test_client_cleanup_once(
             assert calls == ["close"], "transport closed more than once"
 
 
+@pytest.mark.parametrize("ending", ["release", "timeout", "force"])
 @pytest.mark.parametrize("trigger", ["refresh", "startup"])
 @pytest.mark.parametrize("stage", ["held_close", "mid_stream"])
 async def test_config_build_cancellation(
-    trigger: str, stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    trigger: str,
+    stage: str,
+    ending: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from pmcp.client import modern_adapter as adapter_module
 
@@ -8081,13 +8086,13 @@ async def test_config_build_cancellation(
         gw = Gateway(tmp_path, monkeypatch)
         gw.opt_in(peer.url)
         entered, release = asyncio.Event(), asyncio.Event()
+        closing, finished = asyncio.Event(), asyncio.Event()
         aborted: list[bool] = []
-        retirement: list[tuple[int, bool, bool]] = []
         candidates = []
         real_close = adapter_module.httpx2.AsyncHTTPTransport.aclose
-        real_disable = adapter_module.ModernAdapter.disable_now
 
         async def held_close(transport: Any) -> None:
+            closing.set()
             if stage == "held_close":
                 entered.set()
             try:
@@ -8096,27 +8101,13 @@ async def test_config_build_cancellation(
                 aborted.append(True)
                 raise
             await real_close(transport)
-
-        def observe_retirement(adapter: Any) -> Any:
-            if not adapter.disabled:
-                candidates.append(adapter)
-                retirement.append(
-                    (
-                        adapter.pending_count(),
-                        bool(aborted),
-                        any(
-                            entry.task is caller for entry in adapter.pending_entries()
-                        ),
-                    )
-                )
-            return real_disable(adapter)
+            finished.set()
 
         monkeypatch.setattr(
             adapter_module.httpx2.AsyncHTTPTransport, "aclose", held_close
         )
-        monkeypatch.setattr(
-            adapter_module.ModernAdapter, "disable_now", observe_retirement
-        )
+        if ending == "timeout":
+            monkeypatch.setattr(adapter_module, "_CLEANUP_SECONDS", 0.4)
         if stage == "mid_stream":
 
             async def stream(seen: Seen) -> AsyncIterator[bytes]:
@@ -8147,25 +8138,55 @@ async def test_config_build_cancellation(
         try:
             await asyncio.wait_for(entered.wait(), 2)
             assert gw.manager.get_pending_requests()
+            candidate = gw.manager._modern_building
+            assert candidate is not None
+            candidates.append(candidate)
+            assert all(
+                entry.task is not caller for entry in candidate.pending_entries()
+            )
             caller.cancel()
             done, _ = await asyncio.wait({caller}, timeout=0.1)
             assert caller in done and caller.cancelled(), (
                 "cancelled config caller waited on cleanup"
             )
-            # Cancellation reaches retirement before it can pierce the close
-            # shield. Retirement then deliberately force-cancels that owner.
-            assert retirement == [(1, False, False)]
+            await asyncio.wait_for(closing.wait(), 1)
+            await asyncio.sleep(0.05)
+            assert gw.manager.get_pending_requests(), "retired candidate lost custody"
+            assert candidate.pending_count() == 1
+            assert not aborted and not finished.is_set()
+            if ending == "release":
+                count = len(peer.requests)
+                assert not (await gw.refresh()).ok
+                assert len(peer.requests) == count
+                assert candidate.pending_count() == 1 and not aborted
+                release.set()
+                await asyncio.wait_for(finished.wait(), 1)
+            elif ending == "timeout":
+
+                async def expired() -> None:
+                    while candidate.pending_count():
+                        await asyncio.sleep(0.005)
+
+                await asyncio.wait_for(expired(), 1)
+                assert aborted == [True] and not finished.is_set()
+            else:
+                await asyncio.wait_for(gw.manager.disconnect_all(), 1)
+                assert aborted == [True] and not finished.is_set()
         finally:
             release.set()
             await asyncio.gather(caller, return_exceptions=True)
 
             async def drained() -> None:
-                while gw.manager.get_pending_requests() or any(
-                    a.pending_count() for a in candidates
+                while (
+                    gw.manager.get_pending_requests()
+                    or gw.manager._modern_retiring
+                    or any(a.pending_count() for a in candidates)
                 ):
                     await asyncio.sleep(0.005)
 
             await asyncio.wait_for(drained(), 2)
+        if ending == "release":
+            assert finished.is_set() and not aborted
         assert candidates and all(
             a.disabled and not a.pending_count() for a in candidates
         )
