@@ -51,7 +51,7 @@ async def probe_eligible_target(
     if config.modern_definition is not None:
         from pmcp.client.manager import _GATEWAY_INBOUND_CREDENTIALS
 
-        if config.source not in ("user", "custom") or config.modern_refusal is not None:
+        if config.source not in ("user", "custom"):
             return ProbeReport(config.name, "streamable-http", reason="unavailable")
         from pmcp.env_store import credential_value
         from pmcp.secret_registry import register_secret_value

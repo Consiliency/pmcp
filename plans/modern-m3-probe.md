@@ -9,14 +9,14 @@ peers run in process on literal loopback; no external package is started.
 ## Parameter status
 
 `tests/test_mcp_modern_probe.py::test_peer_controls` owns these literal IDs.
-Every case pairs a refusal or isolation assertion with a successful authorized operation. The direct/gateway pair dispatches twice (once per path); the mixed controls dispatch once to each peer. The original seven probe cases perform one fresh gateway dispatch each.
+Every case pairs a refusal or isolation assertion with a successful authorized operation. The direct/gateway pair dispatches twice (once per path); the mixed controls dispatch once to each peer (three peers in `coexist_http_stdio`). The original seven probe cases perform one fresh gateway dispatch each.
 These are synthetic controls, not an Everything endpoint receipt.
 
 | ID | This slice |
 | --- | --- |
 | pinned_direct_control | Done: local stand-in discovery/list/read-only call; malformed discovery refuses before dispatch. Actual pinned endpoint receipt pending |
 | gateway_control | Done: matched direct/gateway operation, metadata, resolved headers, result class and dispatch counts |
-| coexist_http_stdio | Done: concurrent modern HTTP and legacy stdio calls in one manager, no cross-routing |
+| coexist_http_stdio | Done: concurrent modern HTTP, legacy HTTP and legacy stdio calls in one manager, no cross-routing |
 | modern_stdio_refused | Done: rejected loaded opt-in, zero header resolution/legacy probe/child start; authorized HTTP sibling |
 | legacy_20251125 | Done: observed initialize/initialized, negotiated revision and ordinary stdio call |
 | legacy_20250618 | Done: observed initialize/initialized, negotiated revision and ordinary stdio call |
@@ -265,3 +265,11 @@ The compatibility command, under the same isolated prepared environment, was:
 ```
 
 Ruff lint/format, single-file mypy for both changed production files, and whitespace checks passed. No run hung, was killed or was interrupted. The initial setup failure (one case), intended production failure (one case), and fixture-construction failures (eight failed / 29 passed) are retained as failed evidence; none is included in the passing closeout inputs.
+
+### Review r1: legacy HTTP and stdio coexistence
+
+`coexist_http_stdio` now runs one modern HTTP peer, one legacy HTTP peer and one legacy stdio peer in the same gateway. The added HTTP peer is an in-process loopback fixture that requires a legacy session after initialize, advertises `echo`, and returns a distinct legacy result without `resultType`. The control verifies initialize/initialized, the selected legacy revision, distinct catalog owners and results, exactly one tool dispatch to each peer, and no modern discovery on the legacy peer or legacy session headers on the modern peer. Adding the third invocation before connecting its fixture failed the intended success assertion (one failed, 36 deselected); the completed fixture/control then passed (one passed, 36 deselected).
+
+The canonical contract and README now distinguish a config-time refused opt-in from an installed modern adapter's runtime refusal. The gateway retains the refused entry's ordinary legacy serving route; doctor reports the ineffective opt-in as `unavailable` without probing that legacy route. The redundant second `modern_refusal` condition in doctor's already-admitted modern branch was removed.
+
+The review packet runs the affected probe file plus all 17 standing source-change guard files, serially through `scripts/pytest_temp.py` with isolated HOME and `--timeout=45`. SDK 2.2.0: **2,539 passed, 2 skipped** (434.69s). SDK 2.3.0: **2,539 passed, 2 skipped** (434.71s). Both include all 37 probe cases with no probe skips. The two skips are existing Python 3.11-only `asyncio.timeout` and `TaskGroup` checks. Ruff lint/format, single-file mypy and whitespace checks passed. No slow case, real server process, external endpoint or alternate host was used, and no run hung or was interrupted. The broader slice-2 packet above remains the earlier receipt, separate from this review packet.

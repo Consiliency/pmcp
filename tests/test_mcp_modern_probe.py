@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import replace
 import json
 import logging
@@ -501,7 +502,11 @@ async def direct_gateway_control(case, tmp_path, monkeypatch, capsys):
 
 
 async def legacy_control(case, tmp_path, monkeypatch, capsys):
-    from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+    from pmcp.types import (
+        LocalMcpServerConfig,
+        RemoteMcpServerConfig,
+        ResolvedServerConfig,
+    )
     from tests.fixtures.mcp_wire.stdio import StdioPeer
 
     revision = {
@@ -518,11 +523,37 @@ async def legacy_control(case, tmp_path, monkeypatch, capsys):
         source="custom",
         config=LocalMcpServerConfig(command="fixture-no-spawn"),
     )
-    async with Peer() as peer:
+    async with Peer() as peer, AsyncExitStack() as stack:
+        legacy_http = (
+            await stack.enter_async_context(LegacyHttpPeer())
+            if case == "coexist_http_stdio"
+            else None
+        )
         gateway.opt_in(peer.url)
         try:
             assert (await gateway.refresh()).ok
             assert await gateway.manager.connect_server(config, retry=False) == []
+            if legacy_http is not None:
+                http_config = ResolvedServerConfig(
+                    name="legacy_http",
+                    source="custom",
+                    config=RemoteMcpServerConfig(
+                        type="streamable-http", url=legacy_http.url
+                    ),
+                )
+                assert (
+                    await gateway.manager.connect_server(http_config, retry=False) == []
+                )
+                assert (
+                    gateway.manager._clients["legacy_http"].status.protocol_version
+                    == "2025-11-25"
+                )
+                assert len(legacy_http.calls("initialize")) == 1
+                assert len(legacy_http.calls("notifications/initialized")) == 1
+                assert (
+                    gateway.manager.get_tool("legacy_http::echo").server_name
+                    == "legacy_http"
+                )
             managed = gateway.manager._clients["legacy"]
             assert managed.status.protocol_version == revision
             assert [f["method"] for f in legacy.frames] == [
@@ -554,10 +585,33 @@ async def legacy_control(case, tmp_path, monkeypatch, capsys):
                 gateway.invoke_raw(
                     {"tool_id": "legacy::echo", "arguments": {"text": "control"}}
                 ),
+                *(
+                    [
+                        gateway.invoke_raw(
+                            {
+                                "tool_id": "legacy_http::echo",
+                                "arguments": {"text": "http-control"},
+                            }
+                        )
+                    ]
+                    if case == "coexist_http_stdio"
+                    else []
+                ),
             )
             assert all(o.ok for o in outputs), outputs
             assert "legacy:control" in str(outputs[1].result)
             assert "legacy:control" not in str(outputs[0].result)
+            if legacy_http is not None:
+                assert outputs[2].result == {
+                    "content": [{"type": "text", "text": "legacy-http:http-control"}]
+                }
+                assert "legacy-http:" not in str(outputs[:2])
+                assert len(legacy_http.calls("tools/call")) == 1
+                assert (
+                    legacy_http.calls("tools/call")[0].body["params"]["name"] == "echo"
+                )
+                assert not legacy_http.calls("server/discover")
+                assert not peer.calls("notifications/initialized")
             assert gateway.manager.get_tool("legacy::echo").model_dump() == before
             public_after = (
                 await gateway.tools.catalog_search({"filters": {"server": "legacy"}})
@@ -575,7 +629,53 @@ async def legacy_control(case, tmp_path, monkeypatch, capsys):
             ).ok
             assert len(peer.calls("tools/call")) == 1
             assert len([f for f in legacy.frames if f["method"] == "tools/call"]) == 1
+            if legacy_http is not None:
+                assert len(legacy_http.calls("tools/call")) == 1
+                assert all(not seen.header("mcp-session-id") for seen in peer.requests)
         finally:
             await gateway.manager.disconnect_all()
             legacy.close()
         assert legacy.returncode == 0
+
+
+class LegacyHttpPeer(Peer):
+    """Loopback legacy HTTP framing and session control, with no SDK shortcuts."""
+
+    def _default(self, seen):
+        if seen.method != "POST":
+            return http(405, b"")
+        method = seen.body["method"]
+        if method == "initialize":
+            return http(
+                200,
+                rpc(
+                    seen.body,
+                    {
+                        "protocolVersion": "2025-11-25",
+                        "serverInfo": {"name": "fixture-legacy-http", "version": "1"},
+                        "capabilities": {"tools": {}},
+                    },
+                ),
+                extra=(("Mcp-Session-Id", "legacy-http-session"),),
+            )
+        if seen.header("mcp-session-id") != ["legacy-http-session"]:
+            return http(400, b"")
+        if method == "notifications/initialized":
+            return http(202, b"")
+        if method == "tools/list":
+            result = {"tools": self.tools}
+        elif method in ("resources/list", "prompts/list"):
+            result = {method.split("/")[0]: []}
+        elif method == "tools/call":
+            result = {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "legacy-http:"
+                        + seen.body["params"]["arguments"]["text"],
+                    }
+                ]
+            }
+        else:
+            return http(400, b"")
+        return http(200, rpc(seen.body, result))

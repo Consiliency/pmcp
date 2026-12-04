@@ -2777,6 +2777,8 @@ does not resolve legacy headers or credentials, start a child, contact the peer
 or fall back to the legacy probe for that entry. Remove the rejected opt-in
 explicitly to use the ordinary legacy probe.
 
+A refused modern opt-in makes no modern contact, and the gateway keeps serving that entry on its legacy route (for example, a modern-stdio entry starts as an ordinary legacy stdio child); `doctor --probe` reports the refusal rather than probing the legacy route.
+
 For other eligible entries, discovery and legacy initialization use separate
 disposable connections within one `--timeout` budget (default 3 seconds; finite and nonnegative), including any
 local credential resolution. Cleanup may finish after the deadline. Successful
