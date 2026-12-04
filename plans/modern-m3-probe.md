@@ -51,11 +51,13 @@ has separately passed on the #554 merge commit, both SDK legs.
 
 Use prepared interpreters only, one SDK leg at a time, with headroom checked
 before each run. `PMCP_PROBE_EVIDENCE` is a private durable evidence directory;
-`PMCP_PROBE_PYTHON` is the prepared interpreter. For the candidate leg put the
+`PMCP_PROBE_PYTHON` is the prepared interpreter. Set `PMCP_PROBE_SDK=2.2.0`
+for the floor leg and `PMCP_PROBE_SDK=2.3.0` for the candidate leg. For the candidate leg put the
 existing SDK 2.3.0 overlay first in `PYTHONPATH` before asserting its version.
 No network installation, slow tests or external endpoint is part of this packet.
 
 ```bash
+export PMCP_PROBE_SDK="${PMCP_PROBE_SDK:-2.2.0}" # set 2.3.0 for the candidate overlay
 process_home=$(mktemp -d)
 trap 'rm -rf -- "$process_home"' EXIT
 export HOME="$process_home" XDG_CONFIG_HOME="$process_home/config"
@@ -76,8 +78,11 @@ receipts. Collection is not execution and unimplemented IDs stay pending.
 ## Synthetic verification receipt
 
 Both prepared SDK legs (2.2.0 and 2.3.0) executed all seven implemented
-parameter IDs and all eight additional credential/cleanup cases. Final runs
-with the CLI’s `--log-level debug` passed all 15 cases on each leg. The affected
+parameter IDs and all eight additional credential/cleanup cases. The original 15-case runs passed on each leg, but did **not** exercise debug
+logging: a global flag before `doctor` was overwritten by the subparser default.
+Review corrected the flag position to `doctor --log-level debug` and added a
+wire-entry assertion that the effective logger level really is DEBUG. Those
+original runs remain valid functional evidence, not debug-log evidence. The affected
 existing probe/doctor compatibility selection passed 129 cases per leg (19
 stdio/process-specific cases excluded from this HTTP slice).
 
@@ -91,9 +96,29 @@ skips. Production source did not change. The candidate full packet then passed
 Failing-first: all seven initial named cases failed on the main baseline before
 the modern doctor integration. A later test-only debug invocation used invalid
 uppercase `DEBUG` and failed argument parsing; it was corrected to the accepted
-lowercase flag before both final 15-case runs. Raw logs/JUnit and exact commands
-are retained privately, including both failed invocations. No interrupted run,
+lowercase flag before the original 15-case runs; the later review then found
+the subparser override described above. Raw logs/JUnit and exact commands
+are retained privately, including all failed invocations. No interrupted run,
 slow/complexity execution or external pilot observation is claimed.
+
+### Review r1 correction and verification
+
+The corrected `doctor --log-level debug` position is asserted at the peer’s
+wire entry. Ordinary header resolution is trapped for modern definitions,
+with and without a project placeholder value. Reference-shaped credentials
+are refused through both doctor and gateway refresh, each paired with a valid
+literal-credential request. Forged project-source and already-refused modern
+definitions make zero requests.
+
+Failing-first on the reviewed head: 12 failed, one positive control passed.
+After the fixes, both SDK legs passed all 28 new-file cases and the combined
+probe/doctor compatibility selection (157 passed, 19 deselected per leg).
+The full standing/inherited guard packet passed **4,331 cases on each leg**,
+with three existing Python-version skips and 44 slow/complexity deselections.
+Ruff check/format, single-file mypy for all three changed source files and
+whitespace checks passed. Owner command blocks were syntax-checked only;
+no external package was fetched or started and no slow/complexity case ran.
+Raw logs, JUnit, source fingerprints and exact commands are retained privately.
 
 ## Owner-only endpoint qualification checklist
 
@@ -121,17 +146,28 @@ Keep endpoint locations, host identity, credentials and raw receipts private.
    initialize fallback, mutation for era detection or automatic replay.
 5. Opt the same endpoint into PMCP and repeat the same read-only operation via
    the gateway. Compare direct and gateway results and effect counts. Record
+   both authentication denial (missing/invalid bearer, zero peer dispatch) and
    policy denial, installed identity, redaction and HTTP hygiene observations.
    A diagnostic discovery report alone cannot substitute for either operation.
 6. Run the matched legacy controls for all four plan revisions with controlled
    peers. Record the initialize/initialized exchange and actual ordinary call,
    then mixed HTTP/stdio coexistence and modern-stdio zero-start refusal.
+   Explicitly check legacy tool provenance: two controlled servers advertising
+   the same tool name must retain distinct server-qualified tool IDs, dispatch
+   only to the selected server, and expose no foreign result or credential.
 7. Repeat the required observations on each prepared SDK leg, serially. Verify
    no leaked session, cookie, redirect target contact or owned process remains.
    Attach private receipts to the final M3 review. Publish metadata-only status;
    leave qualification open on any missing, refused or unknown observation.
 
-Private receipt skeleton (fill with observations, never inferred successes):
+The [owner command recipe](modern-m3-owner-commands.md) supplies the integrity
+check, fail-closed launch placeholders, exact gateway opt-in and matched `echo`
+requests. It is for the owner’s approved environment only, never a lane-agent
+run on shared development compute. Unverified package flags are intentionally
+left for the owner to fill from the verified package’s README/help; a wildcard
+bind is not an acceptable substitute.
+
+Private receipt skeleton (fill both SDK legs with observations, never inferred successes):
 
 ```json
 {
@@ -139,24 +175,50 @@ Private receipt skeleton (fill with observations, never inferred successes):
   "status": "not_run",
   "pmcp_commit": null,
   "pmcp_installed_version": null,
-  "sdk_version": null,
   "runtime": null,
   "host_build": null,
   "flags": null,
   "approval_mode": null,
   "eligibility": null,
   "package_version": "@modelcontextprotocol/server-everything@2.4.0",
-  "package_integrity_verified": false,
-  "launch_command_private": null,
-  "peer_bind_and_endpoint_private": null,
-  "gateway_bind_and_endpoint_private": null,
-  "direct": {"discovery": null, "operation": null, "dispatches": null},
-  "gateway": {"discovery": null, "operation": null, "dispatches": null},
-  "wire_version_method_metadata_result_comparison": null,
-  "legacy_controls": null,
-  "policy_provenance_redaction_hygiene": null,
-  "cleanup": null,
-  "private_evidence": [],
+  "legs": [
+    {
+      "sdk_version": "2.2.0",
+      "status": "not_run",
+      "prepared_environment_private": null,
+      "package_integrity_verified": false,
+      "launch_command_private": null,
+      "peer_bind_and_endpoint_private": null,
+      "gateway_bind_and_endpoint_private": null,
+      "direct": {"discovery": null, "operation": null, "dispatches": null},
+      "gateway": {"discovery": null, "operation": null, "dispatches": null},
+      "wire_version_method_metadata_result_comparison": null,
+      "auth_denial_zero_peer_dispatch": null,
+      "legacy_tool_provenance": null,
+      "legacy_four_revision_controls": null,
+      "policy_redaction_hygiene": null,
+      "cleanup": null,
+      "private_evidence": []
+    },
+    {
+      "sdk_version": "2.3.0",
+      "status": "not_run",
+      "prepared_environment_private": null,
+      "package_integrity_verified": false,
+      "launch_command_private": null,
+      "peer_bind_and_endpoint_private": null,
+      "gateway_bind_and_endpoint_private": null,
+      "direct": {"discovery": null, "operation": null, "dispatches": null},
+      "gateway": {"discovery": null, "operation": null, "dispatches": null},
+      "wire_version_method_metadata_result_comparison": null,
+      "auth_denial_zero_peer_dispatch": null,
+      "legacy_tool_provenance": null,
+      "legacy_four_revision_controls": null,
+      "policy_redaction_hygiene": null,
+      "cleanup": null,
+      "private_evidence": []
+    }
+  ],
   "failures_or_unknowns": ["owner run pending"]
 }
 ```

@@ -2444,10 +2444,17 @@ async def run_doctor(args: argparse.Namespace) -> None:
         )
         configs = _load_status_configs(args, policy_manager)
         selected = [config for config in configs if config.name == args.probe]
-        resolved, missing, unavailable = _status_header_resolution(
-            selected, project_root
-        )
-        config = resolved.get(args.probe)
+        # Modern definitions use their own operator credential. Even resolving
+        # unused legacy headers would let project placeholders gate this probe.
+        if selected and selected[0].modern_definition is not None:
+            config: ResolvedServerConfig | None = selected[0]
+            missing: dict[str, list[str]] = {}
+            unavailable: dict[str, str] = {}
+        else:
+            resolved, missing, unavailable = _status_header_resolution(
+                selected, project_root
+            )
+            config = resolved.get(args.probe)
         if config is None:
             # Do not expose a denied/untrusted definition's transport or values.
             reason: Reason = (

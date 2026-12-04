@@ -2764,7 +2764,10 @@ identity and the definition’s own credential, with no legacy initialization,
 redirect following, cookie/session reuse or session DELETE. Discovery alone
 does not qualify an ordinary operation or the external pilot. The legacy fields
 remain empty/unknown. Missing operator credentials fail closed; arbitrary
-configured headers are not forwarded by this route. The timeout and caller
+configured headers are neither resolved nor forwarded by this route. Both the
+modern gateway and doctor refuse reference-shaped credential values (including
+`op://`); the binding accepts a literal operator credential, not a secret
+reference to resolve. The timeout and caller
 cancellation leave bounded transport cleanup owned until it finishes; a process
 with 32 unfinished modern probes refuses another as `unavailable`.
 

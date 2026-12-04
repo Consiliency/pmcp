@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import logging
 from importlib.metadata import version
 
 import pytest
@@ -35,9 +36,9 @@ async def doctor(gateway, monkeypatch, capsys, *options):
         gateway.project,
         "--config",
         gateway.operator,
+        "doctor",
         "--log-level",
         "debug",
-        "doctor",
         "--probe",
         "peer",
         *options,
@@ -260,3 +261,107 @@ async def test_modern_probe_cleanup(stage, ending, tmp_path, monkeypatch, capsys
                 caller.cancel()
             await asyncio.gather(caller, return_exceptions=True)
             await eventually(lambda: not probe._modern_probes)
+
+
+async def test_doctor_probe_debug_effective(tmp_path, monkeypatch, capsys):
+    gateway = Gateway(tmp_path, monkeypatch)
+    async with Peer() as peer:
+        gateway.opt_in(peer.url)
+        enabled = []
+
+        def observe(seen):
+            enabled.append(logging.getLogger().isEnabledFor(logging.DEBUG))
+            return discovery(seen)
+
+        peer.override["server/discover"] = observe
+        assert (await doctor(gateway, monkeypatch, capsys))["reason"] == "none"
+        assert enabled == [True]
+
+
+@pytest.mark.parametrize("present", [False, True])
+async def test_modern_probe_ignores_legacy_headers(
+    present, tmp_path, monkeypatch, capsys
+):
+    from pmcp import cli
+
+    gateway = Gateway(tmp_path, monkeypatch)
+    monkeypatch.delenv("M3_LEGACY_VAR", raising=False)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("modern probe resolved unused legacy headers")
+
+    monkeypatch.setattr(cli, "_status_header_resolution", forbidden)
+    async with Peer() as peer:
+        gateway.opt_in(peer.url)
+        data = json.loads(gateway.operator.read_text())
+        data["mcpServers"]["peer"]["headers"] = {"X-Legacy": "${M3_LEGACY_VAR}"}
+        gateway.operator.write_text(json.dumps(data))
+        if present:
+            (gateway.project / ".env").write_text("M3_LEGACY_VAR=checkout-value\n")
+        assert (await doctor(gateway, monkeypatch, capsys))["reason"] == "none"
+        assert len(peer.requests) == 1
+        assert not peer.requests[0].header("x-legacy")
+
+
+@pytest.mark.parametrize("entry", ["doctor", "manager"])
+@pytest.mark.parametrize(
+    "value", ["op://vault/item/field", "OP://vault/item/field", " op://bad", "op://"]
+)
+async def test_modern_reference_credential_refused(
+    entry, value, tmp_path, monkeypatch, capsys
+):
+    gateway = Gateway(tmp_path, monkeypatch)
+    async with Peer() as peer:
+        gateway.opt_in(peer.url, credential_ref="M3_PEER_TOKEN")
+        monkeypatch.setenv("M3_PEER_TOKEN", value)
+        try:
+            if entry == "doctor":
+                assert (await doctor(gateway, monkeypatch, capsys))[
+                    "reason"
+                ] == "credential_unavailable"
+            else:
+                assert not (await gateway.refresh()).ok
+            assert peer.requests == []
+            monkeypatch.setenv("M3_PEER_TOKEN", "literal-credential")
+            if entry == "doctor":
+                assert (await doctor(gateway, monkeypatch, capsys))["reason"] == "none"
+            else:
+                assert (await gateway.refresh()).ok
+                assert (await gateway.invoke()).ok
+            assert peer.requests
+            assert all(
+                s.header("authorization") == ["Bearer literal-credential"]
+                for s in peer.requests
+            )
+        finally:
+            await gateway.manager.disconnect_all()
+
+
+@pytest.mark.parametrize("gate", ["project", "refused"])
+async def test_modern_probe_rechecks_operator_source(gate, tmp_path, monkeypatch):
+    from pmcp.cli_commands.doctor import probe_eligible_target
+    from pmcp.config.loader import load_configs
+
+    gateway = Gateway(tmp_path, monkeypatch)
+    async with Peer() as peer:
+        gateway.opt_in(peer.url)
+        config = next(
+            c
+            for c in load_configs(
+                project_root=gateway.project, custom_config_path=gateway.operator
+            )
+            if c.name == "peer"
+        )
+        invalid = config.model_copy(
+            update={"source": "project"}
+            if gate == "project"
+            else {"modern_refusal": "bad_revision"}
+        )
+        report = await probe_eligible_target(
+            invalid, timeout=3, project_root=gateway.project
+        )
+        assert report.reason == "unavailable"
+        assert peer.requests == []
+        assert (
+            await probe_eligible_target(config, timeout=3, project_root=gateway.project)
+        ).reason == "none"
