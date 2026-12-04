@@ -60,6 +60,7 @@ from pmcp.client.manager import ClientManager
 from pmcp.client.modern_partitions import (
     OWNER,
     RequestLocal,
+    Unauthenticated,
     bound_principal,
     new_request_local,
     principal_of,
@@ -245,6 +246,13 @@ def _described_errors(handler: Any) -> Any:
             # The process owner exists only on the stdio binding; elsewhere a
             # request with no verified caller is a request of its own.
             principal = new_request_local()
+        if isinstance(principal, Unauthenticated):
+            # An unauthenticated HTTP request is request-local on a gateway
+            # bound to a loopback host; elsewhere it stays unauthenticated,
+            # and the modern route refuses it before any fetch.
+            loopback = getattr(manager, "modern_loopback_unauthenticated", None)
+            if callable(loopback) and loopback() is True:
+                principal = new_request_local()
         try:
             with bound_principal(principal), request_scope():
                 return await _described(*args, **kwargs)
@@ -1687,6 +1695,14 @@ class GatewayServer:
             raise RuntimeError("Another gateway instance is already running")
 
         try:
+            # An HTTP-serving gateway serves the modern peer per caller (v14
+            # MODERN M1c-2a); unauthenticated requests are served
+            # request-local only when the gateway is bound to loopback.
+            from pmcp.transport.http import _is_loopback_host
+
+            self._client_manager.set_modern_upstream_binding(
+                "http", loopback=_is_loopback_host(self._host)
+            )
             await self.initialize()
 
             if self._server is None:

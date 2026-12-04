@@ -34,7 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from pmcp.transport.principal import PRINCIPAL_SCOPE_KEY
+from pmcp.transport.principal import AUTH_MODE_SCOPE_KEY, PRINCIPAL_SCOPE_KEY
 
 #: The one caller of a gateway serving stdio.
 OWNER = "local-owner"
@@ -50,7 +50,14 @@ class RequestLocal:
     serial: int
 
 
-Principal = str | RequestLocal
+@dataclass(frozen=True)
+class Unauthenticated:
+    """An HTTP request that passed no authentication (``none`` mode). It
+    becomes request-local only on a gateway bound to a loopback host;
+    otherwise the modern route is refused to it before any fetch."""
+
+
+Principal = str | RequestLocal | Unauthenticated
 
 _PRINCIPAL: contextvars.ContextVar[Principal] = contextvars.ContextVar(
     "pmcp_modern_principal", default=OWNER
@@ -75,6 +82,9 @@ def principal_of(ctx: Any) -> Principal:
     subject = scope.get(PRINCIPAL_SCOPE_KEY) if isinstance(scope, dict) else None
     if isinstance(subject, str) and subject:
         return "verified:" + subject
+    mode = scope.get(AUTH_MODE_SCOPE_KEY) if isinstance(scope, dict) else None
+    if mode == "none":
+        return Unauthenticated()
     return new_request_local()
 
 
