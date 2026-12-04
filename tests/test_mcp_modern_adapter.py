@@ -6324,11 +6324,17 @@ async def _incoming_case(
                     reason = "unavailable"
             elif case == "missing":
                 headers = [(key, value) for key, value in headers if key != b"mcp-name"]
-            elif case in ("malformed_base64", "invalid_utf8", "unequal"):
+            elif case in (
+                "malformed_base64",
+                "invalid_utf8",
+                "unequal",
+                "mirror_validation",
+            ):
                 value = {
                     "malformed_base64": b"=?base64?!!!?=",
                     "invalid_utf8": b"=?base64?/w==?=",
                     "unequal": SENTINEL.encode(),
+                    "mirror_validation": b"=?base64?Z2F0ZXdheS5pbnZva2V=?=",
                 }[case]
                 headers = [
                     (key, value if key == b"mcp-name" else old) for key, old in headers
@@ -6427,7 +6433,17 @@ async def _incoming_limits(
             wire.close()
 
 
-@pytest.mark.parametrize("case", ["header", "budget", "policy", "audit_write"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "header",
+        "budget",
+        "policy",
+        "audit_write",
+        "noncanonical",
+        "noncanonical_audit_write",
+    ],
+)
 async def test_incoming_refusal_audit(
     case: str,
     tmp_path: Path,
@@ -6459,7 +6475,7 @@ async def test_incoming_refusal_audit(
             wire_ok(_message(wire.client.post("/mcp", headers=headers, json=body)))
             if case == "policy":
                 deny_tool(gw, "peer::echo")
-            if case == "audit_write":
+            if case in ("audit_write", "noncanonical_audit_write"):
 
                 def broken(**_: Any) -> None:
                     raise ScopedAdvisorAuditError("fixed failure")
@@ -6470,10 +6486,21 @@ async def test_incoming_refusal_audit(
                 if case == "budget"
                 else SENTINEL.encode()
             )
-            response = wire.client.post(
-                "/mcp", headers=headers + [(b"mcp-param-extra", value)], json=body
-            )
-            if case == "header":
+            if case.startswith("noncanonical"):
+                headers = [
+                    (
+                        key,
+                        b"=?base64?Z2F0ZXdheS5pbnZva2V=?="
+                        if key == b"mcp-name"
+                        else val,
+                    )
+                    for key, val in headers
+                ]
+                extras = []
+            else:
+                extras = [(b"mcp-param-extra", value)]
+            response = wire.client.post("/mcp", headers=headers + extras, json=body)
+            if case in ("header", "noncanonical"):
                 _header_refused(response)
             else:
                 wire_refused(
@@ -6482,14 +6509,17 @@ async def test_incoming_refusal_audit(
                         "policy": "access_denied",
                         "budget": "budget_exceeded",
                         "audit_write": "unavailable",
+                        "noncanonical_audit_write": "unavailable",
                     }[case],
                 )
             assert len(peer.calls("tools/call")) == 1
             audit.complete()
             records = validate_scoped_advisor_audit(audit.path)
             invocations = [r for r in records if r["event"] == "audit.invocation"]
-            assert len(invocations) == (1 if case == "audit_write" else 2)
-            if case != "audit_write":
+            assert len(invocations) == (
+                1 if case in ("audit_write", "noncanonical_audit_write") else 2
+            )
+            if case not in ("audit_write", "noncanonical_audit_write"):
                 assert invocations[-1]["terminal_status"] == (
                     "denied" if case == "policy" else "failure"
                 )
@@ -6498,3 +6528,216 @@ async def test_incoming_refusal_audit(
             gw.server._scoped_advisor_audit = None
             audit.complete()
             wire.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy_session",
+        "legacy_success",
+        "missing_version",
+        "bad_accept",
+        "missing_sse",
+        "bad_content_type",
+    ],
+)
+async def test_preflight_transport_selection(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_mcp_skills_upstream import _message
+
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        wire = _HttpGateway(gw, "shared-secret")
+        try:
+            headers, body = _incoming_headers()
+            wire_ok(_message(wire.client.post("/mcp", headers=headers, json=body)))
+            if case in ("legacy_session", "legacy_success"):
+                legacy_headers = {
+                    "Authorization": "Bearer shared-secret-value",
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-11-25",
+                }
+                response = wire.client.post(
+                    "/mcp",
+                    headers=legacy_headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": {"name": "test", "version": "1"},
+                        },
+                    },
+                )
+                legacy_headers["Mcp-Session-Id"] = response.headers["Mcp-Session-Id"]
+                assert (
+                    wire.client.post(
+                        "/mcp",
+                        headers=legacy_headers,
+                        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    ).status_code
+                    == 202
+                )
+                headers = [
+                    (k.lower().encode(), v.encode()) for k, v in legacy_headers.items()
+                ]
+                if case == "legacy_session":
+                    deny_tool(gw, "peer::echo")
+            elif case == "missing_version":
+                headers = [
+                    (key, value)
+                    for key, value in headers
+                    if key != b"mcp-protocol-version"
+                ] + [(b"mcp-session-id", b"bogus")]
+            else:
+                key, value = (
+                    (b"content-type", b"text/plain")
+                    if case == "bad_content_type"
+                    else (
+                        b"accept",
+                        b"application/json" if case == "missing_sse" else b"text/plain",
+                    )
+                )
+                headers = [(k, v) for k, v in headers if k != key] + [(key, value)]
+            before = len(peer.requests)
+            hook = gw.server._server._pmcp_modern_http_scope
+            delattr(gw.server._server, "_pmcp_modern_http_scope")
+            try:
+                baseline = wire.client.post("/mcp", headers=headers, json=body)
+            finally:
+                gw.server._server._pmcp_modern_http_scope = hook
+            baseline_calls = len(peer.requests) - before
+            assert baseline_calls == (3 if case == "legacy_success" else 0)
+            before = len(peer.requests)
+            response = wire.client.post("/mcp", headers=headers, json=body)
+            assert (response.status_code, response.content) == (
+                baseline.status_code,
+                baseline.content,
+            )
+            assert len(peer.requests) - before == baseline_calls
+        finally:
+            wire.close()
+
+
+@pytest.mark.parametrize("operation", ["resources/read", "prompts/get"])
+@pytest.mark.parametrize(
+    "case", ["extra", "budget", "policy", "malformed", "audit_write"]
+)
+async def test_resource_prompt_mirrors(
+    operation: str,
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from tests.test_mcp_skills_upstream import _message, _modern
+    from pmcp.resource_routing import qualify_resource_uri
+    from pmcp.scoped_advisor_audit import (
+        ScopedAdvisorAudit,
+        ScopedAdvisorAuditError,
+        validate_scoped_advisor_audit,
+    )
+
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.manager._modern_limits = dataclasses.replace(
+            AdapterLimits(), header_value_bytes=128
+        )
+        await enabled(gw, peer, ("resources/read", "prompts/get"))
+        wire = _HttpGateway(gw, "shared-secret")
+        audit = ScopedAdvisorAudit(
+            tmp_path / "audit.jsonl", policy_digest="test-policy"
+        )
+        gw.server._scoped_advisor_audit = audit
+        try:
+            params = (
+                {"uri": qualify_resource_uri("peer", "mem://doc")}
+                if operation == "resources/read"
+                else {"name": "peer::greet"}
+            )
+            headers, body = _modern(operation, **params)
+            headers["Authorization"] = "Bearer shared-secret-value"
+            assert "result" in _message(
+                wire.client.post("/mcp", headers=headers, json=body)
+            )
+            before = len(peer.requests)
+            if case == "policy":
+                policy = gw.server._policy_manager._policy
+                (
+                    policy.resources
+                    if operation == "resources/read"
+                    else policy.prompts
+                ).denylist.append(
+                    "peer::mem://doc"
+                    if operation == "resources/read"
+                    else "peer::greet"
+                )
+            if case == "audit_write":
+
+                def broken(**_: Any) -> None:
+                    raise ScopedAdvisorAuditError("fixed failure")
+
+                monkeypatch.setattr(audit, "record_invocation", broken)
+            if case in ("policy", "malformed"):
+                headers["Mcp-Name"] = "=?base64?!!!?="
+            else:
+                headers["Mcp-Param-extra"] = "x" * 129 if case == "budget" else SENTINEL
+            response = wire.client.post("/mcp", headers=headers, json=body)
+            if case in ("extra", "malformed"):
+                _header_refused(response)
+            else:
+                wire_refused(
+                    _message(response),
+                    {
+                        "budget": "budget_exceeded",
+                        "policy": "access_denied",
+                        "audit_write": "unavailable",
+                    }[case],
+                )
+            assert len(peer.requests) == before
+            audit.complete()
+            records = validate_scoped_advisor_audit(audit.path)
+            rows = [r for r in records if r["event"] == "audit.invocation"]
+            # Successful resource/prompt operations have no refusal record.
+            assert len(rows) == (0 if case == "audit_write" else 1)
+            if rows:
+                assert rows[0]["terminal_status"] == (
+                    "denied" if case == "policy" else "failure"
+                )
+                assert rows[0]["downstream_tool_id"] is None
+            no_sentinel(response.text, records, caplog.text)
+        finally:
+            gw.server._scoped_advisor_audit = None
+            audit.complete()
+            wire.close()
+
+
+def test_mirror_version_matches_body() -> None:
+    from pmcp.client.modern_adapter import validate_incoming_mirrors
+
+    headers, _body = _incoming_headers()
+    future = "2027-01-01"
+    headers = [
+        (key, future.encode() if key == b"mcp-protocol-version" else value)
+        for key, value in headers
+    ]
+    validate_incoming_mirrors(
+        headers,
+        AdapterLimits(),
+        method="tools/call",
+        name="gateway.invoke",
+        version=future,
+    )
+    with pytest.raises(AdapterRefused) as caught:
+        validate_incoming_mirrors(
+            headers,
+            AdapterLimits(),
+            method="tools/call",
+            name="gateway.invoke",
+            version=REVISION,
+        )
+    assert caught.value.reason == "header_mismatch"

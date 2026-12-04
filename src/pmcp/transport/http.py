@@ -1176,9 +1176,40 @@ def create_http_app(
 
             async def serve() -> None:
                 preflight = getattr(mcp_server, "_pmcp_modern_http_scope", None)
+                # Match the SDK manager's header-only era selector exactly.
+                # A body claiming modern metadata cannot hijack a legacy
+                # session or turn a missing-version session error into a fetch.
+                from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+                from mcp.server.streamable_http import check_accept_headers
+                from mcp.server.transport_security import TransportSecurityMiddleware
+
+                version = next(
+                    (
+                        value.decode("latin-1")
+                        for key, value in request.scope.get("headers", [])
+                        if key == b"mcp-protocol-version"
+                    ),
+                    None,
+                )
+                has_json, has_sse = check_accept_headers(request)
+                eligible = (
+                    callable(preflight)
+                    and request.method == "POST"
+                    and version is not None
+                    and version not in HANDSHAKE_PROTOCOL_VERSIONS
+                    and has_json
+                    and (session_manager.json_response or has_sse)
+                )
+                if eligible:
+                    security = TransportSecurityMiddleware(
+                        session_manager.security_settings
+                    )
+                    eligible = (
+                        await security.validate_request(request, is_post=True) is None
+                    )
                 scope = (
                     preflight(request, body_payload)
-                    if callable(preflight)
+                    if eligible and callable(preflight)
                     else contextlib.nullcontext(None)
                 )
                 async with scope as error:

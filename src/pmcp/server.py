@@ -1012,10 +1012,10 @@ class GatewayServer:
     async def _modern_http_scope(
         self, request: Any, body: Any
     ) -> AsyncIterator[dict[str, Any] | None]:
-        """Apply adapter refusal order before the SDK's HTTP mirror ladder.
+        """Apply adapter refusal order after SDK transport/era admission.
 
-        Only a valid modern gateway.invoke targeting the opted-in peer enters
-        this path. Other routes retain their existing SDK validation.
+        Handle gateway.invoke, resource reads and prompt gets targeting the
+        opted-in entry. Other routes retain their existing SDK validation.
         """
         from mcp.shared.inbound import InboundModernRoute, classify_inbound_request
         from pmcp.client.modern_adapter import validate_incoming_mirrors
@@ -1025,16 +1025,15 @@ class GatewayServer:
             not isinstance(body, dict)
             or body.get("jsonrpc") != "2.0"
             or type(body.get("id")) not in (int, str)
-            or body.get("method") != "tools/call"
             or not isinstance(params, dict)
-            or params.get("name") != "gateway.invoke"
-            or not isinstance(classify_inbound_request(body), InboundModernRoute)
-            or not self._targets_modern_peer(params.get("arguments"))
         ):
             yield None
             return
-        arguments = params["arguments"]
-        parsed = InvokeInput.model_validate(arguments)
+        route = classify_inbound_request(body)
+        if not isinstance(route, InboundModernRoute):
+            yield None
+            return
+        method = body.get("method")
         principal = principal_of(
             SimpleNamespace(request=request),
             loopback_none=self._client_manager.modern_loopback_unauthenticated(),
@@ -1042,26 +1041,100 @@ class GatewayServer:
         error: dict[str, Any] | None = None
         try:
             with bound_http_request(request.scope, principal):
-                try:
-                    self._require_scoped_audit()
-                    await self._gateway_tools.admit_modern_invoke(
-                        parsed, time.monotonic()
-                    )
-                    validate_incoming_mirrors(
-                        request.scope.get("headers", []),
-                        self._client_manager._modern_limits,
-                    )
-                except AdapterRefused as refused:
-                    reason, code = refused.reason, refused.code
-                    # Schema-validated invocation metadata only; never header
-                    # octets or nested downstream arguments in the audit.
+                # Resolve only from this caller's view, never an owner's or
+                # another caller's cache. Qualified resource URIs name their
+                # origin directly and need no catalog fetch for admission.
+                audit_name = "gateway.invoke"
+                audited_arguments: dict[str, Any] | None = None
+                parsed: InvokeInput | None = None
+                target: str | None = None
+                name = params.get("name")
+                allowed = True
+                if (
+                    method == "tools/call"
+                    and name == "gateway.invoke"
+                    and self._targets_modern_peer(params.get("arguments"))
+                ):
+                    arguments = params["arguments"]
+                    parsed = InvokeInput.model_validate(arguments)
+                    target = parsed.tool_id
                     audited_arguments = {
                         key: value
                         for key, value in arguments.items()
                         if key != "arguments" and key in InvokeInput.model_fields
                     }
+                elif method == "prompts/get":
+                    try:
+                        prompt = GetPromptRequestParams.model_validate(params)
+                    except pydantic.ValidationError:
+                        yield None
+                        return
+                    if _is_modern_target(self._client_manager, prompt.name):
+                        audit_name = "prompts/get"
+                        target = name = prompt.name
+                        allowed = self._policy_manager.is_prompt_allowed(target)
+                elif method == "resources/read":
+                    try:
+                        resource = ReadResourceRequestParams.model_validate(params)
+                    except pydantic.ValidationError:
+                        yield None
+                        return
+                    name = resource.uri
+                    claimed = (
+                        self._skills is not None
+                        and self._skills.claim(name) is not None
+                    )
+                    if (
+                        not claimed
+                        and name != GUIDANCE_RESOURCE_URI
+                        and self._resource_targets_modern(name)
+                    ):
+                        resolved = resolve_resource_uri(
+                            name,
+                            self._client_manager.get_all_resources(),
+                            known_server_names=self._client_manager.known_server_names(),
+                        )
+                        audit_name = "resources/read"
+                        target = resolved.resource_id
+                        allowed = self._policy_manager.is_resource_allowed(target)
+                if (
+                    target is None
+                    or not isinstance(name, str)
+                    or not isinstance(method, str)
+                ):
+                    yield None
+                    return
+                try:
+                    self._require_scoped_audit()
+                    if parsed is not None:
+                        await self._gateway_tools.admit_modern_invoke(
+                            parsed,
+                            time.monotonic(),
+                            self._gateway_tools._extract_trace_context(arguments),
+                        )
+                    else:
+                        # Resources/prompts have no tool-schema exclusion to
+                        # fetch. Bound mirrors before the handler's catalog
+                        # refresh so a refusal makes no peer contact.
+                        reason = self._client_manager.modern_route_refusal(
+                            target,
+                            tool_allowed=allowed,
+                            method=method,
+                            before_fetch=True,
+                        )
+                        if reason is not None:
+                            raise AdapterRefused(reason)
+                    validate_incoming_mirrors(
+                        request.scope.get("headers", []),
+                        self._client_manager._modern_limits,
+                        method=method,
+                        name=name,
+                        version=route.protocol_version,
+                    )
+                except AdapterRefused as refused:
+                    reason, code = refused.reason, refused.code
                     if not self._record_modern_failure(
-                        "gateway.invoke",
+                        audit_name,
                         audited_arguments,
                         "AdapterRefused",
                         "denied" if reason == "access_denied" else "failure",
@@ -1080,7 +1153,7 @@ class GatewayServer:
                     }
                 except Exception:
                     audited = self._record_modern_failure(
-                        "gateway.invoke", None, "ModernInternalError", "failure"
+                        audit_name, None, "ModernInternalError", "failure"
                     )
                     error = (
                         {

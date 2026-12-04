@@ -2006,11 +2006,16 @@ boolean or integer leaves are admitted and mirror their arguments into
 `$defs` annotations, invalid suffixes and case-folded collisions are excluded.
 Null or absent values omit the header; wrong types and unsafe integers refuse
 with `header_mismatch`. Unsafe text uses UTF-8/base64 sentinel encoding.
-Gateway tools declare no inbound parameter mirrors. For these modern
-downstream invocations, extraneous `Mcp-Param-*` headers are refused after
-audit, route/policy, schema exclusion and raw-header budget checks, before dispatch. Disabling the peer
-withdraws its entries, cancels its pending
-calls and refuses new ones without replaying anything.
+For SDK-selected modern requests with admissible HTTP headers, preflight
+covers `gateway.invoke`, `resources/read` and `prompts/get` targeting the
+opted-in peer. These incoming routes declare no parameter mirrors, so
+extraneous `Mcp-Param-*` fields are refused after audit, route/policy, tool
+schema exclusion and raw-header budget checks. Routing mirrors match the
+incoming body exactly; malformed or non-canonical base64 is refused and
+audited before SDK dispatch. Resource/prompt mirror refusals make no peer
+contact. Other gateway tools and legacy targets retain their existing handling.
+Disabling the peer withdraws its entries, cancels its pending calls and refuses
+new ones without replaying anything.
 
 #### Tenant Code-Mode Server Registration
 

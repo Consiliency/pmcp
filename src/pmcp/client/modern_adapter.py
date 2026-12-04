@@ -453,30 +453,37 @@ def decode_mirror_value(raw: bytes) -> str:
     try:
         text = raw.decode("ascii")
         if text.startswith(_SENTINEL_OPEN) and text.endswith(_SENTINEL_CLOSE):
-            return base64.b64decode(
-                text[len(_SENTINEL_OPEN) : -len(_SENTINEL_CLOSE)], validate=True
-            ).decode("utf-8")
+            payload = text[len(_SENTINEL_OPEN) : -len(_SENTINEL_CLOSE)]
+            decoded = base64.b64decode(payload, validate=True)
+            if base64.b64encode(decoded).decode("ascii") != payload:
+                raise AdapterRefused("header_mismatch")
+            return decoded.decode("utf-8")
         return text
     except (ValueError, UnicodeError):
         raise AdapterRefused("header_mismatch") from None
 
 
 def validate_incoming_mirrors(
-    headers: list[tuple[bytes, bytes]], limits: AdapterLimits
+    headers: list[tuple[bytes, bytes]],
+    limits: AdapterLimits,
+    *,
+    method: str,
+    name: str,
+    version: str,
 ) -> None:
-    """Raw budgets precede decoding; gateway.invoke declares no param mirrors."""
+    """Raw budgets precede decoding; the admitted routes declare no param mirrors."""
     total = count = 0
     routing: dict[bytes, list[bytes]] = {}
-    for name, value in headers:
-        is_param = name[:10].lower() == b"mcp-param-"
-        folded = name.lower() if len(name) <= 20 else b""
+    for field_name, value in headers:
+        is_param = field_name[:10].lower() == b"mcp-param-"
+        folded = field_name.lower() if len(field_name) <= 20 else b""
         if folded == b"mcp-name" or is_param:
             if (
-                len(name) > limits.header_name_bytes
+                len(field_name) > limits.header_name_bytes
                 or len(value) > limits.header_value_bytes
             ):
                 raise AdapterRefused("budget_exceeded")
-            total += len(name) + len(value)
+            total += len(field_name) + len(value)
             if total > limits.header_total:
                 raise AdapterRefused("budget_exceeded")
             count += is_param
@@ -492,9 +499,9 @@ def validate_incoming_mirrors(
     ):
         raise AdapterRefused("header_mismatch")
     if (
-        routing[b"mcp-method"][0] != b"tools/call"
-        or routing[b"mcp-protocol-version"][0] != MODERN_REVISION.encode("ascii")
-        or decode_mirror_value(routing[b"mcp-name"][0]) != "gateway.invoke"
+        routing[b"mcp-method"][0] != method.encode("ascii")
+        or routing[b"mcp-protocol-version"][0] != version.encode("ascii")
+        or decode_mirror_value(routing[b"mcp-name"][0]) != name
     ):
         raise AdapterRefused("header_mismatch")
 
