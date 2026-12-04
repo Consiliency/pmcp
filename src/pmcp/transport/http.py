@@ -1175,7 +1175,9 @@ def create_http_app(
         else:
 
             async def serve() -> None:
-                preflight = getattr(mcp_server, "_pmcp_modern_http_scope", None)
+                modern_http_preflight = getattr(
+                    mcp_server, "_pmcp_modern_http_scope", None
+                )
                 # Match the SDK manager's header-only era selector exactly.
                 # A body claiming modern metadata cannot hijack a legacy
                 # session or turn a missing-version session error into a fetch.
@@ -1193,7 +1195,7 @@ def create_http_app(
                 )
                 has_json, has_sse = check_accept_headers(request)
                 eligible = (
-                    callable(preflight)
+                    callable(modern_http_preflight)
                     and request.method == "POST"
                     and version is not None
                     and version not in HANDSHAKE_PROTOCOL_VERSIONS
@@ -1208,13 +1210,13 @@ def create_http_app(
                         await security.validate_request(request, is_post=True) is None
                     )
                 scope = (
-                    preflight(request, body_payload)
-                    if eligible and callable(preflight)
+                    modern_http_preflight(request, body_payload)
+                    if eligible and callable(modern_http_preflight)
                     else contextlib.nullcontext(None)
                 )
                 async with scope as error:
                     if error is not None:
-                        response = JSONResponse(
+                        modern_refusal_response = JSONResponse(
                             {
                                 "jsonrpc": "2.0",
                                 "id": body_payload["id"],
@@ -1222,7 +1224,9 @@ def create_http_app(
                             },
                             status_code=400 if error["code"] == -32020 else 200,
                         )
-                        await response(request.scope, request.receive, tracking_send)
+                        await modern_refusal_response(
+                            request.scope, request.receive, tracking_send
+                        )
                     else:
                         await session_manager.handle_request(
                             request.scope, request.receive, tracking_send

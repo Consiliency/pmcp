@@ -2661,6 +2661,11 @@ _REQUEST_TYPES = frozenset(
 #: classification), each reviewed (rev 30). Passing request metadata to one
 #: is not a sink, and its result is not tainted.
 _REQUEST_CLASSIFIERS: dict[str, str] = {
+    "check_accept_headers": "SDK Accept classification: two booleans",
+    "security.validate_request": "SDK transport check: None or a fixed error response; "
+    "the result is used only as an admission decision",
+    "modern_http_preflight": "gateway adapter admission context: yields None or "
+    "a closed, audited error containing fixed code/message/reason only",
     "_method_class": "the method from a fixed set, else 'other'",
     "_accept_class": "how Accept classifies, from a fixed set",
     "_header_names": "known header names, else 'other'",
@@ -2681,6 +2686,10 @@ _REQUEST_CLASSIFIERS: dict[str, str] = {
 #: Callees that receive request metadata and are not sinks, each reviewed:
 #: their result stays tainted (rev 30).
 _REQUEST_PROPAGATORS: dict[str, str] = {
+    "next": "selects the first raw protocol version for the SDK era decision; "
+    "the result remains tainted",
+    "modern_refusal_response": "ASGI send of the closed preflight refusal; "
+    "scope and receive are transport plumbing, not response fields",
     "_bearer_token": "returns the token, used only for validation",
     "_split_host_port": "splits a Host for the comparison above",
     "_origin_host_port": "parses an Origin for the comparison above",
@@ -2981,6 +2990,23 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                 callee = _callee(node)
                 short = callee.split(".")[-1]
                 values = [*node.args, *(k.value for k in node.keywords)]
+                # JSON-RPC must echo its request id. This one preflight
+                # envelope carries only that body field plus fixed protocol
+                # text and the reviewed, value-free refusal. Keep every other
+                # argument (including status/headers) subject to the walk.
+                if (
+                    callee == "JSONResponse"
+                    and len(node.args) == 1
+                    and isinstance(node.args[0], ast.Dict)
+                ):
+                    envelope = node.args[0]
+                    if (
+                        [ast.unparse(key) if key else None for key in envelope.keys]
+                        == ["'jsonrpc'", "'id'", "'error'"]
+                        and ast.unparse(envelope.values[0]) == "'2.0'"
+                        and ast.unparse(envelope.values[1]) == "body_payload['id']"
+                    ):
+                        values = [envelope.values[2], *(k.value for k in node.keywords)]
                 if not any(_tainted(v, names) for v in values):
                     continue
                 if isinstance(node.func, ast.Attribute) and _tainted(
@@ -3077,6 +3103,15 @@ _R = "from starlette.requests import Request\n"
 #: Round-28 claude N1's 22 shapes, and a comprehension (rev 30): each must
 #: be flagged.
 _REQUEST_SINK_SHAPES: dict[str, str] = {
+    "refusal error": _R
+    + "def f(request: Request):\n    body_payload = request.json()\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': body_payload['id'], 'error': request.headers['x']})\n",
+    "refusal headers": _R
+    + "def f(request: Request):\n    body_payload = request.json()\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': body_payload['id'], 'error': None}, headers={'x': request.headers['x']})\n",
+    "refusal arbitrary id": _R
+    + "def f(request: Request):\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': request.headers['x'], 'error': None})\n",
     "f-string": _R
     + "def f(request: Request):\n    logger.debug(f\"{request.headers['a']}\")\n",
     "two hops": _R
@@ -3131,6 +3166,9 @@ _REQUEST_SINK_SHAPES: dict[str, str] = {
 
 #: Shapes that must not be flagged: decisions and reviewed classifiers.
 _REQUEST_SAFE_SHAPES: dict[str, str] = {
+    "refusal request id": _R
+    + "def f(request: Request):\n    body_payload = request.json()\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': body_payload['id'], 'error': None})\n",
     "classifier": _R
     + "def f(request: Request):\n    logger.debug('%s', _accept_class(request.headers.get('accept', '')))\n",
     "presence": _R
