@@ -7069,6 +7069,7 @@ class ClientManager:
         timeout_ms: int,
         *,
         label: str = "",
+        input_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not self._modern_binding_qualified() or isinstance(
             current_principal(), Unauthenticated
@@ -7079,7 +7080,11 @@ class ClientManager:
         faulted = False
         try:
             return await adapter.call(
-                method, params, timeout_s=timeout_ms / 1000, label=label
+                method,
+                params,
+                timeout_s=timeout_ms / 1000,
+                label=label,
+                input_schema=input_schema,
             )
         except (AdapterRefused, ModernPeerError):
             raise
@@ -7136,6 +7141,7 @@ class ClientManager:
                 {"name": tool_info.tool_name, "arguments": args},
                 timeout_ms,
                 label=tool_id,
+                input_schema=tool_info.input_schema,
             )
             return TaskReply(result, None)
 

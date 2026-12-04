@@ -92,7 +92,7 @@ ADAPTER_REASONS: frozenset[str] = frozenset(
     }
 )
 
-#: JSON-RPC code of an adapter refusal on the upstream wire.
+#: JSON-RPC code of an adapter refusal (header_mismatch uses -32020).
 ADAPTER_ERROR_CODE = -31004
 #: The fixed message of a valid downstream JSON-RPC error relayed upstream
 #: under its own code (the peer's message is never kept).
@@ -138,7 +138,7 @@ class AdapterRefused(Exception):
         if reason not in ADAPTER_REASONS:  # pragma: no cover - programming error
             reason = "unavailable"
         self.reason = reason
-        self.code = ADAPTER_ERROR_CODE
+        self.code = -32020 if reason == "header_mismatch" else ADAPTER_ERROR_CODE
         super().__init__(f"{ADAPTER_MESSAGE} ({reason})")
 
 
@@ -413,7 +413,11 @@ def encode_header_value(value: str) -> str:
     )
     if plain:
         return value
-    encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeError:
+        raise AdapterRefused("header_mismatch") from None
+    encoded = base64.b64encode(raw).decode("ascii")
     return f"{_SENTINEL_OPEN}{encoded}{_SENTINEL_CLOSE}"
 
 
@@ -539,6 +543,7 @@ _SCHEMA_ONE = frozenset(
         "additionalItems",
         "additionalProperties",
         "contains",
+        "contentSchema",
         "else",
         "if",
         "items",
@@ -563,13 +568,194 @@ _SCHEMA_MAP = frozenset(
     }
 )
 _FORBIDDEN = frozenset(
-    {"$id", "$dynamicRef", "$recursiveRef", "$dynamicAnchor", "$recursiveAnchor"}
+    {
+        "$id",
+        "$anchor",
+        "$dynamicRef",
+        "$recursiveRef",
+        "$dynamicAnchor",
+        "$recursiveAnchor",
+        "id",
+        "extends",
+    }
 )
+
+_HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", re.ASCII)
+_SAFE_INTEGER = 9007199254740991
+
+
+def _header_annotations(
+    schema: dict[str, Any],
+    limits: AdapterLimits = DEFAULT_LIMITS,
+) -> list[tuple[tuple[str, ...], str, str]]:
+    """Inspect every schema position, including unvisited branches, for mirrors.
+
+    Only properties-only paths to primitive leaves are extractable. An
+    annotation reached by a reference is refused even if the referenced leaf
+    also has a properties-only spelling. Unknown keywords and instance data
+    stay inert unless explicitly referenced as a schema.
+    """
+    fields: list[tuple[tuple[str, ...], str, str]] = []
+    references: dict[str, list[str]] = {}
+    suffixes: set[str] = set()
+    visited: set[tuple[str, bool]] = set()
+    stack: list[tuple[Any, str, tuple[str, ...] | None]] = [(schema, "", ())]
+    while stack:
+        node, location, path = stack.pop()
+        position = (location, path is None)
+        if position in visited:
+            continue
+        visited.add(position)
+        if isinstance(node, bool):
+            continue
+        if not isinstance(node, dict) or _FORBIDDEN.intersection(node):
+            raise AdapterRefused("schema_unsupported")
+        # A subschema cannot select a different dialect and thereby change
+        # the meaning of references or the set of schema-bearing keywords.
+        if location and "$schema" in node:
+            raise AdapterRefused("schema_unsupported")
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str) or not ref.startswith("#"):
+                raise AdapterRefused("schema_unsupported")
+            target = ref[1:]
+            if not _pointer_target(schema, target):
+                raise AdapterRefused("schema_unsupported")
+            references[location] = [target]
+            if len(references) > limits.ref_edges:
+                raise AdapterRefused("budget_exceeded")
+            resolved: Any = schema
+            if target:
+                for token in target[1:].split("/"):
+                    token = token.replace("~1", "/").replace("~0", "~")
+                    resolved = (
+                        resolved[int(token)]
+                        if isinstance(resolved, list)
+                        else resolved[token]
+                    )
+            # Follow as a graph, never expanding a schema in place. A ref
+            # into data (e.g. /default) must also be inspected. A location
+            # is visited at most twice: on its properties path and without it.
+            stack.append((resolved, target, None))
+            path = None
+        if "x-mcp-header" in node:
+            suffix = node["x-mcp-header"]
+            kind = node.get("type")
+            if (
+                not path
+                or not isinstance(suffix, str)
+                or _HEADER_TOKEN.fullmatch(suffix) is None
+                or suffix.lower() in suffixes
+                or kind not in ("string", "boolean", "integer")
+                or any(key in node for key in _SCHEMA_ONE | _SCHEMA_LIST | _SCHEMA_MAP)
+            ):
+                raise AdapterRefused("schema_unsupported")
+            suffixes.add(suffix.lower())
+            fields.append((path, suffix, kind))
+        for key, value in node.items():
+            here = f"{location}/{_escape(key)}"
+            if key in _SCHEMA_LIST and isinstance(value, list):
+                stack.extend(
+                    (item, f"{here}/{i}", None) for i, item in enumerate(value)
+                )
+            elif key in _SCHEMA_ONE:
+                stack.append((value, here, None))
+            elif key in _SCHEMA_LIST:
+                raise AdapterRefused("schema_unsupported")
+            elif key in _SCHEMA_MAP:
+                if not isinstance(value, dict):
+                    raise AdapterRefused("schema_unsupported")
+                for name, item in value.items():
+                    if key == "dependencies" and isinstance(item, list):
+                        continue
+                    child = (
+                        path + (name,)
+                        if key == "properties" and path is not None
+                        else None
+                    )
+                    stack.append((item, f"{here}/{_escape(name)}", child))
+    if _has_ref_cycle(references):
+        raise AdapterRefused("schema_unsupported")
+    return fields
+
+
+def argument_mirrors(
+    schema: dict[str, Any], arguments: Any, limits: AdapterLimits = DEFAULT_LIMITS
+) -> dict[str, str]:
+    """Build only admitted mirrors, from this invocation's actual arguments."""
+    raw: dict[str, str] = {}
+    mismatch = False
+    for path, suffix, kind in _header_annotations(schema, limits):
+        value = arguments
+        for key in path:
+            if value is None:
+                break
+            if not isinstance(value, dict):
+                mismatch = True
+                # No leaf exists here: the parent is not a mirror value.
+                value = None
+                break
+            value = value.get(key)
+        if value is None:
+            continue
+        expected = {"string": str, "boolean": bool, "integer": int}[kind]
+        valid = type(value) is expected and (
+            kind != "integer"
+            or (isinstance(value, int) and -_SAFE_INTEGER <= value <= _SAFE_INTEGER)
+        )
+        mismatch |= not valid
+        # Wrong types still occupy a field for count/name budget admission.
+        raw[f"Mcp-Param-{suffix}"] = (
+            ("true" if value else "false")
+            if kind == "boolean" and valid
+            else str(value)
+            if valid
+            else value
+            if isinstance(value, str)
+            else ""
+        )
+    check_raw_headers(raw, limits)
+    if mismatch:
+        raise AdapterRefused("header_mismatch")
+    return {name: encode_header_value(value) for name, value in raw.items()}
+
+
+def check_raw_headers(mirrors: dict[str, str], limits: AdapterLimits) -> None:
+    """Bound raw mirror work before sentinel encoding or semantic refusal."""
+    mismatch = False
+    total = 0
+    for name, value in mirrors.items():
+        # UTF-8 cannot be shorter than the number of code points. Bound
+        # allocation before encoding even a very large supplied string.
+        if (
+            len(name) > limits.header_name_bytes
+            or len(value) > limits.header_value_bytes
+        ):
+            raise AdapterRefused("budget_exceeded")
+        try:
+            size = len(value.encode("utf-8"))
+        except UnicodeError:
+            mismatch = True
+            size = len(value)
+        name_size = len(name.encode("ascii"))
+        if size > limits.header_value_bytes:
+            raise AdapterRefused("budget_exceeded")
+        total += name_size + size
+    if (
+        total > limits.header_total
+        or sum(name.lower().startswith("mcp-param-") for name in mirrors)
+        > limits.header_fields
+    ):
+        raise AdapterRefused("budget_exceeded")
+    if mismatch:
+        raise AdapterRefused("header_mismatch")
 
 
 def _pointer_target(document: Any, pointer: str) -> bool:
     """Does the same-document RFC 6901 pointer ``pointer`` (after ``#``)
     resolve? Array indices are ASCII decimal without a leading zero."""
+    if "%" in pointer:
+        return False
     if pointer == "":
         return True
     if not pointer.startswith("/"):
@@ -598,50 +784,15 @@ def _escape(token: str) -> str:
 
 
 def _schema_refusal(schema: dict[str, Any], limits: AdapterLimits) -> str | None:
-    """Walk ``schema`` by its keywords: subschemas only, never data.
+    """Use the same graph for reference safety and annotation extraction.
 
-    Values of ``enum``, ``const``, ``default``, ``examples`` and unknown
-    annotations are data and are not walked; names under ``properties``
-    and the other map keywords are data too. In every schema position:
-    no resource rebasing or dynamic/recursive references, same-document
-    pointer references only, at most ``ref_edges`` of them, acyclic, and no
-    ``x-mcp-header`` (mirrors are not admitted in this slice)."""
-    edges: dict[str, list[str]] = {}
-    edge_count = 0
-    stack: list[tuple[Any, str]] = [(schema, "")]
-    while stack:
-        node, path = stack.pop()
-        if isinstance(node, bool):
-            continue
-        if not isinstance(node, dict):
-            return "schema_unsupported"
-        for key, value in node.items():
-            if key in _FORBIDDEN or key == "x-mcp-header":
-                return "schema_unsupported"
-            here = f"{path}/{_escape(key)}"
-            if key == "$ref":
-                if not isinstance(value, str) or not value.startswith("#"):
-                    return "schema_unsupported"
-                target = value[1:]
-                if not _pointer_target(schema, target):
-                    return "schema_unsupported"
-                edge_count += 1
-                if edge_count > limits.ref_edges:
-                    return "budget_exceeded"
-                edges.setdefault(path, []).append(target)
-            elif key in _SCHEMA_LIST and isinstance(value, list):
-                stack.extend(
-                    (item, f"{here}/{index}") for index, item in enumerate(value)
-                )
-            elif key in _SCHEMA_ONE:
-                stack.append((value, here))
-            elif key in _SCHEMA_MAP and isinstance(value, dict):
-                for name, item in value.items():
-                    if key == "dependencies" and isinstance(item, list):
-                        continue  # property dependencies: names, not schemas
-                    stack.append((item, f"{here}/{_escape(name)}"))
-    if _has_ref_cycle(edges):
-        return "schema_unsupported"
+    Data stays inert until referenced; every reached schema gets identical
+    forbidden-keyword, reference, cycle and annotation checks.
+    """
+    try:
+        _header_annotations(schema, limits)
+    except AdapterRefused as refused:
+        return refused.reason
     return None
 
 
@@ -842,9 +993,15 @@ class ModernAdapter:
             _META_CLIENT_CAPS: {},
         }
 
-    def _headers(self, method: str, name: str | None) -> dict[str, str]:
-        mirrors: dict[str, str] = {}
+    def _headers(
+        self,
+        method: str,
+        name: str | None,
+        argument_headers: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        mirrors = dict(argument_headers or {})
         if name is not None:
+            check_raw_headers({"Mcp-Name": name}, self.limits)
             mirrors["Mcp-Name"] = encode_header_value(name)
         check_generated_headers(mirrors, self.limits)
         headers = {
@@ -883,7 +1040,12 @@ class ModernAdapter:
             raise _NotLoopback()
 
     async def _exchange(
-        self, method: str, params: dict[str, Any], name: str | None, request_id: int
+        self,
+        method: str,
+        params: dict[str, Any],
+        name: str | None,
+        request_id: int,
+        argument_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """One POST: its own client, response context and cleanup, all in
         this task. Returns the admitted ``result``."""
@@ -894,7 +1056,7 @@ class ModernAdapter:
             "params": {**params, "_meta": self._meta()},
         }
         content = json.dumps(body, separators=(",", ":")).encode("utf-8")
-        headers = self._headers(method, name)
+        headers = self._headers(method, name, argument_headers)
         dispatched = False
         # Refusals for transport failures are raised after the ``except``
         # block, so no transport exception (and none of its text) rides
@@ -1002,6 +1164,7 @@ class ModernAdapter:
         name: str | None,
         timeout_s: float,
         label: str = "",
+        argument_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Admit, dispatch once and classify one request."""
         owner: Any = current_principal()
@@ -1037,7 +1200,9 @@ class ModernAdapter:
         timed_out = False
         try:
             with anyio.fail_after(timeout_s):
-                result = await self._exchange(method, params, name, request_id)
+                result = await self._exchange(
+                    method, params, name, request_id, argument_headers
+                )
         except TimeoutError:
             timed_out = True
         finally:
@@ -1191,6 +1356,7 @@ class ModernAdapter:
         *,
         timeout_s: float,
         label: str = "",
+        input_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """One ordinary operation on an allowed route."""
         if self._disabled:
@@ -1200,8 +1366,18 @@ class ModernAdapter:
         name = params.get(_OPERATIONS[method][1])
         if not isinstance(name, str):
             raise AdapterRefused("malformed_peer")
+        mirrors = (
+            argument_mirrors(input_schema, params.get("arguments"), self.limits)
+            if method == "tools/call" and input_schema is not None
+            else None
+        )
         return await self._request(
-            method, params, name=name, timeout_s=timeout_s, label=label
+            method,
+            params,
+            name=name,
+            timeout_s=timeout_s,
+            label=label,
+            argument_headers=mirrors,
         )
 
 

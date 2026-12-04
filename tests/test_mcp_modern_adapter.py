@@ -1199,7 +1199,8 @@ SCHEMAS: dict[str, tuple[dict[str, Any], str | None]] = {
     "ref_annotation": (
         {
             "type": "object",
-            "properties": {"a": {"type": "string", "x-mcp-header": "A"}},
+            "$defs": {"leaf": {"type": "string", "x-mcp-header": "A"}},
+            "properties": {"a": {"$ref": "#/$defs/leaf"}},
         },
         "schema_unsupported",
     ),
@@ -1250,6 +1251,281 @@ SCHEMAS: dict[str, tuple[dict[str, Any], str | None]] = {
 }
 
 
+_ANNOTATED_LEAF = {"type": "string", "x-mcp-header": "Value"}
+_ANNOTATED_SCHEMA = {"type": "object", "properties": {"value": _ANNOTATED_LEAF}}
+SCHEMAS.update(
+    {
+        "ref_data_annotation": (
+            {
+                "type": "object",
+                "default": {"type": "string", "x-mcp-header": "Hidden"},
+                "properties": {"a": {"$ref": "#/default"}},
+            },
+            "schema_unsupported",
+        ),
+        "ref_property_annotation": (
+            {
+                "type": "object",
+                "properties": {"a": _ANNOTATED_LEAF, "b": {"$ref": "#/properties/a"}},
+            },
+            "schema_unsupported",
+        ),
+        "properties": (
+            {
+                "type": "object",
+                "properties": {
+                    "a": {"type": "object", "properties": {"b": _ANNOTATED_LEAF}}
+                },
+            },
+            None,
+        ),
+        "array": (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "array", "items": _ANNOTATED_LEAF}},
+            },
+            "schema_unsupported",
+        ),
+        "composition": (
+            {"type": "object", "allOf": [_ANNOTATED_SCHEMA]},
+            "schema_unsupported",
+        ),
+        "conditional": (
+            {"type": "object", "if": {"required": ["a"]}, "then": _ANNOTATED_SCHEMA},
+            "schema_unsupported",
+        ),
+        "unvisited": (
+            {"type": "object", "$defs": {"unused": _ANNOTATED_LEAF}},
+            "schema_unsupported",
+        ),
+        "invalid_leaf": (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "number", "x-mcp-header": "A"}},
+            },
+            "schema_unsupported",
+        ),
+        "empty_suffix": (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string", "x-mcp-header": ""}},
+            },
+            "schema_unsupported",
+        ),
+        "invalid_token": (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string", "x-mcp-header": "a:b"}},
+            },
+            "schema_unsupported",
+        ),
+        "control_suffix": (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string", "x-mcp-header": "a\r"}},
+            },
+            "schema_unsupported",
+        ),
+        "folded_collision": (
+            {
+                "type": "object",
+                "properties": {
+                    "a": _ANNOTATED_LEAF,
+                    "b": {"type": "string", "x-mcp-header": "vAlUe"},
+                },
+            },
+            "schema_unsupported",
+        ),
+    }
+)
+
+
+# Re-prove every subschema position from the bundled 2020-12 vocabularies.
+_REVIEW_ONE = (
+    "items",
+    "contains",
+    "additionalProperties",
+    "propertyNames",
+    "if",
+    "then",
+    "else",
+    "not",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contentSchema",
+)
+_REVIEW_LIST = ("prefixItems", "allOf", "anyOf", "oneOf")
+_REVIEW_MAP = ("properties", "patternProperties", "dependentSchemas", "$defs")
+for _keyword in _REVIEW_ONE + _REVIEW_LIST + _REVIEW_MAP:
+    _leaf = {"$id": "https://example.invalid/schema"}
+    _value = (
+        [_leaf]
+        if _keyword in _REVIEW_LIST
+        else {"a": _leaf}
+        if _keyword in _REVIEW_MAP
+        else _leaf
+    )
+    SCHEMAS[f"review_keyword_{_keyword}"] = ({_keyword: _value}, "schema_unsupported")
+for _keyword in ("x-mcp-header", "$id", "$ref"):
+    _value = "value" if _keyword == "x-mcp-header" else "https://example.invalid/schema"
+    SCHEMAS[f"review_content_{_keyword}"] = (
+        {"contentSchema": {"type": "string", _keyword: _value}},
+        "schema_unsupported",
+    )
+for _data in ("default", "examples", "unknown"):
+    for _forbidden in (
+        "$id",
+        "$anchor",
+        "$dynamicRef",
+        "$dynamicAnchor",
+        "$recursiveRef",
+        "$recursiveAnchor",
+        "$ref",
+    ):
+        SCHEMAS[f"review_ref_data_{_data}_{_forbidden}"] = (
+            {
+                "$ref": f"#/{_data}/0" if _data == "examples" else f"#/{_data}",
+                _data: [{_forbidden: "https://example.invalid/schema"}]
+                if _data == "examples"
+                else {_forbidden: "https://example.invalid/schema"},
+            },
+            "schema_unsupported",
+        )
+SCHEMAS.update(
+    {
+        "review_percent_decoy": (
+            {
+                "$ref": "#/%64efault/leaf",
+                "%64efault": {"leaf": {}},
+                "default": {"leaf": {"type": "string", "x-mcp-header": "value"}},
+            },
+            "schema_unsupported",
+        ),
+        "review_percent_cycle": (
+            {
+                "$ref": "#/%70roperties/a",
+                "%70roperties": {"a": {}},
+                "properties": {"a": {"$ref": "#/%70roperties/a"}},
+            },
+            "schema_unsupported",
+        ),
+        "review_ref_beside": (
+            {
+                "properties": {
+                    "a": {
+                        "$ref": "#/$defs/leaf",
+                        "type": "string",
+                        "x-mcp-header": "value",
+                    }
+                },
+                "$defs": {"leaf": {"type": "string"}},
+            },
+            "schema_unsupported",
+        ),
+        "review_ref_under": (
+            {
+                "$ref": "#/$defs/o",
+                "$defs": {"o": {}},
+                "properties": {"a": {"type": "string", "x-mcp-header": "value"}},
+            },
+            "schema_unsupported",
+        ),
+    }
+)
+for _keyword in ("anyOf", "allOf", "not"):
+    SCHEMAS[f"review_leaf_{_keyword}"] = (
+        {
+            "properties": {
+                "a": {
+                    "type": "string",
+                    "x-mcp-header": "value",
+                    _keyword: {} if _keyword == "not" else [{}],
+                }
+            }
+        },
+        "schema_unsupported",
+    )
+
+
+for _dialect in (
+    "http://json-schema.org/draft-04/schema#",
+    "http://json-schema.org/draft-03/schema#",
+    "https://json-schema.org/draft/2020-12/schema",
+):
+    for _position in ("properties", "reference"):
+        _node = {"$schema": _dialect, "type": "string"}
+        SCHEMAS[f"r2_dialect_{_position}_{_dialect}"] = (
+            {"properties": {"a": _node}}
+            if _position == "properties"
+            else {"$ref": "#/default", "default": _node},
+            "schema_unsupported",
+        )
+for _keyword in ("id", "extends"):
+    for _position in ("root", "reference"):
+        _node = {
+            _keyword: "https://example.invalid/schema"
+            if _keyword == "id"
+            else {"$ref": "https://example.invalid/schema"}
+        }
+        SCHEMAS[f"r2_legacy_{_keyword}_{_position}"] = (
+            _node if _position == "root" else {"$ref": "#/default", "default": _node},
+            "schema_unsupported",
+        )
+for _keyword in (
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "prefixItems",
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "$defs",
+    "definitions",
+    "dependencies",
+):
+    SCHEMAS[f"r2_invalid_container_{_keyword}"] = (
+        {
+            "$ref": "#/x",
+            "x": {
+                _keyword: []
+                if _keyword
+                in (
+                    "properties",
+                    "patternProperties",
+                    "dependentSchemas",
+                    "$defs",
+                    "definitions",
+                    "dependencies",
+                )
+                else "bad"
+            },
+        },
+        "schema_unsupported",
+    )
+SCHEMAS["r2_dialect_rebase"] = (
+    {
+        "default": {"ok": {"type": "string"}},
+        "properties": {
+            "a": {
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {
+                    "b": {
+                        "id": "https://example.invalid/sub",
+                        "allOf": [{"$ref": "#/default/ok"}],
+                        "default": {"ok": {"$ref": "https://example.invalid/remote"}},
+                    }
+                },
+            }
+        },
+    },
+    "schema_unsupported",
+)
+SCHEMAS["r2_reference_items_schema"] = (
+    {"$ref": "#/x", "x": {"items": {"type": "string"}}},
+    None,
+)
+
+
 @pytest.mark.parametrize(
     "case",
     list(SCHEMAS)
@@ -1280,18 +1556,32 @@ async def test_schema(
             peer.tools = [
                 {"name": "probe", "inputSchema": schema},
                 ECHO,  # the valid sibling, always admitted
+                {"name": "annotated", "inputSchema": _ANNOTATED_SCHEMA},
             ]
             gw = Gateway(tmp_path, monkeypatch)
             await enabled(gw, peer)
             assert gw.manager.get_tool("peer::echo") is not None
             if reason is None:
                 assert gw.manager.get_tool("peer::probe") is not None
-                assert (await gw.invoke("probe", a="x")).ok
+                assert (
+                    await gw.invoke(
+                        "probe", a={"b": "x"} if case == "properties" else "x"
+                    )
+                ).ok
+                if case == "properties":
+                    assert peer.calls("tools/call")[-1].header("mcp-param-value") == [
+                        "x"
+                    ]
             else:
                 assert gw.manager.get_tool("peer::probe") is None
                 assert refusal(await gw.invoke("probe", a="x")) == reason
+                wire_refused(
+                    (await upstream(gw, [invoke_call("probe", a="x")]))[0], reason
+                )
                 assert peer.calls("tools/call") == []
             assert (await gw.invoke("echo")).ok
+            assert (await gw.invoke("annotated", value="valid")).ok
+            assert peer.calls("tools/call")[-1].header("mcp-param-value") == ["valid"]
         return
     if case.startswith("offline_"):
         # Admission resolves nothing: DNS, HTTP and file access are trapped.
@@ -1618,6 +1908,9 @@ LIMITS = [
     "catalog_pages",
     "catalog_bytes",
     "outgoing_value_bytes",
+    "outgoing_fields",
+    "outgoing_name_bytes",
+    "outgoing_total",
 ]
 
 
@@ -1625,6 +1918,12 @@ LIMITS = [
 async def test_limits(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if case.startswith("outgoing_"):
+        mirror_path = tmp_path / "mirrors"
+        mirror_path.mkdir()
+        await _outgoing_mirror_limits(case, mirror_path, monkeypatch, production=False)
+        if case != "outgoing_value_bytes":
+            return
     if case == "sse_split_crlf":
         # CRLF framing one byte per chunk: every CR arrives alone at the end
         # of the buffer and must be looked at again with the next byte, or
@@ -5523,3 +5822,352 @@ async def test_resource_prompt_refusal_audit(
             audit.complete()
             if wire is not None:
                 wire.close()
+
+
+_MIRROR_VALUES = {
+    "string": ("string", "hello", "hello"),
+    "bool": ("boolean", True, "true"),
+    "int_min": ("integer", -9007199254740991, "-9007199254740991"),
+    "int_max": ("integer", 9007199254740991, "9007199254740991"),
+    "int_under": ("integer", -9007199254740992, None),
+    "int_over": ("integer", 9007199254740992, None),
+    "bool_as_int": ("integer", True, None),
+    "int_as_bool": ("boolean", 1, None),
+    "float_as_int": ("integer", 1.0, None),
+    "wrong_type": ("string", {"secret": SENTINEL}, None),
+    "null": ("string", None, ""),
+    "absent": ("string", None, ""),
+    "unicode": ("string", "caf\u00e9", "=?base64?Y2Fmw6k=?="),
+    "controls": ("string", "a\x00\x7fb", "=?base64?YQB/Yg==?="),
+    "crlf": ("string", "a\r\nb", "=?base64?YQ0KYg==?="),
+    "edge_space": ("string", " x ", "=?base64?IHgg?="),
+    "literal_sentinel": (
+        "string",
+        "=?base64?eA==?=",
+        "=?base64?PT9iYXNlNjQ/ZUE9PT89?=",
+    ),
+    "marker_case": ("string", "=?BASE64?eA==?=", "=?BASE64?eA==?="),
+}
+_OUTBOUND_MIRRORS = list(_MIRROR_VALUES) + [
+    "method",
+    "version",
+    "resolved_tool",
+    "resolved_prompt",
+    "resolved_resource",
+    "alias",
+    "header_case",
+    "no_bearer",
+    "no_arbitrary_headers",
+    "log_scrub",
+]
+
+
+@pytest.mark.parametrize("case", _OUTBOUND_MIRRORS, ids=_OUTBOUND_MIRRORS)
+async def test_mirrors(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Outbound mirrors through the real HTTP gateway and recording peer."""
+    from tests.test_mcp_skills_upstream import _message, _modern
+    from pmcp.resource_routing import qualify_resource_uri
+
+    kind, value, expected = _MIRROR_VALUES.get(case, ("string", SENTINEL, SENTINEL))
+    if case == "log_scrub":
+        import base64
+
+        value = "\n" + SENTINEL
+        expected = "=?base64?" + base64.b64encode(value.encode()).decode() + "?="
+    with _PeerThread() as peer:
+        schema = {
+            "type": "object",
+            "properties": {"value": {"type": kind, "x-mcp-header": "VaLuE"}},
+        }
+        if case == "absent":
+            schema["properties"]["value"]["default"] = "unused-default"
+        peer.tools = [{"name": "mirror", "inputSchema": schema}, ECHO]
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer, ("tools/call", "resources/read", "prompts/get"))
+        wire = _HttpGateway(gw, "shared-secret")
+        try:
+
+            def send(arguments: dict[str, Any]) -> Any:
+                headers, body = _modern(
+                    "tools/call",
+                    name="gateway.invoke",
+                    arguments={"tool_id": "peer::mirror", "arguments": arguments},
+                )
+                headers["Authorization"] = "Bearer shared-secret-value"
+                headers["X-Caller-Only"] = SENTINEL
+                return wire.client.post("/mcp", headers=headers, json=body)
+
+            # Each case first proves an annotated dispatch on its own schema.
+            good = {"string": "valid", "boolean": False, "integer": 1}[kind]
+            response = send({"value": good})
+            assert response.status_code == 200, response.text
+            wire_ok(_message(response))
+            assert peer.calls("tools/call")[-1].header("mcp-param-value") == [
+                {"string": "valid", "boolean": "false", "integer": "1"}[kind]
+            ]
+            before = len(peer.calls("tools/call"))
+            caplog.set_level(logging.DEBUG)
+            response = send(
+                {"other": "value"} if case == "absent" else {"value": value}
+            )
+            if expected is None:
+                assert response.status_code == 400, response.text
+                assert response.headers["content-type"].startswith("application/json")
+                message = response.json()
+                assert message == {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {
+                        "code": -32020,
+                        "message": ADAPTER_MESSAGE,
+                        "data": {"reason": "header_mismatch"},
+                    },
+                }
+                assert len(peer.calls("tools/call")) == before
+            else:
+                assert response.status_code == 200, response.text
+                wire_ok(_message(response))
+                sent = peer.calls("tools/call")[-1]
+                assert sent.header("mcp-param-value") == (
+                    [] if case in ("null", "absent") else [expected]
+                )
+                assert sent.header("mcp-name") == ["mirror"]
+                assert sent.header("mcp-method") == ["tools/call"]
+                assert sent.header("mcp-protocol-version") == [REVISION]
+                assert sent.header("authorization") == []
+                assert sent.header("x-caller-only") == []
+                assert sent.body["params"]["name"] == "mirror"
+                assert len(peer.calls("tools/call")) == before + 1
+            if case == "string":
+                wire_ok(_message(send({"value": ""})))
+                assert peer.calls("tools/call")[-1].header("mcp-param-value") == [
+                    "=?base64??="
+                ]
+            if case == "log_scrub":
+                assert expected not in caplog.text
+            if case in ("resolved_prompt", "resolved_resource"):
+                method, params, name = (
+                    ("prompts/get", {"name": "peer::greet"}, "greet")
+                    if case == "resolved_prompt"
+                    else (
+                        "resources/read",
+                        {"uri": qualify_resource_uri("peer", "mem://doc")},
+                        "mem://doc",
+                    )
+                )
+                assert "result" in wire.post(method, "shared-secret-value", **params)
+                assert peer.calls(method)[-1].header("mcp-name") == [name]
+                assert peer.calls(method)[-1].header("mcp-method") == [method]
+            no_sentinel(caplog.text)
+        finally:
+            wire.close()
+
+
+async def _outgoing_mirror_limits(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, production: bool
+) -> None:
+    from tests.test_mcp_skills_upstream import _message, _modern
+
+    limits = (
+        AdapterLimits()
+        if production
+        else dataclasses.replace(
+            AdapterLimits(),
+            header_fields=2,
+            header_name_bytes=20,
+            header_value_bytes=64,
+            header_total=128,
+        )
+    )
+    suffixes = ["P0"]
+    good = {"p0": "x"}
+    bad = {"p0": "x"}
+    bad_tool = "mirror"
+    if case == "outgoing_fields":
+        suffixes = [f"P{i}" for i in range(limits.header_fields + 1)]
+        good = {f"p{i}": "x" for i in range(limits.header_fields)}
+        bad = {**good, f"p{limits.header_fields}": "x"}
+        # Isolate the count ceiling from the aggregate-byte ceiling.
+        limits = dataclasses.replace(limits, header_total=8192)
+    elif case == "outgoing_name_bytes":
+        suffixes = ["N" * (limits.header_name_bytes - len("Mcp-Param-"))]
+        bad_tool = "mirror_bad"
+    elif case == "outgoing_value_bytes":
+        good = {"p0": "x" * limits.header_value_bytes}
+        bad = {"p0": "x" * (limits.header_value_bytes + 1)}
+    else:
+        fixed = len("Mcp-Name") + len("mirror")
+        field_bytes = len("Mcp-Param-P0")
+        count = 1
+        while (
+            limits.header_total - fixed - count * field_bytes
+            > count * limits.header_value_bytes
+        ):
+            count += 1
+        suffixes = [f"P{i}" for i in range(count)]
+        remaining = limits.header_total - fixed - count * field_bytes
+        good = {}
+        for i in range(count):
+            size = min(remaining, limits.header_value_bytes)
+            good[f"p{i}"] = "x" * size
+            remaining -= size
+        assert remaining == 0
+        bad = {**good, f"p{count - 1}": good[f"p{count - 1}"] + "x"}
+
+    def tool(name: str, names: list[str]) -> dict[str, Any]:
+        return {
+            "name": name,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    f"p{i}": {"type": "string", "x-mcp-header": suffix}
+                    for i, suffix in enumerate(names)
+                },
+            },
+        }
+
+    with _PeerThread() as peer:
+        peer.tools = [tool("mirror", suffixes)]
+        if bad_tool != "mirror":
+            peer.tools.append(tool(bad_tool, [suffixes[0] + "N"]))
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.manager._modern_limits = limits
+        await enabled(gw, peer)
+        wire = _HttpGateway(gw, "shared-secret")
+        try:
+
+            def send(name: str, arguments: dict[str, Any]) -> Any:
+                headers, body = _modern(
+                    "tools/call",
+                    name="gateway.invoke",
+                    arguments={"tool_id": "peer::" + name, "arguments": arguments},
+                )
+                headers["Authorization"] = "Bearer shared-secret-value"
+                return _message(wire.client.post("/mcp", headers=headers, json=body))
+
+            wire_ok(send("mirror", good))
+            headers = [
+                (key, value)
+                for key, value in peer.calls("tools/call")[-1].headers
+                if key == "mcp-name" or key.startswith("mcp-param-")
+            ]
+            measured = {
+                "outgoing_fields": sum(
+                    key.startswith("mcp-param-") for key, _ in headers
+                ),
+                "outgoing_name_bytes": max(len(key) for key, _ in headers),
+                "outgoing_value_bytes": max(len(value) for _, value in headers),
+                "outgoing_total": sum(len(key) + len(value) for key, value in headers),
+            }
+            expected = {
+                "outgoing_fields": limits.header_fields,
+                "outgoing_name_bytes": limits.header_name_bytes,
+                "outgoing_value_bytes": limits.header_value_bytes,
+                "outgoing_total": limits.header_total,
+            }
+            assert measured[case] == expected[case]
+            wire_refused(send(bad_tool, bad), "budget_exceeded")
+            assert len(peer.calls("tools/call")) == 1
+            if case == "outgoing_value_bytes":
+                # A UTF-8 value that fits in raw bytes but exceeds the encoded cap.
+                value = "é" * (limits.header_value_bytes * 3 // 8 + 1)
+                assert len(value.encode()) < limits.header_value_bytes
+                wire_refused(send("mirror", {"p0": value}), "budget_exceeded")
+                assert len(peer.calls("tools/call")) == 1
+        finally:
+            wire.close()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "case",
+    [
+        "outgoing_fields",
+        "outgoing_name_bytes",
+        "outgoing_value_bytes",
+        "outgoing_total",
+    ],
+)
+async def test_production_limits(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Designated-host M1d repeats; never run on the shared development host."""
+    await _outgoing_mirror_limits(case, tmp_path, monkeypatch, production=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "raw_before_type",
+        "count_before_type",
+        "nested_nonobject",
+        "r2_nested_nonobject_long",
+        "surrogate_tool",
+        "surrogate_prompt",
+        "surrogate_resource",
+    ],
+)
+async def test_review_mirror_order(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with Peer() as peer:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "bad": {"type": "integer", "x-mcp-header": "Bad"},
+                "large": {"type": "string", "x-mcp-header": "Large"},
+            },
+        }
+        if case in ("nested_nonobject", "r2_nested_nonobject_long"):
+            schema = {
+                "properties": {
+                    "a": {"properties": {"b": {"type": "string", "x-mcp-header": "B"}}}
+                }
+            }
+        peer.tools = [{"name": "mirror", "inputSchema": schema}, ECHO]
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.manager._modern_limits = dataclasses.replace(
+            AdapterLimits(),
+            header_fields=1 if case == "count_before_type" else 2,
+            header_value_bytes=64,
+        )
+        await enabled(gw, peer, ("tools/call", "prompts/get", "resources/read"))
+        assert (await gw.invoke("mirror")).ok
+        before = len(peer.requests)
+        if case.startswith("surrogate_"):
+            method, key = {
+                "surrogate_tool": ("tools/call", "name"),
+                "surrogate_prompt": ("prompts/get", "name"),
+                "surrogate_resource": ("resources/read", "uri"),
+            }[case]
+            # The production adapter call boundary is shared by all three routes.
+            adapter = gw.manager._modern
+            assert adapter is not None
+            with pytest.raises(AdapterRefused) as caught:
+                await adapter.call(method, {key: "bad\ud800"}, timeout_s=1)
+            assert caught.value.reason == "header_mismatch"
+        else:
+            args = (
+                {
+                    "a": "x" * 100
+                    if case == "r2_nested_nonobject_long"
+                    else "not-an-object"
+                }
+                if case in ("nested_nonobject", "r2_nested_nonobject_long")
+                else {
+                    "bad": "wrong",
+                    "large": "x" * (65 if case == "raw_before_type" else 1),
+                }
+            )
+            result = await gw.invoke("mirror", **args)
+            assert refusal(result) == (
+                "header_mismatch"
+                if case in ("nested_nonobject", "r2_nested_nonobject_long")
+                else "budget_exceeded"
+            )
+        assert len(peer.requests) == before
