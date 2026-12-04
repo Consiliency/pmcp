@@ -10,7 +10,7 @@ roadmap_sha256: ed74b0e81b694c843ed0a4fe469f7b9e626f8b3b2f6ec04d53e784f5a95fc73a
 
 ## Context and external admission gates
 
-**Planning only. No implementation lane may start until the owner supplies the public HTTPS OIDC issuer, publicly reachable HTTPS JWKS and matching token source, and the coordinator records acceptance of that external gate.** This includes opt-in/config code, SDK API experiments and fixture implementation, not only the live pilot. Drafting/reviewing this plan is permitted now. Never substitute loopback/private/plain-HTTP JWKS or weaken `sanitize_public_auth_url`. No tokens or private endpoint values belong in this plan, git, logs or receipts.
+**Planning only. No implementation lane may start until the owner supplies the public HTTPS OIDC issuer, publicly reachable HTTPS JWKS and matching token source, and the coordinator records acceptance of that external gate.** This includes opt-in/config code, SDK API experiments and fixture implementation, not only the live pilot. Drafting/reviewing this plan and the docs-only SL-0 contract-amendment packet are permitted before the OIDC gate; no source, fixtures or SDK experiments belong in that exception. Never substitute loopback/private/plain-HTTP JWKS or weaken `sanitize_public_auth_url`. No tokens or private endpoint values belong in this plan, git, logs or receipts.
 
 Consume REPAIR R3/C5 and the frozen IF-0-MODERN-1 implementation interfaces from the [adapter contract](../specs/mcp-downstream-adapter.md#m3-interface-freeze-and-evidence-boundary), merged through #556. MODERN's implementation freeze is complete; EC-MODERN-3 still awaits the owner's actual endpoint receipt. That distinction authorizes planning, not external endpoint qualification or feature enablement. Record the accepted MODERN endpoint receipt before claiming this phase's pilot qualification. Unstarted SKILLS does not gate this phase. Shared file admission remains serialized with any active Skills writer in roadmap order.
 
@@ -25,34 +25,55 @@ OQ4 selects authenticated HTTP with a verified principal, verified origin, revie
 - [ ] IF-0-ELICIT-1 — Before E1 implementation, freeze the operator workflow definition and immutable continuation record; before E2 integration freeze native admission, private peer-key mapping, serialized result/receipt and error seam on both SDK legs. A frozen design is not an enabled runtime capability.
 - [ ] IF-E-STATE — E1 owns bounded memory records with handle, C5 tuple, immutable definition/origin, original method/typed arguments, revision, authorization generation, peer input key, state-presence bit/exact state, schema digest, monotonic admission/expiry, single-use state and cleanup custody. No values in repr/log/audit; answers only transient. Interface operations must distinguish authorize/inspect, atomic consume and retire; no await between consumption and dispatch ownership transfer. Freeze names/signatures before shared edits, not a second task store.
 - [ ] IF-E-NATIVE — E2 owns the upstream native SDK bridge. E1 sees the bounded unsanitized interaction before generic success conversion/redaction; E2 emits only a gateway-authored native form and gateway handle. Missing native SDK facilities disable just this route while ordinary calls remain usable. Reuse MODERN's owned child-task exchange, per-request metadata/header budgets, private partitions and bounded retained cleanup. Do not reintroduce caller-task transport contexts or force-cancel graceful retirement.
-- [ ] IF-0-VC-2 — Every literal ID below is contracted, collected and executed through production paths on both SDK legs; H-E remains independent owner evidence. Resolve E-G1 before implementing the collision mapping.
+- [ ] IF-0-VC-2 — Every literal ID below is contracted, collected and executed through production paths on both SDK legs; H-E remains independent owner evidence. Land the SL-0 canonical amendment before implementing the ratified audit-first collision mapping.
 
 ## Lane Index & Dependencies
 
-SL-0 — E1 operation binding and memory custody
+SL-0 — Pre-OIDC contract amendment (docs only)
   Depends on: (none)
-  Blocks: SL-1, SL-2
+  Blocks: SL-1
   Parallel-safe: no
 
-SL-1 — E2 native HTTP form and receipt boundary
+SL-1 — E1 operation binding and memory custody
   Depends on: SL-0
-  Blocks: SL-2
+  Blocks: SL-2, SL-3
   Parallel-safe: no
 
-SL-2 — Evidence and owner qualification closeout
-  Depends on: SL-0, SL-1
+SL-2 — E2 native HTTP form and receipt boundary
+  Depends on: SL-1
+  Blocks: SL-3
+  Parallel-safe: no
+
+SL-3 — Evidence and owner qualification closeout
+  Depends on: SL-1, SL-2
   Blocks: (none)
   Parallel-safe: no
 
-All lanes are externally gated above. Use one writer for manager/result_guard/server/handlers, config/types/env/CLI and guard inventories. E1a freezes operator-only policy/records and bounded admission; E1b integrates consumption and cancellation; E2a qualifies actual SDK native APIs and serializes forms; E2b integrates receipts, all HTTP collision tests and legacy regressions. Each is a coherent default-off PR with its own tests and documentation; no packet enables a partial route. Acquire the shared source and documentation slots before each packet, release afterward. TASKS T1 does not consume E1; only interactive T2 consumes the completed E1/E2 gate.
+All implementation lanes are externally gated above; only docs-only SL-0 may precede that gate. Use one writer for manager/result_guard/server/handlers, config/types/env/CLI and guard inventories. E1a freezes operator-only policy/records and bounded admission; E1b integrates consumption and cancellation; E2a qualifies actual SDK native APIs and serializes forms; E2b integrates receipts, all HTTP collision tests and legacy regressions. Each is a coherent default-off PR with its own tests and documentation; no packet enables a partial route. Acquire the shared source and documentation slots before each packet, release afterward. TASKS T1 does not consume E1; only interactive T2 consumes the completed E1/E2 gate.
 
 ## Lanes
 
-### SL-0 — E1 operation binding and memory custody
+### SL-0 — Pre-OIDC contract amendment (docs only)
+
+- **Scope**: Contract owner prepares the adapter-aligned stage-table amendment; coordinator and panel ratify it in a separate docs-only PR before runtime work. This packet may run before the external OIDC gate.
+- **Owned files**: `specs/mcp-continuations.md`, `plans/phase-plan-v14-ELICIT.md`; no source or tests.
+- **Interfaces consumed**: Frozen IF-0-MODERN-1 stage order and the accepted review ruling.
+- **Interfaces provided**: Ratified audit-first feature contract and refreshed contract digest; implementation remains externally gated.
+- test: Review every stage-row collision against the named inventory; no runtime test execution is authorized here.
+- impl: Amend the canonical stage table and associated prose to auth → scoped-audit/scan availability → route → policy → store readiness where applicable → lookup/ownership → feature checks. Feature unavailable wins audit-policy/audit-route collisions without effects; static uninstalled methods retain -32601. Policy checks needing owner equality occur only after private ownership validation; foreign callers cannot revoke records. This planning PR does not edit either spec.
+- verify: Panel approval, `python3 scripts/check_plan_consistency.py plans/phase-plan-v14-*.md`, `git diff --check`; re-pin the amended contract digest in its phase plan.
+
+| Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
+|---|---|---|---|---|---|
+| SL-0.1 | test | (none) | contract/plan row review | (none) | docs consistency and collision review |
+| SL-0.2 | impl | SL-0.1 | lane-owned canonical contract and plan | (none) | panel ratification |
+| SL-0.3 | verify | SL-0.2 | amendment receipt and refreshed digest | (none) | consistency checker, diff check |
+
+### SL-1 — E1 operation binding and memory custody
 
 - **Scope**: Implement per-origin approved workflow, bounded round-one admission and single-use memory custody behind a disabled route.
 - **Owned files**: `src/pmcp/client/continuations.py`, `src/pmcp/client/manager.py`, `src/pmcp/client/result_guard.py`, `src/pmcp/types.py`, `src/pmcp/config/loader.py`, `src/pmcp/env_store.py`, `src/pmcp/cli.py`, `tests/test_mcp_continuations.py`
-- **Interfaces consumed**: REPAIR C5, IF-0-MODERN-1 and accepted external identity gate (pre-existing)
+- **Interfaces consumed**: SL-0.3 ratified contract, REPAIR C5, IF-0-MODERN-1 and accepted external identity gate (pre-existing)
 - **Interfaces provided**: E1 operation binding and memory custody receipt and frozen handoff.
 - test: Write every assigned parameter ID below before its implementation. Demonstrate the intended failure through the real production entry; for a strengthened control record the failing falsifier separately from its passing sibling. Do not count a missing module/fixture/setup error as a behavioral failure.
 - impl: Use loader and gateway refresh for effective definitions, registered operations for dispatch and real adapter streams for cancellation. Unknown/project/manifest opt-ins cannot grant authority. Establish raw admission before result guards can rewrite state or expose a peer message; reserve memory before allocation, then publish atomically.
@@ -60,15 +81,15 @@ All lanes are externally gated above. Use one writer for manager/result_guard/se
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-0.1 | test | (none) | lane test files | `test_elicit_gate` `test_elicit_refusal_order` `test_elicit_form` `test_elicit_state` `test_elicit_lifecycle` `test_elicit_limits` `test_elicit_production_limits` | V0 |
-| SL-0.2 | impl | SL-0.1 | lane-owned production files and guard inventories | (none) | V0 |
-| SL-0.3 | verify | SL-0.2 | packet receipt, README/help, CHANGELOG | (none) | V0 and guards |
+| SL-1.1 | test | SL-0.3 | lane test files | `test_elicit_gate` `test_elicit_refusal_order` `test_elicit_form` `test_elicit_state` `test_elicit_lifecycle` `test_elicit_limits` `test_elicit_production_limits` | V0 |
+| SL-1.2 | impl | SL-1.1 | lane-owned production files and guard inventories | (none) | V0 |
+| SL-1.3 | verify | SL-1.2 | packet receipt, README/help, CHANGELOG | (none) | V0 and guards |
 
-### SL-1 — E2 native HTTP form and receipt boundary
+### SL-2 — E2 native HTTP form and receipt boundary
 
 - **Scope**: Integrate E1 into actual modern HTTP handlers and native SDK output; qualify without text wrapping.
 - **Owned files**: `src/pmcp/interaction.py`, `src/pmcp/server.py`, `src/pmcp/tools/handlers.py`, `src/pmcp/transport/http.py`, `src/pmcp/sdk_rejections.py`, `tests/test_mcp_elicitation.py`, `scripts/wheel_security_checks.py`
-- **Interfaces consumed**: SL-0.3
+- **Interfaces consumed**: SL-1.3
 - **Interfaces provided**: E2 native HTTP form and receipt boundary receipt and frozen handoff.
 - test: Write every assigned parameter ID below before its implementation. Demonstrate the intended failure through the real production entry; for a strengthened control record the failing falsifier separately from its passing sibling. Do not count a missing module/fixture/setup error as a behavioral failure.
 - impl: Preserve ordinary HTTP lifetime/authentication handling and legacy URL elicitation. Bind gateway-authored approved labels to operator provenance, suppress terminal peer content before all output/audit/logging. Extend installed-wheel smoke selectors using the existing jobs; workflow edits require the established release-change approval.
@@ -76,14 +97,14 @@ All lanes are externally gated above. Use one writer for manager/result_guard/se
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-1.1 | test | SL-0.3 | lane test files | `test_elicit_native` | V1 |
-| SL-1.2 | impl | SL-1.1 | lane-owned production files and guard inventories | (none) | V1 |
-| SL-1.3 | verify | SL-1.2 | packet receipt, README/help, CHANGELOG | (none) | V1 and guards |
+| SL-2.1 | test | SL-1.3 | lane test files | `test_elicit_native` | V1 |
+| SL-2.2 | impl | SL-2.1 | lane-owned production files and guard inventories | (none) | V1 |
+| SL-2.3 | verify | SL-2.2 | packet receipt, README/help, CHANGELOG | (none) | V1 and guards |
 
-### SL-2 — Evidence and owner qualification closeout
+### SL-3 — Evidence and owner qualification closeout
 
 - **Owned files**: `plans/phase-plan-v14-ELICIT.md`, `specs/mcp-continuations.md`, `README.md`, `CHANGELOG.md`; metadata-only receipt and mechanical inventory comparer delivered with its tests after gate admission. Also owns `scripts/elicit_closeout.py`, `tests/test_mcp_elicit_closeout.py`.
-- **Interfaces consumed**: SL-0 custody and SL-1 native delivery receipts.
+- **Interfaces consumed**: SL-1 custody and SL-2 native delivery receipts.
 - **Interfaces provided**: IF-0-ELICIT-1 qualified handoff for interactive TASKS only after H-E.
 - test: Reconcile every inventory ID and negative comparer control; verify red/green evidence is source-bound and no host observation inferred from fixtures.
 - impl: Return defects to the owning packet, record owner receipt verdict and canonical deltas; preserve unknowns and default-off state.
@@ -91,13 +112,13 @@ All lanes are externally gated above. Use one writer for manager/result_guard/se
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
 |---|---|---|---|---|---|
-| SL-2.1 | test | SL-0.3, SL-1.3 | receipts and inventory | `test_elicit_closeout` | V2C, C and JUnit comparison |
-| SL-2.2 | impl | SL-2.1 | metadata verdict and canonical closeout | (none) | H-E review |
-| SL-2.3 | verify | SL-2.2 | complete phase | (none) | V0 V1 G V2C C P H-E |
+| SL-3.1 | test | SL-1.3, SL-2.3 | receipts and inventory | `test_elicit_closeout` | V2C, C and JUnit comparison |
+| SL-3.2 | impl | SL-3.1 | metadata verdict and canonical closeout | (none) | H-E review |
+| SL-3.3 | verify | SL-3.2 | complete phase | (none) | V0 V1 G V2C C P H-E |
 
 ## Bounds and stage mapping
 
-All continuation reasons use `-31002`, fixed `Continuation refused`, only `data.reason`; the nine-reason enum is closed. Authentication remains HTTP 401, absent methods -32601, structural params -32602 and unexpected internals -32603. Runtime peer errors follow MODERN's signed-32-bit/non-reserved safe-code rule, with no peer message/data. Route eligibility precedes lookup; ownership is privately established before any owner-specific revocation. Foreign/unknown responses are indistinguishable. Pre-consume response failures preserve pending state until original expiry; owner policy/origin/definition change revokes it. Post-consume errors never restore it. Raw byte/count limits win over decoding/malformed diagnostics at round-one and response boundaries. The refusal family below covers every row of the contract's ordered table, including state fate and collision pairs.
+All continuation reasons use `-31002`, fixed `Continuation refused`, only `data.reason`; the nine-reason enum is closed. Authentication remains HTTP 401, absent methods -32601, structural params -32602 and unexpected internals -32603. Runtime peer errors follow MODERN's signed-32-bit/non-reserved safe-code rule, with no peer message/data. Auth precedes scoped-audit/scan availability, then route qualification, policy and private lookup/ownership; ownership is privately established before any owner-specific revocation. Foreign/unknown responses are indistinguishable. Pre-consume response failures preserve pending state until original expiry; owner policy/origin/definition change revokes it. Post-consume errors never restore it. Raw byte/count limits win over decoding/malformed diagnostics at round-one and response boundaries. The refusal family below covers every row of the contract's ordered table, including state fate and collision pairs.
 
 | Bound | Exact default | `test_elicit_limits` ID (production repeat when size/count) |
 |---|---|---|
@@ -120,11 +141,11 @@ Every family below is a required parameterized test with literal IDs. A cell lis
 | Family / module | Required parameter IDs |
 |---|---|
 | `tests/test_mcp_continuations.py::test_elicit_gate` | default_off project manifest peer shadowed unknown_revision verified rotation missing_principal shared_secret unauthenticated local_unqualified local_owner_restart allowlist capability implicit_form_empty no_union missing_form undeclared_result |
-| `tests/test_mcp_continuations.py::test_elicit_refusal_order` | auth_missing auth_invalid disabled legacy_upstream missing_native_api host_unqualified scope_lost definition_changed origin_changed policy_changed audit_unavailable scan_unavailable unknown foreign missing expired reused method_changed arguments_changed types_changed budget_before_decode budget_before_count extra_key missing_key wrong_key malformed_action invalid_schema malformed_envelope null_state nonstring_state forbidden_method credential url unapproved_schema exposed_secret second_round post_send_timeout post_send_disconnect route_before_lookup owner_before_details foreign_cannot_revoke handle_before_response audit_policy_collision method_absent invalid_params internal peer_error reserved_peer_code |
+| `tests/test_mcp_continuations.py::test_elicit_refusal_order` | auth_missing auth_invalid disabled legacy_upstream missing_native_api host_unqualified scope_lost definition_changed origin_changed policy_changed audit_unavailable scan_unavailable unknown foreign missing expired reused method_changed arguments_changed types_changed budget_before_decode budget_before_count extra_key missing_key wrong_key malformed_action invalid_schema malformed_envelope null_state nonstring_state forbidden_method credential url unapproved_schema exposed_secret second_round post_send_timeout post_send_disconnect route_before_lookup owner_before_details foreign_cannot_revoke handle_before_response audit_policy_collision audit_route_collision method_absent invalid_params internal peer_error reserved_peer_code |
 | `tests/test_mcp_continuations.py::test_elicit_form` | approved_flat primitives enum multi_select nested executable password api_key token payment credential_disguise one_request multiple_requests state_only sampling roots url_link mode_omitted mode_form metadata_recursive files_recursive secret_message secret_schema secret_default secret_key incomplete_scan approved_origin origin_spoof labels_spoof instruction_spoof |
 | `tests/test_mcp_continuations.py::test_elicit_state` | random_handle random_input_key independent_state atomic_publish state_absent state_empty state_unicode state_exact principal origin method arguments revision generation schema_digest two_submissions consume_before_send failed_send consumed_tombstone preconsume_retry foreign_no_burn rotation scope_recheck delivery_reauthorize memory_only restart_dead no_t2_persistence_leak |
 | `tests/test_mcp_continuations.py::test_elicit_lifecycle` | new_rpc_id original_operation fresh_metadata mapped_key no_gateway_handle_downstream accept decline cancel decline_content cancel_content abandon expiry interrupt_before_response cancel_before_consume cancel_after_consume held_close surviving_b late_response lost_receipt no_replay initial_deadline continuation_deadline no_human_wait terminal_complete terminal_tool_error terminal_protocol_error receipt_suppression answer_model answer_log answer_audit answer_trace state_log principal_log low_entropy_hash |
-| `tests/test_mcp_continuations.py::test_elicit_limits` | rounds input_requests fields enum_alternatives message_bytes schema_bytes response_bytes state_bytes arguments_bytes depth record_bytes principal_records global_records global_bytes expiry downstream_expiry stricter_limits sweep |
+| `tests/test_mcp_continuations.py::test_elicit_limits` | rounds input_requests fields enum_alternatives message_bytes schema_bytes response_bytes state_bytes arguments_bytes depth record_bytes principal_records global_records global_bytes expiry downstream_expiry stricter_limits sweep no_active_eviction tombstone_quota expiry_no_access_extension |
 | `tests/test_mcp_elicitation.py::test_elicit_native` | tools_call resources_read prompts_get workflow_allowlist native_result gateway_request_state fresh_gateway_key no_json_text floor candidate missing_result_api missing_registration missing_serialization form_declaration per_request legacy_session_ineligible http_principal_bridge receipt_wire auth_scope_failure audit_failure legacy_url_32042 legacy_auth_connect legacy_20251125 legacy_20250618 legacy_20250326 legacy_20241105 |
 | `tests/test_mcp_continuations.py::test_elicit_production_limits` | fields enum_alternatives message_bytes schema_bytes response_bytes state_bytes arguments_bytes depth record_bytes principal_records global_records global_bytes |
 | `tests/test_mcp_elicit_closeout.py::test_elicit_closeout` | complete missing_id skipped_id failed_id mixed_head mixed_sdk missing_slow missing_wheel_receipt |
@@ -145,9 +166,9 @@ Every family below is a required parameterized test with literal IDs. A cell lis
 | Parameter IDs | Required paired observation |
 |---|---|
 | auth_missing auth_invalid | Authentication precedes lookup: fixed HTTP 401; no continuation error or record mutation. |
-| disabled legacy_upstream missing_native_api host_unqualified | Stage 1: -31002 unqualified_route, no lookup or mutation; ordinary calls remain usable. |
-| scope_lost definition_changed origin_changed policy_changed | Stage 2: owner access_denied, permanent owner revocation; privately establish equality first. |
-| audit_unavailable scan_unavailable | Stage 2: unavailable, no allocation/consumption; no partial scan or success if audit fails. |
+| disabled legacy_upstream missing_native_api host_unqualified | After auth and availability: -31002 unqualified_route, no lookup or mutation; ordinary calls remain usable. |
+| scope_lost definition_changed origin_changed policy_changed | After availability and route, with private owner equality: owner access_denied, permanent owner revocation; privately establish equality first. |
+| audit_unavailable scan_unavailable | Immediately after auth: unavailable, no lookup/revocation/allocation/consumption; no partial scan or success if audit fails. |
 | unknown foreign missing expired reused | Stage 3: invalid_handle; indistinguishable foreign/unknown, foreign untouched, expired retired, consumed retained. |
 | method_changed arguments_changed types_changed | Stage 3: invalid_handle, pending remains usable; compare JSON types without coercion. |
 | budget_before_decode budget_before_count | Stage 4a: budget_exceeded before malformed response/schema diagnostics, no allocation/consumption. |
@@ -155,7 +176,7 @@ Every family below is a required parameterized test with literal IDs. A cell lis
 | malformed_envelope null_state nonstring_state forbidden_method credential url unapproved_schema exposed_secret | Stage 4b initial: unsupported_interaction; no record or upstream native result. |
 | second_round | Stage 5: repeat_round, consumed; no replacement handle or third dispatch. |
 | post_send_timeout post_send_disconnect | Stage 5: uncertain, consumed and cleanup retained; never replay. |
-| route_before_lookup owner_before_details foreign_cannot_revoke handle_before_response audit_policy_collision | Collision tests for the ordered table, with the audit/policy integration decision frozen before implementation (gap E-G1). |
+| route_before_lookup owner_before_details foreign_cannot_revoke handle_before_response audit_policy_collision audit_route_collision | Ratified collisions: audit_policy_collision and audit_route_collision return -31002 unavailable with no mutation, even for a denied route/policy; route precedes lookup and private equality precedes owner details. Canonicalize in SL-0 before implementation. |
 | method_absent invalid_params internal peer_error reserved_peer_code | Base mappings: uninstalled method -32601, invalid params -32602, internal -32603; valid peer code/fixed diagnostics, reserved/invalid code follows MODERN malformed_peer. |
 
 **test_elicit_form** (`tests/test_mcp_continuations.py`)
@@ -196,6 +217,7 @@ Every family below is a required parameterized test with literal IDs. A cell lis
 | Parameter IDs | Required paired observation |
 |---|---|
 | rounds input_requests fields enum_alternatives message_bytes schema_bytes response_bytes state_bytes arguments_bytes depth record_bytes principal_records global_records global_bytes expiry downstream_expiry stricter_limits sweep | At-boundary and one-over pairs for every bound in the bound table; clocks controlled, no sleeps or large local allocations. |
+| no_active_eviction tombstone_quota expiry_no_access_extension | Non-slow reduced-limit production tests: admission refuses without evicting active records; consumed tombstones and held cleanup retain quota until eligible retirement; repeated access cannot extend initial expiry. |
 
 **test_elicit_native** (`tests/test_mcp_elicitation.py`)
 
@@ -239,9 +261,9 @@ elicit_test() (
   phase_run=$(mktemp -d "$phase_evidence/$1.XXXXXXXX")
   shift
   phase_home=$(mktemp -d)
-  trap 'rm -rf -- "$phase_home"' EXIT
+  trap 'phase_exit=$?; printf "%s\n" "$phase_exit" > "$phase_run/status"; rm -rf -- "$phase_home"' EXIT
   mkdir -p "$phase_home/config" "$phase_home/cache" "$phase_home/data" "$phase_home/state"
-  phase_env=(env -i "PATH=$PATH" "HOME=$phase_home"
+  phase_env=(env -i "PATH=$PATH" "HOME=$phase_home" "TMPDIR=${TMPDIR:-/tmp}"
     "XDG_CONFIG_HOME=$phase_home/config" "XDG_CACHE_HOME=$phase_home/cache"
     "XDG_DATA_HOME=$phase_home/data" "XDG_STATE_HOME=$phase_home/state"
     "PYTHONPATH=${PMCP_PHASE_PYTHONPATH:-}" PYTHONNOUSERSITE=1 PYTEST_ADDOPTS=)
@@ -249,7 +271,7 @@ elicit_test() (
   printf '%s\n' "$@" > "$phase_run/selectors"
   "${phase_env[@]}" "$phase_py" -c 'import json, sys, pmcp; from importlib.metadata import version; assert version("mcp") == sys.argv[1]; print(json.dumps({"python":sys.version, "package":pmcp.__file__, "sdk":version("mcp")}))' \
     "${PMCP_PHASE_SDK:?expected SDK release}" > "$phase_run/version.log" 2>&1
-  "${phase_env[@]}" "$phase_py" scripts/pytest_temp.py -- "$@" -q -n 0 --timeout=45 \
+  "${phase_env[@]}" "$phase_py" scripts/pytest_temp.py -- "$@" -q -n 0 --timeout="${PMCP_PHASE_TEST_TIMEOUT:-45}" \
     --junitxml="$phase_run/results.xml" > "$phase_run/pytest.log" 2>&1 && phase_rc=0 || phase_rc=$?
   printf '%s\n' "$phase_rc" > "$phase_run/status"
   exit "$phase_rc"
@@ -265,14 +287,16 @@ phase_guards=(
   tests/test_task_units.py tests/test_cancel_teardown.py tests/test_task_tracking_cap.py
   tests/test_catalog_overlay_discovery.py tests/test_auth_operator_messages.py
   tests/test_scoped_advisor_audit.py tests/test_mcp_principal.py
+  tests/test_mcp_modern_adapter.py tests/test_mcp_modern_config.py
+  tests/test_mcp_modern_probe.py tests/test_transport_http.py
 )
-G() { elicit_test guards "${phase_guards[@]}"; }
+G() { elicit_test guards "${phase_guards[@]}" -m "not slow"; }
 V2C() { elicit_test inventory tests/test_mcp_elicit_closeout.py -m "not slow"; }
 C() { elicit_test collection tests/test_mcp_elicit_closeout.py tests/test_mcp_continuations.py tests/test_mcp_elicitation.py --collect-only -m ""; }
-P() { elicit_test production tests/test_mcp_continuations.py tests/test_mcp_elicitation.py -m slow; } # designated-host booking only
+P() { PMCP_PHASE_TEST_TIMEOUT=700 elicit_test production tests/test_mcp_continuations.py tests/test_mcp_elicitation.py "${phase_guards[@]}" -m slow; } # designated-host booking only; 700 s/test
 ```
 
-No fixed `--basetemp`; evidence stays outside scratch. `--keep-temp` is opt-in before the run and requires owner/purpose/retention deadline and later owned-path cleanup. Preserve runner exit status and scratch-retention diagnostics; never pipe away failures. Use per-test timeouts and a host-approved bounded outer process supervisor. The exact production run includes all slow IDs, not a `-k` omission. Each implementation packet also owns the affected existing guard inventories named by G, plus README/help/CHANGELOG in the shared documentation slot. Source changes update those inventories, run ruff lint/format and single-file mypy, and add README/help/CHANGELOG migration entries in the serialized documentation slot. Persistence additionally needs security documentation. No behavior changelog is needed for this planning-only PR.
+No fixed `--basetemp`; evidence stays outside scratch. `--keep-temp` is opt-in before the run and requires owner/purpose/retention deadline and later owned-path cleanup. The EXIT trap records version-probe failures as well as pytest failures, and env -i preserves the selected TMPDIR. Preserve runner exit status and scratch-retention diagnostics; never pipe away failures. Use per-test timeouts and a host-approved bounded outer process supervisor. P uses an explicit 700-second per-test timeout under the booked host supervisor and memory cap; normal tests retain 45 seconds. G includes the frozen MODERN regression files with slow rows excluded; P executes those slow rows too. No lane may change IF-0-MODERN-1 behavior without a reviewed contract amendment. The exact production run includes all slow IDs, not a `-k` omission. Each implementation packet also owns the affected existing guard inventories named by G, plus README/help/CHANGELOG in the shared documentation slot. Source changes update those inventories, run ruff lint/format and single-file mypy, and add README/help/CHANGELOG migration entries in the serialized documentation slot. Persistence additionally needs security documentation. No behavior changelog is needed for this planning-only PR.
 
 **Closeout collection/JUnit gate.** C collects every module with `-m ""` so slow IDs cannot silently disappear. For each literal family row above, expand `module::family[id]`; require the complete expected set in collection output, and exactly a passing, non-skipped JUnit outcome for each required ID from that SDK and source tree. Extract JUnit module/classname plus case name and reject failure/error/skipped even if another occurrence passed. Validate SDK/head/import-location receipts before combining packet files; do not combine different SDKs or source heads, or include intentional red runs as green evidence. Compare both generated per-ID tables, record every mapped/deferred row explicitly and fail on missing or unexecuted required cases. Production rows remain slow-pending until P executes on the booked host; collection alone cannot close them. Native UI/pilot rows cannot be marked done by JUnit. Implement the mechanical comparer `scripts/elicit_closeout.py` as part of the closeout packet, with the `test_elicit_closeout` falsifiers; run `check_plan_consistency` first and require zero blocking and zero unproven families.
 
@@ -298,7 +322,7 @@ Private `.dev-skills/evidence/v14/ELICIT/<run>/host-acceptance.md` must have a p
 
 ## Contract gaps and required decisions
 
-- **E-G1 — refusal-order integration**: `specs/mcp-continuations.md:54–55` lists owner policy/definition denial before audit/scan unavailability at stage 2, while `specs/mcp-downstream-adapter.md:77–85` requires audit before route/policy on modern adapter dispatch. Freeze a reviewed interaction-vs-adapter precedence before E1/E2 integration, with `test_elicit_refusal_order[audit_policy_collision]`. Do not merely reorder generic MODERN handling or expose owner-specific details to foreign callers. Until resolved, the collision oracle has no ratified expected winner and that packet cannot close; isolated unambiguous rows can be designed, not treated as complete.
+- **E-G1 — ratified order, amendment pending**: `specs/mcp-continuations.md:54–55` still has policy before availability. SL-0 owns the separate canonical amendment adopting frozen adapter order: auth → audit/scan → route → policy → lookup/ownership. `test_elicit_refusal_order[audit_policy_collision]` and `[audit_route_collision]` must return -31002 unavailable without lookup or revocation. The decision is settled; merge the docs amendment and refresh the digest before E1 implementation. No canonical edit is part of this PR.
 - **E-G2 — native API and host availability**: contract admission requires actual serialized native APIs and qualified host UI; neither a version label nor the private candidate profile proves them. E2 qualifies floor/candidate facilities after the external gate; H-E proves UI separately. Missing facilities disable the route, not ordinary calls.
 - **E-G3 — stale follow-up**: `specs/mcp-continuations.md:76` still calls integer/sentinel details an adapter follow-up; the canonical MODERN contract now fixes those values. Consume that frozen contract, do not reopen integer coercion. Correct the stale sentence at canonical closeout, not in this docs-only plan PR.
 
@@ -315,6 +339,6 @@ Private `.dev-skills/evidence/v14/ELICIT/<run>/host-acceptance.md` must have a p
 - target surface: `specs/mcp-continuations.md`
 - evidence paths: `.dev-skills/evidence/v14/ELICIT/`
 - redaction posture: `metadata_only`
-- downstream handling: IF-0-ELICIT-1 handoff to interactive T2 only after fixture, SDK, production-bound and H-E evidence. Ratify E-G1 before relying on its order; no silent contract amendment.
+- downstream handling: IF-0-ELICIT-1 handoff to interactive T2 only after fixture, SDK, production-bound and H-E evidence. Land SL-0’s ratified E-G1 amendment before relying on its order; no silent contract amendment.
 
 Missing/malformed implementation evidence is non-human `blocker_class=contract_bug`; missing owner identity/endpoint/UI evidence remains an explicit external gate. This planning PR enables no route, changes no canonical contract and needs no runtime CHANGELOG delta.
