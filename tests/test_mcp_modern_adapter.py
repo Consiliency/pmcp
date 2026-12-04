@@ -5406,7 +5406,8 @@ async def test_http_guards(
 @pytest.mark.parametrize("transport", ["stdio", "http"])
 @pytest.mark.parametrize("operation", ["resources/read", "prompts/get"])
 @pytest.mark.parametrize(
-    "case", ["policy", "route", "result", "peer_error", "audit_write"]
+    "case",
+    ["policy", "route", "result", "peer_error", "audit_write", "audit_write_failure"],
 )
 async def test_resource_prompt_refusal_audit(
     transport: str,
@@ -5462,7 +5463,7 @@ async def test_resource_prompt_refusal_audit(
                         {"resultType": "input_required"}
                     )
                     expected = "unsupported_result"
-                elif case == "peer_error":
+                elif case in ("peer_error", "audit_write_failure"):
                     peer.override[operation] = lambda seen: http(
                         200,
                         json.dumps(
@@ -5477,7 +5478,7 @@ async def test_resource_prompt_refusal_audit(
                             }
                         ).encode(),
                     )
-                if case == "audit_write":
+                if case in ("audit_write", "audit_write_failure"):
 
                     def fail_record(**fields: Any) -> None:
                         raise ScopedAdvisorAuditError(SENTINEL)
@@ -5493,12 +5494,12 @@ async def test_resource_prompt_refusal_audit(
             else:
                 wire_refused(reply, expected)
             assert len(peer.calls(operation)) == before + (
-                case in ("result", "peer_error")
+                case in ("result", "peer_error", "audit_write_failure")
             )
             audit.complete()
             records = validate_scoped_advisor_audit(audit.path)
             refusals = [r for r in records if r["event"] == "audit.invocation"]
-            if case == "audit_write":
+            if case in ("audit_write", "audit_write_failure"):
                 assert refusals == []
             else:
                 assert len(refusals) == 1
