@@ -413,7 +413,11 @@ def encode_header_value(value: str) -> str:
     )
     if plain:
         return value
-    encoded = base64.b64encode(value.encode("utf-8")).decode("ascii")
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeError:
+        raise AdapterRefused("header_mismatch") from None
+    encoded = base64.b64encode(raw).decode("ascii")
     return f"{_SENTINEL_OPEN}{encoded}{_SENTINEL_CLOSE}"
 
 
@@ -539,6 +543,7 @@ _SCHEMA_ONE = frozenset(
         "additionalItems",
         "additionalProperties",
         "contains",
+        "contentSchema",
         "else",
         "if",
         "items",
@@ -563,7 +568,14 @@ _SCHEMA_MAP = frozenset(
     }
 )
 _FORBIDDEN = frozenset(
-    {"$id", "$dynamicRef", "$recursiveRef", "$dynamicAnchor", "$recursiveAnchor"}
+    {
+        "$id",
+        "$anchor",
+        "$dynamicRef",
+        "$recursiveRef",
+        "$dynamicAnchor",
+        "$recursiveAnchor",
+    }
 )
 
 _HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", re.ASCII)
@@ -592,8 +604,10 @@ def _header_annotations(
         if position in visited:
             continue
         visited.add(position)
-        if not isinstance(node, dict):
+        if isinstance(node, bool):
             continue
+        if not isinstance(node, dict) or _FORBIDDEN.intersection(node):
+            raise AdapterRefused("schema_unsupported")
         if "$ref" in node:
             ref = node["$ref"]
             if not isinstance(ref, str) or not ref.startswith("#"):
@@ -659,41 +673,77 @@ def argument_mirrors(
     schema: dict[str, Any], arguments: Any, limits: AdapterLimits = DEFAULT_LIMITS
 ) -> dict[str, str]:
     """Build only admitted mirrors, from this invocation's actual arguments."""
-    mirrors: dict[str, str] = {}
+    raw: dict[str, str] = {}
+    mismatch = False
     for path, suffix, kind in _header_annotations(schema, limits):
         value = arguments
         for key in path:
             if value is None:
                 break
             if not isinstance(value, dict):
-                raise AdapterRefused("header_mismatch")
+                mismatch = True
+                break
             value = value.get(key)
         if value is None:
             continue
         expected = {"string": str, "boolean": bool, "integer": int}[kind]
-        if type(value) is not expected or (
-            kind == "integer"
-            and (
-                not isinstance(value, int)
-                or not -_SAFE_INTEGER <= value <= _SAFE_INTEGER
-            )
+        valid = type(value) is expected and (
+            kind != "integer"
+            or (isinstance(value, int) and -_SAFE_INTEGER <= value <= _SAFE_INTEGER)
+        )
+        mismatch |= not valid
+        # Wrong types still occupy a field for count/name budget admission.
+        raw[f"Mcp-Param-{suffix}"] = (
+            ("true" if value else "false")
+            if kind == "boolean" and valid
+            else str(value)
+            if valid
+            else value
+            if isinstance(value, str)
+            else ""
+        )
+    check_raw_headers(raw, limits)
+    if mismatch:
+        raise AdapterRefused("header_mismatch")
+    return {name: encode_header_value(value) for name, value in raw.items()}
+
+
+def check_raw_headers(mirrors: dict[str, str], limits: AdapterLimits) -> None:
+    """Bound raw mirror work before sentinel encoding or semantic refusal."""
+    mismatch = False
+    total = 0
+    for name, value in mirrors.items():
+        # UTF-8 cannot be shorter than the number of code points. Bound
+        # allocation before encoding even a very large supplied string.
+        if (
+            len(name) > limits.header_name_bytes
+            or len(value) > limits.header_value_bytes
         ):
-            raise AdapterRefused("header_mismatch")
-        text = ("true" if value else "false") if kind == "boolean" else str(value)
+            raise AdapterRefused("budget_exceeded")
         try:
-            encoded = encode_header_value(text)
+            size = len(value.encode("utf-8"))
         except UnicodeError:
-            # An unpaired surrogate cannot be represented as UTF-8.
-            encoded = None
-        if encoded is None:
-            raise AdapterRefused("header_mismatch")
-        mirrors[f"Mcp-Param-{suffix}"] = encoded
-    return mirrors
+            mismatch = True
+            size = len(value)
+        name_size = len(name.encode("ascii"))
+        if size > limits.header_value_bytes:
+            raise AdapterRefused("budget_exceeded")
+        total += name_size + size
+    if (
+        total > limits.header_total
+        or sum(name.lower().startswith("mcp-param-") for name in mirrors)
+        > limits.header_fields
+    ):
+        raise AdapterRefused("budget_exceeded")
+    if mismatch:
+        raise AdapterRefused("header_mismatch")
 
 
 def _pointer_target(document: Any, pointer: str) -> bool:
     """Does the same-document RFC 6901 pointer ``pointer`` (after ``#``)
     resolve? Array indices are ASCII decimal without a leading zero."""
+    if "%" in pointer:
+        return False
     if pointer == "":
         return True
     if not pointer.startswith("/"):
@@ -722,51 +772,15 @@ def _escape(token: str) -> str:
 
 
 def _schema_refusal(schema: dict[str, Any], limits: AdapterLimits) -> str | None:
-    """Walk ``schema`` by its keywords: subschemas only, never data.
+    """Use the same graph for reference safety and annotation extraction.
 
-    Values of ``enum``, ``const``, ``default``, ``examples`` and unknown
-    annotations are data and are not walked; names under ``properties``
-    and the other map keywords are data too. In every schema position:
-    no resource rebasing or dynamic/recursive references, same-document
-    pointer references only, at most ``ref_edges`` of them, acyclic, and
-    properties-only primitive header annotations."""
-    edges: dict[str, list[str]] = {}
-    edge_count = 0
-    stack: list[tuple[Any, str]] = [(schema, "")]
-    while stack:
-        node, path = stack.pop()
-        if isinstance(node, bool):
-            continue
-        if not isinstance(node, dict):
-            return "schema_unsupported"
-        for key, value in node.items():
-            if key in _FORBIDDEN:
-                return "schema_unsupported"
-            here = f"{path}/{_escape(key)}"
-            if key == "$ref":
-                if not isinstance(value, str) or not value.startswith("#"):
-                    return "schema_unsupported"
-                target = value[1:]
-                if not _pointer_target(schema, target):
-                    return "schema_unsupported"
-                edge_count += 1
-                if edge_count > limits.ref_edges:
-                    return "budget_exceeded"
-                edges.setdefault(path, []).append(target)
-            elif key in _SCHEMA_LIST and isinstance(value, list):
-                stack.extend(
-                    (item, f"{here}/{index}") for index, item in enumerate(value)
-                )
-            elif key in _SCHEMA_ONE:
-                stack.append((value, here))
-            elif key in _SCHEMA_MAP and isinstance(value, dict):
-                for name, item in value.items():
-                    if key == "dependencies" and isinstance(item, list):
-                        continue  # property dependencies: names, not schemas
-                    stack.append((item, f"{here}/{_escape(name)}"))
-    if _has_ref_cycle(edges):
-        return "schema_unsupported"
-    _header_annotations(schema, limits)
+    Data stays inert until referenced; every reached schema gets identical
+    forbidden-keyword, reference, cycle and annotation checks.
+    """
+    try:
+        _header_annotations(schema, limits)
+    except AdapterRefused as refused:
+        return refused.reason
     return None
 
 
@@ -975,6 +989,7 @@ class ModernAdapter:
     ) -> dict[str, str]:
         mirrors = dict(argument_headers or {})
         if name is not None:
+            check_raw_headers({"Mcp-Name": name}, self.limits)
             mirrors["Mcp-Name"] = encode_header_value(name)
         check_generated_headers(mirrors, self.limits)
         headers = {

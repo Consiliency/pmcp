@@ -1982,9 +1982,11 @@ must be `resultType: "complete"`; anything else is refused before success.
 A refusal answers `gateway.invoke` with the JSON-RPC error `-31004`, the
 fixed message `Adapter request refused` and only `data.reason` (one of
 `unqualified_route`, `access_denied`, `unavailable`, `schema_unsupported`,
-`budget_exceeded`, `header_mismatch`, `redirect_refused`, `malformed_peer`,
+`budget_exceeded`, `redirect_refused`, `malformed_peer`,
 `unsupported_result`, `request_timeout`, `request_cancelled`,
-`outcome_uncertain`); a valid downstream JSON-RPC error answers with its own
+`outcome_uncertain`). A `header_mismatch` refusal instead answers `-32020`
+over stdio and HTTP 400 / `-32020` over HTTP, with the same fixed message
+and reason-only data; a valid downstream JSON-RPC error answers with its own
 code and the fixed message `Downstream request failed`. Neither carries peer
 text; a downstream code PMCP or the protocol reserves, or one outside signed
 32 bits, answers `malformed_peer` instead. Before dispatch the checks run in
@@ -1998,8 +2000,14 @@ tool's schema exclusion never affects a resource or prompt. The scoped-advisor
 audit comes first on all three routes: if it is unavailable or cannot record a
 refusal, the answer is `unavailable`. An
 unexpected fault answers the JSON-RPC internal error (`-32603`) with no
-detail. Tools whose schemas declare `x-mcp-header` mirrors are not
-yet admitted. Disabling the peer withdraws its entries, cancels its pending
+detail. Tools declaring `x-mcp-header` on properties-only paths to string,
+boolean or integer leaves are admitted and mirror their arguments into
+`Mcp-Param-*`. Referenced, array, composition, conditional and unvisited
+`$defs` annotations, invalid suffixes and case-folded collisions are excluded.
+Null or absent values omit the header; wrong types and unsafe integers refuse
+with `header_mismatch`. Unsafe text uses UTF-8/base64 sentinel encoding.
+Inbound parameter-mirror validation remains pending. Disabling the peer
+withdraws its entries, cancels its pending
 calls and refuses new ones without replaying anything.
 
 #### Tenant Code-Mode Server Registration

@@ -1340,6 +1340,113 @@ SCHEMAS.update(
 )
 
 
+# Re-prove every subschema position from the bundled 2020-12 vocabularies.
+_REVIEW_ONE = (
+    "items",
+    "contains",
+    "additionalProperties",
+    "propertyNames",
+    "if",
+    "then",
+    "else",
+    "not",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contentSchema",
+)
+_REVIEW_LIST = ("prefixItems", "allOf", "anyOf", "oneOf")
+_REVIEW_MAP = ("properties", "patternProperties", "dependentSchemas", "$defs")
+for _keyword in _REVIEW_ONE + _REVIEW_LIST + _REVIEW_MAP:
+    _leaf = {"$id": "https://example.invalid/schema"}
+    _value = (
+        [_leaf]
+        if _keyword in _REVIEW_LIST
+        else {"a": _leaf}
+        if _keyword in _REVIEW_MAP
+        else _leaf
+    )
+    SCHEMAS[f"review_keyword_{_keyword}"] = ({_keyword: _value}, "schema_unsupported")
+for _keyword in ("x-mcp-header", "$id", "$ref"):
+    _value = "value" if _keyword == "x-mcp-header" else "https://example.invalid/schema"
+    SCHEMAS[f"review_content_{_keyword}"] = (
+        {"contentSchema": {"type": "string", _keyword: _value}},
+        "schema_unsupported",
+    )
+for _data in ("default", "examples", "unknown"):
+    for _forbidden in (
+        "$id",
+        "$anchor",
+        "$dynamicRef",
+        "$dynamicAnchor",
+        "$recursiveRef",
+        "$recursiveAnchor",
+        "$ref",
+    ):
+        SCHEMAS[f"review_ref_data_{_data}_{_forbidden}"] = (
+            {
+                "$ref": f"#/{_data}/0" if _data == "examples" else f"#/{_data}",
+                _data: [{_forbidden: "https://example.invalid/schema"}]
+                if _data == "examples"
+                else {_forbidden: "https://example.invalid/schema"},
+            },
+            "schema_unsupported",
+        )
+SCHEMAS.update(
+    {
+        "review_percent_decoy": (
+            {
+                "$ref": "#/%64efault/leaf",
+                "%64efault": {"leaf": {}},
+                "default": {"leaf": {"type": "string", "x-mcp-header": "value"}},
+            },
+            "schema_unsupported",
+        ),
+        "review_percent_cycle": (
+            {
+                "$ref": "#/%70roperties/a",
+                "%70roperties": {"a": {}},
+                "properties": {"a": {"$ref": "#/%70roperties/a"}},
+            },
+            "schema_unsupported",
+        ),
+        "review_ref_beside": (
+            {
+                "properties": {
+                    "a": {
+                        "$ref": "#/$defs/leaf",
+                        "type": "string",
+                        "x-mcp-header": "value",
+                    }
+                },
+                "$defs": {"leaf": {"type": "string"}},
+            },
+            "schema_unsupported",
+        ),
+        "review_ref_under": (
+            {
+                "$ref": "#/$defs/o",
+                "$defs": {"o": {}},
+                "properties": {"a": {"type": "string", "x-mcp-header": "value"}},
+            },
+            "schema_unsupported",
+        ),
+    }
+)
+for _keyword in ("anyOf", "allOf", "not"):
+    SCHEMAS[f"review_leaf_{_keyword}"] = (
+        {
+            "properties": {
+                "a": {
+                    "type": "string",
+                    "x-mcp-header": "value",
+                    _keyword: {} if _keyword == "not" else [{}],
+                }
+            }
+        },
+        "schema_unsupported",
+    )
+
+
 @pytest.mark.parametrize(
     "case",
     list(SCHEMAS)
@@ -5912,3 +6019,69 @@ async def test_production_limits(
 ) -> None:
     """Designated-host M1d repeats; never run on the shared development host."""
     await _outgoing_mirror_limits(case, tmp_path, monkeypatch, production=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "raw_before_type",
+        "count_before_type",
+        "nested_nonobject",
+        "surrogate_tool",
+        "surrogate_prompt",
+        "surrogate_resource",
+    ],
+)
+async def test_review_mirror_order(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with Peer() as peer:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "bad": {"type": "integer", "x-mcp-header": "Bad"},
+                "large": {"type": "string", "x-mcp-header": "Large"},
+            },
+        }
+        if case == "nested_nonobject":
+            schema = {
+                "properties": {
+                    "a": {"properties": {"b": {"type": "string", "x-mcp-header": "B"}}}
+                }
+            }
+        peer.tools = [{"name": "mirror", "inputSchema": schema}, ECHO]
+        gw = Gateway(tmp_path, monkeypatch)
+        gw.manager._modern_limits = dataclasses.replace(
+            AdapterLimits(),
+            header_fields=1 if case == "count_before_type" else 2,
+            header_value_bytes=64,
+        )
+        await enabled(gw, peer, ("tools/call", "prompts/get", "resources/read"))
+        assert (await gw.invoke("mirror")).ok
+        before = len(peer.requests)
+        if case.startswith("surrogate_"):
+            method, key = {
+                "surrogate_tool": ("tools/call", "name"),
+                "surrogate_prompt": ("prompts/get", "name"),
+                "surrogate_resource": ("resources/read", "uri"),
+            }[case]
+            # The production adapter call boundary is shared by all three routes.
+            adapter = gw.manager._modern
+            assert adapter is not None
+            with pytest.raises(AdapterRefused) as caught:
+                await adapter.call(method, {key: "bad\ud800"}, timeout_s=1)
+            assert caught.value.reason == "header_mismatch"
+        else:
+            args = (
+                {"a": "not-an-object"}
+                if case == "nested_nonobject"
+                else {
+                    "bad": "wrong",
+                    "large": "x" * (65 if case == "raw_before_type" else 1),
+                }
+            )
+            result = await gw.invoke("mirror", **args)
+            assert refusal(result) == (
+                "header_mismatch" if case == "nested_nonobject" else "budget_exceeded"
+            )
+        assert len(peer.requests) == before
