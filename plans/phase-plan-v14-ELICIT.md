@@ -18,7 +18,9 @@ The owner-supplied identity gate is external, not a code defect or an invitation
 
 The private DESIGN pilot profile (accepted PR B, SHA-256 `e020310fba4c00279ecb96a845afa4e90b254185fda8fe298e2d0a88d80d629c`; verify the full accepted manifest at handoff) selects the unverified Claude Code 2.1.331 interactive terminal, user-scoped entry and manual approvals. The owner may reject it; do not choose a substitute silently or infer headless/Agent SDK/cloud support. Use [DESIGN's public pins and profile summary](phase-plan-v14-DESIGN.md#pilot-profile-for-the-feature-owners), keeping actual owner observations private. Everything candidate: `@modelcontextprotocol/server-everything@2.4.0`, integrity `sha512-UmDlgGHtETDRXDlnOGZtBCLkfY8Gjq45RsyJ0i3qMbfculso+nK33n5bJahAzL68Gi80BZqdhzE/lCiUG3HCBA==`, `/mcp`. No installation or endpoint run is authorized by this document.
 
-OQ4 selects authenticated HTTP with a verified principal, verified origin, review/edit/submit/decline/cancel and receipt-only output. The [continuation contract](../specs/mcp-continuations.md) is pinned at SHA-256 `c83e0fa29bc5cde599445d6b5f4bdddc4924335df67125578992d6f7c39ef052`. Pin core `2026-07-28` at `a9a45238191648195b4ebff61afe88d9dfdc0a8b`; elicitation/MRTR are core capabilities, not an invented extension. Do not expand into URL elicitation, general server requests, sampling/roots, multi-round forms, durable standalone continuations or modern downstream stdio.
+OQ4 selects authenticated HTTP with a verified principal, verified origin, review/edit/submit/decline/cancel and receipt-only output. The [continuation contract](../specs/mcp-continuations.md) is pinned at SHA-256 `f9517feddf38247a7fabbb3fc87a42ee8a85b6d9d8372a9e83bd999b68b42bcc`. Pin core `2026-07-28` at `a9a45238191648195b4ebff61afe88d9dfdc0a8b`; elicitation/MRTR are core capabilities, not an invented extension. Do not expand into URL elicitation, general server requests, sampling/roots, multi-round forms, durable standalone continuations or modern downstream stdio.
+
+**SL-0 review status:** Stage-order amendment drafted and contract digest refreshed; panel ratification/merge and SL-0.3 acceptance remain pending. No implementation gate is marked complete.
 
 ## Interface Freeze Gates
 
@@ -60,7 +62,7 @@ All implementation lanes are externally gated above; only docs-only SL-0 may pre
 - **Interfaces consumed**: Frozen IF-0-MODERN-1 stage order and the accepted review ruling.
 - **Interfaces provided**: Ratified audit-first feature contract and refreshed contract digest; implementation remains externally gated.
 - test: Review every stage-row collision against the named inventory; no runtime test execution is authorized here.
-- impl: Amend the canonical stage table and associated prose to auth → scoped-audit/scan availability → route → policy → store readiness where applicable → lookup/ownership → feature checks. Feature unavailable wins audit-policy/audit-route collisions without effects; static uninstalled methods retain -32601. Policy checks needing owner equality occur only after private ownership validation; foreign callers cannot revoke records. This planning PR does not edit either spec.
+- impl: Amend the canonical stage table and associated prose to auth → scoped-audit/scan availability → route → policy → store readiness where applicable → lookup/ownership → feature checks. Feature unavailable wins audit-policy/audit-route collisions without effects; static uninstalled methods retain -32601. Policy checks needing owner equality occur only after private ownership validation; foreign callers cannot revoke records. SL-0 now supplies the canonical stage amendment for panel review; implementation and fixture work remain gated.
 - verify: Panel approval, `python3 scripts/check_plan_consistency.py plans/phase-plan-v14-*.md`, `git diff --check`; re-pin the amended contract digest in its phase plan.
 
 | Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
@@ -322,9 +324,10 @@ Private `.dev-skills/evidence/v14/ELICIT/<run>/host-acceptance.md` must have a p
 
 ## Contract gaps and required decisions
 
-- **E-G1 — ratified order, amendment pending**: `specs/mcp-continuations.md:54–55` still has policy before availability. SL-0 owns the separate canonical amendment adopting frozen adapter order: auth → audit/scan → route → policy → lookup/ownership. `test_elicit_refusal_order[audit_policy_collision]` and `[audit_route_collision]` must return -31002 unavailable without lookup or revocation. The decision is settled; merge the docs amendment and refresh the digest before E1 implementation. No canonical edit is part of this PR.
+- **E-G1 — amendment drafted, ratification pending**: The continuation contract now adopts auth → audit/scan → route → handle-independent policy → lookup/ownership, with owner-specific revocation only after private equality. Both audit collisions return -31002 unavailable without mutation. SL-0.3 remains pending panel acceptance; this does not enable E1.
+
 - **E-G2 — native API and host availability**: contract admission requires actual serialized native APIs and qualified host UI; neither a version label nor the private candidate profile proves them. E2 qualifies floor/candidate facilities after the external gate; H-E proves UI separately. Missing facilities disable the route, not ordinary calls.
-- **E-G3 — stale follow-up**: `specs/mcp-continuations.md:76` still calls integer/sentinel details an adapter follow-up; the canonical MODERN contract now fixes those values. Consume that frozen contract, do not reopen integer coercion. Correct the stale sentence at canonical closeout, not in this docs-only plan PR.
+- **E-G3 — stale follow-up**: The continuation follow-up now points to frozen MODERN integer/sentinel rules. No integer coercion or mirror implementation changes are authorized.
 
 ## Acceptance Criteria
 
