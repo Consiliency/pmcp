@@ -1016,7 +1016,8 @@ class GatewayServer:
         """Apply adapter refusal order after SDK transport/era admission.
 
         Handle gateway.invoke and prompt gets targeting the opted-in entry,
-        and every modern resource read (including unresolved bare URIs).
+        and modern downstream resource reads (including unresolved bare URIs).
+        First-party Skills and guidance reads keep their own handling.
         """
         from mcp.shared.inbound import InboundModernRoute, classify_inbound_request
         from pmcp.client.modern_adapter import validate_incoming_mirrors
@@ -1086,11 +1087,12 @@ class GatewayServer:
                         self._skills is not None
                         and self._skills.claim(name) is not None
                     )
-                    if (
-                        not claimed
-                        and name != GUIDANCE_RESOURCE_URI
-                        and self._resource_targets_modern(name)
-                    ):
+                    # First-party ownership precedes downstream routing.
+                    # Their handlers retain their own audit/refusal contract.
+                    if claimed or name == GUIDANCE_RESOURCE_URI:
+                        yield None
+                        return
+                    if self._resource_targets_modern(name):
                         resolved = resolve_resource_uri(
                             name,
                             self._client_manager.get_all_resources(),
@@ -1111,7 +1113,12 @@ class GatewayServer:
                 # unresolved/legacy/hidden URIs, without discovering their
                 # origin or distinguishing a hidden URI from a missing one.
                 try:
-                    self._require_scoped_audit()
+                    try:
+                        self._require_scoped_audit()
+                    except Exception:
+                        # Availability checks can fail outside the audit's
+                        # typed exception; never expose that as internal error.
+                        raise AdapterRefused("unavailable") from None
                     if parsed is not None:
                         await self._gateway_tools.admit_modern_invoke(
                             parsed,
@@ -1247,7 +1254,7 @@ class GatewayServer:
                 arguments=arguments,
                 result={"error_type": error_type},
             )
-        except ScopedAdvisorAuditError:
+        except Exception:
             logger.error("Scoped advisor audit channel failed")
             return False
         return True

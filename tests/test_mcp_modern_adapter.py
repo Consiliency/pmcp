@@ -6628,7 +6628,15 @@ async def test_preflight_transport_selection(
     [
         (operation, case)
         for operation in ("resources/read", "prompts/get")
-        for case in ("extra", "budget", "policy", "malformed", "audit_write")
+        for case in (
+            "extra",
+            "budget",
+            "policy",
+            "malformed",
+            "audit_write",
+            "audit_unavailable",
+            "audit_write_unexpected",
+        )
     ]
     + [("bare-resources/read", case) for case in ("extra", "budget", "malformed")],
 )
@@ -6696,9 +6704,17 @@ async def test_resource_prompt_mirrors(
                     if operation == "resources/read"
                     else "peer::greet"
                 )
-            if case == "audit_write":
+            if case == "audit_unavailable":
+
+                def unavailable() -> None:
+                    raise RuntimeError("audit availability sentinel")
+
+                monkeypatch.setattr(gw.server, "_require_scoped_audit", unavailable)
+            if case in ("audit_write", "audit_write_unexpected"):
 
                 def broken(**_: Any) -> None:
+                    if case == "audit_write_unexpected":
+                        raise RuntimeError("audit write sentinel")
                     raise ScopedAdvisorAuditError("fixed failure")
 
                 monkeypatch.setattr(audit, "record_invocation", broken)
@@ -6716,6 +6732,8 @@ async def test_resource_prompt_mirrors(
                         "budget": "budget_exceeded",
                         "policy": "access_denied",
                         "audit_write": "unavailable",
+                        "audit_unavailable": "unavailable",
+                        "audit_write_unexpected": "unavailable",
                     }[case],
                 )
             assert len(peer.requests) == before
@@ -6723,7 +6741,7 @@ async def test_resource_prompt_mirrors(
             records = validate_scoped_advisor_audit(audit.path)
             rows = [r for r in records if r["event"] == "audit.invocation"]
             # Successful resource/prompt operations have no refusal record.
-            assert len(rows) == (0 if case == "audit_write" else 1)
+            assert len(rows) == (0 if case.startswith("audit_write") else 1)
             if rows:
                 assert rows[0]["terminal_status"] == (
                     "denied" if case == "policy" else "failure"
@@ -6761,3 +6779,34 @@ def test_mirror_version_matches_body() -> None:
             version=REVISION,
         )
     assert caught.value.reason == "header_mismatch"
+
+
+async def test_guidance_read_keeps_first_party_mirror_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.server import GUIDANCE_RESOURCE_URI
+    from tests.test_mcp_skills_upstream import _modern
+
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer, ("resources/read",))
+        wire = _HttpGateway(gw, "shared-secret")
+        try:
+            headers, body = _modern("resources/read", uri=GUIDANCE_RESOURCE_URI)
+            headers["Authorization"] = "Bearer shared-secret-value"
+            headers["Mcp-Param-extra"] = SENTINEL
+            before = len(peer.requests)
+            hook = gw.server._server._pmcp_modern_http_scope
+            delattr(gw.server._server, "_pmcp_modern_http_scope")
+            try:
+                baseline = wire.client.post("/mcp", headers=headers, json=body)
+            finally:
+                gw.server._server._pmcp_modern_http_scope = hook
+            response = wire.client.post("/mcp", headers=headers, json=body)
+            assert (response.status_code, response.content) == (
+                baseline.status_code,
+                baseline.content,
+            )
+            assert len(peer.requests) == before
+        finally:
+            wire.close()
