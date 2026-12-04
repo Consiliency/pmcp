@@ -40,7 +40,7 @@ from typing import Any
 import anyio
 import httpx2
 
-from pmcp.client.modern_partitions import current_principal
+from pmcp.client.modern_partitions import RequestLocal, current_principal
 from pmcp.client.result_guard import sanitize_files_metadata
 from pmcp.types import ModernPeerConfig
 
@@ -1001,7 +1001,12 @@ class ModernAdapter:
             raise AdapterRefused("unqualified_route")
         if len(self._pending) >= self.limits.inflight:
             raise AdapterRefused("budget_exceeded")
-        principal = current_principal()
+        principal: Any = current_principal()
+        # Every request without a verified caller shares one share of the
+        # pool: a fresh request-local identity per request must not escape
+        # the per-caller bound (partitions stay per request).
+        if isinstance(principal, RequestLocal):
+            principal = "request-local"
         mine = sum(
             1 for entry in self._pending.values() if entry.principal == principal
         )

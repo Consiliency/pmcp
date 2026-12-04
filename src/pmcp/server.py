@@ -100,6 +100,7 @@ from pmcp.policy.policy import PolicyManager
 from pmcp.resource_routing import (
     GUIDANCE_RESOURCE_ID,
     GUIDANCE_RESOURCE_URI,
+    QUALIFIED_RESOURCE_PREFIX,
     ResourceReadRefused,
     UnknownResource,
     content_resource_uri,
@@ -1173,7 +1174,14 @@ class GatewayServer:
             # resolved against the caller's partition) once route, binding and
             # server policy allow it. The guidance URI above and a qualified
             # URI of any other origin send nothing to the peer (M1c-1b).
-            qualified = decode_qualified_resource_uri(uri_str)
+            # Qualified only in the exact canonical spelling resolution
+            # accepts: an uppercase or otherwise non-canonical prefix is
+            # refused invalid_uri below, before anything reaches the peer.
+            qualified = (
+                decode_qualified_resource_uri(uri_str)
+                if uri_str.startswith(QUALIFIED_RESOURCE_PREFIX)
+                else None
+            )
             if qualified is not None:
                 origin, downstream = qualified
                 target = f"{origin}::{downstream}"

@@ -2628,6 +2628,7 @@ REFUSAL_ORDER = [
     "all_hidden_ambiguous",
     "legacy_prompt_server_policy",
     "inflight_per_caller",
+    "inflight_request_local",
     "initialize_instructions_shared",
 ]
 
@@ -4581,10 +4582,31 @@ async def _c2_reserved_uri_before_fetch(
     await enabled(gw, peer, ("resources/read",))
     assert gw.manager._modern_partitions == {}
     before = len(peer.requests)
+    from pmcp.resource_routing import qualify_resource_uri
+
     for uri in ("pmcp://other/x", "pmcp://resource/bad", "PMCP://resource/abc"):
         with pytest.raises(ResourceReadRefused) as caught:
             await _read_wire(gw, uri)
         assert caught.value.reason == "invalid_uri"
+
+    # Two valid segments behind a non-canonical (uppercase) prefix: refused
+    # invalid_uri for the peer, allowed or denied, exactly as for another
+    # server -- no fetch, no -31004 oracle.
+    def upper(server: str) -> str:
+        tail = qualify_resource_uri(server, "mem://doc")[len("pmcp://resource/") :]
+        return "PMCP://RESOURCE/" + tail
+
+    answers = []
+    for denied in (False, True):
+        if denied:
+            gw.server._policy_manager._policy.resources.denylist.append(
+                "peer::mem://doc"
+            )
+        for server in ("peer", "other"):
+            with pytest.raises(ResourceReadRefused) as caught:
+                await _read_wire(gw, upper(server))
+            answers.append(caught.value.reason)
+    assert answers == ["invalid_uri"] * 4
     assert len(peer.requests) == before
 
 
@@ -4667,35 +4689,82 @@ async def _c2_inflight_per_caller(
     assert (await asyncio.wait_for(first, 5)).ok
 
 
-async def _c2_initialize_instructions_shared(
+async def _c2_inflight_request_local(
     gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
 ) -> None:
-    # The capability summary (the initialize instructions every caller
-    # receives) is computed from the shared catalog only: under a
-    # request-local principal no modern partition, the owner's included,
-    # contributes.
-    import ast
-    import inspect
+    # Requests without a verified caller share one share of the pool: with a
+    # per-caller bound of 1, only one of three concurrent unverified calls is
+    # in flight; the others are refused budget_exceeded.
+    from pmcp.client.modern_partitions import new_request_local
 
-    import pmcp.server as module
-    from pmcp.client.modern_partitions import bound_principal, new_request_local
-
+    gw.manager._modern_limits = dataclasses.replace(
+        gw.manager._modern_limits, inflight_per_caller=1
+    )
     await enabled(gw, peer)
-    assert gw.manager.get_tool("peer::echo") is not None
-    with bound_principal(new_request_local()):
-        assert [t for t in gw.manager.get_all_tools() if t.server_name == "peer"] == []
-    source = inspect.getsource(module.GatewayServer.initialize)
-    tree = ast.parse(source.lstrip())
-    bound = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.With)
-        and any(
-            "new_request_local" in ast.unparse(item.context_expr) for item in node.items
-        )
-        and "get_all_tools" in ast.unparse(node)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(seen: Seen) -> bytes:
+        entered.set()
+        await release.wait()
+        return _text_result(seen, "ok")
+
+    peer.override["tools/call"] = held
+    first = asyncio.create_task(_as(new_request_local(), lambda: gw.invoke(text="a")))
+    await asyncio.wait_for(entered.wait(), 5)
+    others = [
+        await _as(new_request_local(), lambda: gw.invoke(text="b")),
+        await _as(new_request_local(), lambda: gw.invoke(text="c")),
     ]
-    assert bound, "initialize computes its tools under a request-local principal"
+    # Each unverified request must first fetch its own catalog, and that
+    # fetch is what meets the shared bound: refused before any dispatch
+    # (unavailable: no catalog could be fetched within its share).
+    assert [refusal(out) for out in others] == ["unavailable"] * 2
+    assert len(peer.calls("tools/call")) == 1
+    # Without the shared key each fresh identity had its own share: both
+    # would have fetched and dispatched.
+    assert len(peer.calls("server/discover")) == 2
+    release.set()
+    assert (await asyncio.wait_for(first, 5)).ok
+
+
+async def _c2_initialize_instructions_shared(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # The real initialize, its startup side effects stubbed (no manifest, so
+    # no refresher and no spawns; no eager connects; no health monitor): the
+    # tools handed to the capability summary -- the initialize instructions
+    # every caller receives -- are the shared catalog's only, never the
+    # modern peer's, the owner's included.
+    import pmcp.server as module
+
+    captured: list[list[str]] = []
+
+    async def summary(tools: Any, **_k: Any) -> str:
+        captured.append(sorted(t.tool_id for t in tools))
+        return "summary"
+
+    async def no_connect(*_a: Any, **_k: Any) -> list[str]:
+        return []
+
+    def no_manifest(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("no manifest in this test")
+
+    async def no_refresh(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("the refresher must not run")
+
+    mp.setattr(module, "generate_capability_summary", summary)
+    mp.setattr(module, "_manifest_for", no_manifest)
+    mp.setattr(module, "refresh_all", no_refresh)
+    mp.setattr(gw.manager, "connect_all", no_connect)
+    mp.setattr(gw.manager, "start_health_monitor", lambda: None)
+    gw.manager._index_tools(
+        "legacy", [{"name": "shared_tool", "inputSchema": {"type": "object"}}]
+    )
+    gw.opt_in(peer.url)
+    await gw.server.initialize()
+    # The owner sees the peer's tool; the summary never did.
+    assert gw.manager.get_tool("peer::echo") is not None
+    assert captured == [["legacy::shared_tool"]]
 
 
 PART2.update(
@@ -4705,6 +4774,7 @@ PART2.update(
         "all_hidden_ambiguous": _c2_all_hidden_ambiguous,
         "legacy_prompt_server_policy": _c2_legacy_prompt_server_policy,
         "inflight_per_caller": _c2_inflight_per_caller,
+        "inflight_request_local": _c2_inflight_request_local,
         "initialize_instructions_shared": _c2_initialize_instructions_shared,
     }
 )
