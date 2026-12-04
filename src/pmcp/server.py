@@ -331,19 +331,20 @@ class _ModernWireError(MCPError):
 
 async def _modern_wire(work: Awaitable[Any]) -> Any:
     """Await a resource read or prompt get, answering a modern-peer refusal
-    as -31004 with data.reason and a relayable peer error under its own
-    code, each with a fixed message (v14 MODERN M1b). Anything else is
-    raised unchanged."""
+    as -31004 (header mismatch: -32020) with data.reason, and a relayable
+    peer error under its own code, each with a fixed message (v14 MODERN
+    M1b). Anything else is raised unchanged."""
     try:
         return await work
     except AdapterRefused as refused:
         reason = refused.reason
+        code = refused.code
     except ModernPeerError as peer_error:
         code = peer_error.code
         raise _ModernWireError(code, DOWNSTREAM_PEER_ERROR_MESSAGE) from None
     except ModernInternalError:
         raise _ModernWireError(INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE) from None
-    raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
+    raise _ModernWireError(code, ADAPTER_MESSAGE, {"reason": reason})
 
 
 async def _ensure_modern(manager: Any, method: str) -> None:
@@ -759,11 +760,12 @@ class GatewayServer:
                         result = await self._gateway_tools.invoke(arguments)
                     except AdapterRefused as refused:
                         # The modern downstream adapter's closed refusal:
-                        # -31004, the fixed message and only data.reason. A
+                        # Its closed code, fixed message and only data.reason. A
                         # policy refusal is recorded "denied". If the record
                         # cannot be written, the answer is withheld: the
                         # refusal is "unavailable", whatever the real reason.
                         reason = refused.reason
+                        code = refused.code
                         audited = self._record_modern_failure(
                             audited_name,
                             audited_arguments,
@@ -771,7 +773,7 @@ class GatewayServer:
                             "denied" if reason == "access_denied" else "failure",
                         )
                         raise _ModernWireError(
-                            ADAPTER_ERROR_CODE,
+                            code if audited else ADAPTER_ERROR_CODE,
                             ADAPTER_MESSAGE,
                             {"reason": reason if audited else "unavailable"},
                         ) from None
@@ -1087,7 +1089,7 @@ class GatewayServer:
         except _ModernWireError as error:
             error_type = (
                 "AdapterRefused"
-                if error.code == ADAPTER_ERROR_CODE
+                if error.code in (ADAPTER_ERROR_CODE, -32020)
                 else "ModernInternalError"
                 if error.code == INTERNAL_ERROR
                 else "ModernPeerError"
