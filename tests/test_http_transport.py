@@ -2661,6 +2661,7 @@ _REQUEST_TYPES = frozenset(
 #: classification), each reviewed (rev 30). Passing request metadata to one
 #: is not a sink, and its result is not tainted.
 _REQUEST_CLASSIFIERS: dict[str, str] = {
+    "validate_incoming_mirrors": "returns None or raises a fixed, value-free mirror refusal",
     "check_accept_headers": "SDK Accept classification: two booleans",
     "security.validate_request": "SDK transport check: None or a fixed error response; "
     "the result is used only as an admission decision",
@@ -2676,6 +2677,7 @@ _REQUEST_CLASSIFIERS: dict[str, str] = {
     "_modern_marker": "a bool: exactly one MCP-Protocol-Version equal to the marker",
     "_declared_over_cap": "a bool: a decimal Content-Length over the body cap",
     "hmac.compare_digest": "a bool: the shared-secret check",
+    "type": "the type used for an exact scalar-id validation decision",
     "bool": "a bool",
     "len": "a count",
     "isinstance": "a bool",
@@ -2686,6 +2688,21 @@ _REQUEST_CLASSIFIERS: dict[str, str] = {
 #: Callees that receive request metadata and are not sinks, each reviewed:
 #: their result stays tainted (rev 30).
 _REQUEST_PROPAGATORS: dict[str, str] = {
+    "getattr": "attribute lookup; result retains request taint",
+    "_HTTP_REQUEST.set": "request-local scope/principal binding",
+    "_HTTP_REQUEST.reset": "restores the previous request context",
+    "bound_principal": "binds a caller identity without rendering it",
+    "_PRINCIPAL.set": "request-local caller binding",
+    "_PRINCIPAL.reset": "restores the previous caller context",
+    "self._modern_partitions.pop": "drops a caller cache",
+    "self._reclaim_partition_lock": "removes an unused caller lock",
+    "self._modern_partition_locks.get": "looks up the caller lock",
+    "SimpleNamespace": "request context wrapper used only to select the principal",
+    "principal_of": "selects the authenticated caller partition; never rendered",
+    "bound_http_request": "binds the request principal for preflight and dispatch",
+    "self._client_manager.drop_modern_partition": "drops the request-local caller cache",
+    "_validated_jsonrpc_id": "validates an exact int/string body id; stays tainted "
+    "except in a JSON-RPC envelope with proven parsed-body provenance",
     "next": "selects the first raw protocol version for the SDK era decision; "
     "the result remains tainted",
     "modern_refusal_response": "ASGI send of the closed preflight refusal; "
@@ -2923,9 +2940,122 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
             out |= set(positional)
         return out
 
-    def visit(function: ast.AST, inherited: set[str]) -> None:
+    def visit(
+        function: ast.AST,
+        inherited: set[str],
+        inherited_body: dict[str, str] | None = None,
+    ) -> None:
         names = set(inherited) | sources(function) | held
         nodes = _own_nodes(function)
+        # A name is not provenance. Trace the one permitted echo from the
+        # request receive callable, through the bounded body read and JSON
+        # parser. Any other assignment or container write invalidates it.
+        body_origins = dict(inherited_body or {})
+        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for parameter in (
+            *function.args.posonlyargs,
+            *function.args.args,
+            *function.args.kwonlyargs,
+            *([function.args.vararg] if function.args.vararg else []),
+            *([function.args.kwarg] if function.args.kwarg else []),
+        ):
+            body_origins.pop(parameter.arg, None)
+        for parameter in _taint_sources(function):
+            body_origins[parameter] = "request"
+        writes: dict[str, list[tuple[ast.AST | None, int | None]]] = {}
+        poisoned: set[str] = set()
+        for node in nodes:
+            if isinstance(
+                node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)
+            ):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        writes.setdefault(target.id, []).append((node.value, None))
+                    elif isinstance(target, (ast.Tuple, ast.List)):
+                        for index, item in enumerate(target.elts):
+                            if isinstance(item, ast.Name):
+                                writes.setdefault(item.id, []).append(
+                                    (node.value, index)
+                                )
+                    elif isinstance(target, ast.Subscript):
+                        if isinstance(target.value, ast.Name):
+                            poisoned.add(target.value.id)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in _CONTAINER_STORES and isinstance(
+                    node.func.value, ast.Name
+                ):
+                    poisoned.add(node.func.value.id)
+        # The supported proof deliberately excludes aliases of parsed data:
+        # they could mutate the id through a different name. Fail closed on
+        # any such alias, rather than assuming an alias is read-only.
+        parsed_candidates = {
+            name
+            for name, assignments in writes.items()
+            if any(
+                isinstance(value, ast.Call) and _callee(value) == "load_json"
+                for value, _ in assignments
+            )
+        } | {name for name, kind in body_origins.items() if kind == "parsed"}
+        for assignments in writes.values():
+            for value, _ in assignments:
+                if isinstance(value, ast.Name) and value.id in parsed_candidates:
+                    poisoned.add(value.id)
+        for name in writes.keys() | poisoned:
+            body_origins.pop(name, None)
+
+        def origin(value: ast.AST | None, index: int | None) -> str | None:
+            if index is None and isinstance(value, ast.Attribute):
+                if value.attr == "_receive" and isinstance(value.value, ast.Name):
+                    if body_origins.get(value.value.id) == "request":
+                        return "receive"
+            if index == 0 and isinstance(value, ast.Await):
+                call = value.value
+                if (
+                    isinstance(call, ast.Call)
+                    and _callee(call) == "bounded_wait"
+                    and call.args
+                ):
+                    read = call.args[0]
+                    if (
+                        isinstance(read, ast.Call)
+                        and _callee(read) == "_read_body_capped"
+                        and read.args
+                    ):
+                        receiver = read.args[0]
+                        if (
+                            isinstance(receiver, ast.Name)
+                            and body_origins.get(receiver.id) == "receive"
+                        ):
+                            return "bytes"
+            if (
+                index is None
+                and isinstance(value, ast.Call)
+                and _callee(value) == "load_json"
+                and value.args
+            ):
+                raw = value.args[0]
+                if isinstance(raw, ast.Name) and body_origins.get(raw.id) == "bytes":
+                    return "parsed"
+            return None
+
+        for _ in range(len(writes)):
+            before_origins = dict(body_origins)
+            for name, assignments in writes.items():
+                if name in poisoned:
+                    continue
+                non_null = [
+                    (v, i)
+                    for v, i in assignments
+                    if not isinstance(v, ast.Constant) or v.value is not None
+                ]
+                kinds = {origin(v, i) for v, i in non_null}
+                if len(kinds) == 1 and None not in kinds:
+                    body_origins[name] = next(iter(kinds))
+            if body_origins == before_origins:
+                break
         changed = True
         while changed:
             before = len(names)
@@ -2983,7 +3113,7 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                     and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     and node in _own_children(function)
                 ):
-                    visit(node, names)
+                    visit(node, names, body_origins)
             return
         for node in nodes:
             if isinstance(node, ast.Call):
@@ -3004,7 +3134,12 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                         [ast.unparse(key) if key else None for key in envelope.keys]
                         == ["'jsonrpc'", "'id'", "'error'"]
                         and ast.unparse(envelope.values[0]) == "'2.0'"
-                        and ast.unparse(envelope.values[1]) == "body_payload['id']"
+                        and isinstance(envelope.values[1], ast.Call)
+                        and _callee(envelope.values[1]) == "_validated_jsonrpc_id"
+                        and len(envelope.values[1].args) == 1
+                        and not envelope.values[1].keywords
+                        and isinstance(envelope.values[1].args[0], ast.Name)
+                        and body_origins.get(envelope.values[1].args[0].id) == "parsed"
                     ):
                         values = [envelope.values[2], *(k.value for k in node.keywords)]
                 if not any(_tainted(v, names) for v in values):
@@ -3051,7 +3186,7 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                 node, (ast.FunctionDef, ast.AsyncFunctionDef)
             ):
                 if node in _own_children(function):
-                    visit(node, names)
+                    visit(node, names, body_origins)
 
     def _own_children(function: ast.AST) -> list[ast.AST]:
         out: list[ast.AST] = []
@@ -3103,6 +3238,41 @@ _R = "from starlette.requests import Request\n"
 #: Round-28 claude N1's 22 shapes, and a comprehension (rev 30): each must
 #: be flagged.
 _REQUEST_SINK_SHAPES: dict[str, str] = {
+    "forged validated body id": _R
+    + "def f(request: Request):\n    body_payload = {'id': request.headers['authorization']}\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(body_payload), 'error': None})\n",
+    "header parsed as body": _R
+    + "def f(request: Request):\n    parsed = load_json(request.headers['authorization'], source='request body')\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})\n",
+    "overwritten parsed body": _R
+    + "async def f(request: Request):\n    receive = request._receive\n"
+    + "    raw, large = await bounded_wait(_read_body_capped(receive, 100), timeout=1)\n"
+    + "    parsed = load_json(raw, source='request body')\n    parsed = {'id': request.headers['authorization']}\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})\n",
+    "mutated parsed body": _R
+    + "async def f(request: Request):\n    receive = request._receive\n"
+    + "    raw, large = await bounded_wait(_read_body_capped(receive, 100), timeout=1)\n"
+    + "    parsed = load_json(raw, source='request body')\n    parsed['id'] = request.headers['authorization']\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})\n",
+    "unvalidated parsed id": _R
+    + "async def f(request: Request):\n    receive = request._receive\n"
+    + "    raw, large = await bounded_wait(_read_body_capped(receive, 100), timeout=1)\n"
+    + "    body_payload = load_json(raw, source='request body')\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': body_payload['id'], 'error': None})\n",
+    "aliased parsed body": _R
+    + "async def f(request: Request):\n    receive = request._receive\n"
+    + "    raw, large = await bounded_wait(_read_body_capped(receive, 100), timeout=1)\n"
+    + "    parsed = load_json(raw, source='request body')\n    alias = parsed\n    alias['id'] = request.headers['authorization']\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})\n",
+    "shadowed parsed body": _R
+    + "async def f(request: Request):\n    receive = request._receive\n"
+    + "    raw, large = await bounded_wait(_read_body_capped(receive, 100), timeout=1)\n"
+    + "    parsed = load_json(raw, source='request body')\n"
+    + "    def render(parsed):\n"
+    + "        return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})\n",
+    "forged body id": _R
+    + "def f(request: Request):\n    body_payload = {'id': request.headers['authorization']}\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': body_payload['id'], 'error': None})\n",
     "refusal error": _R
     + "def f(request: Request):\n    body_payload = request.json()\n"
     + "    return JSONResponse({'jsonrpc': '2.0', 'id': body_payload['id'], 'error': request.headers['x']})\n",
@@ -3167,8 +3337,10 @@ _REQUEST_SINK_SHAPES: dict[str, str] = {
 #: Shapes that must not be flagged: decisions and reviewed classifiers.
 _REQUEST_SAFE_SHAPES: dict[str, str] = {
     "refusal request id": _R
-    + "def f(request: Request):\n    body_payload = request.json()\n"
-    + "    return JSONResponse({'jsonrpc': '2.0', 'id': body_payload['id'], 'error': None})\n",
+    + "async def f(request: Request):\n    receive = request._receive\n"
+    + "    raw, large = await bounded_wait(_read_body_capped(receive, 100), timeout=1)\n"
+    + "    parsed = load_json(raw, source='request body')\n"
+    + "    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})\n",
     "classifier": _R
     + "def f(request: Request):\n    logger.debug('%s', _accept_class(request.headers.get('accept', '')))\n",
     "presence": _R
@@ -3214,3 +3386,34 @@ def test_every_reviewed_request_callee_is_used() -> None:
         if name not in called
     )
     assert not unused, unused
+
+
+def test_modern_preflight_request_metadata_is_scanned() -> None:
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "src/pmcp/server.py"
+    tree = ast.parse(path.read_text())
+    scope = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_modern_http_scope"
+    )
+    leak = ast.parse("logger.info(request.headers['authorization'])").body[0]
+    leak.lineno = 999999
+    leak.value.lineno = 999999
+    scope.body.append(leak)
+    assert 999999 in _request_metadata_sinks(tree)
+
+
+@pytest.mark.parametrize("value", [None, True, False, 1.0, [], {}, b"secret"])
+def test_preflight_id_refuses_non_scalar(value: object) -> None:
+    from pmcp.transport.http import _validated_jsonrpc_id
+
+    assert _validated_jsonrpc_id({"id": value}) is None
+
+
+@pytest.mark.parametrize("value", [0, 1, -1, "request-id"])
+def test_preflight_id_retains_scalar(value: int | str) -> None:
+    from pmcp.transport.http import _validated_jsonrpc_id
+
+    assert _validated_jsonrpc_id({"id": value}) == value

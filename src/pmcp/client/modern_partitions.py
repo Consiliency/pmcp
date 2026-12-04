@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import contextvars
 import itertools
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -65,13 +65,15 @@ _PRINCIPAL: contextvars.ContextVar[Principal] = contextvars.ContextVar(
 )
 
 
-_HTTP_REQUEST: contextvars.ContextVar[tuple[dict[str, Any], Principal] | None] = (
-    contextvars.ContextVar("pmcp_modern_http_request", default=None)
-)
+_HTTP_REQUEST: contextvars.ContextVar[
+    tuple[MutableMapping[str, Any], Principal] | None
+] = contextvars.ContextVar("pmcp_modern_http_request", default=None)
 
 
 @contextmanager
-def bound_http_request(scope: dict[str, Any], principal: Principal) -> Iterator[None]:
+def bound_http_request(
+    scope: MutableMapping[str, Any], principal: Principal
+) -> Iterator[None]:
     """A trusted request scope identity, never a caller-supplied partition key."""
     token = _HTTP_REQUEST.set((scope, principal))
     try:

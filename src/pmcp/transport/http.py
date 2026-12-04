@@ -348,6 +348,12 @@ def _envelope_problem(request_body: bytes) -> str:
     return "the request is not a JSON-RPC message"
 
 
+def _validated_jsonrpc_id(body: Any) -> int | str | None:
+    """Only a parsed JSON-RPC body's scalar id can be echoed."""
+    value = body.get("id") if isinstance(body, dict) else None
+    return value if type(value) in (int, str) else None
+
+
 def value_free_rejection(body: bytes, request_body: bytes | None) -> bytes:
     """`body`, when it is a JSON-RPC error with `id: null` (one the SDK wrote
     outside any exchange), rebuilt value-free: a parse or envelope rejection
@@ -1219,7 +1225,7 @@ def create_http_app(
                         modern_refusal_response = JSONResponse(
                             {
                                 "jsonrpc": "2.0",
-                                "id": body_payload["id"],
+                                "id": _validated_jsonrpc_id(body_payload),
                                 "error": error,
                             },
                             status_code=400 if error["code"] == -32020 else 200,

@@ -16,6 +16,7 @@ from collections.abc import Awaitable, AsyncIterator
 from typing import Any, Literal
 
 import jsonschema
+from starlette.requests import Request
 import pydantic
 from mcp.server import Server
 from mcp.server.context import ServerRequestContext
@@ -1010,12 +1011,12 @@ class GatewayServer:
 
     @asynccontextmanager
     async def _modern_http_scope(
-        self, request: Any, body: Any
+        self, request: Request, body: Any
     ) -> AsyncIterator[dict[str, Any] | None]:
         """Apply adapter refusal order after SDK transport/era admission.
 
-        Handle gateway.invoke, resource reads and prompt gets targeting the
-        opted-in entry. Other routes retain their existing SDK validation.
+        Handle gateway.invoke and prompt gets targeting the opted-in entry,
+        and every modern resource read (including unresolved bare URIs).
         """
         from mcp.shared.inbound import InboundModernRoute, classify_inbound_request
         from pmcp.client.modern_adapter import validate_incoming_mirrors
@@ -1080,6 +1081,7 @@ class GatewayServer:
                         yield None
                         return
                     name = resource.uri
+                    audit_name = "resources/read"
                     claimed = (
                         self._skills is not None
                         and self._skills.claim(name) is not None
@@ -1098,12 +1100,16 @@ class GatewayServer:
                         target = resolved.resource_id
                         allowed = self._policy_manager.is_resource_allowed(target)
                 if (
-                    target is None
+                    (target is None and method != "resources/read")
                     or not isinstance(name, str)
                     or not isinstance(method, str)
                 ):
                     yield None
                     return
+                # Even a cold caller partition must refuse resource mirrors
+                # before fetching. Apply the same resource envelope check to
+                # unresolved/legacy/hidden URIs, without discovering their
+                # origin or distinguishing a hidden URI from a missing one.
                 try:
                     self._require_scoped_audit()
                     if parsed is not None:
@@ -1112,7 +1118,7 @@ class GatewayServer:
                             time.monotonic(),
                             self._gateway_tools._extract_trace_context(arguments),
                         )
-                    else:
+                    elif target is not None:
                         # Resources/prompts have no tool-schema exclusion to
                         # fetch. Bound mirrors before the handler's catalog
                         # refresh so a refusal makes no peer contact.

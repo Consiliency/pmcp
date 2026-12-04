@@ -6623,17 +6623,27 @@ async def test_preflight_transport_selection(
             wire.close()
 
 
-@pytest.mark.parametrize("operation", ["resources/read", "prompts/get"])
 @pytest.mark.parametrize(
-    "case", ["extra", "budget", "policy", "malformed", "audit_write"]
+    ("operation", "case"),
+    [
+        (operation, case)
+        for operation in ("resources/read", "prompts/get")
+        for case in ("extra", "budget", "policy", "malformed", "audit_write")
+    ]
+    + [("bare-resources/read", case) for case in ("extra", "budget", "malformed")],
 )
+@pytest.mark.parametrize("mode", ["shared-secret", "none", "resource-server"])
 async def test_resource_prompt_mirrors(
+    mode: str,
     operation: str,
     case: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    bare = operation == "bare-resources/read"
+    if bare:
+        operation = "resources/read"
     from tests.test_mcp_skills_upstream import _message, _modern
     from pmcp.resource_routing import qualify_resource_uri
     from pmcp.scoped_advisor_audit import (
@@ -6648,22 +6658,32 @@ async def test_resource_prompt_mirrors(
             AdapterLimits(), header_value_bytes=128
         )
         await enabled(gw, peer, ("resources/read", "prompts/get"))
-        wire = _HttpGateway(gw, "shared-secret")
+        wire = _HttpGateway(gw, mode)
         audit = ScopedAdvisorAudit(
             tmp_path / "audit.jsonl", policy_digest="test-policy"
         )
         gw.server._scoped_advisor_audit = audit
         try:
             params = (
-                {"uri": qualify_resource_uri("peer", "mem://doc")}
+                {
+                    "uri": "mem://doc"
+                    if bare
+                    else qualify_resource_uri("peer", "mem://doc")
+                }
                 if operation == "resources/read"
                 else {"name": "peer::greet"}
             )
             headers, body = _modern(operation, **params)
-            headers["Authorization"] = "Bearer shared-secret-value"
+            if mode == "shared-secret":
+                headers["Authorization"] = "Bearer shared-secret-value"
+            elif mode == "resource-server":
+                headers["Authorization"] = f"Bearer {_bearer('warm')}"
             assert "result" in _message(
                 wire.client.post("/mcp", headers=headers, json=body)
             )
+            if mode == "resource-server":
+                # A different verified caller has not fetched its partition.
+                headers["Authorization"] = f"Bearer {_bearer('cold')}"
             before = len(peer.requests)
             if case == "policy":
                 policy = gw.server._policy_manager._policy
