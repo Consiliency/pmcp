@@ -2606,6 +2606,10 @@ REFUSAL_ORDER = [
     "audit_uncorrelated",
     "internal_connection_error",
     "internal_timeout_error",
+    # #545 (M1c-1)
+    "bare_uri_no_oracle",
+    "prompts_list_server_policy",
+    "audit_integral_float",
 ]
 
 
@@ -2900,8 +2904,13 @@ async def test_refusal_order_r1(
                 {"reason": "access_denied"},
             )
             # The modern origin's resource read answers the adapter refusal
-            # too (M1b part 2; it was "Resource blocked by policy").
-            assert await _read_wire(gw, "mem://doc") == (
+            # too (M1b part 2; it was "Resource blocked by policy"), in its
+            # qualified form; a bare URI answers like a nonexistent one.
+            from pmcp.resource_routing import qualify_resource_uri
+
+            with pytest.raises(ValueError, match="Unknown resource"):
+                await _read_wire(gw, "mem://doc")
+            assert await _read_wire(gw, qualify_resource_uri("peer", "mem://doc")) == (
                 -31004,
                 ADAPTER_MESSAGE,
                 {"reason": "access_denied"},
@@ -3276,12 +3285,15 @@ async def _p2_resource_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) 
 
     await enabled(gw, peer, ("resources/read",))
     gw.server._policy_manager._policy.resources.denylist.append("peer::mem://doc")
-    for uri in ("mem://doc", qualify_resource_uri("peer", "mem://doc")):
-        assert await _read_wire(gw, uri) == (
-            -31004,
-            ADAPTER_MESSAGE,
-            {"reason": "access_denied"},
-        )
+    # The qualified form names the origin: access_denied. A bare URI answers
+    # what a nonexistent one does (#545, M1c-1).
+    assert await _read_wire(gw, qualify_resource_uri("peer", "mem://doc")) == (
+        -31004,
+        ADAPTER_MESSAGE,
+        {"reason": "access_denied"},
+    )
+    with pytest.raises(ValueError, match="Unknown resource"):
+        await _read_wire(gw, "mem://doc")
     assert peer.calls("resources/read") == []
     gw.server._policy_manager._policy.resources.denylist.clear()
     result = await _read_wire(gw, "mem://doc")
@@ -3669,5 +3681,97 @@ PART2.update(
         "internal_timeout_error": lambda gw, peer, mp: _r2_internal_raised(
             gw, peer, mp, TimeoutError(SENTINEL)
         ),
+    }
+)
+
+
+async def _c1_bare_uri_no_oracle(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # A bare URI of a modern resource the policy hides answers exactly what a
+    # nonexistent URI answers; only the qualified form names the origin and
+    # gets access_denied.
+    from pmcp.resource_routing import qualify_resource_uri
+
+    await enabled(gw, peer, ("resources/read",))
+    resources = gw.server._policy_manager._policy.resources
+    for denied in (["peer::mem://doc"], ["*"]):
+        resources.denylist[:] = denied
+        answers = []
+        for uri in ("mem://doc", "mem://none"):
+            with pytest.raises(ValueError) as caught:
+                await _read_wire(gw, uri)
+            answers.append(str(caught.value).replace(uri, "<uri>"))
+        assert answers[0] == answers[1] == "Unknown resource: <uri>"
+        assert await _read_wire(gw, qualify_resource_uri("peer", "mem://doc")) == (
+            -31004,
+            ADAPTER_MESSAGE,
+            {"reason": "access_denied"},
+        )
+    resources.denylist.clear()
+    result = await _read_wire(gw, "mem://doc")
+    assert [c.text for c in result.contents] == ["doc-body"]
+    assert len(peer.calls("resources/read")) == 1
+
+
+async def _c1_prompts_list_server_policy(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # prompts/list applies the server-level policy, as resources/list does.
+    await enabled(gw, peer, ("prompts/get",))
+
+    async def listed() -> list[str]:
+        result = await gw.server._handle_list_prompts(None, None)  # type: ignore[arg-type]
+        return [p.name for p in result.prompts]
+
+    assert "peer::greet" in await listed()
+    deny_server(gw, deny=("peer",))
+    assert "peer::greet" not in await listed()
+    deny_server(gw)
+    assert "peer::greet" in await listed()
+
+
+async def _c1_audit_integral_float(
+    gw: Gateway, peer: Peer, mp: pytest.MonkeyPatch
+) -> None:
+    # An integral float the gate and the allowed path accept (5000.0 for an
+    # integer) is a modern call like 5000 is: audit unavailable answers the
+    # modern refusal for the modern entry, the legacy answer for another.
+    await enabled(gw, peer)
+
+    def call(tool_id: str, timeout: Any) -> tuple[str, dict[str, Any]]:
+        return (
+            "tools/call",
+            {
+                "name": "gateway.invoke",
+                "arguments": {
+                    "tool_id": tool_id,
+                    "arguments": {},
+                    "options": {"timeout_ms": timeout},
+                },
+            },
+        )
+
+    with mp.context() as patch:
+        _audit_down(gw, patch)
+        integral, whole, other = await upstream(
+            gw,
+            [
+                call("peer::echo", 5000.0),
+                call("peer::echo", 5000),
+                call("other::echo", 5000.0),
+            ],
+        )
+    wire_refused(integral, "unavailable")
+    wire_refused(whole, "unavailable")
+    assert "error" not in other or other["error"].get("code") != -31004
+    assert peer.calls("tools/call") == []
+
+
+PART2.update(
+    {
+        "bare_uri_no_oracle": _c1_bare_uri_no_oracle,
+        "prompts_list_server_policy": _c1_prompts_list_server_policy,
+        "audit_integral_float": _c1_audit_integral_float,
     }
 )

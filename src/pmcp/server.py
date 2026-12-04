@@ -94,6 +94,7 @@ from pmcp.resource_routing import (
     ResourceReadRefused,
     UnknownResource,
     content_resource_uri,
+    decode_qualified_resource_uri,
     listed_resource_uris,
     redact_resource_result,
     resolve_resource_uri,
@@ -928,7 +929,11 @@ class GatewayServer:
         try:
             if gate_error_for(arguments, tool.input_schema) is not None:
                 return False
-            parsed = InvokeInput.model_validate(arguments, strict=True)
+            # The gate above already refuses every shape a lax model would
+            # coerce (a string for a number, an integer for a boolean), so
+            # the model here admits exactly what the allowed path admits --
+            # an integral float such as 5000.0 included.
+            parsed = InvokeInput.model_validate(arguments)
         except Exception:
             return False
         if self._scoped_advisor_audit is not None and parsed.run_correlation_id is None:
@@ -1106,6 +1111,19 @@ class GatewayServer:
             except UnknownResource:
                 raise ValueError(f"Unknown resource: {uri_str}") from None
 
+            # A bare (unqualified) URI resolves from the whole catalog, so a
+            # modern resource the policy hides answers exactly what a
+            # nonexistent one does; only its qualified form, which names the
+            # origin itself, gets the adapter's access_denied.
+            resource_allowed = self._policy_manager.is_server_allowed(
+                resolved.server_name
+            ) and self._policy_manager.is_resource_allowed(resolved.resource_id)
+            if (
+                not resource_allowed
+                and decode_qualified_resource_uri(uri_str) is None
+                and _is_modern_target(self._client_manager, resolved.resource_id)
+            ):
+                raise ValueError(f"Unknown resource: {uri_str}")
             # The modern origin's stage-2 order first: route, then policy
             # (server and resource), then an installed peer -- -31004 with
             # data.reason (v14 MODERN M1b part 2).
@@ -1206,6 +1224,9 @@ class GatewayServer:
                 p
                 for p in prompts
                 if self._policy_manager.is_prompt_allowed(p.prompt_id)
+                # The server-level policy too, as resources/list applies it:
+                # a denied server's prompts are not listed.
+                and self._policy_manager.is_server_allowed(p.server_name)
             ]
             prompts_list = [
                 Prompt(
