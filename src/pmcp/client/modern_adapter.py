@@ -985,6 +985,8 @@ class ModernPending:
     #: The caller itself (a request-local caller's own request), for
     #: per-caller listings; ``principal`` is its accounting share.
     owner: Any = None
+    scope: anyio.CancelScope | None = None
+    absolute_deadline: float = float("inf")
 
 
 @dataclass
@@ -1109,12 +1111,14 @@ class ModernAdapter:
     ) -> dict[str, Any]:
         """One POST: its own client, response context and cleanup, all in
         this task. Returns the admitted ``result``."""
-        body = {
+        body: dict[str, Any] = {
             "jsonrpc": "2.0",
             "id": request_id,
             "method": method,
             "params": {**params, "_meta": self._meta()},
         }
+        if method == "tools/call":
+            body["params"]["_meta"]["progressToken"] = request_id
         content = json.dumps(body, separators=(",", ":")).encode("utf-8")
         headers = self._headers(method, name, argument_headers)
         dispatched = False
@@ -1138,12 +1142,19 @@ class ModernAdapter:
                     headers=headers,
                     extensions={"trace": self._trace},
                 )
-                response = await client.send(request, stream=True)
-                dispatched = True
                 try:
-                    return await self._read_response(response, request_id)
+                    response = await client.send(request, stream=True)
+                    dispatched = True
+                    try:
+                        return await self._read_response(response, request_id)
+                    finally:
+                        with anyio.CancelScope(shield=True):
+                            await response.aclose()
                 finally:
-                    await response.aclose()
+                    # Keep the request's admission and context owner until
+                    # its transport cleanup has finished, even at a deadline.
+                    with anyio.CancelScope(shield=True):
+                        await client.aclose()
         except (AdapterRefused, ModernPeerError):
             raise
         except _NotLoopback:
@@ -1161,6 +1172,13 @@ class ModernAdapter:
             else:
                 reason = "outcome_uncertain"
         raise AdapterRefused(reason or "outcome_uncertain")
+
+    def _sanitize_envelope(self, message: Any, request_id: int) -> Any:
+        clean, dropped = sanitize_files_metadata(message)
+        entry = self._pending.get(request_id)
+        if dropped and self.drop_sink is not None and entry is not None:
+            self.drop_sink(entry.method, dropped)
+        return clean
 
     async def _read_response(
         self, response: httpx2.Response, request_id: int
@@ -1190,8 +1208,26 @@ class ModernAdapter:
                     max_depth=limits.json_depth,
                     max_nodes=limits.json_nodes,
                 )
+                message = self._sanitize_envelope(message, request_id)
                 if isinstance(message, dict) and "id" not in message:
-                    # A notification: never attributed to this request here.
+                    entry = self._pending.get(request_id)
+                    params = message.get("params")
+                    if (
+                        entry is not None
+                        and entry.method == "tools/call"
+                        and entry.scope is not None
+                        and anyio.current_time() < entry.scope.deadline
+                        and message.get("jsonrpc") == "2.0"
+                        and message.get("method") == "notifications/progress"
+                        and isinstance(params, dict)
+                        and type(params.get("progressToken")) is int
+                        and params["progressToken"] == request_id
+                        and type(params.get("progress")) in (int, float)
+                    ):
+                        entry.scope.deadline = min(
+                            anyio.current_time() + entry.timeout_s,
+                            entry.absolute_deadline,
+                        )
                     continue
                 return admit_envelope(message, request_id)
             # The stream ended cleanly without this request's response.
@@ -1210,6 +1246,7 @@ class ModernAdapter:
             max_depth=limits.json_depth,
             max_nodes=limits.json_nodes,
         )
+        message = self._sanitize_envelope(message, request_id)
         result = admit_envelope(message, request_id)
         if status != 200:
             # A result under a non-200 status is not a result.
@@ -1225,6 +1262,7 @@ class ModernAdapter:
         timeout_s: float,
         label: str = "",
         argument_headers: dict[str, str] | None = None,
+        absolute_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Admit, dispatch once and classify one request."""
         owner: Any = current_principal()
@@ -1259,10 +1297,20 @@ class ModernAdapter:
         )
         timed_out = False
         try:
-            with anyio.fail_after(timeout_s):
+            entry = self._pending[request_id]
+            entry.absolute_deadline = anyio.current_time() + (
+                absolute_timeout_s if absolute_timeout_s is not None else timeout_s
+            )
+            with anyio.fail_after(
+                min(timeout_s, entry.absolute_deadline - anyio.current_time())
+            ) as scope:
+                entry.scope = scope
                 result = await self._exchange(
                     method, params, name, request_id, argument_headers
                 )
+                # A shielded cleanup may finish after the terminal deadline
+                # without another cancellation checkpoint. Discard that reply.
+                timed_out = anyio.current_time() >= scope.deadline
         except TimeoutError:
             timed_out = True
         finally:
@@ -1417,6 +1465,7 @@ class ModernAdapter:
         timeout_s: float,
         label: str = "",
         input_schema: dict[str, Any] | None = None,
+        absolute_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """One ordinary operation on an allowed route."""
         if self._disabled:
@@ -1438,6 +1487,7 @@ class ModernAdapter:
             timeout_s=timeout_s,
             label=label,
             argument_headers=mirrors,
+            absolute_timeout_s=absolute_timeout_s,
         )
 
 

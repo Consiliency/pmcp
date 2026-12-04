@@ -166,75 +166,13 @@ Use the OQ11 `@modelcontextprotocol/server-everything@2.4.0` integrity pin in th
 
 Run serially in prepared environments with isolated HOME and XDG config before imports/collection, npm config overrides unset, and no pytest worker addopts. Use only synthetic identities and loopback fakes for pytest. Record head, environment, exact selectors, outcomes, skips and private evidence directory outside runner scratch. Book heavy/production-limit runs on the designated test host. Run SDK 2.2.0 then 2.3.0 serially in their respective prepared environments for actual dispatch/mirror and probe controls. Keep each release’s logs separate. Use Bash for all commands. Run only the current packet during development. At closeout run the following sequence under booking on the designated test host:
 
-```bash
-set -eu
-unset PYTEST_ADDOPTS
-: "${test_process_home:?fresh private directory for this run}"
-export HOME="$test_process_home" XDG_CONFIG_HOME="$test_process_home/config"
-mkdir -p "$XDG_CONFIG_HOME"
-while IFS= read -r var; do
-  case "$var" in npm_config_*|NPM_CONFIG_*) unset "$var" ;; esac
-done < <(compgen -e)
-: "${test_evidence_dir:?private durable directory for this packet and SDK}"
-verify_sdk() {
-  local version=$1
-  shift
-  "$@" -c 'import sys; from importlib.metadata import version; assert version("mcp") == sys.argv[1]' "$version"
-  local family file node ids case_id family_count=0
-  local expected="$test_evidence_dir/$version.expected"
-  : > "$expected"
-  while IFS='|' read -r _ family ids _; do
-    case "$family" in
-      ' test_operator_gate ') file=config ;;
-      ' test_peer_controls ') file=probe ;;
-      ' test_'*' ') file=adapter ;;
-      *) continue ;;
-    esac
-    family=${family// /}
-    family_count=$((family_count + 1))
-    [[ -n ${ids// /} ]] || return 1
-    local mark='not slow and not live'
-    if [[ $family == test_production_limits ]]; then mark=slow; fi
-    node="tests/test_mcp_modern_${file}.py::$family"
-    "$@" scripts/pytest_temp.py -- --collect-only -q -m "$mark" "$node" >"$test_evidence_dir/$version-$family.collection"
-    for case_id in $ids; do
-      printf '%s\n' "$node[$case_id]" >> "$expected"
-      grep -Fxq "$node[$case_id]" "$test_evidence_dir/$version-$family.collection" || return 1
-    done
-  done < <(sed -n '/^| Family | Required parameter IDs |/,/^$/p' plans/phase-plan-v14-MODERN.md)
-  [[ $family_count == 11 ]] || return 1
-  "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_config.py -q --junitxml="$test_evidence_dir/$version-V0.xml"
-  local transport_tests=()
-  if [[ $version == 2.3.0 ]]; then transport_tests=(tests/test_transport_http.py tests/test_http_transport.py); fi
-  "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_adapter.py tests/test_mcp_result_guards.py "${transport_tests[@]}" -q --junitxml="$test_evidence_dir/$version-V1.xml"
-  "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_adapter.py::test_production_limits -m slow -q --junitxml="$test_evidence_dir/$version-V1-heavy.xml"
-  "$@" scripts/pytest_temp.py -- tests/test_mcp_modern_probe.py -q --junitxml="$test_evidence_dir/$version-V2.xml"
-  "$@" - "$expected" "$test_evidence_dir" "$version" <<'PYTHON'
-from pathlib import Path
-import sys
-import xml.etree.ElementTree as ET
+The amendment-aware SL-1 commands, production-host sequence, and explicit
+SL-2 handoff are in [the M1d closeout packet](modern-sl1-closeout.md). Its
+`scripts/modern_closeout.py` comparison reads all eleven families, applies
+amendments 4/5, and requires actual passed JUnit evidence rather than collection
+alone. Use `--require-slow --include-sl2` for the final full MODERN gate; M1d's
+development-host comparison leaves those unexecuted stages explicitly pending.
 
-expected_file, directory, version = sys.argv[1:]
-required = set(Path(expected_file).read_text().splitlines())
-if len({node.split("[", 1)[0] for node in required}) != 11:
-    raise SystemExit("Expected eleven distinct parameter families")
-passed = set()
-for packet in ("V0", "V1", "V1-heavy", "V2"):
-    report = ET.parse(Path(directory) / f"{version}-{packet}.xml")
-    for case in report.iter("testcase"):
-        module = case.attrib["classname"].split(".")[-1]
-        node = f"tests/{module}.py::{case.attrib['name']}"
-        if node in required:
-            if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
-                raise SystemExit(f"Required case did not pass: {node}")
-            passed.add(node)
-if required - passed:
-    raise SystemExit(f"Missing passed cases: {sorted(required - passed)}")
-PYTHON
-}
-verify_sdk 2.2.0 uv run --locked python
-verify_sdk 2.3.0 "${candidate_python:?absolute prepared 2.3.0 interpreter}"
-```
 
 Compare the selected JUnit case IDs with the inventory as well: every required case must execute and pass on each release. Collection alone cannot satisfy a skipped oracle. Packet receipts record intended failures, observed outcomes and any interrupted run as unverified. Attach owner direct/gateway receipts separately at V2.
 

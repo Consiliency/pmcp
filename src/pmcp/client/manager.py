@@ -6612,6 +6612,20 @@ class ClientManager:
         principal: Principal = OWNER,
     ) -> _ModernPartition:
         name = adapter.config.server_name
+        size_bytes = catalog.size_bytes
+        descriptor = catalog.descriptor
+        if descriptor is not None:
+            clean_capabilities = redact_registered_in(descriptor.capabilities)
+            original_bytes = len(
+                json.dumps(descriptor.capabilities, separators=(",", ":")).encode()
+            )
+            clean_bytes = len(
+                json.dumps(clean_capabilities, separators=(",", ":")).encode()
+            )
+            # Preserve the original admission charge, but count any expansion
+            # caused by redaction before this partition can be published.
+            size_bytes += max(0, clean_bytes - original_bytes)
+            descriptor = ModernDescriptor(descriptor.revision, clean_capabilities)
         return _ModernPartition(
             generation=generation,
             tools=dict(
@@ -6625,8 +6639,8 @@ class ClientManager:
             excluded=frozenset(make_tool_id(name, tool) for tool in catalog.excluded),
             expires_at=catalog.expires_at,
             # The partition's own key counts too: principal and generation.
-            size_bytes=catalog.size_bytes + _partition_key_bytes(principal, generation),
-            descriptor=catalog.descriptor,
+            size_bytes=size_bytes + _partition_key_bytes(principal, generation),
+            descriptor=descriptor,
         )
 
     def _publish_partition(
@@ -7002,11 +7016,12 @@ class ClientManager:
                     # Validated at apply on every qualified binding; kept as
                     # the owner's partition only over stdio.
                     catalog = await candidate.build()
-                    # One partition's bound includes its own key.
-                    key = _partition_key_bytes(
-                        OWNER, self._modern_generation(candidate)
+                    # Admit the representation that would be stored,
+                    # including its key and any expansion from redaction.
+                    partition = self._make_partition(
+                        candidate, catalog, self._modern_generation(candidate)
                     )
-                    if catalog.size_bytes + key > candidate.limits.catalog_bytes:
+                    if partition.size_bytes > candidate.limits.catalog_bytes:
                         raise AdapterRefused("budget_exceeded")
                 if current.server_name in self._clients:
                     # The same entry connected on the legacy route before it
@@ -7078,14 +7093,39 @@ class ClientManager:
         if not self._modern_server_allowed(adapter.config.server_name):
             raise AdapterRefused("access_denied")
         faulted = False
-        try:
-            return await adapter.call(
+        cancelled = False
+        # The transport owns its context in a child. Cancelling that operation
+        # leaves the upstream writer alive to carry a closed refusal.
+        operation = asyncio.create_task(
+            adapter.call(
                 method,
                 params,
                 timeout_s=timeout_ms / 1000,
                 label=label,
                 input_schema=input_schema,
+                absolute_timeout_s=_request_ceiling_ms() / 1000
+                if method == "tools/call"
+                else None,
             )
+        )
+        try:
+            # wait never raises the child's outcome: cancellation here is
+            # unambiguously the caller's, including simultaneous completion.
+            await asyncio.wait({operation})
+            if operation.cancelled():
+                if adapter.disabled:
+                    raise asyncio.CancelledError()
+                cancelled = True
+            else:
+                return operation.result()
+        except asyncio.CancelledError:
+            # The adapter retains this operation in its pending table until
+            # cleanup ends. A cancelled caller never waits on that cleanup.
+            if operation.done():
+                _retrieve_outcome(operation)
+            else:
+                _cancel_without_waiting(operation)
+            raise
         except (AdapterRefused, ModernPeerError):
             raise
         except Exception:
@@ -7093,6 +7133,8 @@ class ClientManager:
             # value-free internal error (raised below, outside the handler,
             # so no cause rides along).
             faulted = True
+        if cancelled:
+            raise AdapterRefused("request_cancelled")
         if faulted:
             raise ModernInternalError()
         raise AssertionError("unreachable")  # pragma: no cover

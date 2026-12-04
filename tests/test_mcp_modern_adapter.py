@@ -1,7 +1,7 @@
 """v14 MODERN M1 (SL-1): the modern downstream adapter at its production route.
 
-Families of ``plans/phase-plan-v14-MODERN.md`` (this PR is the first SL-1
-slice; the families and IDs it does not yet carry are listed in the PR).
+Families of ``plans/phase-plan-v14-MODERN.md``. Executed coverage and deferred
+gates are recorded in ``plans/modern-sl1-inventory.md``.
 Every case drives the production entry: an operator config file, the
 authorized ``gateway.refresh`` (``GatewayTools.refresh``, which delivers the
 effective definition to the real ``ClientManager.on_modern_config_changed``),
@@ -1079,7 +1079,62 @@ async def _concurrent_removals(gw: Gateway, peer: Peer, **_: Any) -> None:
     assert candidate.disabled
 
 
+async def _consent_intersection(gw: Gateway, peer: Peer, **_: Any) -> None:
+    peer.override["server/discover"] = answer_with(
+        {
+            "resultType": "complete",
+            "supportedVersions": [REVISION],
+            "capabilities": {
+                "tools": {},
+                "prompts": {},
+                "extensions": {
+                    FILES: {"version": "unrecognised"},
+                    "io.modelcontextprotocol/tasks": {},
+                },
+            },
+        }
+    )
+    await enabled(gw, peer, ("tools/call",))
+    assert (await gw.invoke()).ok
+    assert peer.calls("prompts/list") == []
+    assert all(s.body["params"]["_meta"][META_CAPS] == {} for s in peer.requests)
+    assert (
+        await refused(
+            gw.manager._modern.call("prompts/get", {"name": "greet"}, timeout_s=1)
+        )
+        == "unqualified_route"
+    )
+    assert peer.calls("prompts/get") == []
+
+
+async def _discovery_origin(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    assert (await gw.invoke()).ok
+    async with Peer() as other:
+        other.tools = [{"name": "other", "inputSchema": {"type": "object"}}]
+        gw.opt_in(other.url)
+        assert (await gw.refresh()).ok
+        assert gw.manager.get_tool("peer::echo") is None
+        assert (await gw.invoke("other")).ok
+        assert len(other.calls("server/discover")) == 1
+        assert len(peer.calls("tools/call")) == 1
+
+
+async def _discovery_principal(gw: Gateway, peer: Peer, **_: Any) -> None:
+    await enabled(gw, peer)
+    a, b = [_principal(_Ctx(_user(value=n))) for n in ("caller-a", "caller-b")]
+    peer.tools = [{"name": "a", "inputSchema": {"type": "object"}}]
+    assert await _listed(gw, a) == ["peer::a"]
+    peer.tools = [{"name": "b", "inputSchema": {"type": "object"}}]
+    assert await _listed(gw, b) == ["peer::b"]
+    assert await _listed(gw, a) == ["peer::a"]
+    assert len(peer.calls("server/discover")) == 3
+
+
 DISCOVERY = {
+    "consent_intersection": _consent_intersection,
+    "per_origin": _discovery_origin,
+    "per_principal": _discovery_principal,
     "discover": _discover,
     "wrong_id": _wrong_id,
     "wrong_version": _wrong_version,
@@ -1890,6 +1945,8 @@ def _schema_case(kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 LIMITS = [
+    "descriptor_count",
+    "descriptor_bytes",
     "incoming_fields",
     "incoming_name_bytes",
     "incoming_value_bytes",
@@ -1922,6 +1979,9 @@ LIMITS = [
 async def test_limits(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if case.startswith("descriptor_"):
+        await _descriptor_limits(case, tmp_path, monkeypatch, production=False)
+        return
     if case.startswith("incoming_"):
         await _incoming_limits(case, tmp_path, monkeypatch, production=False)
         return
@@ -2218,6 +2278,23 @@ RESULTS: dict[str, tuple[Responder, str | None]] = {
         "prompts_get",
         "task_id_1024",
         "task_id_1025",
+        "missing_legacy",
+        "disabled",
+        "disabled_declaration",
+        "direct_extension",
+        "unknown_revision",
+        "exact_blob",
+        "whole_blob_refusal",
+        "redact",
+        "truncate",
+        "no_transfer",
+        "unsanitizable",
+        "secret_discovery",
+        "secret_listing",
+        "secret_error",
+        "secret_progress",
+        "files_error",
+        "files_progress",
         "files_complete",
         "files_listing",
         "files_discovery",
@@ -2246,6 +2323,69 @@ async def test_results(
         gw = Gateway(tmp_path, monkeypatch)
         observations: list[Any] = []
         gw.manager._result_guard_sink = observations.append
+        if case in {
+            "missing_legacy",
+            "disabled",
+            "disabled_declaration",
+            "direct_extension",
+            "unknown_revision",
+            "exact_blob",
+            "whole_blob_refusal",
+            "redact",
+            "truncate",
+            "no_transfer",
+            "unsanitizable",
+            "secret_discovery",
+            "secret_listing",
+            "secret_error",
+            "secret_progress",
+        }:
+            await _m1d_results(case, gw, peer, monkeypatch, caplog)
+            return
+        if case in ("files_error", "files_progress"):
+            await enabled(gw, peer)
+            payload = {"jsonrpc": "2.0", "_meta": {FILES: {"uri": SENTINEL}}}
+            if case == "files_error":
+
+                def reply(seen: Seen) -> bytes:
+                    return http(
+                        200,
+                        json.dumps(
+                            {
+                                **payload,
+                                "id": seen.body["id"],
+                                "error": {"code": -32001, "message": SENTINEL},
+                            }
+                        ).encode(),
+                    )
+            else:
+
+                def reply(seen: Seen) -> bytes:
+                    note = {
+                        **payload,
+                        "method": "notifications/progress",
+                        "params": {"progressToken": seen.body["id"], "progress": 1},
+                    }
+                    return (
+                        sse_head()
+                        + b"data: "
+                        + json.dumps(note).encode()
+                        + b"\n\n"
+                        + b"data: "
+                        + rpc(seen.body, _complete())
+                        + b"\n\n"
+                    )
+
+            peer.override["tools/call"] = reply
+            out = await gw.invoke()
+            assert out.ok == (case == "files_progress")
+            assert [(o.method, o.dropped_meta_count) for o in observations] == [
+                ("tools/call", 1)
+            ]
+            no_sentinel(out.model_dump(mode="json"), caplog.text)
+            del peer.override["tools/call"]
+            assert (await gw.invoke()).ok
+            return
         if case in RESULTS:
             responder, reason = RESULTS[case]
             if case == "output_schema_mismatch":
@@ -2502,6 +2642,16 @@ async def _two_concurrent(gw: Gateway, peer: Peer) -> tuple[asyncio.Event, list[
 
 
 LIFECYCLE = [
+    "body_deadline",
+    "control_deadline",
+    "inactivity",
+    "absolute",
+    "unrelated_progress",
+    "retained_cleanup",
+    "cancel_no_writer",
+    "cancel_with_writer",
+    "cancel_retained_cleanup",
+    "cancel_completed_child",
     "distinct_ids",
     "owner_context",
     "timeout_a",
@@ -2544,6 +2694,25 @@ async def test_request_lifecycle(
 ) -> None:
     async with Peer() as peer, Peer() as target:
         gw = Gateway(tmp_path, monkeypatch)
+        if case == "body_deadline":
+            await _m1d_body_deadline(gw, peer)
+            return
+        if case in {
+            "owner_context",
+            "disconnect_a",
+            "no_resume",
+            "control_deadline",
+            "inactivity",
+            "absolute",
+            "unrelated_progress",
+            "retained_cleanup",
+            "cancel_no_writer",
+            "cancel_with_writer",
+            "cancel_retained_cleanup",
+            "cancel_completed_child",
+        }:
+            await _m1d_lifecycle(case, gw, peer, monkeypatch)
+            return
         if case.startswith("redirects_"):
             method = {
                 "discover": "server/discover",
@@ -6125,6 +6294,21 @@ async def _outgoing_mirror_limits(
 @pytest.mark.parametrize(
     "case",
     [
+        "json_bytes",
+        "event_bytes",
+        "response_bytes",
+        "json_depth",
+        "json_nodes",
+        "inflight",
+        "schema_bytes",
+        "schema_depth",
+        "schema_nodes",
+        "ref_edges",
+        "catalog_entries",
+        "catalog_pages",
+        "catalog_bytes",
+        "descriptor_count",
+        "descriptor_bytes",
         "incoming_fields",
         "incoming_name_bytes",
         "incoming_value_bytes",
@@ -6138,11 +6322,17 @@ async def _outgoing_mirror_limits(
 async def test_production_limits(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Designated-host M1d repeats; never run on the shared development host."""
+    """Designated-host repeats. Collection only on the shared development host."""
+    from pmcp.client.modern_adapter import DEFAULT_LIMITS
+
     if case.startswith("incoming_"):
         await _incoming_limits(case, tmp_path, monkeypatch, production=True)
-    else:
+    elif case.startswith("outgoing_"):
         await _outgoing_mirror_limits(case, tmp_path, monkeypatch, production=True)
+    elif case.startswith("descriptor_"):
+        await _descriptor_limits(case, tmp_path, monkeypatch, production=True)
+    else:
+        await _production_bound(case, tmp_path, monkeypatch, DEFAULT_LIMITS)
 
 
 @pytest.mark.parametrize(
@@ -6810,3 +7000,830 @@ async def test_guidance_read_keeps_first_party_mirror_handling(
             assert len(peer.requests) == before
         finally:
             wire.close()
+
+
+async def _m1d_lifecycle(
+    case: str, gw: Gateway, peer: Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Distinct stream, timer and owner observations, never aliases of success."""
+    from pmcp.client import modern_adapter as adapter_module
+    from pmcp.client import manager as manager_module
+
+    if case == "control_deadline":
+        gw.manager._modern_limits = dataclasses.replace(
+            AdapterLimits(), control_seconds=0.06
+        )
+
+        async def endless(seen: Seen) -> AsyncIterator[bytes]:
+            yield sse_head()
+            for _ in range(30):
+                yield b'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}\n\n'
+                await asyncio.sleep(0.01)
+
+        peer.override["server/discover"] = endless
+        gw.opt_in(peer.url)
+        await not_applied(gw)
+        assert len(peer.calls("server/discover")) == 1
+        assert peer.calls("tools/list") == []
+        del peer.override["server/discover"]
+        assert (await gw.refresh()).ok
+        assert (await gw.invoke()).ok
+        return
+    await enabled(gw, peer)
+    if case == "owner_context":
+        events: list[tuple[str, int, Any]] = []
+        real = adapter_module.httpx2.AsyncClient
+
+        class ObservedClient(real):
+            async def __aenter__(self) -> Any:
+                events.append(("enter", id(self), asyncio.current_task()))
+                return await super().__aenter__()
+
+            async def __aexit__(self, *args: Any) -> None:
+                events.append(("exit", id(self), asyncio.current_task()))
+                await super().__aexit__(*args)
+
+        monkeypatch.setattr(adapter_module.httpx2, "AsyncClient", ObservedClient)
+        release, ids = await _two_concurrent(gw, peer)
+        a = asyncio.create_task(gw.invoke(text="A"))
+        while not ids:
+            await asyncio.sleep(0.005)
+        assert (await gw.invoke(text="B")).ok
+        release.set()
+        assert (await a).ok
+        assert len(set(ids)) == 2 and len(events) == 4
+        clients = {client for _, client, _ in events}
+        assert len(clients) == 2
+        for client in clients:
+            owned = [(kind, task) for kind, ident, task in events if ident == client]
+            assert [kind for kind, _ in owned] == ["enter", "exit"]
+            assert owned[0][1] is owned[1][1]
+        assert len({task for kind, _, task in events if kind == "enter"}) == 2
+    elif case in ("disconnect_a", "no_resume"):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def disconnected(seen: Seen) -> bytes:
+            if seen.body["params"]["arguments"].get("text") != "A":
+                return _text_result(seen, "B")
+            entered.set()
+            await release.wait()
+            if case == "no_resume":
+                return (
+                    sse_head()
+                    + b'id: resume-sentinel\nretry: 1\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{}}\n\n'
+                )
+            return b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"partial":'
+
+        peer.override["tools/call"] = disconnected
+        a = asyncio.create_task(gw.invoke(text="A"))
+        await entered.wait()
+        assert (await gw.invoke(text="B")).ok
+        release.set()
+        assert refusal(await a) == "outcome_uncertain"
+        assert len(peer.calls("tools/call")) == 2
+        assert all(
+            s.method == "POST" and not s.header("last-event-id") for s in peer.requests
+        )
+        del peer.override["tools/call"]
+        assert (await gw.invoke()).ok
+        assert len({s.body["id"] for s in peer.calls("tools/call")}) == 3
+    elif case in ("inactivity", "unrelated_progress", "absolute"):
+        monkeypatch.setattr(
+            manager_module,
+            "_request_ceiling_ms",
+            lambda: 95 if case == "absolute" else 1000,
+        )
+
+        def progress(matching: bool) -> Responder:
+            async def stream(seen: Seen) -> AsyncIterator[bytes]:
+                yield sse_head()
+                token = seen.body["params"]["_meta"].get(
+                    "progressToken", "missing-token"
+                )
+                for i in range(10):
+                    note = {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": token
+                            if matching
+                            else seen.body["id"] + 1000,
+                            "progress": i,
+                        },
+                    }
+                    yield b"data: " + json.dumps(note).encode() + b"\n\n"
+                    await asyncio.sleep(0.015)
+                yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
+
+            return stream
+
+        peer.override["tools/call"] = progress(True)
+        if case == "absolute":
+            started = asyncio.get_running_loop().time()
+            assert (
+                await refused(gw.manager.call_tool("peer::echo", {}, timeout_ms=50))
+                == "request_timeout"
+            )
+            assert asyncio.get_running_loop().time() - started >= 0.08
+        else:
+            assert (await gw.manager.call_tool("peer::echo", {}, timeout_ms=50))[
+                "resultType"
+            ] == "complete"
+            peer.override["tools/call"] = progress(False)
+            assert (
+                await refused(gw.manager.call_tool("peer::echo", {}, timeout_ms=50))
+                == "request_timeout"
+            )
+        del peer.override["tools/call"]
+        assert (await gw.invoke()).ok
+    elif case == "cancel_completed_child":
+        import gc
+
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        reports: list[dict[str, Any]] = []
+        loop.set_exception_handler(lambda _loop, context: reports.append(context))
+        assert gw.manager._modern is not None
+        adapter = gw.manager._modern
+        original = adapter.call
+        caller: asyncio.Task[Any]
+
+        async def terminal_fault(*_args: Any, **_kwargs: Any) -> Any:
+            # Finish with a fault in the same turn that cancels the caller.
+            # asyncio.wait must preserve that cancellation and the child
+            # failure must never become an unhandled event-loop diagnostic.
+            caller.cancel()
+            raise RuntimeError(SENTINEL)
+
+        monkeypatch.setattr(adapter, "call", terminal_fault)
+        try:
+            caller = asyncio.create_task(gw.manager.call_tool("peer::echo", {}))
+            try:
+                await caller
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("caller cancellation was swallowed")
+            del caller
+            await asyncio.sleep(0)
+            gc.collect()
+            await asyncio.sleep(0)
+            gc.collect()
+            assert reports == [], "a completed child failure escaped to the event loop"
+        finally:
+            loop.set_exception_handler(previous)
+            monkeypatch.setattr(adapter, "call", original)
+        assert (await gw.invoke()).ok
+    elif case == "cancel_retained_cleanup":
+        entered, release = asyncio.Event(), asyncio.Event()
+        real = adapter_module.httpx2.Response.aclose
+
+        async def held_close(response: Any) -> None:
+            entered.set()
+            await release.wait()
+            await real(response)
+
+        monkeypatch.setattr(adapter_module.httpx2.Response, "aclose", held_close)
+        caller = asyncio.create_task(
+            gw.manager.call_tool("peer::echo", {}, timeout_ms=1000)
+        )
+        await entered.wait()
+        caller.cancel()
+        try:
+            done, _ = await asyncio.wait({caller}, timeout=0.1)
+            assert caller in done, "a cancelled caller must not await cleanup"
+            assert caller.cancelled()
+            assert gw.manager.get_pending_requests(), "transport cleanup lost custody"
+        finally:
+            release.set()
+            await asyncio.gather(caller, return_exceptions=True)
+
+            async def drained() -> None:
+                while gw.manager.get_pending_requests():
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(drained(), 2)
+        monkeypatch.setattr(adapter_module.httpx2.Response, "aclose", real)
+        assert (await gw.invoke()).ok
+    elif case == "retained_cleanup":
+        entered, release = asyncio.Event(), asyncio.Event()
+        real = adapter_module.httpx2.Response.aclose
+
+        async def held_close(response: Any) -> None:
+            entered.set()
+            await release.wait()
+            await real(response)
+
+        monkeypatch.setattr(adapter_module.httpx2.Response, "aclose", held_close)
+        pending = asyncio.create_task(
+            gw.manager.call_tool("peer::echo", {}, timeout_ms=40)
+        )
+        await entered.wait()
+        try:
+            await asyncio.sleep(0.08)
+            assert not pending.done(), "cleanup custody was lost at the deadline"
+            assert gw.manager.get_pending_requests()
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+        assert isinstance(pending.exception(), AdapterRefused)
+        assert pending.exception().reason == "request_timeout"
+        monkeypatch.setattr(adapter_module.httpx2.Response, "aclose", real)
+        assert (await gw.invoke()).ok
+    elif case in ("cancel_no_writer", "cancel_with_writer"):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(seen: Seen) -> bytes:
+            entered.set()
+            await release.wait()
+            return _text_result(seen, "late")
+
+        peer.override["tools/call"] = hold
+        pending = asyncio.create_task(upstream(gw, [invoke_call()]))
+        await entered.wait()
+        try:
+            if case == "cancel_no_writer":
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            else:
+                assert gw.manager._modern is not None
+                entry = next(iter(gw.manager._modern._pending.values()))
+                assert entry.task is not None
+                entry.task.cancel()
+                reply = await asyncio.wait_for(pending, 2)
+                wire_refused(reply[0], "request_cancelled")
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        del peer.override["tools/call"]
+        wire_ok((await upstream(gw, [invoke_call()]))[0])
+        assert len(peer.calls("tools/call")) == 2
+        assert not peer.calls("notifications/cancelled")
+    assert gw.manager.get_pending_requests() == []
+
+
+async def _m1d_results(
+    case: str,
+    gw: Gateway,
+    peer: Peer,
+    mp: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from pmcp import secret_registry
+    from pmcp.resource_routing import ResourceReadRefused
+    from unittest.mock import AsyncMock
+
+    if case == "missing_legacy":
+        from tests.test_task_units import _manager, TOOL_ID
+        from pmcp.client.result_guard import SUPPORTED_PROTOCOL_VERSIONS
+
+        legacy = _manager()
+        for version in SUPPORTED_PROTOCOL_VERSIONS:
+            for managed in legacy._clients.values():
+                managed.status.protocol_version = version
+            sender = AsyncMock(
+                return_value={"content": [{"type": "text", "text": "legacy"}]}
+            )
+            mp.setattr(legacy, "_send_request", sender)
+            result = await legacy.call_tool(TOOL_ID, {})
+            assert result["content"][0]["text"] == "legacy"
+            assert sender.await_count == 1
+        await enabled(gw, peer)
+        peer.override["tools/call"] = answer_with({"content": []})
+        assert refusal(await gw.invoke()) == "unsupported_result"
+        return
+    if case in ("disabled_declaration", "direct_extension", "unknown_revision"):
+        await _consent_intersection(gw, peer)
+        assert gw.manager._modern is not None
+        for method in ("files/read", "tasks/get", "elicitation/create"):
+            assert (
+                await refused(
+                    gw.manager._modern.call(
+                        method, {"name": "echo", "version": "unknown"}, timeout_s=1
+                    )
+                )
+                == "unqualified_route"
+            )
+            assert peer.calls(method) == []
+        return
+    if case in ("exact_blob", "whole_blob_refusal"):
+        import base64
+
+        raw = bytes(range(256))
+        blob = base64.b64encode(raw).decode()
+        await enabled(gw, peer, ("resources/read",))
+        peer.override["resources/read"] = answer_with(
+            {
+                "resultType": "complete",
+                "contents": [
+                    {
+                        "uri": "mem://doc",
+                        "blob": blob,
+                        "mimeType": "application/octet-stream",
+                    }
+                ],
+            }
+        )
+        out = await gw.manager.read_resource("peer::mem://doc")
+        assert out["contents"][0]["blob"] == blob
+        secret_registry.register_secret_value("synthetic-blob-secret-123")
+        contaminated = base64.b64encode(b"synthetic-blob-secret-123").decode()
+        peer.override["resources/read"] = answer_with(
+            {
+                "resultType": "complete",
+                "contents": [
+                    {"uri": "mem://doc", "blob": blob},
+                    {"uri": "mem://doc", "blob": contaminated},
+                ],
+            }
+        )
+        with pytest.raises(ResourceReadRefused):
+            await gw.manager.read_resource("peer::mem://doc")
+        assert len(peer.calls("resources/read")) == 2
+        return
+    if case.startswith("secret_"):
+        secret_registry.register_secret_value(SENTINEL)
+        if case == "secret_discovery":
+            peer.override["server/discover"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "supportedVersions": [REVISION],
+                    "capabilities": {"tools": {"description": SENTINEL}},
+                }
+            )
+        elif case == "secret_listing":
+            peer.tools = [{**ECHO, "description": SENTINEL}]
+        await enabled(gw, peer)
+        if case == "secret_error":
+            peer.override["tools/call"] = lambda seen: http(
+                200,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": seen.body["id"],
+                        "error": {
+                            "code": -32001,
+                            "message": SENTINEL,
+                            "data": SENTINEL,
+                        },
+                    }
+                ).encode(),
+            )
+        elif case == "secret_progress":
+            peer.override["tools/call"] = (
+                lambda seen: sse_head()
+                + b"data: "
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": seen.body["id"],
+                            "progress": 1,
+                            "message": SENTINEL,
+                        },
+                    }
+                ).encode()
+                + b"\n\ndata: "
+                + rpc(seen.body, _complete())
+                + b"\n\n"
+            )
+        out = await gw.invoke()
+        assert out.ok == (case != "secret_error")
+        no_sentinel(
+            out.model_dump(mode="json"),
+            caplog.text,
+            repr(gw.manager._modern_partitions),
+        )
+        if case == "secret_discovery":
+            # A redaction marker is longer than an eight-byte secret. The
+            # cache must bound what it stores, as well as the original wire
+            # descriptor; separated occurrences cannot merge into one span.
+            short = "d0cshort"
+            secret_registry.register_secret_value(short)
+            peer.override["server/discover"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "supportedVersions": [REVISION],
+                    "capabilities": {"tools": {"description": (short + " ") * 1000}},
+                }
+            )
+            gw.manager._modern_limits = dataclasses.replace(
+                gw.manager._modern_limits, catalog_bytes=10_000
+            )
+            gw.opt_in(peer.url + "?expanded")
+            await not_applied(gw)
+            assert gw.manager.get_tool("peer::echo") is None
+            gw.manager._modern_limits = dataclasses.replace(
+                gw.manager._modern_limits, catalog_bytes=12_000
+            )
+            assert (await gw.refresh()).ok
+        peer.override.pop("tools/call", None)
+        assert (await gw.invoke()).ok
+        return
+    await enabled(gw, peer)
+    if case in ("disabled", "no_transfer"):
+        peer.override["tools/call"] = answer_with(
+            {
+                "resultType": "task",
+                "task": {"taskId": SENTINEL},
+                "_meta": {FILES: {"uri": "https://transfer.invalid/never"}},
+            }
+        )
+        assert refusal(await gw.invoke()) == "unsupported_result"
+        assert [s.body["method"] for s in peer.requests] == [
+            "server/discover",
+            "tools/list",
+            "tools/call",
+        ]
+    elif case == "unsanitizable":
+        peer.override["tools/call"] = lambda seen: _nested(seen, 65)
+        assert refusal(await gw.invoke()) == "budget_exceeded"
+    else:
+        secret_registry.register_secret_value(SENTINEL)
+        peer.override["tools/call"] = answer_with(
+            _complete(content=[{"type": "text", "text": SENTINEL + "safe" * 500}])
+        )
+        out = await gw.invoke_raw(
+            {
+                "tool_id": "peer::echo",
+                "arguments": {},
+                "options": {"max_output_chars": 128},
+            }
+        )
+        assert out.ok
+        no_sentinel(out.model_dump(mode="json"), caplog.text)
+        assert out.truncated
+    del peer.override["tools/call"]
+    assert (await gw.invoke()).ok
+
+
+async def _m1d_body_deadline(gw: Gateway, peer: Peer) -> None:
+    from pmcp.transport.http import create_http_app
+    from tests.test_mcp_lifetimes import _Wire
+
+    await enabled(gw, peer)
+    gw.server._create_server()
+    app = create_http_app(gw.server._server, request_timeout=0.05)
+    wire = _Wire(
+        headers={
+            "content-type": "application/json",
+            "accept": "application/json, text/event-stream",
+            "mcp-protocol-version": REVISION,
+        }
+    )
+    entered = asyncio.Event()
+
+    async def never_body() -> dict[str, Any]:
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    before = len(peer.requests)
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(app(wire.scope, never_body, wire.send), 2)
+    assert entered.is_set() and wire.statuses() == [504]
+    assert len(peer.requests) == before
+    assert (await gw.invoke()).ok
+
+
+async def _descriptor_limits(
+    case: str, tmp_path: Path, mp: pytest.MonkeyPatch, *, production: bool
+) -> None:
+    from pmcp.client.modern_adapter import DEFAULT_LIMITS
+
+    limits = (
+        DEFAULT_LIMITS
+        if production
+        else dataclasses.replace(DEFAULT_LIMITS, catalog_entries=3, catalog_bytes=2048)
+    )
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, mp)
+        gw.manager._modern_limits = limits
+        removed: list[Any] = []
+        mp.setattr(gw.manager._tasks, "drop_server", lambda *a, **k: removed.append(a))
+        await enabled(gw, peer)
+        if case == "descriptor_count":
+            users = [
+                _principal(_Ctx(_user(value=f"user-{i:04}")))
+                for i in range(limits.catalog_entries + 1)
+            ]
+            gw.manager._modern_partitions.clear()
+            for user in users[:-1]:
+                assert await _listed(gw, user) == ["peer::echo"]
+            assert list(gw.manager._modern_partitions) == users[:-1]
+            await _listed(gw, users[-1])
+            assert list(gw.manager._modern_partitions) == users[1:]
+        else:
+            count = 8 if production else 2
+            users = [
+                _principal(_Ctx(_user(value=f"user-{i:04}"))) for i in range(count)
+            ]
+            caps = {"tools": {"description": ""}}
+
+            def descriptor(padding: int) -> Responder:
+                return answer_with(
+                    {
+                        "resultType": "complete",
+                        "supportedVersions": [REVISION],
+                        "capabilities": {"tools": {"description": "x" * padding}},
+                    }
+                )
+
+            peer.override["server/discover"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "supportedVersions": [REVISION],
+                    "capabilities": caps,
+                }
+            )
+            await _listed(gw, users[0])
+            base = gw.manager._modern_partitions[users[0]].size_bytes
+            target = limits.catalog_bytes // count
+            assert target > base
+            gw.manager._modern_partitions.clear()
+            peer.override["server/discover"] = descriptor(target - base)
+            for user in users:
+                await _listed(gw, user)
+            assert (
+                sum(p.size_bytes for p in gw.manager._modern_partitions.values())
+                == limits.catalog_bytes
+            )
+            assert list(gw.manager._modern_partitions) == users
+            # Refetch the final entry one byte larger. Only the oldest cache
+            # entry is evicted; admission never deletes task custody.
+            gw.manager._modern_partitions[users[-1]].expires_at = 0
+            peer.override["server/discover"] = descriptor(target - base + 1)
+            await _listed(gw, users[-1])
+            assert list(gw.manager._modern_partitions) == users[1:]
+            assert gw.manager._modern_partitions[users[-1]].size_bytes == target + 1
+        assert removed == []
+        before = _fetches(peer)
+        await _listed(gw, users[-1])
+        assert _fetches(peer) == before
+
+
+async def _production_bound(
+    case: str, tmp_path: Path, mp: pytest.MonkeyPatch, limits: AdapterLimits
+) -> None:
+    """Production ceilings, including stricter enclosing and per-caller caps."""
+    async with Peer() as peer:
+        gw = Gateway(tmp_path, mp)
+        gw.manager._modern_limits = limits
+        if case in (
+            "json_bytes",
+            "event_bytes",
+            "response_bytes",
+            "json_depth",
+            "json_nodes",
+        ):
+            await enabled(gw, peer)
+            factory = {
+                "json_bytes": _sized,
+                "event_bytes": _sse_event,
+                "response_bytes": _sse_total,
+                "json_depth": _nested,
+                "json_nodes": _nodes,
+            }[case]
+            bound = getattr(limits, case)
+            peer.override["tools/call"] = lambda seen: factory(seen, bound)
+            assert (await gw.invoke()).ok
+            peer.override["tools/call"] = lambda seen: factory(seen, bound + 1)
+            assert refusal(await gw.invoke()) == "budget_exceeded"
+            assert len(peer.calls("tools/call")) == 2
+            return
+        if case == "inflight":
+            await enabled(gw, peer)
+            release = asyncio.Event()
+
+            async def hold(seen: Seen) -> bytes:
+                await release.wait()
+                return _text_result(seen, "done")
+
+            peer.override["tools/call"] = hold
+            # Distinct verified callers: the stricter per-caller share remains
+            # in force, so a single caller cannot occupy the whole peer pool.
+            users = [
+                _principal(_Ctx(_user(value=f"inflight-{i:04}")))
+                for i in range(limits.inflight + 1)
+            ]
+            for user in users:
+                await _listed(gw, user)
+            calls = [asyncio.create_task(_as(user, gw.invoke)) for user in users[:-1]]
+            try:
+
+                async def started() -> None:
+                    while len(peer.calls("tools/call")) < limits.inflight:
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(started(), 10)
+                assert refusal(await _as(users[-1], gw.invoke)) == "budget_exceeded"
+                assert len(peer.calls("tools/call")) == limits.inflight
+            finally:
+                release.set()
+                results = await asyncio.gather(*calls)
+            assert all(r.ok for r in results)
+            assert gw.manager.get_pending_requests() == []
+            return
+        if case.startswith("schema_") or case == "ref_edges":
+
+            def schema(n: int) -> dict[str, Any]:
+                if case == "schema_bytes":
+                    base = {"type": "object", "description": ""}
+                    base["description"] = "x" * (
+                        n - len(json.dumps(base, separators=(",", ":")))
+                    )
+                    return base
+                if case == "schema_nodes":
+                    return {"type": "object", "default": [0] * (n - 3)}
+                if case == "schema_depth":
+                    value: Any = 0
+                    for _ in range(n - 1):
+                        value = [value]
+                    return {"type": "object", "default": value}
+                return {
+                    "type": "object",
+                    "$defs": {"s": {"type": "string"}},
+                    "properties": {f"p{i}": {"$ref": "#/$defs/s"} for i in range(n)},
+                }
+
+            bound = getattr(limits, case)
+            at, over = schema(bound), schema(bound + 1)
+            assert admit_tool_schema(at, limits) is None
+            assert admit_tool_schema(over, limits) == "budget_exceeded"
+            if case == "schema_depth":
+                # The production JSON envelope has the same depth ceiling:
+                # its wrapper is stricter than the schema-local bound.
+                peer.tools = [{"name": "deep", "inputSchema": at}]
+                gw.opt_in(peer.url)
+                await not_applied(gw)
+                peer.tools = [ECHO]
+                assert (await gw.refresh()).ok and (await gw.invoke()).ok
+            else:
+                peer.tools = [
+                    {"name": "at", "inputSchema": at},
+                    {"name": "over", "inputSchema": over},
+                ]
+                await enabled(gw, peer)
+                assert gw.manager.get_tool("peer::at") is not None
+                assert gw.manager.get_tool("peer::over") is None
+                assert refusal(await gw.invoke("over")) == "schema_unsupported"
+                assert (await gw.invoke("at")).ok
+            return
+
+        def tool(i: int, pad: int = 0) -> dict[str, Any]:
+            return {
+                "name": f"t{i}",
+                "description": "x" * pad,
+                "inputSchema": {"type": "object"},
+            }
+
+        def setup(over: bool) -> None:
+            if case == "catalog_entries":
+                peer.tools = [
+                    tool(i) for i in range(limits.catalog_entries + int(over))
+                ]
+            elif case == "catalog_pages":
+                count = limits.catalog_pages + int(over)
+                peer.list_pages["tools/list"] = [
+                    ([tool(i)], f"c-{i + 1}" if i + 1 < count else None)
+                    for i in range(count)
+                ]
+            else:
+                # Each page fits the 1 MiB JSON cap. Partition accounting sums
+                # the descriptor, keys, and serialized entries across pages.
+                count = min(8, limits.catalog_entries, limits.catalog_pages)
+                descriptor = len(
+                    json.dumps(
+                        {"tools": {}, "resources": {}, "prompts": {}},
+                        separators=(",", ":"),
+                    )
+                )
+                key = len(repr("local-owner")) + 71 + 10 + 64 + 2
+                fixed = sum(
+                    len(json.dumps([tool(i)], separators=(",", ":")))
+                    for i in range(count)
+                )
+                padding = limits.catalog_bytes + int(over) - descriptor - key - fixed
+                each, remainder = divmod(padding, count)
+                peer.list_pages["tools/list"] = [
+                    (
+                        [tool(i, each + (remainder if i == 0 else 0))],
+                        f"c-{i + 1}" if i + 1 < count else None,
+                    )
+                    for i in range(count)
+                ]
+
+        setup(False)
+        await enabled(gw, peer)
+        assert gw.manager.get_tool("peer::t0") is not None
+        setup(True)
+        gw.opt_in(peer.url + "?v=2")
+        await not_applied(gw)
+        assert [t for t in gw.manager.get_all_tools() if t.server_name == "peer"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "json_bytes",
+        "event_bytes",
+        "response_bytes",
+        "json_depth",
+        "json_nodes",
+        "inflight",
+        "schema_bytes",
+        "schema_depth",
+        "schema_nodes",
+        "ref_edges",
+        "catalog_entries",
+        "catalog_pages",
+        "catalog_bytes",
+    ],
+)
+async def test_closeout_bound_construction(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exercise the designated-host constructors with small injected ceilings;
+    # production-sized executions remain exclusively in the slow family.
+    limits = dataclasses.replace(
+        SMALL, catalog_entries=16, catalog_pages=8, catalog_bytes=4096
+    )
+    if case == "catalog_entries":
+        limits = dataclasses.replace(limits, json_nodes=4096)
+    if case.startswith("schema_") or case == "ref_edges":
+        limits = dataclasses.replace(
+            limits,
+            json_bytes=65536,
+            json_nodes=4096,
+            json_depth=8 if case == "schema_depth" else 64,
+        )
+    await _production_bound(case, tmp_path, monkeypatch, limits)
+
+
+@pytest.mark.slow
+async def test_production_ingress_connection_close() -> None:
+    """Designated-host live check: a pre-auth 413 cannot reuse its connection."""
+    import uvicorn
+    from mcp.server import Server
+    from pmcp.transport.http import _MAX_BODY_BYTES, create_http_app
+
+    app = create_http_app(Server("ingress-closeout"), auth_token="synthetic-test-token")
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    listener.setblocking(False)
+    server = uvicorn.Server(uvicorn.Config(app, log_level="critical", lifespan="on"))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+
+        async def ready() -> None:
+            while not server.started:
+                if serving.done():
+                    await serving
+                    raise AssertionError("server stopped before admission check")
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(ready(), 10)
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", listener.getsockname()[1]
+        )
+        try:
+            writer.write(
+                (
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    f"MCP-Protocol-Version: {REVISION}\r\n"
+                    f"Content-Length: {_MAX_BODY_BYTES + 1}\r\n\r\n"
+                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                ).encode()
+            )
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), 5)
+            assert response.startswith(b"HTTP/1.1 413")
+            assert b"connection: close\r\n" in response.lower()
+            assert response.count(b"HTTP/1.1") == 1
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        # Fresh connections remain usable after the refused connection ends.
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", listener.getsockname()[1]
+        )
+        try:
+            writer.write(
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            assert (await asyncio.wait_for(reader.read(), 5)).startswith(
+                b"HTTP/1.1 200"
+            )
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, 10)
+        listener.close()

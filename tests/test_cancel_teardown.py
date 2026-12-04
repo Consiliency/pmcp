@@ -2252,6 +2252,14 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "re-raise",
     ),
     ("client/manager.py", "ClientManager._send_request", "reraises"): (1, "re-raise"),
+    ("client/manager.py", "ClientManager._modern_dispatch", "reraises"): (
+        1,
+        "caller cancellation cancels the owned operation synchronously and "
+        "re-raises without awaiting cleanup; the adapter retains pending "
+        "custody until that owner exits. asyncio.wait distinguishes the "
+        "operation's cancellation, which can return a closed refusal to "
+        "a still-live caller; peer disable still propagates cancellation",
+    ),
     (
         "client/manager.py",
         "ClientManager._connect_with_lifecycle_lock",
