@@ -70,11 +70,15 @@ REPAIR, PROVE and DESIGN precede M2. Record shared slot admission before integra
 - slice amendment 4 (Exec ruling at M1b part 2 r1): for the closeout JUnit gate the config-gate ids map to SL-0 cases: `missing_operator_gate` → `test_operator_gate[default_off]`, `disabled_revision` and `unknown_revision` → `test_operator_gate[bad_revision]`; `ineligible_era` is not applicable because the upstream host's protocol era does not gate downstream dispatch, and the row is struck at closeout. On all three modern routes (`gateway.invoke`, `resources/read`, `prompts/get`) the order is audit availability, then route (binding and `route_allowlist`), then policy, then installed peer; tool schema exclusion applies to `gateway.invoke` only. Spec Closeout edits `specs/mcp-downstream-adapter.md` stage-2 rows to this order and strikes the era row.
 - slice amendment 5 (Exec ruling at M1c-2a review): the contract's explicit loopback mode is any gateway with authentication `none` bound to a literal loopback address (127.0.0.0/8 or ::1; host names such as `localhost` do not count): single-user by construction and the same exposure legacy servers on that gateway already have. On it, and for shared-secret requests, each request gets a request-local partition; any other unauthenticated caller is refused before any peer contact. `approval_latch`: the S0 first-party half is proven over HTTP by `test_cache_http[approval_latch]`; the relay half (a matching later relayed response cannot clear the latch, per-request loopback Skills fetch counts) moves to SKILLS S1. For the closeout JUnit gate, a `test_cache` id proven over HTTP is satisfied by the same id under `test_cache_http`.
 
-| Task ID | Type | Depends on | Files in scope | Tests owned | Test command |
-|---|---|---|---|---|---|
-| SL-1.1 | test | SL-0.3 | tests/test_mcp_modern_adapter.py | `test_discovery`, `test_mirrors`, `test_schema`, `test_limits`, `test_production_limits`, `test_refusal_order`, `test_results`, `test_request_lifecycle`, `test_cache` | V1 |
-| SL-1.2 | impl | SL-1.1 | lane-owned integration files | (none) | V1 |
-| SL-1.3 | verify | SL-1.2 | packet evidence | (none) | V1 |
+| Task ID | Type | Depends on | Files in scope | Tests owned | Test command | Status |
+|---|---|---|---|---|---|---|
+| SL-1.1 | test | SL-0.3 | tests/test_mcp_modern_adapter.py | `test_discovery`, `test_mirrors`, `test_schema`, `test_limits`, `test_production_limits`, `test_refusal_order`, `test_results`, `test_request_lifecycle`, `test_cache` | V1 | [x] done |
+| SL-1.2 | impl | SL-1.1 | lane-owned integration files | (none) | V1 | [x] done |
+| SL-1.3 | verify | SL-1.2 | packet evidence | (none) | V1 | [x] done |
+
+SL-1 closeout: the designated-host run on the #554 merge commit, both SDK
+legs, passed the normal, production-limit and Skills-heavy packets and
+`modern_closeout.py --require-slow`. See the [inventory receipt](modern-sl1-inventory.md#designated-host-closeout).
 
 ### SL-2 — M3 qualification and publication
 
@@ -182,8 +186,8 @@ Compare the selected JUnit case IDs with the inventory as well: every required c
 
 ## Acceptance Criteria
 
-- [ ] EC-MODERN-1 — A valid route reaches the peer once. Unauthorized metadata, network schema retrieval, partial catalogs or any incorrect refusal falsify the gate. Proving and falsifying pairs: `tests/test_mcp_modern_config.py::test_operator_gate`, `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_mirrors`, `tests/test_mcp_modern_adapter.py::test_schema`, `tests/test_mcp_modern_adapter.py::test_limits`, `tests/test_mcp_modern_adapter.py::test_production_limits`, `tests/test_mcp_modern_adapter.py::test_refusal_order`.
-- [ ] EC-MODERN-2 — One complete result reaches its authorized caller. Replay, cross-request leakage, an enabled extension or failed independent call falsifies the gate. Proving and falsifying pairs: `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_results`, `tests/test_mcp_modern_adapter.py::test_request_lifecycle`, `tests/test_mcp_modern_adapter.py::test_cache`.
+- [x] EC-MODERN-1 — A valid route reaches the peer once. Unauthorized metadata, network schema retrieval, partial catalogs or any incorrect refusal falsify the gate. Proving and falsifying pairs: `tests/test_mcp_modern_config.py::test_operator_gate`, `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_mirrors`, `tests/test_mcp_modern_adapter.py::test_schema`, `tests/test_mcp_modern_adapter.py::test_limits`, `tests/test_mcp_modern_adapter.py::test_production_limits`, `tests/test_mcp_modern_adapter.py::test_refusal_order`.
+- [x] EC-MODERN-2 — One complete result reaches its authorized caller. Replay, cross-request leakage, an enabled extension or failed independent call falsifies the gate. Proving and falsifying pairs: `tests/test_mcp_modern_adapter.py::test_discovery`, `tests/test_mcp_modern_adapter.py::test_results`, `tests/test_mcp_modern_adapter.py::test_request_lifecycle`, `tests/test_mcp_modern_adapter.py::test_cache`.
 - [ ] EC-MODERN-3 — Both direct and gateway pilot receipts and all legacy controls are required. A missing direct observation, changed authorization/redaction/provenance or inferred support leaves the gate open. Proving and falsifying pairs: `tests/test_mcp_modern_probe.py::test_peer_controls`.
 
 ## Spec Closeout Plan

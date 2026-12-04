@@ -40,10 +40,12 @@ and zero-budget zero contact. The credential consumer grid covers both explicit
 and served project roots, neither of whose files may supply this credential.
 
 The full MODERN acceptance gate and IF-0-MODERN-1 remain open. Final M3 must
-complete the nine outstanding IDs, the existing SL-1 designated-host gates,
-both SDK comparisons, owner endpoint receipts and the canonical spec closeout
+complete the nine outstanding IDs, both SDK comparisons, owner endpoint
+receipts and the canonical spec closeout
 amendments already listed in the phase plan. No historical qualification
-matrix observation is replaced by these new synthetic observations.
+matrix observation is replaced by these new synthetic observations. The
+[SL-1 designated-host closeout](modern-sl1-inventory.md#designated-host-closeout)
+has separately passed on the #554 merge commit, both SDK legs.
 
 ## Development verification
 
