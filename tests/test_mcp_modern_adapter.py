@@ -5401,3 +5401,125 @@ async def test_http_guards(
             finally:
                 release.set()
                 wire.close()
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+@pytest.mark.parametrize("operation", ["resources/read", "prompts/get"])
+@pytest.mark.parametrize(
+    "case",
+    ["policy", "route", "result", "peer_error", "audit_write", "audit_write_failure"],
+)
+async def test_resource_prompt_refusal_audit(
+    transport: str,
+    operation: str,
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Record refusals at the wire boundary without retaining target/argument data."""
+    import hashlib
+
+    from pmcp.resource_routing import qualify_resource_uri
+    from pmcp.scoped_advisor_audit import (
+        ScopedAdvisorAudit,
+        ScopedAdvisorAuditError,
+        validate_scoped_advisor_audit,
+    )
+
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer, ("resources/read", "prompts/get"))
+        wire = _HttpGateway(gw, "shared-secret") if transport == "http" else None
+        params = (
+            {"uri": qualify_resource_uri("peer", "mem://doc")}
+            if operation == "resources/read"
+            else {"name": "peer::greet", "arguments": {"text": SENTINEL}}
+        )
+
+        async def call() -> Any:
+            if wire is not None:
+                return wire.post(operation, "shared-secret-value", **params)
+            return (await upstream(gw, [(operation, params)]))[0]
+
+        audit = ScopedAdvisorAudit(
+            tmp_path / "audit.jsonl", policy_digest="test-policy"
+        )
+        gw.server._scoped_advisor_audit = audit
+        try:
+            # Production positive control, same operation and audit channel.
+            assert "result" in await call()
+            before = len(peer.calls(operation))
+            expected = "access_denied"
+            with monkeypatch.context() as patch:
+                if case in ("policy", "audit_write"):
+                    deny_server(gw, deny=("peer",))
+                elif case == "route":
+                    gw.opt_in(peer.url, ("tools/call",))
+                    assert (await gw.refresh()).ok
+                    expected = "unqualified_route"
+                elif case == "result":
+                    peer.override[operation] = answer_with(
+                        {"resultType": "input_required"}
+                    )
+                    expected = "unsupported_result"
+                elif case in ("peer_error", "audit_write_failure"):
+                    peer.override[operation] = lambda seen: http(
+                        200,
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": seen.body["id"],
+                                "error": {
+                                    "code": -32042,
+                                    "message": SENTINEL,
+                                    "data": SENTINEL,
+                                },
+                            }
+                        ).encode(),
+                    )
+                if case in ("audit_write", "audit_write_failure"):
+
+                    def fail_record(**fields: Any) -> None:
+                        raise ScopedAdvisorAuditError(SENTINEL)
+
+                    patch.setattr(audit, "record_invocation", fail_record)
+                    expected = "unavailable"
+                reply = await call()
+            if case == "peer_error":
+                assert reply["error"] == {
+                    "code": -32042,
+                    "message": "Downstream request failed",
+                }
+            else:
+                wire_refused(reply, expected)
+            assert len(peer.calls(operation)) == before + (
+                case in ("result", "peer_error", "audit_write_failure")
+            )
+            audit.complete()
+            records = validate_scoped_advisor_audit(audit.path)
+            refusals = [r for r in records if r["event"] == "audit.invocation"]
+            if case in ("audit_write", "audit_write_failure"):
+                assert refusals == []
+            else:
+                assert len(refusals) == 1
+                record = refusals[0]
+                assert record["terminal_status"] == (
+                    "denied" if case == "policy" else "failure"
+                )
+                assert record["gateway_tool"] is None
+                assert record["downstream_tool_id"] is None
+                assert (
+                    record["gateway_tool_digest"]
+                    == hashlib.sha256(
+                        json.dumps(
+                            operation, sort_keys=True, separators=(",", ":")
+                        ).encode()
+                    ).hexdigest()
+                )
+            no_sentinel(reply, records, caplog.text)
+        finally:
+            gw.server._scoped_advisor_audit = None
+            audit.complete()
+            if wire is not None:
+                wire.close()
