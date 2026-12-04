@@ -575,6 +575,8 @@ _FORBIDDEN = frozenset(
         "$recursiveRef",
         "$dynamicAnchor",
         "$recursiveAnchor",
+        "id",
+        "extends",
     }
 )
 
@@ -607,6 +609,10 @@ def _header_annotations(
         if isinstance(node, bool):
             continue
         if not isinstance(node, dict) or _FORBIDDEN.intersection(node):
+            raise AdapterRefused("schema_unsupported")
+        # A subschema cannot select a different dialect and thereby change
+        # the meaning of references or the set of schema-bearing keywords.
+        if location and "$schema" in node:
             raise AdapterRefused("schema_unsupported")
         if "$ref" in node:
             ref = node["$ref"]
@@ -654,7 +660,11 @@ def _header_annotations(
                 )
             elif key in _SCHEMA_ONE:
                 stack.append((value, here, None))
-            elif key in _SCHEMA_MAP and isinstance(value, dict):
+            elif key in _SCHEMA_LIST:
+                raise AdapterRefused("schema_unsupported")
+            elif key in _SCHEMA_MAP:
+                if not isinstance(value, dict):
+                    raise AdapterRefused("schema_unsupported")
                 for name, item in value.items():
                     if key == "dependencies" and isinstance(item, list):
                         continue
@@ -682,6 +692,8 @@ def argument_mirrors(
                 break
             if not isinstance(value, dict):
                 mismatch = True
+                # No leaf exists here: the parent is not a mirror value.
+                value = None
                 break
             value = value.get(key)
         if value is None:

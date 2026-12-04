@@ -1447,6 +1447,85 @@ for _keyword in ("anyOf", "allOf", "not"):
     )
 
 
+for _dialect in (
+    "http://json-schema.org/draft-04/schema#",
+    "http://json-schema.org/draft-03/schema#",
+    "https://json-schema.org/draft/2020-12/schema",
+):
+    for _position in ("properties", "reference"):
+        _node = {"$schema": _dialect, "type": "string"}
+        SCHEMAS[f"r2_dialect_{_position}_{_dialect}"] = (
+            {"properties": {"a": _node}}
+            if _position == "properties"
+            else {"$ref": "#/default", "default": _node},
+            "schema_unsupported",
+        )
+for _keyword in ("id", "extends"):
+    for _position in ("root", "reference"):
+        _node = {
+            _keyword: "https://example.invalid/schema"
+            if _keyword == "id"
+            else {"$ref": "https://example.invalid/schema"}
+        }
+        SCHEMAS[f"r2_legacy_{_keyword}_{_position}"] = (
+            _node if _position == "root" else {"$ref": "#/default", "default": _node},
+            "schema_unsupported",
+        )
+for _keyword in (
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "prefixItems",
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "$defs",
+    "definitions",
+    "dependencies",
+):
+    SCHEMAS[f"r2_invalid_container_{_keyword}"] = (
+        {
+            "$ref": "#/x",
+            "x": {
+                _keyword: []
+                if _keyword
+                in (
+                    "properties",
+                    "patternProperties",
+                    "dependentSchemas",
+                    "$defs",
+                    "definitions",
+                    "dependencies",
+                )
+                else "bad"
+            },
+        },
+        "schema_unsupported",
+    )
+SCHEMAS["r2_dialect_rebase"] = (
+    {
+        "default": {"ok": {"type": "string"}},
+        "properties": {
+            "a": {
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {
+                    "b": {
+                        "id": "https://example.invalid/sub",
+                        "allOf": [{"$ref": "#/default/ok"}],
+                        "default": {"ok": {"$ref": "https://example.invalid/remote"}},
+                    }
+                },
+            }
+        },
+    },
+    "schema_unsupported",
+)
+SCHEMAS["r2_reference_items_schema"] = (
+    {"$ref": "#/x", "x": {"items": {"type": "string"}}},
+    None,
+)
+
+
 @pytest.mark.parametrize(
     "case",
     list(SCHEMAS)
@@ -6027,6 +6106,7 @@ async def test_production_limits(
         "raw_before_type",
         "count_before_type",
         "nested_nonobject",
+        "r2_nested_nonobject_long",
         "surrogate_tool",
         "surrogate_prompt",
         "surrogate_resource",
@@ -6043,7 +6123,7 @@ async def test_review_mirror_order(
                 "large": {"type": "string", "x-mcp-header": "Large"},
             },
         }
-        if case == "nested_nonobject":
+        if case in ("nested_nonobject", "r2_nested_nonobject_long"):
             schema = {
                 "properties": {
                     "a": {"properties": {"b": {"type": "string", "x-mcp-header": "B"}}}
@@ -6073,8 +6153,12 @@ async def test_review_mirror_order(
             assert caught.value.reason == "header_mismatch"
         else:
             args = (
-                {"a": "not-an-object"}
-                if case == "nested_nonobject"
+                {
+                    "a": "x" * 100
+                    if case == "r2_nested_nonobject_long"
+                    else "not-an-object"
+                }
+                if case in ("nested_nonobject", "r2_nested_nonobject_long")
                 else {
                     "bad": "wrong",
                     "large": "x" * (65 if case == "raw_before_type" else 1),
@@ -6082,6 +6166,8 @@ async def test_review_mirror_order(
             )
             result = await gw.invoke("mirror", **args)
             assert refusal(result) == (
-                "header_mismatch" if case == "nested_nonobject" else "budget_exceeded"
+                "header_mismatch"
+                if case in ("nested_nonobject", "r2_nested_nonobject_long")
+                else "budget_exceeded"
             )
         assert len(peer.requests) == before
