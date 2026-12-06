@@ -3085,7 +3085,8 @@ def _trusted_body_bindings(
             )
         elif name == "modern_http_preflight" and _simple_target(parent) is node:
             valid = (
-                ast.unparse(parent.value)
+                parent.value is not None
+                and ast.unparse(parent.value)
                 == "getattr(mcp_server, '_pmcp_modern_http_scope', None)"
             )
         if not valid or name in seen:
@@ -3096,45 +3097,45 @@ def _trusted_body_bindings(
     return found
 
 
-def _parser_names(tree: ast.Module) -> set[str]:
-    """Recognise parser references conservatively, including imported and local aliases."""
-    names = {"loads", "load_json"}
-    assignments = []
+def _call_aliases(tree: ast.AST, originals: set[str]) -> set[str]:
+    """Resolve imports and simple aliases conservatively, independent of order."""
+    names = originals.copy()
+    references = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             names.update(
                 alias.asname or alias.name
                 for alias in node.names
-                if alias.name in {"loads", "load_json"}
+                if alias.name in originals
             )
-        elif (
-            isinstance(node, (ast.Assign, ast.AnnAssign))
-            and _simple_target(node) is not None
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(
+            node.value, (ast.Name, ast.Attribute)
         ):
-            assignments.append(node)
+            source = (
+                node.value.id if isinstance(node.value, ast.Name) else node.value.attr
+            )
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            references.extend(
+                (target.id, source)
+                for target in targets
+                if isinstance(target, ast.Name)
+            )
     while True:
         before = len(names)
-        for node in assignments:
-            if (
-                isinstance(node.value, (ast.Name, ast.Attribute))
-                and ast.unparse(node.value).split(".")[-1] in names
-            ):
-                names.add(_simple_target(node).id)
+        names.update(target for target, source in references if source in names)
         if len(names) == before:
             return names
 
 
-def _dynamic_body_access(node: ast.AST) -> bool:
-    # Check the reference itself, so assigning the builtin to an alias also fails.
-    names = {"locals", "vars", "globals", "eval", "exec", "_getframe"}
-    return (
-        isinstance(node, ast.Name)
-        and node.id in names
-        or isinstance(node, ast.Attribute)
-        and node.attr in names
-        or isinstance(node, ast.alias)
-        and node.name in names
-    )
+_DYNAMIC_BODY_NAMES = {"locals", "vars", "globals", "eval", "exec", "_getframe"}
+
+
+def _dynamic_body_access(node: ast.AST, names: set[str]) -> bool:
+    # Check the reference itself, so saving it for a later call also fails.
+    match node:
+        case ast.Name(id=name) | ast.Attribute(attr=name) | ast.alias(name=name):
+            return name in names
+    return False
 
 
 def _none_check(node: ast.AST, use: ast.Name) -> bool:
@@ -3155,7 +3156,8 @@ def _parsed_body_uses(tree: ast.Module) -> tuple[list[int], set[ast.Call]]:
         child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
     }
     found = _trusted_body_bindings(tree, parents)
-    parser_names = _parser_names(tree)
+    parser_names = _call_aliases(tree, {"loads", "load_json"})
+    dynamic_names = _call_aliases(tree, _DYNAMIC_BODY_NAMES)
     protected = {"raw", "receive"}
     for parse in parents:
         if (
@@ -3186,7 +3188,7 @@ def _parsed_body_uses(tree: ast.Module) -> tuple[list[int], set[ast.Call]]:
         for node in ast.walk(scope):
             if (bound := _bound_name(node)) is not None:
                 bindings.setdefault(bound, []).append(node)
-            if _dynamic_body_access(node):
+            if _dynamic_body_access(node, dynamic_names):
                 found.append(node.lineno)
         stores = list(bindings[name])
         stores.remove(target)
@@ -3257,6 +3259,7 @@ def _preflight_body_uses(function: ast.AsyncFunctionDef | ast.FunctionDef) -> li
     positional = [*function.args.posonlyargs, *function.args.args]
     if len(positional) != 3:
         return [function.lineno]
+    dynamic_names = _call_aliases(function, _DYNAMIC_BODY_NAMES)
     body = positional[2]
     name = body.arg
     reads = {f"isinstance({name}, dict)", f"classify_inbound_request({name})"}
@@ -3279,7 +3282,7 @@ def _preflight_body_uses(function: ast.AsyncFunctionDef | ast.FunctionDef) -> li
             continue
         if (
             _bound_name(node) == name
-            or _dynamic_body_access(node)
+            or _dynamic_body_access(node, dynamic_names)
             or isinstance(node, (ast.Global, ast.Nonlocal))
             and name in node.names
         ):
@@ -3838,6 +3841,20 @@ def test_other_parser_spellings_enforce_body_uses(imports: str, parser: str) -> 
 )
 def test_dynamic_access_in_a_parse_scope(call: str) -> None:
     source = _PARSED_REQUEST + f"    {call}"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+def test_dynamic_access_through_a_module_import_alias() -> None:
+    source = "from sys import _getframe as frame\n" + _PARSED_REQUEST + "    frame()"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+def test_annotation_cannot_shadow_preflight_hook() -> None:
+    source = _PARSED_REQUEST + "    modern_http_preflight: Any"
     assert len(source.splitlines()) in _request_metadata_sinks(
         _transport_snippet(source)
     )
