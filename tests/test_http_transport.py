@@ -2999,7 +2999,10 @@ def _bounded_body_inputs(
 # builtins or mutates the body), builtins shadowed in server.py or patched
 # from elsewhere, object graphs reached through allowed reads (a pydantic
 # model's internals, a str subclass), operator.attrgetter-style indirection,
-# and edits to this oracle. This is a source guard, not a Python sandbox.
+# and edits to this oracle, star-unpacked setattr/delattr arguments, coroutine
+# or generator frames (cr_frame/gi_frame/ag_frame, f_globals), rebinding len or
+# callable, and a changed replay_receive body or SDK hand-off (handle_request
+# with a substitute receiver). This is a source guard, not a Python sandbox.
 # Module-global and outer-captured container sinks and implicit
 # _HTTP_REQUEST.get() sources belong to the general taint guard's follow-up.
 # Review the full scalar readers, including their identity and signature, at
@@ -3168,7 +3171,15 @@ _SERVER_REFLECTION = {
 _REFLECTION_MODULES = {"inspect", "gc", "builtins", "importlib", "ctypes"}
 #: The only dunder names either module reads: logger and resource lookups,
 #: the package version, and exception type names.
-_PLAIN_DUNDER_NAMES = {"__name__", "__file__", "__version__"}
+_PLAIN_DUNDER_NAMES = {
+    "__name__",
+    "__file__",
+    "__version__",
+    "__all__",
+    "__slots__",
+    "__qualname__",
+    "__module__",
+}
 _FRAME_NAMES = {
     "_getframe",
     "currentframe",
@@ -3509,7 +3520,11 @@ def _view_of(value: ast.AST | None, names: set[str]) -> bool:
             return name in names
         case ast.Attribute(value=base) | ast.Subscript(value=base):
             return _view_of(base, names)
-        case ast.Call(func=ast.Attribute(value=base, attr="get" | "values" | "items")):
+        case ast.Call(
+            func=ast.Attribute(
+                value=base, attr="get" | "values" | "items" | "setdefault"
+            )
+        ):
             return _view_of(base, names)
         case ast.IfExp(body=left, orelse=right):
             return _view_of(left, names) or _view_of(right, names)
@@ -3546,6 +3561,34 @@ def _view_names(nodes: list[ast.AST], origins: set[str]) -> set[str]:
             return views
 
 
+_READ_ONLY_METHODS = {
+    "get",
+    "items",
+    "keys",
+    "values",
+    "count",
+    "index",
+    "startswith",
+    "endswith",
+    "lower",
+    "upper",
+    "casefold",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "split",
+    "rsplit",
+    "partition",
+    "rpartition",
+    "removeprefix",
+    "removesuffix",
+    "find",
+    "rfind",
+    "isdigit",
+    "isidentifier",
+}
+
+
 def _writes_body_view(node: ast.AST, views: set[str]) -> bool:
     match node:
         case (
@@ -3556,13 +3599,14 @@ def _writes_body_view(node: ast.AST, views: set[str]) -> bool:
         case ast.AugAssign(target=target):
             return _view_of(target, views)
         case ast.Call(func=ast.Attribute(value=base, attr=method), args=args):
-            # The hook only reads JSON containers using get and items.
+            # The hook only reads JSON values: an allowlist of methods that
+            # return new objects or views and never change the receiver.
             receiver = (
                 args[0]
                 if args and isinstance(base, ast.Name) and base.id in {"dict", "list"}
                 else base
             )
-            return _view_of(receiver, views) and method not in {"get", "items"}
+            return _view_of(receiver, views) and method not in _READ_ONLY_METHODS
         case ast.Call(func=ast.Name(id="setattr" | "delattr"), args=[base, *_]):
             return _view_of(base, views)
     return False
@@ -4353,6 +4397,9 @@ _CONTAINER_BYPASSES = {
     "in-place extend": "    pad = 0\n    dest += [request.headers['x']]",
     "alias in-place union": "    alias = dest\n    alias |= {'id': request.headers['x']}",
     "unbound update": "    pad = 0\n    dict.update(dest, id=request.headers['x'])",
+    "setdefault bucket": (
+        "    bucket = dest.setdefault('k', {})\n    bucket.update(id=request.headers['x'])"
+    ),
 }
 
 
@@ -4398,6 +4445,23 @@ def test_minimal_server_hook_passes() -> None:
     assert _server_sinks(_SERVER_HOOK) == []
 
 
+@pytest.mark.parametrize(
+    "read",
+    [
+        "        if isinstance(method, str) and method.startswith('tools/'): pass",
+        "        names = list(params.keys()) if isinstance(params, dict) else []",
+        "        vals = list(params.values()) if isinstance(params, dict) else []",
+        "        kind = method.lower() if isinstance(method, str) else None",
+    ],
+)
+def test_server_hook_read_only_methods_pass(read: str) -> None:
+    assert _server_sinks(_hook_with(13, read)) == []
+
+
+def test_ordinary_module_dunders_pass() -> None:
+    assert _server_sinks("__all__ = ['GatewayServer']\n" + _SERVER_HOOK) == []
+
+
 _SERVER_BYPASSES: dict[str, tuple[str, list[int]]] = {
     "extra decorator": (_hook_with(5, "    @wrap"), [7]),
     "missing decorator": (_hook_with(5, replace=True), [5]),
@@ -4434,6 +4498,10 @@ _SERVER_BYPASSES: dict[str, tuple[str, list[int]]] = {
         [7],
     ),
     "params item write": (_hook_with(13, "        params['name'] = 'x'"), [14]),
+    "params setdefault": (
+        _hook_with(13, "        params.setdefault('name', 'x')"),
+        [14],
+    ),
     "params alias update": (
         _hook_with(13, "        held = params\n        held.update(name='x')"),
         [15],
