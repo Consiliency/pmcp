@@ -17,6 +17,8 @@ production-limit boundary and one-over cases are marked ``slow`` (Skills-heavy).
 
 from __future__ import annotations
 
+import asyncio
+
 import base64
 import hashlib
 import json
@@ -871,6 +873,32 @@ async def test_yaml_wait_for_worker_has_a_deadline(
         await _refused(tmp_path, pin, "skill://pmcp/demo/SKILL.md", max_yaml_seconds=0)
         == "budget_exceeded"
     )
+
+
+async def test_yaml_wait_for_a_busy_worker_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A positive budget that expires while the job is still waiting: the wait
+    # is cancelled and the request refuses, instead of waiting for the worker.
+    started = asyncio.Event()
+    cancelled = []
+
+    async def stuck_job(*args: Any) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(secret_registry, "run_scan_job", stuck_job)
+    pin = _entry_with(tmp_path, ENTRY_TEXT)
+    reason = await asyncio.wait_for(
+        _refused(tmp_path, pin, "skill://pmcp/demo/SKILL.md", max_yaml_seconds=0.05),
+        timeout=10,
+    )
+    assert reason == "budget_exceeded"
+    assert started.is_set() and cancelled == [True]
 
 
 def test_yaml_worker_stops_at_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
