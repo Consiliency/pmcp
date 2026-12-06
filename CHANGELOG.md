@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- First-party Skills `SKILL.md` frontmatter is now parsed once, on the shared scan worker instead of the event loop, within a 1 MiB budget and a 2 second deadline (including time queued for the worker). YAML integers wider than 1,024 bits are refused before conversion. Each limit refuses with `budget_exceeded`; valid content is served unchanged (Consiliency/pmcp#535).
+
 - `pmcp doctor --probe` and `probe_server()` now stop reading a downstream server after 4 MiB in total per connection, over stdio and over SDK HTTP/SSE, and report `malformed`; compressed HTTP replies are refused before decoding. A timeout while waiting for a stdio reply is now reported as `timeout`, not as a lost reply (Consiliency/pmcp#542).
 
 - The stdio wire probe now classifies a peer that exceeds the 16-request reply bound as `malformed` even when the peer stops reading and a reply write fails; previously that teardown order could report `unavailable` (Consiliency/pmcp#540).
