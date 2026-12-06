@@ -324,7 +324,15 @@ for line in sys.stdin:
     else:
         result = {"protocolVersion": "2025-11-25", "capabilities": {},
                   "serverInfo": {"name": "peer", "version": "1"}}
-    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    reply = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
+    if sys.argv[1] == "padded":
+        sys.stdout.buffer.write(reply.encode().ljust(255) + b"\n")
+        sys.stdout.buffer.flush()
+    else:
+        if sys.argv[1] == "banners":
+            sys.stdout.buffer.write(b"!\n" * 128)
+            sys.stdout.buffer.flush()
+        print(reply, flush=True)
 """
 
 
@@ -387,6 +395,48 @@ async def test_stdio_owned_children_reaped(stdio, mode, reason, caplog, capfd):
     assert SECRET not in repr(report) + caplog.text + str(capfd.readouterr())
 
 
+@pytest.mark.parametrize(
+    "mode,cap,reason",
+    [
+        ("padded", 256, "none"),
+        ("padded", 255, "malformed"),
+        ("banners", 256, "malformed"),
+    ],
+)
+async def test_stdio_byte_budget(stdio, monkeypatch, mode, cap, reason):
+    config, children, _ = stdio
+    monkeypatch.setattr("pmcp.client.probe._MAX_PEER_BYTES", cap)
+    report = await probe_server(config(mode))
+    assert report.reason == reason
+    assert report.modern_versions == ([MODERN] if reason == "none" else [])
+    assert report.legacy_versions == ([LEGACY] if reason == "none" else [])
+    assert len(children) == 2
+    await eventually(lambda: all(child.returncode is not None for child in children))
+
+
+@pytest.mark.parametrize("times_out", [False, True], ids=["normal", "timeout"])
+async def test_stdio_reply_drain_timeout(stdio, monkeypatch, times_out):
+    config, children, _ = stdio
+    original = asyncio.StreamWriter.drain
+    drains = {}
+
+    async def drain(stream):
+        await original(stream)
+        drains[stream] = drains.get(stream, 0) + 1
+        # The first drain sends our request. The second replies to the peer's ping.
+        if times_out and drains[stream] == 2:
+            raise TimeoutError()
+
+    monkeypatch.setattr(asyncio.StreamWriter, "drain", drain)
+    report = await probe_server(config("ping"))
+    assert report.reason == ("timeout" if times_out else "none")
+    assert report.modern_versions == ([] if times_out else [MODERN])
+    assert report.legacy_versions == ([] if times_out else [LEGACY])
+    assert len(children) == len(drains) == 2
+    assert all(count >= 2 for count in drains.values())
+    await eventually(lambda: all(child.returncode is not None for child in children))
+
+
 async def test_stdio_cancellation_reaps_child(stdio):
     config, children, started = stdio
     task = asyncio.create_task(probe_server(config("silent"), timeout=30))
@@ -425,6 +475,56 @@ async def test_discovery_reports_only_observed_protocol_revisions(
     assert report.legacy_versions == [LEGACY]
     assert report.reason == reason
     assert SECRET not in repr(report)
+
+
+@pytest.mark.parametrize("cap,reason", [(512, "none"), (511, "malformed")])
+@pytest.mark.parametrize("media", ["application/json", "text/event-stream"])
+async def test_http_stream_byte_budget(monkeypatch, media, cap, reason):
+    factory = httpx2.AsyncClient
+    closed = []
+
+    class Body(httpx2.AsyncByteStream):
+        def __init__(self, data):
+            self.data = data
+
+        async def __aiter__(self):
+            for i in range(0, len(self.data), 16):
+                yield self.data[i : i + 16]
+
+        async def aclose(self):
+            closed.append(self)
+
+    def respond(request):
+        assert request.headers["accept-encoding"] == "identity"
+        if request.method != "POST":
+            return httpx2.Response(405)
+        method = json.loads(request.content)["method"]
+        if method == "notifications/initialized":
+            return httpx2.Response(202)
+        peer = WirePeer(None if method == "server/discover" else LEGACY)
+        data = peer.respond(request).content
+        if media == "text/event-stream":
+            data = b"event: message\ndata: " + data
+            data = data.ljust(510) + b"\n\n"
+        else:
+            data = data.ljust(512)
+        return httpx2.Response(200, headers={"Content-Type": media}, stream=Body(data))
+
+    def make(**kwargs):
+        return factory(transport=httpx2.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr("pmcp.client.probe.httpx2.AsyncClient", make)
+    monkeypatch.setattr("pmcp.client.probe._MAX_PEER_BYTES", cap)
+    config = ResolvedServerConfig(
+        name="peer",
+        source="custom",
+        config=RemoteMcpServerConfig(type="http", url="https://wire.invalid/mcp"),
+    )
+    report = await probe_server(config)
+    assert report.reason == reason
+    assert report.modern_versions == ([MODERN] if reason == "none" else [])
+    assert report.legacy_versions == ([LEGACY] if reason == "none" else [])
+    assert len(closed) == 2
 
 
 async def test_r6_structured_legacy_fallback_is_reused(monkeypatch):
@@ -481,7 +581,16 @@ async def test_r6_structured_legacy_fallback_is_reused(monkeypatch):
 
 @pytest.mark.parametrize(
     "mode",
-    ["dual", "silent", "cancelled", "malformed", "endpoint", "ping", "ping_flood"],
+    [
+        "dual",
+        "silent",
+        "cancelled",
+        "malformed",
+        "endpoint",
+        "ping",
+        "ping_flood",
+        "preamble",
+    ],
 )
 async def test_sse_disposable_connections(monkeypatch, caplog, mode):
     import pmcp.client.probe as probe
@@ -489,6 +598,9 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
     clients, streams, methods, replies, offers = [], [], [], [], []
     entered = asyncio.Event()
     factory = httpx2.AsyncClient
+
+    if mode == "preamble":
+        monkeypatch.setattr(probe, "_MAX_PEER_BYTES", 64)
 
     class Events(httpx2.AsyncByteStream):
         def __init__(self):
@@ -498,6 +610,9 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
             self.replies = []
 
         async def __aiter__(self):
+            if mode == "preamble":
+                for _ in range(32):
+                    yield b":\n\n"
             yield b"event: endpoint\ndata: /messages\n\n"
             while True:
                 yield await self.queue.get()
@@ -609,6 +724,7 @@ async def test_sse_disposable_connections(monkeypatch, caplog, mode):
             "endpoint": "malformed",
             "ping": "none",
             "ping_flood": "malformed",
+            "preamble": "malformed",
         }[mode]
     )
     assert report.modern_versions == (
