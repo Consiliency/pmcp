@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- First-party Skills `SKILL.md` frontmatter is now parsed once, on the shared scan worker instead of the event loop, within a 1 MiB budget and a 2 second deadline (including time queued for the worker). YAML integers wider than 1,024 bits are refused before conversion. Each limit refuses with `budget_exceeded`; valid content is served unchanged (Consiliency/pmcp#535).
+
 - The stdio wire probe now classifies a peer that exceeds the 16-request reply bound as `malformed` even when the peer stops reading and a reply write fails; previously that teardown order could report `unavailable` (Consiliency/pmcp#540).
 - Two resources whose server name and URI spell the same `server::uri` ID (server `A::urn` with URI `urn:x`, and server `A` with URI `urn::urn:x`) no longer replace one another in the resource catalog. Both are listed, and a URI they share with another server is refused as `ambiguous_uri` instead of being read from whichever entry survived.
 - A resource whose URI (or whose server's name) is not valid Unicode text, such as one holding a lone surrogate, is skipped when a server's resources are indexed, and a read naming or returning such a URI is refused with `invalid_uri`. It used to fail inside the encoder.

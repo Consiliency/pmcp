@@ -451,8 +451,11 @@ async def _parse_entry_frontmatter(text: str, limits: SkillsLimits) -> Any:
         )
 
     try:
-        # Includes time waiting for the shared worker. On timeout run_scan_job
-        # signals the active parser or cancels the queued job.
+        # Includes time waiting for the shared worker. On timeout a job that has
+        # not started is cancelled; a running parse is only signalled and stops
+        # at its next composer event, so splitting, encoding, a single long
+        # scalar event or construction can keep the worker briefly past the
+        # deadline (bounded by max_yaml_bytes).
         return await asyncio.wait_for(
             secret_registry.run_scan_job(parse), timeout=limits.max_yaml_seconds
         )
