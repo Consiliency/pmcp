@@ -325,6 +325,10 @@ for line in sys.stdin:
         result = {"protocolVersion": "2025-11-25", "capabilities": {},
                   "serverInfo": {"name": "peer", "version": "1"}}
     reply = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
+    if sys.argv[1] == "unfinished":
+        sys.stdout.buffer.write(b"!\n" * 128 + b"!")
+        sys.stdout.buffer.flush()
+        continue
     if sys.argv[1] == "padded":
         sys.stdout.buffer.write(reply.encode().ljust(255) + b"\n")
         sys.stdout.buffer.flush()
@@ -401,6 +405,7 @@ async def test_stdio_owned_children_reaped(stdio, mode, reason, caplog, capfd):
         ("padded", 256, "none"),
         ("padded", 255, "malformed"),
         ("banners", 256, "malformed"),
+        ("unfinished", 256, "malformed"),
     ],
 )
 async def test_stdio_byte_budget(stdio, monkeypatch, mode, cap, reason):
@@ -501,13 +506,17 @@ async def test_http_stream_byte_budget(monkeypatch, media, cap, reason):
         method = json.loads(request.content)["method"]
         if method == "notifications/initialized":
             return httpx2.Response(202)
+        if request.url.path == "/mcp":
+            # The SDK drains this byte before following the redirect. The final
+            # response fits by itself even in the one-byte-over case.
+            return httpx2.Response(307, headers={"Location": "/peer"}, content=b" ")
         peer = WirePeer(None if method == "server/discover" else LEGACY)
         data = peer.respond(request).content
         if media == "text/event-stream":
             data = b"event: message\ndata: " + data
-            data = data.ljust(510) + b"\n\n"
+            data = data.ljust(509) + b"\n\n"
         else:
-            data = data.ljust(512)
+            data = data.ljust(511)
         return httpx2.Response(200, headers={"Content-Type": media}, stream=Body(data))
 
     def make(**kwargs):

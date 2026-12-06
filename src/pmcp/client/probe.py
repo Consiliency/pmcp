@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
+from io import BytesIO
 import json
 import logging
 import math
@@ -75,6 +76,7 @@ Reason = Literal[
 ]
 _MODERN = "2026-07-28"
 _MAX_SERVER_REQUESTS = 16
+_MAX_LINE_BYTES = 1 << 20
 _MAX_PEER_BYTES = DEFAULT_LIMITS.response_bytes
 # Strong ownership through bounded cleanup after an abandoned doctor call.
 # The cap includes retiring owners, so repeated cancellation cannot accumulate
@@ -170,6 +172,24 @@ class _PeerByteBudget:
             raise ValueError("probe byte budget exceeded")
 
 
+async def _stdout_lines(stdout: asyncio.StreamReader) -> AsyncIterator[bytes]:
+    """Charge partial lines as they arrive, even if the peer never finishes one."""
+    budget = _PeerByteBudget()
+    line = bytearray()
+    while chunk := await stdout.read(min(64 << 10, budget.remaining + 1)):
+        for part in BytesIO(chunk):
+            budget.charge(len(part))
+            line.extend(part)
+            terminated = part.endswith(b"\n")
+            if len(line) > _MAX_LINE_BYTES + int(terminated):
+                raise ValueError("probe line too long")
+            if terminated:
+                yield bytes(line)
+                line.clear()
+    if line:
+        yield bytes(line)
+
+
 class _BudgetedStream(httpx2.AsyncByteStream):
     def __init__(self, stream: httpx2.AsyncByteStream, budget: _PeerByteBudget) -> None:
         self.stream = stream
@@ -197,7 +217,11 @@ class _Connection(ClientManager):
         self.read_stream = read_stream
         self.request_id = 0
         self.replies_lost = False
-        self.stdout_budget = _PeerByteBudget()
+        self.stdout_lines = (
+            _stdout_lines(managed.process.stdout)
+            if managed.process is not None and managed.process.stdout is not None
+            else None
+        )
 
     async def _send_request(
         self,
@@ -253,13 +277,10 @@ class _Connection(ClientManager):
                     raise ConnectionError("unavailable probe stream") from None
                 frame = incoming.message.model_dump(by_alias=True, exclude_none=True)
             else:
-                assert (
-                    managed.process is not None and managed.process.stdout is not None
-                )
-                line = await managed.process.stdout.readline()
+                assert self.stdout_lines is not None
+                line = await anext(self.stdout_lines, b"")
                 if not line:
                     raise ConnectionError("probe stream closed")
-                self.stdout_budget.charge(len(line))
                 try:
                     frame = load_json(line, source="probe frame")
                 except (ValueError, RecursionError):
@@ -377,7 +398,7 @@ async def _connection(
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                limit=1 << 20,
+                limit=_MAX_LINE_BYTES,
                 **detached(),
             )
         )
