@@ -141,7 +141,7 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     "skills/upstream.py::<module>": ("yaml", "Reader, Scanner, Parser, Composer"),
     "skills/upstream.py::__init__": ("yaml", "Reader, Scanner, Parser, Composer"),
     "skills/upstream.py::construct_mapping": ("yaml", "MappingNode, ScalarNode"),
-    "skills/upstream.py::_screen_yaml_events": ("yaml", "parse"),
+    "skills/upstream.py::get_event": ("yaml", "screen composer events"),
     # The packaged manifest: strict JSON (no duplicate keys, no NaN); a
     # failure is the fixed `unsafe_metadata` catalog refusal, never echoed.
     "skills/upstream.py::_strict_json": ("json", "loads"),

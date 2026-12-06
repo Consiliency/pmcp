@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -819,6 +820,88 @@ async def test_plain_on_stays_a_string_end_to_end(tmp_path: Path) -> None:
     assert verified.text == text
 
 
+async def test_entry_yaml_is_parsed_once_off_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop_thread = threading.get_ident()
+    parser_threads = []
+    make_loader = upstream.Core12Loader.__init__
+
+    def record_loader(self: Any, *args: Any, **kwargs: Any) -> None:
+        parser_threads.append(threading.get_ident())
+        make_loader(self, *args, **kwargs)
+
+    monkeypatch.setattr(upstream.Core12Loader, "__init__", record_loader)
+    pin = _entry_with(tmp_path, ENTRY_TEXT)
+    verified = await _verify(tmp_path, pin, "skill://pmcp/demo/SKILL.md")
+    assert verified.text == ENTRY_TEXT
+    assert len(parser_threads) == 1
+    assert parser_threads[0] != loop_thread
+
+
+async def test_yaml_byte_budget_on_entry_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = ENTRY_TEXT.replace("name: demo", "# café\nname: demo")
+    pin = _entry_with(tmp_path, text)
+    uri = "skill://pmcp/demo/SKILL.md"
+    size = len(split_frontmatter(text).encode("utf-8"))
+    assert (await _verify(tmp_path, pin, uri, max_yaml_bytes=size)).text == text
+
+    def unexpected_loader(*args: Any) -> None:
+        pytest.fail("over-budget frontmatter entered the parser")
+
+    monkeypatch.setattr(upstream, "Core12Loader", unexpected_loader)
+    assert (
+        await _refused(tmp_path, pin, uri, max_yaml_bytes=size - 1) == "budget_exceeded"
+    )
+
+
+async def test_yaml_wait_for_worker_has_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With no time to queue, the deadline must also work before the parser
+    # can check its clock. No dependency on scheduler speed.
+    async def unexpected_job(*args: Any) -> None:
+        pytest.fail("started worker after the request budget expired")
+
+    monkeypatch.setattr(secret_registry, "run_scan_job", unexpected_job)
+    pin = _entry_with(tmp_path, ENTRY_TEXT)
+    assert (
+        await _refused(tmp_path, pin, "skill://pmcp/demo/SKILL.md", max_yaml_seconds=0)
+        == "budget_exceeded"
+    )
+
+
+def test_yaml_worker_stops_at_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Expire at the second event. Screening stops inside composition.
+    clock = iter([1.0, 2.0])
+    monkeypatch.setattr(upstream, "monotonic", lambda: next(clock))
+    with pytest.raises(SkillsRefusal, match="^budget_exceeded$"):
+        load_yaml_core12("name: demo", deadline=2.0)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "fmt"), [("", "d"), ("+", "d"), ("-", "d"), ("0o", "o"), ("0x", "X")]
+)
+def test_yaml_integer_bit_budget(prefix: str, fmt: str) -> None:
+    first_over = 1 << 1024
+    largest = first_over - 1
+    literal = prefix + "000" + format(largest, fmt)
+    assert load_yaml_core12(literal) == (-largest if prefix == "-" else largest)
+    for digits in (format(first_over, fmt), "1" * 4096):
+        with pytest.raises(SkillsRefusal, match="^budget_exceeded$"):
+            load_yaml_core12(prefix + "000" + digits)
+
+
+async def test_yaml_integer_budget_reaches_entry_read(tmp_path: Path) -> None:
+    text = ENTRY_TEXT.replace("name: demo", "name: demo\nlicense: " + str(1 << 1024))
+    pin = _entry_with(tmp_path, text)
+    assert (
+        await _refused(tmp_path, pin, "skill://pmcp/demo/SKILL.md") == "budget_exceeded"
+    )
+
+
 # --- the YAML 1.2 core-schema profile ------------------------------------------
 
 
@@ -833,6 +916,10 @@ async def test_plain_on_stays_a_string_end_to_end(tmp_path: Path) -> None:
         ("a: 0o17", {"a": 15}),
         ("a: 0x1F", {"a": 31}),
         ("a: 1_000", {"a": "1_000"}),
+        ("a: +0xFF", {"a": "+0xFF"}),
+        ("a: -0o10", {"a": "-0o10"}),
+        ("a: 0xA_F", {"a": "0xA_F"}),
+        ("a: 0o7_0", {"a": "0o7_0"}),
         ("a: 1:30", {"a": "1:30"}),
         ("a: 2026-01-01", {"a": "2026-01-01"}),
         ("a: true", {"a": True}),

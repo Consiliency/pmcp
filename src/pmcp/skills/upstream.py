@@ -23,6 +23,7 @@ loader: they import this module.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -36,6 +37,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib import resources as importlib_resources
 from importlib.abc import Traversable
+from time import monotonic
 from typing import Any, Literal
 
 import yaml
@@ -139,6 +141,10 @@ class SkillsLimits:
     max_secret_forms: int = MAX_RESOURCE_SECRET_FORMS
     max_secret_form_bytes: int = MAX_RESOURCE_SECRET_FORM_BYTES
 
+    #: Local YAML parser limits, applied to the frontmatter alone.
+    max_yaml_bytes: int = 1 * MiB
+    max_yaml_seconds: float = 2.0
+
 
 DEFAULT_LIMITS = SkillsLimits()
 
@@ -223,6 +229,17 @@ _Core12Resolver.add_implicit_resolver(
 )
 
 
+# Cap the magnitude before int() allocates or converts the scalar. Even its
+# decimal JSON spelling fits below Python's minimum configurable digit limit.
+_MAX_YAML_INTEGER_BITS = 1024
+_MAX_YAML_INTEGER = (1 << _MAX_YAML_INTEGER_BITS) - 1
+_MAX_INTEGER_DIGITS = {
+    8: format(_MAX_YAML_INTEGER, "o"),
+    10: str(_MAX_YAML_INTEGER),
+    16: format(_MAX_YAML_INTEGER, "x"),
+}
+
+
 class _Core12Constructor(yaml.constructor.BaseConstructor):
     """Builds JSON values only; any other tag is refused."""
 
@@ -256,10 +273,19 @@ class _Core12Constructor(yaml.constructor.BaseConstructor):
     def _construct_int(self, node: Any) -> int:
         text = str(node.value)
         if text.startswith("0o"):
-            return int(text[2:], 8)
-        if text.startswith("0x"):
-            return int(text[2:], 16)
-        return int(text, 10)
+            base, digits = 8, text[2:]
+        elif text.startswith("0x"):
+            base, digits = 16, text[2:]
+        else:
+            base, digits = 10, text.lstrip("+-")
+        digits = digits.lstrip("0") or "0"
+        maximum = _MAX_INTEGER_DIGITS[base]
+        if len(digits) > len(maximum) or (
+            len(digits) == len(maximum) and digits.lower() > maximum
+        ):
+            raise SkillsRefusal("budget_exceeded")
+        magnitude = int(digits, base)
+        return -magnitude if text.startswith("-") else magnitude
 
     def _construct_float(self, node: Any) -> float:
         value = float(str(node.value).lower().replace(".inf", "inf"))
@@ -314,13 +340,51 @@ class Core12Loader(
 ):
     """Pure-Python PyYAML pipeline with the YAML 1.2 core schema."""
 
-    def __init__(self, stream: str) -> None:
+    def __init__(
+        self,
+        stream: str,
+        max_depth: int,
+        deadline: float,
+        cancel: threading.Event | None,
+    ) -> None:
+        self.max_depth = max_depth
+        self.deadline = deadline
+        self.cancel = cancel
+        self.depth = -1  # root container is depth zero
+        self.saw_document = False
         yaml.reader.Reader.__init__(self, stream)
         yaml.scanner.Scanner.__init__(self)
         yaml.parser.Parser.__init__(self)
         yaml.composer.Composer.__init__(self)
         _Core12Constructor.__init__(self)
         _Core12Resolver.__init__(self)
+
+    def check_budget(self) -> None:
+        if monotonic() >= self.deadline or (
+            self.cancel is not None and self.cancel.is_set()
+        ):
+            raise SkillsRefusal("budget_exceeded")
+
+    def get_event(self) -> yaml_events.Event:
+        """Screen each event as the composer consumes it, before expansion."""
+        self.check_budget()
+        event = super().get_event()
+        if isinstance(event, yaml_events.DocumentStartEvent):
+            if self.saw_document or event.version is not None or event.tags:
+                raise UnsafeYaml()
+            self.saw_document = True
+        elif isinstance(event, yaml_events.StreamEndEvent) and not self.saw_document:
+            raise UnsafeYaml()
+        elif isinstance(event, yaml_events.NodeEvent):
+            if event.anchor is not None or getattr(event, "tag", None) is not None:
+                raise UnsafeYaml()  # includes aliases (which always name an anchor)
+            if isinstance(event, yaml_events.CollectionStartEvent):
+                self.depth += 1
+                if self.depth > self.max_depth:
+                    raise UnsafeYaml()
+        elif isinstance(event, yaml_events.CollectionEndEvent):
+            self.depth -= 1
+        return event
 
 
 #: NEL, LINE SEPARATOR and PARAGRAPH SEPARATOR are line breaks in YAML 1.1
@@ -330,59 +394,31 @@ class Core12Loader(
 _YAML11_BREAKS = ("\u0085", "\u2028", "\u2029")
 
 
-def _screen_yaml_events(text: str, max_depth: int) -> None:
-    """One pass over the event stream before anything is composed: exactly one
-    document, no YAML 1.1-only line breaks, no directives, anchors, aliases or
-    explicit tags, and nesting no deeper than ``max_depth`` (the document's
-    top mapping is depth zero)."""
-    depth = -1
-    documents = 0
-    if any(char in text for char in _YAML11_BREAKS):
-        raise UnsafeYaml()
-    for event in yaml.parse(text, Loader=Core12Loader):  # type: ignore[arg-type]
-        if isinstance(event, yaml_events.DocumentStartEvent):
-            documents += 1
-            if documents > 1 or event.version is not None or event.tags:
-                raise UnsafeYaml()
-        elif isinstance(event, yaml_events.AliasEvent):
-            raise UnsafeYaml()
-        elif isinstance(event, yaml_events.NodeEvent):
-            if event.anchor is not None:
-                raise UnsafeYaml()
-            if getattr(event, "tag", None) is not None:
-                raise UnsafeYaml()
-            if isinstance(
-                event, (yaml_events.MappingStartEvent, yaml_events.SequenceStartEvent)
-            ):
-                depth += 1
-                if depth > max_depth:
-                    raise UnsafeYaml()
-        elif isinstance(
-            event, (yaml_events.MappingEndEvent, yaml_events.SequenceEndEvent)
-        ):
-            depth -= 1
-    if documents != 1:
-        raise UnsafeYaml()  # no document at all is not an object either
-
-
-def load_yaml_core12(text: str, *, max_depth: int = DEFAULT_LIMITS.max_depth) -> Any:
-    """Load one YAML document under the YAML 1.2 core schema profile.
-
-    Raises :class:`UnsafeYaml` for anything outside the profile: anchors,
-    aliases, explicit tags, directives, no document or more than one,
-    NEL/U+2028/U+2029 anywhere, duplicate or
-    non-string keys at any depth, non-finite numbers, nesting past
-    ``max_depth``, or a document that does not parse.
-    """
+def load_yaml_core12(
+    text: str,
+    *,
+    max_depth: int = DEFAULT_LIMITS.max_depth,
+    max_bytes: int = DEFAULT_LIMITS.max_yaml_bytes,
+    deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> Any:
+    """Load one bounded YAML 1.2 core document. Profile violations raise
+    UnsafeYaml. A byte, time or integer limit raises budget_exceeded."""
+    if deadline is None:
+        deadline = monotonic() + DEFAULT_LIMITS.max_yaml_seconds
     try:
-        _screen_yaml_events(text, max_depth)
-        loader = Core12Loader(text)
+        # Avoid encoding an unbounded string just to measure it.
+        if len(text) > max_bytes or len(text.encode("utf-8")) > max_bytes:
+            raise SkillsRefusal("budget_exceeded")
+        if any(char in text for char in _YAML11_BREAKS):
+            raise UnsafeYaml()
+        loader = Core12Loader(text, max_depth, deadline, cancel)
         try:
-            return loader.get_single_data()
+            result = loader.get_single_data()
+            loader.check_budget()  # includes construction after the final event
+            return result
         finally:
             loader.dispose()
-    except UnsafeYaml:
-        raise
     except (yaml.YAMLError, ValueError, RecursionError, TypeError):
         raise UnsafeYaml() from None
 
@@ -400,6 +436,28 @@ def split_frontmatter(text: str) -> str:
     if closed is None:
         raise UnsafeYaml()
     return text[opened.end() : closed.start()]
+
+
+async def _parse_entry_frontmatter(text: str, limits: SkillsLimits) -> Any:
+    deadline = monotonic() + limits.max_yaml_seconds
+
+    def parse(cancel: threading.Event) -> Any:
+        return load_yaml_core12(
+            split_frontmatter(text),
+            max_depth=limits.max_depth,
+            max_bytes=limits.max_yaml_bytes,
+            deadline=deadline,
+            cancel=cancel,
+        )
+
+    try:
+        # Includes time waiting for the shared worker. On timeout run_scan_job
+        # signals the active parser or cancels the queued job.
+        return await asyncio.wait_for(
+            secret_registry.run_scan_job(parse), timeout=limits.max_yaml_seconds
+        )
+    except asyncio.TimeoutError:
+        raise SkillsRefusal("budget_exceeded") from None
 
 
 # --- frontmatter policy -------------------------------------------------------
@@ -1055,9 +1113,9 @@ async def verify_file(
     if record.uri == entry.uri:
         assert text is not None
         try:
-            parsed = load_yaml_core12(
-                split_frontmatter(text), max_depth=limits.max_depth
-            )
+            parsed = await _parse_entry_frontmatter(text, limits)
+        except SkillsRefusal as refusal:
+            raise SkillsRefusal(refusal.reason, drift=_drifted(raw, record)) from None
         except UnsafeYaml:
             detected.add("unsafe_metadata")
         else:
