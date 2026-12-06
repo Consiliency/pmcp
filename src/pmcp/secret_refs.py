@@ -932,16 +932,18 @@ def spawn_plan(config: ResolvedServerConfig) -> SpawnPlan:
     return SpawnPlan(to_resolve)
 
 
-def static_failure(config: ResolvedServerConfig) -> str | None:
+def static_failure(
+    config: ResolvedServerConfig, *, check_token: bool = True
+) -> str | None:
     """The reason ``config`` cannot be spawned, known WITHOUT calling ``op``.
 
     Grammar, source, ``OP_*`` names (:func:`spawn_plan`), then -- only when
-    something is to be resolved -- the platform and the token file. ``None``
-    when nothing static stands in the way.
+    something is to be resolved and ``check_token`` is set -- the platform
+    and the token file. ``None`` when nothing static stands in the way.
     """
     try:
         plan = spawn_plan(config)
-        if not plan.empty:
+        if check_token and not plan.empty:
             read_service_account_token()
     except CredentialUnavailableError as exc:
         return exc.reason

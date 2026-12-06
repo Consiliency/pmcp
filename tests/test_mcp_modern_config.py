@@ -21,6 +21,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -69,6 +70,119 @@ def _peer(url: str = ENDPOINT, kind: str = "http", **modern: Any) -> dict[str, A
 
 
 LEGACY = {"type": "http", "url": "https://legacy.invalid/mcp"}
+
+
+@pytest.mark.parametrize("source", ["user", "custom"])
+@pytest.mark.parametrize("claim", ["modern", "null", "legacy"])
+def test_local_manifest_credential_lookup(tmp_path, monkeypatch, source, claim):
+    from pmcp import env_store
+
+    lookup = Mock(return_value="test-credential")
+    monkeypatch.setattr(env_store, "credential_value_sourced", lookup)
+    project = tmp_path / "project"
+    project.mkdir()
+    operator = tmp_path / "operator.json"
+    entry = {"type": "local"}  # Inherit github's command as well as its args.
+    if claim != "legacy":
+        entry["modern"] = _block() if claim == "modern" else None
+    operator.write_text(json.dumps({"mcpServers": {"github": entry}}))
+    (config,) = load_configs(
+        project_root=project,
+        user_config_paths=[operator] if source == "user" else [],
+        custom_config_path=operator if source == "custom" else tmp_path / "absent",
+    )
+    assert config.source == source
+    assert config.config.command == "npx"
+    key = "GITHUB_PERSONAL_ACCESS_TOKEN"
+    if claim == "legacy":
+        lookup.assert_called_once_with(key, root=project)
+        assert config.config.env == {key: "test-credential"}
+    else:
+        lookup.assert_not_called()
+        assert config.modern_refusal == (
+            "ineligible_transport" if claim == "modern" else "malformed_definition"
+        )
+        assert key not in (config.config.env or {})
+
+
+def test_local_refusal_skips_op_token_lookup(tmp_path, monkeypatch):
+    from pmcp import secret_refs
+
+    read_token = Mock()
+    monkeypatch.setattr(secret_refs, "read_service_account_token", read_token)
+    operator = tmp_path / "operator.json"
+    entry = {
+        **_peer(kind="local"),
+        "resolve_secret_refs": True,
+        "env": {"TOKEN": "op://vault/item/token"},
+    }
+    operator.write_text(json.dumps({"mcpServers": {"peer": entry}}))
+    (config,) = load_configs(tmp_path, [], operator)
+    assert config.modern_refusal == "ineligible_transport"
+    read_token.assert_not_called()
+
+    del entry["modern"]
+    operator.write_text(json.dumps({"mcpServers": {"peer": entry}}))
+    load_configs(tmp_path, [], operator)
+    read_token.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("remote", "ineligible_transport"),
+        ("sse", "ineligible_transport"),
+        ("http", "bad_revision"),
+        ("streamable-http", "second_peer"),
+        ("http", None),
+    ],
+)
+def test_remote_claim_loads_without_credential_lookups(
+    tmp_path, monkeypatch, kind, reason
+):
+    from pmcp import env_store, secret_refs
+
+    # Force overlay validation on this load. Even checking the key's type by
+    # reading os.environ would consult a credential before admission.
+    overlay = Path.home() / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir(exist_ok=True)
+    overlay.write_text("servers:\n  peer:\n    env_var: OVERLAY_PEER_TOKEN\n")
+    watched = {"OVERLAY_PEER_TOKEN", "HEADER_TOKEN", "PEER_TOKEN"}
+    env_read = Mock()
+    getitem = type(os.environ).__getitem__
+
+    def observe(environ, key):
+        if key in watched:
+            env_read(key)
+            return "test-credential"
+        return getitem(environ, key)
+
+    monkeypatch.setattr(type(os.environ), "__getitem__", observe)
+    store_read = Mock()
+    monkeypatch.setattr(env_store, "credential_value", store_read)
+    monkeypatch.setattr(env_store, "credential_value_sourced", store_read)
+    read_token = Mock()
+    monkeypatch.setattr(secret_refs, "read_service_account_token", read_token)
+
+    entry = _peer(kind=kind)
+    if reason == "bad_revision":
+        entry["modern"]["revision"] = "unsupported"
+    entry["headers"] = {
+        "Authorization": "Bearer ${HEADER_TOKEN}",
+        "X-Ref": "op://v/i/f",
+    }
+    user = tmp_path / "user.json"
+    user.write_text(json.dumps({"mcpServers": {"peer": entry}}))
+    custom = tmp_path / "custom.json"
+    if reason == "second_peer":
+        custom.write_text(json.dumps({"mcpServers": {"other": _peer()}}))
+    config = load_configs(tmp_path, [user], custom)[0]
+    assert config.modern_refusal == reason
+    assert (config.modern_definition is not None) == (reason is None)
+    assert config.config.headers == entry["headers"]
+    env_read.assert_not_called()
+    store_read.assert_not_called()
+    read_token.assert_not_called()
 
 
 class _Recorder:

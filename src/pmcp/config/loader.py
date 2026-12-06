@@ -1313,8 +1313,15 @@ def load_configs(
         base_path: Path,
     ) -> ResolvedServerConfig | None:
         trusted_hints = source in ("user", "custom") and config.trust_tool_hints
+        claim = _operator_modern_claim(name, source, config)
         if isinstance(config, RemoteMcpServerConfig):
-            resolved_config: McpServerConfig = config
+            entry = ResolvedServerConfig(
+                name=name,
+                source=source,
+                config=config,
+                auth_check_refused=_refused_auth_check(name, config),
+                trust_tool_hints=trusted_hints,
+            )
         else:
             normalized = normalize_server_config(config, base_path)
             # One manifest entry must never abort loading every other config
@@ -1322,11 +1329,16 @@ def load_configs(
             # this configured entry loads without them, exactly as when the
             # manifest is unavailable; the overlay check normally skips such an
             # entry long before this point.
+            # Local claims always refuse, even if another file later changes
+            # the reason to second_peer. Keep command/args and env defaults
+            # without consulting the credential store or the op token file.
+            refused = isinstance(claim, str)
+            env_lookup = _no_credentials if refused else credentials
             unavailable: str | None = None
             merge_sources: dict[str, str] = {}
             try:
                 local_merged = _merge_manifest_defaults(
-                    name, normalized, manifest_servers, credentials, merge_sources
+                    name, normalized, manifest_servers, env_lookup, merge_sources
                 )
             except CredentialUnavailableError as exc:
                 # A typed credential failure is contained to THIS entry
@@ -1349,7 +1361,7 @@ def load_configs(
                 )
                 try:
                     local_merged = _merge_manifest_defaults(
-                        name, normalized, None, credentials
+                        name, normalized, None, env_lookup
                     )
                 except CredentialUnavailableError as typed:  # pragma: no cover
                     # Without a manifest no credential is looked up; kept for
@@ -1358,7 +1370,6 @@ def load_configs(
                     local_merged = normalized
             if not local_merged:
                 return None
-            resolved_config = local_merged
             opted_in = _opted_in(name, normalized, source)
             credential_sources = _configured_credential_sources(
                 normalized, local_merged, merge_sources, source, opted_in
@@ -1366,28 +1377,27 @@ def load_configs(
             entry = ResolvedServerConfig(
                 name=name,
                 source=cast(Literal["project", "user", "custom", "manifest"], source),
-                config=resolved_config,
+                config=local_merged,
                 credential_unavailable=unavailable,
                 credential_sources=credential_sources,
                 resolve_secret_refs=opted_in,
                 trust_tool_hints=trusted_hints,
             )
             if entry.credential_unavailable is None:
-                entry.credential_unavailable = _static_reference_failure(entry)
+                entry.credential_unavailable = _static_reference_failure(
+                    entry, check_token=not refused
+                )
             entry.auth_check_refused = _refused_auth_check(name, config)
             entry.auth_check = _configured_auth_check(
                 manifest_servers.get(name) if manifest_servers else None,
                 local_merged,
                 merge_sources,
             )
-            return entry
-        return ResolvedServerConfig(
-            name=name,
-            source=cast(Literal["project", "user", "custom", "manifest"], source),
-            config=resolved_config,
-            auth_check_refused=_refused_auth_check(name, config),
-            trust_tool_hints=trusted_hints,
-        )
+        if isinstance(claim, str):
+            entry.modern_refusal = claim
+        elif claim is not None:
+            entry.modern_definition = claim
+        return entry
 
     # 1. Load project config (highest priority)
     # The served project, or the caller's (Consiliency/pmcp#372 round 12):
@@ -1448,7 +1458,6 @@ def load_configs(
                         user_path.parent,
                     )
                     if resolved:
-                        _note_modern_claim(resolved, config)
                         configs.append(resolved)
                         seen_servers.add(name)
                 else:
@@ -1481,7 +1490,6 @@ def load_configs(
                         resolved_custom_path.parent,
                     )
                     if resolved:
-                        _note_modern_claim(resolved, config)
                         configs.append(resolved)
                         seen_servers.add(name)
 
@@ -1527,24 +1535,17 @@ def load_configs(
     return configs
 
 
-def _note_modern_claim(resolved: ResolvedServerConfig, config: McpServerConfig) -> None:
-    """Record an operator entry's modern-peer opt-in claim on ``resolved``.
-
-    Called only for operator sources (user scope, ``-c``): a project entry's
-    ``modern`` block is never parsed, and a project entry of the same name
-    shadows the operator's, so the opt-in is lost with it.
-    """
-    # An explicit ``"modern": null`` is a (malformed) claim; only an omitted
-    # key is no claim.
-    if "modern" not in config.model_fields_set:
-        return
+def _operator_modern_claim(
+    name: str, source: ConfigSourceName, config: McpServerConfig
+) -> ModernPeerConfig | str | None:
+    """The operator's definition or refusal, before resolving any credentials."""
+    # Project entries cannot opt in. An explicit "modern": null is a
+    # malformed claim, so test for the field's presence rather than its value.
+    if source == "project" or "modern" not in config.model_fields_set:
+        return None
     from pmcp.config.modern import parse_modern_definition
 
-    parsed = parse_modern_definition(resolved.name, resolved.source, config)
-    if isinstance(parsed, str):
-        resolved.modern_refusal = parsed
-    else:
-        resolved.modern_definition = parsed
+    return parse_modern_definition(name, source, config)
 
 
 def load_modern_peer_config(
@@ -1970,10 +1971,12 @@ def _configured_credential_sources(
     return sources
 
 
-def _static_reference_failure(config: ResolvedServerConfig) -> str | None:
+def _static_reference_failure(
+    config: ResolvedServerConfig, *, check_token: bool = True
+) -> str | None:
     from pmcp.secret_refs import static_failure
 
-    return static_failure(config)
+    return static_failure(config, check_token=check_token)
 
 
 def manifest_server_to_config(

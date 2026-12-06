@@ -1011,7 +1011,7 @@ def _canonical_server(server: ServerConfig) -> ServerConfig:
     * the name and keyword scoring every discovery path runs on every server
       (``normalized_server_name``, ``matcher._keyword_match_score``);
     * the credential lookups every candidate runs (``requires_credential``,
-      and an environment read of each ``credential_lookup_keys`` key);
+      and whether each ``credential_lookup_keys`` key can name an environment value);
     * the ``CapabilityCandidate`` that ``catalog_search`` builds, from the same
       ``manifest_candidate_fields`` the handler uses -> description, url,
       package, server_card_url, declared_*, env_var, env_instructions;
@@ -1043,7 +1043,12 @@ def _canonical_server(server: ServerConfig) -> ServerConfig:
     _keyword_match_score("probe", server.keywords)
     requires_credential(server)
     for key in credential_lookup_keys(server):
-        os.environ.get(key)
+        # Check the same string/encoding requirements as os.environ without
+        # reading the value of an overlay-supplied credential name.
+        if not isinstance(key, str):
+            raise TypeError("environment key must be a string")
+        if os.supports_bytes_environ:
+            os.fsencode(key)
     candidate = CapabilityCandidate(
         name=server.name,
         candidate_type="server",
