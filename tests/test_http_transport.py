@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import os
+from copy import copy
+from textwrap import indent
 from typing import TYPE_CHECKING, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2932,25 +2934,63 @@ def _bound_name(node: ast.AST) -> str | None:
     return None
 
 
+def _simple_target(node: ast.AST) -> ast.Name | None:
+    match node:
+        case (
+            ast.Assign(targets=[ast.Name() as target])
+            | ast.AnnAssign(target=ast.Name() as target)
+        ):
+            return target
+    return None
+
+
 def _bounded_body_inputs(
-    scope: ast.AST, bindings: dict[str, list[ast.AST]]
+    scope: ast.AST,
+    bindings: dict[str, list[ast.AST]],
+    protected: set[str],
+    found: list[int],
 ) -> set[str]:
-    """Names bound only to bytes read from this request's receive callable."""
+    """Follow the single bindings from request._receive to the capped byte read."""
     if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return set()
     receivers = set()
     inputs = set()
     nodes = _own_nodes(scope)
+    request_params = _taint_sources(scope)
     for node in nodes:
         match node:
             case ast.Assign(
                 targets=[ast.Name(id=name)],
                 value=ast.Attribute(value=ast.Name(id=req), attr="_receive"),
-            ):
-                if (
-                    req in _taint_sources(scope)
-                    and len(bindings[req]) == len(bindings[name]) == 1
-                ):
+            ) if req in request_params:
+                protected.update((req, name))
+                # The transport installs its replay receiver *after* reading.
+                # Reject a substituted receiver before this capture.
+                for write in ast.walk(scope):
+                    match write:
+                        case ast.Attribute(
+                            value=ast.Name(id=owner),
+                            attr="_receive",
+                            ctx=ast.Store() | ast.Del(),
+                        ):
+                            pass
+                        case ast.Call(
+                            func=ast.Name(id="setattr" | "delattr"),
+                            args=[
+                                ast.Name(id=owner),
+                                ast.Constant(value="_receive"),
+                                *_,
+                            ],
+                        ):
+                            pass
+                        case _:
+                            continue
+                    if owner == req and (write.lineno, write.col_offset) < (
+                        node.lineno,
+                        node.col_offset,
+                    ):
+                        found.append(write.lineno)
+                if len(bindings[req]) == len(bindings[name]) == 1:
                     receivers.add(name)
     for node in nodes:
         match node:
@@ -2968,47 +3008,160 @@ def _bounded_body_inputs(
                     )
                 ),
             ):
+                protected.update((recv, name))
                 if recv in receivers and len(bindings[name]) == 1:
                     inputs.add(name)
     return inputs
 
 
-# These tiny readers are the trusted scalar boundary. Review a change to their
-# bodies alongside this allowlist; otherwise a write inside the reader would
-# be invisible at its (allowed) call site. Ignore docstrings and formatting.
+# Review the full scalar readers, including their identity and signature, at
+# the boundary that allows an id into the refusal. The other trusted handoff
+# is the hook installed on the SDK server by GatewayServer: http.py fetches
+# _pmcp_modern_http_scope with getattr; the guard also checks its implementation
+# in server.py. A replacement supplied by an external SDK host is trusted code.
 _BODY_SCALAR_READERS = {
-    "_request_body_method": (
-        "method = body.get('method') if isinstance(body, dict) else None",
-        "return method if isinstance(method, str) else None",
-    ),
-    "_validated_jsonrpc_id": (
-        "value = body.get('id') if isinstance(body, dict) else None",
-        "return value if type(value) in (int, str) else None",
-    ),
+    "_request_body_method": """\
+def _request_body_method(body: Any) -> str | None:
+    method = body.get('method') if isinstance(body, dict) else None
+    return method if isinstance(method, str) else None
+""",
+    "_validated_jsonrpc_id": """\
+def _validated_jsonrpc_id(body: Any) -> int | str | None:
+    value = body.get('id') if isinstance(body, dict) else None
+    return value if type(value) in (int, str) else None
+""",
 }
 
+_TRUSTED_IMPORTS = {"load_json": "pmcp.parsing", "bounded_wait": "pmcp.waits"}
 
-def _parsed_body_uses(tree: ast.AST) -> tuple[list[int], set[ast.Call]]:
-    """Allow only reviewed uses of each request parse, including in closures.
 
-    Reject the first escape, so later uses through aliases need no tracking.
-    Only the bounded request read can authorize the id in a response.
-    """
-    found: list[int] = []
+def _trusted_body_bindings(
+    tree: ast.Module, parents: dict[ast.AST, ast.AST]
+) -> list[int]:
+    expected = {
+        name: ast.parse(source).body[0] for name, source in _BODY_SCALAR_READERS.items()
+    }
+    trusted = (
+        expected.keys()
+        | _TRUSTED_IMPORTS.keys()
+        | {"_read_body_capped", "modern_http_preflight"}
+    )
+    seen: set[str] = set()
+    found = []
+    for node, parent in parents.items():
+        name = _bound_name(node)
+        if (
+            name == "*"
+            or isinstance(node, (ast.Nonlocal, ast.Global))
+            and trusted.intersection(node.names)
+        ):
+            found.append(node.lineno)
+        if name not in trusted:
+            continue
+        valid = False
+        if name in expected and isinstance(node, ast.FunctionDef) and parent is tree:
+            # Strip just the optional docstring from a shallow copy.
+            reader = copy(node)
+            if ast.get_docstring(reader) is not None:
+                reader.body = reader.body[1:]
+            valid = ast.dump(reader) == ast.dump(expected[name])
+        elif (
+            name in _TRUSTED_IMPORTS
+            and isinstance(node, ast.alias)
+            and isinstance(parent, ast.ImportFrom)
+        ):
+            valid = (
+                parents[parent] is tree
+                and not parent.level
+                and parent.module == _TRUSTED_IMPORTS[name]
+                and node.name == name
+                and node.asname is None
+            )
+        elif name == "_read_body_capped":
+            valid = (
+                isinstance(node, ast.AsyncFunctionDef)
+                and parent is tree
+                and not node.decorator_list
+            )
+        elif name == "modern_http_preflight" and _simple_target(parent) is node:
+            valid = (
+                ast.unparse(parent.value)
+                == "getattr(mcp_server, '_pmcp_modern_http_scope', None)"
+            )
+        if not valid or name in seen:
+            found.append(node.lineno)
+        seen.add(name)
+    if expected.keys() - seen:
+        found.append(1)  # missing module-level reader
+    return found
+
+
+def _parser_names(tree: ast.Module) -> set[str]:
+    """Recognise parser references conservatively, including imported and local aliases."""
+    names = {"loads", "load_json"}
+    assignments = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names.update(
+                alias.asname or alias.name
+                for alias in node.names
+                if alias.name in {"loads", "load_json"}
+            )
+        elif (
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and _simple_target(node) is not None
+        ):
+            assignments.append(node)
+    while True:
+        before = len(names)
+        for node in assignments:
+            if (
+                isinstance(node.value, (ast.Name, ast.Attribute))
+                and ast.unparse(node.value).split(".")[-1] in names
+            ):
+                names.add(_simple_target(node).id)
+        if len(names) == before:
+            return names
+
+
+def _dynamic_body_access(node: ast.AST) -> bool:
+    # Check the reference itself, so assigning the builtin to an alias also fails.
+    names = {"locals", "vars", "globals", "eval", "exec", "_getframe"}
+    return (
+        isinstance(node, ast.Name)
+        and node.id in names
+        or isinstance(node, ast.Attribute)
+        and node.attr in names
+        or isinstance(node, ast.alias)
+        and node.name in names
+    )
+
+
+def _none_check(node: ast.AST, use: ast.Name) -> bool:
+    return (
+        isinstance(node, ast.Compare)
+        and node.left is use
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], (ast.Is, ast.IsNot))
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value is None
+    )
+
+
+def _parsed_body_uses(tree: ast.Module) -> tuple[list[int], set[ast.Call]]:
+    """Reject the first escape, including from a closure or a cross-scope declaration."""
     validated_ids: set[ast.Call] = set()
     parents = {
         child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
     }
-    for node in ast.walk(tree):
+    found = _trusted_body_bindings(tree, parents)
+    parser_names = _parser_names(tree)
+    protected = {"raw", "receive"}
+    for parse in parents:
         if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name in _BODY_SCALAR_READERS
+            not isinstance(parse, ast.Call)
+            or _callee(parse).split(".")[-1] not in parser_names
         ):
-            body = node.body[1:] if ast.get_docstring(node) is not None else node.body
-            if tuple(map(ast.unparse, body)) != _BODY_SCALAR_READERS[node.name]:
-                found.append(node.lineno)
-    for parse in ast.walk(tree):
-        if not isinstance(parse, ast.Call) or _callee(parse) != "load_json":
             continue
         scope = parents[parse]
         while scope is not tree and not isinstance(
@@ -3017,43 +3170,60 @@ def _parsed_body_uses(tree: ast.AST) -> tuple[list[int], set[ast.Call]]:
             scope = parents[scope]
         if (
             isinstance(scope, ast.FunctionDef)
+            and parents[scope] is tree
             and scope.name == "value_free_rejection"
             and ast.unparse(parse) == "load_json(body, source='transport rejection')"
         ):
             continue  # SDK response bytes, not the request
         assignment = parents[parse]
-        match assignment:
-            case ast.Assign(targets=[ast.Name(id=name) as target]) if (
-                assignment.value is parse
-            ):
-                pass
-            case _:
-                found.append(parse.lineno)
-                continue
-
+        target = _simple_target(assignment)
+        if target is None or assignment.value is not parse:
+            found.append(parse.lineno)
+            continue
+        name = target.id
+        protected.add(name)
         bindings: dict[str, list[ast.AST]] = {}
         for node in ast.walk(scope):
             if (bound := _bound_name(node)) is not None:
                 bindings.setdefault(bound, []).append(node)
+            if _dynamic_body_access(node):
+                found.append(node.lineno)
         stores = list(bindings[name])
         stores.remove(target)
-        # The handler initializes its optional body to None before the POST
-        # branch. Only a direct statement before the parse can be that default.
-        for stmt in getattr(scope, "body", []):
+        for stmt in scope.body:
             if stmt.lineno >= parse.lineno:
                 break
-            match stmt:
-                case ast.AnnAssign(
-                    target=ast.Name(id=initial) as initial_target,
-                    value=ast.Constant(value=None),
-                ) if initial == name:
-                    stores.remove(initial_target)
-                    break
+            initial = _simple_target(stmt)
+            if (
+                initial
+                and initial.id == name
+                and isinstance(stmt.value, ast.Constant)
+                and stmt.value.value is None
+            ):
+                stores.remove(initial)
+                break
         found.extend(node.lineno for node in stores)
+        inputs = _bounded_body_inputs(scope, bindings, protected, found)
+        # Only the pinned load_json implementation can authorize the id echo.
         bounded = (
-            len(parse.args) == 1
+            _callee(parse) == "load_json"
+            and len(parse.args) == 1
             and isinstance(parse.args[0], ast.Name)
-            and parse.args[0].id in _bounded_body_inputs(scope, bindings)
+            and parse.args[0].id in inputs
+        )
+        requests = (
+            _taint_sources(scope)
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else set()
+        )
+        reads = {
+            f"_request_body_method({name})",
+            f"jsonrpc_message_adapter.validate_python({name}, by_name=False)",
+        }
+        reads.update(
+            f"modern_http_preflight({req}, {name})"
+            for req in requests
+            if len(bindings[req]) == 1
         )
         for use in ast.walk(scope):
             if (
@@ -3062,24 +3232,76 @@ def _parsed_body_uses(tree: ast.AST) -> tuple[list[int], set[ast.Call]]:
                 or not isinstance(use.ctx, ast.Load)
             ):
                 continue
-            call = parents[use]
-            if isinstance(call, ast.Call):
-                # Match the entire call, including argument positions and keywords.
-                expression = ast.unparse(call)
+            parent = parents[use]
+            if _none_check(parent, use):
+                continue
+            if isinstance(parent, ast.Call):
+                expression = ast.unparse(parent)
                 if expression == f"_validated_jsonrpc_id({name})" and bounded:
-                    validated_ids.add(call)
+                    validated_ids.add(parent)
                     continue
-                if expression in (
-                    f"_request_body_method({name})",
-                    f"modern_http_preflight(request, {name})",
-                    f"jsonrpc_message_adapter.validate_python({name}, by_name=False)",
-                ):
+                if expression in reads:
                     continue
             found.append(use.lineno)
+    found.extend(
+        node.lineno
+        for node in parents
+        if isinstance(node, (ast.Global, ast.Nonlocal))
+        and protected.intersection(node.names)
+    )
     return found, validated_ids
 
 
-def _request_metadata_sinks(tree: ast.AST, *, transport: bool = True) -> list[int]:
+def _preflight_body_uses(function: ast.AsyncFunctionDef | ast.FunctionDef) -> list[int]:
+    """The SDK hook can inspect fixed fields and pass the envelope to its classifier."""
+    positional = [*function.args.posonlyargs, *function.args.args]
+    if len(positional) != 3:
+        return [function.lineno]
+    body = positional[2]
+    name = body.arg
+    reads = {f"isinstance({name}, dict)", f"classify_inbound_request({name})"}
+    # Match how a getter result is consumed as well: a getter used as the
+    # receiver of a mutating call is not a read.
+    field_reads = {
+        f"params = {name}.get('params') if isinstance({name}, dict) else None",
+        f"{name}.get('jsonrpc') != '2.0'",
+        f"type({name}.get('id'))",
+        f"method = {name}.get('method')",
+    }
+    parents = {
+        child: node
+        for node in ast.walk(function)
+        for child in ast.iter_child_nodes(node)
+    }
+    found = []
+    for node, parent in parents.items():
+        if node is body:
+            continue
+        if (
+            _bound_name(node) == name
+            or _dynamic_body_access(node)
+            or isinstance(node, (ast.Global, ast.Nonlocal))
+            and name in node.names
+        ):
+            found.append(node.lineno)
+        elif isinstance(node, ast.Name) and node.id == name:
+            if _none_check(parent, node):
+                continue
+            if isinstance(parent, ast.Call) and ast.unparse(parent) in reads:
+                continue
+            if isinstance(parent, ast.Attribute) and isinstance(
+                call := parents[parent], ast.Call
+            ):
+                consumer = parents[call]
+                if isinstance(consumer, ast.IfExp):
+                    consumer = parents[consumer]
+                if ast.unparse(consumer) in field_reads:
+                    continue
+            found.append(node.lineno)
+    return found
+
+
+def _request_metadata_sinks(tree: ast.Module, *, transport: bool = True) -> list[int]:
     """Every place a request value reaches a call, a store or a raise that is
     not a reviewed classifier or propagator: a log, `print`, a response, a
     header assignment, a metric label, an exception, a helper (rev 30:
@@ -3111,7 +3333,17 @@ def _request_metadata_sinks(tree: ast.AST, *, transport: bool = True) -> list[in
             out |= set(positional)
         return out
 
-    def visit(function: ast.AST, inherited: set[str]) -> None:
+    def visit(
+        function: ast.AST, inherited: set[str], outer_parameters: set[str]
+    ) -> None:
+        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        parameters = outer_parameters | {
+            arg.arg
+            for arg in ast.iter_child_nodes(function.args)
+            if isinstance(arg, ast.arg)
+        }
+        if report and function.name == "_modern_http_scope":
+            found.extend(_preflight_body_uses(function))
         names = set(inherited) | sources(function) | held
         nodes = _own_nodes(function)
         changed = True
@@ -3140,6 +3372,7 @@ def _request_metadata_sinks(tree: ast.AST, *, transport: bool = True) -> list[in
                     and isinstance(node.func, ast.Attribute)
                     and node.func.attr in _CONTAINER_STORES
                     and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id not in parameters
                     and any(
                         _tainted(v, names)
                         for v in [*node.args, *(k.value for k in node.keywords)]
@@ -3171,7 +3404,7 @@ def _request_metadata_sinks(tree: ast.AST, *, transport: bool = True) -> list[in
                     and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     and node in _own_children(function)
                 ):
-                    visit(node, names)
+                    visit(node, names, parameters)
             return
         for node in nodes:
             if isinstance(node, ast.Call):
@@ -3197,16 +3430,18 @@ def _request_metadata_sinks(tree: ast.AST, *, transport: bool = True) -> list[in
                         values = [envelope.values[2], *(k.value for k in node.keywords)]
                 if not any(_tainted(v, names) for v in values):
                     continue
-                if isinstance(node.func, ast.Attribute) and _tainted(
-                    node.func.value, names
-                ):
-                    continue  # a method of the request value itself
                 if (
                     isinstance(node.func, ast.Attribute)
                     and node.func.attr in _CONTAINER_STORES
                     and isinstance(node.func.value, ast.Name)
                 ):
-                    continue  # into a local container, which is now tracked
+                    if node.func.value.id in parameters:
+                        found.append(node.lineno)
+                    continue  # only a local container can absorb the taint
+                if isinstance(node.func, ast.Attribute) and _tainted(
+                    node.func.value, names
+                ):
+                    continue  # a method of the request value itself
                 if (
                     callee in _REQUEST_CLASSIFIERS
                     or short in _REQUEST_CLASSIFIERS
@@ -3239,7 +3474,7 @@ def _request_metadata_sinks(tree: ast.AST, *, transport: bool = True) -> list[in
                 node, (ast.FunctionDef, ast.AsyncFunctionDef)
             ):
                 if node in _own_children(function):
-                    visit(node, names)
+                    visit(node, names, parameters)
 
     def _own_children(function: ast.AST) -> list[ast.AST]:
         out: list[ast.AST] = []
@@ -3259,12 +3494,12 @@ def _request_metadata_sinks(tree: ast.AST, *, transport: bool = True) -> list[in
     while True:
         before = len(held)
         for top in _own_children(tree):
-            visit(top, set())
+            visit(top, set(), set())
         if len(held) == before:
             break
     report = True
     for top in _own_children(tree):
-        visit(top, set())
+        visit(top, set(), set())
     return found
 
 
@@ -3286,6 +3521,12 @@ def test_no_request_metadata_reaches_a_log_or_a_response() -> None:
         ):
             found.append(f"{path.relative_to(src)}:{line}")
     assert not found, found
+
+
+def _transport_snippet(source: str) -> ast.Module:
+    # Append the reviewed definitions so findings refer to the snippet's own
+    # lines and a missing reader cannot satisfy a negative control.
+    return ast.parse(source + "\n" + "\n".join(_BODY_SCALAR_READERS.values()))
 
 
 _R = "from starlette.requests import Request\n"
@@ -3422,6 +3663,15 @@ async def handler(request: Request):
 
 _PARSED_BODY_VIOLATIONS = {
     "direct alias": "alias = parsed",
+    "pop": "parsed.pop('id')",
+    "starred": "items = [*parsed]",
+    "comprehension": "items = [key for key in parsed]",
+    "lambda": "read = lambda: parsed",
+    "match": "match 1:\n        case parsed: pass",
+    "delete": "del parsed",
+    "yield": "yield parsed",
+    "attribute chain": "parsed.items.__call__()",
+    "subscript chain": "parsed['a']['b'] = 42",
     "tuple subscript": "alias = (parsed,)[0]",
     "boolean fallback": "alias = parsed or {}",
     "unpacking": "alias, other = parsed, None",
@@ -3448,7 +3698,9 @@ def test_parsed_request_body_is_read_only(shape: str) -> None:
     source = _PARSED_REQUEST + "    " + _PARSED_BODY_VIOLATIONS[shape]
     # The last line contains the offending reference or binding, including
     # for nested functions. An unrelated finding must not satisfy this test.
-    assert len(source.splitlines()) in _request_metadata_sinks(ast.parse(source))
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
 
 
 def test_parsed_request_body_reads_in_a_closure() -> None:
@@ -3459,27 +3711,210 @@ def test_parsed_request_body_reads_in_a_closure() -> None:
         return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})
 """
     )
-    assert not _request_metadata_sinks(ast.parse(source))
+    assert not _request_metadata_sinks(_transport_snippet(source))
 
 
 def test_jsonrpc_id_reader_cannot_write_to_the_body() -> None:
     source = """\
-def _validated_jsonrpc_id(body):
+def _validated_jsonrpc_id(body: Any) -> int | str | None:
     body['id'] = 42
     value = body.get('id') if isinstance(body, dict) else None
     return value if type(value) in (int, str) else None
 """
-    assert _request_metadata_sinks(ast.parse(source))
+    assert _request_metadata_sinks(
+        ast.parse(source + _BODY_SCALAR_READERS["_request_body_method"])
+    ) == [1]
+
+
+@pytest.mark.parametrize("name", ["parsed", "raw", "receive"])
+def test_global_body_bindings_are_reported_at_the_declaration(name: str) -> None:
+    source = _PARSED_REQUEST.replace(
+        "    receive =", f"    global {name}\n    receive ="
+    )
+    source += """\
+    alter(request)
+    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})
+def alter(request):
+    parsed.update(id=request.headers['x'])
+"""
+    assert 2 in _request_metadata_sinks(_transport_snippet(source))
+
+
+def test_nonlocal_parse_cannot_escape_into_an_outer_function() -> None:
+    source = (
+        "def outer():\n    parsed = None\n"
+        + indent(
+            _PARSED_REQUEST.replace(
+                "    receive =", "    nonlocal parsed\n    receive ="
+            ),
+            "    ",
+        )
+        + "    return parsed\n"
+    )
+    assert 4 in _request_metadata_sinks(_transport_snippet(source))
+
+
+def test_sibling_declaration_cannot_escape_a_nested_parse() -> None:
+    source = "def outer():\n    parsed = None\n" + indent(_PARSED_REQUEST, "    ")
+    source += "    def sibling():\n        nonlocal parsed\n"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize("name", ["_validated_jsonrpc_id", "_request_body_method"])
+@pytest.mark.parametrize(
+    "change", ["decorator", "signature", "import", "lambda", "missing", "duplicate"]
+)
+def test_only_the_reviewed_reader_definition_is_trusted(name: str, change: str) -> None:
+    readers = _BODY_SCALAR_READERS.copy()
+    reader = readers.pop(name)
+    changed = {
+        "decorator": "@wrap\n" + reader,
+        "signature": reader.replace("(body: Any)", "(body: Any = None)"),
+        "import": f"from elsewhere import {name}",
+        "lambda": f"{name} = lambda body: body",
+        "missing": "",
+        "duplicate": reader + reader,
+    }[change]
+    assert _request_metadata_sinks(ast.parse("".join(readers.values()) + changed))
+
+
+def test_local_reader_shadow_in_a_refusal_is_reported() -> None:
+    source = (
+        _PARSED_REQUEST
+        + """\
+    _validated_jsonrpc_id = lambda body: request.headers['authorization']
+    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})
+"""
+    )
+    assert 5 in _request_metadata_sinks(_transport_snippet(source))
+
+
+@pytest.mark.parametrize(
+    "name", [*_TRUSTED_IMPORTS, "_read_body_capped", "modern_http_preflight"]
+)
+def test_request_body_dependencies_cannot_be_rebound(name: str) -> None:
+    source = _PARSED_REQUEST + f"    {name} = something_else"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize(
+    ("imports", "parser"),
+    [
+        ("import json", "json.loads"),
+        ("import json as codec", "codec.loads"),
+        ("from json import loads as decode", "decode"),
+        ("from json import loads as decode\nsecond = decode", "second"),
+        ("import pmcp.parsing as codec", "codec.load_json"),
+    ],
+)
+def test_other_parser_spellings_enforce_body_uses(imports: str, parser: str) -> None:
+    source = (
+        imports
+        + "\n"
+        + _PARSED_REQUEST.replace(
+            "load_json(raw, source='request body')", f"{parser}(raw)"
+        )
+    )
+    source += "    parsed['id'] = 7\n"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "locals()",
+        "vars()",
+        "globals()",
+        "eval('parsed')",
+        "exec('pass')",
+        "sys._getframe()",
+    ],
+)
+def test_dynamic_access_in_a_parse_scope(call: str) -> None:
+    source = _PARSED_REQUEST + f"    {call}"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize("initialize", ["parsed = None", "parsed: Any = None"])
+@pytest.mark.parametrize("assign", ["parsed =", "parsed: Any ="])
+def test_optional_body_and_reviewed_preflight_reads(
+    initialize: str, assign: str
+) -> None:
+    source = _PARSED_REQUEST.replace("request: Request", "req: Request").replace(
+        "request._receive", "req._receive"
+    )
+    source = source.replace(
+        "    receive =", f"    {initialize}\n    receive ="
+    ).replace("parsed = load_json", f"{assign} load_json")
+    source += "    if parsed is None: return\n    if parsed is not None: modern_http_preflight(req, parsed)\n"
+    assert not _request_metadata_sinks(_transport_snippet(source))
+
+
+def test_response_parser_exemption_requires_a_top_level_function() -> None:
+    source = """\
+def outer():
+    def value_free_rejection(body):
+        payload = load_json(body, source='transport rejection')
+        return payload
+"""
+    assert 4 in _request_metadata_sinks(_transport_snippet(source))
+
+
+@pytest.mark.parametrize(
+    "write", ["request._receive = fake", "setattr(request, '_receive', fake)"]
+)
+def test_substituting_the_request_receiver_is_reported(write: str) -> None:
+    source = _PARSED_REQUEST.replace("    receive =", f"    {write}\n    receive =")
+    assert 2 in _request_metadata_sinks(_transport_snippet(source))
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "body.update(id=request.headers['authorization'])",
+        "body['id'] = 7",
+        "alias = body",
+        "other(body)",
+        "body = {}",
+        "def inner(): body.clear()",
+        "body.get('params').clear()",
+    ],
+)
+def test_preflight_hook_cannot_mutate_or_escape_the_envelope(statement: str) -> None:
+    source = (
+        "class Server:\n    async def _modern_http_scope(self, request: Request, body):\n        "
+        + statement
+    )
+    assert 3 in _request_metadata_sinks(ast.parse(source), transport=False)
+
+
+def test_container_parameter_cannot_absorb_request_taint() -> None:
+    source = (
+        "def store(request: Request, dest):\n    dest.update(id=request.headers['x'])"
+    )
+    assert 2 in _request_metadata_sinks(ast.parse(source), transport=False)
 
 
 @pytest.mark.parametrize("shape", sorted(_REQUEST_SINK_SHAPES))
 def test_the_request_metadata_check_flags_each_shape(shape: str) -> None:
-    assert _request_metadata_sinks(ast.parse(_REQUEST_SINK_SHAPES[shape])), shape
+    assert _request_metadata_sinks(_transport_snippet(_REQUEST_SINK_SHAPES[shape])), (
+        shape
+    )
 
 
 @pytest.mark.parametrize("shape", sorted(_REQUEST_SAFE_SHAPES))
 def test_the_request_metadata_check_passes_decisions(shape: str) -> None:
-    assert not _request_metadata_sinks(ast.parse(_REQUEST_SAFE_SHAPES[shape])), shape
+    assert not _request_metadata_sinks(
+        _transport_snippet(_REQUEST_SAFE_SHAPES[shape])
+    ), shape
 
 
 def test_every_reviewed_request_callee_is_used() -> None:
@@ -3518,7 +3953,7 @@ def test_modern_preflight_request_metadata_is_scanned() -> None:
     leak.lineno = 999999
     leak.value.lineno = 999999
     scope.body.append(leak)
-    assert 999999 in _request_metadata_sinks(tree)
+    assert 999999 in _request_metadata_sinks(tree, transport=False)
 
 
 @pytest.mark.parametrize("value", [None, True, False, 1.0, [], {}, b"secret"])
