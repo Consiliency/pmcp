@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pmcp doctor --probe` and `probe_server()` now stop reading a downstream server after 4 MiB in total per connection, over stdio and over SDK HTTP/SSE, and report `malformed`; compressed HTTP replies are refused before decoding. A timeout while waiting for a stdio reply is now reported as `timeout`, not as a lost reply (Consiliency/pmcp#542).
+
 - The stdio wire probe now classifies a peer that exceeds the 16-request reply bound as `malformed` even when the peer stops reading and a reply write fails; previously that teardown order could report `unavailable` (Consiliency/pmcp#540).
 - Two resources whose server name and URI spell the same `server::uri` ID (server `A::urn` with URI `urn:x`, and server `A` with URI `urn::urn:x`) no longer replace one another in the resource catalog. Both are listed, and a URI they share with another server is refused as `ambiguous_uri` instead of being read from whichever entry survived.
 - A resource whose URI (or whose server's name) is not valid Unicode text, such as one holding a lone surrogate, is skipped when a server's resources are indexed, and a read naming or returning such a URI is refused with `invalid_uri`. It used to fail inside the encoder.
