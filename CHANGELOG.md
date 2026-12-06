@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-06
+
 ### Added
 
 - Modern M3 fixture controls compare direct and gateway calls, concurrent modern HTTP, legacy HTTP and legacy stdio dispatch, four supported legacy revisions and catalog provenance on both SDK releases. The canonical adapter contract now incorporates the reviewed slice amendments; external pinned-endpoint qualification remains owner-only and pending.
