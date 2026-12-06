@@ -3116,7 +3116,8 @@ def test_the_field_diagnostic_names_a_field_never_a_value() -> None:
 # --- the docs' field claims, generated and held to the code -----------------------
 # (Consiliency/pmcp#375 board rounds 1 and 2: the docs drifted from the code
 # twice.) DOC_CLAIMS is the only statement of what README, CHANGELOG and
-# MIGRATING.md say about which overlay fields are skipped or accepted. Each
+# the archived 2.x -> 3.0 guide (docs/migrating-2.x-to-3.0.md, formerly
+# MIGRATING.md) say about which overlay fields are skipped or accepted. Each
 # claim quotes the doc text it supports and lists the rows that prove it:
 # (kind, field, YAML value, base) with base `local` (no url), `url` or `cli`.
 # `branch` is the expected outcome here; `main` is the expected outcome on
@@ -3149,7 +3150,10 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "such as `keywords: [1]`"),
             ("CHANGELOG.md", "(`keywords: [1]`, an `args` list"),
-            ("MIGRATING.md", "`keywords: [1]`, a number in `args` or `command`"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "`keywords: [1]`, a number in `args` or `command`",
+            ),
         ],
         "mentions": ["keywords"],
         "rows": [("server", "keywords", "[1]", b) for b in ("local", "url")]
@@ -3162,7 +3166,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "an `args` list holding a number"),
             ("CHANGELOG.md", "an `args` list holding a\n  number"),
-            ("MIGRATING.md", "a number in `args` or `command`"),
+            ("docs/migrating-2.x-to-3.0.md", "a number in `args` or `command`"),
         ],
         "mentions": ["args"],
         "rows": [
@@ -3178,7 +3182,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "a `command` or `transport` that is not a\nstring"),
             ("CHANGELOG.md", "a `command` or `transport` that is not a string"),
-            ("MIGRATING.md", "a number in `args` or `command`"),
+            ("docs/migrating-2.x-to-3.0.md", "a number in `args` or `command`"),
         ],
         "mentions": ["command"],
         "rows": [
@@ -3192,7 +3196,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "a `command` or `transport` that is not a\nstring"),
             ("CHANGELOG.md", "a `command` or `transport` that is not a string"),
-            ("MIGRATING.md", "a `transport` that is not a\nstring"),
+            ("docs/migrating-2.x-to-3.0.md", "a `transport` that is not a\nstring"),
         ],
         "mentions": ["transport"],
         "rows": [
@@ -3212,7 +3216,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
                 "a `cli_alternatives`\n  entry with an empty `check_command`",
             ),
             (
-                "MIGRATING.md",
+                "docs/migrating-2.x-to-3.0.md",
                 "a `cli_alternatives` entry with an empty `check_command`",
             ),
         ],
@@ -3291,7 +3295,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
                 'A blank field\n(`description:` with nothing after it) means "not set".',
             ),
             (
-                "MIGRATING.md",
+                "docs/migrating-2.x-to-3.0.md",
                 'A blank field (`description:` with nothing\nafter it) means "not set" and takes its default.',
             ),
         ],
@@ -3312,7 +3316,10 @@ DOC_CLAIMS += [
             ("README.md", "The warning names the field, not\nits value"),
             ("CHANGELOG.md", "with a WARNING naming the field but not its value"),
             ("CHANGELOG.md", "The warning names the field, never its value"),
-            ("MIGRATING.md", "WARNING that names the field but not its value"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "WARNING that names the field but not its value",
+            ),
         ],
         "mentions": [],
         "rows": [
@@ -3357,7 +3364,10 @@ DOC_CLAIMS += [
         "id": "warning-shows-only-a-shipped-name",
         "docs": [
             ("README.md", "does not show the entry's name unless pmcp ships it"),
-            ("MIGRATING.md", "and not the entry's name\nunless pmcp ships it"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "and not the entry's name\nunless pmcp ships it",
+            ),
             (
                 "CHANGELOG.md",
                 "shows an overlay entry's\n  name only when pmcp ships that name",
@@ -3437,7 +3447,7 @@ DOC_PASSAGES = [
         "(https://github.com/Consiliency/pmcp/issues/342).",
     ),
     (
-        "MIGRATING.md",
+        "docs/migrating-2.x-to-3.0.md",
         "### An overlay entry pmcp cannot use is skipped",
         "**What to do.**",
     ),

@@ -20,8 +20,15 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 2.x to 3.0, follow [MIGRATING.md](MIGRATING.md): it covers each
-breaking change, how to verify the fix, and how to roll back to 2.7.3.
+To upgrade from 3.x to 4.0, follow [MIGRATING.md](MIGRATING.md): it covers each
+breaking change, how to verify the fix, and how to roll back to 3.1.0. 4.0.0
+binds each resource-server HTTP session to one verified principal and refuses
+tokens without the selected principal claim (`--principal-claim`, default
+`sub`).
+
+To upgrade from 2.x to 3.0, follow the archived
+[2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md): it covers each breaking
+change, how to verify the fix, and how to roll back to 2.7.3.
 
 ## Threat Model
 
