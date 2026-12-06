@@ -46,14 +46,26 @@ pip install pmcp
 
 ```
 
+### Upgrading from 3.x
+
+4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
+in resource-server mode: an audience that is not a URL now needs
+`--protected-resource-metadata-url`, and tokens without a `sub` claim need
+`--principal-claim`. Downstream servers must negotiate a supported protocol
+version, a resource URI two servers list must be read in qualified form, and
+`--request-timeout` no longer ends a started HTTP request.
+[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
+breaking change and how to roll back to 3.1.0. To stay on 3.x for now, pin
+`pmcp<4`.
+
 ### Upgrading from 2.x
 
 3.0.0 refuses several things 2.7.3 accepted. Most importantly, a repository's
 `.mcp.json`, `.pmcp/manifest.yaml` and `.mcp-gateway-policy.yaml` are ignored
 until you approve them with `pmcp trust approve <absolute path>`.
-[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
-breaking change (with a check, the fix and how to verify it), and how to roll
-back. To stay on 2.x for now, pin `pmcp<3`.
+The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md) has an upgrade
+checklist, a section for each breaking change (with a check, the fix and how
+to verify it), and how to roll back. To stay on 2.x for now, pin `pmcp<3`.
 
 > **Capability matching is built-in** — no API key needed. `gateway.request_capability`
 > uses a pure-Python matcher that can return direct CLI guidance for installed
@@ -2571,7 +2583,7 @@ project storage and reference only placeholders from config:
 `${TENANT_CODE_MODE_MCP_TOKEN}` and `${TENANT_CODE_MODE_TENANT_ID}`. Use
 `pmcp secrets set ... --scope project` or `gateway.auth_connect` to populate
 env-store values (a key also in your user store wins over the project's; see
-[MIGRATING.md](MIGRATING.md#a-project-file-supplies-credentials-only)); the
+[the 2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md#a-project-file-supplies-credentials-only)); the
 gateway does not select a per-tenant env file itself
 (see [Auth And Elicitation](#auth-and-elicitation)). PMCP diagnostics report missing
 field or env-var names such as

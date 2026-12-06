@@ -3659,7 +3659,7 @@ def load_startup_env(
     that ``uv run``, ``pip install -e`` or ``pip install -r`` created there -- so
     the ``.env`` it reaches can be the repository's. Only a file in the home
     directory or an ancestor of it is the operator's (``~/.env`` for a ``uv
-    tool`` or ``pip --user`` install, which MIGRATING.md documents as loaded) and
+    tool`` or ``pip --user`` install, which docs/migrating-2.x-to-3.0.md documents as loaded) and
     loads as before; any other is read confined, and its values go to the
     credential map, never into the process environment.
 

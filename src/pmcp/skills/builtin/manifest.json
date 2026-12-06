@@ -1,7 +1,7 @@
 {
   "schema": "pmcp.skills.first-party.v1",
   "distribution": "pmcp",
-  "version": "3.1.0",
+  "version": "4.0.0",
   "skills": [
     {
       "uri": "skill://pmcp/gateway-health/SKILL.md",
