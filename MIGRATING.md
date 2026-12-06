@@ -358,7 +358,7 @@ scheme.
 **What changed.**
 
 - `prompts/list` no longer lists the prompts of a server the `servers` lists
-  deny, and `prompts/get` answers `Prompt blocked by policy` for them. This
+  deny, and `prompts/get` answers `Prompt blocked by policy: <name>` for them. This
   applies to every server.
 - `resources/list` omits, and `resources/read` refuses, the resources of a
   denied server, even when the `resources` policy alone would allow them. The
@@ -397,8 +397,10 @@ you allow. `pmcp config status` shows which policy file is in force.
 
 ### `pmcp doctor` refuses `--config` and `--policy` without `--probe`
 
-**Am I affected?** You are if a script runs `pmcp doctor` with `-c`/`--config`
-or `--policy`, before or after `doctor`. 3.1.0's doctor ignored them.
+**Am I affected?** You are if a script runs `pmcp -c FILE doctor` or
+`pmcp --policy FILE doctor`, with the flag before `doctor`. 3.1.0's plain
+doctor ignored it, and `pmcp -c FILE doctor --resolve` used the file;
+both now exit 2. (3.1.0 already rejected these flags after `doctor`.)
 
 **What changed.** These flags now apply only to `pmcp doctor --probe <server>`.
 Without `--probe`, pmcp exits 2 with
@@ -449,8 +451,8 @@ packaged `gateway-health` skill instead of answering `approval_changed`.
   `PMCP_MAX_SSE_EVENT_SIZE_BYTES` (default 1048576) bounds one SSE event from a
   remote server. It is enforced only with MCP SDK 2.3.0 or later; there, an
   oversized event fails every request waiting on that server and closes the
-  connection, and the next request opens a new one. Raise it to read blobs
-  larger than 1 MiB from a remote server. An empty value, `0` or `unlimited`
+  connection, and the next request opens a new one. Raise it to accept
+  events larger than 1 MiB from a remote server (large tool results or blobs). An empty value, `0` or `unlimited`
   makes every remote server fail to connect.
 - **Tool discovery reports provenance.** `gateway.describe` returns
   `risk_hint`, as search does. Export `PMCP_STRICT_TOOL_HINTS=1` to floor
@@ -471,7 +473,7 @@ Do the first step **before** you reinstall 3.1.0, or it refuses to start:
 
    <!-- quote: 3.1.0 -->
    ```text
-   __main__.py: error: unrecognized arguments: --principal-claim=oid
+   pmcp: error: unrecognized arguments: --principal-claim=oid
    ```
 
 2. Reinstall 3.1.0 and restart the gateway:
@@ -499,7 +501,7 @@ as you expect. "Reverse:" means you must undo that step.
 | Section | On 3.1.0 |
 |---|---|
 | [Resource-server mode publishes authorization metadata and checks it at startup](#resource-server-mode-publishes-authorization-metadata-and-checks-it-at-startup) | Reverse: 3.1.0 exits 2 on `--protected-resource-metadata-url` and `--authorization-server-issuer`, so remove both flags (step 1 above). In your own code, `create_http_app` on 3.1.0 has no `authorization_server_issuers` keyword: go back to `authorization_server_metadata_url`. A corrected URL `--oauth-issuer` works on 3.1.0 too. |
-| [Resource-server tokens must carry the principal claim](#resource-server-tokens-must-carry-the-principal-claim) | Reverse: 3.1.0 exits 2 on `--principal-claim`, so remove the flag (step 1 above). 3.1.0 accepts tokens without `sub` again. Code that reads `principal_claim` from `request.scope["pmcp.auth"]` must read `subject` again and treat `audience` as a list. |
+| [Resource-server tokens must carry the principal claim](#resource-server-tokens-must-carry-the-principal-claim) | Reverse: 3.1.0 exits 2 on `--principal-claim`, so remove the flag (step 1 above). 3.1.0 accepts tokens without `sub` again. Code that reads `principal_claim` from `request.scope["pmcp.auth"]` must read `subject` again and treat `audience` as a list, and an embedder must drop any `principal_claim=` keyword from `create_http_app`. |
 | [Downstream servers must use a supported protocol version and return supported results](#downstream-servers-must-use-a-supported-protocol-version-and-return-supported-results) | Safe on 3.1.0: it accepts every version a supported server negotiates. |
 | [Resource reads are routed by origin and bounded](#resource-reads-are-routed-by-origin-and-bounded) | Reverse: 3.1.0 has no qualified form, so a read of a `pmcp://resource/` URI answers `Unknown resource: <uri>` there. Read the bare URI again, as `resources/list` on 3.1.0 gives it. A raised `limits.max_output_bytes` loads on 3.1.0 and applies to tool output only. |
 | [HTTP `--request-timeout` no longer ends a started request](#http---request-timeout-no-longer-ends-a-started-request) | Safe on 3.1.0: both settings exist there. `--request-timeout` ends every HTTP request at its limit again, so a `tools/call` longer than 60 seconds is cut off again. |

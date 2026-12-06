@@ -4,8 +4,9 @@
 
 | Version | Supported |
 |---------|-----------|
-| 3.0.x   | ✅ Active  |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 3.0.x |
+| 4.0.x   | ✅ Active  |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 4.0.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 4.0.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 

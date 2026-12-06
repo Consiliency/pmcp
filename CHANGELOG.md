@@ -40,19 +40,20 @@ to do, how to verify it, and how to roll back to 3.1.0.
   `pmcp://resource/...` URI `resources/list` gives. Resource text is cut at
   `limits.max_output_bytes` (50000 bytes by default), and a response over 64 items,
   8 MiB of base64 or 6 MiB of decoded bytes is refused with `blob_limit`. The refusal
-  texts changed. *Changed: resource entries*
+  texts changed. *See the resource entries under Changed.*
 - **HTTP `--request-timeout` no longer ends a started request.** It bounds the body read
   and the wait for a request to start. A started request now runs up to the larger of
   `PMCP_REQUEST_CEILING_MS` (600000 ms by default) and `--request-timeout`, and the cap
   answers JSON-RPC `-32001`. Lower `PMCP_REQUEST_CEILING_MS` for a tighter bound.
-  *Changed: HTTP transport timeouts; Fixed: tools/call over HTTP*
+  *See the `--request-timeout` entry under Changed and the `tools/call` over HTTP entry under Fixed.*
 - **The `servers` policy also covers prompts and resources, and `pmcp:` URIs are reserved.**
   A server the `servers` lists deny no longer has its prompts listed or
   served, nor its resources. A `resources/read` URI in the `pmcp:` scheme other than the
   gateway's own is refused with `invalid_uri`. *Changed: prompts/list, prompts/get,
   resources entries*
 - **`pmcp doctor` refuses `--config` and `--policy` without `--probe`.** `pmcp -c FILE
-  doctor` exits 2 where 3.1.0 ignored the flag. *Added: doctor --probe*
+  doctor` exits 2 where 3.1.0 ignored the flag, and `pmcp -c FILE doctor --resolve`
+  exits 2 where 3.1.0 used the file. *Added: doctor --probe*
 - **First-party Skills need the 4.0.0 manifest pin.** Only if you set
   `PMCP_SKILLS_FIRST_PARTY=1` (first-party Skills are new since 3.1.0): set
   `PMCP_SKILLS_FIRST_PARTY_SHA256` to the value `python -m pmcp.skills.upstream` prints,
