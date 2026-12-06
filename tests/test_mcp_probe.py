@@ -536,6 +536,51 @@ async def test_http_stream_byte_budget(monkeypatch, media, cap, reason):
     assert len(closed) == 2
 
 
+@pytest.mark.parametrize(
+    "encoding,reason",
+    [("identity", "none"), ("gzip", "malformed"), ("identity, gzip", "malformed")],
+)
+@pytest.mark.parametrize("media", ["application/json", "text/event-stream"])
+async def test_http_encoded_response_is_refused(monkeypatch, media, encoding, reason):
+    # The byte budget counts raw wire bytes, so a compressed body must be refused
+    # before anything decodes it: it could expand far past the budget.
+    import gzip
+
+    factory = httpx2.AsyncClient
+
+    def respond(request):
+        assert request.headers["accept-encoding"] == "identity"
+        if request.method != "POST":
+            return httpx2.Response(405)
+        method = json.loads(request.content)["method"]
+        if method == "notifications/initialized":
+            return httpx2.Response(202)
+        peer = WirePeer(None if method == "server/discover" else LEGACY)
+        data = peer.respond(request).content
+        if media == "text/event-stream":
+            data = b"event: message\ndata: " + data + b"\n\n"
+        if encoding != "identity":
+            data = gzip.compress(data)
+        return httpx2.Response(
+            200,
+            headers={"Content-Type": media, "Content-Encoding": encoding},
+            content=data,
+        )
+
+    def make(**kwargs):
+        return factory(transport=httpx2.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr("pmcp.client.probe.httpx2.AsyncClient", make)
+    config = ResolvedServerConfig(
+        name="peer",
+        source="custom",
+        config=RemoteMcpServerConfig(type="http", url="https://wire.invalid/mcp"),
+    )
+    report = await probe_server(config)
+    assert report.reason == reason
+    assert report.modern_versions == ([MODERN] if reason == "none" else [])
+
+
 async def test_r6_structured_legacy_fallback_is_reused(monkeypatch):
     import pmcp.client.probe as probe
 
