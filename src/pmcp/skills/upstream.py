@@ -54,6 +54,7 @@ from pmcp.resource_routing import (
     decode_qualified_resource_uri,
 )
 from pmcp.types import FILES_META_KEY
+from pmcp.waits import bounded_wait
 
 logger = logging.getLogger(__name__)
 
@@ -450,15 +451,17 @@ async def _parse_entry_frontmatter(text: str, limits: SkillsLimits) -> Any:
             cancel=cancel,
         )
 
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        # No time left to queue: refuse before handing the job to the worker.
+        raise SkillsRefusal("budget_exceeded")
     try:
         # Includes time waiting for the shared worker. On timeout a job that has
         # not started is cancelled; a running parse is only signalled and stops
         # at its next composer event, so splitting, encoding, a single long
         # scalar event or construction can keep the worker briefly past the
         # deadline (bounded by max_yaml_bytes).
-        return await asyncio.wait_for(
-            secret_registry.run_scan_job(parse), timeout=limits.max_yaml_seconds
-        )
+        return await bounded_wait(secret_registry.run_scan_job(parse), remaining)
     except asyncio.TimeoutError:
         raise SkillsRefusal("budget_exceeded") from None
 
