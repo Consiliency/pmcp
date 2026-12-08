@@ -32,13 +32,20 @@ import json
 import logging
 import math
 import re
+import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib import resources as importlib_resources
-from importlib.abc import Traversable
 from time import monotonic
 from typing import Any, Literal
+
+# importlib.abc.Traversable was deprecated in 3.12 and removed in 3.14; its
+# home since 3.11 is importlib.resources.abc.
+if sys.version_info >= (3, 11):
+    from importlib.resources.abc import Traversable
+else:  # pragma: no cover - Python 3.10
+    from importlib.abc import Traversable
 
 import yaml
 from yaml import events as yaml_events

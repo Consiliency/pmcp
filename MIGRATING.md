@@ -426,8 +426,9 @@ affected unless you enabled them from a pre-release build.
 **What changed.** `PMCP_SKILLS_FIRST_PARTY_SHA256` must be the SHA-256 of the
 installed `pmcp/skills/builtin/manifest.json`. The manifest carries the package
 version, so every upgrade changes the pin. A pin that does not match lists no
-Skills and answers `approval_changed`. For 4.0.0 the pin is
-`3b4d82380a7eb733c707c21921ce564d95c5bfa208e0f86d69baba0dd9d91093`.
+Skills and answers `approval_changed`. For 4.0.0 the pin was
+`3b4d82380a7eb733c707c21921ce564d95c5bfa208e0f86d69baba0dd9d91093`; each later
+4.0.x release has its own, so print it for the version you install.
 
 **What to do.** Review the packaged Skills, then print the pin with the Python
 environment pmcp is installed in and export it in the gateway's own environment:
