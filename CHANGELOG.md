@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-08
+
+### Fixed
+
+- pmcp starts on Python 3.14 again. 4.0.0 imported `Traversable` from `importlib.abc`, which Python 3.12 deprecated and 3.14 removed, so the gateway exited at startup with `cannot import name 'Traversable' from 'importlib.abc'`. It now imports it from `importlib.resources.abc` on 3.11 and later. A new test imports every pmcp module in a fresh interpreter with pmcp's own deprecation warnings treated as errors, so CI on 3.12 catches the next removal of this kind.
+- First-party Skills operators: the manifest version follows the package, so re-pin `PMCP_SKILLS_FIRST_PARTY_SHA256` to the 4.0.1 value that `python -m pmcp.skills.upstream` prints.
+
 ## [4.0.0] - 2026-12-06
 
 ### Upgrade notes
