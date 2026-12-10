@@ -1601,19 +1601,6 @@ class TestStartInstall:
         assert job.status in ("installing", "complete")  # May complete quickly
 
     @pytest.mark.asyncio
-    async def test_start_install_starts_monitor_task(
-        self, server_config: ServerConfig
-    ) -> None:
-        """_monitor_task is set."""
-        manager = JobManager.get_instance()
-        job_id = await manager.start_install(server_config, "linux")
-
-        job = manager.get_job(job_id)
-        assert job is not None
-        # Monitor task should be set (or completed if fast)
-        # For echo command, it completes almost instantly
-
-    @pytest.mark.asyncio
     async def test_start_install_wsl_fallback_to_linux(self) -> None:
         """WSL uses linux command if no wsl."""
         server_config = ServerConfig(

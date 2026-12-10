@@ -97,45 +97,26 @@ class TestEscapeYamlString:
 class TestExtractTags:
     """Tests for _extract_tags function."""
 
-    def test_browser_tag(self) -> None:
-        """Test browser-related tag extraction."""
-        tags = _extract_tags("navigate_to", "Navigate to URL in browser")
-        assert "browser" in tags
-
-    def test_file_tag(self) -> None:
-        """Test file-related tag extraction."""
-        tags = _extract_tags("read_file", "Read contents of a file")
-        assert "file" in tags
-
-    def test_db_tag(self) -> None:
-        """Test database-related tag extraction."""
-        tags = _extract_tags("run_query", "Execute SQL query on database")
-        assert "db" in tags
-
-    def test_git_tag(self) -> None:
-        """Test git-related tag extraction."""
-        tags = _extract_tags("create_commit", "Create a git commit")
-        assert "git" in tags
-
-    def test_http_tag(self) -> None:
-        """Test HTTP-related tag extraction."""
-        tags = _extract_tags("fetch_url", "Fetch content from URL")
-        assert "http" in tags
-
-    def test_search_tag(self) -> None:
-        """Test search-related tag extraction."""
-        tags = _extract_tags("search_issues", "Search for issues")
-        assert "search" in tags
-
-    def test_docs_tag(self) -> None:
-        """Test docs-related tag extraction."""
-        tags = _extract_tags("get_docs", "Get library documentation")
-        assert "docs" in tags
-
-    def test_code_tag(self) -> None:
-        """Test code-related tag extraction."""
-        tags = _extract_tags("analyze_function", "Analyze function code")
-        assert "code" in tags
+    @pytest.mark.parametrize(
+        ("tool_name", "description", "expected_tag"),
+        [
+            ("navigate_to", "Navigate to URL in browser", "browser"),
+            ("read_file", "Read contents of a file", "file"),
+            ("run_query", "Execute SQL query on database", "db"),
+            ("create_commit", "Create a git commit", "git"),
+            ("fetch_url", "Fetch content from URL", "http"),
+            ("search_issues", "Search for issues", "search"),
+            ("get_docs", "Get library documentation", "docs"),
+            ("analyze_function", "Analyze function code", "code"),
+        ],
+        ids=["browser", "file", "db", "git", "http", "search", "docs", "code"],
+    )
+    def test_single_tag_extraction(
+        self, tool_name: str, description: str, expected_tag: str
+    ) -> None:
+        """Test keyword-based single tag extraction."""
+        tags = _extract_tags(tool_name, description)
+        assert expected_tag in tags
 
     def test_multiple_tags(self) -> None:
         """Test extraction of multiple tags."""

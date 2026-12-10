@@ -27,12 +27,26 @@ def test_there_are_templates_to_check() -> None:
 
 
 @pytest.mark.parametrize("tool_id", _TOOL_IDS)
-@pytest.mark.parametrize("max_lines", range(1, 13))
-def test_every_cut_is_valid_python(tool_id: str, max_lines: int) -> None:
-    snippet = _LOADER.get_snippet_for_tool(tool_id, max_lines=max_lines)
-    if snippet is not None:
-        assert len(snippet.split("\n")) <= max_lines
-        ast.parse(snippet)
+def test_every_cut_is_valid_python(tool_id: str) -> None:
+    failures: list[str] = []
+    for max_lines in range(1, 13):
+        try:
+            snippet = _LOADER.get_snippet_for_tool(tool_id, max_lines=max_lines)
+        except Exception as exc:  # report every budget, not just the first
+            failures.append(f"max_lines={max_lines}: {type(exc).__name__}: {exc}")
+            continue
+        if snippet is None:
+            continue
+        actual_lines = len(snippet.split("\n"))
+        if actual_lines > max_lines:
+            failures.append(
+                f"max_lines={max_lines}: got {actual_lines} lines (> {max_lines})"
+            )
+        try:
+            ast.parse(snippet)
+        except (SyntaxError, ValueError) as exc:
+            failures.append(f"max_lines={max_lines}: {type(exc).__name__}: {exc}")
+    assert not failures, f"{tool_id} invalid snippet cuts: {'; '.join(failures)}"
 
 
 @pytest.mark.parametrize("tool_id", _TOOL_IDS)

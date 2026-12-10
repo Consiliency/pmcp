@@ -101,47 +101,60 @@ class TestManifestSchemaCompleteness:
     """Every server entry must be well-formed."""
 
     @pytest.mark.parametrize("server", _all_servers, ids=lambda s: s.name)
-    def test_description_non_empty(self, server):
-        assert isinstance(server.description, str) and server.description.strip()
-
-    @pytest.mark.parametrize("server", _all_servers, ids=lambda s: s.name)
-    def test_keywords_non_empty(self, server):
-        assert isinstance(server.keywords, list) and len(server.keywords) > 0
-
-    @pytest.mark.parametrize("server", _installable_servers, ids=lambda s: s.name)
-    def test_install_dict_non_empty(self, server):
-        assert isinstance(server.install, dict) and len(server.install) > 0
-
-    @pytest.mark.parametrize("server", _installable_servers, ids=lambda s: s.name)
-    def test_linux_platform_present(self, server):
-        assert "linux" in server.install, (
-            f"Server '{server.name}' missing 'linux' key in install"
+    def test_common_fields_valid(self, server):
+        failures: list[str] = []
+        if not (isinstance(server.description, str) and server.description.strip()):
+            failures.append(
+                f"description must be a non-empty string (got {server.description!r})"
+            )
+        if not (isinstance(server.keywords, list) and len(server.keywords) > 0):
+            failures.append(
+                f"keywords must be a non-empty list (got {server.keywords!r})"
+            )
+        if not isinstance(server.args, list):
+            failures.append(f"args must be a list (got {type(server.args).__name__})")
+        assert not failures, (
+            f"Server '{server.name}' common schema errors: {'; '.join(failures)}"
         )
 
     @pytest.mark.parametrize("server", _installable_servers, ids=lambda s: s.name)
-    def test_command_non_empty(self, server):
-        assert isinstance(server.command, str) and server.command.strip()
-
-    @pytest.mark.parametrize("server", _all_servers, ids=lambda s: s.name)
-    def test_args_is_list(self, server):
-        assert isinstance(server.args, list)
-
-    @pytest.mark.parametrize("server", _api_key_servers, ids=lambda s: s.name)
-    def test_api_key_servers_have_env_var(self, server):
-        assert server.env_var, (
-            f"Server '{server.name}' requires_api_key=True but env_var is empty"
+    def test_installable_fields_valid(self, server):
+        failures: list[str] = []
+        if not (isinstance(server.install, dict) and len(server.install) > 0):
+            failures.append(
+                f"install must be a non-empty dict (got {server.install!r})"
+            )
+        if not (isinstance(server.install, dict) and "linux" in server.install):
+            failures.append("missing 'linux' key in install")
+        if not (isinstance(server.command, str) and server.command.strip()):
+            failures.append(
+                f"command must be a non-empty string (got {server.command!r})"
+            )
+        assert not failures, (
+            f"Server '{server.name}' installable schema errors: {'; '.join(failures)}"
         )
 
     @pytest.mark.parametrize("server", _api_key_servers, ids=lambda s: s.name)
-    def test_api_key_servers_have_env_instructions(self, server):
-        assert server.env_instructions, (
-            f"Server '{server.name}' requires_api_key=True but env_instructions is empty"
+    def test_api_key_fields_valid(self, server):
+        failures: list[str] = []
+        if not server.env_var:
+            failures.append("requires_api_key=True but env_var is empty")
+        if not server.env_instructions:
+            failures.append("requires_api_key=True but env_instructions is empty")
+        assert not failures, (
+            f"Server '{server.name}' API key schema errors: {'; '.join(failures)}"
         )
 
     @pytest.mark.parametrize("server", _remote_servers, ids=lambda s: s.name)
     def test_remote_servers_have_url_and_transport(self, server):
-        assert server.url
-        assert server.transport in {"remote", "sse", "http", "streamable-http"}
+        failures: list[str] = []
+        if not server.url:
+            failures.append("remote server url is empty")
+        if server.transport not in {"remote", "sse", "http", "streamable-http"}:
+            failures.append(f"invalid remote transport {server.transport!r}")
+        assert not failures, (
+            f"Server '{server.name}' remote schema errors: {'; '.join(failures)}"
+        )
 
 
 # ---------------------------------------------------------------------------

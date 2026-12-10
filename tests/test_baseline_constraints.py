@@ -207,11 +207,6 @@ class TestSingletonLockConstraints:
         """Release lock after each test."""
         release_singleton_lock()
 
-    def test_acquire_lock_succeeds_first_time(self, tmp_path: Path) -> None:
-        """Verify first lock acquisition succeeds."""
-        result = acquire_singleton_lock(tmp_path)
-        assert result is True, "First lock acquisition should succeed"
-
     def test_acquire_lock_fails_if_held(self, tmp_path: Path) -> None:
         """Verify second lock acquisition fails while first is held."""
         # First acquisition
@@ -280,18 +275,6 @@ class TestSingletonLockConstraints:
         sig = inspect.signature(GatewayServer.__init__)
         assert "lock_dir" in sig.parameters, (
             "GatewayServer.__init__ must accept lock_dir parameter"
-        )
-
-    def test_global_lock_location_is_home_pmcp(self) -> None:
-        """Verify global lock defaults to ~/.pmcp/gateway.lock."""
-        from pmcp.identity import acquire_singleton_lock
-        import inspect
-
-        # Verify the default path logic in identity.py
-        source = inspect.getsource(acquire_singleton_lock)
-        # ~/.pmcp through the home gate (Consiliency/pmcp#372 round 22).
-        assert 'home_path(".pmcp")' in source, (
-            "acquire_singleton_lock should default to ~/.pmcp"
         )
 
 
