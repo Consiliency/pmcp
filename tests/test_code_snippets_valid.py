@@ -30,7 +30,11 @@ def test_there_are_templates_to_check() -> None:
 def test_every_cut_is_valid_python(tool_id: str) -> None:
     failures: list[str] = []
     for max_lines in range(1, 13):
-        snippet = _LOADER.get_snippet_for_tool(tool_id, max_lines=max_lines)
+        try:
+            snippet = _LOADER.get_snippet_for_tool(tool_id, max_lines=max_lines)
+        except Exception as exc:  # report every budget, not just the first
+            failures.append(f"max_lines={max_lines}: {type(exc).__name__}: {exc}")
+            continue
         if snippet is None:
             continue
         actual_lines = len(snippet.split("\n"))
@@ -40,8 +44,8 @@ def test_every_cut_is_valid_python(tool_id: str) -> None:
             )
         try:
             ast.parse(snippet)
-        except SyntaxError as exc:
-            failures.append(f"max_lines={max_lines}: SyntaxError: {exc}")
+        except (SyntaxError, ValueError) as exc:
+            failures.append(f"max_lines={max_lines}: {type(exc).__name__}: {exc}")
     assert not failures, f"{tool_id} invalid snippet cuts: {'; '.join(failures)}"
 
 

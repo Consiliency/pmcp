@@ -1235,7 +1235,7 @@ class TestCompareVersionsOrdering:
         assert is_version_orderable("1.0.0-1", "npm") is True
         assert is_version_orderable("987654321098", "docker") is True
 
-    def test_all_numeric_docker_digest_is_a_digest(self) -> None:
+    def test_all_numeric_docker_digest_is_a_digest_by_package_type(self) -> None:
         """A truncated SHA-256 can be all digits.
 
         `get_docker_version` truncates to 12 hex chars, so `987654321098` is a

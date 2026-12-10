@@ -176,10 +176,15 @@ async def test_fetch_registry_servers_timeout_returns_diagnostic(monkeypatch) ->
         use_in_process_cache=False,
     )
 
-    assert cache.servers == []
-    assert cache.diagnostics == ["registry_fetch_failed:TimeoutError"]
+    problems = []
+    if cache.servers != []:
+        problems.append(f"servers {cache.servers!r}")
+    if cache.diagnostics != ["registry_fetch_failed:TimeoutError"]:
+        problems.append(f"diagnostics {cache.diagnostics!r}")
     # Kept as a guard against direct urllib fetch regression in registry.py.
-    assert fetch_registry_servers.__name__ == "fetch_registry_servers"
+    if fetch_registry_servers.__name__ != "fetch_registry_servers":
+        problems.append(f"callable renamed to {fetch_registry_servers.__name__!r}")
+    assert not problems, problems
 
 
 async def test_fetch_registry_servers_paginates_and_deduplicates(monkeypatch) -> None:

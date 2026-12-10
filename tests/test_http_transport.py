@@ -161,7 +161,9 @@ class TestCliHttpArguments:
     ) -> MagicMock:
         from pmcp.cli import parse_args, run_server
 
-        for var in ("PMCP_TRANSPORT", "PMCP_HOST", "PMCP_PORT"):
+        # Clear every PMCP_* setting so an operator's environment cannot make
+        # run_server exit for an unrelated reason.
+        for var in [k for k in os.environ if k.startswith("PMCP_")]:
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv(env_var, value)
         monkeypatch.setattr("sys.argv", ["pmcp"])

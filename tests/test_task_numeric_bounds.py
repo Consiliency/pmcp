@@ -144,9 +144,15 @@ def test_gate_rejects_a_boolean_for_every_numeric_argument(
     """`true` is not a number to the gate. The model's lax mode would coerce it
     to 1, so the gate is the only line, and it holds for every field. Also
     verifies once per field that the known-good example is accepted by both."""
-    assert not _gate_accepts(tool, _with(tool, path, True))
+    failures = []
+    if _gate_accepts(tool, _with(tool, path, True)):
+        failures.append("gate accepted a boolean")
     good = _with(tool, path, ok)
-    assert _gate_accepts(tool, good) and _model_accepts(tool, good)
+    if not _gate_accepts(tool, good):
+        failures.append(f"gate rejected the known-good value {ok!r}")
+    if not _model_accepts(tool, good):
+        failures.append(f"model rejected the known-good value {ok!r}")
+    assert not failures, "; ".join(failures)
 
 
 @pytest.mark.parametrize(
