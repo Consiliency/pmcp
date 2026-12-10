@@ -178,6 +178,8 @@ async def test_fetch_registry_servers_timeout_returns_diagnostic(monkeypatch) ->
 
     assert cache.servers == []
     assert cache.diagnostics == ["registry_fetch_failed:TimeoutError"]
+    # Kept as a guard against direct urllib fetch regression in registry.py.
+    assert fetch_registry_servers.__name__ == "fetch_registry_servers"
 
 
 async def test_fetch_registry_servers_paginates_and_deduplicates(monkeypatch) -> None:
@@ -239,11 +241,6 @@ def test_default_cache_path_is_not_cwd_relative(monkeypatch, tmp_path: Path) -> 
 
     assert path.is_absolute()
     assert not str(path).startswith(str(tmp_path))
-
-
-def test_fetch_registry_servers_timeout_returns_diagnostic_legacy_removed() -> None:
-    # Kept as a guard against direct urllib fetch regression in registry.py.
-    assert fetch_registry_servers.__name__ == "fetch_registry_servers"
 
 
 def test_registry_cache_round_trip_is_deterministic(tmp_path: Path) -> None:

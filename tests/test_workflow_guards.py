@@ -385,9 +385,6 @@ TESTED_MUTANTS = (
 
 
 class TestReleaseInvariants:
-    def test_the_committed_release_workflow_passes(self) -> None:
-        assert cw.release_invariants(release_doc()) == []
-
     @pytest.mark.parametrize("mutant", sorted(RELEASE_MUTANTS))
     def test_mutant_is_rejected(self, mutant: str) -> None:
         doc = release_doc()

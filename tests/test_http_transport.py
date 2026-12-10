@@ -54,21 +54,6 @@ def _make_contract_client(
 class TestGatewayTransportType:
     """Test GatewayTransport type definition."""
 
-    def test_transport_type_accepts_stdio(self) -> None:
-        """GatewayTransport should accept 'stdio'."""
-        from pmcp.types import GatewayTransport
-
-        # Literal types accept specific string values
-        valid_values = get_args(GatewayTransport)
-        assert "stdio" in valid_values
-
-    def test_transport_type_accepts_http(self) -> None:
-        """GatewayTransport should accept 'http'."""
-        from pmcp.types import GatewayTransport
-
-        valid_values = get_args(GatewayTransport)
-        assert "http" in valid_values
-
     def test_transport_type_rejects_invalid(self) -> None:
         """GatewayTransport should only allow 'stdio' and 'http'."""
         from pmcp.types import GatewayTransport
@@ -168,42 +153,50 @@ class TestCliHttpArguments:
             args = parse_args()
         assert args.port == 3344
 
-    def test_env_override_transport(self) -> None:
-        """PMCP_TRANSPORT env var should override default."""
-        from pmcp.cli import parse_args
+    async def _run_server_with_env(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env_var: str,
+        value: str,
+    ) -> MagicMock:
+        from pmcp.cli import parse_args, run_server
 
-        with patch("sys.argv", ["pmcp"]):
-            args = parse_args()
+        for var in ("PMCP_TRANSPORT", "PMCP_HOST", "PMCP_PORT"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv(env_var, value)
+        monkeypatch.setattr("sys.argv", ["pmcp"])
+        monkeypatch.setattr(
+            "pmcp.cli.install_shutdown_signals", lambda loop, handle: None
+        )
+        args = parse_args()
 
-        # Environment override happens in run_server, test that logic
-        with patch.dict(os.environ, {"PMCP_TRANSPORT": "http"}):
-            if os.environ.get("PMCP_TRANSPORT"):
-                args.transport = os.environ["PMCP_TRANSPORT"]
-        assert args.transport == "http"
+        with patch("pmcp.server.GatewayServer") as gs:
+            gs.return_value.run = AsyncMock()
+            await run_server(args)
+        return gs
 
-    def test_env_override_host(self) -> None:
-        """PMCP_HOST env var should override default."""
-        from pmcp.cli import parse_args
+    @pytest.mark.asyncio
+    async def test_env_override_transport(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PMCP_TRANSPORT env var should override default via run_server."""
+        gs = await self._run_server_with_env(monkeypatch, "PMCP_TRANSPORT", "http")
+        gs.return_value.run.assert_awaited_once_with(transport="http")
 
-        with patch("sys.argv", ["pmcp"]):
-            args = parse_args()
+    @pytest.mark.asyncio
+    async def test_env_override_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """PMCP_HOST env var should override default via run_server."""
+        gs = await self._run_server_with_env(monkeypatch, "PMCP_HOST", "0.0.0.0")
+        assert gs.call_args.kwargs["host"] == "0.0.0.0"
+        gs.return_value.run.assert_awaited_once_with(transport="stdio")
 
-        with patch.dict(os.environ, {"PMCP_HOST": "0.0.0.0"}):
-            if os.environ.get("PMCP_HOST"):
-                args.host = os.environ["PMCP_HOST"]
-        assert args.host == "0.0.0.0"
-
-    def test_env_override_port(self) -> None:
-        """PMCP_PORT env var should override default."""
-        from pmcp.cli import parse_args
-
-        with patch("sys.argv", ["pmcp"]):
-            args = parse_args()
-
-        with patch.dict(os.environ, {"PMCP_PORT": "8080"}):
-            if os.environ.get("PMCP_PORT"):
-                args.port = int(os.environ["PMCP_PORT"])
-        assert args.port == 8080
+    @pytest.mark.asyncio
+    async def test_env_override_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """PMCP_PORT env var should override default and convert to int via run_server."""
+        gs = await self._run_server_with_env(monkeypatch, "PMCP_PORT", "8080")
+        assert gs.call_args.kwargs["port"] == 8080
+        assert type(gs.call_args.kwargs["port"]) is int
+        gs.return_value.run.assert_awaited_once_with(transport="stdio")
 
 
 class TestHttpTransportRoutes:
@@ -222,19 +215,6 @@ class TestHttpTransportRoutes:
         # Check routes — new transport uses a single /mcp endpoint
         route_paths = [route.path for route in app.routes]
         assert "/mcp" in route_paths
-
-    def test_creates_messages_endpoint(self) -> None:
-        """HTTP app /mcp endpoint handles both GET and POST (streamable-HTTP)."""
-        from pmcp.transport.http import create_http_app
-
-        mock_server = MagicMock()
-        mock_server.create_initialization_options = MagicMock(return_value={})
-
-        app = create_http_app(mock_server)
-
-        # The single /mcp route replaces the old /sse + /messages/ pair
-        route_paths = [route.path for route in app.routes]
-        assert any("/mcp" in path for path in route_paths)
 
     def test_routes_use_correct_methods(self) -> None:
         """/mcp endpoint accepts POST and DELETE only -- GET is retired

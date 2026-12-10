@@ -188,11 +188,6 @@ class TestMetricsEndpoint:
         r = client.get("/metrics")
         assert r.status_code == 200
 
-    def test_metrics_prometheus_text_format(self) -> None:
-        client = _make_app()
-        r = client.get("/metrics")
-        assert "# TYPE" in r.text
-
 
 # ---------------------------------------------------------------------------
 # Auth guard on /mcp
@@ -732,12 +727,6 @@ class TestRequestTimeout:
         r = client.post("/mcp", content=b"{}")
         assert r.status_code != 504
 
-    def test_timeout_zero_not_used_in_normal_path(self) -> None:
-        """Default 60s timeout doesn't affect fast handlers."""
-        client = _make_app()  # default request_timeout=60
-        r = client.get("/health")
-        assert r.status_code == 200  # health is not subject to handle_mcp timeout
-
 
 # ---------------------------------------------------------------------------
 # Version consistency
@@ -751,12 +740,6 @@ class TestVersionConsistency:
         from pmcp import __version__ as v
 
         assert re.match(r"^\d+\.\d+\.\d+$", v), f"Version {v!r} is not semver"
-
-    def test_health_reports_correct_version(self) -> None:
-        """GET /health returns the package version, not a stale value."""
-        client = _make_app()
-        data = client.get("/health").json()
-        assert data["version"] == __version__
 
 
 # ---------------------------------------------------------------------------

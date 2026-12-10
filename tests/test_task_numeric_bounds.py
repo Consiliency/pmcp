@@ -119,20 +119,18 @@ def _model_accepts(tool: str, args: dict[str, Any]) -> bool:
 
 @pytest.mark.parametrize("mode", list(FAILURE_MODES))
 @pytest.mark.parametrize(
-    ("tool", "path", "ok"),
+    ("tool", "path", "_ok"),
     NUMERIC_ARGUMENTS,
     ids=[f"{t}:{'.'.join(p)}" for t, p, _ in NUMERIC_ARGUMENTS],
 )
 def test_gate_and_model_agree_per_field_and_failure_mode(
-    tool: str, path: tuple[str, ...], ok: Any, mode: str
+    tool: str, path: tuple[str, ...], _ok: Any, mode: str
 ) -> None:
     """For every numeric argument and failure mode, the gate's verdict is the
     model's: whatever passes the gate the model accepts, so no rejection
     reaches the model to be rendered from its value."""
     args = _with(tool, path, FAILURE_MODES[mode])
     assert _gate_accepts(tool, args) == _model_accepts(tool, args), (tool, path, mode)
-    good = _with(tool, path, ok)
-    assert _gate_accepts(tool, good) and _model_accepts(tool, good)
 
 
 @pytest.mark.parametrize(
@@ -144,8 +142,11 @@ def test_gate_rejects_a_boolean_for_every_numeric_argument(
     tool: str, path: tuple[str, ...], ok: Any
 ) -> None:
     """`true` is not a number to the gate. The model's lax mode would coerce it
-    to 1, so the gate is the only line, and it holds for every field."""
+    to 1, so the gate is the only line, and it holds for every field. Also
+    verifies once per field that the known-good example is accepted by both."""
     assert not _gate_accepts(tool, _with(tool, path, True))
+    good = _with(tool, path, ok)
+    assert _gate_accepts(tool, good) and _model_accepts(tool, good)
 
 
 @pytest.mark.parametrize(

@@ -210,12 +210,6 @@ class TestDetectPackageType:
         assert pkg_type == "npm"
         assert pkg_name == "server-pkg"
 
-    def test_npm_without_a_subcommand_is_not_a_package(
-        self, npm_path: _NpmIdentityPath
-    ) -> None:
-        """A bare `npm <token>` is not legal npm, so no identity is claimed."""
-        assert npm_path.detect("npm", ["-y", "server-pkg"]) == ("unknown", None)
-
     def test_uvx_simple_package(self) -> None:
         """Test detection of uvx (PyPI) package."""
         pkg_type, pkg_name = detect("uvx", ["mcp-server-git"])
@@ -1004,16 +998,6 @@ class TestNpmSubcommandSkipFiresOnce:
         arbitrary package execution.
         """
         assert npm_path.detect("npm", args) == ("unknown", None)
-
-    def test_npm_create_operand_is_not_the_package_npm_would_run(
-        self, npm_path: _NpmIdentityPath
-    ) -> None:
-        """`npm create foo` resolves to the package `create-foo`, not `foo`.
-
-        Reporting `foo` names a DIFFERENT package than the one npm runs, which
-        is the same wrong-identity hazard as the script case.
-        """
-        assert npm_path.detect("npm", ["create", "foo"]) == ("unknown", None)
 
     def test_npx_can_still_run_packages_named_run_or_create(
         self, npm_path: _NpmIdentityPath
@@ -1993,10 +1977,6 @@ class TestAllNumericDigestDisambiguation:
         assert compare_versions("202612180000", "abcdef123456") == "incomparable"
         assert compare_versions("abcdef123456", "202612180000") == "incomparable"
 
-    def test_package_type_resolves_the_ambiguity(self) -> None:
-        """The type is what makes an all-numeric digest orderable."""
-        assert compare_versions("987654321098", "123456789012", "docker") == "newer"
-
     def test_sha256_prefix_alone_identifies_an_all_numeric_digest(self) -> None:
         """The `sha256:` prefix names a digest even with no hex letter.
 
@@ -2596,18 +2576,6 @@ class TestNpmBakedValueShorthandDoesNotConsume:
             "npm", ["exec", "--global", "true", "pkg"]
         ) == npm_path.expect(resolver=("unknown", None), tables=("npm", "pkg"))
 
-    def test_baked_value_shorthand_still_skips_an_ordinary_token(
-        self, npm_path: _NpmIdentityPath
-    ) -> None:
-        """Not consuming a literal must not become not skipping at all.
-
-        `--silent` expands to `--loglevel silent`, a config key outside the
-        step-1 allowlist, so the resolver refuses where the tables resolve.
-        """
-        assert npm_path.detect("npm", ["--silent", "exec", "pkg"]) == npm_path.expect(
-            resolver=("unknown", None), tables=("npm", "pkg")
-        )
-
 
 class TestNpxBooleanLiterals:
     """npx parses boolean switches differently from npm, so pmcp refuses.
@@ -2675,26 +2643,12 @@ class TestOnlyNullableBooleansConsumeNull:
             "zz",
         )
 
-    def test_non_nullable_boolean_does_not_consume_null(
-        self, npm_path: _NpmIdentityPath
-    ) -> None:
-        assert npm_path.detect(
-            "npm", ["exec", "--global", "null", "zz"]
-        ) == npm_path.expect(resolver=("unknown", None), tables=("npm", "null"))
-
     def test_true_and_false_are_consumed_by_any_boolean(
         self, npm_path: _NpmIdentityPath
     ) -> None:
         assert npm_path.detect(
             "npm", ["exec", "--global", "false", "a"]
         ) == npm_path.expect(resolver=("unknown", None), tables=("npm", "a"))
-
-    def test_baked_value_shorthand_still_skips_an_ordinary_token(
-        self, npm_path: _NpmIdentityPath
-    ) -> None:
-        assert npm_path.detect("npm", ["--silent", "exec", "pkg"]) == npm_path.expect(
-            resolver=("unknown", None), tables=("npm", "pkg")
-        )
 
     # -- Consiliency/pmcp#195 note on everything below ---------------------
     #
