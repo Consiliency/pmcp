@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The code execution guide's Python example now stops on incomplete or ambiguous `gateway.invoke` replies, preserves task handles separately and checks source and passage before counting a citation.
+- Short tool examples now make one invocation at a time and leave reply verification to the caller. The provisioning example checks job status at most once and omits private diagnostics.
 
 ## [4.0.1] - 2026-12-08
 

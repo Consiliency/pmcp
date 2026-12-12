@@ -1,138 +1,139 @@
-# Code snippet templates for PMCP tools
-# These minimal examples (3-4 lines max) show how to use tools in code
-# Only included when guidance.code_snippets is enabled
+# L2 examples are independent. Put stop guidance before each invoke so a
+# shorter prefix cannot dispatch without it. Leave verification to the caller.
 
 # Playwright examples
 "playwright::browser_navigate":
   snippet: |
-    # Navigate to multiple URLs
-    for url in urls:
-        mcp.call_tool("gateway.invoke", {"tool_id": "playwright::browser_navigate", "arguments": {"url": url}})
+    # Stop on errors, truncation, tasks or uncertainty. Confirm the visited URL.
+    url = next(iter(urls), None)
+    if url:
+        out = mcp.call_tool("gateway.invoke", {"tool_id": "playwright::browser_navigate", "arguments": {"url": url}})
 
 "playwright::browser_take_screenshot":
   snippet: |
-    # Capture screenshots in a loop
-    for i, url in enumerate(urls):
-        mcp.call_tool("gateway.invoke", {"tool_id": "playwright::browser_take_screenshot", "arguments": {"filename": f"shot_{i}.png"}})
+    # Verify urls[0] is current first. Stop on errors, truncation, tasks or uncertainty.
+    if urls:
+        request = {"tool_id": "playwright::browser_take_screenshot", "arguments": {"filename": "shot_0.png"}}
+        out = mcp.call_tool("gateway.invoke", request)
 
 "playwright::browser_click":
   snippet: |
-    # Click elements
-    elements = [".button", "#submit", "a.link"]
-    for selector in elements:
-        mcp.call_tool("gateway.invoke", {"tool_id": "playwright::browser_click", "arguments": {"selector": selector}})
+    # Stop on errors, truncation, tasks or uncertainty. Never repeat an unconfirmed click.
+    request = {"tool_id": "playwright::browser_click", "arguments": {"selector": ".button"}}
+    out = mcp.call_tool("gateway.invoke", request)
 
 # Filesystem examples
 "filesystem::list_files":
   snippet: |
-    # Unwrap the downstream result, then filter locally
+    # Stop on errors, truncation, tasks or uncertainty. Filter only verified filenames.
     out = mcp.call_tool("gateway.invoke", {"tool_id": "filesystem::list_files", "arguments": {"path": "./"}})
-    text = out["result"]["content"][0]["text"]
-    py_files = [line for line in text.splitlines() if line.endswith(".py")]
+    def py_files(names):
+        return [name for name in names if name.endswith(".py")]
 
 "filesystem::read_file":
   snippet: |
-    # Gateway failures are ok: false (a tool's own failure is ok: true + result.isError)
-    out = mcp.call_tool("gateway.invoke", {"tool_id": "filesystem::read_file", "arguments": {"path": "file.txt"}})
-    if not out["ok"]:
-        print(f"Read failed: {out['errors']}")
+    # Stop unless ok=True, truncated=False, no task and result.isError=False.
+    # Verify the file and content format before using the reply.
+    request = {"tool_id": "filesystem::read_file", "arguments": {"path": "file.txt"}}
+    out = mcp.call_tool("gateway.invoke", request)
 
 "filesystem::write_file":
   snippet: |
-    # Write multiple files
-    for name, data in file_data.items():
-        mcp.call_tool("gateway.invoke", {"tool_id": "filesystem::write_file", "arguments": {"path": name, "content": data}})
+    # Stop on errors, truncation, tasks or uncertainty. Never repeat an unconfirmed write.
+    if file_data:
+        name, data = next(iter(file_data.items()))
+        out = mcp.call_tool("gateway.invoke", {"tool_id": "filesystem::write_file", "arguments": {"path": name, "content": data}})
 
 # GitHub examples
 "github::listIssues":
   snippet: |
-    import json
+    # Stop on errors, truncation, tasks or uncertainty. Filter only verified issues.
     out = mcp.call_tool("gateway.invoke", {"tool_id": "github::listIssues", "arguments": {"repo": "owner/repo"}})
-    issues = json.loads(out["result"]["content"][0]["text"])
-    open_bugs = [i for i in issues if i["state"] == "open" and "bug" in i["labels"]]
+    def open_bugs(issues):
+        return [i for i in issues if i["state"] == "open" and "bug" in i["labels"]]
 
 "github::createIssue":
   snippet: |
-    # Gateway failures are ok: false (a tool's own failure is ok: true + result.isError)
-    out = mcp.call_tool("gateway.invoke", {"tool_id": "github::createIssue", "arguments": {"title": "Bug", "body": "Description"}})
-    if not out["ok"]:
-        print(f"Failed: {out['errors']}")
+    # Stop on errors, truncation, tasks or uncertainty. Check for creation before any retry.
+    request = {"tool_id": "github::createIssue", "arguments": {"title": "Bug", "body": "Description"}}
+    out = mcp.call_tool("gateway.invoke", request)
 
 # Database examples
 "postgres::query":
   snippet: |
-    import json
+    # Stop on errors, truncation, tasks or uncertainty. Filter only verified rows.
     out = mcp.call_tool("gateway.invoke", {"tool_id": "postgres::query", "arguments": {"sql": "SELECT * FROM users"}})
-    rows = json.loads(out["result"]["content"][0]["text"])
-    active = [r for r in rows if r["status"] == "active"]
+    def active(rows):
+        return [r for r in rows if r["status"] == "active"]
 
 "sqlite::query":
   snippet: |
-    import json
+    # Stop on errors, truncation, tasks or uncertainty. Filter only verified rows.
     out = mcp.call_tool("gateway.invoke", {"tool_id": "sqlite::query", "arguments": {"query": "SELECT * FROM items"}})
-    data = json.loads(out["result"]["content"][0]["text"])
-    recent = [d for d in data if d["created"] > cutoff_date]
+    def recent(rows):
+        return [r for r in rows if r["created"] > cutoff_date]
 
 # Browser automation
 "puppeteer::navigate":
   snippet: |
-    # Navigate to pages
-    for page_url in page_urls:
-        mcp.call_tool("gateway.invoke", {"tool_id": "puppeteer::navigate", "arguments": {"url": page_url}})
+    # Stop on errors, truncation, tasks or uncertainty. Confirm the visited URL.
+    page_url = next(iter(page_urls), None)
+    if page_url:
+        out = mcp.call_tool("gateway.invoke", {"tool_id": "puppeteer::navigate", "arguments": {"url": page_url}})
 
 "puppeteer::screenshot":
   snippet: |
-    # Capture screenshots
-    for i, url in enumerate(urls):
-        mcp.call_tool("gateway.invoke", {"tool_id": "puppeteer::screenshot", "arguments": {"filename": f"page_{i}.png"}})
+    # Verify urls[0] is current first. Stop on errors, truncation, tasks or uncertainty.
+    if urls:
+        request = {"tool_id": "puppeteer::screenshot", "arguments": {"filename": "page_0.png"}}
+        out = mcp.call_tool("gateway.invoke", request)
 
 # Gateway tools
 "gateway::provision":
   snippet: |
-    # Provisioning reports failure in its result; poll provision_status with job_id
+    # Stop on failure or uncertainty. A started job still needs a status check.
     out = mcp.call_tool("gateway.provision", {"server_name": "github"})
-    if not out["ok"]:
-        print(f"Provision failed: {out['message']}")
+    if out.get("ok") is not True:
+        print("Provisioning unconfirmed")
 
 "gateway::provision_status":
   snippet: |
-    import time
-    job = (p := mcp.call_tool("gateway.provision", {"server_name": "github"})).get("job_id")  # None: no job to wait for
-    while job and (st := mcp.call_tool("gateway.provision_status", {"job_id": job})["status"]) in ("pending", "installing"): time.sleep(1)
-    print("provision:", st if job else f'{p["status"]}: {p["message"]}')
+    p = mcp.call_tool("gateway.provision", {"server_name": "github"})
+    if p["ok"] is True and p["server"] == "github" and p["status"] == "started" and p.get("job_id"):
+        p = mcp.call_tool("gateway.provision_status", {"job_id": p["job_id"]})
+    print(p["status"], "requires authentication" if "requires authentication" in p["message"] else "")
 
 "gateway::catalog_search":
   snippet: |
-    # Search and filter
     search = mcp.call_tool("gateway.catalog_search", {"query": "browser"})
-    online_tools = [r for r in search["results"] if r["availability"] == "online"]
-    cli_hints = search.get("cli_hints", [])
+    if search.get("truncated") is False:
+        online_tools = [r for r in search["results"] if r["availability"] == "online"]
+        cli_hints = search.get("cli_hints", [])
 
 "gateway::describe":
   snippet: |
-    # Warn on the gateway's safety notes or a destructive hint before invoking
+    # Review the safety notes privately before invoking.
     card = mcp.call_tool("gateway.describe", {"tool_id": "server::tool"})
     if card.get("safety_notes") or (card.get("annotations") or {}).get("destructiveHint"):
-        print("Warning:", card.get("safety_notes") or "destructive tool")
+        print("Warning: review tool safety before invoking")
 
 "gateway::invoke":
   snippet: |
-    # Gateway failures are ok: false (a tool's own failure is ok: true + result.isError)
-    out = mcp.call_tool("gateway.invoke", {"tool_id": "server::tool", "arguments": args})
-    if not out["ok"]:
-        print(f"Invocation failed: {out['errors']}")
+    # Stop unless ok=True, truncated=False, no task and result.isError=False.
+    # Verify the tool's contract before using out. Never retry an uncertain call.
+    request = {"tool_id": "server::tool", "arguments": args}
+    out = mcp.call_tool("gateway.invoke", request)
 
 # Context7 examples
 "context7::query-docs":
   snippet: |
-    # Query docs for libraries (resolve each ID first with context7::resolve-library-id)
-    libraries = ["/facebook/react", "/vuejs/core"]
-    for lib in libraries:
-        docs = mcp.call_tool("gateway.invoke", {"tool_id": "context7::query-docs", "arguments": {"libraryId": lib, "query": "hooks"}})
+    # Resolve the library ID first with context7::resolve-library-id.
+    # Stop on errors, truncation, tasks or uncertainty. Verify the source.
+    request = {"tool_id": "context7::query-docs", "arguments": {"libraryId": "/facebook/react", "query": "hooks"}}
+    out = mcp.call_tool("gateway.invoke", request)
 
-# Generic fallback template (used when no specific template exists)
+# Reserved template. The loader only serves exact tool IDs.
 _generic_fallback:
   snippet: |
-    # Example usage
-    result = mcp.call_tool("gateway.invoke", {"tool_id": "{tool_id}", "arguments": {args}})
-    print(result)
+    # Stop on errors, truncation, tasks or uncertainty. Verify the tool's contract.
+    out = mcp.call_tool("gateway.invoke", {"tool_id": "{tool_id}", "arguments": {args}})
