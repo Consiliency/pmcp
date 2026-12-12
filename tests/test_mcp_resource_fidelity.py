@@ -1708,7 +1708,12 @@ async def test_text_growth_reports_truncation(
     )
     gw.replies[("A", uri)] = {"contents": [{"uri": uri, "text": "XY " * copies}]}
     (item,) = await gw.read(uri)
-    assert "OUTPUT TRUNCATED" in item.text
+    if copies == 100:
+        # Redaction expanded an already cut prefix. Report the original
+        # size, not the size of the edited preview.
+        assert "OUTPUT TRUNCATED: 300 bytes -> 200 bytes" in item.text
+    else:
+        assert "OUTPUT TRUNCATED" in item.text
     assert "XY" not in item.text
     assert len(item.text.encode()) <= 200
 

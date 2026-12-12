@@ -1057,7 +1057,11 @@ class PolicyManager:
             if edited_size > limit:
                 # Resource text has no separate truncated flag. Keep a visible
                 # marker without retaining any part of a replacement.
-                result = _truncation_marker(edited_size, limit)
+                # Keep the original size if the input was already cut. Only
+                # an intact edit measures the entire post-redaction value.
+                result = _truncation_marker(
+                    raw_size if truncated else edited_size, limit
+                )
                 truncated = True
         if not truncated and not isinstance(output, str):
             try:
