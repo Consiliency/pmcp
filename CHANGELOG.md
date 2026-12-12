@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Discovery guidance now describes the startup index and argument summaries, explains when known tools can be called directly and distinguishes gateway estimates from measured host costs.
+
 ### Fixed
 
 - The code execution guide's Python example now stops on incomplete or ambiguous `gateway.invoke` replies, preserves task handles separately and checks source and passage before counting a citation.
