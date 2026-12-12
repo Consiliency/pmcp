@@ -118,7 +118,7 @@ take up much of the available context. Filter the rows in the host first.
 ```python
 sheet = invoke("gdrive::getSheet", {"sheetId": "abc123"})
 pending = [row for row in sheet["rows"] if row["Status"] == "pending"]
-print(f"Found {len(pending)} pending items")  # Only summary in context
+print(f"Found {len(pending)} pending items")
 ```
 
 ### 2. Batch Operations
@@ -182,8 +182,10 @@ to `gateway.invoke`. Review results before sharing them.
 
 ### Layer 0: MCP Instructions
 
-The startup summary describes the tools indexed at that time. An empty
-index can be normal when servers start on demand. Follow the operator's
+Startup instructions can summarize indexed tools or reuse cached descriptions
+for matching server names. A cached description can be stale even if the
+server name still matches. An empty index can be normal when servers
+start on demand. Follow the operator's
 instructions and use only permitted controls. If you know the approved tool
 ID and current arguments, you can invoke it directly. Otherwise, search for
 the operation. For local CLI or server suggestions, use
