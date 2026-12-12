@@ -179,7 +179,7 @@ async def test_scoped_audit_failure_withholds_and_latches(
 
 
 async def test_timeout_label_does_not_replay(tmp_path):
-    """R04b checks that a retryable timeout gives no proof of non-delivery."""
+    """An injected timeout exercises cancellation and error mapping, not the timer."""
     server, path = _scoped_server(tmp_path)
     manager = server._client_manager
     frames = []
