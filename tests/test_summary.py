@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
-import pytest
+import json
+import re
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
+import pytest
+from mcp.types import CallToolRequestParams
+
+from pmcp.manifest.refresher import get_cache_path, save_descriptions_cache
+from pmcp.server import GatewayServer
 from pmcp.summary.template_fallback import (
     extract_capabilities,
     group_by_server,
@@ -220,6 +228,7 @@ class TestTemplateSummaryCustomInstructions:
         # Default guidance should NOT appear
         assert "Workflow:" not in summary
         assert "gateway.request_capability" not in summary
+        assert "gateway.catalog_search" not in summary
 
     def test_uses_default_guidance_without_custom(self) -> None:
         tools = [make_tool("server", "tool")]
@@ -234,6 +243,21 @@ class TestTemplateSummaryCustomInstructions:
         )
         assert "Ignored text" not in summary
         assert "Workflow:" not in summary
+        assert "gateway.catalog_search" not in summary
+
+    def test_empty_override_suppresses_defaults(
+        self, descriptions_cache: DescriptionsCache
+    ) -> None:
+        for tools in ([], [make_tool("playwright", "navigate")]):
+            assert template_summary(tools, custom_instructions="") == template_summary(
+                tools, include_code_guidance=False
+            )
+            cached = get_prebuilt_summary(
+                tools, descriptions_cache, custom_instructions=""
+            )
+            assert cached is not None
+            assert "gateway." not in cached
+            assert "Workflow:" not in cached
 
 
 class TestGenerateCapabilitySummary:
@@ -385,3 +409,176 @@ class TestProvisionableCategories:
             tools, provisionable_categories=categories
         )
         assert categories in summary
+
+
+async def _initialize_offline(server: GatewayServer) -> str:
+    """Capture real startup instructions without discovering or starting peers."""
+    manifest = MagicMock(servers={})
+    manifest.get_category_summary.return_value = "synthetic category"
+    with (
+        patch("pmcp.sdk_rejections.warm_registries", lambda: None),
+        patch("pmcp.server.load_configs", return_value=[]),
+        patch("pmcp.server.load_enabled_auto_start", return_value=set()),
+        patch("pmcp.server.load_disabled_auto_start", return_value=set()),
+        patch("pmcp.server._manifest_for", return_value=manifest),
+        patch.object(server._client_manager, "start_health_monitor"),
+        patch.object(server._client_manager, "connect_all") as connect,
+        patch("pmcp.server.refresh_all") as refresh,
+        patch.object(server, "_create_server", wraps=server._create_server) as create,
+    ):
+        await server.initialize()
+        connect.assert_not_awaited()
+        refresh.assert_not_awaited()
+        create.assert_called_once_with(instructions=server._capability_summary)
+    return server._capability_summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "servers,cached,controls",
+    [
+        ([], False, ["gateway.invoke"]),
+        ([], True, ["gateway.describe", "gateway.catalog_search", "gateway.invoke"]),
+        ([], True, ["gateway.request_capability"]),
+        (["playwright"], True, ["gateway.describe"]),
+        (["playwright"], True, ["gateway.request_capability"]),
+        (["playwright", "other"], True, ["gateway.catalog_search"]),
+        (["playwright", "other"], True, []),
+    ],
+)
+async def test_startup_hints_follow_listed_controls(
+    tmp_path: Path,
+    descriptions_cache: DescriptionsCache,
+    servers: list[str],
+    cached: bool,
+    controls: list[str],
+) -> None:
+    allowed = ["gateway.health", *controls]
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"gateway_tools": {"allowlist": allowed}}))
+    if cached:
+        save_descriptions_cache(descriptions_cache, get_cache_path(tmp_path))
+    server = GatewayServer(
+        project_root=tmp_path,
+        policy_path=policy,
+        cache_dir=tmp_path,
+        guidance_config_path=tmp_path / "guidance.yaml",
+    )
+    manager = server._client_manager
+    for name in servers:
+        manager._index_tools(name, [{"name": "navigate", "inputSchema": {}}])
+
+    definitions = {t.name: t.model_dump() for t in get_gateway_tool_definitions()}
+    instructions = await _initialize_offline(server)
+    assert (server._descriptions_cache is not None) is cached
+    if not servers:
+        assert "startup index contained no downstream tools" in instructions
+        assert "Playwright" not in instructions
+    elif "other" in servers:
+        # A partial cache must fall back for the whole index.
+        assert "Capabilities indexed at startup:" in instructions
+        assert "playwright (1 tools)" in instructions
+        assert "other (1 tools)" in instructions
+        assert "cached summaries for servers" not in instructions
+    else:
+        assert "cached summaries for servers indexed at startup" in instructions
+        assert "Playwright (1 tools): browser" in instructions
+    assert set(re.findall(r"gateway\.[a-z_]+", instructions)) == set(controls)
+    assert ("include_offline=true" in instructions) == (
+        "gateway.catalog_search" in controls
+    )
+    assert ("Manifest examples — synthetic category" in instructions) == (
+        "gateway.request_capability" in controls
+    )
+    if not controls:
+        assert "Workflow:" not in instructions
+        assert "When to use this gateway:" not in instructions
+
+    listed = await server._handle_list_tools(MagicMock(), None)
+    expected = [definitions[name] for name in sorted(allowed)]
+    assert [t.model_dump() for t in listed.tools] == expected
+    # Lazy discovery after initialize cannot change the startup snapshot.
+    manager._index_tools("late", [{"name": "read", "inputSchema": {}}])
+    assert manager.get_tool("late::read") is not None
+    assert server._capability_summary == instructions
+    later = await server._handle_list_tools(MagicMock(), None)
+    assert [t.model_dump() for t in later.tools] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cached,indexed", [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_startup_guidance_override(
+    tmp_path: Path,
+    descriptions_cache: DescriptionsCache,
+    cached: bool,
+    indexed: bool,
+    enabled: bool,
+) -> None:
+    if cached:
+        save_descriptions_cache(descriptions_cache, get_cache_path(tmp_path))
+    policy = tmp_path / "policy.json"
+    policy.write_text('{"gateway_tools":{"denylist":["gateway.invoke"]}}')
+    custom = "  Operator text about gateway.invoke.  \n    Keep this indentation.  "
+    guidance = tmp_path / "guidance.yaml"
+    settings = {"level": "minimal" if enabled else "off", "custom_instructions": custom}
+    guidance.write_text(json.dumps({"guidance": settings}))
+    server = GatewayServer(
+        project_root=tmp_path,
+        policy_path=policy,
+        cache_dir=tmp_path,
+        guidance_config_path=guidance,
+    )
+    if indexed:
+        server._client_manager._index_tools(
+            "playwright", [{"name": "navigate", "inputSchema": {}}]
+        )
+    instructions = await _initialize_offline(server)
+    snapshot = (
+        "MCP Gateway: cached summaries for servers indexed at startup.\n"
+        "• Playwright (1 tools): browser"
+        if indexed
+        else "MCP Gateway: the startup index contained no downstream tools."
+    )
+    assert instructions == snapshot + ("\n\n" + custom if enabled else "")
+    listed = await server._handle_list_tools(MagicMock(), None)
+    assert "gateway.invoke" not in {tool.name for tool in listed.tools}
+    denied = await server._handle_call_tool(
+        MagicMock(), CallToolRequestParams(name="gateway.invoke", arguments={})
+    )
+    assert "Gateway tool blocked by policy" in getattr(denied.content[0], "text", "")
+
+
+@pytest.mark.asyncio
+async def test_scoped_advisor_keeps_separate_startup_instructions(
+    tmp_path: Path,
+) -> None:
+    policy = Path(__file__).resolve().parents[1] / "examples/scoped-advisor-policy.yaml"
+    guidance = tmp_path / "guidance.yaml"
+    guidance.write_text('{"guidance":{"custom_instructions":"ordinary workflow"}}')
+    server = GatewayServer(
+        project_root=tmp_path,
+        policy_path=policy,
+        cache_dir=tmp_path,
+        guidance_config_path=guidance,
+        audit_jsonl=tmp_path / "audit.jsonl",
+    )
+    assert server._scoped_advisor_audit is not None
+    try:
+        instructions = await _initialize_offline(server)
+        assert instructions == (
+            "PMCP scoped advisor research: only approved Firecrawl and Bright "
+            "Data tools are available. Use gateway.catalog_search, "
+            "gateway.describe, and correlated gateway.invoke calls."
+        )
+        listed = await server._handle_list_tools(MagicMock(), None)
+        assert [tool.name for tool in listed.tools] == [
+            "gateway.catalog_search",
+            "gateway.describe",
+            "gateway.health",
+            "gateway.invoke",
+        ]
+    finally:
+        server._scoped_advisor_audit.complete()

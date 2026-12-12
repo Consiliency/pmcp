@@ -1493,7 +1493,7 @@ the runtime and determines which intermediate results enter model context.
 
 - **L0** carries workflow guidance in MCP server instructions.
 - **L1** adds short code hints to matching search results.
-- **L2** adds examples to selected tool descriptions.
+- **L2** adds examples to selected `gateway.describe` results.
 - **L3** provides the guide on demand at `pmcp://guidance/code-execution`.
 
 ### Guidance Configuration
@@ -1516,8 +1516,15 @@ guidance:
 ```
 
 The default `minimal` preset enables L0, L1 and L3. The `standard` preset adds L2.
-The `off` preset clears all four layer flags. Basic discovery instructions
-can still appear at startup, including when the index is empty.
+The `off` preset clears all four layer flags. In ordinary profiles the
+startup snapshot remains visible, even for an empty index. Default workflow
+hints mention only controls permitted by gateway policy.
+
+With L0 enabled, `custom_instructions` replaces the default workflow even
+when the index is empty. An empty string suppresses those hints. PMCP keeps
+operator text verbatim, so check that it names controls available to your
+clients. Mentioning a control never grants access. The scoped advisor uses
+its own fixed instructions.
 
 `level` is a preset that sets all four `layers` flags, and it is applied after
 the file is read, so it overrides whatever `layers:` says: `level: minimal`

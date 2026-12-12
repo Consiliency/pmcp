@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Ordinary startup instructions now respect disabled and custom workflow guidance even when no tools are indexed. Generated workflow hints follow the gateway control policy.
 - Discovery guidance now describes the startup index and argument summaries, explains when known tools can be called directly and distinguishes gateway estimates from measured host costs.
 
 ### Fixed

@@ -8,12 +8,11 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from pmcp.summary.template_fallback import (
-    _no_downstream_tools_summary,
-    template_summary,
-)
+from pmcp.summary.template_fallback import _render_summary, template_summary
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pmcp.types import DescriptionsCache, ToolInfo
 
 logger = logging.getLogger(__name__)
@@ -25,6 +24,8 @@ def get_prebuilt_summary(
     include_code_guidance: bool = True,
     custom_instructions: str | None = None,
     provisionable_categories: str | None = None,
+    *,
+    is_gateway_tool_allowed: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Try to build summary from pre-built cache.
 
@@ -33,6 +34,8 @@ def get_prebuilt_summary(
         cache: Pre-built descriptions cache
         include_code_guidance: Whether to include L0 workflow guidance
         custom_instructions: Custom L0 text replacing default workflow guidance
+        provisionable_categories: Manifest examples for capability requests
+        is_gateway_tool_allowed: Policy check for default control hints
 
     Returns:
         Summary string if all servers found in cache, None otherwise
@@ -50,7 +53,7 @@ def get_prebuilt_summary(
         return None
 
     # Build summary from cached capability_summary fields
-    lines = ["MCP Gateway: cached summaries for servers indexed at startup."]
+    lines = []
     for name in sorted(server_names):
         desc = cache.servers[name]
         # Add each line from capability_summary
@@ -58,42 +61,14 @@ def get_prebuilt_summary(
             if line.strip():
                 lines.append(line.strip())
 
-    if include_code_guidance:
-        lines.append("")
-        if custom_instructions:
-            for line in custom_instructions.strip().splitlines():
-                lines.append(line.rstrip())
-        else:
-            lines.append(
-                "Workflow: Use gateway.invoke directly if you know the permitted "
-                "tool ID and its current arguments. Find unfamiliar tools with "
-                "gateway.catalog_search. For an argument summary, use "
-                "gateway.describe, which may connect the server. Check the "
-                "downstream contract for missing constraints."
-            )
-            lines.append("")
-            lines.append("When to use this gateway:")
-            lines.append("• Web scraping, search, or data extraction")
-            lines.append("• Browser automation or testing")
-            lines.append("• External APIs (GitHub, Slack, Linear, Notion, etc.)")
-            lines.append("• Database queries (Postgres, SQLite, Qdrant)")
-            lines.append("• Library documentation lookup")
-            lines.append("• Other operations supported by your integrations")
-            lines.append("")
-            lines.append(
-                "For direct CLI guidance or server suggestions, describe your "
-                "task to gateway.request_capability. Check permissions and "
-                "existing connections before considering setup."
-            )
-            if provisionable_categories:
-                lines.append(f"Manifest examples — {provisionable_categories}")
-
-    lines.append("")
-    lines.append(
-        "gateway.catalog_search lists online tools and may return matching CLI "
-        "hints. Set include_offline=true to include cached cards when available."
+    return _render_summary(
+        lines if tools else None,
+        cached=True,
+        include_code_guidance=include_code_guidance,
+        custom_instructions=custom_instructions,
+        provisionable_categories=provisionable_categories,
+        is_gateway_tool_allowed=is_gateway_tool_allowed,
     )
-    return "\n".join(lines)
 
 
 async def generate_capability_summary(
@@ -102,6 +77,8 @@ async def generate_capability_summary(
     include_code_guidance: bool = True,
     custom_instructions: str | None = None,
     provisionable_categories: str | None = None,
+    *,
+    is_gateway_tool_allowed: Callable[[str], bool] | None = None,
 ) -> str:
     """Generate a capability summary for MCP tools.
 
@@ -114,35 +91,30 @@ async def generate_capability_summary(
         cache: Pre-built descriptions cache
         include_code_guidance: Whether to include L0 workflow guidance
         custom_instructions: Custom L0 text replacing default workflow guidance
-        provisionable_categories: Compact category string appended after default L0 trigger patterns
+        provisionable_categories: Manifest examples for capability requests
+        is_gateway_tool_allowed: Policy check for default control hints
 
     Returns:
         Human-readable capability summary for MCP instructions
     """
-    if not tools:
-        # Single source of truth with the template path -- both are reachable
-        # depending on whether a descriptions cache exists, and a client must
-        # not get different first impressions depending on cache state.
-        return _no_downstream_tools_summary(provisionable_categories)
-
-    # 1. Try pre-built cache first
-    if cache:
+    if tools and cache:
         prebuilt = get_prebuilt_summary(
             tools,
             cache,
             include_code_guidance=include_code_guidance,
             custom_instructions=custom_instructions,
             provisionable_categories=provisionable_categories,
+            is_gateway_tool_allowed=is_gateway_tool_allowed,
         )
         if prebuilt:
             logger.info("Using pre-built capability summary from cache")
             return prebuilt
 
-    # 2. Fall back to template-based summary
     logger.info("Generating template-based capability summary")
     return template_summary(
         tools,
         include_code_guidance=include_code_guidance,
         custom_instructions=custom_instructions,
         provisionable_categories=provisionable_categories,
+        is_gateway_tool_allowed=is_gateway_tool_allowed,
     )

@@ -1859,7 +1859,7 @@ class GatewayServer:
         )
 
         # Generate capability summary for MCP instructions
-        # Try pre-built cache first, then LLM, then template
+        # Use cached descriptions when available, otherwise the startup index.
         logger.info("Generating capability summary...")
         if self._policy_manager.scoped_advisor_active:
             self._capability_summary = (
@@ -1873,6 +1873,7 @@ class GatewayServer:
                 cache=self._descriptions_cache,
                 include_code_guidance=self._guidance_config.include_mcp_instructions,
                 custom_instructions=self._guidance_config.custom_instructions,
+                is_gateway_tool_allowed=self._policy_manager.is_gateway_tool_allowed,
                 provisionable_categories=manifest.get_category_summary()
                 if manifest
                 else None,
