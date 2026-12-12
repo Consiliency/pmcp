@@ -25,7 +25,13 @@ data shapes are illustrative. Check permission and the tool's contract first.
 ```
 
 - **Check both outcomes.** Gateway errors can arrive as `ok: false` with error strings (JSON or plain text). Even gateway and audit success can accompany a downstream tool failure (`result.isError: true`).
-- **Check coverage.** The policy's `max_output_bytes` defaults to 50,000. Currently a caller override replaces that budget with `4 × options.max_output_chars` bytes and can raise the limit. This applies to the payload only. Never use a cut preview or summary as evidence. Even an uncut string has unknown origin. Leave it opaque.
+- **Check coverage.** For `gateway.invoke` and `gateway.tasks_result`, the effective
+  policy caps the result at `max_output_bytes` (50,000 bytes by default).
+  `options.max_output_chars` can lower this ceiling to four bytes per
+  requested character. A cut result can be a text preview or empty.
+  The marker counts toward the limit. Summaries, separate task metadata
+  and response framing are outside it. Never use a preview or summary
+  as evidence. Even an uncut string has unknown origin. Leave it opaque.
 - **Stop at task creation.** A required legacy task can start even if you omit `task`. This example has no collection rights, so pass `task_required=True` for a known required task to decline it before sending. Keep a well-formed task reply with its request, even if already completed. Treat conflicting fields as an unknown outcome. Only a separately authorized collector with verified continuity can obtain the outcome.
 
 ### Read a synchronous result
