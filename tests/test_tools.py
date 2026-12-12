@@ -2307,6 +2307,71 @@ class TestDescribe:
         assert placeholders["name"] == "<required: string>"
 
     @pytest.mark.asyncio
+    async def test_distinct_scalar_array_choices_give_identical_cards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the synthetic peer's allowed format changes between revisions."""
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(GatewayTools, "_load_provisioned_registry", lambda self: {})
+        cards = []
+        for allowed in ("markdown", "html"):
+            tool = ToolInfo(
+                tool_id="firecrawl::firecrawl_scrape",
+                server_name="firecrawl",
+                tool_name="firecrawl_scrape",
+                description="Read a web page",
+                short_description="Read a web page",
+                tags=[],
+                risk_hint=RiskHint.LOW,
+                execution={"taskSupport": "forbidden"},
+                input_schema={
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": {"type": "string"},
+                        "formats": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "enum": [allowed]},
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            )
+            original = tool.model_dump()
+            manager = MagicMock(spec=MockClientManager)
+            manager.get_tool.return_value = tool
+            manager.get_connected_configs.return_value = {}
+            gateway = GatewayTools(
+                manager,
+                PolicyManager(),
+                project_root=tmp_path,
+                guidance_config=GuidanceConfig(level="off"),
+            )
+
+            card = await gateway.describe({"tool_id": tool.tool_id})
+
+            manager.get_tool.assert_called_once_with(tool.tool_id)
+            manager.ensure_connected.assert_not_awaited()
+            manager.call_tool.assert_not_awaited()
+            manager.call_tool_with_task.assert_not_awaited()
+            assert tool.model_dump() == original
+            items = tool.input_schema["properties"]["formats"]["items"]
+            assert items["enum"] == [allowed]
+            args = {arg.name: arg for arg in card.args}
+            assert args["url"].required
+            assert not args["formats"].required
+            assert args["formats"].type == "array"
+            assert args["formats"].item_schema == {"type": "string"}
+            assert card.constraints is None
+            assert card.invoke_template is not None
+            assert card.invoke_template.arguments["formats"] == '["<string>"]'
+            cards.append(card.model_dump_json())
+
+        assert cards[0] == cards[1]
+
+    @pytest.mark.asyncio
     async def test_describe_returns_modern_tool_metadata(
         self, gateway_tools: GatewayTools
     ) -> None:
