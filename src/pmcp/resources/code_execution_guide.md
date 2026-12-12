@@ -26,13 +26,14 @@ data shapes are illustrative. Check permission and the tool's contract first.
 
 - **Check both outcomes.** Gateway errors can arrive as `ok: false` with error strings (JSON or plain text). Even gateway and audit success can accompany a downstream tool failure (`result.isError: true`).
 - **Check coverage.** The policy's `max_output_bytes` defaults to 50,000. Currently a caller override replaces that budget with `4 × options.max_output_chars` bytes and can raise the limit. This applies to the payload only. Never use a cut preview or summary as evidence. Even an uncut string has unknown origin. Leave it opaque.
-- **Stop at task creation.** A required legacy task can start even if you omit `task`. This example has no collection rights, so pass `task_required=True` for a known required task to decline it before sending. Keep any returned task with its request, even if already completed. Only a separately authorized collector with verified continuity can obtain the outcome.
+- **Stop at task creation.** A required legacy task can start even if you omit `task`. This example has no collection rights, so pass `task_required=True` for a known required task to decline it before sending. Keep a well-formed task reply with its request, even if already completed. Treat conflicting fields as an unknown outcome. Only a separately authorized collector with verified continuity can obtain the outcome.
 
 ### Read a synchronous result
 
 The adapter must raise on transport and JSON-RPC errors, propagate cancellation
-and never retry. Pass the outer MCP result to `decode_gateway` as a dictionary
-using wire names such as `isError`. If your adapter already checks the outer
+and never retry. Inside the adapter, pass the outer MCP dictionary with
+wire names such as `isError` to `decode_gateway` and return its output.
+If your adapter already checks the outer
 result and decodes the single JSON text block, return that dictionary directly.
 Never decode nested text. Keep raw diagnostics private.
 
@@ -128,23 +129,21 @@ print(f"Found {len(pending)} pending items")  # Only summary in context
 ```
 
 ### 2. Batch Operations
-**Problem**: Chaining individual tool calls is slow and verbose.
+Use a **synthetic browser** with explicit `isError: false` and structured
+acknowledgements. It returns the visited URL, then the saved filename and
+a boolean confirmation. A real browser tool may deliver only text or omit
+the status flag. This example stops on either response.
 
-**Solution**: Use loops to process multiple items efficiently.
 ```python
-# ✅ Batch process URLs
-urls = ["https://example.com", "https://github.com", "https://anthropic.com"]
 def capture(url, filename):
-    navigation = invoke("playwright::browser_navigate", {"url": url})
+    navigation = invoke("demo_browser::navigate", {"url": url})
     if not isinstance(navigation, dict) or navigation.get("url") != url:
         raise Unavailable("Navigation unconfirmed")
-    shot = invoke("playwright::browser_take_screenshot", {"filename": filename})
-    if not isinstance(shot, dict) or shot.get("saved") is not True or shot.get("filename") != filename:
+    shot = invoke("demo_browser::screenshot", {"filename": filename})
+    if (not isinstance(shot, dict) or shot.get("saved") is not True
+            or shot.get("filename") != filename):
         raise Unavailable("Screenshot unconfirmed")
     return filename
-
-screenshots = [capture(url, f"shot_{i}.png") for i, url in enumerate(urls)]
-print(f"Tool confirmed {len(screenshots)} screenshots")
 ```
 
 ### 3. Control Flow
@@ -236,12 +235,7 @@ card = mcp.call_tool("gateway.describe", {
 })
 ```
 
-It returns the tool's `args` (name, type, required, description), `output_schema`, `annotations`, `constraints`, `safety_notes` and an `invoke_template` showing the `gateway.invoke` call. At guidance level `standard` it also includes a short `code_snippet` for tools that have one:
-```python
-# Navigate to multiple URLs
-for url in urls:
-    mcp.call_tool("gateway.invoke", {"tool_id": "playwright::browser_navigate", "arguments": {"url": url}})
-```
+It returns the tool's `args` (name, type, required, description), `output_schema`, `annotations`, `constraints`, `safety_notes` and an `invoke_template` showing the `gateway.invoke` call. At guidance level `standard` it can include a short `code_snippet`. Check each reply against the actual tool contract before taking another action.
 
 ### Layer 3: Full Methodology Guide
 You're reading it! This guide is the MCP resource `pmcp://guidance/code-execution`, and it is only loaded when you read it.
@@ -451,13 +445,8 @@ The level decides which layers are on, and it overrides any per-layer `layers:` 
 ### Example 1: Screenshot Multiple Websites
 
 ```python
-urls = [
-    "https://anthropic.com",
-    "https://github.com",
-    "https://claude.ai"
-]
-
-# Use the capture helper from Batch Operations.
+# Use the synthetic browser from Batch Operations.
+urls = ["https://example.test/one", "https://example.test/two"]
 screenshots = [capture(url, f"screenshot_{i}.png") for i, url in enumerate(urls)]
 print(f"Tool confirmed {len(screenshots)} screenshots")
 ```

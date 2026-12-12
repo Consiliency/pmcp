@@ -278,6 +278,57 @@ def test_guide_task_creation_is_not_collection(status: str, key: str) -> None:
     assert host.mcp.call_tool.call_args_list == [_read_call(_TERN)]
 
 
+def test_guide_capture_requires_confirmation() -> None:
+    (capture,) = _examples("### 2. Batch Operations")
+    (batch,) = _examples("### Example 1: Screenshot Multiple Websites")
+    text_only = {"content": [{"type": "text", "text": "Navigated"}]}
+    host = _host(_outer(_envelope(text_only, tool_id="demo_browser::navigate")))
+    exec(capture, vars(host))
+    with pytest.raises(host.Unavailable):
+        exec(batch, vars(host))
+    host.mcp.call_tool.assert_called_once()
+
+    replies = []
+    for i, url in enumerate(host.urls):
+        for name, data in [
+            ("navigate", {"url": url}),
+            ("screenshot", {"saved": True, "filename": f"screenshot_{i}.png"}),
+        ]:
+            peer = {"isError": False, "content": [], "structuredContent": data}
+            replies.append(_outer(_envelope(peer, tool_id=f"demo_browser::{name}")))
+    host = _host(*replies)
+    exec(capture, vars(host))
+    exec(batch, vars(host))
+    assert host.screenshots == ["screenshot_0.png", "screenshot_1.png"]
+    assert host.mcp.call_tool.call_count == 4
+
+
+@pytest.mark.parametrize("stop", ["task", "cut", "timeout"])
+def test_guide_retains_first_citation_on_second_stop(
+    stop: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    task = {"task_id": "coast", "status": "working"}
+    second = {
+        "task": _outer(_envelope(None, task=task, truncated=True)),
+        "cut": _outer(_envelope(_page(_COAST), truncated=True)),
+        "timeout": TimeoutError(),
+    }[stop]
+    host = _host(_outer(_envelope(_page())), second)
+    expected = {
+        "task": host.TaskCreated,
+        "cut": host.Unavailable,
+        "timeout": TimeoutError,
+    }
+    with pytest.raises(expected[stop]) as caught:
+        exec(_BATCH, vars(host))
+    if stop == "task":
+        assert caught.value.task == task
+        assert caught.value.request == _read_call(_COAST).args[1]
+    assert host.citations == [(_TERN, "Birds", 2, "A tern nests on sand.")]
+    assert host.mcp.call_tool.call_args_list == [_read_call(_TERN), _read_call(_COAST)]
+    assert capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize(
     "reply", [None, False, {}, {"created": 1, "id": "p"}, {"created": True, "id": ""}]
 )
