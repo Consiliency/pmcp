@@ -264,9 +264,11 @@ def test_guide_lost_reply_does_not_repeat_an_effect() -> None:
     assert host.mcp.call_tool.call_args_list == [_read_call(_TERN)]
 
 
-@pytest.mark.parametrize("status", ["working", "completed"])
-def test_guide_task_creation_is_not_collection(status: str) -> None:
-    task = {"task_id": "tern-1", "status": status, "raw": _page()}
+@pytest.mark.parametrize(
+    "status, key", [("working", "tern-1"), ("completed", "tern-1"), ("working", "  ")]
+)
+def test_guide_task_creation_is_not_collection(status: str, key: str) -> None:
+    task = {"task_id": key, "status": status, "raw": _page()}
     host = _host(_outer(_envelope(None, task=task)))
     with pytest.raises(host.TaskCreated) as stop:
         exec(_BATCH, vars(host))
@@ -274,6 +276,33 @@ def test_guide_task_creation_is_not_collection(status: str) -> None:
     assert stop.value.task == task
     assert host.citations == []
     assert host.mcp.call_tool.call_args_list == [_read_call(_TERN)]
+
+
+@pytest.mark.parametrize(
+    "reply", [None, False, {}, {"created": 1, "id": "p"}, {"created": True, "id": ""}]
+)
+def test_guide_stops_on_unconfirmed_page_creation(reply: Any) -> None:
+    (sync,) = _examples("### Example 2: Sync GitHub Issues to Notion")
+    issue = {
+        "title": "Example",
+        "body": "Body",
+        "url": _TERN,
+        "labels": ["priority: high"],
+    }
+
+    def delivery(tool: str, value: Any) -> dict:
+        peer = {"isError": False, "content": [], "structuredContent": value}
+        return _outer(_envelope(peer, tool_id=tool))
+
+    host = _host(
+        delivery("github::listIssues", {"issues": [issue] * 3}),
+        delivery("notion::createPage", {"created": True, "id": "p"}),
+        delivery("notion::createPage", reply),
+    )
+    with pytest.raises(host.Unavailable, match="Page creation unconfirmed"):
+        exec(sync, vars(host))
+    assert host.created == 1
+    assert host.mcp.call_tool.call_count == 3  # no retry or third creation
 
 
 def test_guide_declines_before_dispatch() -> None:

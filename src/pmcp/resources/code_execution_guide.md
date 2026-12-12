@@ -76,7 +76,7 @@ def invoke_peer(tool_id, arguments=None, options=None, *, task_required=False):
         raise Unavailable("Gateway result unavailable")
     if out.get("task") is not None:
         match out:
-            case {"task": {"task_id": str(key)}, "result": None} if key.strip():
+            case {"task": {"task_id": str(key)}, "result": None} if key:
                 raise TaskCreated(request, out["task"])
         raise Unavailable("Ambiguous task")
     peer = out.get("result")
@@ -134,14 +134,17 @@ print(f"Found {len(pending)} pending items")  # Only summary in context
 ```python
 # ✅ Batch process URLs
 urls = ["https://example.com", "https://github.com", "https://anthropic.com"]
-screenshots = []
+def capture(url, filename):
+    navigation = invoke("playwright::browser_navigate", {"url": url})
+    if not isinstance(navigation, dict) or navigation.get("url") != url:
+        raise Unavailable("Navigation unconfirmed")
+    shot = invoke("playwright::browser_take_screenshot", {"filename": filename})
+    if not isinstance(shot, dict) or shot.get("saved") is not True or shot.get("filename") != filename:
+        raise Unavailable("Screenshot unconfirmed")
+    return filename
 
-for i, url in enumerate(urls):
-    invoke("playwright::browser_navigate", {"url": url})
-    invoke("playwright::browser_take_screenshot", {"filename": f"shot_{i}.png"})
-    screenshots.append(f"shot_{i}.png")
-
-print(f"Captured {len(screenshots)} screenshots")
+screenshots = [capture(url, f"shot_{i}.png") for i, url in enumerate(urls)]
+print(f"Tool confirmed {len(screenshots)} screenshots")
 ```
 
 ### 3. Control Flow
@@ -155,8 +158,10 @@ try:
 
     if issue.get("state") == "closed":
         print("Issue already closed")
-    else:
+    elif issue.get("state") == "open":
         invoke("github::closeIssue", {"issueId": "123"})
+    else:
+        raise Unavailable("Unknown issue state")
 except ToolError:
     print("Issue tool reported an error")
 ```
@@ -177,7 +182,7 @@ for customer in customers:
         "phone": customer["phone"]   # Never printed
     })
 
-print(f"Updated {len(customers)} customer records")  # Only summary visible
+print(f"Received {len(customers)} update replies")
 ```
 
 To keep secrets out of what a tool returns, pass `"options": {"redact_secrets": true}` to `gateway.invoke`.
@@ -283,11 +288,13 @@ print(pending_orders[:5])  # Preview first 5
 ```python
 status = invoke("server::getStatus", {"id": "123"})
 
-if status["is_running"]:
+if status["is_running"] is True:
     print("Already running, skipping...")
-else:
+elif status["is_running"] is False:
     invoke("server::start", {"id": "123"})
-    print("Started successfully")
+    print("Start reply received. Verify readiness separately.")
+else:
+    raise Unavailable("Unknown server state")
 ```
 
 ### Pattern 4: Count supported answers
@@ -450,17 +457,16 @@ urls = [
     "https://claude.ai"
 ]
 
-screenshots = []
-for i, url in enumerate(urls):
-    print(f"Capturing {url}...")
-    invoke("playwright::browser_navigate", {"url": url})
-    invoke("playwright::browser_take_screenshot", {"filename": f"screenshot_{i}.png"})
-    screenshots.append({"url": url, "file": f"screenshot_{i}.png"})
-
-print(f"✓ Captured {len(screenshots)} screenshots")
+# Use the capture helper from Batch Operations.
+screenshots = [capture(url, f"screenshot_{i}.png") for i, url in enumerate(urls)]
+print(f"Tool confirmed {len(screenshots)} screenshots")
 ```
 
 ### Example 2: Sync GitHub Issues to Notion
+
+This illustrative contract confirms creation with a literal `created: true`
+and a nonempty page ID. Stop on an ambiguous reply. Reconcile the effect
+before considering another submission.
 
 ```python
 # Get open GitHub issues
@@ -479,7 +485,7 @@ high_priority = [
 created = 0
 for issue in high_priority:
     try:
-        invoke("notion::createPage", {
+        page = invoke("notion::createPage", {
             "title": issue["title"],
             "content": issue["body"],
             "properties": {
@@ -487,7 +493,11 @@ for issue in high_priority:
                 "Status": "Open"
             }
         })
-        created += 1
+        match page:
+            case {"created": True, "id": str(page_id)} if page_id:
+                created += 1
+            case _:
+                raise Unavailable("Page creation unconfirmed")
     except ToolError:
         print(f"Page creation reported an error for issue #{issue['number']}")
 
