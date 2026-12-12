@@ -876,7 +876,30 @@ class GatewayServer:
                 # gateway tool response is exact-value redacted of resolved
                 # secrets, keys and values recursively, before it is audited
                 # or serialized -- whatever path built it.
+                before_redaction = result
                 result = redact_registered_in(result)
+                # Recursive replacement can grow even an exact fit (#356).
+                # Only these two handlers return a policy-budgeted payload.
+                if (
+                    name in ("gateway.invoke", "gateway.tasks_result")
+                    and result is not before_redaction
+                    and isinstance(result, dict)
+                    and result.get("result") is not None
+                ):
+                    chars = (arguments.get("options") or {}).get("max_output_chars")
+                    max_bytes = chars * 4 if chars is not None else None
+                    if not self._policy_manager.output_fits(
+                        result["result"], max_bytes
+                    ):
+                        result.update(result="", summary=None)
+                        # The safety pass may have redacted this key too.
+                        result[redact_registered("truncated")] = True
+                    elif (
+                        result.get("summary")
+                        and result["result"] != before_redaction["result"]
+                    ):
+                        # The old excerpt may end midway through a new match.
+                        result["summary"] = None
 
                 terminal_status = "success"
                 if isinstance(result, dict) and result.get("ok") is False:

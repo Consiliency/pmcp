@@ -305,6 +305,11 @@ def _effective_redaction_patterns(policy: GatewayPolicy) -> list[str]:
     return list(policy.redaction.patterns) or list(DEFAULT_REDACTION_PATTERNS)
 
 
+def _output_text(output: Any) -> str:
+    """The payload measured by policy, before gateway framing."""
+    return output if isinstance(output, str) else json.dumps(output, indent=2)
+
+
 class PolicyManager:
     """Manages gateway policy including allow/deny lists, limits, and redaction."""
 
@@ -826,6 +831,15 @@ class PolicyManager:
         """Get max output tokens (rough estimate)."""
         return self._composed_limit("max_output_tokens")
 
+    def _output_budget(self, max_bytes: int | None) -> int:
+        ceiling = self.get_max_output_bytes()
+        return max(0, ceiling if max_bytes is None else min(ceiling, max_bytes))
+
+    def output_fits(self, output: Any, max_bytes: int | None = None) -> bool:
+        """Check the payload again after edits that can expand it."""
+        budget = self._output_budget(max_bytes)
+        return len(_output_text(output).encode("utf-8")) <= budget
+
     def truncate_output(
         self, output: str, max_bytes: int | None = None
     ) -> tuple[str, bool, int]:
@@ -834,25 +848,28 @@ class PolicyManager:
 
         Returns: (result, truncated, original_size)
         """
-        max_size = max_bytes or self.get_max_output_bytes()
-        original_size = len(output.encode("utf-8"))
+        max_size = self._output_budget(max_bytes)
+        if max_bytes is not None and max_bytes > max_size:
+            logger.debug(
+                "Output policy clamped %d bytes to %d bytes", max_bytes, max_size
+            )
+        encoded = output.encode("utf-8")
+        original_size = len(encoded)
 
         if original_size <= max_size:
             return (output, False, original_size)
 
-        # Truncate to max bytes, being careful with UTF-8
-        encoded = output.encode("utf-8")
-        truncated_bytes = encoded[: max_size - 100]  # Leave room for message
-
-        # Decode, ignoring incomplete characters at the end
-        truncated_str = truncated_bytes.decode("utf-8", errors="ignore")
-
-        # Add truncation indicator
-        truncated_str += (
+        marker = (
             f"\n\n[... OUTPUT TRUNCATED: {original_size} bytes -> {max_size} bytes ...]"
         )
-
-        return (truncated_str, True, original_size)
+        marker_size = len(marker.encode("utf-8"))
+        if marker_size > max_size:
+            return ("", True, original_size)
+        # Keep the historical reserve without letting a negative slice retain
+        # the tail of a large result under a tiny policy.
+        end = max(0, max_size - max(100, marker_size))
+        prefix = encoded[:end].decode("utf-8", errors="ignore")
+        return (prefix + marker, True, original_size)
 
     def redact_secrets(self, output: str) -> str:
         """Redact secrets from output.
@@ -1013,48 +1030,49 @@ class PolicyManager:
 
         Returns dict with: result, truncated, raw_size, summary
         """
-        # Convert to string
-        if isinstance(output, str):
-            output_str = output
-        else:
-            output_str = json.dumps(output, indent=2)
-
         # Exact-value redaction of every resolved secret and the service-account
         # token: UNCONDITIONAL (independent of ``redact``) and BEFORE the
         # truncation and the summary, so a value cut by the size cap is never
         # half-shown (Consiliency/pmcp#487 plan 3.7). Raw and JSON-escaped
         # forms are matched.
-        output_str = redact_registered(output_str)
-
-        raw_size = len(output_str.encode("utf-8"))
-
-        # Truncate first
-        truncated_str, truncated, _ = self.truncate_output(output_str, max_bytes)
+        output_str = redact_registered(_output_text(output))
+        truncated_str, truncated, raw_size = self.truncate_output(output_str, max_bytes)
 
         # Redact if requested
-        if not redact:
+        if not redact or (truncated and not truncated_str):
             final_str = truncated_str
         elif configured_patterns_only:
             final_str = self.redact_configured_patterns(truncated_str)
         else:
             final_str = self.redact_secrets(truncated_str)
 
-        # Generate summary if truncated
-        summary: str | None = None
-        if truncated:
-            lines = output_str.count("\n") + 1
-            summary_source = final_str if redact else output_str
-            first_line = summary_source.split("\n")[0][:100] if summary_source else ""
-            summary = f'Output was {raw_size} bytes ({lines} lines). First line: "{first_line}..."'
-
-        # Try to parse back to object if original was not string
+        # Withhold overflow rather than slicing through a replacement. A cut
+        # preview is always text, even if it happens to parse.
         result: Any = final_str
-        if not isinstance(output, str):
+        if final_str is not truncated_str and not self.output_fits(
+            final_str, max_bytes
+        ):
+            result = ""
+            truncated = True
+        elif not truncated and not isinstance(output, str):
             try:
                 result = load_json(final_str, source="redacted output")
             except json.JSONDecodeError:
-                # Keep as string if truncation broke JSON
+                # Keep as text if redaction broke JSON.
                 pass
+            else:
+                # Remeasure in the policy's indented JSON representation.
+                if not self.output_fits(result, max_bytes):
+                    result = ""
+                    truncated = True
+
+        summary: str | None = None
+        if truncated:
+            lines = output_str.count("\n") + 1
+            summary = f"Output was {raw_size} bytes ({lines} lines)."
+            first_line = result[:100].partition("\n")[0]
+            if first_line:
+                summary += f' First line: "{first_line}..."'
 
         return {
             "result": result,
