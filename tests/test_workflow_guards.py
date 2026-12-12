@@ -162,8 +162,8 @@ RELEASE_MUTANTS: dict[str, Any] = {
     "sha-moved": lambda d: _pypi_step(d).update(
         {"uses": _PYPA_PIN[:-1] + ("4" if _PYPA_PIN[-1] != "4" else "5")}
     ),
-    # A REAL older release with its real commit: 144 commits behind v1.14.2 and
-    # below the GHSA-vxmw-7h4f-hqxh floor (< 1.13.0). Nothing about its form is
+    # A REAL older release with its real commit (v1.9.0), well behind the
+    # current pin and below the GHSA-vxmw-7h4f-hqxh floor (< 1.13.0). Nothing about its form is
     # wrong; only the exact allowlist rejects it.
     "pypa-rolled-back": lambda d: _pypi_step(d).update(
         {"uses": "pypa/gh-action-pypi-publish@ec4db0b4ddc65acdf4bff5fa45ac92d78b56bdf0"}
