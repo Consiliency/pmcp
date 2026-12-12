@@ -302,7 +302,9 @@ def descriptions_cache() -> DescriptionsCache:
 class TestGetPrebuiltSummary:
     """Tests for get_prebuilt_summary function."""
 
-    def test_includes_workflow_hint(self, descriptions_cache: DescriptionsCache) -> None:
+    def test_includes_workflow_hint(
+        self, descriptions_cache: DescriptionsCache
+    ) -> None:
         tools = [
             make_tool("playwright", "navigate", "Navigate to URL"),
             make_tool("context7", "search_docs", "Search documentation"),
