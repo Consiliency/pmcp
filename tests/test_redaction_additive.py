@@ -60,6 +60,8 @@ def _policy() -> PolicyManager:
     global _POLICY
     if _POLICY is None:
         _POLICY = PolicyManager()
+        # The input sizes measure the redactor, including the last character.
+        _POLICY._policy.limits.max_output_bytes = G.BIG
     return _POLICY
 
 
@@ -893,13 +895,22 @@ def test_operator_pattern_padding_is_kept_whole() -> None:
 
 
 def _entry_points() -> dict[str, Callable[[str], object]]:
-    policy = PolicyManager()
+    policy = _policy()
     return {
         "E": lambda t: sanitize_auth_diagnostic(t, max_length=None),
         "P": policy.redact_secrets,
         "POs": lambda t: policy.process_output(t, redact=True, max_bytes=G.BIG),
         "POd": lambda t: policy.process_output({"t": t}, redact=True, max_bytes=G.BIG),
     }
+
+
+def test_linearity_inputs_reach_both_process_output_paths() -> None:
+    text = "x" * 262_144
+    surfaces = _entry_points()
+    for label, expected in (("POs", text), ("POd", {"t": text})):
+        out = surfaces[label](text)
+        assert isinstance(out, dict) and not out["truncated"]
+        assert out["result"] == expected
 
 
 def _work(run: Callable[[str], object], text: str) -> int:
@@ -1457,7 +1468,7 @@ def _tail_surfaces(text: str) -> dict[str, str]:
     """The four entry points. A JSON form goes to the structured path as the
     object it spells (a JSON document inside a JSON string is a class of its
     own, disclosed in the plan)."""
-    policy = PolicyManager()
+    policy = _policy()
     obj = json.loads(text) if text.startswith("{") else {"t": text}
     return {
         "E": _ours_e(text),

@@ -1268,8 +1268,8 @@ class InvokeOptions(GatewayArguments):
         ge=100,
         le=100000,
         description=(
-            "Output size budget for this call: output is truncated at 4x "
-            "this many UTF-8 bytes"
+            "Limit the result to 4 times this many UTF-8 bytes. "
+            "The policy's max_output_bytes ceiling still applies."
         ),
     )
     redact_secrets: bool = Field(

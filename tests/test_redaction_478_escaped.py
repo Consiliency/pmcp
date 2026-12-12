@@ -57,6 +57,8 @@ def _policy() -> PolicyManager:
     global _POLICY
     if _POLICY is None:
         _POLICY = PolicyManager()
+        # Exercise the entire generated input even above the default ceiling.
+        _POLICY._policy.limits.max_output_bytes = G.BIG
     return _POLICY
 
 
