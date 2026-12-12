@@ -118,52 +118,64 @@ Raw logs, JUnit, source fingerprints and exact commands are retained privately.
 
 ## Owner-only endpoint qualification checklist
 
-This checklist is preparation, not authorization for lane agents to contact or
-start the pilot. The owner runs it separately in an approved isolated window.
-Keep endpoint locations, host identity, credentials and raw receipts private.
+Qualification remains on hold pending review and a separate owner decision.
+Only the owner may run the [command recipe](modern-m3-owner-commands.md) in
+an approved isolated window. Keep endpoint locations, host identity and raw
+receipts private. Exclude credential values from evidence.
 
 1. Record the reviewed PMCP commit, installed package version, SDK version,
-   runtime, host build, flags, approval mode and eligibility. Record failures or
-   unknown fields explicitly; do not infer host acceptance from gateway tests.
+   runtime, host build, flags, approval mode and eligibility. Record the
+   ordinary policy, applicable audit requirements and approved tracing.
+   Stop on inherited overrides or incompatible obligations. Preserve the
+   scoped advisor profile unchanged. Do not infer host acceptance.
 2. Verify the exact Everything package and npm integrity against the
    [DESIGN pin](phase-plan-v14-DESIGN.md#pinned-external-pilot-inputs):
    `@modelcontextprotocol/server-everything@2.4.0`,
    `sha512-UmDlgGHtETDRXDlnOGZtBCLkfY8Gjq45RsyJ0i3qMbfculso+nK33n5bJahAzL68Gi80BZqdhzE/lCiUG3HCBA==`.
    Record verified bytes and the exact launch command privately. A mismatch
-   blocks the run; do not silently substitute another version.
-3. Confirm explicit literal loopback binds and distinct isolated peer/gateway
-   ports before startup. Record actual listening addresses, endpoint paths,
-   egress restrictions and process cleanup ownership. Never expose the test
-   endpoints publicly or use production credentials.
-4. On the pinned HTTP endpoint, observe direct `server/discover` with full
-   metadata, then one explicitly authorized read-only ordinary operation. Record
-   wire version, method, metadata, result class and effect/dispatch counts. A
-   refused direct discovery is unsupported and blocks qualification; no
-   initialize fallback, mutation for era detection or automatic replay.
-5. Opt the same endpoint into PMCP and repeat the same read-only operation via
-   the gateway. Compare direct and gateway results and effect counts. Record
-   both authentication denial (missing/invalid bearer, zero peer dispatch) and
-   policy denial, installed identity, redaction and HTTP hygiene observations.
-   A diagnostic discovery report alone cannot substitute for either operation.
-6. Run the matched legacy controls for all four plan revisions with controlled
+   blocks the run. Never substitute another version.
+3. Arrange supervised cleanup, restrict egress and start private counting
+   before first contact. Launch only the verified peer with downstream auth
+   where supported. Record its actual `127.0.0.1` listener, ephemeral port,
+   ownership and endpoint. Use separate synthetic credentials throughout.
+4. Verify direct `server/discover` at `2026-07-28` with full metadata, then
+   separately verify `tools/list`, schema and installed read-only behavior,
+   then authorize and verify one complete `echo`. Refused discovery means
+   unsupported. Stop on failure or unknowns without fallback or replay.
+5. Only after direct success and explicit owner opt-in, check the sole
+   effective definition for that same peer. Count gateway startup discovery
+   and listing separately. Verify an independently owned loopback listener
+   on a distinct ephemeral port, authorized gateway discovery and actual
+   modern admission via a live `gateway.describe`. Count request-local
+   catalog fetches separately. Authorize one matched `gateway.invoke`.
+   Decode its text and verify inner success and completeness. Compare both
+   peer-facing calls on installed identity, revision, capabilities, method,
+   name, arguments, complete result, one dispatch each and zero mutations.
+   Allow request-local IDs and the gateway's integer progress token.
+6. Record missing and invalid bearer 401s separately. With a valid bearer
+   and separate ordinary tool denial require `-31004/access_denied` before
+   fetch. Require zero incremental peer traffic for each denial. Independently
+   verify synthetic registered-value redaction in delivered output, diagnostics,
+   logs and applicable audit, plus credential isolation and HTTP hygiene.
+7. Run the matched legacy controls for all four plan revisions with controlled
    peers. Record the initialize/initialized exchange and actual ordinary call,
-   then mixed HTTP/stdio coexistence and modern-stdio zero-start refusal.
-   Explicitly check legacy tool provenance: two controlled servers advertising
-   the same tool name must retain distinct server-qualified tool IDs, dispatch
-   only to the selected server, and expose no foreign result or credential.
-7. Repeat the required observations on each prepared SDK leg, serially. Verify
-   no leaked session, cookie, redirect target contact or owned process remains.
-   Attach private receipts to the final M3 review. Publish metadata-only status;
-   leave qualification open on any missing, refused or unknown observation.
+   then same-gateway modern HTTP, legacy HTTP and legacy stdio coexistence.
+   The modern-stdio zero-start refusal applies to `doctor --probe` only.
+   Verify legacy tool provenance with two controlled servers advertising
+   the same tool name. Require distinct server-qualified tool IDs, dispatch
+   only to the selected server, and no foreign result or credential.
+8. Confirm cleanup on every exit, including failures, before proceeding.
+   Verify no leaked session, cookie, redirect target contact, owned listener
+   or process remains. Complete SDK 2.2.0 then 2.3.0 serially in fresh
+   environments. Attach private receipts to the final M3 review. Publish
+   metadata-only status and leave qualification open on a refused positive
+   control or any missing, inconsistent or unknown observation.
 
-The [owner command recipe](modern-m3-owner-commands.md) supplies the integrity
-check, fail-closed launch placeholders, exact gateway opt-in and matched `echo`
-requests. It is for the owner’s approved environment only, never a lane-agent
-run on shared development compute. Unverified package flags are intentionally
-left for the owner to fill from the verified package’s README/help; a wildcard
-bind is not an acceptable substitute.
-
-Private receipt skeleton (fill both SDK legs with observations, never inferred successes):
+Keep the v1 skeleton. In each leg's `private_evidence`, link a row per stage
+and control above, including the effective policy and definition, actual
+commands and binds, before/after traffic and effect counts, outcomes, failures
+or unknowns, and independent teardown evidence. Summaries cannot replace
+the individual observations. Fill both legs with observations only.
 
 ```json
 {
