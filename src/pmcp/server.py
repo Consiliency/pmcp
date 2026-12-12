@@ -1585,6 +1585,10 @@ class GatewayServer:
                     processed = self._policy_manager.process_output(
                         c["text"], redact=True, configured_patterns_only=True
                     )
+                    if processed["truncated"] and not processed["result"]:
+                        # Even the marker could not fit. An empty resource
+                        # would be indistinguishable from a valid empty file.
+                        raise ValueError("Resource text exceeds output limit")
                     converted.append(
                         TextResourceContents(
                             uri=item_uri,

@@ -365,7 +365,8 @@ def test_pattern_growth_on_cut_preview_and_resource(configure):
         out = policy.process_output(
             "XY " * 100, redact=True, configured_patterns_only=configured_only
         )
-        assert out["truncated"] is True and out["result"] == ""
+        assert out["truncated"] is True and "OUTPUT TRUNCATED" in out["result"]
+        assert "XY" not in out["result"] and _size(out["result"]) <= 200
         assert "First line" not in out["summary"]
 
 

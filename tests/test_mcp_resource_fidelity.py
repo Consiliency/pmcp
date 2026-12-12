@@ -1695,6 +1695,42 @@ async def test_clean_blob_byte_identical_and_metadata_preserved(
     assert whole_scan_trap
 
 
+@pytest.mark.parametrize("copies", [60, 100], ids=["fits-before-redaction", "cut"])
+async def test_text_growth_reports_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copies: int
+) -> None:
+    uri = "file:///notes.txt"
+    gw = Gateway(
+        tmp_path,
+        monkeypatch,
+        {"A": [_entry(uri)]},
+        policy={"limits": {"max_output_bytes": 200}, "redaction": {"patterns": ["XY"]}},
+    )
+    gw.replies[("A", uri)] = {"contents": [{"uri": uri, "text": "XY " * copies}]}
+    (item,) = await gw.read(uri)
+    assert "OUTPUT TRUNCATED" in item.text
+    assert "XY" not in item.text
+    assert len(item.text.encode()) <= 200
+
+
+async def test_text_refuses_an_invisible_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri = "file:///notes.txt"
+    gw = Gateway(
+        tmp_path,
+        monkeypatch,
+        {"A": [_entry(uri)]},
+        policy={"limits": {"max_output_bytes": 1}},
+    )
+    gw.replies[("A", uri)] = {"contents": [{"uri": uri, "text": ""}]}
+    (empty,) = await gw.read(uri)
+    assert empty.text == ""
+    gw.replies[("A", uri)] = {"contents": [{"uri": uri, "text": "ab"}]}
+    with pytest.raises(ValueError, match="Resource text exceeds output limit"):
+        await gw.read(uri)
+
+
 async def test_text_policy_redaction_and_truncation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

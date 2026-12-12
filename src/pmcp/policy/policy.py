@@ -310,6 +310,11 @@ def _output_text(output: Any) -> str:
     return output if isinstance(output, str) else json.dumps(output, indent=2)
 
 
+def _truncation_marker(size: int, limit: int) -> str:
+    marker = f"\n\n[... OUTPUT TRUNCATED: {size} bytes -> {limit} bytes ...]"
+    return marker if len(marker.encode("utf-8")) <= limit else ""
+
+
 class PolicyManager:
     """Manages gateway policy including allow/deny lists, limits, and redaction."""
 
@@ -859,15 +864,12 @@ class PolicyManager:
         if original_size <= max_size:
             return (output, False, original_size)
 
-        marker = (
-            f"\n\n[... OUTPUT TRUNCATED: {original_size} bytes -> {max_size} bytes ...]"
-        )
-        marker_size = len(marker.encode("utf-8"))
-        if marker_size > max_size:
+        marker = _truncation_marker(original_size, max_size)
+        if not marker:
             return ("", True, original_size)
         # Keep the historical reserve without letting a negative slice retain
         # the tail of a large result under a tiny policy.
-        end = max(0, max_size - max(100, marker_size))
+        end = max(0, max_size - max(100, len(marker.encode("utf-8"))))
         prefix = encoded[:end].decode("utf-8", errors="ignore")
         return (prefix + marker, True, original_size)
 
@@ -1049,12 +1051,15 @@ class PolicyManager:
         # Withhold overflow rather than slicing through a replacement. A cut
         # preview is always text, even if it happens to parse.
         result: Any = final_str
-        if final_str is not truncated_str and not self.output_fits(
-            final_str, max_bytes
-        ):
-            result = ""
-            truncated = True
-        elif not truncated and not isinstance(output, str):
+        if final_str is not truncated_str:
+            edited_size = len(final_str.encode("utf-8"))
+            limit = self._output_budget(max_bytes)
+            if edited_size > limit:
+                # Resource text has no separate truncated flag. Keep a visible
+                # marker without retaining any part of a replacement.
+                result = _truncation_marker(edited_size, limit)
+                truncated = True
+        if not truncated and not isinstance(output, str):
             try:
                 result = load_json(final_str, source="redacted output")
             except json.JSONDecodeError:

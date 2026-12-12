@@ -1305,7 +1305,9 @@ below, so only a blob is guaranteed to arrive byte-identical.
 
 **Text.** Registered secret values are redacted, and the text is capped at
 the policy's `limits.max_output_bytes` with the same truncation marker as tool
-output. The patterns listed under the policy's `redaction.patterns` (in the
+output. If redaction expands the text past the limit, only the marker is
+returned. If the marker itself cannot fit, the resource read fails.
+The patterns listed under the policy's `redaction.patterns` (in the
 user policy or an approved project policy) are applied to it, each match
 replaced as it is in tool output. The built-in rules of tool-output redaction
 are not applied to resource text: neither the default patterns that stand in
