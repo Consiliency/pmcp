@@ -350,6 +350,14 @@ M3_GATEWAY="http://127.0.0.1:$M3_GATEWAY_PORT/mcp"
 Confirm distinct owned loopback listeners. Check authorized gateway
 discovery for the pinned revision and tools capability. This response
 describes the gateway. It cannot establish downstream admission.
+Compare the peer trace with these **incremental counts** for each request.
+Exclude the startup traffic recorded in step 3.
+
+| Gateway request | Peer discoveries | Complete peer listings | Peer echo calls |
+|---|---:|---:|---:|
+| `server/discover` | 0 | 0 | 0 |
+| `gateway.describe` | 1 | 1 | 0 |
+| `gateway.invoke` | 1 | 1 | 1 |
 
 ```bash
 m3_gate gateway-bind-and-discovery-approved
@@ -422,7 +430,8 @@ leg with the same isolation, integrity, trace, bind and cleanup requirements.
   `everything`, allowed server, route and `gateway.invoke`. Add
   `"denylist":["everything::echo"]` to the `tools` section. Verify effective
   opt-in and successful startup catalog traffic separately. With a valid
-  gateway bearer send one fresh invoke for the denied tool. Require JSON-RPC
+  gateway bearer send one fresh invoke for the denied tool. Require HTTP 200
+  with JSON-RPC error
   `-31004`, `Adapter request refused`, `data={"reason":"access_denied"}`,
   no result and zero peer traffic for that request. This checks
   [denial before catalog fetch](../src/pmcp/tools/handlers.py).
