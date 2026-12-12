@@ -50,7 +50,7 @@ def get_prebuilt_summary(
         return None
 
     # Build summary from cached capability_summary fields
-    lines = ["MCP Gateway capabilities:"]
+    lines = ["MCP Gateway: cached summaries for servers indexed at startup."]
     for name in sorted(server_names):
         desc = cache.servers[name]
         # Add each line from capability_summary
@@ -64,7 +64,13 @@ def get_prebuilt_summary(
             for line in custom_instructions.strip().splitlines():
                 lines.append(line.rstrip())
         else:
-            lines.append("Workflow: catalog_search → describe → invoke.")
+            lines.append(
+                "Workflow: Use gateway.invoke directly if you know the permitted "
+                "tool ID and its current arguments. Find unfamiliar tools with "
+                "gateway.catalog_search. For an argument summary, use "
+                "gateway.describe, which may connect the server. Check the "
+                "downstream contract for missing constraints."
+            )
             lines.append("")
             lines.append("When to use this gateway:")
             lines.append("• Web scraping, search, or data extraction")
@@ -72,17 +78,20 @@ def get_prebuilt_summary(
             lines.append("• External APIs (GitHub, Slack, Linear, Notion, etc.)")
             lines.append("• Database queries (Postgres, SQLite, Qdrant)")
             lines.append("• Library documentation lookup")
-            lines.append("• Any capability you don't have a local tool for")
+            lines.append("• Other operations supported by your integrations")
             lines.append("")
             lines.append(
-                'Use gateway.request_capability("<what you need>") first; PMCP may return direct CLI guidance for a local tool or an MCP server candidate to provision.'
+                "For direct CLI guidance or server suggestions, describe your "
+                "task to gateway.request_capability. Check permissions and "
+                "existing connections before considering setup."
             )
             if provisionable_categories:
-                lines.append(provisionable_categories)
+                lines.append(f"Manifest examples — {provisionable_categories}")
 
     lines.append("")
     lines.append(
-        "Use gateway.catalog_search to explore MCP tools and matching CLI hints."
+        "gateway.catalog_search lists online tools and may return matching CLI "
+        "hints. Set include_offline=true to include cached cards when available."
     )
     return "\n".join(lines)
 

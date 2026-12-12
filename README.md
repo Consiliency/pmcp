@@ -5,30 +5,32 @@
 [![PyPI version](https://badge.fury.io/py/pmcp.svg)](https://pypi.org/project/pmcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**A gateway that lets your AI coding assistant use dozens of external tools without loading them all up front.**
+**One MCP gateway for assistants that share tools, server configuration and operator policy.**
 
-PMCP sits between your assistant (Claude Code, Codex, and others) and the services it can plug into — GitHub, Jira, databases, 90+ more. Instead of loading every tool's full schema before you've asked a question, it offers a short menu first and fetches the detailed schema only when a tool is actually used.
+PMCP connects clients such as Claude Code and Codex to downstream services.
+Clients can search compact tool cards, ask for an argument summary and invoke
+an operation by ID. Downstream servers can start on demand.
 
 ## Why it exists
 
-Assistants reach external services through **MCP** (Model Context Protocol) — a common interface for an AI to talk to other software. When an assistant connects to a dozen MCP servers directly, it loads *all* of their tool definitions into context at once.
-
-Context is limited and metered: every tool definition costs tokens and crowds out room for the actual work. Loading 50+ tools you may never call is slow and expensive, and adding a new service usually means restarting the assistant. Anthropic has [highlighted context bloat](https://www.anthropic.com/news) as a key challenge with MCP tooling.
-
-PMCP is the single connection point that keeps this compact and on-demand.
+The Model Context Protocol (MCP) gives assistants a common way to call tools.
+How much of a tool catalog reaches the model depends on the host. A host that
+already defers tool definitions can use that feature with PMCP.
 
 ## Who it's for
 
-Developers and teams running AI coding assistants with many connected tools — especially anyone hitting "too many tools" or context-full limits.
+Use PMCP when several clients need a shared set of integrations, startup rules
+or output limits. For a single client with a few integrations, a direct MCP
+connection may be simpler.
 
 ## What you get
 
-- **Lower token cost** — the assistant sees a compact capability card, not 50+ full schemas, before doing real work.
-- **Load tools only when needed** — downstream servers stay dormant until first use ("lazy by default"), and eager-start only when listed in `autoStart`.
-- **Add tools without restarting** — provision a new server on demand from a manifest of 90+.
-- **One stable connection** — your assistant sees ~26 steady meta-tools instead of a shifting set of many.
-- **Guardrails built in** — output size caps and optional secret redaction.
-- **Works out of the box** — core capability matching needs no API key.
+- **Discovery on demand** through a searchable catalog and argument summaries.
+- **Shared server management** with lazy startup by default and `autoStart` for servers you want ready immediately.
+- **Explicit provisioning** for approved servers from the manifest.
+- **A stable client interface** as downstream tools change.
+- **Operator controls** for tool access, output limits and redaction.
+- **Local capability matching** without an API key.
 
 ## Quick Start
 
@@ -570,8 +572,8 @@ Returns: Screenshot of google.com
                              ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                          PMCP                               │
-│  • 26 meta-tools (catalog, invoke, tasks, config, etc.)     │
-│  • Progressive disclosure (compact cards → full schemas)    │
+│  • 26 meta-tools by default (catalog, invoke, tasks, etc.)  │
+│  • Compact cards and on-demand argument summaries           │
 │  • Policy enforcement (allow/deny lists)                    │
 └────────────────────────────┬────────────────────────────────┘
                              │
@@ -579,8 +581,8 @@ Returns: Screenshot of google.com
         ▼                    ▼                    ▼
 ┌───────────────┐  ┌─────────────────┐  ┌─────────────────┐
 │  Explicit     │  │    Manifest     │  │  Custom Servers │
-│  autoStart    │  │   (90+ servers  │  │  (your own MCP  │
-│  servers      │  │   on-demand)    │  │  servers)       │
+│  autoStart    │  │   servers on    │  │  (your own MCP  │
+│  servers      │  │     demand      │  │  servers)       │
 └───────────────┘  └─────────────────┘  └─────────────────┘
 ```
 
@@ -589,14 +591,14 @@ The gateway discovers and manages all other servers.
 
 ### Why Single-Gateway?
 
-1. **No context bloat** - Claude sees 26 tools, not 50+
+1. **Compact discovery** - Search downstream tools through one catalog
 2. **No restarts** - Provision new servers without restarting Claude Code
-3. **Consistent interface** - All tools accessed via `gateway.invoke`
+3. **Consistent interface** - Call downstream tools through `gateway.invoke`
 4. **Policy control** - Centralized allow/deny rules
 
 ## Gateway Tools
 
-The gateway exposes **26 meta-tools** organized into four categories:
+The default interface defines **26 meta-tools**. Operator policy can narrow the set available to a client.
 
 Tool annotations are preserved as untrusted hints only; policy and safety notes
 continue to use PMCP's own risk model. When a tool schema omits `$schema`, PMCP
@@ -608,8 +610,8 @@ compliance matrix and next-revision tracking checklist.
 
 | Tool | Purpose |
 |------|---------|
-| `gateway.catalog_search` | Search available tools, returns compact capability cards with small metadata such as title, icons, execution hints, and schema dialect, plus additive compact CLI hints, registry candidates, and (with `include_offline=true`) manifest provision candidates (`manifest_candidates`) carrying `provisionable`/`provision_tool`/`requires_api_key`/`api_key_available`/`env_var` so an agent can provision the exact server |
-| `gateway.describe` | Get detailed schema and richer metadata for a specific tool, including output schema, annotations, execution/task support, icons, and schema dialect |
+| `gateway.catalog_search` | Search online tools for compact cards with availability, execution hints and schema dialect. A query may also return CLI hints and registry candidates. Set `include_offline=true` to include cached offline cards and, with a query, possible `manifest_candidates` |
+| `gateway.describe` | Get an argument summary and available metadata such as output schema, annotations, task support, icons and schema dialect |
 | `gateway.invoke` | Call a downstream tool with required argument key checking, including task-augmented execution for task-capable tools |
 | `gateway.refresh` | Reload backend configs and reconnect; refuses while requests or active MCP tasks are pending unless `force=true` |
 | `gateway.health` | Get gateway and server health status |
@@ -797,7 +799,11 @@ and hands back a *search* URL, because the issue may already exist.
 
 ## Progressive Disclosure Workflow
 
-PMCP follows a progressive disclosure pattern - start with natural language, get recommendations, drill down as needed.
+If you know the permitted tool ID and its current arguments, you can go
+straight to `gateway.invoke`. Check any task collection and audit requirements
+before calling. Otherwise, use `gateway.catalog_search` to find an operation
+or `gateway.request_capability` for CLI or server suggestions. The steps below
+illustrate one possible route.
 
 ### Step 1: Request a Capability
 
@@ -807,8 +813,8 @@ You: "I need to look up library documentation"
 gateway.request_capability({ query: "library documentation" })
 ```
 
-For local work where an installed native CLI is the right surface, PMCP returns
-compact CLI guidance and does not execute the command:
+PMCP can check for local CLIs and suggest servers without starting those
+servers. For example, it can suggest a Git command without executing it.
 
 ```
 gateway.request_capability({ query: "git commits", available_clis: ["git"] })
@@ -831,25 +837,13 @@ Returns:
 }
 ```
 
-After `status: "use_cli"`, use Bash/direct CLI. PMCP stops at guidance here:
-it does not execute the command and does not fetch full native help output for
-the normal compact path. If PMCP returns server candidates instead, continue
-with MCP provisioning, `gateway.describe`, and `gateway.invoke`.
+A `use_cli` response is a suggestion. Check that the command is available
+and permitted before running it. For a server candidate, check whether you can use
+an existing connection. Provisioning is a separate decision.
 
-Returns:
-```json
-{
-  "status": "candidates",
-  "candidates": [{
-    "name": "context7",
-    "candidate_type": "server",
-    "relevance_score": 0.95,
-    "is_running": true,
-    "reasoning": "Context7 provides up-to-date documentation for any package"
-  }],
-  "recommendation": "Use context7 - already running"
-}
-```
+For example, a `candidates` response may list `context7` for library
+documentation. Even when `is_running` is true, confirm that the server
+offers the operation you need.
 
 ### Step 2: Search Available Tools
 
@@ -911,12 +905,9 @@ Returns:
 }
 ```
 
-Use `cli_hints` as recommendations for Bash/direct CLI commands. They are not
-MCP tools, do not appear in `results`, and cannot be passed to
-`gateway.describe` or `gateway.invoke`. Start with either
-`gateway.request_capability` or `gateway.catalog_search`; when PMCP returns
-`use_cli` or matching `cli_hints`, that is enough context to switch to
-Bash/direct CLI. Otherwise stay on the MCP path.
+Treat `cli_hints` as suggestions for a local command. They cannot be passed to
+`gateway.describe` or `gateway.invoke`. Verify the operation and permissions
+before choosing a CLI or MCP tool.
 
 Registry-backed matches can appear as `registry_candidates` in
 `gateway.catalog_search` or as `status="candidates"` from
@@ -929,13 +920,23 @@ the latest published version. PMCP does not install, connect, or pass
 credentials for a registry result until you explicitly register and provision
 the selected server.
 
-### Step 3: Get Tool Details
+### Step 3: Check the Argument Summary if Needed
 
 ```
 gateway.describe({ tool_id: "context7::query-docs" })
 ```
 
+Calling `gateway.describe` may connect the server. It summarizes argument
+names, types and required flags. Nested constraints and allowed values can
+be missing. For example, an array of strings can require a specific format
+even if the card shows only the item type. Replace template placeholders
+with actual values. If a required choice is unclear, check the current
+downstream contract before calling.
+
 ### Step 4: Invoke the Tool
+
+The shipped `context7` and `playwright` entries leave the package version
+unpinned. Confirm the tool ID and arguments against the version you use.
 
 ```
 gateway.invoke({
@@ -944,16 +945,12 @@ gateway.invoke({
 })
 ```
 
-Downstream tool names and arguments come from the downstream server, not from
-PMCP; the shipped `context7` and `playwright` entries run the latest published
-package, so use `gateway.describe` for the current schema.
-
 ### Offline Tool Discovery
 
-When using `gateway.catalog_search`, you can discover tools from servers that haven't started yet:
+`gateway.catalog_search` returns online tool cards by default. Set
+`include_offline` to include cached cards for offline servers when available.
 
 ```
-// Search all tools including offline/lazy servers
 gateway.catalog_search({
   "query": "browser",
   "include_offline": true
@@ -969,7 +966,12 @@ by default, so point it at the directory the gateway reads (see
 pmcp refresh --cache-dir .mcp-gateway
 ```
 
-**Note**: Cached tools show metadata only. Full schemas are available after the server starts (use `gateway.describe` to trigger lazy start).
+A cached `gateway.describe` summary lacks the argument schema. An empty
+argument list alone cannot tell you whether the tool accepts `{}`.
+
+A query with `include_offline=true` may also return `manifest_candidates`
+separately from tool cards. Check `provisionable`, `provision_tool`,
+`requires_api_key`, `api_key_available` and `env_var` when evaluating setup.
 
 The MCP Registry cache is stored separately, at
 `$XDG_CACHE_HOME/pmcp/registry-cache.json` (`~/.cache/pmcp/registry-cache.json`
@@ -1002,7 +1004,7 @@ production discovery**; with the flag off, behavior is unchanged.
 
 ## Dynamic Server Provisioning
 
-PMCP can install and start MCP servers on-demand from a curated manifest of 90+ servers.
+PMCP can install and start MCP servers on-demand from a curated manifest.
 
 ### Example: Adding GitHub Support
 
@@ -1036,11 +1038,18 @@ the underlying entry still has `requires_api_key: true`. See
 
 ### Provisioning
 
-```bash
-# 1. Set API key (if required)
-export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
+If the operation needs a new server and you have approval to install and
+start it, use `gateway.provision` as a separate step.
 
-# 2. Provision via gateway
+Set the key if required in the shell that starts PMCP.
+
+```bash
+export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
+```
+
+Then call the gateway tool from your MCP client.
+
+```
 gateway.provision({ server_name: "github" })
 ```
 
@@ -1433,7 +1442,7 @@ Host support for MCP skills varies and is not qualified by this release.
 
 ## Available Servers
 
-The manifest includes 90+ servers that can be provisioned on-demand:
+These examples illustrate the servers available through the manifest.
 
 ### No API Key Required
 
@@ -1469,27 +1478,21 @@ The manifest includes 90+ servers that can be provisioned on-demand:
 | `airtable` | Spreadsheet database | `AIRTABLE_API_KEY` |
 | `hubspot` | CRM and marketing | `HUBSPOT_ACCESS_TOKEN` |
 | `twilio` | SMS and voice | `TWILIO_ACCOUNT_SID` |
-| `...and 70+ more` | Use `gateway.catalog_search` to explore | — |
 
 See `.env.example` for all supported environment variables.
 
 ## Code Execution Guidance
 
-PMCP includes built-in guidance to encourage models to use code execution patterns, reducing context bloat and improving workflow efficiency.
+If your host can call MCP tools from code, you can filter a large result
+locally and send just the relevant records to the model. The host supplies
+the runtime and determines which intermediate results enter model context.
 
 ### Guidance Layers
 
-**L0 (MCP Instructions)**: Brief philosophy in server instructions (~60-90 tokens)
-- "Write code to orchestrate tools - use loops, filters, conditionals"
-
-**L1 (Code Hints)**: Ultra-terse hints in search results (~8-12 tokens/card)
-- Single-word hints: "loop", "filter", "try", "poll" (cut to `max_hint_length`, default 8 characters)
-
-**L2 (Code Snippets)**: Minimal examples in describe output (~40-80 tokens, opt-in)
-- 3-4 line code examples showing practical usage
-
-**L3 (Methodology Resource)**: Full guide (lazy-loaded, 0 tokens)
-- Accessible via `pmcp://guidance/code-execution` resource
+- **L0** carries workflow guidance in MCP server instructions.
+- **L1** adds short code hints to matching search results.
+- **L2** adds examples to selected tool descriptions.
+- **L3** provides the guide on demand at `pmcp://guidance/code-execution`.
 
 ### Guidance Configuration
 
@@ -1510,10 +1513,9 @@ guidance:
   # custom_instructions: "..."     # optional: replaces the default L0 workflow text
 ```
 
-**Levels**:
-- `minimal` (default): L0 + L1 (~230 tokens overhead)
-- `standard`: L0 + L1 + L2 (~290 tokens overhead)
-- `off`: No guidance
+The default `minimal` preset enables L0, L1 and L3. The `standard` preset adds L2.
+The `off` preset clears all four layer flags. Basic discovery instructions
+can still appear at startup, including when the index is empty.
 
 `level` is a preset that sets all four `layers` flags, and it is applied after
 the file is read, so it overrides whatever `layers:` says: `level: minimal`
@@ -1529,15 +1531,18 @@ pmcp guidance --telemetry on|off           # Feedback telemetry
 pmcp guidance --feedback-submission on|off # Let PMCP post feedback (default: off)
 ```
 
-`pmcp guidance` prints both switches, and each `--` form above persists the
-decision to `~/.claude/gateway-guidance.yaml` before printing the new state. See
+`pmcp guidance` prints both switches. The `--telemetry` and
+`--feedback-submission` options save your settings in
+`~/.claude/gateway-guidance.yaml` before printing the new state. See
 [Feedback Telemetry](#feedback-telemetry) for what submission requires.
 
 ### Token Budget
 
-- **Minimal mode**: ~230 tokens typical workflow (L0 + a 15-card search)
-- **Standard mode**: ~290 tokens (L0 + search + 1 describe)
-- **80% reduction** vs loading all tool schemas upfront!
+`pmcp guidance --show-budget` prints estimates. To measure the effect for
+your workload, compare PMCP and direct MCP connections on the same tasks
+with the same host, model, tools and permissions. Record which definitions
+the host defers, how much intermediate output the model sees, and the cost
+per correct answer including failed attempts.
 
 ## Configuration
 
@@ -3018,7 +3023,7 @@ pmcp/
 │   │   └── http.py           # Streamable HTTP transport
 │   ├── auth.py               # HTTP auth modes (shared-secret, resource-server)
 │   └── manifest/
-│       ├── manifest.yaml     # Server manifest (90+ servers)
+│       ├── manifest.yaml     # Server manifest
 │       ├── loader.py         # Manifest loading and overlays
 │       ├── installer.py      # Server provisioning
 │       └── environment.py    # Platform/CLI detection

@@ -45,32 +45,22 @@ CAPABILITY_KEYWORDS = {
 
 
 def _no_downstream_tools_summary(provisionable_categories: str | None = None) -> str:
-    """Instructions when no downstream server has been indexed yet.
-
-    This is the first thing every client is told on connect, and with
-    `autoStart` empty -- the default, since downstream servers are lazy --
-    it is what a fresh gateway always sends. It previously read "No tools
-    currently available", which is wrong in the way that matters: the
-    gateway's own meta-tools are available, and they are how a client
-    reaches everything else. `gateway.refresh` was also the wrong next
-    step; it re-reads configuration rather than surfacing what is already
-    reachable on demand.
-    """
+    """Describe an empty startup index without inferring connection status."""
     lines = [
-        "MCP Gateway: no downstream server is connected yet.",
+        "MCP Gateway: the startup index contained no downstream tools.",
         "",
-        "This is normal. Downstream servers are lazy by default and start on "
-        "first use; the gateway's own tools are available right now and are "
-        "how you reach them:",
-        "  - gateway.catalog_search - find a capability across all known servers",
-        "  - gateway.describe - full schema for one tool before calling it",
-        "  - gateway.invoke - call a downstream tool (connects its server if needed)",
-        "  - gateway.request_capability - describe a need in plain language; "
-        "recommends a local CLI or a server to provision (it starts nothing; "
-        "gateway.provision does)",
+        "Servers can start on demand. Use the controls your policy permits.",
+        "  - gateway.catalog_search finds online tools. Set include_offline=true "
+        "to include cached cards when available.",
+        "  - gateway.describe gives an argument summary and may connect the server. "
+        "Cached summaries lack argument schemas.",
+        "  - Use gateway.invoke directly if you know the permitted tool ID "
+        "and its current arguments.",
+        "  - gateway.request_capability can suggest a local CLI or server "
+        "without starting the server.",
     ]
     if provisionable_categories:
-        lines += ["", f"Provisionable categories: {provisionable_categories}"]
+        lines += ["", f"Manifest examples — {provisionable_categories}"]
     return "\n".join(lines)
 
 
@@ -117,11 +107,11 @@ def template_summary(
 
     <workflow guidance or custom instructions>
 
-    Available capabilities:
+    Capabilities indexed at startup:
     • server_name (N tools): capability1, capability2, capability3
     • other_server (M tools): capability1, capability2
 
-    Use gateway.catalog_search to explore MCP tools and matching CLI hints.
+    Search online tools with gateway.catalog_search.
 
     Args:
         tools: List of tool info from connected servers
@@ -143,7 +133,13 @@ def template_summary(
             for line in custom_instructions.strip().splitlines():
                 lines.append(line.rstrip())
         else:
-            lines.append("Workflow: catalog_search → describe → invoke.")
+            lines.append(
+                "Workflow: Use gateway.invoke directly if you know the permitted "
+                "tool ID and its current arguments. Find unfamiliar tools with "
+                "gateway.catalog_search. For an argument summary, use "
+                "gateway.describe, which may connect the server. Check the "
+                "downstream contract for missing constraints."
+            )
             lines.append("")
             lines.append("When to use this gateway:")
             lines.append("• Web scraping, search, or data extraction")
@@ -151,16 +147,18 @@ def template_summary(
             lines.append("• External APIs (GitHub, Slack, Linear, Notion, etc.)")
             lines.append("• Database queries (Postgres, SQLite, Qdrant)")
             lines.append("• Library documentation lookup")
-            lines.append("• Any capability you don't have a local tool for")
+            lines.append("• Other operations supported by your integrations")
             lines.append("")
             lines.append(
-                'Use gateway.request_capability("<what you need>") first; PMCP may return direct CLI guidance for a local tool or an MCP server candidate to provision.'
+                "For direct CLI guidance or server suggestions, describe your "
+                "task to gateway.request_capability. Check permissions and "
+                "existing connections before considering setup."
             )
             if provisionable_categories:
-                lines.append(provisionable_categories)
+                lines.append(f"Manifest examples — {provisionable_categories}")
 
     lines.append("")
-    lines.append("Available capabilities:")
+    lines.append("Capabilities indexed at startup:")
 
     for server_name, server_tools in sorted(by_server.items()):
         capabilities = extract_capabilities(server_tools)
@@ -169,7 +167,8 @@ def template_summary(
 
     lines.append("")
     lines.append(
-        "Use gateway.catalog_search to explore MCP tools and matching CLI hints."
+        "gateway.catalog_search lists online tools and may return matching CLI "
+        "hints. Set include_offline=true to include cached cards when available."
     )
 
     return "\n".join(lines)

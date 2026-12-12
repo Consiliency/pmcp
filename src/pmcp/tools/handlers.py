@@ -684,14 +684,20 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.catalog_search",
         input_model=CatalogSearchInput,
         description=(
-            "Search for available tools across all connected MCP servers. Returns compact capability cards without full schemas. Use filters to narrow results by server, tags, or risk level. Set include_offline=true to also include cached tools of offline servers and, with a query, provisionable manifest servers not yet started. This is the primary tool discovery entry point."
+            "Search online tools for compact capability cards. Filter by server, "
+            "tags or risk level. Set include_offline=true to include cached cards "
+            "for offline servers. With that setting, a query may also return "
+            "manifest server candidates separately from tool cards."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.describe",
         input_model=DescribeInput,
         description=(
-            "Get detailed information about a specific tool, including its arguments and constraints. Use this before invoking a tool to understand its requirements."
+            "Get an argument summary with names, types, required flags and "
+            "available tool metadata. This may connect the server. Cached "
+            "summaries lack argument schemas. Nested constraints and allowed "
+            "values can be missing. Replace template placeholders with actual values."
         ),
     ),
     _GatewayToolSpec(
@@ -763,7 +769,10 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.request_capability",
         input_model=CapabilityRequestInput,
         description=(
-            "Recommend the right tool for a task — describe what you need in natural language. Examples: 'scrape a website', 'search Slack messages', 'query Postgres', 'browse the web'. Matches against installed CLIs and 90+ provisionable MCP servers and returns ranked candidates; it does NOT start anything — call gateway.provision to actually install/start the recommended server. Prefer this over gateway.provision when you don't already know the exact server name."
+            "Describe a task in plain language, such as 'search Slack messages'. "
+            "PMCP can check for local CLIs and suggest servers without starting "
+            "those servers. Verify the operation, permissions and existing "
+            "connections before considering setup."
         ),
     ),
     _GatewayToolSpec(
