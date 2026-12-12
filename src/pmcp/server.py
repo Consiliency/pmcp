@@ -1832,7 +1832,7 @@ class GatewayServer:
         )
 
         # Generate capability summary for MCP instructions
-        # Try pre-built cache first, then LLM, then template
+        # Use cached descriptions when available, otherwise the startup index.
         logger.info("Generating capability summary...")
         if self._policy_manager.scoped_advisor_active:
             self._capability_summary = (

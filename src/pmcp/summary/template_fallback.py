@@ -1,6 +1,6 @@
 """Template-based capability summary generation.
 
-Used as fallback when LLM summarization is unavailable.
+Used when a complete set of cached server descriptions is unavailable.
 """
 
 from __future__ import annotations

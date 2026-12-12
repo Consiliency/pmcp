@@ -476,10 +476,12 @@ async def test_startup_hints_follow_listed_controls(
         assert "Playwright" not in instructions
     elif "other" in servers:
         # A partial cache must fall back for the whole index.
+        assert "Capabilities indexed at startup:" in instructions
         assert "playwright (1 tools)" in instructions
         assert "other (1 tools)" in instructions
         assert "cached summaries for servers" not in instructions
     else:
+        assert "cached summaries for servers indexed at startup" in instructions
         assert "Playwright (1 tools): browser" in instructions
     assert set(re.findall(r"gateway\.[a-z_]+", instructions)) == set(controls)
     assert ("include_offline=true" in instructions) == (
