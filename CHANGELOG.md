@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Ordinary startup instructions now respect disabled and custom workflow guidance even when no tools are indexed. Generated workflow hints follow the gateway control policy.
+- **A tool call no longer starts a server that `gateway.connect_server` would refuse** (see Consiliency/pmcp#507 and Consiliency/pmcp#496). `gateway.invoke` and `gateway.describe` on a server that has not started yet now check it first, against the current configuration, credential stores and policy. Starts that used to go ahead and are now refused:
+  - a required credential is missing (`missing_auth`). The server used to start without it, or with a deleted value. If your server works without the key, declare that with `api_key_optional_when` or `requires_api_key: false` in a manifest overlay;
+  - the credential store cannot be read (`credential_unavailable`);
+  - the server is denied by policy, or its package is denied or not approved.
+
+  `gateway.invoke` answers `ok: false` with `auth_state`, `missing_env_vars` and `next_step`. `gateway.describe` returns the cached description with the reason in `safety_notes`, or an error when nothing is cached. Servers whose key is optional, or set in their own `env`, start as before.
+- The first start of a lazy server, by a tool call or `gateway.provision`, uses the server's current configuration and credential rather than those of the last `gateway.refresh`.
 - Discovery guidance now describes the startup index and argument summaries, explains when known tools can be called directly and distinguishes gateway estimates from measured host costs.
 
 ### Fixed
@@ -18,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gateway.invoke` and `gateway.tasks_result` now honor the effective `max_output_bytes` ceiling even when callers request more via `options.max_output_chars` (see Consiliency/pmcp#356). Larger requests may now return a truncated result. The marker counts toward the ceiling. PMCP withholds results that exceed it after redaction.
 - The code execution guide's Python example now stops on incomplete or ambiguous `gateway.invoke` replies, preserves task handles separately and checks source and passage before counting a citation.
 - Short tool examples now make one invocation at a time and leave reply verification to the caller. The provisioning example checks job status at most once and omits private diagnostics.
+- `gateway.connect_server` on a running server whose credential or configuration has changed since it started says so and names `gateway.restart_server` as the next step. It still does not restart the server (see Consiliency/pmcp#496).
+- When `gateway.connect_server` or `gateway.restart_server` cannot stop a busy server whose key was deleted, `next_step` names the calls that stop it with `force=true` (see Consiliency/pmcp#496).
+- `gateway.config_status` reports `credential_unavailable` from its own lookup, so it agrees with the lifecycle tools when a credential store becomes unreadable, or readable again, after startup (see Consiliency/pmcp#497).
+- `gateway.provision` that starts an installation no longer reports `credential_rejected` for the key that was replaced (see Consiliency/pmcp#509).
 
 ## [4.0.1] - 2026-12-08
 

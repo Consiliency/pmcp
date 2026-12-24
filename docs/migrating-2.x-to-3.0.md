@@ -1499,11 +1499,13 @@ If the key is gone from every layer, `gateway.restart_server` and
 `gateway.connect_server` stop a running instance of that server and report
 `missing_auth`, and `gateway.refresh` stops it too.
 
-Only those three calls read the store again. In this release a lazy server's
-first start (its first tool call) and the automatic reconnect after a crash
-reuse the credential resolved at the gateway's start or its last
-`gateway.refresh`, and `gateway.connect_server` leaves an already-running
-server as it is. After rotating or deleting a key, run `gateway.refresh` or
+In 3.1.0 through 4.0.1 only those three calls read the store again: a lazy
+server's first start (its first tool call) reuses the credential resolved at the
+gateway's start or its last `gateway.refresh`. Later releases read it again at
+that start too, and refuse it when a required key is missing. In every release
+the automatic reconnect after a crash reuses the credential the server was
+started with, and `gateway.connect_server` leaves an already-running server as
+it is. After rotating or deleting a key, run `gateway.refresh` or
 `gateway.restart_server` for the servers that use it.
 
 **Deleting one store entry is not revocation** when a lower layer or a legacy

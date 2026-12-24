@@ -380,6 +380,20 @@ _LAST_AUDIT: ContextVar[GatewayAuditEvent | None] = ContextVar(
 )
 
 
+#: Set while a tool call's lazy start is gated: the refusal is then an answer
+#: to that call, audited as such, not to a ``gateway.connect_server`` nobody
+#: called.
+_GATING_TOOL_CALL: ContextVar[bool] = ContextVar("pmcp_gating_tool_call", default=False)
+
+
+class _LazyStartRefused(Exception):
+    """The server a tool call needs may not be started now; ``output`` says why."""
+
+    def __init__(self, output: LifecycleServerOutput) -> None:
+        super().__init__(output.message)
+        self.output = output
+
+
 def _reports_rejection(
     call: Callable[[Any, dict[str, Any]], Awaitable[_OutputT]],
 ) -> Callable[[Any, dict[str, Any]], Coroutine[Any, Any, _OutputT]]:
@@ -1343,13 +1357,16 @@ class GatewayTools:
 
     def _rank_rejection(self, output: Any, event: GatewayAuditEvent | None) -> None:
         """Report a recorded rejection in ``output`` if it ranks highest there."""
+        if getattr(output, "status", None) == "started":
+            # An install is under way with the credential of now, which the
+            # rejection is not about (Consiliency/pmcp#509).
+            return
         invoked = isinstance(output, InvokeOutput)
         name = output.tool_id.split("::", 1)[0] if invoked else output.server
         if not self._credential_rejected(name):
             return
         if (
-            not invoked
-            and output.auth_state == "missing_auth"
+            output.auth_state == "missing_auth"
             and output.missing_env_vars
             and self._server_down(name)
         ):
@@ -1441,6 +1458,10 @@ class GatewayTools:
 
         Returns:
             True if server is ready, False if connection failed
+
+        Raises:
+            _LazyStartRefused: the server is not running and may not be
+                started now, e.g. because its required credential is missing
         """
         # Parse server name from tool_id
         if "::" not in tool_id:
@@ -1449,11 +1470,61 @@ class GatewayTools:
 
         # Check if server needs lazy-start
         if self._client_manager.is_lazy_server(server_name):
+            if not self._client_manager.is_server_online(server_name):
+                self._gate_lazy_start(server_name)
             logger.info(f"Triggering lazy-start for server: {server_name}")
             return await self._client_manager.ensure_connected(server_name)
 
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
+
+    def _gate_lazy_start(self, server_name: str) -> None:
+        """Hold a lazy start to the gate ``gateway.connect_server`` uses.
+
+        The registered config was resolved at the gateway's start or its last
+        refresh: its credential may have been deleted or replaced since, and a
+        lazy entry is registered even when a required one is missing. So the
+        definition is resolved again now (Consiliency/pmcp#507, #496): a
+        refusal raises :class:`_LazyStartRefused`, and otherwise the start
+        uses what was just resolved.
+
+        Synchronous, and run before the start takes the lifecycle lock.
+        """
+        gating = _GATING_TOOL_CALL.set(True)
+        try:
+            config, failure, lookup = self._resolve_lifecycle_target(
+                server_name,
+                action="connect",
+                prior_status=self._status_value(server_name),
+            )
+        finally:
+            _GATING_TOOL_CALL.reset(gating)
+        if failure is not None:
+            if lookup is None and failure.auth_state != "policy_denied":
+                # No definition has the name any more, so none says what it
+                # requires. The next refresh drops the registration.
+                return
+            logger.warning(
+                f"Not starting {server_name} for a tool call: {failure.auth_state}"
+            )
+            raise _LazyStartRefused(failure)
+        if config is not None:
+            self._update_lazy_registration(config)
+
+    def _update_lazy_registration(self, config: ResolvedServerConfig) -> None:
+        """Have the lazy start of ``config``'s server use ``config``.
+
+        Only for a name that is registered, with a different config. A server
+        that is connecting keeps the registration that connect is using.
+        """
+        lazy_configs = getattr(self._client_manager, "lazy_configs", None)
+        registered = lazy_configs().get(config.name) if callable(lazy_configs) else None
+        if registered is None or registered == config:
+            return
+        status = self._client_manager.get_server_status(config.name)
+        if status is not None and status.status == ServerStatusEnum.CONNECTING:
+            return
+        self._client_manager.register_lazy_configs([config])
 
     def _discovery_hint(self, tool: ToolInfo, *, strict: bool) -> ToolInfo:
         """Derive discovery metadata from raw inference and the serving definition.
@@ -1895,6 +1966,7 @@ class GatewayTools:
 
         tool_info = self._client_manager.get_tool(parsed.tool_id)
         cached_description = False
+        refusal: LifecycleServerOutput | None = None
 
         if not tool_info:
             # Tool not in registry - check if from lazy server
@@ -1902,13 +1974,28 @@ class GatewayTools:
                 server_name = parsed.tool_id.split("::")[0]
                 if self._client_manager.is_lazy_server(server_name):
                     # Connect server to get tool info
-                    connected = await self._ensure_server_for_tool(parsed.tool_id)
+                    try:
+                        connected = await self._ensure_server_for_tool(parsed.tool_id)
+                    except _LazyStartRefused as refused:
+                        connected = False
+                        refusal = refused.output
                     if connected:
                         tool_info = self._client_manager.get_tool(parsed.tool_id)
 
             if not tool_info:
                 cached_description = True
                 tool_info = self._get_cached_tool(parsed.tool_id)
+            if not tool_info and refusal is not None:
+                raise GatewayException(
+                    self._refusal_error_code(refusal),
+                    message=refusal.message,
+                    details={
+                        "tool_id": parsed.tool_id,
+                        "auth_state": refusal.auth_state,
+                        "missing_env_vars": refusal.missing_env_vars,
+                    },
+                    suggestion=refusal.next_step,
+                )
             if not tool_info:
                 raise GatewayException(
                     ErrorCode.E301_TOOL_NOT_FOUND,
@@ -1955,6 +2042,11 @@ class GatewayTools:
         safety_notes: list[str] = []
         if cached_description:
             safety_notes.append("Offline cached summary; argument schema unavailable.")
+        if refusal is not None:
+            note = f"Server not started ({refusal.auth_state}): {refusal.message}"
+            if refusal.next_step:
+                note = f"{note} Next step: {refusal.next_step}"
+            safety_notes.append(note)
         if tool_info.risk_hint.value == "high":
             safety_notes.append("This tool may modify data or have side effects.")
 
@@ -2014,6 +2106,12 @@ class GatewayTools:
             # paths below still emit it.
             feedback_hint=None,
         )
+
+    @staticmethod
+    def _refusal_error_code(refusal: LifecycleServerOutput) -> ErrorCode:
+        if refusal.auth_state == "policy_denied":
+            return ErrorCode.E401_SERVER_DENIED
+        return ErrorCode.E201_SERVER_OFFLINE
 
     def _raise_modern_fault(
         self,
@@ -2139,6 +2237,42 @@ class GatewayTools:
                     # Try to connect the lazy server first
                     try:
                         connected = await self._ensure_server_for_tool(parsed.tool_id)
+                    except _LazyStartRefused as refused:
+                        refusal = refused.output
+                        error = make_error(
+                            self._refusal_error_code(refusal),
+                            message=refusal.message,
+                            tool_id=parsed.tool_id,
+                        )
+                        self._audit(
+                            method="gateway.invoke",
+                            action="invoke",
+                            outcome="refused",
+                            started_at=audit_started_at,
+                            server_name=server_name,
+                            tool_id=parsed.tool_id,
+                            auth_state=refusal.auth_state,
+                            auth_event=(
+                                "missing_credential"
+                                if refusal.auth_state == "missing_auth"
+                                else None
+                            ),
+                            error=error.message,
+                            trace_context=trace_context,
+                        )
+                        return InvokeOutput(
+                            tool_id=parsed.tool_id,
+                            ok=False,
+                            truncated=False,
+                            raw_size_estimate=0,
+                            errors=[error.model_dump_json()],
+                            missing_env_vars=refusal.missing_env_vars,
+                            auth_state=refusal.auth_state,
+                            auth_methods=refusal.auth_methods,
+                            auth_metadata=refusal.auth_metadata,
+                            next_step=refusal.next_step,
+                            feedback_hint=self._feedback_hint(),
+                        )
                     except MissingRemoteHeaderAuthError as e:
                         env_names = ", ".join(e.missing_env_vars)
                         error = make_error(
@@ -3261,6 +3395,7 @@ class GatewayTools:
             source_name, source_path = source_paths.get(name, (None, None))
             diagnostics: list[str] = []
             auth_state = health.auth_state if health else "none"
+            credential_reason = health.credential_reason if health else None
             status = health.status if health else "offline"
             startup_policy = observation.startup_policy if observation else "unknown"
             startup_source = observation.startup_source if observation else None
@@ -3269,6 +3404,20 @@ class GatewayTools:
             missing_env_vars = (
                 observation.missing_env_vars if observation else []
             ) or []
+            # Health repeats the lookup of the last start or refresh. A typed
+            # failure is reported as this call's own lookup finds it, as
+            # connect, restart and provision do (Consiliency/pmcp#497).
+            if skip_reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE.value:
+                auth_state = "credential_unavailable"
+                credential_reason = (
+                    observation.credential_reason if observation else None
+                ) or "unknown"
+            elif auth_state == "credential_unavailable" and observation is not None:
+                auth_state = highest_auth_state(
+                    "credential_rejected" if self._credential_rejected(name) else None,
+                    skip_reason,
+                )
+                credential_reason = None
             if skip_reason:
                 diagnostics.append(skip_reason)
             refused = refused_auth_checks.get(name)
@@ -3288,7 +3437,7 @@ class GatewayTools:
                     startup_env_var=env_var,
                     missing_env_vars=missing_env_vars,
                     auth_state=auth_state,
-                    credential_reason=health.credential_reason if health else None,
+                    credential_reason=credential_reason,
                     configured=any(config.name == name for config in configured),
                     manifest=name in manifest,
                     provisioned=name in provisioned,
@@ -3354,12 +3503,21 @@ class GatewayTools:
             )
 
         if self._client_manager.is_server_online(server_name):
+            message = f"Server '{server_name}' is already online."
+            next_step = None
+            if self._runs_outdated_config(config):
+                message = (
+                    f"{message} Its configuration or credential changed since it "
+                    "was started, and it still uses the old one."
+                )
+                next_step = f"gateway.restart_server(server_name='{server_name}')"
             return self._lifecycle_output(
                 ok=True,
                 server=server_name,
                 action="connect",
                 prior_status=prior_status,
-                message=f"Server '{server_name}' is already online.",
+                message=message,
+                next_step=next_step,
             )
 
         errors = await self._client_manager.connect_server(config)
@@ -3475,6 +3633,18 @@ class GatewayTools:
             server_name, config, force=parsed.force, prior_status=prior_status
         )
 
+    def _runs_outdated_config(self, config: ResolvedServerConfig) -> bool:
+        """Would ``gateway.refresh`` restart the running server for ``config``?"""
+        running = self._client_manager.get_connected_configs().get(config.name)
+        return running is not None and not _refresh_config_unchanged(
+            running,
+            config,
+            header_env_lookup=build_remote_header_env_lookup(self._project_root),
+            old_resolved_headers=(
+                self._client_manager.get_connected_resolved_headers(config.name)
+            ),
+        )
+
     async def _stop_without_credential(
         self,
         server_name: str,
@@ -3522,6 +3692,13 @@ class GatewayTools:
                 *(failure.errors or []),
                 error or f"Server '{server_name}' could not be disconnected.",
             ]
+            if not force:
+                failure.next_step = (
+                    "The running instance still uses the removed credential. Stop "
+                    "it, cancelling its active work, with gateway.disconnect_server"
+                    f"(server_name='{server_name}', force=true) or "
+                    f"gateway.restart_server(server_name='{server_name}', force=true)."
+                )
         failure.cancelled_request_count = cancelled
         failure.new_status = self._status_value(server_name)
         return failure
@@ -4090,7 +4267,7 @@ class GatewayTools:
         status = self._client_manager.get_server_status(server_name)
         if status is None:
             return "unknown"
-        return status.status.value
+        return str(status.status.value)
 
     def _protocol_version(self, server_name: str | None) -> str | None:
         if server_name is None:
@@ -4120,17 +4297,18 @@ class GatewayTools:
         auth_challenge: Any | None = None,
         url_elicitations: list[Any] | None = None,
     ) -> LifecycleServerOutput:
-        self._audit(
-            method=f"gateway.{action}_server",
-            action=action,
-            outcome="success" if ok else "refused",
-            started_at=time.monotonic(),
-            server_name=server,
-            protocol_version=self._protocol_version(server),
-            auth_state=auth_state,
-            auth_event=auth_event,
-            error="; ".join(errors) if errors else None,
-        )
+        if not _GATING_TOOL_CALL.get():
+            self._audit(
+                method=f"gateway.{action}_server",
+                action=action,
+                outcome="success" if ok else "refused",
+                started_at=time.monotonic(),
+                server_name=server,
+                protocol_version=self._protocol_version(server),
+                auth_state=auth_state,
+                auth_event=auth_event,
+                error="; ".join(errors) if errors else None,
+            )
         return LifecycleServerOutput(
             ok=ok,
             server=server,
@@ -5445,6 +5623,8 @@ class GatewayTools:
                     next_step=f"gateway.auth_connect(server_name='{server_name}')",
                     feedback_hint=self._feedback_hint(),
                 )
+            # Start what was just checked, not an earlier lookup's credential.
+            self._update_lazy_registration(configured)
             try:
                 connected = await self._client_manager.ensure_connected(server_name)
             except ValueError:
