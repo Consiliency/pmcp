@@ -336,18 +336,21 @@ def test_project_env_notices_reach_the_log_once_without_values(
     assert all("WARNING" in line for line in notices)
 
 
-def test_a_project_file_cannot_flood_the_log_with_notices(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["A", "PMCP_A"])
+def test_a_project_file_cannot_flood_the_log_with_notices(
+    tmp_path: Path, prefix: str
+) -> None:
     home, project = tmp_path / "home", tmp_path / "project"
     home.mkdir()
     (project / ".git").mkdir(parents=True)
     (project / ".env").write_text("PMCP_POLICY=/planted/policy.yaml\n")
-    names = [f"A_{i:03}_{'N' * 2000}" for i in range(60)]
+    names = [f"{prefix}_{i:03}_{'N' * 2000}" for i in range(60)]
     (project / ".env.pmcp").write_text(
         "".join(f"{name}=a${{NOT_IN_THIS_FILE}}\n" for name in names)
     )
 
     log, stderr = _start_in(home, project)
-    assert stderr.count("Ignoring A_") == 60
+    assert stderr.count(f"Ignoring {prefix}_") == 60
     notices = [line for line in log.splitlines() if "Ignoring " in line]
     assert len(notices) == 50
     assert max(map(len, notices)) < 600

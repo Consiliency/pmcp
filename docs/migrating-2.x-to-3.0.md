@@ -258,7 +258,7 @@ Ignoring PMCP_CONFIG=/path/to/config.json: it was set by a project file (.env or
 The gateway checks these at startup and prints the result on stderr, so for a
 service look in `journalctl --user -u pmcp`. `PMCP_MANIFEST_PATH`, and
 `PMCP_CONFIG` as read by `pmcp status`, are logged at WARNING in
-`gateway.log` too.
+`gateway.log` too. After 4.0.1, so are the others.
 
 **What changed.** These three variables choose which manifest, config and
 policy pmcp uses. pmcp now honours them only when they came from your own
