@@ -13,6 +13,8 @@ redactor's own rules unchanged, then the additive rules
    one too, and a structured result that came back a dict still does.
 3. **Linear time and memory** of the additive pass on every entry point, on a
    deterministic work count and tracemalloc peaks -- never on the clock.
+   The work count cannot see a regex's own backtracking, so that alone is
+   judged on CPU time (never wall time, which a busy machine inflates).
 4. **Markers** are never split, doubled into one another, or re-spelled.
 
 Plus what the additive rules are for: credentials the base pass keeps are
@@ -26,6 +28,7 @@ import multiprocessing
 import random
 import re
 import string
+import time
 import tracemalloc
 import uuid
 from collections.abc import Callable, Iterator
@@ -37,6 +40,7 @@ from pmcp.auth import AUTH_SECRET_QUERY_KEYS, _sanitize_base, sanitize_auth_diag
 from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS, PolicyManager
 from tests import _main_redactor as M
 from tests import _redaction_grammar as G
+from tests._matcher_growth_probe import grew_nonlinearly
 
 MAIN_PATTERNS = M.compiled_default_patterns()
 
@@ -1268,12 +1272,12 @@ def _quantifier_shapes() -> dict[str, Callable[[int], str]]:
     return S.quantifier_shapes(S.redactor_patterns())
 
 
+#: CPU seconds of the calling thread, not wall time: a worker waiting for a
+#: core on a busy machine is not backtracking.
 _CAPS = {4_096: 1.0, 16_384: 2.0, 65_536: 5.0}
 
 
 def _over_cap(name: str, sizes: tuple[int, ...], leaf: bool = True) -> list[str]:
-    import time
-
     shape = _QSHAPES[name] if _QSHAPES else _quantifier_shapes()[name]
     over = []
     surfaces = dict(_entry_points())
@@ -1284,11 +1288,11 @@ def _over_cap(name: str, sizes: tuple[int, ...], leaf: bool = True) -> list[str]
     for size in sizes:
         text = shape(size)
         for label, run in surfaces.items():
-            started = time.perf_counter()
+            started = time.thread_time()
             run(text)
-            elapsed = time.perf_counter() - started
-            if elapsed > _CAPS[size]:
-                over.append(f"{name} {label} {size}: {elapsed:.2f}s")
+            cpu = time.thread_time() - started
+            if cpu > _CAPS[size]:
+                over.append(f"{name} {label} {size}: {cpu:.2f}s")
     return over
 
 
@@ -1304,7 +1308,7 @@ def _screen_quantifier(name: str) -> list[str]:
 def test_no_regex_backtracks_on_its_own_quantifier_structure() -> None:
     """Every quantifier of every redactor regex, reached by the shortest text
     that leads to it, one unit repeated to 4 KB, and each of six failing
-    tails: on the engine, in worker processes, under a 1 s cap (rev 15's
+    tails: on the engine, in worker processes, under a 1 s CPU cap (rev 15's
     list body took 30 s here; now every shape takes milliseconds). The work
     counter cannot see a regex's own backtracking; this can."""
     names = sorted(_quantifier_shapes())
@@ -1323,7 +1327,7 @@ def test_no_regex_backtracks_on_its_own_quantifier_structure() -> None:
 @pytest.mark.parametrize("chunk", range(4))
 def test_no_regex_backtracks_at_64_kb_on_any_surface(chunk: int) -> None:
     """The same shapes at 4, 16 and 64 KB on every entry point and inside a
-    JSON string leaf, under generous caps (1, 2 and 5 s)."""
+    JSON string leaf, under generous CPU caps (1, 2 and 5 s)."""
     names = sorted(_quantifier_shapes())[chunk::4]
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(min(20, multiprocessing.cpu_count())) as pool:
@@ -1341,22 +1345,51 @@ def _full_quantifier(name: str) -> list[str]:
     return _over_cap(name, (4_096, 16_384, 65_536))
 
 
+def _engine_cpu(text: str, samples: int = 3) -> list[float]:
+    """CPU seconds the engine spends on `text`, once per sample."""
+    costs = []
+    for _ in range(samples):
+        started = time.thread_time()
+        sanitize_auth_diagnostic(text, max_length=None)
+        costs.append(time.thread_time() - started)
+    return costs
+
+
+def _assert_only_the_mutant_backtracks(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    mutant: re.Pattern[str],
+    small: str,
+    large: str,
+) -> None:
+    """`large` is four times `small`. The engine's CPU cost grows linearly
+    between them, and stops doing so with the regex `name` replaced by
+    `mutant`: growth on one machine, so neither its speed nor its load
+    decides (Consiliency/pmcp#311, Consiliency/pmcp#400). Contention only
+    adds CPU time, so the mutant's slow `large` run is needed only once."""
+    real = _engine_cpu(small), _engine_cpu(large)
+    assert not grew_nonlinearly(*real), real
+    monkeypatch.setattr(A, name, mutant)
+    slow = _engine_cpu(small), _engine_cpu(large, samples=1)
+    assert grew_nonlinearly(*slow), slow
+
+
 def test_list_backtracking_mutant(monkeypatch: pytest.MonkeyPatch) -> None:
     """Rev 15's list body (three `\\s*` that could split one run) restored:
-    `tokens: [` + 2 KB of spaces and no `]` is over the cap again."""
+    `tokens: [` + spaces and no `]` is superlinear again by 2 KB (cubic: 64x
+    the cost for 4x the spaces). The current body is linear there."""
     old_body = (
         r"(?P<list>\[\s*(?:(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|-?[0-9][0-9.eE+-]*"
         r"|null|true|false)\s*,\s*)*(?:(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'"
         r"|-?[0-9][0-9.eE+-]*|null|true|false))?\s*,?\s*\])"
     )
-    monkeypatch.setattr(
-        A, "_KEYWORD_LIST_RE", re.compile(A._KEYWORD_KEY_SEP + old_body, re.IGNORECASE)
+    _assert_only_the_mutant_backtracks(
+        monkeypatch,
+        "_KEYWORD_LIST_RE",
+        re.compile(A._KEYWORD_KEY_SEP + old_body, re.IGNORECASE),
+        small="tokens: [" + " " * 512 + "x",
+        large="tokens: [" + " " * 2048 + "x",
     )
-    import time
-
-    started = time.perf_counter()
-    sanitize_auth_diagnostic("tokens: [" + " " * 2048 + "x", max_length=None)
-    assert time.perf_counter() - started > 1.0
 
 
 # ======================================= values the redactor partly marked ==== #
@@ -1887,17 +1920,11 @@ def test_a_pem_block_with_a_marker_inside_is_redacted_whole() -> None:
         assert "eXno5n8I" not in out, out
 
 
-def test_bearer_value_lookahead_mutant() -> None:
+def test_bearer_value_lookahead_mutant(monkeypatch: pytest.MonkeyPatch) -> None:
     """A lookahead that asks whether a run of whitespace escapes is followed
     by a value rescans the run at every split of the separator: quadratic on
     `bearer` + many `\\n` escapes in a JSON string (the slow-tier sweep found
     it during rev 17). The one-character form is linear."""
-    import time
-
-    text = json.dumps({"t": "bearer" + "\n" * 16_384})
-    started = time.perf_counter()
-    sanitize_auth_diagnostic(text, max_length=None)
-    assert time.perf_counter() - started < 1.0
     one_char = "(?!" + A._JSON_SPACE_ESCAPE + ")"
     assert one_char in A._BEARER_RE.pattern
     slow = re.compile(
@@ -1907,6 +1934,10 @@ def test_bearer_value_lookahead_mutant() -> None:
         ),
         A._BEARER_RE.flags,
     )
-    started = time.perf_counter()
-    list(slow.finditer(json.dumps({"t": "bearer" + "\n" * 16_384})))
-    assert time.perf_counter() - started > 0.3
+    _assert_only_the_mutant_backtracks(
+        monkeypatch,
+        "_BEARER_RE",
+        slow,
+        small=json.dumps({"t": "bearer" + "\n" * 4_096}),
+        large=json.dumps({"t": "bearer" + "\n" * 16_384}),
+    )
