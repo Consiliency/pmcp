@@ -393,7 +393,7 @@ def collect_credential_diagnostics(
       is not mistaken for revoking the credential;
     * how many tenant stores are too large to check for such a duplicate.
     """
-    from pmcp.config.loader import load_config_sources
+    from pmcp.config.loader import load_config_sources, may_hide_op_path
     from pmcp.env_store import (
         TENANT_SCAN_MAX_BYTES,
         CredentialUnavailableError,
@@ -461,9 +461,27 @@ def collect_credential_diagnostics(
             )
         )
 
-    # Own env, by server and config source.
+    # Own env, by server and config source; and, in the order ``load_configs``
+    # reads them, whether ``op_path`` is known (Consiliency/pmcp#501).
+    op_path_decided = False
     for source in load_config_sources(project_root=project_root):
         config = source.config
+        if source.source != "project" and not op_path_decided:
+            if config is not None and config.op_path:
+                op_path_decided = True
+            elif may_hide_op_path(source.path, config):
+                op_path_decided = True
+                checks.append(
+                    (
+                        "credentials",
+                        "fail",
+                        f"The {source.source} config "
+                        f"{operator_safe(str(source.path))} cannot be read or "
+                        "parsed, so the op_path it may set is unknown: every op:// "
+                        "reference is refused (credential_unavailable: "
+                        "op_path_unknown). Fix the file, then run gateway.refresh.",
+                    )
+                )
         if config is None or not config.mcpServers:
             continue
         for raw_name, server_config in sorted(config.mcpServers.items()):

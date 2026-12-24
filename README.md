@@ -2230,7 +2230,11 @@ at the next restart of the server, without restarting the gateway.
   `~/.local/bin/op`; or `"op_path": "/path/to/op"` at the top level of your
   user `.mcp.json` or `-c` config. The binary and every directory above it
   must be owned by root or you and not group- or world-writable. Never a
-  `PATH` search.
+  `PATH` search. If a config that may set `op_path` cannot be read or parsed,
+  every reference is refused (`op_path_unknown`) until you fix the file and run
+  `gateway.refresh`. `pmcp doctor` names the file if it is your user config or
+  `PMCP_CONFIG`, and then exits 1 even when you use no reference; for a `-c`
+  file, see the gateway log.
 - **Where references are resolved**: the credential a server looks up (its
   `secret_key`/`env_var`) when it comes from your user store, and the own
   `env` of a server whose entry in YOUR config (user scope or `-c`, or your
@@ -2250,7 +2254,7 @@ at the next restart of the server, without restarting the gateway.
   `token_invalid`, `op_missing`, `op_untrusted`, `auth_failed`, `not_found`,
   `rate_limited`, `network`, `timeout`, `output_invalid`,
   `reference_unsupported`, `reference_not_allowed_here`,
-  `remote_reference_unsupported`, `op_name_not_allowed`), is not started, and a running instance
+  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`), is not started, and a running instance
   is left running by a failed restart or refresh. Never a stale value, an
   empty one, or the literal reference.
 - **Remote servers**: a reference in a remote header is refused in this

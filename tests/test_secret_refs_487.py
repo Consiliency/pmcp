@@ -545,6 +545,131 @@ def test_op_path_comes_only_from_operator_configs(host: Host) -> None:
     assert secret_refs._OPERATOR_OP_PATH is None  # the project's is ignored
 
 
+@pytest.mark.parametrize("broken", ['{"op_path": "/opt/op",', '{"op_path": 7}'])
+@pytest.mark.parametrize("scope", ["user", "custom"])
+def test_references_are_refused_while_op_path_is_unknown(
+    host: Host, broken: str, scope: str
+) -> None:
+    """Consiliency/pmcp#501 item 3: never the default search in place of the
+    ``op_path`` an unusable config may set; the next good load recovers."""
+    host.write_token()
+    path = host.home / "broken.json"
+    path.write_text(broken)
+    paths = {"user_config_paths": [path]} if scope == "user" else {}
+    if scope == "custom":
+        paths = {"user_config_paths": [], "custom_config_path": path}
+    load_configs(project_root=host.root, **paths)
+    config = _local({"K": REF}, {"K": "user_store"})
+    with pytest.raises(CredentialUnavailableError) as raised:
+        _run(secret_refs.resolve_spawn_env(config))
+    assert raised.value.reason == cs.OP_PATH_UNKNOWN
+    assert host.op.calls() == []
+    path.write_text("{}")
+    load_configs(project_root=host.root, **paths)
+    assert _run(secret_refs.resolve_spawn_env(config)) == {"K": VALUE}
+
+
+def test_a_config_read_after_op_path_is_set_does_not_make_it_unknown(
+    host: Host,
+) -> None:
+    good, broken = host.home / "good.json", host.home / "broken.json"
+    good.write_text(json.dumps({"op_path": str(host.op.path)}))
+    broken.write_text("{")
+    absent = host.home / "absent.json"
+    load_configs(project_root=host.root, user_config_paths=[absent, good, broken])
+    assert secret_refs.trusted_op_executable() == os.path.realpath(host.op.path)
+    load_configs(project_root=host.root, user_config_paths=[broken, good])
+    with pytest.raises(CredentialUnavailableError) as raised:
+        secret_refs.trusted_op_executable()
+    assert raised.value.reason == cs.OP_PATH_UNKNOWN
+
+
+def _missing(_path: Path) -> None:
+    pass
+
+
+def _dangling(path: Path) -> None:
+    path.symlink_to(path.parent / "nothing-there.json")
+
+
+def _unreadable_file(path: Path) -> None:
+    path.write_text("{}")
+    path.chmod(0)
+
+
+#: What is at an operator config's path, and whether it may hide an ``op_path``.
+_OPERATOR_FILES: dict[str, tuple[Any, bool]] = {
+    "missing": (_missing, False),
+    "dangling-link": (_dangling, False),
+    "unreadable-file": (_unreadable_file, True),
+    "directory": (lambda path: path.mkdir(), True),
+    "malformed-json": (lambda path: path.write_text(f'{{"op_path": "{REF}",'), True),
+    "malformed-op-path": (lambda path: path.write_text('{"opPath": 7}'), True),
+    "unusable-without-op-path": (
+        lambda path: path.write_text('{"mcpServers": null}'),
+        False,
+    ),
+    "empty": (lambda path: path.write_text("\n"), False),
+    "good": (lambda path: path.write_text("{}"), False),
+}
+
+
+@pytest.mark.parametrize("scope", ["user", "PMCP_CONFIG"])
+@pytest.mark.parametrize("state", sorted(_OPERATOR_FILES))
+def test_doctor_and_the_loader_agree_on_an_unknown_op_path(
+    host: Host, monkeypatch: pytest.MonkeyPatch, scope: str, state: str
+) -> None:
+    """Doctor says references are refused exactly when they are."""
+    from pmcp.cli_commands.doctor import collect_credential_diagnostics
+
+    make, unknown = _OPERATOR_FILES[state]
+    if state == "unreadable-file" and os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    path = host.home / (".mcp.json" if scope == "user" else "named.json")
+    make(path)
+    if scope == "PMCP_CONFIG":
+        monkeypatch.setenv("PMCP_CONFIG", str(path))
+    _start(host)
+    load_configs(project_root=host.root)
+    if unknown:
+        with pytest.raises(CredentialUnavailableError) as raised:
+            secret_refs.trusted_op_executable()
+        assert raised.value.reason == cs.OP_PATH_UNKNOWN
+    else:
+        assert secret_refs.trusted_op_executable() == os.path.realpath(host.op.path)
+    reported = [
+        (level, message)
+        for _area, level, message in collect_credential_diagnostics(host.root)
+        if "op_path_unknown" in message
+    ]
+    assert len(reported) == (1 if unknown else 0)
+    for level, message in reported:
+        assert level == "fail" and str(path) in message
+        assert "op://PMCP" not in message
+
+
+def test_an_unknown_op_path_refusal_says_what_to_do(
+    host: Host, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``-c`` file: plain doctor cannot see it, so the refusal and the log do."""
+    host.write_token()
+    path = host.home / "named.json"
+    path.write_text("{")
+    with caplog.at_level(logging.WARNING):
+        load_configs(
+            project_root=host.root, user_config_paths=[], custom_config_path=path
+        )
+    assert str(path) in caplog.text
+    manager = _manager(host)
+    config = _local({"K": REF}, {"K": "user_store"})
+    errors = _run(manager.connect_server(config, retry=False))
+    _ok, _cancelled, restart_errors = _run(manager.restart_server(config))
+    for (message,) in (errors, restart_errors):
+        assert "credential_unavailable (op_path_unknown)" in message
+        assert "gateway.refresh" in message and "gateway log" in message
+        assert "op://" not in message and str(path) not in message
+
+
 # --------------------------------------------------------------------------- #
 # Running op (plan 3.4)
 # --------------------------------------------------------------------------- #
@@ -2750,6 +2875,26 @@ def test_the_update_probe_is_not_started_when_the_lookup_fails(
     assert probe_envs == []
     assert not out.ok
     assert "credential_unavailable (auth_failed)" in out.message
+
+
+def test_the_update_probe_and_provision_name_the_step_for_an_unknown_op_path(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.tools.handlers import GatewayTools
+    from tests.test_tools import MockClientManager
+
+    host.write_token()
+    (host.home / ".mcp.json").write_text("{")
+    out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
+    assert probe_envs == [] and not out.ok
+    assert "credential_unavailable (op_path_unknown)" in out.message
+    assert "gateway.refresh" in out.message
+    tools = GatewayTools(
+        client_manager=MockClientManager(), policy_manager=PolicyManager()
+    )
+    refused = tools._credential_unavailable_provision_output("s", cs.OP_PATH_UNKNOWN)
+    assert refused.next_step is not None and "gateway.refresh" in refused.next_step
 
 
 def test_the_npm_gate_receives_names_with_empty_values(
