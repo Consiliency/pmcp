@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from pmcp.client.manager import ClientManager, ManagedClient
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.manifest.loader import Manifest, ServerConfig
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools import handlers
@@ -394,6 +395,30 @@ async def test_an_error_from_a_connected_server_still_fails_the_list() -> None:
     manager._send_request = send  # type: ignore[method-assign, assignment]
     out = await tools.tasks_list({})
     assert not out.ok and out.errors == ["the listing broke"]
+
+
+async def test_a_listing_over_the_event_size_limit_still_fails_the_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The oversized answer is what takes the server offline, so it must not
+    pass for a server that went away: only the error names the setting."""
+    tools, manager, _asked = _tasks_gateway()
+    closed: list[str] = []
+
+    async def close(name: str, _managed: ManagedClient, _reason: str) -> None:
+        closed.append(name)
+
+    async def send(managed: ManagedClient, _method: str, _params: Any, **_: Any) -> Any:
+        manager._fail_sse_overflow(managed.status.name, managed, 4096)
+        raise SseEventLimitExceeded(4096)
+
+    monkeypatch.setattr(manager, "_close_after_sse_overflow", close)
+    manager._send_request = send  # type: ignore[method-assign, assignment]
+    out = await tools.tasks_list({})
+    assert not manager.can_list_tasks("d-tasks")
+    assert not out.ok and out.errors == [str(SseEventLimitExceeded(4096))]
+    assert "PMCP_MAX_SSE_EVENT_SIZE_BYTES" in out.errors[0]
+    await eventually(lambda: closed == ["d-tasks"])
 
 
 # --- cancelled and skipped tasks (Consiliency/pmcp#349) -------------------------

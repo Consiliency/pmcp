@@ -44,6 +44,7 @@ from pmcp.auth import (
     sanitize_url_elicitation_url,
 )
 
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.client.result_guard import (
     FILES_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -8164,7 +8165,9 @@ class GatewayTools:
         """One server's answer for `tasks_list`, or ``None`` when the server
         went away while it was asked and the caller did not name it: it
         disconnected, or its request was cancelled for it (a forced
-        disconnect). An error a connected server answers with is raised.
+        disconnect). An error a connected server answers with is raised, and
+        so is an answer over the event size limit: pmcp closes the connection
+        for it, and only the error says which setting to raise.
 
         The request runs in a task of its own. A forced disconnect cancels the
         request, and in this task that would look like the cancellation of
@@ -8195,7 +8198,7 @@ class GatewayTools:
             failure,
             (ConnectionError, anyio.ClosedResourceError, anyio.BrokenResourceError),
         ) or not self._client_manager.can_list_tasks(server_name)
-        if parsed.server_name or not gone:
+        if parsed.server_name or not gone or isinstance(failure, SseEventLimitExceeded):
             raise failure
         return None
 
