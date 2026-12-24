@@ -7095,8 +7095,10 @@ async def test_c04_gateway_cancel_sends_exactly_one_notification() -> None:
         interval=0.005,
         message="request never registered",
     )
-    req_id = next(iter(managed.pending_requests))
-    status, _m, _s, _e = await mgr.cancel_request(f"srv::{req_id}", force=True)
+    ((wire_id, pending),) = managed.pending_requests.items()
+    status, _m, _s, _e = await mgr.cancel_request(
+        f"srv::{pending.request_id}", force=True
+    )
     assert status == "cancelled"
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -7105,6 +7107,7 @@ async def test_c04_gateway_cancel_sends_exactly_one_notification() -> None:
         f for f in _sent_frames(managed) if f.get("method") == "notifications/cancelled"
     ]
     assert len(notifs) == 1, f"expected exactly one cancelled notification: {notifs}"
+    assert notifs[0]["params"]["requestId"] == wire_id
 
 
 @pytest.mark.asyncio

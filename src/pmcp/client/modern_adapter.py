@@ -45,6 +45,7 @@ from pmcp.client.modern_partitions import (
     Unauthenticated,
     current_principal,
 )
+from pmcp.client.request_handles import next_request_handle
 from pmcp.client.result_guard import sanitize_files_metadata
 from pmcp.types import ModernPeerConfig
 
@@ -991,6 +992,8 @@ class ModernPending:
     scope: anyio.CancelScope | None = None
     cancel_requested: bool = False
     absolute_deadline: float = float("inf")
+    #: What a caller sees it as; never ``request_id``.
+    handle: int = field(default_factory=next_request_handle)
 
 
 @dataclass

@@ -52,6 +52,7 @@ from pmcp.argument_errors import (
     install_log_scrubber,
 )
 import pmcp
+from pmcp.client.request_handles import next_request_handle
 from pmcp.client.result_guard import (
     FILES_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -704,9 +705,9 @@ def usable_task_response(result: Any) -> Any:
 
 
 def parse_request_id(request_id: str) -> tuple[str, int] | None:
-    """`server_name::local_id` as `gateway.cancel` takes it, or None when the
-    id does not have that format (no `::`, or a local id that is not an
-    integer). The handler uses the same parse, so a rejected id is never
+    """`server_name::local_id` as `gateway.cancel` takes it, where the local id
+    is a `PendingRequest.request_id`, or None when the id does not have that
+    format (no `::`, or a local id that is not an integer). The handler uses the same parse, so a rejected id is never
     copied into the response or the audit event (rev 13, round-12 B1)."""
     if "::" not in request_id:
         return None
@@ -717,9 +718,10 @@ def parse_request_id(request_id: str) -> tuple[str, int] | None:
         return None
 
 
-#: The largest request id pmcp sends: every integer up to it is exact in a
-#: server that reads JSON numbers as doubles, as JavaScript does.
-MAX_REQUEST_ID = 2**53 - 1
+#: The largest request id pmcp sends. Servers built on the official Rust SDK
+#: keep ids in 32 bits and answer a larger one with a truncated id, which
+#: matches no request; this fits signed and unsigned 32-bit integers.
+MAX_REQUEST_ID = 2**31 - 1
 
 #: Value-free text of a refused reserved-name peer (no name is echoed).
 RESERVED_NAME_REFUSAL = (
@@ -1759,6 +1761,9 @@ def _trace_context_payload(
 class PendingRequest:
     """Metadata for tracking a pending tool invocation."""
 
+    # pmcp's own handle, which callers see (`next_request_handle`). The id on
+    # the wire is only the key in `ManagedClient.pending_requests`: it must
+    # not reach a caller or a log (Consiliency/pmcp#328).
     request_id: int
     server_name: str
     tool_id: str  # Empty for non-tool requests (initialize, tools/list)
@@ -1855,6 +1860,7 @@ class ManagedClient:
             tool_count=0,
         )
     )
+    #: By the id on the wire, which stays in here (see `PendingRequest`).
     pending_requests: dict[int, PendingRequest] = field(default_factory=dict)
     read_task: asyncio.Task[None] | None = None
     # stderr reader task for stdio servers; tracked so a failed/replaced connect
@@ -2683,7 +2689,11 @@ class ClientManager:
         """An id for a new request on ``managed``: random, and not one it is
         waiting on. A server that prints what a caller sent would otherwise let
         that caller answer another one's request: the text only has to hold a
-        response frame with the next id (Consiliency/pmcp#328)."""
+        response frame with the next id (Consiliency/pmcp#328).
+
+        A forged frame now hits one given pending request with a chance of
+        about 1 in 2 billion. That makes a guess unlikely, not impossible:
+        each further frame is another try."""
         while True:
             request_id = randbelow(MAX_REQUEST_ID) + 1
             if request_id not in managed.pending_requests:
@@ -5979,7 +5989,7 @@ class ClientManager:
         # Create PendingRequest with metadata for health monitoring
         future: asyncio.Future[Any] = asyncio.get_event_loop().create_future()
         pending = PendingRequest(
-            request_id=request_id,
+            request_id=next_request_handle(),
             server_name=managed.config.name,
             tool_id=tool_id,
             started_at=now,
@@ -6047,7 +6057,7 @@ class ClientManager:
 
             result = await self._await_with_idle_timeout(
                 managed,
-                request_id,
+                pending.request_id,
                 pending,
                 future,
                 idle_timeout_s=idle_timeout_s,
@@ -7181,7 +7191,7 @@ class ClientManager:
                 continue
             pending.extend(
                 PendingRequest(
-                    request_id=entry.request_id,
+                    request_id=entry.handle,
                     server_name=adapter.config.server_name,
                     tool_id=entry.label,
                     started_at=entry.started_at,
@@ -8387,7 +8397,8 @@ class ClientManager:
         Cancel a pending request.
 
         Args:
-            request_id: Format "server_name::local_id"
+            request_id: Format "server_name::local_id", as
+                ``gateway.list_pending`` shows it: not the id on the wire
             force: Force cancel even if heartbeat is recent
 
         Returns:
@@ -8417,8 +8428,15 @@ class ClientManager:
         if not managed:
             return ("not_found", f"Server not found: {server_name}", False, None)
 
-        pending = managed.pending_requests.get(local_id)
-        if not pending:
+        wire_id, pending = next(
+            (
+                (key, entry)
+                for key, entry in managed.pending_requests.items()
+                if entry.request_id == local_id
+            ),
+            (None, None),
+        )
+        if wire_id is None or pending is None:
             return ("not_found", f"Request not found: {request_id}", False, None)
 
         if pending.future.done():
@@ -8443,11 +8461,11 @@ class ClientManager:
         # future.cancel() propagates a CancelledError into `_send_request`, and
         # its `except CancelledError` only notifies when the id is still pending.
         # Removing it first makes THIS the single site that notifies downstream.
-        managed.pending_requests.pop(local_id, None)
+        managed.pending_requests.pop(wire_id, None)
         managed.status.pending_request_count = len(managed.pending_requests)
         pending.future.cancel()
         self._schedule_cancelled_notification(
-            managed, local_id, pending.method, "cancelled via gateway.cancel"
+            managed, wire_id, pending.method, "cancelled via gateway.cancel"
         )
         logger.info(
             f"Cancelled request {request_id} (stalled={was_stalled}, elapsed={elapsed:.1f}s)"
