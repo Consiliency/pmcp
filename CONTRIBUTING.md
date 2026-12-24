@@ -58,8 +58,10 @@ outside scratch. Only if scratch itself is required evidence, opt in with
 `scripts/pytest_temp.py --keep-temp -- ...`; record the printed retained path,
 purpose, owner and retention deadline, then remove it after archiving when no
 active/open thread or PR needs it. See [the plan verification template](plans/verification-template.md).
-Do not use broad cleanup globs. SIGKILL, host crashes and power loss cannot run
-cleanup; those require a later ownership/liveness check of the printed path.
+Do not use broad cleanup globs. Host crashes and power loss cannot run cleanup,
+and SIGKILL of the runner is cleaned up after only on Linux, unless its supervisor
+process is killed too (elsewhere pytest also keeps running); those cases require
+a later ownership/liveness check of the printed path.
 
 CI runs test files across separate worker processes. `--dist loadfile` keeps
 each file's tests and module fixtures together. Each worker runs its tests
