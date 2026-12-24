@@ -1949,9 +1949,14 @@ def _configured_credential_lookup(
     env_var = manifest_server.env_var
     keys = credential_lookup_keys(manifest_server)
     own_env = (own.env if isinstance(own, LocalMcpServerConfig) else None) or {}
-    if is_usable_credential_value(own_env.get(env_var)) or f"extra_env:{env_var}" in (
-        merge_sources or {}
-    ):
+    # The value the entry sets, or the one merged from the manifest (an
+    # overlay's ``server_env``). The merge treats a placeholder as unset.
+    value = (
+        manifest_server.extra_env.get(env_var)
+        if f"extra_env:{env_var}" in (merge_sources or {})
+        else own_env.get(env_var)
+    )
+    if is_usable_credential_value(value):
         return None
     required = (
         _eager_requires_credential(manifest_server, entry)

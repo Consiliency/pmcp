@@ -1513,6 +1513,39 @@ def test_a_key_the_manifest_names_only_now_is_never_injected(
     _run(scenario())
 
 
+@pytest.mark.parametrize("change", ["kept", "rotated", "deleted"])
+@pytest.mark.parametrize("unset", [f"${{{LEGACY}}}", f"${LEGACY}", ""])
+def test_an_overlay_placeholder_leaves_the_key_to_the_store(
+    host: Host, npx: Npx, servers: dict[str, Any], unset: str, change: str
+) -> None:
+    """``server_env`` names the variable without a value of its own: the load
+    injects the stored key, so a tool call looks that key up again."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, servers)
+        overlay = host.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        overlay.write_text(_overlay(server_env={"brightdata": {LEGACY: unset}}))
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert _env(manager.lazy_configs()["brightdata"])[LEGACY] == KEY
+        value = {"kept": KEY, "rotated": KEY2}.get(change)
+        host.write_store(f"{NAMESPACED}={value}\n" if value else "UNRELATED=x\n")
+
+        out = await _invoke(tools)
+        if value is None:
+            _assert_refused_missing(out)
+        else:
+            assert out.ok, out
+        assert npx.spawns() == ([value] if value else [])
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
 def test_an_edit_waits_for_a_refresh(host: Host, npx: Npx) -> None:
     """A definition that is valid, and different, is not picked up either."""
     _start(host)
