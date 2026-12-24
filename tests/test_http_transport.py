@@ -4776,6 +4776,37 @@ _SERVER_REFLECTION = {
         "_described_errors._described",
         "setattr(replacement, PMCP_HANDLER_MARK, True)",
     ),
+    # The answer and log marks `pmcp.sdk_rejections` reads: constant names, set
+    # on an exception, holding a log level or text that `exception_text` or
+    # `safe_traceback_text` has already rendered. Never the request object.
+    (
+        "_described_errors._described",
+        "setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, level)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_REASON_ATTRIBUTE, described)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_LOG_LEVEL_ATTRIBUTE, logging.ERROR)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_TRACEBACK_ATTRIBUTE, frames)",
+    ),
+    (
+        "_proxied",
+        "setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))",
+    ),
+    (
+        "_proxied",
+        "setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, logging.WARNING)",
+    ),
 }
 #: Imports neither guarded module needs; each reaches frames, objects or
 #: the builtins namespace by another route.
