@@ -711,7 +711,7 @@ def test_the_gate_runs_without_the_lifecycle_lock(
         host.write_store(f"{NAMESPACED}={KEY2}\n")
         held: list[bool] = []
         for owner, method in (
-            (tools, "_resolve_lifecycle_target"),
+            (tools, "_check_registered"),
             (manager, "register_lazy_configs"),
         ):
             original = getattr(owner, method)

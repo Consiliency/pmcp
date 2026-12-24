@@ -1516,7 +1516,7 @@ def test_open_containers_see_every_nullable_object_argument() -> None:
 
 
 def _refused_lazy_start() -> LifecycleServerOutput:
-    """The refusal of a tool call's lazy start, as `_resolve_lifecycle_target`
+    """The refusal of a tool call's lazy start, as `_check_registered`
     builds one, with generated values wherever it can hold text the caller
     sent: the server name is cut out of the call's `tool_id` and repeated in
     the message, the errors and the next step, and the variable names and
