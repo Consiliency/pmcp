@@ -686,13 +686,26 @@ def clear_in_process_cache() -> None:
     _IN_PROCESS_CACHE.clear()
 
 
-def _cache_path(cache_path: Path | None) -> Path:
-    return cache_path or default_registry_cache_path()
+def _cache_path(cache_path: Path | None) -> Path | None:
+    """The cache's location, or ``None`` when it has none: the home directory
+    is unknown or not the operator's (Consiliency/pmcp#382). There is no cache
+    then, to read or to write; no other directory is used instead."""
+    from pmcp.home_identity import HomeInsideCheckoutError
+
+    if cache_path is not None:
+        return cache_path
+    try:
+        return default_registry_cache_path()
+    except (HomeInsideCheckoutError, RuntimeError):
+        # RuntimeError: pathlib, for a `~` in $XDG_CACHE_HOME it cannot expand.
+        return None
 
 
 def load_registry_cache(cache_path: Path | None = None) -> RegistryCache | None:
     """Load a deterministic registry cache, returning None on failure."""
     path = _cache_path(cache_path)
+    if path is None:
+        return None
     try:
         payload = load_json(path.read_text(), source="registry cache")
     except Exception:
@@ -714,9 +727,12 @@ def save_registry_cache(cache: RegistryCache, cache_path: Path | None = None) ->
     The payload is written to a temp file beside the cache then atomically
     ``os.replace``d into place, so a crash mid-write cannot corrupt the cache. A
     symlinked cache file is written through to its target, not replaced
-    (``pmcp.atomic_write``).
+    (``pmcp.atomic_write``). Nothing is written while the cache has no location
+    (:func:`_cache_path`).
     """
     path = _cache_path(cache_path)
+    if path is None:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(asdict(cache), indent=2, sort_keys=True) + "\n"
     # confine_to=None: $XDG_CACHE_HOME or ~/.cache, or a path the library

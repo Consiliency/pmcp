@@ -47,11 +47,13 @@ from pmcp.parsing import load_json, parse_timestamp
 
 from pmcp.home_identity import (
     HOME_NOT_PLAIN,
+    HOME_UNKNOWN,
     HomeInsideCheckoutError,
     checkout_controlling_home,
     enclosing_checkouts,
     forget_home_verdicts,
     has_checkout_marker,
+    home_is_unknown,
     is_operator_owned,
     home_path,
 )
@@ -356,9 +358,8 @@ def home_scoped_location(
         spelled = home_path(*parts)
     except HomeInsideCheckoutError as exc:
         if exc.reason == HOME_NOT_PLAIN:
-            raise TrustStoreError(
-                f"{label} {name}: {HOME_NOT_PLAIN}; refusing it."
-            ) from exc
+            said = HOME_UNKNOWN if home_is_unknown() else HOME_NOT_PLAIN
+            raise TrustStoreError(f"{label} {name}: {said}; refusing it.") from exc
         checkout = checkout_controlling_home()
         where = f"the checkout at {checkout}" if checkout is not None else "a checkout"
         raise TrustStoreError(

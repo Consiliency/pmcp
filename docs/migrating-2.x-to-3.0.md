@@ -609,6 +609,15 @@ and `Fatal error: [Errno 1] …` repeating that reason. Started with `--lock-dir
 `PMCP_LOCK_DIR`) naming a directory outside any checkout, it runs without those files. 2.7.3 used whatever `HOME` named. Only you set `HOME`, so a
 spelling pmcp cannot judge exactly is refused rather than guessed at.
 
+**With no home directory at all.** `HOME` may be unset for a user with no passwd entry,
+as in a container run with an arbitrary uid. pmcp 4.0.1 and earlier did not start there.
+Later versions start and print once on stderr: `pmcp: Ignoring the operator's files under
+the home directory: the home directory could not be determined; set HOME to a plain
+absolute path. No user policy applies.` Your `~/.claude/gateway-policy.yaml` is not read
+then, so name the policy with `--policy` if the gateway must have one. The gateway also
+needs `--lock-dir` (or `PMCP_LOCK_DIR`): without it, it exits with status 1 and asks you to
+set `HOME` or pass `--lock-dir`.
+
 **What to do.** Set `HOME` to the absolute path of your home directory, with no `.` or
 `..`, in the environment that starts pmcp -- your shell, a systemd unit, a container
 image:
@@ -980,7 +989,9 @@ In 2.7.3 these calls were recorded as `audit.invocation` with `failure`.
 - Every other record reads only the top-level arguments that tool's schema
   declares. For example, a `run_correlation_id` passed to `gateway.describe`
   is no longer recorded. `gateway.invoke` declares every field the record
-  reads, so its records are unchanged.
+  reads, so its records are unchanged. After 4.0.1, these five fields come only
+  from `gateway.invoke`; for every other gateway tool they are `null`, the
+  `downstream_tool_id` of `gateway.describe` included.
 
 **What to do.** Send real JSON types: `true`/`false`, numbers rather than
 numeric strings, and non-empty identifiers. Check `result.isError` before
@@ -1357,14 +1368,17 @@ target as `Source:`, and `ls -l ~/.mcp.json` still shows the symlink.
 can put `NaN`, `Infinity` or `1e400` in its replies.
 
 **What changed.** pmcp now reads HTTP and SSE replies exactly as sent, as it
-already did for stdio. A `NaN` inside a tool result reaches the caller as a
-`NaN` token instead of `null`
+already did for stdio. Up to 4.0.1, a `NaN` inside a tool result reaches the
+caller as a bare `NaN` token instead of `null`, which is not valid JSON. After
+4.0.1 it is the string `"NaN"`, `"Infinity"` or `"-Infinity"`
 ([Consiliency/pmcp#335](https://github.com/Consiliency/pmcp/issues/335)). A
 `nextCursor` of `NaN` makes that listing unreadable, and pmcp keeps the
 previous tools/resources/prompts instead of treating page one as complete.
 
-**What to do.** If your client's JSON parser rejects `NaN`, parse leniently,
-or fix the downstream server to send `null` or a string.
+**What to do.** Up to 4.0.1, if your client's JSON parser rejects `NaN`, parse
+leniently, or fix the downstream server to send `null` or a string. After
+4.0.1 any JSON parser works; handle those three strings where you expect a
+number.
 
 **How to verify.** A listing from that server stays stable across refreshes,
 and your client parses its tool results.

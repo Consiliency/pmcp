@@ -211,10 +211,94 @@ noted, so a fix has to flip it on purpose. Main keeps every kept value too:
 
 Cost: work and memory are linear, counted (the work counter) and measured
 (`tracemalloc` peaks) to 256 KiB. Peak memory per character is flat with
-size; on the measured adversarial shapes it stayed under 90 bytes (main, on
-the same shapes: under 60). CPU stays within the slow tier's ratio canary:
+size; on the adversarial shapes measured for Consiliency/pmcp#478 it stayed
+under 90 bytes (main, on the same shapes: under 60). Long auth-param lists use
+more: about 140-215 bytes per character at 256 KiB, for single-quoted,
+double-quoted and bare lists (174 for a double-quoted one before
+Consiliency/pmcp#494 as well). CPU stays within the slow tier's ratio canary:
 6x the pre-Consiliency/pmcp#478 pipeline on the same input, at 256 KiB. A
 separate probe at 1 MiB measured about 0.9-2.6x on every shape it tried.
 
-Percent/`+` normalization and broader structured redaction are separate work
+Broader percent/`+` normalization and structured redaction are separate work
 (Consiliency/pmcp#407, Consiliency/pmcp#423).
+
+## Shapes the rules used to miss (Consiliency/pmcp#494, #411, #422, #421)
+
+These only add redaction, in the additive pass; the base pass is unchanged.
+They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
+`tests/test_redaction_missed_shapes.py`.
+
+- **Single-quoted auth-params (#494).** `Authorization: Digest
+  response='ab12cd34ef'` is withheld. A single-quoted parameter counts under
+  the same names and value test as a bare one, and not when its value holds a
+  space. Several single-quoted parameters are not a credential by their number
+  alone, so `authorization=none user='bob', retry='2'` is unchanged. Once one
+  parameter counts, the whole run is withheld.
+- **Signed URLs (#411).** The values of `X-Amz-Signature`, `X-Goog-Signature`,
+  `x-oss-signature`, `q-signature`, `Signature`, `sig`, `hdnea`, `hdnts` and
+  `hdntl` are withheld in a URL query, in any case, percent-encoded or after an
+  HTML `&amp;`. Whatever the value is, it is withheld: `sig=1` too.
+- **Query names with other joiners (#422, narrow).** A name holding `token`,
+  `api_key`, `password` or `secret` as a whole word is read as if `.`, `+`,
+  space, `-` and brackets were `_`, and an index (`[0]`, `[]`) were absent:
+  `api.key=` as `api_key=` and `user[password]=` as `user_password=`, whose
+  values are withheld whatever they are. A name with a suffix (`token.x=`,
+  `secret.name=`) counts only when its value looks like a credential:
+  `secret.name=prod-database` is withheld and `token.x=quokka` is kept. That is
+  narrower than the `_` spelling, which the base pass always withholds
+  (`token_x=quokka`).
+- **Where a named value ends (#411, #422).** At the end of its URL or
+  parameter, or at a JSON escape (`\n`, `\t`, `\"`, `\\`) when a double quote
+  has opened a string before the URL in that layer of the text. That string
+  can be a sibling field's. So this rule leaves the text after a URL alone:
+  `...?sig=1\nERROR: disk full` in a JSON result loses `1` alone. The older
+  shape rule does not stop there. For a value that looks random to it, such as
+  a base64 signature, it reads on past the escaped line break to the next
+  space, as before: of several Azure or CloudFront URLs, one per line, only the
+  first survives. Hex signatures (AWS, GCS) are not affected. Where no
+  string is open, or before a character that no JSON escape has (`\Q`), a
+  backslash is part of the value and is withheld with it.
+- **`+` in a query value (#421).** The base pass prints a literal `+` as `%20`,
+  which split a secret into pieces too short to judge. The raw value is now
+  judged with its `+`, by shape and by the policy patterns, and withheld whole;
+  the other parameters keep the base pass's text. A run whose pieces all read
+  as search words (`q=iPhone+15+Pro+Max+256GB`) is kept. A piece reads as one
+  when it has four characters or fewer, or at most one number and two cased
+  words, so a query the shape rule takes is withheld when one word has more
+  (`q=DDR5+6000MHz+32GB+2x16GB`).
+
+Left visible on purpose:
+
+- `AWSAccessKeyId`, `OSSAccessKeyId`, `Key-Pair-Id`, `Policy` and `Expires`:
+  they name a key, a policy or a time, and grant nothing without the
+  signature. A value that has a credential's own shape (a real `AKIA…` id) is
+  still withheld by the shape rules. `GoogleAccessId` is of the same kind, but
+  the base pass withholds it (it reads the `sid` in the name), as before;
+- weak `key` names: `x-key`, `sort-key`, `key[0]`;
+- a signature in a relative URL (`GET /a?X-Amz-Signature=…`): the URL rules
+  read absolute URLs only;
+- a suffixed strong name whose value is a plain word (`token.x=quokka`);
+- a single-quoted value that is one single-case or Titlecase word
+  (`response='qzhunterwombat'`), as for a bare one;
+- the end of a named value that holds a literal `\t`, `\n` or another JSON
+  escape in a URL after a double quote (`href="…?sig=fake\tail9"`): it reads
+  as JSON text. A valid URL holds no bare backslash; a `%5C` is part of the
+  value;
+- a `+`-joined secret that the shape rule would not take outside a URL either
+  (fewer than 16 letters and digits, for example), and a short one whose
+  pieces all read as search words.
+
+These spans are mapped through the base pass's re-quoting one value at a time,
+so these rules keep the name, the other parameters and the text after the URL
+at every depth (the shape rule above can still take that text). Text after a URL that sits in no double-quoted string but still spells
+its line breaks as `\n` (a Python `repr`, for example) is withheld up to the
+next space. The older Consiliency/pmcp#478 spans are not: in escaped text, a
+`token=` value, userinfo or a fragment in a URL the base pass rewrote in
+several places can still take its other parameters with it. That over-redaction
+is unchanged.
+
+A new redaction cancels the restore of an escaped URL tail, so the
+dict-to-string trade above (Consiliency/pmcp#483) now also applies to results
+holding one of these shapes. No second URL is needed: a signed URL in an
+attribute (`<img src="…&Signature=…">`) is enough on its own, because its own
+closing `\"` is the tail that is not restored.
