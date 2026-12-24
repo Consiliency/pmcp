@@ -132,8 +132,10 @@ Re-running failed jobs again gives the same refusal.
 **Safe next step.** The refusal says nothing about what is already public. Do the
 read-only checks for the attempt that published, then:
 
-- **PyPI and GitHub both have nothing for this version:** "Re-run all jobs" builds,
-  tests and publishes a new bundle under the new attempt. That is a full
+- **PyPI and GitHub both have nothing for this version, and a person with write
+  access has ruled out a draft:** "Re-run all jobs" builds, tests and publishes a
+  new bundle under the new attempt. With a draft still there, that run publishes to
+  PyPI first and then compares its new files with the draft's old ones. That is a full
   publication, so the owner must approve it. The tag must be unchanged.
 - **Anything is public:** do not use "Re-run all jobs". It rebuilds, and nothing
   shows that the new bytes equal the published ones. `release.yml` does not set
@@ -158,8 +160,8 @@ each action below needs its own approval:
 
 | State | Action the owner may approve |
 |---|---|
-| PyPI has both files; the GitHub release is absent or lacks files | Create the release for the existing tag, or add only the missing assets, from the **original** bundle. Check each file's SHA-256 against the manifest just before the upload, overwrite nothing, and read the assets back afterwards. |
-| PyPI has both files; the GitHub release is a draft | Publish that draft once its files are *same*, or add the missing assets to it first, as above. Adding assets does not publish it. Do not create a second release for the tag; removing the draft is also the owner's decision. |
+| PyPI has both files; the GitHub release is absent or lacks files | Create the release for the existing tag, or add only the missing assets, from the **original** bundle. Just before the upload, repeat the tag check (step 4) and check each file's SHA-256 against the manifest. Overwrite nothing, and read the assets back afterwards. |
+| PyPI has both files; the GitHub release is a draft | Publish that draft once its files equal the manifest, or add the missing assets to it first, as above. Adding assets does not publish it. Do not create a second release for the tag; removing the draft is also the owner's decision. |
 | PyPI has one of the two files | This repository has no way to finish that version. Prepare a separately reviewed recovery that uses the original bundle, or leave it, or yank it, and release a new version from a new commit. |
 | GitHub has files and PyPI has none | `release.yml` publishes to PyPI first, so it does not cause this. Find out what did, and treat it as mismatched until then. |
 
