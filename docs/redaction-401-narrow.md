@@ -249,9 +249,13 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   (`token_x=quokka`).
 - **Where a named value ends (#411, #422).** At the end of its URL or
   parameter, or at a JSON escape (`\n`, `\t`, `\"`, `\\`) when a double quote
-  has opened a string before the URL in that layer of the text. So the text
-  after a URL stays: `...?sig=1\nERROR: disk full` in a JSON result loses `1`
-  alone, and a list of signed URLs, one per line, keeps every URL. Where no
+  has opened a string before the URL in that layer of the text. That string
+  can be a sibling field's. So this rule leaves the text after a URL alone:
+  `...?sig=1\nERROR: disk full` in a JSON result loses `1` alone. The older
+  shape rule does not stop there. For a value that looks random to it, such as
+  a base64 signature, it reads on past the escaped line break to the next
+  space, as before: of several Azure or CloudFront URLs, one per line, only the
+  first survives. Hex signatures (AWS, GCS) are not affected. Where no
   string is open, or before a character that no JSON escape has (`\Q`), a
   backslash is part of the value and is withheld with it.
 - **`+` in a query value (#421).** The base pass prints a literal `+` as `%20`,
@@ -285,8 +289,8 @@ Left visible on purpose:
   pieces all read as search words.
 
 These spans are mapped through the base pass's re-quoting one value at a time,
-so the name, the other parameters and the text after the URL are kept at every
-depth. Text after a URL that sits in no double-quoted string but still spells
+so these rules keep the name, the other parameters and the text after the URL
+at every depth (the shape rule above can still take that text). Text after a URL that sits in no double-quoted string but still spells
 its line breaks as `\n` (a Python `repr`, for example) is withheld up to the
 next space. The older Consiliency/pmcp#478 spans are not: in escaped text, a
 `token=` value, userinfo or a fragment in a URL the base pass rewrote in
