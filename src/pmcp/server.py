@@ -50,6 +50,7 @@ from pmcp.argument_errors import (
     exception_text,
     install_log_scrubber,
     safe_exc_info,
+    safe_traceback_text,
 )
 from pmcp.env_store import (
     bind_project_root,
@@ -129,7 +130,12 @@ from pmcp.scoped_advisor_audit import (
 from pmcp.skills.upstream import FirstPartyRoute, SkillsStatus
 from pmcp.subscriptions import BusCatalogEventSink
 from pmcp.summary import generate_capability_summary
-from pmcp.sdk_rejections import PMCP_HANDLER_MARK, PMCP_REASON_ATTRIBUTE
+from pmcp.sdk_rejections import (
+    PMCP_HANDLER_MARK,
+    PMCP_LOG_LEVEL_ATTRIBUTE,
+    PMCP_REASON_ATTRIBUTE,
+    PMCP_TRACEBACK_ATTRIBUTE,
+)
 from pmcp.tools.handlers import (
     GATEWAY_TOOL_INPUT_MODELS,
     GatewayTools,
@@ -232,12 +238,17 @@ class _RequestRefused(ValueError):
     asked for."""
 
 
+class _GatewayFault(ValueError):
+    """A request pmcp should have served and could not. Fixed text."""
+
+
 #: The exceptions whose own text pmcp has reviewed for callers: fixed text or
 #: a fixed reason, and `DownstreamError`, whose text is the downstream's own
 #: message once `pmcp.client.manager._downstream_error` has withheld the SDK's.
 #: Matched by exact class: a subclass's text is not one pmcp reviewed.
 _REVIEWED_REASONS: tuple[type[Exception], ...] = (
     _RequestRefused,
+    _GatewayFault,
     DownstreamError,
     ResourceReadRefused,
     ScopedAdvisorAuditError,
@@ -245,6 +256,14 @@ _REVIEWED_REASONS: tuple[type[Exception], ...] = (
     UnknownResource,
     UnsupportedResult,
 )
+
+#: Those of them that are failures, not refusals, and the level each is logged
+#: at (`PMCP_LOG_LEVEL_ATTRIBUTE`): pmcp's own, and a downstream's.
+_FAILURE_LEVELS: dict[type[Exception], int] = {
+    _GatewayFault: logging.ERROR,
+    ScopedAdvisorAuditError: logging.ERROR,
+    SseEventLimitExceeded: logging.WARNING,
+}
 
 #: `ClientManager._fail_oversized_line`'s text.
 _OVERSIZED_LINE = re.compile(
@@ -302,6 +321,8 @@ async def _proxied(
                 type(error), str(error), server_name, method, prompt_id
             ):
                 setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
+                if type(error) is not ValueError:  # not the unknown prompt
+                    setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, logging.WARNING)
         raise
 
 
@@ -328,6 +349,9 @@ def _described_errors(handler: Any) -> Any:
     but rendered by `exception_text` (registered secrets redacted, terminal
     control characters escaped).
     An exception that is not marked is unexpected, and is left to the SDK.
+    The SDK logs an exception only when it maps it itself, so that mapping
+    logs a marked one, at the level set here. A replacement is logged as an
+    error, with the traceback of the exception it replaced.
 
     When the chain holds a validation or parse error, the replacement keeps
     the mapping's code and changes only the text:
@@ -392,6 +416,8 @@ def _described_errors(handler: Any) -> Any:
             if safe_exc_info(error) is not None:
                 if type(error) in _REVIEWED_REASONS:
                     setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
+                    level = _FAILURE_LEVELS.get(type(error), logging.INFO)
+                    setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, level)
                 raise
             described = exception_text(error)
             if isinstance(error, MCPError):
@@ -407,6 +433,9 @@ def _described_errors(handler: Any) -> Any:
             else:
                 replacement = ValueError(described)
                 setattr(replacement, PMCP_REASON_ATTRIBUTE, described)
+                setattr(replacement, PMCP_LOG_LEVEL_ATTRIBUTE, logging.ERROR)
+                frames = safe_traceback_text(error)
+                setattr(replacement, PMCP_TRACEBACK_ATTRIBUTE, frames)
         setattr(replacement, PMCP_HANDLER_MARK, True)
         raise replacement
 
@@ -1525,9 +1554,9 @@ class GatewayServer:
                     Path(__file__).parent / "resources" / "code_execution_guide.md"
                 )
                 if not guidance_path.exists():
-                    raise _RequestRefused("Code execution guide not found")
+                    raise _GatewayFault("Code execution guide not found")
 
-                with open(guidance_path) as f:
+                with open(guidance_path, encoding="utf-8") as f:
                     content = f.read()
 
                 return [

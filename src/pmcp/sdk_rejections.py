@@ -66,6 +66,19 @@ PMCP_HANDLER_MARK = "pmcp_handler_error"
 #: exception without it is unexpected, and is answered as the SDK answers it.
 PMCP_REASON_ATTRIBUTE = "pmcp_reviewed_reason"
 
+#: The level pmcp logs such an answer at (absent: ``INFO``). The SDK logs only
+#: an exception it maps itself, and it no longer maps these:
+#: - ``INFO``: a refusal, or the downstream's own error. The class alone: the
+#:   text can name what the caller asked for, or quote the downstream.
+#: - ``WARNING``: the downstream timed out or went away. With the reason,
+#:   which is a server name, a method, a status or a byte count.
+#: - ``ERROR``: pmcp itself failed. With the reason and a traceback.
+PMCP_LOG_LEVEL_ATTRIBUTE = "pmcp_log_level"
+
+#: The traceback of the exception that one replaced, rendered value-free.
+#: Without it, the logged exception's own frames and classes are shown.
+PMCP_TRACEBACK_ATTRIBUTE = "pmcp_original_traceback"
+
 #: The code a reviewed reason is sent with: the one SDK 2.2 and 2.3 give every
 #: handler exception that is not an `MCPError`, so a caller sees one code
 #: whichever SDK is installed. It is not a JSON-RPC code. ``-32603`` is what
@@ -498,6 +511,24 @@ def _is_pmcp_handler_error(exc: BaseException) -> bool:
     return bool(getattr(exc, PMCP_HANDLER_MARK, False))
 
 
+def _log_answer(exc: BaseException, reason: str) -> None:
+    """One record for a request answered with ``reason``, by the levels of
+    :data:`PMCP_LOG_LEVEL_ATTRIBUTE`."""
+    logger = logging.getLogger("pmcp.sdk_rejections")
+    level = getattr(exc, PMCP_LOG_LEVEL_ATTRIBUTE, logging.INFO)
+    if level >= logging.ERROR:
+        from pmcp.argument_errors import class_only_traceback_text
+
+        frames = getattr(exc, PMCP_TRACEBACK_ATTRIBUTE, None)
+        if not isinstance(frames, str):
+            frames = class_only_traceback_text(exc)
+        logger.error("request failed: %s\n%s", reason, frames.rstrip())
+    elif level >= logging.WARNING:
+        logger.warning("request failed: %s (%s)", reason, type(exc).__name__)
+    else:
+        logger.info("request answered with an error: %s", type(exc).__name__)
+
+
 def _handler_reason(exc: BaseException) -> Any:
     """The wire error for a pmcp handler's exception that carries a reviewed
     reason, or ``None``: the SDK then answers as it does for any exception
@@ -507,10 +538,7 @@ def _handler_reason(exc: BaseException) -> Any:
         return None
     from mcp_types import ErrorData
 
-    # The SDK logs an exception it maps itself; this one it does not see.
-    logging.getLogger("pmcp.sdk_rejections").info(
-        "request answered with an error: %s", type(exc).__name__
-    )
+    _log_answer(exc, reason)
     return ErrorData(code=HANDLER_REASON_CODE, message=reason)
 
 

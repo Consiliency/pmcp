@@ -3589,10 +3589,11 @@ def test_every_reviewed_reason_reaches_a_handshake_era_caller() -> None:
     from pmcp.client.sse_limits import SseEventLimitExceeded
     from pmcp.resource_routing import ResourceReadRefused, UnknownResource
     from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
-    from pmcp.server import _REVIEWED_REASONS, _RequestRefused
+    from pmcp.server import _REVIEWED_REASONS, _GatewayFault, _RequestRefused
 
     errors: list[Exception] = [
         _RequestRefused("Resource blocked by policy"),
+        _GatewayFault("Code execution guide not found"),
         DownstreamError("Unknown project: acme", code=-32602, data={"id": 1}),
         ResourceReadRefused("not_connected"),
         ScopedAdvisorAuditError("scoped advisor audit sink is unavailable"),
@@ -3636,6 +3637,174 @@ async def test_an_unexpected_exception_gains_no_text(error: Exception) -> None:
         await _described_errors(handler)()
     for module in (dispatcher, runner):
         assert module.handler_exception_to_error_data(caught.value) is None
+
+
+def _answer_records(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The level and formatted text of every record that reports a request's
+    error, by pmcp or by the SDK in its place."""
+    import logging
+
+    formatter = logging.Formatter("%(message)s")
+    return [
+        (record.levelno, formatter.format(record))
+        for record in caplog.records
+        if record.name in ("pmcp.sdk_rejections", "mcp.shared.jsonrpc_dispatcher")
+    ]
+
+
+def test_a_wrapped_decode_error_is_logged_as_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unexpected failure over a rejected value: one ERROR record, with
+    what the caller was told and the original exception's traceback, and
+    nothing of the value."""
+    import asyncio
+    import logging
+
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+
+    def decode_the_file() -> None:
+        try:
+            b"SECRETzz\xff".decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise RuntimeError(f"could not read SECRETzz: {error}") from error
+
+    async def handler() -> None:
+        decode_the_file()
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(ValueError) as caught:
+        asyncio.run(_described_errors(handler)())
+    answer = dispatcher.handler_exception_to_error_data(caught.value)
+    described = "RuntimeError: could not decode utf-8 text (UnicodeDecodeError)"
+    assert (answer.code, answer.message) == (0, described)
+    [(level, text)] = _answer_records(caplog)
+    assert level == logging.ERROR
+    assert text.startswith(f"request failed: {described}\n")
+    assert "Traceback (most recent call last):" in text
+    assert "in decode_the_file" in text
+    # The frames quote this test's source line, so look for the value only in
+    # the lines that are not source.
+    shown = [line for line in text.splitlines() if not line.startswith("    ")]
+    assert not [line for line in shown if "SECRETzz" in line], text
+
+
+def test_a_refusal_is_logged_as_one_quiet_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A deliberate refusal, a caller's unknown prompt and a downstream's own
+    error: one INFO line with the class. The text is not logged: it can name
+    what the caller asked for."""
+    import logging
+
+    from pmcp.client.manager import DownstreamError
+    from pmcp.resource_routing import ResourceReadRefused
+    from pmcp.server import _RequestRefused
+
+    caplog.set_level(logging.DEBUG)
+    for error in (
+        _RequestRefused("Unknown resource: x://SECRETzz"),
+        ResourceReadRefused("invalid_uri"),
+        DownstreamError("no SECRETzz here", code=-32602),
+    ):
+        caplog.clear()
+        _wire_answers(error)
+        line = f"request answered with an error: {type(error).__name__}"
+        assert _answer_records(caplog) == [(logging.INFO, line)]
+
+
+def test_a_gateway_fault_is_logged_as_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing packaged file and a failed audit sink are pmcp's own
+    failures: ERROR, with the reason and a traceback that shows every chained
+    exception by its class alone."""
+    import logging
+
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+    from pmcp.server import _GatewayFault
+
+    audit = ScopedAdvisorAuditError("scoped advisor audit write failed")
+    audit.__cause__ = OSError(28, "No space left", "/home/SECRETzz")
+    caplog.set_level(logging.DEBUG)
+    for error in (_GatewayFault("Code execution guide not found"), audit):
+        caplog.clear()
+        assert _wire_answers(error)[0] == (0, str(error), None)
+        [(level, text)] = _answer_records(caplog)
+        assert level == logging.ERROR
+        assert text.startswith(f"request failed: {error}\n")
+        assert "Traceback (most recent call last):" in text
+        assert "SECRETzz" not in text
+
+
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (TimeoutError("Request prompts/get timed out"), "WARNING"),
+        (ConnectionError("Server acme disconnected"), "WARNING"),
+        (RuntimeError("Server acme is offline"), "WARNING"),
+        (ValueError("Unknown prompt: acme::p"), "INFO"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else type(value).__name__,
+)
+def test_a_downstream_failure_is_logged_with_its_reason(
+    error: Exception, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A timeout or a lost connection is the downstream's failure: one WARNING
+    with the reason. An unknown prompt is the caller's, and stays quiet."""
+    import asyncio
+    import logging
+
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors, _proxied
+
+    async def request() -> None:
+        raise error
+
+    async def handler() -> None:
+        await _proxied(request(), "acme", "prompts/get", prompt_id="acme::p")
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(type(error)):
+        asyncio.run(_described_errors(handler)())
+    dispatcher.handler_exception_to_error_data(error)
+    kind = type(error).__name__
+    line = (
+        f"request failed: {error} ({kind})"
+        if level == "WARNING"
+        else f"request answered with an error: {kind}"
+    )
+    assert _answer_records(caplog) == [(getattr(logging, level), line)]
+
+
+async def test_the_packaged_guide_is_read_as_utf_8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the default encoding is not UTF-8 (cp1252 on Windows) the guide
+    still reads as written. The default is forced here for `pmcp.server`."""
+    from pathlib import Path
+
+    from mcp.types import ReadResourceRequestParams
+
+    import pmcp.server
+    from pmcp.resource_routing import GUIDANCE_RESOURCE_URI
+
+    def windows_open(file: object, mode: str = "r", **options: object) -> object:
+        options.setdefault("encoding", "cp1252")
+        return open(file, mode, **options)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(pmcp.server, "open", windows_open, raising=False)
+    gateway = pmcp.server.GatewayServer()
+    result = await gateway._handle_read_resource(
+        MagicMock(), ReadResourceRequestParams(uri=GUIDANCE_RESOURCE_URI)
+    )
+    guide = Path(pmcp.server.__file__).parent / "resources" / "code_execution_guide.md"
+    text = guide.read_text(encoding="utf-8")
+    assert not text.isascii()  # else this test shows nothing
+    assert result.contents[0].text == text
 
 
 def test_a_subclass_of_a_reviewed_exception_is_not_reviewed() -> None:
@@ -3794,7 +3963,9 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
     await asyncio.sleep(0)
 
 
-def test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk() -> None:
+def test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """End to end on `/mcp`: a handshake-era session gets pmcp's reasons and a
     downstream's words with code 0, from a read, a prompt and a listing. A
     modern request for the same resource gets `Internal server error`, as on
@@ -3879,6 +4050,19 @@ def test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk() -> None:
             unexpected = ask("prompts/get", {"name": "acme::p"})
         if _sdk_minor() == (2, 4):
             assert unexpected == {"code": -32603, "message": "Internal server error"}
+
+        async def undecodable(*_args: object) -> None:
+            b"\xff".decode("utf-8")
+
+        caplog.clear()
+        with patch.object(manager, "get_prompt", undecodable):
+            assert ask("prompts/get", {"name": "acme::p"}) == {
+                "code": 0,
+                "message": "could not decode utf-8 text (UnicodeDecodeError)",
+            }
+        # Logged once, whoever logs it.
+        [(level, _text)] = [r for r in _answer_records(caplog) if r[0] >= 30]
+        assert level == 40
         modern = {
             "jsonrpc": "2.0",
             "id": 8,
