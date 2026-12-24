@@ -4403,6 +4403,11 @@ def _taint_sources(function: ast.AST) -> set[str]:
     return sources
 
 
+#: Marks a wide taint set (`_request_metadata_sinks`): one that decides what is a
+#: request value, and never what a store into one is excused by.
+_WIDE = "()"
+
+
 def _tainted(node: ast.AST | None, names: set[str]) -> bool:
     """Whether ``node`` carries a request value, given the tainted names."""
     if node is None or isinstance(node, (ast.Constant, ast.Lambda)):
@@ -4455,8 +4460,8 @@ def _tainted(node: ast.AST | None, names: set[str]) -> bool:
             return False
         if isinstance(node.func, ast.Attribute) and _tainted(node.func.value, names):
             return True
-        if f"{callee}()" in names:
-            return True  # a saved getter (`_taint_targets`)
+        if _WIDE in names and callee in names:
+            return True  # a saved getter, or `receive()`
         return any(
             _tainted(value, names)
             for value in [*node.args, *(k.value for k in node.keywords)]
@@ -5346,26 +5351,16 @@ def _outer_declarations(nodes: list[ast.AST]) -> set[str]:
     }
 
 
-def _inner_scope_nodes(nodes: list[ast.AST]) -> set[ast.AST]:
-    """Comprehension targets and lambda parameters: bound in a scope of their
-    own, not in the function's."""
-    return {
-        inner
-        for node in nodes
-        if isinstance(node, (ast.comprehension, ast.Lambda))
-        for inner in ast.walk(
-            node.target if isinstance(node, ast.comprehension) else node.args
-        )
-    }
-
-
-def _own_names(nodes: list[ast.AST]) -> set[str]:
-    """The names a function binds in its own scope, parameters included: in it
-    they never mean a module's or an enclosing function's variable."""
-    inner = _inner_scope_nodes(nodes)
-    return {
-        name for node in nodes if node not in inner and (name := _bound_name(node))
-    } - _outer_declarations(nodes)
+def _defaults(
+    arguments: ast.arguments,
+) -> list[tuple[ast.arg, ast.expr | None]]:
+    """The parameters that have a default value, each with it."""
+    positional = [*arguments.posonlyargs, *arguments.args]
+    first = len(positional) - len(arguments.defaults)
+    return [
+        *zip(positional[first:], arguments.defaults),
+        *zip(arguments.kwonlyargs, arguments.kw_defaults),
+    ]
 
 
 def _foreign_names(
@@ -5374,15 +5369,20 @@ def _foreign_names(
     """The names in ``function`` whose object outlives it or is shared with
     other code: parameters, imports, `global`/`nonlocal` names, names it never
     assigns (a module's or an enclosing function's), and local views of any of
-    them."""
-    inner = _inner_scope_nodes(nodes)
+    them. A comprehension target is its comprehension's, not the function's."""
+    in_comprehension = {
+        name
+        for node in nodes
+        if isinstance(node, ast.comprehension)
+        for name in ast.walk(node.target)
+    }
     used = {node.id for node in nodes if isinstance(node, ast.Name)}
     assigned = {
         node.id
         for node in nodes
         if isinstance(node, ast.Name)
         and isinstance(node.ctx, ast.Store)
-        and node not in inner
+        and node not in in_comprehension
     }
     parameters = {
         node.arg
@@ -5400,74 +5400,42 @@ def _foreign_names(
     return _view_names(nodes, (used - assigned) | outer)
 
 
-def _taint_targets(node: ast.AST, names: set[str]) -> None:
-    """Add to ``names`` what ``node`` binds to a request value. A saved getter
-    (`read = _HTTP_REQUEST.get`) is also added as `read()`: calling it returns
-    a request value, as calling the getter directly does."""
-    for target, value in _bindings(node):
-        if not _tainted(value, names):
-            continue
-        _bind(target, names)
-        if (
-            isinstance(target, ast.Name)
-            and isinstance(value, ast.Attribute)
-            and value.attr == "get"
-        ):
-            names.add(f"{target.id}()")
-
-
-def _context_imports(nodes: list[ast.AST]) -> set[str]:
-    return {
-        node.asname or node.name
-        for node in nodes
-        if isinstance(node, ast.alias) and node.name == _REQUEST_CONTEXT
-    }
-
-
 def _request_context_names(tree: ast.Module) -> set[str]:
-    """The module-scope spellings of the request context variable: its name,
-    `module._HTTP_REQUEST`, and module-level import and assignment aliases. A
-    method of a tainted name is tainted, so seeding these makes `.get()` a
-    source. A function's own aliases are found, and stay, in that function."""
-    nodes = _own_nodes(tree)
-    names = {_REQUEST_CONTEXT} | _context_imports(nodes)
-    names |= {
+    """Every spelling of the request context variable in ``tree``: its name,
+    import and assignment aliases, `module._HTTP_REQUEST`, and a saved getter
+    (`read = _HTTP_REQUEST.get`). A method of a tainted name is tainted, so a
+    wide set seeded with these makes `.get()` a source."""
+    names = _call_aliases(tree, {_REQUEST_CONTEXT}) | {
         ast.unparse(node)
         for node in ast.walk(tree)
         if isinstance(node, ast.Attribute) and node.attr == _REQUEST_CONTEXT
     }
-    aliases = [
-        node
-        for node in nodes
-        if isinstance(node, (ast.Assign, ast.AnnAssign))
-        and isinstance(node.value, (ast.Name, ast.Attribute))
-    ]
-    while True:
-        before = len(names)
-        for node in aliases:
-            _taint_targets(node, names)
-        if len(names) == before:
-            return names
+    return names | {
+        target.id
+        for node in ast.walk(tree)
+        for target, value in _bindings(node)
+        if isinstance(target, ast.Name)
+        and isinstance(value, ast.Attribute)
+        and value.attr == "get"
+        and ast.unparse(value.value) in names
+    }
 
 
-def _absorbing_container(
-    node: ast.Call, foreign: set[str], bound: set[str]
-) -> str | None:
-    """The function's own container that this `_CONTAINER_STORES` call puts a
-    value into, or None when the container is not the function's own. ``bound``
-    holds the names bound in any scope the function sees: `list.append(x, v)`
-    is the builtin's unbound method only when `list` is not among them."""
-    assert isinstance(node.func, ast.Attribute)
-    receiver = node.func.value
-    if (
-        isinstance(receiver, ast.Name)
-        and receiver.id in {"dict", "list", "set"} - bound
-        and node.args
+def _stored_into(node: ast.AST, bound: set[str]) -> ast.expr | None:
+    """The container a `name.append(...)`-like call puts its arguments into:
+    `name`, or the first argument of a builtin's unbound method, as in
+    `dict.update(container, ...)`. A builtin's name counts as one only where
+    the module binds it nowhere (``bound``)."""
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _CONTAINER_STORES
+        and isinstance(node.func.value, ast.Name)
     ):
-        receiver = node.args[0]  # `dict.update(container, ...)`
-    if isinstance(receiver, ast.Name) and receiver.id not in foreign:
-        return receiver.id
-    return None
+        return None
+    if node.args and node.func.value.id in {"dict", "list", "set"} - bound:
+        return node.args[0]
+    return node.func.value
 
 
 def _request_metadata_sinks(
@@ -5479,19 +5447,25 @@ def _request_metadata_sinks(
     fail-closed taint walk, flow-insensitive, through assignments,
     attributes, `.get`, subscripts, f-strings, `+=`, walrus, `for` targets,
     and nested functions). The request sources are typed or positional
-    parameters and `_HTTP_REQUEST.get()`. A container absorbs a value, and is
-    then tainted itself, only when the function owns it: a module's, an
-    enclosing function's or a caller's container outlives the walk."""
+    parameters and `_HTTP_REQUEST.get()`. A container call may store a value
+    only into the function's own container: a module's, an enclosing function's
+    or a caller's outlives the walk.
+
+    Two taint sets are followed. The wide one decides what is a request value;
+    it also holds what comes from the request context, from calling a tainted
+    name, from a tainted default and out of a container. The narrow one decides
+    what is the request itself, which may be stored into and called. So a wider
+    source can add findings but never excuse a store."""
     found, validated_ids = _parsed_body_uses(tree) if transport else ([], set())
     if transport or server:
         found.extend(_module_body_boundary(tree, server=server))
     endpoints = _route_endpoints(tree)
     propagators = {name.split(".")[-1] for name in _REQUEST_PROPAGATORS}
     #: `self.<attr>` (or `cls.<attr>`) assigned a request value anywhere in
-    #: the module: tracked in every function (rev 31).
-    held: set[str] = set()
-    request_context = _request_context_names(tree)
-    module_bound = {name for node in _own_nodes(tree) if (name := _bound_name(node))}
+    #: the module: tracked in every function (rev 31), by taint set.
+    held_wide: set[str] = set()
+    held_narrow: set[str] = set()
+    bound_names = {name for node in ast.walk(tree) if (name := _bound_name(node))}
     report = False
 
     def sources(function: ast.AST) -> set[str]:
@@ -5511,53 +5485,49 @@ def _request_metadata_sinks(
             out |= set(positional)
         return out
 
-    def visit(function: ast.AST, inherited: set[str], outer_bound: set[str]) -> None:
-        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+    def spread(function: ast.AST, inherited: set[str]) -> set[str]:
+        """``inherited`` and every name the function taints from it."""
         nodes = _own_nodes(function)
-        foreign = _foreign_names(function, nodes)
-        declared = _outer_declarations(nodes)
-        bound_names = outer_bound | declared
-        bound_names |= {name for node in nodes if (name := _bound_name(node))}
-        if report and function.name == "_modern_http_scope":
-            found.extend(_preflight_body_uses(function))
-        own = _own_names(nodes)  # these hide an outer name's taint
-        names = {name for name in inherited if name.removesuffix("()") not in own}
-        names |= sources(function) | held | _context_imports(nodes)
+        wide = _WIDE in inherited
+        held = held_wide if wide else held_narrow
+        names = inherited | sources(function) | held
         changed = True
         while changed:
             before = len(names)
             for node in nodes:
-                _taint_targets(node, names)
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in _CONTAINER_STORES
-                    and isinstance(node.func.value, ast.Name)
-                    and (container := _absorbing_container(node, foreign, bound_names))
-                    and any(
-                        _tainted(v, names)
-                        for v in [*node.args, *(k.value for k in node.keywords)]
-                    )
+                for target, value in _bindings(node):
+                    if not _tainted(value, names):
+                        continue
+                    _bind(target, names)
+                    if (
+                        isinstance(node, (ast.Assign, ast.AnnAssign))
+                        and isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in ("self", "cls")
+                    ):
+                        key = ast.unparse(target)
+                        names.add(key)
+                        held.add(key)
+                if not wide:
+                    continue
+                if isinstance(node, ast.arguments):
+                    names |= {p.arg for p, v in _defaults(node) if _tainted(v, names)}
+                container = _stored_into(node, bound_names)
+                if isinstance(container, ast.Name) and any(
+                    _tainted(v, names)
+                    for v in [*node.args, *(k.value for k in node.keywords)]
                 ):
-                    names.add(container)
-                if (
-                    isinstance(node, (ast.Assign, ast.AnnAssign))
-                    and node.value is not None
-                ):
-                    targets = (
-                        node.targets if isinstance(node, ast.Assign) else [node.target]
-                    )
-                    for target in targets:
-                        if (
-                            isinstance(target, ast.Attribute)
-                            and isinstance(target.value, ast.Name)
-                            and target.value.id in ("self", "cls")
-                            and _tainted(node.value, names)
-                        ):
-                            key = ast.unparse(target)
-                            names.add(key)
-                            held.add(key)
+                    names.add(container.id)
             changed = len(names) != before
+        return names
+
+    def visit(function: ast.AST, wide: set[str], narrow: set[str]) -> None:
+        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        nodes = _own_nodes(function)
+        names = spread(function, wide)
+        request_names = spread(function, narrow)
+        if report and function.name == "_modern_http_scope":
+            found.extend(_preflight_body_uses(function))
         if not report:
             for node in ast.walk(function):
                 if (
@@ -5565,8 +5535,10 @@ def _request_metadata_sinks(
                     and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     and node in _own_children(function)
                 ):
-                    visit(node, names, bound_names)
+                    visit(node, names, request_names)
             return
+        foreign = _foreign_names(function, nodes)
+        declared = _outer_declarations(nodes)
         for node in nodes:
             if isinstance(node, ast.Call):
                 callee = _callee(node)
@@ -5591,16 +5563,13 @@ def _request_metadata_sinks(
                         values = [envelope.values[2], *(k.value for k in node.keywords)]
                 if not any(_tainted(v, names) for v in values):
                     continue
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in _CONTAINER_STORES
-                    and isinstance(node.func.value, ast.Name)
-                ):
-                    if _absorbing_container(node, foreign, bound_names) is None:
+                container = _stored_into(node, bound_names)
+                if container is not None:
+                    if not isinstance(container, ast.Name) or container.id in foreign:
                         found.append(node.lineno)
-                    continue  # only the function's own container can absorb it
+                    continue  # only the function's own container may hold it
                 if isinstance(node.func, ast.Attribute) and _tainted(
-                    node.func.value, names
+                    node.func.value, request_names
                 ):
                     continue  # a method of the request value itself
                 if (
@@ -5631,7 +5600,7 @@ def _request_metadata_sinks(
                         isinstance(target, (ast.Subscript, ast.Attribute))
                         and not held_attribute
                         and _tainted(value, names)
-                        and not _tainted(target.value, names)
+                        and not _tainted(target.value, request_names)
                     ):
                         found.append(node.lineno)  # stored into another object
             elif isinstance(node, ast.Raise) and _tainted(node.exc, names):
@@ -5648,7 +5617,7 @@ def _request_metadata_sinks(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef)
             ):
                 if node in _own_children(function):
-                    visit(node, names, bound_names)
+                    visit(node, names, request_names)
 
     def _own_children(function: ast.AST) -> list[ast.AST]:
         out: list[ast.AST] = []
@@ -5664,16 +5633,17 @@ def _request_metadata_sinks(
             pending.extend(ast.iter_child_nodes(node))
         return out
 
+    wide_sources = _request_context_names(tree) | {_WIDE}
     # Collect the held attributes to a fixed point, then report.
     while True:
-        before = len(held)
+        before = len(held_wide) + len(held_narrow)
         for top in _own_children(tree):
-            visit(top, request_context, module_bound)
-        if len(held) == before:
+            visit(top, wide_sources, set())
+        if len(held_wide) + len(held_narrow) == before:
             break
     report = True
     for top in _own_children(tree):
-        visit(top, request_context, module_bound)
+        visit(top, wide_sources, set())
     return found
 
 
@@ -6189,6 +6159,9 @@ def test_changed_capped_reader_is_reported_at_its_definition() -> None:
 #: A parameter's aliases and augmented assignments cannot absorb request taint.
 _CONTAINER_BYPASSES = {
     "alias update": "    alias = dest\n    alias.update(id=request.headers['x'])",
+    "reassigned parameter": (
+        "    dest = dest or []\n    dest.append(request.headers['x'])"
+    ),
     "in-place union": "    pad = 0\n    dest |= {'id': request.headers['x']}",
     "in-place extend": "    pad = 0\n    dest += [request.headers['x']]",
     "alias in-place union": "    alias = dest\n    alias |= {'id': request.headers['x']}",
@@ -6279,6 +6252,11 @@ _OUTER_STORES: dict[str, tuple[str, int]] = {
         "    SEEN.append(request.headers['x'])\n",
         4,
     ),
+    "module variable called list": (
+        "list = []\ndef f(request: Request):\n    v = request.headers['x'].lower()\n"
+        "    list.append(v)\n",
+        4,
+    ),
     "enclosing function's list": (
         "def outer():\n    seen = []\n    def f(request: Request):\n"
         "        seen.append(request.headers['x'])\n    return f, seen\n",
@@ -6329,6 +6307,15 @@ _REQUEST_CONTEXT_SINKS: dict[str, tuple[str, int]] = {
     "module-level saved getter": (
         "read = _HTTP_REQUEST.get\ndef f():\n    logger.info(read())\n",
         3,
+    ),
+    "saved header getter": (
+        "def f(request: Request):\n    read = request.headers.get\n"
+        "    logger.info(read('x'))\n",
+        3,
+    ),
+    "received message": (
+        "async def app(scope, receive, send):\n    logger.info(await receive())\n",
+        2,
     ),
     "raise": ("def f():\n    raise ValueError(_HTTP_REQUEST.get())\n", 2),
     "module container": (
@@ -6413,6 +6400,97 @@ def test_shadowing_name_cannot_hide_request_taint(shape: str) -> None:
     assert _request_metadata_sinks(ast.parse(source), transport=False) == [line]
 
 
+_V = "def outer(request: Request):\n    v = request.headers['x']\n"
+
+#: A default or a decorator is evaluated in the enclosing scope, and a parameter
+#: carries its default's value into the function.
+_ENCLOSING_SCOPE_SINKS: dict[str, tuple[str, int]] = {
+    "default": (_V + "    def g(v=v):\n        logger.info(v)\n", 4),
+    "keyword-only default": (_V + "    def g(*, v=v):\n        logger.info(v)\n", 4),
+    "request default": (
+        "def outer(request: Request):\n    def g(request=request):\n"
+        "        logger.info(request.url)\n",
+        3,
+    ),
+    "default in a response": (
+        _V + "    def g(v=v):\n        return JSONResponse({'e': v})\n",
+        4,
+    ),
+    "call in a decorator": (_V + "    @log(v)\n    def g(v):\n        pass\n", 3),
+    "call in a default": (_V + "    def g(v=log(v)):\n        pass\n", 3),
+    "default under another name": (
+        _V + "    def g(a, w=v):\n        logger.info(w)\n",
+        4,
+    ),
+    "keyword-only default under another name": (
+        _V + "    def g(*, a, w=v):\n        logger.info(w)\n",
+        4,
+    ),
+    "lambda default": (_V + "    return lambda w=v: logger.info(w)\n", 3),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_ENCLOSING_SCOPE_SINKS))
+def test_enclosing_scope_expression_is_scanned(shape: str) -> None:
+    source, line = _ENCLOSING_SCOPE_SINKS[shape]
+    assert _request_metadata_sinks(ast.parse(source), transport=False) == [line]
+
+
+#: A store is excused only by the request itself, never by an object that is
+#: tainted through a wider source: each store is reported.
+_UNEXCUSED_STORES: dict[str, tuple[str, list[int]]] = {
+    "application state from the context": (
+        "def f(request: Request):\n"
+        "    _HTTP_REQUEST.get()[0]['app'].state.last = request.headers['x']\n",
+        [2],
+    ),
+    "context or a module dict": (
+        "SEEN = {}\ndef f(request: Request):\n    d = _HTTP_REQUEST.get() or SEEN\n"
+        "    d['k'] = request.headers['x']\n",
+        [4],
+    ),
+    "method of an object from the context": (
+        "def f(request: Request):\n"
+        "    _HTTP_REQUEST.get()[0]['app'].record(request.headers['x'])\n",
+        [2],
+    ),
+    "attribute held from the context": (
+        "class C:\n    def f(self, request: Request):\n"
+        "        self.app = _HTTP_REQUEST.get()[0]['app']\n"
+        "        self.app.last = request.headers['x']\n",
+        [4],
+    ),
+    "result of a saved getter": (
+        "def f(request: Request):\n    read = request.app.get\n    d = read('cache')\n"
+        "    d['k'] = request.headers['x']\n",
+        [4],
+    ),
+    "parameter with a tainted default": (
+        "def outer(request: Request):\n    def g(cache=request.app.cache):\n"
+        "        cache['k'] = request.headers['x']\n",
+        [3],
+    ),
+    "dict filled by an unbound update": (
+        "def f(request: Request):\n    own = {}\n"
+        "    dict.update(own, x=request.headers['x'])\n"
+        "    own['k'] = request.headers['x']\n",
+        [4],
+    ),
+    "module list stored into, then logged": (
+        "SEEN = []\ndef f(request: Request):\n    SEEN.append(request.headers['x'])\n"
+        "    logger.info(SEEN)\n",
+        [3, 4],
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_UNEXCUSED_STORES))
+def test_wider_source_cannot_excuse_a_store(shape: str) -> None:
+    source, lines = _UNEXCUSED_STORES[shape]
+    found = _request_metadata_sinks(ast.parse(source), transport=False)
+    assert sorted(found) == lines
+
+
 #: A container the function made itself may hold request values, and other
 #: context variables and untainted module stores are not reported.
 _OWNED_STORES: dict[str, str] = {
@@ -6436,6 +6514,8 @@ _OWNED_STORES: dict[str, str] = {
     "    SEEN.append('seen')\n",
     "decision in a module list": "SEEN = []\ndef f(request: Request):\n"
     "    SEEN.append(request.headers.get('x') == 'y')\n",
+    "comprehension target called like a global": "def f(request: Request):\n"
+    "    global SEEN\n    return [SEEN for SEEN in request.headers]\n",
     "context presence": "def f():\n    if _HTTP_REQUEST.get() is None:\n"
     "        logger.info('no request')\n",
     "context set and reset": "def f(scope):\n    token = _HTTP_REQUEST.set((scope, 1))\n"
