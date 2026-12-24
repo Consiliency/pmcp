@@ -315,8 +315,11 @@ def _remove_owned(root: Path) -> None:
             return  # chmod would follow the link out of the scratch
         if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
             # The attribute belongs to the file, not to this name for it.
+            # With an errno, because rmtree sets the exception's filename, and
+            # without one that replaces the message.
             raise PermissionError(
-                f"read-only file has other hard links, not changed: {target}"
+                errno.EPERM,
+                f"read-only file has other hard links, not changed: {target}",
             )
         os.chmod(target, stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
 
