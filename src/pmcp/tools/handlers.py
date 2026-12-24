@@ -388,10 +388,14 @@ _GATING_TOOL_CALL: ContextVar[bool] = ContextVar("pmcp_gating_tool_call", defaul
 
 
 class _LazyStartRefused(Exception):
-    """The server a tool call needs may not be started now; ``output`` says why."""
+    """The server a tool call needs may not be started now; ``output`` says why.
+
+    Its own text is only the state: ``output`` repeats the server name the
+    caller sent, and an exception's text is logged where nothing handles it.
+    """
 
     def __init__(self, output: LifecycleServerOutput) -> None:
-        super().__init__(output.message)
+        super().__init__(f"Lazy start refused: {output.auth_state}")
         self.output = output
 
 

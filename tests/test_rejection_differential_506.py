@@ -17,7 +17,13 @@ on purpose since, each derived from its cause rather than recorded again:
   The server stays ``lazy``, so there is no instance to stop afterwards;
 * ``config_status`` reports ``credential_unavailable`` from its own lookup
   before the first refresh, and over a provider's challenge
-  (Consiliency/pmcp#497).
+  (Consiliency/pmcp#497);
+* a lazy start that fails names its real cause (``npx`` is missing, the
+  credential's lookup failed), not ``config_changed``: it uses the current
+  definition, not the one registered before the key changed
+  (Consiliency/pmcp#507, #496);
+* ``connect_server`` on a running server whose credential changed since it
+  started says so (Consiliency/pmcp#496).
 
 Nothing is contacted:
 ``npx`` is a fake that speaks MCP, nothing else is on ``PATH``, and ``op`` is

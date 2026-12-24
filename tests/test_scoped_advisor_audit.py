@@ -38,7 +38,7 @@ from pmcp.scoped_advisor_audit import (
     validate_scoped_advisor_audit,
 )
 from pmcp.server import GatewayServer
-from pmcp.types import InvokeInput
+from pmcp.types import AuthMetadataInfo, InvokeInput, LifecycleServerOutput
 from tests.conftest import MockClientManager, create_tool_info
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -1515,6 +1515,37 @@ def test_open_containers_see_every_nullable_object_argument() -> None:
     }
 
 
+def _refused_lazy_start() -> LifecycleServerOutput:
+    """The refusal of a tool call's lazy start, as `_resolve_lifecycle_target`
+    builds one, with generated values wherever it can hold text the caller
+    sent: the server name is cut out of the call's `tool_id` and repeated in
+    the message, the errors and the next step, and the variable names and
+    URLs of a server the agent registered reach the rest."""
+
+    def sent(shape: str, index: int) -> str:
+        return " ".join(_generated_value(shape, tag, index) for tag in _TAGS)
+
+    server = sent("tool_id", 0)
+    return LifecycleServerOutput(
+        ok=False,
+        server=server,
+        action="connect",
+        prior_status="lazy",
+        new_status="lazy",
+        message=f"Server '{server}' requires authentication. "
+        f"Set one of: {sent('correlation', 1)}",
+        errors=[f"Missing authentication environment variable for '{server}'"],
+        missing_env_vars=[sent("correlation", 1), sent("digest", 2)],
+        auth_state="missing_auth",
+        auth_methods=["api_key"],
+        auth_metadata=AuthMetadataInfo(
+            oidc_issuer_url=sent("url", 3),
+            diagnostics=[f"Not verified: {sent('url', 3)}"],
+        ),
+        next_step=f"gateway.auth_connect(server_name='{server}')",
+    )
+
+
 #: Constructor arguments for raised exception classes whose `__init__` needs
 #: more than a message. A new such class fails `_raised_exceptions` loudly.
 _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
@@ -1539,6 +1570,8 @@ _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
     "SseEventLimitExceeded": (1048576,),
     # A resource read refusal takes only a fixed reason code (v14 REPAIR R8).
     "ResourceReadRefused": ("ambiguous_uri",),
+    # A refused lazy start (Consiliency/pmcp#507) holds the whole refusal.
+    "_LazyStartRefused": (_refused_lazy_start(),),
 }
 
 
