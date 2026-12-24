@@ -1230,6 +1230,40 @@ def test_startup_removes_op_names_and_never_loads_them_from_files(
     assert not any(n.startswith("OP_") for n in os.environ)
 
 
+@pytest.mark.parametrize(
+    "name", ["OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "OP_SESSION_abc"]
+)
+def test_a_library_process_never_answers_an_op_name_from_its_environment(
+    host: Host, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """T6: a program that uses pmcp as a library can set the name after the
+    startup load removed it. A lookup refuses it, typed and value-free."""
+    _start(host)
+    assert env_store.credential_value(name) is None
+    monkeypatch.setenv(name, TOKEN)
+    for lookup in (env_store.credential_value, env_store.credential_value_sourced):
+        with pytest.raises(CredentialUnavailableError) as raised:
+            lookup(name)
+        assert raised.value.reason == cs.OP_NAME_NOT_ALLOWED
+        assert TOKEN not in str(raised.value)
+    assert env_store.credential_unavailable_reason([name]) == cs.OP_NAME_NOT_ALLOWED
+
+
+def test_a_store_value_never_expands_an_op_name_from_the_environment(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T6: ``X=${OP_SERVICE_ACCOUNT_TOKEN}`` would hand the token to a server
+    under another name. A fresh ``pmcp`` process expands it to nothing."""
+    host.write_store(
+        f"{NAMESPACED}=${{OP_SERVICE_ACCOUNT_TOKEN}}\nOTHER_KEY=${{ORDINARY}}\n"
+    )
+    _start(host)
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", TOKEN)
+    monkeypatch.setenv("ORDINARY", "ordinary-value")
+    assert env_store.credential_value(NAMESPACED) is None
+    assert env_store.credential_value("OTHER_KEY") == "ordinary-value"
+
+
 # --------------------------------------------------------------------------- #
 # Remote headers (plan 3.2.7)
 # --------------------------------------------------------------------------- #
@@ -2006,13 +2040,40 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
     assert env["PLAIN_API_KEY"] == "plain-value-123"
 
 
-def test_register_discovered_server_marks_the_entry_discovered() -> None:
-    import inspect
-
+def test_a_registered_discovered_server_never_receives_a_resolved_reference(
+    host: Host, fake_npm_registry: dict[str, str]
+) -> None:
+    """The entry ``gateway.register_discovered_server`` itself builds, taken to
+    a spawn: a stored reference under its key is refused with no ``op`` call."""
+    from pmcp.policy.policy import PolicyManager
     from pmcp.tools.handlers import GatewayTools
+    from tests.test_tools import MockClientManager
 
-    source = inspect.getsource(GatewayTools.register_discovered_server)
-    assert 'entry_origin="discovered"' in source
+    fake_npm_registry["agent-pkg"] = "1.0.0"
+    host.write_token()
+    host.write_store(f"AGENT_PKG_TOKEN={REF}\n")
+    _start(host)
+    tools = GatewayTools(
+        client_manager=MockClientManager(),
+        policy_manager=PolicyManager(),
+        project_root=host.root,
+    )
+    out = _run(
+        tools.register_discovered_server(
+            {
+                "server_name": "agent-srv",
+                "package": "agent-pkg",
+                "env_vars": ["AGENT_PKG_TOKEN"],
+            }
+        )
+    )
+    assert out.ok, out.message
+    entry = tools._discovered_server_configs["agent-srv"]
+    for build in (manifest_server_to_config, build_install_child_env):
+        with pytest.raises(CredentialUnavailableError) as raised:
+            build(entry, host.root)
+        assert raised.value.reason == cs.REFERENCE_NOT_ALLOWED_HERE
+    assert host.op.calls() == []
 
 
 # --- smaller round-1 items ------------------------------------------------------
@@ -2512,6 +2573,7 @@ def _refresh_with_a_concurrent_replacement(
         async def connect_all(
             self, configs: list[Any], retry: bool = True, *, prepared: Any = None
         ) -> list[str]:
+            self.prepared = prepared
             return await super().connect_all(configs, retry)
 
     manager = Manager()
@@ -2561,6 +2623,8 @@ def test_gateway_refresh_starts_the_replacement_when_it_resolves(
     )
     assert not any("credential_unavailable" in e for e in out.errors or [])
     assert manager.connected_configs[-1] is replacement
+    # The replacement's own resolution is what the spawn is handed.
+    assert manager.prepared["brightdata"].overlay == {LEGACY: VALUE}
 
 
 def test_the_lifecycle_rechecks_a_stored_host_reason(
@@ -2586,3 +2650,155 @@ def test_the_lifecycle_rechecks_a_stored_host_reason(
     host.write_token()
     _run(tools.connect_server({"server_name": "brightdata"}))
     assert "connect_server:brightdata" in manager.events
+
+
+def test_the_lifecycle_clears_a_host_reason_that_no_longer_holds(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The success half of the re-check: the entry was built without its token,
+    and the token is there when the lifecycle looks again. The stored reason is
+    cleared on the config that is started."""
+    import pmcp.tools.handlers as handlers
+    from pmcp.policy.policy import PolicyManager
+    from tests.test_tools import MockClientManager
+
+    host.write_store(f"{NAMESPACED}={REF}\n")
+    _start(host)
+    real = handlers.manifest_server_to_config
+    built: list[str | None] = []
+
+    def token_arrives_after_the_build(*args: Any, **kwargs: Any) -> Any:
+        config = real(*args, **kwargs)
+        built.append(config.credential_unavailable)
+        host.write_token()
+        return config
+
+    monkeypatch.setattr(
+        handlers, "manifest_server_to_config", token_arrives_after_the_build
+    )
+    manager = MockClientManager()
+    tools = handlers.GatewayTools(
+        client_manager=manager, policy_manager=PolicyManager()
+    )
+    monkeypatch.setattr(tools, "_load_provisioned_registry", lambda: {})
+    _run(tools.connect_server({"server_name": "brightdata"}))
+    assert built[0] == cs.OP_NOT_CONFIGURED
+    assert manager.connected_configs[-1].credential_unavailable is None
+
+
+# =========================================================================== #
+# Integration tests asked for by Consiliency/pmcp#502
+# =========================================================================== #
+
+
+def _update_brightdata(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, list[Any], list[Any]]:
+    """``gateway.update_server`` for the shipped entry with a stored reference:
+    its answer, the envs its probe was spawned with, and the envs the npm
+    identity gate was given. The probe reports failure, so nothing restarts."""
+    import pmcp.tools.handlers as handlers
+    from pmcp.policy.policy import PolicyManager
+    from tests.test_tools import MockClientManager
+
+    host.write_store(f"{NAMESPACED}={REF}\n")
+    _start(host)
+    tools = handlers.GatewayTools(
+        client_manager=MockClientManager(),
+        policy_manager=PolicyManager(),
+        project_root=host.root,
+    )
+    monkeypatch.setattr(tools, "_load_provisioned_registry", lambda: {})
+    gate_envs: list[Any] = []
+    probe_envs: list[Any] = []
+
+    def gate(_command: str, _args: Any, env: Any = None, _cwd: Any = None) -> Any:
+        gate_envs.append(env)
+        return "npm", "@brightdata/mcp"
+
+    async def probe(_command: list[str], env: Any = None) -> tuple[bool, str]:
+        probe_envs.append(env)
+        return False, f"probe printed {(env or {}).get(LEGACY)}"
+
+    monkeypatch.setattr(handlers, "detect_package_type", gate)
+    monkeypatch.setattr(
+        handlers, "_detect_effective_version_pin", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(tools, "_run_update_probe_command", probe)
+    out = _run(tools.update_server({"server_name": "brightdata"}))
+    return out, probe_envs, gate_envs
+
+
+def test_the_update_probe_gets_the_resolved_value(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.write_token()
+    out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
+    (env,) = probe_envs
+    assert env[LEGACY] == VALUE
+    assert REF not in env.values() and TOKEN not in env.values()
+    assert not out.ok
+    assert VALUE not in out.message and "op://" not in out.message
+
+
+def test_the_update_probe_is_not_started_when_the_lookup_fails(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.write_token()
+    host.op.table({"*": {"exit": 1, "stderr": "401 Unauthorized"}})
+    out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
+    assert probe_envs == []
+    assert not out.ok
+    assert "credential_unavailable (auth_failed)" in out.message
+
+
+def test_the_npm_gate_receives_names_with_empty_values(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every declared key reaches the gate, so it still fails closed on a name;
+    neither a reference nor a value does."""
+    host.write_token()
+    _out, _probe, gate_envs = _update_brightdata(host, monkeypatch)
+    assert gate_envs and all(env.keys() >= {LEGACY} for env in gate_envs)
+    assert all(value == "" for env in gate_envs for value in env.values())
+
+
+def test_a_project_store_reference_stops_only_the_server_that_reads_it(
+    host: Host,
+) -> None:
+    """Plan 3.6: ``.env.pmcp`` holds a reference; the other servers load as
+    they are, whatever their order in the file."""
+    host.write_token()
+    (host.root / ".env.pmcp").write_text(f"{NAMESPACED}={REF}\n")
+    _start(host)
+    healthy = {"command": "true", "env": {"PLAIN": "value-1"}}
+    user = host.home / ".mcp.json"
+    user.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "before": healthy,
+                    "brightdata": {"command": "npx", "args": ["-y", "@brightdata/mcp"]},
+                    "after": healthy,
+                }
+            }
+        )
+    )
+    configs = {
+        config.name: config
+        for config in load_configs(project_root=host.root, user_config_paths=[user])
+    }
+    assert {name: c.credential_unavailable for name, c in configs.items()} == {
+        "before": None,
+        "brightdata": cs.REFERENCE_NOT_ALLOWED_HERE,
+        "after": None,
+    }
+    assert configs["before"].config.env == {"PLAIN": "value-1"}
+    assert configs["after"].config.env == {"PLAIN": "value-1"}
+    manager = _manager(host)
+    assert _run(manager.prepare_spawn(configs["before"])).overlay == {}
+    assert _run(manager.prepare_spawn(configs["after"])).overlay == {}
+    with pytest.raises(CredentialUnavailableError) as raised:
+        _run(manager.prepare_spawn(configs["brightdata"]))
+    assert raised.value.reason == cs.REFERENCE_NOT_ALLOWED_HERE
+    assert host.op.calls() == []

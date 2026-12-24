@@ -1585,14 +1585,15 @@ you write one, but two of these changes apply to everyone: the `OP_*` and
   passed through unchanged unless that server's entry in your own config sets
   `"resolve_secret_refs": true`. A project `.mcp.json` cannot opt in. An
   `op run` server that signed in with a token from the gateway's environment
-  must now name that variable in its own `env` (see below).
+  must now set that variable in its own `env` (see below).
 - A reference reached by a credential lookup was previously passed to the
   server as a literal key, which worked only if the server's own command
   resolved it (such as `op run`); it is now resolved when it is in your user
   store and refused otherwise (`credential_unavailable`,
   `reference_not_allowed_here`). To keep an `op run` server, put the reference
-  and its token in that server's own `env`, or move the reference to the user
-  store.
+  and its token in that server's own `env`. If you move the reference to the
+  user store instead, pmcp resolves it with its own service account and the
+  server receives the value: it no longer needs `op run` for that key.
 - **pmcp never takes the service-account token, or any `OP_*` control
   variable, from the environment or a file it loads**:
   `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_CONNECT_HOST`,
@@ -1600,7 +1601,9 @@ you write one, but two of these changes apply to everyone: the `OP_*` and
   `CREDENTIALS_DIRECTORY` are removed from pmcp's environment at startup,
   ignored in `~/.env` and the user store, refused by `pmcp secrets set` and `pmcp secrets sync`
   and `gateway.auth_connect`, and no longer inherited by the servers pmcp
-  starts. A server that needs its own token must name it in its own `env`.
+  starts. A server that needs its own token must set the token's value in its
+  own `env`: pmcp passes `env` values as written and does not expand `${VAR}`
+  there.
 - A reference-shaped value in the user store or `~/.env` is no longer put
   into pmcp's environment, so no server inherits it. pmcp's own variables are
   never references: a reference-shaped `PMCP_*` value is ignored with a
@@ -1632,6 +1635,8 @@ you write one, but two of these changes apply to everyone: the `OP_*` and
 
 ```bash
 sudo chown "$(id -un)" ~/.config/pmcp/pmcp.env.lock
+# pmcp.env is a link: the lock is beside its target
+sudo chown "$(id -un)" "$(readlink -f ~/.config/pmcp/pmcp.env).lock"
 ```
 
 - The project store and Windows are unchanged.
@@ -1655,8 +1660,9 @@ it; a network that blocks the request sees no change.
   now with a warning and a `gateway.config_status` diagnostic. A gateway tool
   call with an `auth_check` argument is rejected; a downstream tool's own
   arguments (`gateway.invoke`'s `arguments`) are not affected.
-- `certifi` is now a direct dependency (it was already installed through
-  `httpx`).
+- `certifi>=2026.10.19` is now a direct dependency (it was already installed
+  through `httpx`, with no such floor): an environment that pins an older
+  `certifi` must raise the pin.
 
 ## Rolling back to 2.7.3
 

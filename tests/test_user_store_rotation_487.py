@@ -965,3 +965,59 @@ def test_doctor_names_a_tenant_store_layer(host: Host) -> None:
         f"{NAMESPACED} is set in more than one place (user store, tenant store)" in m
         for m in _messages(host)
     )
+
+
+def _tenant_store(host: Host, tenant_id: str, text: str) -> Path:
+    path = host.root / ".pmcp" / "tenants" / tenant_id / "pmcp.env"
+    path.parent.mkdir(parents=True)
+    path.write_text(text)
+    return path
+
+
+def test_doctor_reads_each_tenant_store_once(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Consiliency/pmcp#498: once per run, not once per key."""
+    from pmcp.cli_commands import doctor
+
+    stores = [
+        _tenant_store(host, "t1", f"{NAMESPACED}=from-t1\n"),
+        _tenant_store(host, "t2", "BRAVE_API_KEY=from-t2\n"),
+    ]
+    # A refused reference: the other collector that lists layers.
+    host.write_store("BRAVE_API_KEY=op://v/i\n")
+    _start(host)
+    real = env_store.read_confined
+    read: list[Path] = []
+
+    def counting(path: Path, *args: Any, **kwargs: Any) -> bytes | None:
+        read.append(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(env_store, "read_confined", counting)
+    checks = doctor.collect_credential_diagnostics(host.root)
+    checks += doctor.collect_credential_sources(host.root)
+    assert sorted(p for p in read if "tenants" in p.parts) == stores
+    assert any("tenant store" in message for _area, _level, message in checks)
+
+
+def test_doctor_never_reads_an_oversized_tenant_store(
+    host: Host, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Consiliency/pmcp#498: the file is refused and counted, by neither its
+    path nor its content; a store at the limit is still read."""
+    line = f"{NAMESPACED}=from-tenant\n"
+    limit = env_store.TENANT_SCAN_MAX_BYTES
+    padded = line + "#" * (limit - len(line))
+    store = _tenant_store(host, "t1", padded)
+    host.write_store(f"{NAMESPACED}=from-store\n")
+    _start(host)
+    both = "(user store, tenant store)"
+    assert any(both in message for message in _messages(host))
+    store.write_text(padded + "#")
+    messages = _messages(host)
+    assert not any("tenant store)" in message for message in messages)
+    (warning,) = [m for m in messages if "were not read" in m]
+    assert warning.startswith("1 tenant store file(s)")
+    shown = "\n".join(messages) + capsys.readouterr().err
+    assert "from-tenant" not in shown and str(store) not in shown

@@ -2251,7 +2251,7 @@ at the next restart of the server, without restarting the gateway.
   `token_invalid`, `op_missing`, `op_untrusted`, `auth_failed`, `not_found`,
   `rate_limited`, `network`, `timeout`, `output_invalid`,
   `reference_unsupported`, `reference_not_allowed_here`,
-  `remote_reference_unsupported`), is not started, and a running instance
+  `remote_reference_unsupported`, `op_name_not_allowed`), is not started, and a running instance
   is left running by a failed restart or refresh. Never a stale value, an
   empty one, or the literal reference.
 - **Remote servers**: a reference in a remote header is refused in this

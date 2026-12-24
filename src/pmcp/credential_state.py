@@ -36,7 +36,9 @@ TIMEOUT = "timeout"
 OP_MISSING = "op_missing"
 OP_UNTRUSTED = "op_untrusted"
 OUTPUT_INVALID = "output_invalid"
-#: An opted-in server names an ``OP_*`` variable in its own env (plan 3.2.4).
+#: An opted-in server names an ``OP_*`` variable in its own env (plan 3.2.4),
+#: or a credential lookup finds a 1Password control name in the process
+#: environment (plan 3.1).
 OP_NAME_NOT_ALLOWED = "op_name_not_allowed"
 #: The server's config changed while its references were being resolved, twice
 #: (plan 3.5): retryable.

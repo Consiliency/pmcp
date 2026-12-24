@@ -576,15 +576,26 @@ def atomic_write(
     return Path(path)
 
 
+class FileTooLargeError(ConfinedWriteError):
+    """A confined read's file is larger than the caller's ``max_bytes``."""
+
+
 def read_confined(
-    path: Path, confine_to: Path, label: str = "project", verb: str = "write"
+    path: Path,
+    confine_to: Path,
+    label: str = "project",
+    verb: str = "write",
+    *,
+    max_bytes: int | None = None,
 ) -> bytes | None:
     """Read a repository-controlled file by the same walk a write takes, or refuse.
 
     ``None`` when it does not exist yet (or the root does not). Any symlink, a
     non-regular file, a file swapped between its ``lstat`` and its open: a
     ``ConfinedWriteError`` -- nothing is read. ``verb`` names what the caller
-    was doing ("write", "read", "load") in the refusal.
+    was doing ("write", "read", "load") in the refusal. With ``max_bytes``, a
+    larger file is a :class:`FileTooLargeError`, and never more than one byte
+    past the limit is read, whatever size the file claimed.
     """
     if is_absent(confine_to):
         return None
@@ -614,7 +625,14 @@ def read_confined(
             opened = os.fstat(handle.fileno())
             if not stat.S_ISREG(opened.st_mode) or not _same_file(walk.entry, opened):
                 raise changed
-            return handle.read()
+            if max_bytes is None:
+                return handle.read()
+            data = handle.read(max_bytes + 1) if opened.st_size <= max_bytes else None
+            if data is None or len(data) > max_bytes:
+                raise FileTooLargeError(
+                    f"{refusing(verb)} {walk.name}: it is larger than {max_bytes} bytes"
+                )
+            return data
     finally:
         walk.close()
 
