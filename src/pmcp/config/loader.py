@@ -2067,6 +2067,7 @@ def with_current_credential(
     out. Raises :class:`CredentialUnavailableError` when a store cannot be read.
     """
     lookup = config.credential_lookup
+    config = config.model_copy()  # shallow: only replace its attributes
     value: str | None = None
     if lookup is not None:
         find = _credential_value_for(project_root)
@@ -2085,19 +2086,13 @@ def with_current_credential(
                     if lookup.discovered
                     else getattr(value, "source", "unknown")
                 )
-            config = config.model_copy(
-                update={
-                    "config": config.config.model_copy(update={"env": env or None}),
-                    "credential_sources": sources,
-                    "auth_check": lookup.auth_check if value else None,
-                }
-            )
-    return (
-        config.model_copy(
-            update={"credential_unavailable": _static_reference_failure(config)}
-        ),
-        bool(value),
-    )
+            run = config.config.model_copy()
+            run.env = env or None
+            config.config = run
+            config.credential_sources = sources
+            config.auth_check = lookup.auth_check if value else None
+    config.credential_unavailable = _static_reference_failure(config)
+    return config, bool(value)
 
 
 def _run_package(args: Sequence[str]) -> str | None:
