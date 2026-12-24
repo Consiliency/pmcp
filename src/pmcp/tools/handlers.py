@@ -390,6 +390,15 @@ _LAST_AUDIT: ContextVar[GatewayAuditEvent | None] = ContextVar(
 _GATING_TOOL_CALL: ContextVar[bool] = ContextVar("pmcp_gating_tool_call", default=False)
 
 
+#: Manifest overlays, highest precedence first: their ``entry_origin``, and what
+#: to call them in an answer.
+_OVERLAYS_BY_PRECEDENCE = (
+    ("env_overlay", "the manifest overlay in $PMCP_MANIFEST_PATH"),
+    ("project_overlay", "the project's .pmcp/manifest.yaml"),
+    ("operator_overlay", "~/.pmcp/manifest.yaml"),
+)
+
+
 class _LazyStartRefused(Exception):
     """The server a tool call needs may not be started now; ``output`` says why.
 
@@ -1578,7 +1587,7 @@ class GatewayTools:
         registered = lazy_configs().get(server_name) if callable(lazy_configs) else None
         denied = failure is not None and failure.auth_state == "policy_denied"
         if registered is not None and not denied:
-            self._refuse_if_definition_is_gone(registered, config, lookup)
+            self._refuse_replacement(registered, config, lookup)
         if failure is not None:
             if lookup is None and not denied:
                 # No definition has the name any more, so none says what it
@@ -1592,67 +1601,67 @@ class GatewayTools:
         if config is not None:
             self._update_lazy_registration(config)
 
-    def _refuse_if_definition_is_gone(
+    def _refuse_replacement(
         self,
         registered: ResolvedServerConfig,
         found: ResolvedServerConfig | None,
         lookup: _LifecycleLookup | None,
     ) -> None:
-        """Never let a tool call put another definition in a config entry's place.
+        """Never let a tool call start a definition only another one was hiding.
 
-        A config file that is half-saved, or edited and not approved again, is
-        read as if it were not there, and the name then finds the manifest's
-        entry or one in another config file. Starting that could widen what
-        the operator restricted (the manifest's ``filesystem`` serves ``/``),
-        so the call is refused: the registration stays, unused, until the file
-        can be read again or ``gateway.refresh`` decides.
+        A file that is half-saved, or edited and not approved again, is read as
+        if it were not there, and the name then finds what that file overrode.
+        Starting that could widen what the operator restricted (the shipped
+        ``filesystem`` serves ``/``). The one rule: ``found`` may replace
+        ``registered`` when it has the same ``origin``, or when every file and
+        overlay that could override either of them was read in full and no
+        longer defines the name. Otherwise the call is refused and the
+        registration stays, unused.
 
-        A name that no definition has any more is left to start as registered,
-        except with a credential from pmcp's stores: whether that one still
-        exists can no longer be looked up.
+        Stricter for a config entry: the manifest or an agent's registration
+        never takes its place in a tool call, even when it was removed. A name
+        that nothing defines any more starts as registered, except with a
+        credential from pmcp's stores: whether that one still exists can no
+        longer be looked up.
         """
-        source = registered.source
-        unusable: str | None = None
-        if source == "manifest":
-            if lookup is not None or not registered.credential_sources:
+        gone = False
+        if lookup is None:
+            if not registered.credential_sources:
                 return
-        elif lookup == "configured":
-            # A config that overrides the registered one wins whatever the
-            # other file says; one it overrides stands in only for an entry
-            # that was really removed.
-            order = ("project", "user", "custom")
-            if found is None or order.index(found.source) <= order.index(source):
-                return
-            unusable = self._unusable_config(source)
-            if unusable is None:
-                return
-        elif lookup is None and not registered.credential_sources:
-            return
-        else:
-            unusable = self._unusable_config(source)
+            gone = True
+        elif lookup != "configured" and registered.source != "manifest":
+            gone = True
+        elif found is None or found.origin == registered.origin:
+            return  # Refused for a reason of its own, or the same definition.
 
         name = registered.name
-        code = ErrorCode.E203_SERVER_NOT_FOUND
-        reason = "its entry is no longer in the configuration"
-        next_step = (
-            "Restore the entry, then retry. gateway.refresh applies the current "
-            "configuration instead, which can make pmcp's own server of that "
-            "name available."
-        )
-        if unusable == PROJECT_SOURCE_NOT_APPROVED:
-            code = ErrorCode.E102_CONFIG_INVALID
-            reason = "the project's .mcp.json, which defines it, is not approved"
+        code = ErrorCode.E102_CONFIG_INVALID
+        blocked = self._unusable_origin(registered, found)
+        if blocked is not None:
+            what, problem = blocked
+            reason = f"{what}, which may define it, {problem}"
             next_step = (
-                "Review the project's .mcp.json, approve it with `pmcp trust "
-                "approve <path>`, then retry."
+                f"Review {what}, approve it with `pmcp trust approve <path>`, "
+                "then retry."
+                if problem == "is not approved"
+                else f"Fix {what}, then retry."
             )
-        elif unusable is not None:
-            code = ErrorCode.E102_CONFIG_INVALID
-            reason = f"the {source} config file that defines it cannot be read"
+        elif gone:
+            code = ErrorCode.E203_SERVER_NOT_FOUND
+            reason = "its entry is no longer in the configuration"
             next_step = (
-                f"Fix the {source} config file (gateway.config_status shows its "
-                "path), then retry."
+                "Restore the entry, then retry. gateway.refresh applies the current "
+                "configuration instead, which can make pmcp's own server of that "
+                "name available."
             )
+        else:
+            # Everything was read just now, but maybe not when `found` was: a
+            # save that finished in between must not count as a removal.
+            again, _failure, _lookup = self._resolve_for_tool_call(name, starting=True)
+            if again is not None and found is not None and again.origin == found.origin:
+                return
+            reason = "its configuration changed while it was being read"
+            next_step = "Retry."
         logger.warning(f"Not starting {name} for a tool call: {reason}")
         message = (
             f"Server '{name}' was not started: {reason}. pmcp does not start "
@@ -1673,21 +1682,58 @@ class GatewayTools:
             code,
         )
 
-    def _unusable_config(self, kind: str) -> str | None:
-        """Why a config file of this kind is not read now, or ``None``."""
+    def _unusable_origin(
+        self, registered: ResolvedServerConfig, found: ResolvedServerConfig | None
+    ) -> tuple[str, str] | None:
+        """The first origin that may define the name and cannot say: (what, why).
+
+        In precedence order, down to the lower of the two definitions' origins;
+        all of them when either is not recorded. An origin above ``found`` that
+        still has an entry for the name holds one pmcp could not use.
+        """
+        name = registered.name
+        used = found.origin if found is not None else ()
+        pending = {*(registered.origin or ("unknown",)), *(used or ("unknown",))}
+        above = True
         try:
             for source in load_config_sources(
                 project_root=self._project_root,
                 custom_config_path=self._custom_config_path,
             ):
-                if source.source != kind:
-                    continue
+                what = {
+                    "project": "the project's .mcp.json",
+                    "user": "a user config file (see gateway.config_status)",
+                    "custom": "the custom config file (see gateway.config_status)",
+                }[source.source]
+                above = above and str(source.path) not in used
                 if source.error == PROJECT_SOURCE_NOT_APPROVED:
-                    return source.error
+                    return what, "is not approved"
                 if config_source_unusable(source):
-                    return source.error or "unreadable"
+                    return what, "cannot be read"
+                if above and name in ((source.raw_data or {}).get("mcpServers") or ()):
+                    return what, "has an entry for it that pmcp cannot use"
+                pending.discard(str(source.path))
+                if not pending:
+                    return None
+            gaps = getattr(self._read_manifest(), "overlay_gaps", ())
+            for origin, what in _OVERLAYS_BY_PRECEDENCE:
+                above = above and origin not in used
+                for gap_origin, problem, server in gaps:
+                    if gap_origin != origin:
+                        continue
+                    if server is None:
+                        return what, (
+                            "is not approved"
+                            if problem == "not_approved"
+                            else "cannot be read"
+                        )
+                    if above and server == name:
+                        return what, "has an entry for it that pmcp cannot use"
+                pending.discard(origin)
+                if not pending:
+                    return None
         except Exception:  # noqa: BLE001 - it cannot be read, whatever it raised
-            return "unreadable"
+            return "the configuration", "cannot be read"
         return None
 
     async def _recheck_lazy_start(self, server_name: str) -> None:

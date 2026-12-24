@@ -1310,13 +1310,13 @@ def load_configs(
         name: str,
         config: McpServerConfig,
         source: Literal["project", "user", "custom"],
-        base_path: Path,
+        path: Path,
     ) -> ResolvedServerConfig | None:
         trusted_hints = source in ("user", "custom") and config.trust_tool_hints
         if isinstance(config, RemoteMcpServerConfig):
             resolved_config: McpServerConfig = config
         else:
-            normalized = normalize_server_config(config, base_path)
+            normalized = normalize_server_config(config, path.parent)
             # One manifest entry must never abort loading every other config
             # (Consiliency/pmcp#342 rev 4). If inheriting its defaults fails,
             # this configured entry loads without them, exactly as when the
@@ -1363,8 +1363,18 @@ def load_configs(
             credential_sources = _configured_credential_sources(
                 normalized, local_merged, merge_sources, source, opted_in
             )
+            # What it inherited belongs to its origin as much as its own file.
+            manifest_server = manifest_servers.get(name) if manifest_servers else None
+            inherited = {
+                kind
+                for key, kind in merge_sources.items()
+                if key.startswith("extra_env:")
+            }
+            if manifest_server is not None and not normalized.command:
+                inherited.update(manifest_origin(manifest_server))
             entry = ResolvedServerConfig(
                 name=name,
+                origin=(str(path), *sorted(inherited)),
                 source=cast(Literal["project", "user", "custom", "manifest"], source),
                 config=resolved_config,
                 credential_unavailable=unavailable,
@@ -1376,13 +1386,14 @@ def load_configs(
                 entry.credential_unavailable = _static_reference_failure(entry)
             entry.auth_check_refused = _refused_auth_check(name, config)
             entry.auth_check = _configured_auth_check(
-                manifest_servers.get(name) if manifest_servers else None,
+                manifest_server,
                 local_merged,
                 merge_sources,
             )
             return entry
         return ResolvedServerConfig(
             name=name,
+            origin=(str(path),),
             source=cast(Literal["project", "user", "custom", "manifest"], source),
             config=resolved_config,
             auth_check_refused=_refused_auth_check(name, config),
@@ -1414,7 +1425,7 @@ def load_configs(
                         name,
                         config,
                         "project",
-                        resolved_project_root,
+                        project_config_path,
                     )
                     if resolved:
                         configs.append(resolved)
@@ -1445,7 +1456,7 @@ def load_configs(
                         name,
                         config,
                         "user",
-                        user_path.parent,
+                        user_path,
                     )
                     if resolved:
                         _note_modern_claim(resolved, config)
@@ -1478,7 +1489,7 @@ def load_configs(
                         name,
                         config,
                         "custom",
-                        resolved_custom_path.parent,
+                        resolved_custom_path,
                     )
                     if resolved:
                         _note_modern_claim(resolved, config)
@@ -1759,6 +1770,21 @@ def _credential_value_for(root: Path | None) -> Callable[[str], str | None]:
     return lookup
 
 
+def manifest_origin(server: "ManifestServerConfig") -> tuple[str, ...]:
+    """The manifest layers a manifest entry was put together from.
+
+    The one that defines it, those that patched its ``extra_env``, and whether
+    a version pin (which only an overlay sets) applies.
+    """
+    layers = {
+        str(getattr(server, "entry_origin", "unknown")),
+        *(getattr(server, "extra_env_sources", None) or {}).values(),
+    }
+    if getattr(server, "version", None):
+        layers.add("version_pin")
+    return tuple(sorted(layers))
+
+
 def _manifest_server_to_config(
     server: "ManifestServerConfig",
     env_lookup: Callable[[str], str | None],
@@ -1769,6 +1795,7 @@ def _manifest_server_to_config(
             remote_type = "streamable-http"
         return ResolvedServerConfig(
             name=server.name,
+            origin=manifest_origin(server),
             source="manifest",
             config=RemoteMcpServerConfig(
                 type=cast(
@@ -1823,6 +1850,7 @@ def _manifest_server_to_config(
 
     resolved = ResolvedServerConfig(
         name=server.name,
+        origin=manifest_origin(server),
         source="manifest",
         config=LocalMcpServerConfig(
             command=server.command,

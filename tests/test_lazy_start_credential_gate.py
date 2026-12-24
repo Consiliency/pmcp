@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from pmcp.client.manager import ClientManager
-from pmcp.config.loader import load_configs
+from pmcp.config.loader import load_config_sources, load_configs
 from pmcp.errors import GatewayException
 from pmcp.manifest import installer
 from pmcp.manifest.loader import load_manifest
@@ -1428,6 +1428,175 @@ def test_a_server_no_definition_names_does_not_start_with_a_stored_key(
         assert json.loads((out.errors or [""])[0])["code"] == "E203"
         assert KEY not in out.model_dump_json()
         assert npx.spawns() == []
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def _overlay(servers: dict[str, Any]) -> str:
+    return json.dumps({"servers": servers})  # JSON is YAML
+
+
+@pytest.mark.parametrize(
+    ("path", "saved", "broken", "says"),
+    [
+        # Both files are the user's own; the other one serves /srv.
+        (".mcp.json", _document(_filesystem("/srv/only")), None, "cannot be read"),
+        (
+            ".mcp.json",
+            _document(_filesystem("/srv/only")),
+            _document({"command": 5}),
+            "cannot use",
+        ),
+        # An overlay over pmcp's own manifest, whose entry serves /.
+        (
+            ".pmcp/manifest.yaml",
+            _overlay({"filesystem": _filesystem("/srv/only")}),
+            None,
+            "cannot be read",
+        ),
+        (
+            ".pmcp/manifest.yaml",
+            _overlay({"filesystem": _filesystem("/srv/only")}),
+            _overlay({"filesystem": {"command": "npx", "args": [5]}}),
+            "cannot use",
+        ),
+        (
+            "project/.pmcp/manifest.yaml",
+            _overlay({"filesystem": _filesystem("/srv/only")}),
+            _overlay({"filesystem": _filesystem("/srv/other")}),
+            "not approved",
+        ),
+        # It only patches the shipped entry.
+        (
+            ".pmcp/manifest.yaml",
+            json.dumps({"server_env": {"filesystem": {"FS_MODE": "read-only"}}}),
+            None,
+            "cannot be read",
+        ),
+    ],
+)
+def test_a_tool_call_never_starts_what_an_unusable_file_overrode(
+    host: Host,
+    npx: Npx,
+    approve_project_file: Callable[[Path], None],
+    path: str,
+    saved: str,
+    broken: str | None,
+    says: str,
+) -> None:
+    """By origin, not by its kind: the two definitions have the same source."""
+    _start(host)
+    of_project = path.startswith("project/")
+    file = host.root / path.removeprefix("project/") if of_project else host.home / path
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        if path == ".mcp.json":
+            other = host.home / ".claude" / ".mcp.json"
+            other.parent.mkdir()
+            other.write_text(_document(_filesystem("/srv")))
+
+        def save() -> None:
+            file.parent.mkdir(exist_ok=True)
+            file.write_text(saved)
+            if of_project:
+                approve_project_file(file)
+
+        save()
+        assert (await tools.refresh({"reason": "test"})).ok
+        registered = manager.lazy_configs()["filesystem"]
+        file.write_text(saved[: len(saved) // 2] if broken is None else broken)
+
+        out = await _invoke(tools, "filesystem::search")
+        assert not out.ok
+        error = json.loads((out.errors or [""])[0])
+        assert error["code"] == "E102"
+        assert says in error["message"]
+        assert _argv(npx) == []
+        assert manager.lazy_configs()["filesystem"] is registered
+        assert manager.published_configs()["filesystem"] is registered
+
+        save()
+        assert (await _invoke(tools, "filesystem::search")).ok
+        assert _argv(npx) == [registered.config.args]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("path", [".mcp.json", ".pmcp/manifest.yaml"])
+def test_what_a_removed_entry_overrode_starts(host: Host, npx: Npx, path: str) -> None:
+    """The control: the file is read in full and no longer names the server."""
+    _start(host)
+    config = path == ".mcp.json"
+    restricted = _filesystem("/srv/only")
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        if config:
+            other = host.home / ".claude" / ".mcp.json"
+            other.parent.mkdir()
+            other.write_text(_document(_filesystem("/srv")))
+        file = host.home / path
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(
+            _document(restricted) if config else _overlay({"filesystem": restricted})
+        )
+        assert (await tools.refresh({"reason": "test"})).ok
+        registered = manager.lazy_configs()["filesystem"].config
+        assert registered.args == restricted["args"]
+        file.write_text(_document(None) if config else _overlay({}))
+        assert (await _invoke(tools, "filesystem::search")).ok
+        shipped = load_manifest(project_root=host.root).get_server("filesystem")
+        assert shipped is not None
+        assert _argv(npx) == [_filesystem("/srv")["args"] if config else shipped.args]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("path", [".mcp.json", ".pmcp/manifest.yaml"])
+def test_a_save_that_finishes_between_the_two_reads_is_not_a_removal(
+    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """The lookup reads the half-saved file, the check after it the whole one."""
+    _start(host)
+    config = path == ".mcp.json"
+    restricted = _filesystem("/srv/only")
+    saved = _document(restricted) if config else _overlay({"filesystem": restricted})
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        # The custom config is read last.
+        tools = _tools(manager, host, {"filesystem": _filesystem("/srv")})
+        if not config:
+            _config_file(host, {})
+        file = host.home / path
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(saved)
+        assert (await tools.refresh({"reason": "test"})).ok
+        registered = manager.lazy_configs()["filesystem"]
+        assert isinstance(registered.config, LocalMcpServerConfig)
+        assert registered.config.args == restricted["args"]
+        file.write_text(saved[: len(saved) // 2])
+
+        def finish_the_save(**kwargs: Any) -> Any:
+            file.write_text(saved)
+            return load_config_sources(**kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr("pmcp.tools.handlers.load_config_sources", finish_the_save)
+            out = await _invoke(tools, "filesystem::search")
+        assert not out.ok
+        assert json.loads((out.errors or [""])[0])["code"] == "E102"
+        assert file.read_text() == saved
+        assert _argv(npx) == []
+        assert manager.lazy_configs()["filesystem"] is registered
+        assert (await _invoke(tools, "filesystem::search")).ok
+        assert _argv(npx) == [restricted["args"]]
         await manager.disconnect_all()
 
     _run(scenario())

@@ -608,6 +608,11 @@ class ResolvedServerConfig(BaseModel):
     #: too. A key with no entry is never resolved (passed through verbatim);
     #: a reference whose source is not trusted is refused. Not serialized.
     credential_sources: dict[str, str] = Field(default_factory=dict, exclude=True)
+    #: Every place this definition was put together from: the config file's path
+    #: and, for what came from the manifest, its layers
+    #: (``config.loader.manifest_origin``). Empty when not recorded. Not
+    #: serialized.
+    origin: tuple[str, ...] = Field(default=(), exclude=True, repr=False)
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)
