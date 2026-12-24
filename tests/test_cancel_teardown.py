@@ -903,10 +903,8 @@ async def test_disconnect_all_redelivers_a_cancel_and_kills_now() -> None:
 
 @pytest.fixture
 def killed_groups(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Record real group kills independently of asyncio's exit-status watcher.
-
-    Popen.poll can reap first, leaving the watcher to report 255 instead of
-    SIGKILL (Consiliency/pmcp#391). Tests must still prove both kill and exit.
+    """Record real group kills: a test proves both the kill and the exit it
+    caused. The exit status is always the kill's own (Consiliency/pmcp#420).
     """
     groups: list[int] = []
     real_killpg = os.killpg
@@ -948,7 +946,7 @@ async def test_a_cancelled_terminate_kills_a_sigterm_ignoring_tree(
             process.kill()
     assert kind == "cancelled"
     assert process.pid in killed_groups, killed_groups
-    assert returncode in {-signal.SIGKILL, 255}, returncode
+    assert returncode == -signal.SIGKILL, returncode
 
 
 # --- round 3 of the panel (codex): fan-out and handoff ------------------------------
@@ -996,7 +994,7 @@ async def test_disconnect_all_cancelled_before_its_workers_start_kills_every_tre
                 p.kill()
     assert kind == "cancelled", f"{kind} {detail!r}"
     assert {p.pid for p in processes} <= set(killed_groups), killed_groups
-    assert set(codes) <= {-signal.SIGKILL, 255}, codes
+    assert set(codes) == {-signal.SIGKILL}, codes
     assert mgr._clients == {} and not mgr._lifecycle_lock.locked()
 
 
@@ -2773,10 +2771,8 @@ async def test_a_client_adopted_during_disconnect_all_is_not_left_running(
                 adopting.cancel()
                 assert (await _outcome(adopting))[0] == "cancelled"
                 assert late.pid in killed_groups, killed_groups
-                assert await asyncio.wait_for(late.wait(), _HANG_GUARD_S) in {
-                    -signal.SIGKILL,
-                    255,
-                }
+                code = await asyncio.wait_for(late.wait(), _HANG_GUARD_S)
+                assert code == -signal.SIGKILL
                 assert (await _outcome(disconnecting))[0] == "returned"
             elif cancel == "disconnect_all":
                 # Its cancelled teardown kills what it was tearing down; the
@@ -2874,10 +2870,8 @@ async def test_an_adoption_waits_for_a_per_server_teardown(
             )
             mgr.abandon_all_now()
             assert late.pid in killed_groups, killed_groups
-            assert await asyncio.wait_for(late.wait(), _HANG_GUARD_S) in {
-                -signal.SIGKILL,
-                255,
-            }
+            code = await asyncio.wait_for(late.wait(), _HANG_GUARD_S)
+            assert code == -signal.SIGKILL
             await eventually(
                 lambda: not any(_pid_alive(p) for p in late_pids),
                 timeout=_HANG_GUARD_S,
@@ -2914,12 +2908,12 @@ async def test_a_cancel_while_adoption_waits_for_the_lock_kills_the_process(
             assert not task.done()
             task.cancel()
             assert (await _outcome(task))[0] == "cancelled"
-            assert kill.call_count == 1 and seen, seen
+            # Through its group only: a direct kill as well could reap it
+            # behind asyncio's watcher (Consiliency/pmcp#420).
+            assert kill.call_count == 0 and seen, seen
         assert late.pid in killed_groups, killed_groups
-        assert await asyncio.wait_for(late.wait(), _HANG_GUARD_S) in {
-            -signal.SIGKILL,
-            255,
-        }
+        code = await asyncio.wait_for(late.wait(), _HANG_GUARD_S)
+        assert code == -signal.SIGKILL
         assert mgr._clients == {} and mgr._background_tasks == set()
     finally:
         mgr._lifecycle_lock.release()
@@ -3030,3 +3024,141 @@ async def test_a_lock_wait_cancel_keeps_its_cancel_when_the_kill_fails() -> None
         if process.returncode is None:
             process.kill()
         await process.wait()
+
+
+# --- Consiliency/pmcp#336: a replaced client is not brought back ----------------
+
+
+@pytest.mark.parametrize(
+    "outcome", ["adopted", "handshake fails", "cancelled in handshake", "cancelled"]
+)
+async def test_adopting_over_an_online_client_schedules_no_reconnect(
+    outcome: str, tmp_path: Path
+) -> None:
+    """Adoption tears down the client already online under the name. Its
+    reader, cancelled while that client still read ONLINE, took the teardown
+    for a crash and scheduled a reconnect: with the adoption then failed or
+    cancelled, the stopped server came back about 5 s later. ("cancelled":
+    during the old client's own teardown.) Real processes and readers."""
+    # Only the last case needs an old server that outlives SIGTERM: its
+    # teardown is then still running when the adoption is cancelled.
+    extra = () if outcome == "cancelled" else ("default-sigterm",)
+    mgr, cfg, old_pids = await _real_server(tmp_path, "srv", *extra)
+    assert mgr.is_server_online("srv")
+    late_pidfile = tmp_path / "late.pids"
+    late = await _spawn_handover(late_pidfile)
+    late_pids = [late.pid]
+    gate = _Gate()
+    terminating = asyncio.Event()
+    real_killpg = os.killpg
+
+    def noting_killpg(pgid: int, sig: int) -> None:
+        real_killpg(pgid, sig)
+        if sig == signal.SIGTERM:
+            terminating.set()
+
+    async def refuse(managed: ManagedClient) -> None:
+        raise RuntimeError("handshake refused")
+
+    try:
+        await eventually(
+            lambda: late_pidfile.exists() and len(late_pidfile.read_text().split()) == 2
+        )
+        late_pids = [int(p) for p in late_pidfile.read_text().split()]
+        if outcome == "handshake fails":
+            mgr._send_initialize = refuse  # type: ignore[method-assign]
+        elif outcome == "cancelled in handshake":
+            mgr._send_initialize = _parking_handshake(gate)  # type: ignore[method-assign]
+        with patch.object(manager_mod.os, "killpg", noting_killpg):
+            adopting = asyncio.create_task(mgr.adopt_process("srv", late, cfg))
+            if outcome == "cancelled":
+                await asyncio.wait_for(terminating.wait(), _HANG_GUARD_S)
+                adopting.cancel()
+            elif outcome == "cancelled in handshake":
+                await _cancel_parked(adopting, gate)
+            kind, detail = await _outcome(adopting)
+        expected = {"adopted": "returned", "handshake fails": "raised"}
+        assert kind == expected.get(outcome, "cancelled"), f"{kind} {detail!r}"
+        for _ in range(10):  # let the cancelled reader run its `finally`
+            await asyncio.sleep(0)
+        assert mgr._reconnect_tasks == {} and _reconnects(mgr) == []
+        if outcome == "adopted":
+            assert mgr._clients["srv"].process is late
+            assert mgr.is_server_online("srv")
+        else:
+            assert "srv" not in mgr._clients
+        await eventually(
+            lambda: not any(_pid_alive(p) for p in old_pids),
+            timeout=_HANG_GUARD_S,
+            message="the replaced server survived",
+        )
+    finally:
+        mgr.abandon_all_now()
+        _kill_pids(old_pids + late_pids)
+        await _drain(mgr)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_cleaning_up_an_online_client_schedules_no_reconnect(
+    remote: bool,
+) -> None:
+    """The rule itself, for both readers: `_cleanup_client` marks an ONLINE
+    client OFFLINE before it cancels the reader."""
+    mgr = ClientManager()
+    managed = _stdio_managed(None, None)
+    blocked = asyncio.Event()
+
+    async def never_ends(*_a: Any) -> Any:
+        blocked.set()
+        await asyncio.Event().wait()
+
+    if managed.read_task is not None:
+        managed.read_task.cancel()
+    if remote:
+        managed.is_remote = True
+
+        class _Stream:
+            def __aiter__(self) -> Any:
+                return self
+
+            __anext__ = never_ends
+
+        managed.read_task = asyncio.create_task(
+            mgr._read_sse("srv", managed, _Stream())
+        )
+    else:
+        assert managed.process is not None
+        managed.process.stdout.read = never_ends  # type: ignore[union-attr,method-assign]
+        managed.read_task = asyncio.create_task(mgr._read_stdout("srv", managed))
+    mgr._clients["srv"] = managed
+    mgr._servers["srv"] = managed.status
+    await asyncio.wait_for(blocked.wait(), _HANG_GUARD_S)
+    with (
+        patch("pmcp.client.manager._terminate_process_tree", AsyncMock()),
+        patch.object(mgr, "_close_remote_transport", AsyncMock()),
+    ):
+        try:
+            await asyncio.wait_for(mgr._cleanup_client("srv", managed), _HANG_GUARD_S)
+            assert managed.read_task.done()
+            assert mgr._reconnect_tasks == {} and _reconnects(mgr) == []
+        finally:
+            await _drain(mgr)
+
+
+async def test_a_server_that_exits_by_itself_still_reconnects(tmp_path: Path) -> None:
+    """The control for the two above: an ONLINE server whose stdout really
+    ends is a crash, and its reconnect is scheduled."""
+    mgr, _cfg, pids = await _real_server(tmp_path, "srv")
+    try:
+        assert mgr._reconnect_tasks == {}
+        _kill_pids(pids)  # the server, and the grandchild holding its stdout
+        await eventually(
+            lambda: "srv" in mgr._reconnect_tasks,
+            timeout=_HANG_GUARD_S,
+            message="a crashed server was not scheduled to reconnect",
+        )
+        assert _reconnects(mgr) == ["reconnect-srv"]
+    finally:
+        mgr.abandon_all_now()
+        _kill_pids(pids)
+        await _drain(mgr)
