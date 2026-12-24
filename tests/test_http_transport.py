@@ -1442,14 +1442,129 @@ _SDK_ERROR_CONSTRUCTIONS: dict[tuple[str, str, str, str], str] = {
     ): _CLIENT,
     ("mcp.shared.jsonrpc_dispatcher", "ErrorData", "message", "str(e)"): _WRITE,
 }
-_DATA_CALLS = {"ErrorData", "MCPError", "McpError", "InboundLadderRejection"}
+#: SDK 2.4 (2.4.0 and 2.4.1, read in full against 2.3.0): what it adds and what
+#: it no longer builds. Its new server-side text is all literal, except in the
+#: extensions it ships, which pmcp does not apply.
+_EXTENSION = (
+    "unreachable: pmcp applies no SDK extension; its text would leave through "
+    "handler_exception_to_error_data, rebuilt by pmcp.sdk_rejections"
+)
+_SDK_24_ERROR_CONSTRUCTIONS: dict[tuple[str, str, str, str], str] = {
+    (
+        "mcp.client.session",
+        "ErrorData",
+        "message",
+        "f'Elicitation mode {p.mode!r} not supported'",
+    ): _CLIENT,
+    (
+        "mcp.client.sse",
+        "ErrorData",
+        "message",
+        "f'HTTP request failed: {type(exc).__name__}'",
+    ): _CLIENT,
+    (
+        "mcp.client.streamable_http",
+        "_resolve_abandoned_request",
+        "message",
+        "f'HTTP request failed: {type(exc).__name__}'",
+    ): _CLIENT,
+    (
+        "mcp.client.streamable_http",
+        "_resolve_abandoned_request",
+        "message",
+        "reason",
+    ): _CLIENT,
+    ("mcp.extensions.skills.server", "MCPError", "data", "{'uri': uri}"): _EXTENSION,
+    (
+        "mcp.extensions.skills.server",
+        "MCPError",
+        "message",
+        "_INVALID_RESULT",
+    ): _EXTENSION,
+    (
+        "mcp.extensions.skills.server",
+        "MCPError",
+        "message",
+        "f'Unknown {kind}: {uri}'",
+    ): _EXTENSION,
+    ("mcp.extensions.skills.server", "MCPError", "message", "str(exc)"): _EXTENSION,
+    (
+        "mcp.server._apply_extensions",
+        "MCPError",
+        "data",
+        "{'uri': params.uri}",
+    ): _EXTENSION,
+    (
+        "mcp.server._apply_extensions",
+        "MCPError",
+        "message",
+        "f'Unknown resource: {params.uri}'",
+    ): _EXTENSION,
+    ("mcp.server._extensions", "MCPError", "data", "ctx.method"): _EXTENSION,
+    ("mcp.server.mcpserver._resources", "MCPError", "data", "{'uri': uri}"): _EXTENSION,
+    ("mcp.server.mcpserver._resources", "MCPError", "message", "str(err)"): _EXTENSION,
+    (
+        "mcp.shared.direct_dispatcher",
+        "RequestTimeoutError",
+        "message",
+        "f\"Timed out after {opts.get('timeout')}s waiting for {method!r}\"",
+    ): _UNUSED,
+    (
+        "mcp.shared.jsonrpc_dispatcher",
+        "RequestTimeoutError",
+        "message",
+        "f'Request {method!r} timed out'",
+    ): _CLIENT,
+}
+_SDK_24_REMOVED_ERROR_CONSTRUCTIONS: frozenset[tuple[str, str, str, str]] = frozenset(
+    {
+        ("mcp.server.mcpserver.server", "MCPError", "data", "method.method"),
+        ("mcp.server.mcpserver.server", "MCPError", "data", "{'uri': str(params.uri)}"),
+        (
+            "mcp.server.streamable_http",
+            "_create_error_response",
+            "error_message",
+            "f'Parse error: {str(e)}'",
+        ),
+        (
+            "mcp.server.streamable_http",
+            "_create_error_response",
+            "error_message",
+            "f'Validation error: {str(e)}'",
+        ),
+        (
+            "mcp.shared.direct_dispatcher",
+            "MCPError",
+            "message",
+            "f\"Timed out after {opts.get('timeout')}s waiting for {method!r}\"",
+        ),
+        ("mcp.shared.jsonrpc_dispatcher", "MCPError", "data", "outcome.data"),
+        (
+            "mcp.shared.jsonrpc_dispatcher",
+            "MCPError",
+            "message",
+            "f'Request {method!r} timed out'",
+        ),
+        ("mcp.shared.jsonrpc_dispatcher", "MCPError", "message", "outcome.message"),
+    }
+)
+#: `MCPError` and the subclasses that keep its signature (SDK 2.4's four).
+_MCP_ERROR_CALLS = {
+    "MCPError",
+    "McpError",
+    "ConnectionClosedError",
+    "RequestTimeoutError",
+    "SessionNotFoundError",
+    "_SessionNotFoundError",
+}
+_DATA_CALLS = _MCP_ERROR_CALLS | {"ErrorData", "InboundLadderRejection"}
 
 
 def _sdk_minor() -> tuple[int, int]:
     from importlib.metadata import version
 
     minor = tuple(map(int, version("mcp").split(".")[:2]))
-    assert minor in {(2, 2), (2, 3)}, (
+    assert minor in {(2, 2), (2, 3), (2, 4)}, (
         f"Review the MCP {version('mcp')} construction and direct-plumbing "
         "inventories and add explicit minor-version deltas before admitting it"
     )
@@ -1467,7 +1582,7 @@ def _sdk_error_inventory() -> set[tuple[str, str, str, str]]:
             "redirect",
         )
     }
-    if _sdk_minor() == (2, 3):
+    if _sdk_minor() >= (2, 3):
         expected.add(
             (
                 "mcp.client.streamable_http",
@@ -1476,6 +1591,10 @@ def _sdk_error_inventory() -> set[tuple[str, str, str, str]]:
                 "f'SSE stream failed: {exc}'",
             )
         )
+    if _sdk_minor() == (2, 4):
+        assert _SDK_24_REMOVED_ERROR_CONSTRUCTIONS <= expected
+        expected -= _SDK_24_REMOVED_ERROR_CONSTRUCTIONS
+        expected |= set(_SDK_24_ERROR_CONSTRUCTIONS)
     return expected
 
 
@@ -1554,7 +1673,7 @@ def test_every_sdk_direct_message_plumbing_is_registered() -> None:
             path.relative_to(root.parent).with_suffix("").as_posix().replace("/", ".")
         )
         found |= _direct_message_plumbing(module, ast.parse(path.read_text()))
-    # Reviewed exact inventories for SDK 2.2 and 2.3 have no plumbing delta.
+    # Reviewed exact inventories for SDK 2.2, 2.3 and 2.4 have no plumbing delta.
     _sdk_minor()
     assert found == {
         (
@@ -1666,7 +1785,7 @@ def _sdk_error_constructions() -> set[tuple[str, str, str, str]]:
             ]
             if index is not None and len(node.args) > index:
                 arguments.append((keyword, node.args[index]))
-            if name in ("MCPError", "McpError") and len(node.args) > 2:
+            if name in _MCP_ERROR_CALLS and len(node.args) > 2:
                 arguments.append(("data", node.args[2]))
             for label, value in arguments:
                 if isinstance(value, ast.Constant):
@@ -2232,6 +2351,592 @@ _SDK_EXCEPTION_CONSTRUCTIONS: frozenset[tuple[str, str, str]] = frozenset(
 )
 
 
+#: SDK 2.4's delta. Each is withheld by origin like the rest: among them are the
+#: token endpoint's response text (`_token_request`), an authorization server's
+#: `error` value, skill URIs and SKILL.md frontmatter.
+_SDK_24_EXCEPTION_CONSTRUCTIONS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        (
+            "mcp._method",
+            "TypeError",
+            "f'{self.name!r} is a request, not a notification'",
+        ),
+        (
+            "mcp._method",
+            "ValueError",
+            "f'{self.name!r} is a core method; use middleware to change what it does'",
+        ),
+        (
+            "mcp.client.auth._token_request",
+            "OAuthTokenError",
+            "f'Token exchange failed ({first.status_code}): {first.text}; retry without client_id in the body failed ({retry.status_code}){redirect_note(retry)}: {retry.text}'",
+        ),
+        (
+            "mcp.client.auth.oauth2",
+            "OAuthRegistrationError",
+            "f\"No usable authorization server metadata ({', '.join(asm_attempts)}), so registration fell back to /register on the MCP server. {e}\"",
+        ),
+        (
+            "mcp.client.client",
+            "RuntimeError",
+            "f'Tool {name} was called, but its result could not be fetched: {exc}'",
+        ),
+        (
+            "mcp.client.client",
+            "ValueError",
+            "f'client extension {extension_type.__name__!r} is not registered'",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            "'The authorization request failed' + (f': {error_code!r}' if error_code else '')",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            'f"The callback\'s iss is not {server.issuer!r:.200}"',
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            "f'The callback has conflicting {name} values'",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            "message",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "OAuthError",
+            "_clients.ISS_NOT_ADVERTISED",
+        ),
+        ("mcp.client.oauth._authorization_endpoint", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._browser",
+            "OAuthError",
+            "f'Could not listen for the callback on {url.netloc}'",
+        ),
+        (
+            "mcp.client.oauth._clients",
+            "OAuthError",
+            "f'The client or settings are not for {server.issuer!r:.200}'",
+        ),
+        ("mcp.client.oauth._clients", "OAuthError", "message"),
+        ("mcp.client.oauth._code_flow", "AuthorizationFailedError", "failure.message"),
+        (
+            "mcp.client.oauth._discovery",
+            "OAuthError",
+            "f'{issuer!a:.200} is not a valid issuer URL'",
+        ),
+        (
+            "mcp.client.oauth._discovery",
+            "OAuthError",
+            "f'{issuer!r:.200} publishes no authorization server metadata'",
+        ),
+        ("mcp.client.oauth._discovery", "OAuthError", "message"),
+        ("mcp.client.oauth._http", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._http",
+            "OAuthUnavailableError",
+            "f'A request to {origin(url)} failed'",
+        ),
+        (
+            "mcp.client.oauth._http",
+            "OAuthUnavailableError",
+            "f'A request to {origin(url)} timed out'",
+        ),
+        (
+            "mcp.client.oauth._httpx_auth",
+            "RuntimeError",
+            "f'{type(self).__name__} needs an httpx2.AsyncClient'",
+        ),
+        (
+            "mcp.client.oauth._models",
+            "ValueError",
+            "f\"Unknown fields: {', '.join(model.model_extra)}\"",
+        ),
+        (
+            "mcp.client.oauth._records",
+            "OAuthError",
+            "f'Refusing to store a value larger than {max_bytes} bytes'",
+        ),
+        (
+            "mcp.client.oauth._request_authorizer",
+            "AuthorizationRequiredError",
+            "message",
+        ),
+        ("mcp.client.oauth._request_authorizer", "OAuthError", "message"),
+        ("mcp.client.oauth._settings", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._settings",
+            "ValueError",
+            "f'The only placeholder allowed in redirect_uri is {ISSUER_HASH}, and it must be in the path'",
+        ),
+        (
+            "mcp.client.oauth._settings",
+            "ValueError",
+            "f'redirect_uri needs {ISSUER_HASH} in its path, as in /{ISSUER_HASH}/callback. If you trust the MCP server, you can use ServerSettings(redirect_uri=..., allow_fixed_redirect_uri=True)'",
+        ),
+        ("mcp.client.oauth._step_runner", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._token_endpoint",
+            "OAuthError",
+            'f"Can\'t send a client secret with {method!r:.50}"',
+        ),
+        (
+            "mcp.client.oauth._token_state",
+            "AuthorizationRequiredError",
+            "self.failure.message",
+        ),
+        (
+            "mcp.client.oauth._urls",
+            "OAuthError",
+            "f'Refusing the private address {origin(url)}'",
+        ),
+        (
+            "mcp.client.oauth._urls",
+            "OAuthError",
+            "f'Refusing {origin(url)} because it is not HTTPS'",
+        ),
+        ("mcp.client.oauth._user_auth", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._utils",
+            "ValueError",
+            "f'{name}= must be a non-empty string'",
+        ),
+        (
+            "mcp.client.session",
+            "RuntimeError",
+            "f'Server returned an InputRequiredResult for the custom method {method.name!r}'",
+        ),
+        (
+            "mcp.client.session",
+            "RuntimeError",
+            "f'Tool {name} ran, but its output schema could not be fetched: {exc}'",
+        ),
+        (
+            "mcp.client.session",
+            "TypeError",
+            "f'{method.name!r} has no result_type, so it is a notification; send it with notify()'",
+        ),
+        (
+            "mcp.client.session",
+            "TypeError",
+            "f'{method.name!r} is a request, not a notification'",
+        ),
+        (
+            "mcp.client.session",
+            "ValueError",
+            "f'{method} requires params[{name_param!r}] for Mcp-Name'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter cannot contain {ambiguous[0]!r}'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter is longer than {_MAX_LENGTH} characters'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter is not valid YAML: {exc}'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter key {key!r} must be a unique string'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter value {text} is not a JSON number; put it in quotes'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'the entry for {skill.uri!r} lists a file twice'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{path!r} is not a file inside the skill {skill.uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{path!r} is not listed in the entry for {skill.uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{skill.uri!r} is dynamic and has no digests; pass allow_dynamic=True to read it'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} does not match the digest in its entry'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} does not match the frontmatter in its entry'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} is invalid: {exc}'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} is {len(content)} bytes, but its entry says {listed.size}'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f\"name {name!r} must be 1-64 lowercase letters, digits, or hyphens, like 'stock-import'\"",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f\"{path!r} must be a relative path like 'my-skill/SKILL.md'\"",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'No SKILL.md found under {root}'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'name must be {folder.name!r}, to match its directory'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{folder} is a symlink to a directory that contains it'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{folder} is both a file and a directory'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{folder}/SKILL.md: {reason}'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is a symlink; use SkillCatalog(..., follow_symlinks=True) to follow it'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is in more than one source'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is not a regular file'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is not in a directory with a SKILL.md'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "SkillVerificationError",
+            "f'server did not return exactly one valid text or blob item for {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            'f"server does not advertise {EXTENSION_ID!r}\'s directoryRead setting"',
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'resources/directory/read has more than {_MAX_PAGES} pages'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server does not advertise the {EXTENSION_ID!r} extension'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server repeated resources/directory/read pagination cursor {page.next_cursor!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server repeated skills/list pagination cursor {page.next_cursor!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server returned skill {result.skill.uri!r} for requested {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'skills/list has more than {_MAX_PAGES} pages'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f\"invalid SHA-256 digest {value!r}; expected 'sha256:' + 64 lowercase hex characters\"",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'directory URI {uri!r} must not have a trailing slash'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'directory {uri!r} contains a duplicate child {resource.uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource URI {resource_uri!r} is outside the skill root {skill_uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource URI {resource_uri!r} names a directory, not a file'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource {resource.uri!r} is not a child of directory {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource {resource.uri!r} is not a direct child of directory {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill URI {uri!r} has no skill name'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill URI {uri!r} must end in /SKILL.md'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} frontmatter description must contain 1 to 1024 characters'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} frontmatter name must be 1-64 lowercase letters, digits, or hyphens'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} frontmatter name {frontmatter_name!r} does not match URI name {name!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} lists resource {resource.uri!r} more than once'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} resources does not include its own SKILL.md'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skills/list result lists skill {skill.uri!r} more than once'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} is longer than {DEFAULT_MAX_URI_LENGTH} characters'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} {uri!r} contains a traversal segment'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} {uri!r} contains an empty segment'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} {uri!r} is not a valid absolute resource URI'",
+        ),
+        ("mcp.os.win32.utilities", "RtlNtStatusToDosError", "status"),
+        ("mcp.os.win32.utilities", "WinError", "exc.winerror"),
+        ("mcp.os.win32.utilities", "WinError", "ntdll.RtlNtStatusToDosError(status)"),
+        (
+            "mcp.server._apply_extensions",
+            "TypeError",
+            "f'Extension {extension.identifier!r} contributes tools, so it needs an MCPServer'",
+        ),
+        (
+            "mcp.server._apply_extensions",
+            "ValueError",
+            "f'Extensions contribute the resource {binding.resource.uri!r} more than once'",
+        ),
+        (
+            "mcp.server._extensions",
+            "ValueError",
+            "f'Extension {extension.identifier!r} binds method {method!r}, which is already registered; extension methods are additive and cannot replace another handler'",
+        ),
+        (
+            "mcp.server._extensions",
+            "ValueError",
+            "f'Extension {extension.identifier!r} is already registered'",
+        ),
+        (
+            "mcp.server._method_middleware",
+            "TypeError",
+            "f'{cls.__name__}.{name} is not a hook. The hooks are {hooks}. To wrap any other method, or every message, use an async (ctx, call_next) function.'",
+        ),
+        (
+            "mcp.server._results",
+            "TypeError",
+            "f'{ctx.method!r} is a custom method, so it cannot return an InputRequiredResult'",
+        ),
+        (
+            "mcp.server.context",
+            "ValueError",
+            "f'The server is not running a lifespan for the extension {name!r}'",
+        ),
+        (
+            "mcp.server.lowlevel.server",
+            "ValueError",
+            "f'{method.name!r} is a core method; use add_request_handler or add_notification_handler'",
+        ),
+        (
+            "mcp.server.mcpserver._resources",
+            "TypeError",
+            "f'Resource.read() must return str or bytes, not {type(content).__name__}'",
+        ),
+        (
+            "mcp.server.mcpserver._resources",
+            "UnexpectedResourceError",
+            "f'Error reading resource {uri}'",
+        ),
+        (
+            "mcp.server.mcpserver.prompts.base",
+            "InvalidPromptParamsError",
+            "f'Missing required arguments: {missing}'",
+        ),
+        (
+            "mcp.server.mcpserver.prompts.manager",
+            "InvalidPromptParamsError",
+            "f'Unknown prompt: {name}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "InvalidPromptParamsError",
+            "f'Unknown prompt: {name}'",
+        ),
+        (
+            "mcp.server.session",
+            "TypeError",
+            "f'{method.name!r} is a request, not a notification'",
+        ),
+        (
+            "mcp.shared._extensions",
+            "RuntimeError",
+            "f'Extension {extension.identifier!r} requires the {name!r} {kind}'",
+        ),
+        (
+            "mcp.shared._extensions",
+            "TypeError",
+            "f'Extension {extension.identifier!r} must give its dependencies as a list: [{names!r}]'",
+        ),
+        (
+            "mcp.shared._middleware",
+            "RuntimeError",
+            "f'Middleware cannot change the method from {before!r} to {after!r}'",
+        ),
+        (
+            "mcp.shared._middleware",
+            "TypeError",
+            "f'Middleware returned None for the request {method!r}; return the result of call_next'",
+        ),
+        (
+            "mcp.shared._middleware",
+            "TypeError",
+            "f'handler or middleware returned {type(result).__name__}; expected BaseModel, dict, or None'",
+        ),
+    }
+)
+_SDK_24_REMOVED_EXCEPTION_CONSTRUCTIONS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        (
+            "mcp.client.session",
+            "ValueError",
+            "f'{method} requires params[{key!r}] for Mcp-Name'",
+        ),
+        (
+            "mcp.server.mcpserver.prompts.base",
+            "ValueError",
+            "f'Missing required arguments: {missing}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "TypeError",
+            "f'Resource.read() must return str or bytes, not {type(content).__name__}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "UnexpectedResourceError",
+            "f'Error reading resource {uri}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "ValueError",
+            "f'Extension {identifier!r} binds method {method.method!r}, which is already registered; extension methods are additive and cannot replace another handler'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "ValueError",
+            "f'Extension {identifier!r} is already registered'",
+        ),
+        ("mcp.server.mcpserver.server", "ValueError", "f'Unknown prompt: {name}'"),
+        (
+            "mcp.server.runner",
+            "TypeError",
+            "f'handler returned {type(result).__name__}; expected BaseModel, dict, or None'",
+        ),
+    }
+)
+
+
+def _sdk_exception_inventory() -> set[tuple[str, str, str]]:
+    # SDK 2.2 and 2.3 have the same reviewed exception inventory.
+    expected = set(_SDK_EXCEPTION_CONSTRUCTIONS)
+    if _sdk_minor() == (2, 4):
+        assert _SDK_24_REMOVED_EXCEPTION_CONSTRUCTIONS <= expected
+        expected -= _SDK_24_REMOVED_EXCEPTION_CONSTRUCTIONS
+        expected |= _SDK_24_EXCEPTION_CONSTRUCTIONS
+    return expected
+
+
 def test_every_sdk_exception_construction_is_withheld() -> None:
     """The whole `mcp` package, exact both ways (rev 26)."""
     import ast
@@ -2241,7 +2946,7 @@ def test_every_sdk_exception_construction_is_withheld() -> None:
 
     from pmcp.sdk_rejections import _MESSAGE_ARGUMENTS, error_message_arguments
 
-    _sdk_minor()  # SDK 2.2 and 2.3 have the same reviewed exception inventory.
+    expected = _sdk_exception_inventory()
     root = Path(mcp.__file__).parent
     found: set[tuple[str, str, str]] = set()
     for path in sorted(root.rglob("*.py")):
@@ -2253,9 +2958,9 @@ def test_every_sdk_exception_construction_is_withheld() -> None:
             if name in _MESSAGE_ARGUMENTS or isinstance(argument, ast.Constant):
                 continue
             found.add((module, name, ast.unparse(argument)))
-    assert found == set(_SDK_EXCEPTION_CONSTRUCTIONS), (
-        sorted(found - set(_SDK_EXCEPTION_CONSTRUCTIONS)),
-        sorted(set(_SDK_EXCEPTION_CONSTRUCTIONS) - found),
+    assert found == expected, (
+        sorted(found - expected),
+        sorted(expected - found),
     )
 
 
@@ -2263,7 +2968,9 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
     """`RECEIVED_ERROR_SITES` is exactly the SDK's raises of an `MCPError`
     that relays an `ErrorData` built elsewhere -- a peer's response, or
     pmcp's own handler or callback result -- and not one that formats
-    `str(e)` (rev 26)."""
+    `str(e)` (rev 26). A site is reviewed per SDK minor. One that also
+    formats is not in the set, and nor is one that raises a module constant:
+    that is a literal by another name."""
     import ast
     from pathlib import Path
 
@@ -2274,6 +2981,7 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
     root = Path(mcp.__file__).parent
     relays: set[str] = set()
     formats: set[str] = set()
+    constants: set[str] = set()
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         functions = [
@@ -2281,6 +2989,13 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
             for n in ast.walk(tree)
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
+        fixed = {
+            target.id
+            for n in tree.body
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+            for target in n.targets
+            if isinstance(target, ast.Name)
+        }
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)):
                 continue
@@ -2294,7 +3009,7 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
             message: ast.expr | None = None
             if name in ("from_error_data", "from_jsonrpc_error"):
                 message = call.args[0] if call.args else None
-            elif name in ("MCPError", "McpError"):
+            elif name in _MCP_ERROR_CALLS:
                 message = next(
                     (k.value for k in call.keywords if k.arg == "message"),
                     call.args[1] if len(call.args) > 1 else None,
@@ -2312,10 +3027,190 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
             site = f"{path.relative_to(root).as_posix()}::{owner.name}"
             if isinstance(message, ast.Call):  # `str(e)`: the SDK formats it
                 formats.add(site)
+            elif isinstance(message, ast.Name) and message.id in fixed:
+                constants.add(site)
             else:  # a received `ErrorData`, or its `.message`
                 relays.add(site)
-    assert relays == set(RECEIVED_ERROR_SITES), (relays, formats)
-    assert not relays & formats, relays & formats
+    before_24 = {"server/runner.py::_dump_result"}
+    since_24 = {"shared/_middleware.py::dump_result"}
+    assert before_24 | since_24 <= RECEIVED_ERROR_SITES
+    if _sdk_minor() == (2, 4):
+        absent = before_24
+        mixed = {"shared/direct_dispatcher.py::_dispatch_request"}
+        assert constants == {
+            "extensions/skills/server.py::_handle_get",
+            "extensions/skills/server.py::_handle_read_directory",
+        }
+    else:
+        absent, mixed = since_24, set()
+        assert not constants, constants
+    assert relays - mixed == RECEIVED_ERROR_SITES - absent, (relays, formats)
+    assert relays & formats == mixed, relays & formats
+    assert not mixed & RECEIVED_ERROR_SITES
+
+
+def test_the_sdk_relay_sites_raise_nothing_else_unreviewed() -> None:
+    """A relay site keeps text, so everything else it raises matters. In SDK
+    2.4 `send_raw_request` raises the transport's own exception as it is
+    (`raise outcome.cause`); the runtime guard is
+    `test_an_sdk_relay_site_keeps_only_an_mcp_error`."""
+    from pathlib import Path
+
+    import mcp
+
+    from pmcp.sdk_rejections import RECEIVED_ERROR_SITES
+
+    root = Path(mcp.__file__).parent
+    found: set[tuple[str, str]] = set()
+    for site in RECEIVED_ERROR_SITES:
+        path, function = site.split("::")
+        if not (root / path).exists():
+            continue
+        for owner in ast.walk(ast.parse((root / path).read_text(encoding="utf-8"))):
+            if (
+                isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and owner.name == function
+            ):
+                found |= {
+                    (site, ast.unparse(node.exc))
+                    for node in ast.walk(owner)
+                    if isinstance(node, ast.Raise)
+                    and node.exc is not None
+                    and not isinstance(node.exc, ast.Call)
+                }
+    expected = (
+        {("shared/jsonrpc_dispatcher.py::send_raw_request", "outcome.cause")}
+        if _sdk_minor() == (2, 4)
+        else set()
+    )
+    assert found == expected
+
+
+def test_every_sdk_mcp_error_subclass_is_reviewed() -> None:
+    """An `MCPError` subclass carries wire text too. One with `MCPError`'s own
+    signature is registered, so its message argument is found; the two that
+    build their own message are not."""
+    from pathlib import Path
+
+    import mcp
+
+    from pmcp.sdk_rejections import _MESSAGE_ARGUMENTS
+
+    root = Path(mcp.__file__).parent
+    bases = [
+        (node.name, {ast.unparse(base).split(".")[-1] for base in node.bases})
+        for path in sorted(root.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.ClassDef)
+    ]
+    found = {"MCPError"}
+    while more := {name for name, over in bases if over & found} - found:
+        found |= more
+    own_message = {"NoBackChannelError", "UrlElicitationRequiredError"}
+    since_24 = _MCP_ERROR_CALLS - {"MCPError", "McpError"}
+    expected = {"MCPError"} | own_message
+    if _sdk_minor() == (2, 4):
+        expected |= since_24
+    assert found == expected
+    assert all(_MESSAGE_ARGUMENTS[name] == ("message", 1) for name in _MCP_ERROR_CALLS)
+
+
+def test_an_sdk_relay_site_keeps_only_an_mcp_error() -> None:
+    """The text kept at a relay site is a peer's, carried by an `MCPError`.
+    Any other exception raised there is the transport's own failure (SDK
+    2.4's `raise outcome.cause`), whose text can quote a token endpoint's
+    answer: withheld."""
+    from mcp.shared.exceptions import MCPError
+
+    from pmcp.argument_errors import exception_text
+    from pmcp.sdk_rejections import withheld_sdk_error
+    from tests.test_parse_error_echo import _raised_at
+
+    class TransportFailure(Exception):
+        """Stands for SDK 2.4's `PerRequestError`, on every SDK."""
+
+    site = "shared/jsonrpc_dispatcher.py::send_raw_request"
+    failure = _raised_at(site, TransportFailure("the token was refused: SECRETzz"))
+    assert withheld_sdk_error(failure)
+    assert "SECRETzz" not in exception_text(failure)
+    relayed = _raised_at(site, MCPError(-32000, "the peer's own words"))
+    assert not withheld_sdk_error(relayed)
+    assert exception_text(relayed) == "the peer's own words"
+
+
+@pytest.mark.parametrize(
+    ("message", "data"),
+    [
+        ("Unknown skill: skill://SECRETzz/SKILL.md", {"uri": "skill://SECRETzz"}),
+        ("Unknown resource: x://SECRETzz", {"uri": "x://SECRETzz"}),
+        ("skill URI 'x://SECRETzz' must end in /SKILL.md", None),
+    ],
+)
+def test_sdk_extension_errors_are_rebuilt_on_the_wire(
+    message: str, data: dict[str, str] | None
+) -> None:
+    """SDK 2.4's extensions answer with the caller's URI, in the message and
+    in `data`. pmcp applies none; were one applied, neither would be sent."""
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+    from mcp.shared.exceptions import MCPError
+
+    import pmcp  # noqa: F401 - installs the write-side rewrite
+
+    error = dispatcher.handler_exception_to_error_data(
+        MCPError(code=-32602, message=message, data=data)
+    )
+    assert error is not None
+    assert (error.code, error.message, error.data) == (-32602, "Invalid params", None)
+
+
+@pytest.mark.parametrize(
+    ("raw", "code", "message", "request_id"),
+    [
+        (
+            '{"jsonrpc":"2.0","id":7,"method":{"SECRETzz":1}}',
+            -32600,
+            "Invalid request",
+            7,
+        ),
+        (
+            '{"jsonrpc":"2.0","id":{"SECRETzz":1},"method":"ping"}',
+            -32600,
+            "Invalid request",
+            None,
+        ),
+        (
+            '{"jsonrpc":"2.0","id":7,"method":"SECRETzz\\ud800"}',
+            -32700,
+            "Parse error",
+            7,
+        ),
+    ],
+)
+def test_sdk_malformed_request_replies_carry_no_request_text(
+    raw: str, code: int, message: str, request_id: int | None
+) -> None:
+    """SDK 2.4's stdio server answers a malformed request itself, on the write
+    stream, past the exception mapping pmcp wraps. Its reply is fixed text and
+    the request's id if valid. SDK 2.2 and 2.3 have no such reply."""
+    import importlib.util
+
+    if _sdk_minor() < (2, 4):
+        assert importlib.util.find_spec("mcp.server._malformed") is None
+        return
+    from mcp.server._malformed import check_request_id, error_reply
+    from mcp_types import jsonrpc_message_adapter
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as caught:
+        # As `stdio_server` reads a line.
+        check_request_id(jsonrpc_message_adapter.validate_json(raw, by_name=False), raw)
+    reply = error_reply(raw, caught.value)
+    assert reply is not None
+    assert reply.model_dump(exclude_none=True) == {
+        "jsonrpc": "2.0",
+        "error": {"code": code, "message": message},
+        **({} if request_id is None else {"id": request_id}),
+    }
 
 
 def test_no_sdk_template_is_too_general_to_recognise() -> None:
