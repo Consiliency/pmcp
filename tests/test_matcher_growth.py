@@ -18,6 +18,8 @@ import sys
 
 import pytest
 
+from tests._matcher_growth_probe import grew_nonlinearly
+
 _CLASSES = [
     "open-line-then-close-line",
     "open-text-line-then-close-line",
@@ -133,6 +135,17 @@ def test_object_matcher_growth_discriminates_the_historical_regex(
     request.node.user_properties.append(
         ("matching_path", mode + "-completed-cpu-growth")
     )
+
+
+def test_growth_verdict_ignores_contended_samples_but_not_growth() -> None:
+    """Two of three samples inflated at the larger size leave a linear
+    matcher linear -- a median called it nonlinear (Consiliency/pmcp#400) --
+    and inflating the smaller size's samples does not hide a quadratic one."""
+    base, linear, quadratic = 0.002, 0.008, 0.032  # 1x, then 4x the input
+    assert not grew_nonlinearly([base] * 3, [linear, linear * 9, linear * 9])
+    assert not grew_nonlinearly([base] * 3, [linear] * 3)
+    assert grew_nonlinearly([base] * 3, [quadratic] * 3)
+    assert grew_nonlinearly([base, base * 9, base * 9], [quadratic] * 3)
 
 
 def test_growth_crash_keeps_stderr_private_under_pytest_rewriting(
