@@ -72,7 +72,9 @@ from pmcp.client.manager import (
     _retrieve_outcome,
     _spawned_group_pgid,
     _terminate_process_tree,
+    next_lifecycle_request,
     parse_request_id,
+    superseded_message,
 )
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
@@ -3072,6 +3074,10 @@ class GatewayTools:
                     mcp_tasks_remaining=active_tasks_seen,
                 )
 
+            # This refresh is one lifecycle request, made now: a disconnect or
+            # restart asked for while it works outranks each of its calls below
+            # (Consiliency/pmcp#359).
+            request = next_lifecycle_request()
             if pending_seen:
                 pending_cancelled = self._client_manager.cancel_all_pending_requests()
                 logger.warning(
@@ -3207,8 +3213,14 @@ class GatewayTools:
             # is spawned with an old value -- and reported.
             # Only configs with something to resolve need it; the rest spawn
             # exactly as before.
+            # A server that a later request has taken over is left out: preparing
+            # it would publish this refresh's older config, and `connect_all`
+            # refuses it anyway.
             with_references = [
-                config for config in to_connect if _has_references(config)
+                config
+                for config in to_connect
+                if _has_references(config)
+                and not self._client_manager.is_outranked(config.name, request)
             ]
             prepared: dict[str, Any] = {}
             prepare_errors: list[str] = []
@@ -3244,18 +3256,30 @@ class GatewayTools:
                 ]
 
             disconnect_errors: list[str] = list(prepare_errors)
+            reconnected = {config.name for config in to_connect}
+            superseded: set[str] = set()
             for name in to_disconnect:
                 # Pending/active work was already gated (and force-cancelled)
                 # above, so force the per-server disconnect here. A failure is
                 # reported, not dropped: the server is still connected, though
                 # it may be removed from config or denied by policy
-                # (Consiliency/pmcp#338).
+                # (Consiliency/pmcp#338). A server connected again below is
+                # left running if a later restart brought it up meanwhile; one
+                # that is only removed is always stopped.
                 (
                     disconnected,
                     _cancelled,
                     error,
-                ) = await self._client_manager.disconnect_server(name, force=True)
-                if not disconnected:
+                ) = await self._client_manager.disconnect_server(
+                    name,
+                    force=True,
+                    request=request,
+                    replacing=name in reconnected,
+                )
+                if error == superseded_message(name):
+                    disconnect_errors.append(error)
+                    superseded.add(name)
+                elif not disconnected:
                     disconnect_errors.append(
                         f"Server '{name}' could not be disconnected: "
                         f"{error or 'unknown error'}"
@@ -3275,13 +3299,18 @@ class GatewayTools:
             self._client_manager.prune_lazy_configs(set(keep_by_name))
 
             errors: list[str] = modern_errors + disconnect_errors
+            to_connect = [
+                config for config in to_connect if config.name not in superseded
+            ]
             if to_connect:
                 errors += (
                     await self._client_manager.connect_all(
-                        to_connect, prepared=prepared
+                        to_connect, prepared=prepared, request=request
                     )
                     if prepared
-                    else await self._client_manager.connect_all(to_connect)
+                    else await self._client_manager.connect_all(
+                        to_connect, request=request
+                    )
                 )
             self._drop_gone_rejections(resolution, removed)
             pending_remaining = len(self._client_manager.get_pending_requests())

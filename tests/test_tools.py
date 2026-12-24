@@ -390,7 +390,9 @@ class MockClientManager(TaskReplyDouble):
                 if not (s.name == name and s.status == ServerStatusEnum.LAZY)
             ]
 
-    async def connect_all(self, configs: list[Any], retry: bool = True) -> list[str]:
+    async def connect_all(
+        self, configs: list[Any], retry: bool = True, *, request: int | None = None
+    ) -> list[str]:
         self.events.append("connect")
         self.connected_configs.extend(configs)
         for config in configs:
@@ -414,8 +416,17 @@ class MockClientManager(TaskReplyDouble):
         )
         return []
 
+    def is_outranked(self, name: str, request: int) -> bool:
+        return False
+
     async def disconnect_server(
-        self, name: str, force: bool = False, *, task_counts: Any = None
+        self,
+        name: str,
+        force: bool = False,
+        *,
+        task_counts: Any = None,
+        request: int | None = None,
+        replacing: bool = False,
     ) -> tuple[bool, int, str | None]:
         self.events.append(f"disconnect_server:{name}:{force}")
         pending = self.get_pending_requests(name)
