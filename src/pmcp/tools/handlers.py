@@ -132,6 +132,7 @@ from pmcp.templates.code_snippets_loader import get_code_snippet
 from pmcp.manifest.installer import (
     MissingApiKeyError,
     _render_install_argv,
+    check_api_key,
     get_job_manager,
     InstallError,
 )
@@ -7641,6 +7642,17 @@ class GatewayTools:
             if not server_config:
                 raise ValueError(f"Server '{job_server_name}' not found in manifest")
 
+            # The key may have been deleted since the process was started with
+            # it. Until now only the job knew of the process, so no lifecycle
+            # call could stop it; adopted, it would run without a credential
+            # `provision` requires. As in `_stop_without_credential`, only a
+            # MISSING one: an unreadable store is left to the calls below.
+            # Nothing awaits between here and the operation registered below,
+            # so a deletion after this is that method's to see.
+            if server_config.env_var:
+                with contextlib.suppress(CredentialUnavailableError):
+                    await check_api_key(server_config, self._project_root)
+
             resolved_config = manifest_server_to_config(
                 server_config, self._project_root
             )
@@ -7701,7 +7713,7 @@ class GatewayTools:
             # A typed credential failure (the user store became unreadable
             # during the install) is a state, not a crash: no traceback
             # (Consiliency/pmcp#487).
-            if isinstance(e, CredentialUnavailableError):
+            if isinstance(e, (CredentialUnavailableError, MissingApiKeyError)):
                 logger.error(
                     f"Handoff failed for {job_server_name}: {exception_text(e)}"
                 )

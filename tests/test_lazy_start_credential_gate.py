@@ -908,3 +908,54 @@ def test_a_missing_key_with_nothing_running_answers_at_once(
         await manager.disconnect_all()
 
     _run(scenario())
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_an_installed_server_is_not_adopted_after_its_key_is_deleted(
+    host: Host, npx: Npx, asked: bool
+) -> None:
+    """Its process waits for a poll, and no lifecycle call can see it."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        job_id = await _install(host, npx)
+        job = installer.get_job_manager().get_job(job_id)
+        assert job is not None
+        process = job.process
+        assert process is not None
+        host.write_store("UNRELATED=x\n")
+        if asked:
+            out = await tools.connect_server({"server_name": "brightdata"})
+            assert out.auth_state == "missing_auth"
+        polled = await tools.provision_status({"job_id": job_id})
+        assert polled.status == "failed"
+        assert LEGACY in (polled.error or "")
+        assert KEY not in polled.model_dump_json()
+        assert "brightdata" not in manager.get_connected_configs()
+        assert not manager.is_server_online("brightdata")
+        await asyncio.wait_for(process.wait(), timeout=30)  # a hang guard
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_an_installed_server_is_adopted_while_its_key_is_there(
+    host: Host, npx: Npx
+) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        polled = await tools.provision_status({"job_id": await _install(host, npx)})
+        assert polled.status == "complete", polled
+        assert manager.is_server_online("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
