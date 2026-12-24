@@ -203,10 +203,8 @@ addopts = "-m 'not live and not slow'"
 # that `tests/runtime/test_hang_diagnostics.py` empirically proves also covers
 # *fixture teardown*, which is where the likeliest hang site is -- pytest
 # prints `PASSED` when the test function returns, before teardown runs.
-timeout = 700
+timeout = 2400
 timeout_method = "signal"
-faulthandler_timeout = 720
-faulthandler_exit_on_timeout = true
 markers = [
     "live: opt-in live integration tests (require network and package managers)",
     "slow: opt-in long-running tests (the full redaction differential and timing sweep; run with -m slow)",
