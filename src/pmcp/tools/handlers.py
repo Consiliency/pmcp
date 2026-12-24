@@ -62,6 +62,7 @@ from pmcp.client.modern_adapter import (
 from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
+    StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
     _reserved_name,
@@ -395,7 +396,7 @@ _LAST_AUDIT: ContextVar[GatewayAuditEvent | None] = ContextVar(
 _GATING_TOOL_CALL: ContextVar[bool] = ContextVar("pmcp_gating_tool_call", default=False)
 
 
-class _LazyStartRefused(Exception):
+class _LazyStartRefused(StartRefusedError):
     """The server a tool call needs may not be started now; ``output`` says why.
 
     Its own text is only the state: ``output`` repeats the server name the
@@ -1533,8 +1534,18 @@ class GatewayTools:
                 raise _LazyStartRefused(failure)
             self._update_lazy_registration(config)
         logger.info(f"Triggering lazy-start for server: {server_name}")
-        connected = await self._client_manager.ensure_connected(server_name)
-        if starting and connected:
+        checked = False
+
+        async def check(name: str) -> None:
+            nonlocal checked
+            checked = True
+            await self._recheck_lazy_start(name)
+
+        connected = await self._client_manager.ensure_connected(
+            server_name, check=check
+        )
+        if starting and connected and not checked:
+            # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
         return connected
 
@@ -1699,7 +1710,8 @@ class GatewayTools:
 
         Resolving an ``op://`` reference takes seconds, outside the lifecycle
         lock. A stop asked for in that time finds nothing to stop yet, and the
-        start then goes ahead with what the gate had read.
+        start then goes ahead with what the gate had read. The shared start
+        itself runs this, so no cancelled caller can skip it.
         """
         connected = getattr(self._client_manager, "get_connected_configs", None)
         running = connected().get(server_name) if callable(connected) else None
@@ -1707,6 +1719,7 @@ class GatewayTools:
             return
         _config, failure = self._check_registered(running, running=True)
         if failure is not None and failure.auth_state == "missing_auth":
+            logger.warning(f"Stopping {server_name}: {failure.auth_state}")
             raise _LazyStartRefused(
                 await self._stop_without_credential(server_name, failure, force=False)
             )

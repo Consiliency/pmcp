@@ -17,7 +17,7 @@ import signal
 import string
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import NamedTuple, Any, Iterator, TypeVar
@@ -1870,6 +1870,11 @@ class TaskCancelCounts:
     skipped: int = 0
 
 
+class StartRefusedError(Exception):
+    """Raised by the check of a lazy start (`ensure_connected`): the server
+    came up, but may not run. The check has stopped it."""
+
+
 class ClientManager:
     """Manages connections to downstream MCP servers."""
 
@@ -2695,17 +2700,27 @@ class ClientManager:
         if status is not None and status.status == ServerStatusEnum.LAZY:
             self._servers.pop(name, None)
 
-    async def ensure_connected(self, server_name: str) -> bool:
+    async def ensure_connected(
+        self,
+        server_name: str,
+        *,
+        check: Callable[[str], Awaitable[None]] | None = None,
+    ) -> bool:
         """Ensure a server is connected, triggering lazy-start if needed.
 
         Args:
             server_name: Name of the server to ensure is connected
+            check: Awaited with the name once a start this call begins has
+                connected the server. It runs in the shared start, so it also
+                runs when every caller has gone (Consiliency/pmcp#507).
 
         Returns:
             True if server is online, False if connection failed
 
         Raises:
             ValueError: If server is not registered (neither connected nor lazy)
+            StartRefusedError: What the check of the shared start raised, for
+                every caller waiting for that start
         """
         # Resolve the server's references BEFORE taking the lifecycle lock
         # (Consiliency/pmcp#487 plan 3.5); re-checked under it.
@@ -2751,7 +2766,7 @@ class ClientManager:
                         server_name,
                         self._track_background_task(
                             asyncio.create_task(
-                                self._connect_with_lifecycle_lock(config, secrets)
+                                self._lazy_start(config, secrets, check)
                             ),
                             server_name,
                         ),
@@ -2781,6 +2796,8 @@ class ClientManager:
         # written here: by now another caller may have connected the server,
         # and a second ERROR would overwrite its ONLINE.
         failure = task.exception()
+        if isinstance(failure, StartRefusedError):
+            raise failure
         if failure is not None:
             logger.error(
                 f"Failed to lazy-start {server_name}: {describe_exception(failure)}"
@@ -2788,11 +2805,30 @@ class ClientManager:
             return False
         return True
 
+    async def _lazy_start(
+        self,
+        config: ResolvedServerConfig,
+        secrets: SpawnSecrets | None,
+        check: Callable[[str], Awaitable[None]] | None,
+    ) -> None:
+        """The task `ensure_connected` shares: the start, then its caller's
+        check, with the lifecycle lock released, since the check may stop the
+        server."""
+        await self._connect_with_lifecycle_lock(config, secrets)
+        task = asyncio.current_task()
+        if check is None or task is None:
+            return
+        # The start is over. A disconnect of the server, which cancels the
+        # server's starts, is no reason to cancel the check: whoever waits for
+        # it still gets its answer. A shutdown cancels it.
+        self._background_task_servers[task] = None
+        await check(config.name)
+
     async def _connect_with_lifecycle_lock(
         self, config: ResolvedServerConfig, secrets: SpawnSecrets | None = None
     ) -> None:
-        """A lazy start, as the task `ensure_connected` shares
-        (`_lazy_starts`). It records its own outcome under the lock, and
+        """A lazy start, in the task `ensure_connected` shares
+        (`_lazy_starts`, `_lazy_start`). It records its own outcome under the lock, and
         nobody else does: every waiter may have been cancelled by the time
         it ends.
 

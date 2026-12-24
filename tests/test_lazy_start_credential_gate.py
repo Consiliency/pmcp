@@ -981,6 +981,133 @@ def test_a_start_that_misses_the_stop_is_stopped_once_it_is_up(
     _run(scenario())
 
 
+async def _calls_in_one_start(
+    host: Host, manager: ClientManager, tools: GatewayTools, calls: int
+) -> tuple[list[asyncio.Task[Any]], asyncio.Event]:
+    """That many calls waiting for one start, whose key was deleted while it
+    connects. The connect goes on when the event is set."""
+    connecting, release = asyncio.Event(), asyncio.Event()
+    connect = manager._connect_with_retry
+
+    async def held(*args: Any, **kwargs: Any) -> None:
+        connecting.set()
+        await release.wait()
+        await connect(*args, **kwargs)
+
+    manager._connect_with_retry = held  # type: ignore[method-assign]
+    waiting: list[asyncio.Task[Any]] = []
+    joined = 0
+    ensure = manager.ensure_connected
+
+    async def counted(*args: Any, **kwargs: Any) -> bool:
+        nonlocal joined
+        joined += 1
+        return await ensure(*args, **kwargs)
+
+    manager.ensure_connected = counted  # type: ignore[method-assign]
+    for _ in range(calls):
+        waiting.append(asyncio.create_task(_invoke(tools)))
+    await connecting.wait()
+    await eventually(lambda: joined == calls)
+    host.write_store("UNRELATED=x\n")
+    return waiting, release
+
+
+@pytest.mark.parametrize("calls", [1, 2])
+def test_a_start_whose_callers_were_cancelled_is_still_checked(
+    host: Host, npx: Npx, calls: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The start outlives its callers (Consiliency/pmcp#491), and so does the
+    check that stops a server whose key was deleted meanwhile."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+    caplog.set_level(logging.DEBUG)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        waiting, release = await _calls_in_one_start(host, manager, tools, calls)
+        start = manager._lazy_starts["brightdata"]
+        for call in waiting:
+            call.cancel()
+        for call in waiting:
+            with pytest.raises(asyncio.CancelledError):
+                await call
+        release.set()
+        await asyncio.wait({start})
+        assert npx.spawns() == [KEY]  # it did come up
+        assert not manager.is_server_online("brightdata")
+        assert "brightdata" not in manager.get_connected_configs()
+        await manager.disconnect_all()
+
+    _run(scenario())
+    assert "Stopping brightdata: missing_auth" in caplog.text
+    assert KEY not in caplog.text
+
+
+@pytest.mark.parametrize("leaving", [False, True])
+def test_every_caller_of_a_start_that_is_stopped_gets_the_refusal(
+    host: Host, npx: Npx, leaving: bool
+) -> None:
+    """Also when the call that began the start is cancelled."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        waiting, release = await _calls_in_one_start(host, manager, tools, 3)
+        if leaving:
+            first = waiting.pop(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        release.set()
+        for out in await asyncio.gather(*waiting):
+            _assert_refused_missing(out)
+            assert "running instance was stopped" in out.errors[0]
+        assert not manager.is_server_online("brightdata")
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_start_that_another_stop_reaches_first_is_still_refused(
+    host: Host, npx: Npx
+) -> None:
+    """The other stop is ahead of the start's own check in the lock's queue,
+    and cancels what runs for the server."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        waiting, release = await _calls_in_one_start(host, manager, tools, 2)
+        asked = _announce(tools, "_stop_without_credential")
+        stopping = asyncio.create_task(
+            tools.connect_server({"server_name": "brightdata"})
+        )
+        await asked.wait()
+        release.set()
+        assert (await stopping).auth_state == "missing_auth"
+        for out in await asyncio.gather(*waiting):
+            _assert_refused_missing(out)
+        assert not manager.is_server_online("brightdata")
+        assert "brightdata" not in manager.get_connected_configs()
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
 def test_a_refresh_during_a_start_does_not_leave_the_server_without_its_key(
     host: Host, npx: Npx, servers: dict[str, Any]
 ) -> None:
@@ -1240,7 +1367,7 @@ def test_a_remote_server_with_its_own_token_starts(
         assert (await tools.refresh({"reason": "test"})).ok
         started: list[str] = []
 
-        async def ensure_connected(server: str) -> bool:
+        async def ensure_connected(server: str, *, check: Any = None) -> bool:
             started.append(server)  # nothing is contacted
             return False
 

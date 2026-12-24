@@ -150,7 +150,7 @@ class MockClientManager(TaskReplyDouble):
     def set_server_online(self, name: str) -> None:
         self._online_servers.add(name)
 
-    async def ensure_connected(self, server_name: str) -> bool:
+    async def ensure_connected(self, server_name: str, *, check: Any = None) -> bool:
         self.ensure_connected_calls.append(server_name)
         if server_name in self._online_servers:
             return True
@@ -2621,7 +2621,7 @@ class TestInvoke:
                 risk_hint=RiskHint.LOW,
             )
 
-        async def ensure_connected(server_name: str) -> bool:
+        async def ensure_connected(server_name: str, *, check: Any = None) -> bool:
             nonlocal connect_task
             async with connect_lock:
                 if client_manager.is_server_online(server_name):
