@@ -1607,6 +1607,10 @@ def _direct_message_plumbing(
         "ErrorData": ("message", None),
         "MCPError": ("message", 1),
         "McpError": ("message", 1),
+        "ConnectionClosedError": ("message", 1),
+        "RequestTimeoutError": ("message", 1),
+        "SessionNotFoundError": ("message", 1),
+        "_SessionNotFoundError": ("message", 1),
         "_create_error_response": ("error_message", 0),
         "_error_response": ("message", 0),
     }
@@ -1719,6 +1723,19 @@ def test_every_sdk_direct_message_plumbing_is_registered() -> None:
             "def renamed(*, message):\n    return _create_error_response(message)",
             "renamed",
             None,
+        ),
+        *(
+            (
+                f"def renamed(code, message):\n    raise {subclass}(code, message)",
+                "renamed",
+                1,
+            )
+            for subclass in (
+                "ConnectionClosedError",
+                "RequestTimeoutError",
+                "SessionNotFoundError",
+                "_SessionNotFoundError",
+            )
         ),
     ],
 )
@@ -3138,6 +3155,188 @@ def test_an_sdk_relay_site_keeps_only_an_mcp_error() -> None:
     assert exception_text(relayed) == "the peer's own words"
 
 
+async def _relayed_error(message: str, metadata: object = None) -> Exception:
+    """What the SDK's real dispatcher raises for a request that ends with an
+    error of ``message``, delivered on its read stream with ``metadata``."""
+    import anyio
+    from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
+    from mcp.shared.message import SessionMessage
+    from mcp_types import ErrorData, JSONRPCError
+
+    async def unused(*_args: object) -> None:
+        raise AssertionError("the peer sent nothing but the error")
+
+    to_client, from_peer = anyio.create_memory_object_stream(1)
+    to_peer, from_client = anyio.create_memory_object_stream(1)
+    dispatcher = JSONRPCDispatcher(from_peer, to_peer)
+    caught: Exception | None = None
+
+    async def answer() -> None:
+        sent = await from_client.receive()
+        error = ErrorData(code=-32000, message=message)
+        reply = JSONRPCError(jsonrpc="2.0", id=sent.message.id, error=error)
+        await to_client.send(SessionMessage(reply, metadata))
+
+    async with to_client, from_client, anyio.create_task_group() as tasks:
+        await tasks.start(dispatcher.run, unused, unused)
+        tasks.start_soon(answer)
+        try:
+            await dispatcher.send_raw_request("tools/list", None)
+        except Exception as error:  # noqa: BLE001 -- returned
+            caught = error
+        await to_client.aclose()  # the dispatcher's loop ends
+    assert caught is not None
+    return caught
+
+
+async def test_the_sdk_dispatcher_relays_a_peers_words() -> None:
+    """The real `send_raw_request`: a peer's own message is kept."""
+    from pmcp.argument_errors import exception_text
+    from pmcp.sdk_rejections import raise_site, withheld_sdk_error
+
+    relayed = await _relayed_error("the peer's own words")
+    assert raise_site(relayed) == "shared/jsonrpc_dispatcher.py::send_raw_request"
+    assert not withheld_sdk_error(relayed)
+    assert exception_text(relayed) == "the peer's own words"
+
+
+@pytest.mark.parametrize("raised_before", [False, True])
+async def test_the_sdk_dispatcher_raises_a_transport_failure_withheld(
+    raised_before: bool,
+) -> None:
+    """The real path behind `test_an_sdk_relay_site_keeps_only_an_mcp_error`.
+    SDK 2.4's `send_raw_request` raises a transport's `PerRequestError` as it
+    is (`raise outcome.cause`), and any other transport failure as the cause
+    of an `MCPError`. Neither one's text is shown. SDK 2.2 and 2.3 carry no
+    cause."""
+    import importlib.util
+
+    if _sdk_minor() < (2, 4):
+        assert importlib.util.find_spec("mcp.shared._error_metadata") is None
+        return
+    import httpx2
+    from mcp.shared._error_metadata import ErrorMetadata
+    from mcp.shared._per_request_error import PerRequestError
+    from mcp.shared.exceptions import ConnectionClosedError
+
+    from pmcp.argument_errors import exception_text
+    from pmcp.sdk_rejections import withheld_sdk_error
+    from tests.test_parse_error_echo import _raised_at
+
+    class TokenRefused(PerRequestError):
+        """As the SDK's OAuth errors are."""
+
+    text = "HTTP request failed: TokenRefused"
+    refused: Exception = TokenRefused("the token endpoint answered SECRETzz")
+    if raised_before:  # as in a transport: raised, caught, handed on
+        raised = _raised_at("client/streamable_http.py::post_writer", refused)
+        assert raised is refused
+    failure = await _relayed_error(
+        text, ErrorMetadata(error_type=ConnectionClosedError, cause=refused)
+    )
+    assert failure is refused
+    assert withheld_sdk_error(failure)
+    assert "SECRETzz" not in exception_text(failure)
+
+    network = httpx2.ConnectError("no route to SECRETzz")
+    failure = await _relayed_error(
+        "HTTP request failed: ConnectError",
+        ErrorMetadata(error_type=ConnectionClosedError, cause=network),
+    )
+    assert type(failure) is ConnectionClosedError
+    assert failure.__cause__ is network
+    assert "SECRETzz" not in exception_text(failure)
+
+
+#: A downstream's ordinary words, each of which a template of SDK 2.4's
+#: optional packages matches, and a module that holds the template.
+_ORDINARY_DOWNSTREAM_WORDS = [
+    ("Unknown project: acme", "mcp.extensions.skills.server"),
+    ("'acme' is invalid: no such project", "mcp.extensions.skills._verification"),
+    ("A request to the billing service failed", "mcp.client.oauth._http"),
+]
+
+
+#: SDK packages pmcp does not load, written out apart from its own list.
+_UNUSED_SDK_PACKAGES = ("mcp.extensions", "mcp.client.oauth")
+
+
+def _unload_optional_sdk_packages(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    for name in list(sys.modules):
+        if name.startswith(tuple(f"{package}." for package in _UNUSED_SDK_PACKAGES)):
+            monkeypatch.delitem(sys.modules, name)
+
+
+@pytest.mark.parametrize(("words", "module"), _ORDINARY_DOWNSTREAM_WORDS)
+def test_a_downstreams_ordinary_words_are_shown(
+    words: str, module: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A template of an SDK module this process never loaded does not claim a
+    downstream's message: the SDK cannot have built it here. Once the module
+    is loaded the message is withheld again."""
+    import sys
+    import types
+
+    from pmcp.client.manager import _downstream_error
+
+    _unload_optional_sdk_packages(monkeypatch)
+    answered = {"code": -32602, "message": words, "data": {"id": 1}}
+    shown = _downstream_error(answered)
+    assert (str(shown), shown.code, shown.data) == (words, -32602, {"id": 1})
+
+    monkeypatch.setitem(sys.modules, module, types.ModuleType(module))
+    withheld = _downstream_error(answered)
+    if _sdk_minor() == (2, 4):
+        assert (str(withheld), withheld.data) == ("Invalid params", None)
+    else:  # no such module, so no such template
+        assert str(withheld) == words
+
+
+@pytest.mark.parametrize(
+    ("message", "since"),
+    [
+        ("Unexpected content type: text/SECRETzz", (2, 2)),
+        ("SSE stream failed: got 'text/SECRETzz'", (2, 3)),
+        ("HTTP request failed: SECRETzz", (2, 4)),
+        ("Unknown resource: x://SECRETzz", (2, 2)),
+    ],
+)
+def test_text_a_loaded_sdk_module_formats_stays_withheld(
+    message: str, since: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The narrowing is by module: what the SDK's transports and servers, and
+    every other module pmcp may load, can format is still withheld."""
+    from pmcp.client.manager import _downstream_error
+
+    _unload_optional_sdk_packages(monkeypatch)
+    error = _downstream_error({"code": -32600, "message": message, "data": message})
+    if _sdk_minor() >= since:
+        assert (str(error), error.data) == ("Invalid request", None)
+
+
+def test_pmcp_loads_no_optional_sdk_package() -> None:
+    """In a fresh interpreter, with every pmcp module that uses the SDK
+    imported, so those packages' templates are out of play in a gateway."""
+    import subprocess
+    import sys
+
+    from pmcp.sdk_rejections import OPTIONAL_SDK_PACKAGES
+
+    assert OPTIONAL_SDK_PACKAGES == _UNUSED_SDK_PACKAGES
+    code = (
+        "import sys, pmcp.cli, pmcp.server, pmcp.client.manager\n"
+        "import pmcp.client.modern_adapter, pmcp.transport.http\n"
+        f"packages = {OPTIONAL_SDK_PACKAGES!r}\n"
+        "print([n for n in sys.modules if n in packages\n"
+        "       or n.startswith(tuple(p + '.' for p in packages))])\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+
+
 @pytest.mark.parametrize(
     ("message", "data"),
     [
@@ -3319,12 +3518,11 @@ def test_an_sdk_server_log_record_carries_no_request_text(
 def test_a_pmcp_handler_error_reaches_the_caller_as_pmcp_wrote_it(
     tmp_path: object,
 ) -> None:
-    """End to end over stdio, on a handshake-era connection (where the SDK
-    sends a handler's error text; the modern era sends `Internal server
-    error` for any non-MCP error, as it always has): an error pmcp's own
-    handler raises keeps its text through the SDK-side rewrite (it carries
-    `PMCP_HANDLER_MARK`); an SDK rejection on the same connection is
-    rebuilt (rev 20)."""
+    """End to end over stdio, on a handshake-era connection (the modern era
+    sends `Internal server error` for any non-MCP error, as it always has):
+    a refusal pmcp's own handler raises keeps its text and code on every SDK
+    (it carries `PMCP_REASON_ATTRIBUTE`; SDK 2.4 would send `Internal server
+    error`); an SDK rejection on the same connection is rebuilt (rev 20)."""
     import json
 
     frames = [
@@ -3352,9 +3550,545 @@ def test_a_pmcp_handler_error_reaches_the_caller_as_pmcp_wrote_it(
     assert replies[2]["error"]["message"] == "Unknown resource: x://no-such-resource", (
         replies[2]
     )
+    assert replies[2]["error"]["code"] == 0
     assert replies[3]["error"] == {"code": -32601, "message": "Method not found"}, (
         replies[3]
     )
+
+
+def _wire_answers(error: Exception) -> tuple[object, object]:
+    """How the handshake era and the modern era answer ``error`` once a pmcp
+    handler raised it: pmcp's (code, message), or ``None`` where the SDK is
+    left to answer."""
+    import asyncio
+
+    import mcp.server.runner as runner
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+
+    async def handler() -> None:
+        raise error
+
+    with pytest.raises(type(error)) as caught:
+        asyncio.run(_described_errors(handler)())
+    assert caught.value is error  # its class and identity are kept
+    answers = []
+    for module in (dispatcher, runner):
+        data = module.handler_exception_to_error_data(error)
+        answers.append(None if data is None else (data.code, data.message, data.data))
+    return answers[0], answers[1]
+
+
+def test_every_reviewed_reason_reaches_a_handshake_era_caller() -> None:
+    """Each kind of exception whose text pmcp reviewed is answered with that
+    text and code 0, whatever SDK is installed. The modern era's answer stays
+    the SDK's own."""
+    from pmcp.client.manager import DownstreamError
+    from pmcp.client.result_guard import UnsupportedResult
+    from pmcp.client.sse_limits import SseEventLimitExceeded
+    from pmcp.resource_routing import ResourceReadRefused, UnknownResource
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+    from pmcp.server import _REVIEWED_REASONS, _GatewayFault, _RequestRefused
+
+    errors: list[Exception] = [
+        _RequestRefused("Resource blocked by policy"),
+        _GatewayFault("Code execution guide not found"),
+        DownstreamError("Unknown project: acme", code=-32602, data={"id": 1}),
+        ResourceReadRefused("not_connected"),
+        ScopedAdvisorAuditError("scoped advisor audit sink is unavailable"),
+        SseEventLimitExceeded(1048576),
+        UnknownResource("Unknown resource"),
+        UnsupportedResult("interaction_required"),
+    ]
+    assert {type(error) for error in errors} == set(_REVIEWED_REASONS)
+    for error in errors:
+        assert _wire_answers(error) == ((0, str(error), None), None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("SECRETzz"),
+        ValueError("Unknown thing: SECRETzz"),
+        KeyError("SECRETzz"),
+        FileNotFoundError(2, "No such file or directory", "/home/SECRETzz"),
+        ConnectionError("SECRETzz"),
+        TimeoutError("SECRETzz"),
+        Exception("SECRETzz"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_an_unexpected_exception_gains_no_text(error: Exception) -> None:
+    """An exception pmcp did not review is left to the SDK in both eras, also
+    when it leaves a downstream request: SDK 2.4 answers it with fixed text."""
+    import mcp.server.runner as runner
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors, _proxied
+
+    async def request() -> None:
+        raise error
+
+    async def handler() -> None:
+        await _proxied(request(), "acme", "prompts/get", prompt_id="acme::p")
+
+    with pytest.raises(type(error)) as caught:
+        await _described_errors(handler)()
+    for module in (dispatcher, runner):
+        assert module.handler_exception_to_error_data(caught.value) is None
+
+
+def _answer_records(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The level and formatted text of every record that reports a request's
+    error, by pmcp or by the SDK in its place."""
+    import logging
+
+    formatter = logging.Formatter("%(message)s")
+    return [
+        (record.levelno, formatter.format(record))
+        for record in caplog.records
+        if record.name in ("pmcp.sdk_rejections", "mcp.shared.jsonrpc_dispatcher")
+    ]
+
+
+def test_a_wrapped_decode_error_is_logged_as_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unexpected failure over a rejected value: one ERROR record, with
+    what the caller was told and the original exception's traceback, and
+    nothing of the value."""
+    import asyncio
+    import logging
+
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+
+    def decode_the_file() -> None:
+        try:
+            b"SECRETzz\xff".decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise RuntimeError(f"could not read SECRETzz: {error}") from error
+
+    async def handler() -> None:
+        decode_the_file()
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(ValueError) as caught:
+        asyncio.run(_described_errors(handler)())
+    answer = dispatcher.handler_exception_to_error_data(caught.value)
+    described = "RuntimeError: could not decode utf-8 text (UnicodeDecodeError)"
+    assert (answer.code, answer.message) == (0, described)
+    [(level, text)] = _answer_records(caplog)
+    assert level == logging.ERROR
+    assert text.startswith(f"request failed: {described}\n")
+    assert "Traceback (most recent call last):" in text
+    assert "in decode_the_file" in text
+    # The frames quote this test's source line, so look for the value only in
+    # the lines that are not source.
+    shown = [line for line in text.splitlines() if not line.startswith("    ")]
+    assert not [line for line in shown if "SECRETzz" in line], text
+
+
+def test_a_refusal_is_logged_as_one_quiet_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A deliberate refusal, a caller's unknown prompt and a downstream's own
+    error: one INFO line with the class. The text is not logged: it can name
+    what the caller asked for."""
+    import logging
+
+    from pmcp.client.manager import DownstreamError
+    from pmcp.resource_routing import ResourceReadRefused
+    from pmcp.server import _RequestRefused
+
+    caplog.set_level(logging.DEBUG)
+    for error in (
+        _RequestRefused("Unknown resource: x://SECRETzz"),
+        ResourceReadRefused("invalid_uri"),
+        DownstreamError("no SECRETzz here", code=-32602),
+    ):
+        caplog.clear()
+        _wire_answers(error)
+        line = f"request answered with an error: {type(error).__name__}"
+        assert _answer_records(caplog) == [(logging.INFO, line)]
+
+
+def test_a_gateway_fault_is_logged_as_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing packaged file and a failed audit sink are pmcp's own
+    failures: ERROR, with the reason and a traceback that shows every chained
+    exception by its class alone."""
+    import logging
+
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+    from pmcp.server import _GatewayFault
+
+    audit = ScopedAdvisorAuditError("scoped advisor audit write failed")
+    audit.__cause__ = OSError(28, "No space left", "/home/SECRETzz")
+    caplog.set_level(logging.DEBUG)
+    for error in (_GatewayFault("Code execution guide not found"), audit):
+        caplog.clear()
+        assert _wire_answers(error)[0] == (0, str(error), None)
+        [(level, text)] = _answer_records(caplog)
+        assert level == logging.ERROR
+        assert text.startswith(f"request failed: {error}\n")
+        assert "Traceback (most recent call last):" in text
+        assert "SECRETzz" not in text
+
+
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (TimeoutError("Request prompts/get timed out"), "WARNING"),
+        (ConnectionError("Server acme disconnected"), "WARNING"),
+        (RuntimeError("Server acme is offline"), "WARNING"),
+        (ValueError("Unknown prompt: acme::p"), "INFO"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else type(value).__name__,
+)
+def test_a_downstream_failure_is_logged_with_its_reason(
+    error: Exception, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A timeout or a lost connection is the downstream's failure: one WARNING
+    with the reason. An unknown prompt is the caller's, and stays quiet."""
+    import asyncio
+    import logging
+
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors, _proxied
+
+    async def request() -> None:
+        raise error
+
+    async def handler() -> None:
+        await _proxied(request(), "acme", "prompts/get", prompt_id="acme::p")
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(type(error)):
+        asyncio.run(_described_errors(handler)())
+    dispatcher.handler_exception_to_error_data(error)
+    kind = type(error).__name__
+    line = (
+        f"request failed: {error} ({kind})"
+        if level == "WARNING"
+        else f"request answered with an error: {kind}"
+    )
+    assert _answer_records(caplog) == [(getattr(logging, level), line)]
+
+
+async def test_the_packaged_guide_is_read_as_utf_8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the default encoding is not UTF-8 (cp1252 on Windows) the guide
+    still reads as written. The default is forced here for `pmcp.server`."""
+    from pathlib import Path
+
+    from mcp.types import ReadResourceRequestParams
+
+    import pmcp.server
+    from pmcp.resource_routing import GUIDANCE_RESOURCE_URI
+
+    def windows_open(file: object, mode: str = "r", **options: object) -> object:
+        options.setdefault("encoding", "cp1252")
+        return open(file, mode, **options)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(pmcp.server, "open", windows_open, raising=False)
+    gateway = pmcp.server.GatewayServer()
+    result = await gateway._handle_read_resource(
+        MagicMock(), ReadResourceRequestParams(uri=GUIDANCE_RESOURCE_URI)
+    )
+    guide = Path(pmcp.server.__file__).parent / "resources" / "code_execution_guide.md"
+    text = guide.read_text(encoding="utf-8")
+    assert not text.isascii()  # else this test shows nothing
+    assert result.contents[0].text == text
+
+
+def test_a_subclass_of_a_reviewed_exception_is_not_reviewed() -> None:
+    """pmcp reviewed the text of its own classes, not of one derived from
+    them elsewhere: that is unexpected, and is left to the SDK."""
+    from pmcp.client.manager import DownstreamError
+    from pmcp.server import _RequestRefused
+
+    class EmbedderRefused(_RequestRefused):
+        pass
+
+    class EmbedderError(DownstreamError):
+        pass
+
+    assert _wire_answers(EmbedderRefused("SECRETzz")) == (None, None)
+    assert _wire_answers(EmbedderError("SECRETzz")) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("cause", "described"),
+    [
+        ("validation", "1 validation error for McpTaskInfo: $.task_id: "),
+        ("parse", "could not parse JSON (JSONDecodeError) at line 1, column 7"),
+        ("http", "an HTTP request failed (HTTPStatusError, status 503)"),
+    ],
+)
+async def test_an_unexpected_exception_over_a_rejected_value_is_described(
+    cause: str, described: str
+) -> None:
+    """An unexpected exception whose chain holds a validation, parse or HTTP
+    error is answered, in the handshake era, with pmcp's description of that
+    error and code 0 on every SDK. The exception's own words, which can quote
+    the rejected value, are never sent. The modern era's answer stays the
+    SDK's."""
+    import json
+
+    import httpx2
+    import mcp.server.runner as runner
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+    from pmcp.types import McpTaskInfo
+
+    def reject() -> None:
+        if cause == "validation":
+            McpTaskInfo.model_validate({"task_id": {"v": "SECRETzz"}})
+        elif cause == "parse":
+            json.loads('{"a": SECRETzz}')
+        else:
+            request = httpx2.Request("GET", "http://SECRETzz.example/")
+            httpx2.Response(503, request=request).raise_for_status()
+
+    async def handler() -> None:
+        try:
+            reject()
+        except Exception as error:
+            raise RuntimeError(f"could not use SECRETzz: {error}") from error
+
+    with pytest.raises(ValueError) as caught:
+        await _described_errors(handler)()
+    answer = dispatcher.handler_exception_to_error_data(caught.value)
+    assert (answer.code, answer.data) == (0, None)
+    assert answer.message.startswith(f"RuntimeError: {described}"), answer.message
+    assert "SECRETZZ" not in answer.message.upper()
+    assert runner.handler_exception_to_error_data(caught.value) is None
+
+
+async def test_an_unknown_prompts_name_is_sent_escaped_and_redacted() -> None:
+    """The manager's text is recognised as it wrote it. What is sent is the
+    rendered text, so a name that rendering changes keeps its reason too."""
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.client.manager import ClientManager
+    from pmcp.secret_registry import register_secret_value, reset_registered_secrets
+    from pmcp.server import _described_errors, _proxied
+
+    manager = ClientManager()
+    secret = "SECRETzz-registered-0001"
+
+    async def answer(name: str) -> tuple[int, str]:
+        async def handler() -> None:
+            await _proxied(
+                manager.get_prompt(name), "acme", "prompts/get", prompt_id=name
+            )
+
+        with pytest.raises(ValueError) as caught:
+            await _described_errors(handler)()
+        error = dispatcher.handler_exception_to_error_data(caught.value)
+        assert error is not None, "left to the SDK"
+        return error.code, error.message
+
+    assert await answer("acme::a\x1b[31m") == (0, "Unknown prompt: acme::a\\x1b[31m")
+    register_secret_value(secret)
+    try:
+        assert await answer(f"acme::{secret}") == (
+            0,
+            "Unknown prompt: acme::[REDACTED]",
+        )
+    finally:
+        reset_registered_secrets()
+
+
+async def test_the_managers_own_failures_keep_their_reason() -> None:
+    """`ClientManager` reports some failures as builtin exceptions. Each is
+    raised here by the manager itself, so a change of its text is noticed."""
+    import asyncio
+
+    from pmcp.client.manager import ClientManager
+    from pmcp.server import _proxied
+    from pmcp.sdk_rejections import PMCP_REASON_ATTRIBUTE
+    from pmcp.types import PromptInfo, ServerStatusEnum
+
+    manager = ClientManager()
+
+    async def reason(name: str) -> object:
+        try:
+            await _proxied(
+                manager.get_prompt(name, timeout_ms=1),
+                "acme",
+                "prompts/get",
+                prompt_id=name,
+            )
+        except Exception as error:  # noqa: BLE001 -- inspected
+            marked = getattr(error, PMCP_REASON_ATTRIBUTE, None)
+            assert marked in (None, str(error))
+            return marked
+        raise AssertionError("did not raise")
+
+    assert await reason("acme::absent") == "Unknown prompt: acme::absent"
+    manager._prompts = {
+        "acme::p": PromptInfo(
+            prompt_id="acme::p", server_name="acme", name="p", description=""
+        )
+    }
+    assert await reason("acme::p") == "Server acme is not connected"
+
+    managed = MagicMock(is_remote=True, sse_overflow_limit=None, pending_requests={})
+    managed.config.name = "acme"
+    manager._clients["acme"] = managed
+    managed.status.status = ServerStatusEnum.OFFLINE
+    assert await reason("acme::p") == "Server acme is offline"
+
+    managed.status.status = ServerStatusEnum.ONLINE
+    managed.write_stream.send = AsyncMock()
+    assert await reason("acme::p") == "Request prompts/get timed out"
+
+    async def oversized(_message: object) -> None:
+        manager._fail_oversized_line("acme", managed, 4096)
+
+    managed.write_stream.send = oversized
+    text = await reason("acme::p")
+    assert isinstance(text, str) and "4096-byte stdout line limit" in text
+
+    managed.write_stream.send = AsyncMock(side_effect=OSError("/home/SECRETzz"))
+    assert await reason("acme::p") is None
+    await asyncio.sleep(0)
+
+
+def test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """End to end on `/mcp`: a handshake-era session gets pmcp's reasons and a
+    downstream's words with code 0, from a read, a prompt and a listing. A
+    modern request for the same resource gets `Internal server error`, as on
+    every SDK; so does an unexpected exception once SDK 2.4 is installed."""
+    import json
+
+    from pmcp.client.manager import DownstreamError
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+    from pmcp.server import GatewayServer
+    from pmcp.transport.http import create_http_app
+
+    gateway = GatewayServer()
+    gateway._create_server(instructions="test")
+    assert gateway._server is not None
+    manager = gateway._client_manager
+    session_headers = {**_MCP_HEADERS, "mcp-protocol-version": "2025-06-18"}
+
+    def answer(response: object) -> dict[str, object]:
+        text = str(getattr(response, "text"))
+        lines = [line[6:] for line in text.splitlines() if line.startswith("data: ")]
+        for body in [line for line in lines if line.strip()] or [text]:
+            error = json.loads(body).get("error")
+            if error is not None:
+                return error
+        raise AssertionError(text)
+
+    with TestClient(
+        create_http_app(gateway._server), base_url="http://127.0.0.1"
+    ) as client:
+
+        def ask(method: str, params: dict[str, object]) -> dict[str, object]:
+            frame = {"jsonrpc": "2.0", "id": 7, "method": method, "params": params}
+            return answer(
+                client.post("/mcp", content=json.dumps(frame), headers=session_headers)
+            )
+
+        opened = client.post(
+            "/mcp",
+            content=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "c", "version": "1"},
+                    },
+                }
+            ),
+            headers=_MCP_HEADERS,
+        )
+        session_headers["mcp-session-id"] = opened.headers["mcp-session-id"]
+        client.post(
+            "/mcp",
+            content=json.dumps(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            ),
+            headers=session_headers,
+        )
+        missing = {"uri": "x://no-such-resource"}
+        assert ask("resources/read", missing) == {
+            "code": 0,
+            "message": "Unknown resource: x://no-such-resource",
+        }
+        assert ask("prompts/get", {"name": "acme::p"}) == {
+            "code": 0,
+            "message": "Unknown prompt: acme::p",
+        }
+        assert ask("prompts/get", {"name": "acme::a\x1b[31m"}) == {
+            "code": 0,
+            "message": "Unknown prompt: acme::a\\x1b[31m",
+        }
+        words = DownstreamError("Unknown project: acme", code=-32602)
+        with patch.object(manager, "get_prompt", AsyncMock(side_effect=words)):
+            assert ask("prompts/get", {"name": "acme::p"}) == {
+                "code": 0,
+                "message": "Unknown project: acme",
+            }
+        broken = OSError("/home/SECRETzz")
+        with patch.object(manager, "get_prompt", AsyncMock(side_effect=broken)):
+            unexpected = ask("prompts/get", {"name": "acme::p"})
+        if _sdk_minor() == (2, 4):
+            assert unexpected == {"code": -32603, "message": "Internal server error"}
+
+        async def undecodable(*_args: object) -> None:
+            b"\xff".decode("utf-8")
+
+        caplog.clear()
+        with patch.object(manager, "get_prompt", undecodable):
+            assert ask("prompts/get", {"name": "acme::p"}) == {
+                "code": 0,
+                "message": "could not decode utf-8 text (UnicodeDecodeError)",
+            }
+        # Logged once, whoever logs it.
+        [(level, _text)] = [r for r in _answer_records(caplog) if r[0] >= 30]
+        assert level == 40
+        modern = {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": {**missing, "_meta": _META},
+        }
+        modern_headers = {
+            **_MCP_HEADERS,
+            "mcp-protocol-version": _MODERN,
+            "mcp-method": "resources/read",
+            "mcp-name": str(missing["uri"]),
+        }
+        assert answer(
+            client.post("/mcp", content=json.dumps(modern), headers=modern_headers)
+        ) == {"code": -32603, "message": "Internal server error"}
+
+        audit = MagicMock()
+        audit.require_available.side_effect = ScopedAdvisorAuditError(
+            "scoped advisor audit sink is unavailable"
+        )
+        with patch.object(gateway, "_scoped_advisor_audit", audit):
+            for method in ("tools/list", "resources/list", "prompts/list"):
+                assert ask(method, {}) == {
+                    "code": 0,
+                    "message": "scoped advisor audit sink is unavailable",
+                }
 
 
 def test_a_reviewed_template_is_bound_to_its_code_and_vocabulary() -> None:
@@ -4041,6 +4775,37 @@ _SERVER_REFLECTION = {
     (
         "_described_errors._described",
         "setattr(replacement, PMCP_HANDLER_MARK, True)",
+    ),
+    # The answer and log marks `pmcp.sdk_rejections` reads: constant names, set
+    # on an exception, holding a log level or text that `exception_text` or
+    # `safe_traceback_text` has already rendered. Never the request object.
+    (
+        "_described_errors._described",
+        "setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, level)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_REASON_ATTRIBUTE, described)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_LOG_LEVEL_ATTRIBUTE, logging.ERROR)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_TRACEBACK_ATTRIBUTE, frames)",
+    ),
+    (
+        "_proxied",
+        "setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))",
+    ),
+    (
+        "_proxied",
+        "setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, logging.WARNING)",
     ),
 }
 #: Imports neither guarded module needs; each reaches frames, objects or
