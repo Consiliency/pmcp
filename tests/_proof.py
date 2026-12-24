@@ -57,7 +57,7 @@ def run(tree: Path, tmp: Path, label: str, tests: list[str], limit: int = 600) -
     return "\n".join([f"### {label}: exit={code} :: {total}", *shown])
 
 
-def proof(tmp: Path, number: int, head: str, base: str, shims: tuple = ()) -> str:
+def proof(tmp: Path, number: int, head: str, base: str, shims: tuple = (), only: tuple = ()) -> str:
     """The change's test files at its head, then with its non-test files as before."""
     tree = checkout(tmp, head, base)
     changed = sh(tree, "git", "diff", "--name-status", "--no-renames", base, head).splitlines()
@@ -65,7 +65,7 @@ def proof(tmp: Path, number: int, head: str, base: str, shims: tuple = ()) -> st
     for line in changed:
         status, name = line.split("\t")
         if name.startswith("tests/"):
-            if Path(name).name.startswith("test_"):
+            if Path(name).name.startswith("test_") and (not only or name in only):
                 tests.append(name)
         elif not name.endswith(".md"):
             old.append((status, name))
