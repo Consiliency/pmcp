@@ -33,3 +33,5 @@ source SHA/run/attempt and archive hashes. Read back both PyPI distribution hash
 and the current tag before authorizing any missing GitHub assets. Do not rebuild,
 overwrite existing assets, move tags, or treat this note as recovery write
 authorization. A new source head requires a new review binding.
+[Partial release recovery](../../docs/partial-release-recovery.md) describes how to
+recognise each state and who decides; it authorizes nothing either.
