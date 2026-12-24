@@ -136,6 +136,7 @@ def test_logs_level_keeps_damaged_lines_and_whole_records(
         + b"bytes that are not text: \xff\xfe\n"
         + _text("WARNING", "loud").encode()
         + b"Traceback of loud\n"
+        + b"[npm] [info] a line of its output, not a record\n"
     )
 
     lines = _logs(monkeypatch, capsys, log, "--level", "warn")
@@ -148,6 +149,7 @@ def test_logs_level_keeps_damaged_lines_and_whole_records(
         "bytes that are not text: \ufffd\ufffd",
         "[2026-01-01T00:00:00] [WARNING] loud",
         "Traceback of loud",
+        "[npm] [info] a line of its output, not a record",
     ]
 
 
@@ -239,10 +241,12 @@ def test_gateway_log_level_default_is_unchanged(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("argv", [(), ("--quiet",), ("--log-level", "error")])
 def test_ignored_trust_variables_are_logged_once_without_secrets(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
+    argv: tuple[str, ...],
 ) -> None:
     from pmcp.config.loader import load_configs
 
@@ -255,14 +259,15 @@ def test_ignored_trust_variables_are_logged_once_without_secrets(
     record_pmcp_introduced_keys({"PMCP_POLICY", "PMCP_CONFIG"})
     monkeypatch.setattr(cli, "install_shutdown_signals", lambda loop, handle: None)
     root = logging.getLogger()
-    before = list(root.handlers)
+    before, level = list(root.handlers), root.level
     try:
         with patch("pmcp.server.GatewayServer") as gateway:
             gateway.return_value.run = AsyncMock()
-            asyncio.run(cli.run_server(_parse(monkeypatch)))
+            asyncio.run(cli.run_server(_parse(monkeypatch, *argv)))
         # The loader looks at PMCP_CONFIG again on every load.
         load_configs(project_root=tmp_path, user_config_paths=[])
     finally:
+        root.setLevel(level)
         for handler in [h for h in root.handlers if h not in before]:
             root.removeHandler(handler)
             handler.close()
@@ -273,7 +278,7 @@ def test_ignored_trust_variables_are_logged_once_without_secrets(
         assert text.count("Ignoring PMCP_POLICY=") == 1, text
         assert text.count("Ignoring PMCP_CONFIG=") == 1, text
         assert secret not in text
-    assert "[WARNING] Ignoring PMCP_CONFIG=/planted/servers.json:" in log
+    assert "[ERROR] Ignoring PMCP_CONFIG=/planted/servers.json:" in log
     assert gateway.call_args.kwargs["policy_path"] is None
     assert gateway.call_args.kwargs["custom_config_path"] is None
 

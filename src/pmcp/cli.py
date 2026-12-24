@@ -1876,7 +1876,7 @@ _LOG_LEVEL_NAMES = {
     "error": "ERROR",
 }
 #: The start of a text-format record (`setup_logging`'s ``text_format``).
-_TEXT_RECORD = re.compile(r"\[[^\]]*\] \[([^\]]+)\]")
+_TEXT_RECORD = re.compile(r"\[[^\]]*\] \[(DEBUG|INFO|WARNING|ERROR|CRITICAL)\]")
 #: A damaged line: it opens like a record of either format, or holds bytes that
 #: could not be decoded.
 _DAMAGED_RECORD = re.compile(r'\[\d|\{"|.*\ufffd')
@@ -2845,14 +2845,17 @@ def _resolve_lock_dir(args: argparse.Namespace) -> Path | None:
 
 
 def _drop_ignored_trust_env_var(variable: str) -> None:
-    """Warn that ``variable`` is ignored, then unset it.
+    """Report that ``variable`` is ignored, then unset it.
+
+    An error, because the gateway then runs without the policy or config the
+    file asked for: ``--quiet`` and ``--log-level error`` must not hide that.
 
     Unset, so it is ignored everywhere and told once: the config loader checks
     ``PMCP_CONFIG`` again on every load, and would repeat the line. The value
     came from a file, so the line is redacted before it is logged.
     """
     value = os.environ.pop(variable)
-    logging.getLogger(__name__).warning(
+    logging.getLogger(__name__).error(
         sanitize_auth_diagnostic(
             describe_ignored_trust_env_var(variable, value), max_length=None
         )
