@@ -23,6 +23,7 @@ already catch (``yaml.YAMLError``, ``json.JSONDecodeError`` and so
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import IO, Any
 
@@ -96,6 +97,20 @@ class TimestampParseError(ParseError):
     """An ISO-8601 timestamp parse failed."""
 
 
+def encodable(text: str) -> str:
+    """``text`` with a UTF-8 encoding: a surrogate pair becomes the character
+    it spells and a lone surrogate U+FFFD. Any other text is returned as it is.
+
+    A JSON string can carry a lone surrogate (``"\\ud800"``), and Python keeps
+    it. `str.encode`, `urllib.parse.quote` and pydantic all raise on one."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        wide = text.encode("utf-16-le", "surrogatepass")
+        return wide.decode("utf-16-le", "replace")
+    return text
+
+
 def _yaml_position(error: BaseException) -> tuple[int | None, int | None]:
     if isinstance(error, yaml.MarkedYAMLError):
         mark = error.problem_mark or error.context_mark
@@ -134,7 +149,11 @@ def load_yaml(stream: str | bytes | IO[Any], *, source: str, loader: Any = None)
 
 
 def load_json(
-    text: str | bytes | bytearray, *, source: str, encoding: str | None = None
+    text: str | bytes | bytearray,
+    *,
+    source: str,
+    encoding: str | None = None,
+    object_pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None,
 ) -> Any:
     """``json.loads(text)``; any failure is a :class:`JSONParseError`.
 
@@ -142,12 +161,13 @@ def load_json(
     inside the same classification, so a ``UnicodeDecodeError`` -- whose text
     quotes the offending byte -- is a parse failure too. Without it, bytes go
     to ``json.loads`` as they are, which detects UTF-8/16/32 itself.
+    ``object_pairs_hook`` is `json.loads`' own.
     """
     failure: tuple[int | None, int | None, str] | None = None
     try:
         if encoding is not None and isinstance(text, (bytes, bytearray)):
             text = bytes(text).decode(encoding)
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=object_pairs_hook)
     except Exception as error:  # noqa: BLE001 -- classified by origin
         if isinstance(error, json.JSONDecodeError):
             failure = (error.lineno, error.colno, type(error).__name__)

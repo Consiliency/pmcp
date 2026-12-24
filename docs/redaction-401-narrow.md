@@ -337,3 +337,115 @@ dict-to-string trade above (Consiliency/pmcp#483) now also applies to results
 holding one of these shapes. No second URL is needed: a signed URL in an
 attribute (`<img src="…&Signature=…">`) is enough on its own, because its own
 closing `\"` is the tail that is not restored.
+
+## Text after a URL in a structured result (Consiliency/pmcp#410)
+
+`process_output` redacts a structured result as serialized JSON. There a URL
+match runs over JSON escapes: over the `\n` after a URL into the next line, and
+over the `\u00e9` of a query. The URL pass printed `?v=1\nTitle: foo` as
+`?v=1%5CnTitle%3A foo` and `?q=caf\u00e9` as `?q=caf%5Cu00e9`.
+
+Every pass still reads and replaces exactly what it did. Afterwards, for a
+structured result only, the original spelling is put back for:
+
+- each JSON escape in a URL's query, and the `=` after an escaped `&`
+  (`\u0026`, as Go writes it);
+- everything in the query from the first escaped white space, `<`, `>` or `'` on
+  (it ends the URL), and a run of `).,;` just before it.
+
+Each of these is one piece. Nothing else of the URL's own query is: the `+` in
+`?q=a+caf\u00e9` stays `%20`. Two checks decide, line by line, what goes back.
+
+**1. The URL pass must have spelled the piece out.** Its form of the piece,
+percent-decoded once, must be exactly the original serialized piece. `%5Cn`,
+`%3A` and `%5Cu00e9` qualify. A `+` printed as `%20`, a dropped `#`, a
+lower-cased host or a dropped port does not, and then the whole line keeps the
+form the pass printed. So the only thing this section does to the text is to
+decode the pass's own percent escapes: no character comes back that was not
+already in the output, whatever the rules below make of it. A value that a pass
+replaced is not a piece, and a piece that a later pass changed is dropped (the
+pieces are carried through each pass's recorded edits).
+
+**2. No rule may want anything of the line.** A rule may not know a respelled secret: an
+operator pattern for `PIN:QWE123` does not match `PIN%3AQWE123`. So the output is
+read again with every piece put back, those that fail check 1 included, in two
+ways: as the serialized document, and as each string in it that holds a piece,
+decoded once for each document it is nested in. Each of these texts is read on
+its own by each base rule other than the URL rule, by every default and operator
+pattern, and by the additive rules. Each line of a string that holds no document
+is also read by all rules in their order, the URL rule first, because the
+additive rules know some values only as that rule prints them. A line, line break
+included, that a pattern's match touches, or of which another rule would withhold
+something, keeps the form the URL pass printed. What was
+withheld before is `[REDACTED]` in these readings too, so a pattern that needs a
+withheld word does not match.
+
+If the output is not a JSON document even with every piece put back, its strings
+cannot be read, and nothing is put back. The result is then a string, as before.
+
+Check 2 adds no redaction. What the passes print respelled or in clear stays as
+they print it. Unlike the restore above, this one survives redactions on other
+lines.
+
+A URL is **not** ended at an escaped quote. The backslash before the quote that
+ends a URL stays `%5C` unless the restore above applies, so the dict-to-string
+trade (Consiliency/pmcp#483) is unchanged.
+
+What is still lost, as before:
+
+- the spelling of a word right after a URL that has only a host. The URL pass
+  reads `https://a.test\nTitle:` as one host, lower-cases it and drops the colon,
+  or a port `:0`;
+- the spelling of a line of which the URL pass lost anything else: a real `+`
+  (`C++`, `a+b`), a `#`, so a Markdown heading right after a URL too, an empty
+  parameter (`&&`), the case of a percent escape, or the `=` it adds to a
+  parameter without a value (`?debug\nTitle: x` is `?debug%5CnTitle%3A= x`);
+- the spelling of a line that check 2 holds back;
+- everything, in a result that comes back as a string because a URL right before
+  a quote broke the document (Consiliency/pmcp#483);
+- the rest of the line's first word when a secret value, userinfo or a `#`
+  directly touches the line break (`?code=abc\nTitle: x` is
+  `?code=%5BREDACTED%5D x`, and the `#482` in `?v=1\n#482` is dropped);
+- a word that only looks random with the escape's letters before it
+  (`?page=2\u0026per_page=5` in nested JSON);
+- half of a surrogate pair in a query, which stays `%5Cud83d`;
+- string results and `redact_secrets` on JSON text, which are unchanged.
+
+## Quoted values in a structured result (Consiliency/pmcp#290)
+
+The default pattern for `password="x"` matches up to the backslash that escapes
+the opening quote in serialized JSON. Replacing it left a bare quote, so the
+result no longer parsed and came back as a string.
+
+The patterns still replace what they did. Afterwards, for a structured result
+only, that backslash is put back when the quote after it survived every later
+pass. An odd run of backslashes before a quote always escapes it in valid JSON.
+For an opening quote the whole run is put back, so a document inside the result
+stays a document too. After a value (`password=x"`) only one backslash is put
+back: the others can be the value's own. The result is then an object, but a
+document inside it that quoted the value does not parse.
+
+A key with no space between it and a URL before it is not covered
+(`?v=1\npassword="x"`): the URL pass takes the backslash with the line, and the
+result is a string, as before. The result is also still a string when something
+else in it breaks the document, such as a URL with a query right before a quote
+(Consiliency/pmcp#483), wherever that stands.
+
+Because the later rules still read the text without the backslash, they can
+withhold more beside such a value than in a result without one: a key that looks
+random, for example. Not covered: a bare number or a nested object under a
+secret key (`{"password": 12345678}`, `{"password": {"nested": "x"}}`), which are
+left visible, and `Authorization: Bearer x` at the end of a string, where the
+base pass takes the closing quote.
+
+## Keys that redaction makes equal (Consiliency/pmcp#409, #502)
+
+A key can be withheld whole or in part. When two keys of one object end up
+equal, the later ones are numbered: `[REDACTED]`, `[REDACTED] (2)`. The number
+counts equal keys in the order they stand and skips names the object already
+has, so it says nothing about the value. The exact redaction of resolved
+secrets knows which keys it changed: a key it did not change always keeps its
+name. A structured result is parsed again from redacted text, where that is not
+known, so there a real key that is literally `[REDACTED]` gets the number when it
+stands after a withheld one. Text results are not parsed and keep both keys as
+they are.
