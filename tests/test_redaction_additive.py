@@ -978,6 +978,24 @@ LINEAR_SHAPES: dict[str, Callable[[int], str]] = {
     "space-joined names without a value": lambda n: 'Authorization: X response="a"' + " nonce" * (n // 6),
     "a known param, then a long space run": lambda n: "Authorization: X response=ab1" + " " * n + "x",
     "space-joined runs before an unterminated quote": lambda n: "authorization=none username=bob x=\"" + "authorization: s username=bob y=\"" * (n // 33),
+    # Consiliency/pmcp#494: single-quoted auth-params
+    "single-quoted params that do not count": lambda n: "authorization=none a='1'" + ",a='1'" * (n // 6),
+    "single-quoted runs, many anchors": lambda n: "authorization=none user='bob', retry='2' " * (n // 41),
+    "anchors at alternating quote parity": lambda n: "authorization=s a='" + ",n=',authorization=s a='" * (n // 23),
+    "unterminated single-quoted params, one per line": lambda n: "Authorization: Digest response='ab12cd34\n" * (n // 41),
+    # Consiliency/pmcp#411, #422: query names
+    "signed query pairs": lambda n: "https://h/?" + "sig=x&" * (n // 6),
+    "joined query names": lambda n: "https://h/?" + "token.x=abc12345&" * (n // 17),
+    "one long joined query name": lambda n: "https://h/?token" + ".x" * (n // 2) + "=abc12345",
+    "one long run of name joiners": lambda n: "https://h/?token" + "[" * n + "=abc12345",
+    # Consiliency/pmcp#421: `+` values carried through the re-quoted query
+    "plus-joined secrets in one URL": lambda n: "https://h/?" + "s=BNVOQ9Al+x7Kp2QzR=&" * (n // 21),
+    "named values before escapes": lambda n: json.dumps({"t": "https://h/?sig=x\n" * (n // 17)}),
+    "named values in nested URLs": lambda n: "https://h/?" + "u=https://b/?sig=x&" * (n // 19),
+    "one URL nested in itself": lambda n: "https://h/?u=" * (n // 13) + "&sig=x",
+    "one plus-joined value": lambda n: "https://h/?s=" + "x7Kp2QzR+" * (n // 9),
+    "plus-joined secrets, one URL each": lambda n: "https://h/?s=BNVOQ9Al+x7Kp2QzR= " * (n // 32),
+    "plus-joined secrets behind escaped ampersands": lambda n: "https://h/?a=1" + "\\u0026s=BNVOQ9Al+x7Kp2QzR=" * (n // 26),
     # Consiliency/pmcp#478: escape views over the raw input, carried spans
     "escaped quotes before a key": lambda n: '\\"' * (n // 2) + '\\"token\\": \\"abc123\\"',
     "backslash run before an escaped key": lambda n: "\\\\" * (n // 2) + '\\"password\\": \\"x\\"',
