@@ -235,6 +235,7 @@ class _RequestRefused(ValueError):
 #: The exceptions whose own text pmcp has reviewed for callers: fixed text or
 #: a fixed reason, and `DownstreamError`, whose text is the downstream's own
 #: message once `pmcp.client.manager._downstream_error` has withheld the SDK's.
+#: Matched by exact class: a subclass's text is not one pmcp reviewed.
 _REVIEWED_REASONS: tuple[type[Exception], ...] = (
     _RequestRefused,
     DownstreamError,
@@ -293,9 +294,14 @@ async def _proxied(
     try:
         return await work
     except Exception as error:
-        text = exception_text(error)
-        if _is_manager_failure(type(error), text, server_name, method, prompt_id):
-            setattr(error, PMCP_REASON_ATTRIBUTE, text)
+        # Matched as the manager wrote it, sent as `exception_text` renders it:
+        # a name with a control character or a registered secret in it is
+        # rewritten there, and would no longer match.
+        if safe_exc_info(error) is not None:
+            if _is_manager_failure(
+                type(error), str(error), server_name, method, prompt_id
+            ):
+                setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
         raise
 
 
@@ -384,7 +390,7 @@ def _described_errors(handler: Any) -> Any:
             # (`pmcp.sdk_rejections`) passes it unchanged (rev 20).
             setattr(error, PMCP_HANDLER_MARK, True)
             if safe_exc_info(error) is not None:
-                if isinstance(error, _REVIEWED_REASONS):
+                if type(error) in _REVIEWED_REASONS:
                     setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
                 raise
             described = exception_text(error)

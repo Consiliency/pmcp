@@ -3638,6 +3638,106 @@ async def test_an_unexpected_exception_gains_no_text(error: Exception) -> None:
         assert module.handler_exception_to_error_data(caught.value) is None
 
 
+def test_a_subclass_of_a_reviewed_exception_is_not_reviewed() -> None:
+    """pmcp reviewed the text of its own classes, not of one derived from
+    them elsewhere: that is unexpected, and is left to the SDK."""
+    from pmcp.client.manager import DownstreamError
+    from pmcp.server import _RequestRefused
+
+    class EmbedderRefused(_RequestRefused):
+        pass
+
+    class EmbedderError(DownstreamError):
+        pass
+
+    assert _wire_answers(EmbedderRefused("SECRETzz")) == (None, None)
+    assert _wire_answers(EmbedderError("SECRETzz")) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("cause", "described"),
+    [
+        ("validation", "1 validation error for McpTaskInfo: $.task_id: "),
+        ("parse", "could not parse JSON (JSONDecodeError) at line 1, column 7"),
+        ("http", "an HTTP request failed (HTTPStatusError, status 503)"),
+    ],
+)
+async def test_an_unexpected_exception_over_a_rejected_value_is_described(
+    cause: str, described: str
+) -> None:
+    """An unexpected exception whose chain holds a validation, parse or HTTP
+    error is answered, in the handshake era, with pmcp's description of that
+    error and code 0 on every SDK. The exception's own words, which can quote
+    the rejected value, are never sent. The modern era's answer stays the
+    SDK's."""
+    import json
+
+    import httpx2
+    import mcp.server.runner as runner
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+    from pmcp.types import McpTaskInfo
+
+    def reject() -> None:
+        if cause == "validation":
+            McpTaskInfo.model_validate({"task_id": {"v": "SECRETzz"}})
+        elif cause == "parse":
+            json.loads('{"a": SECRETzz}')
+        else:
+            request = httpx2.Request("GET", "http://SECRETzz.example/")
+            httpx2.Response(503, request=request).raise_for_status()
+
+    async def handler() -> None:
+        try:
+            reject()
+        except Exception as error:
+            raise RuntimeError(f"could not use SECRETzz: {error}") from error
+
+    with pytest.raises(ValueError) as caught:
+        await _described_errors(handler)()
+    answer = dispatcher.handler_exception_to_error_data(caught.value)
+    assert (answer.code, answer.data) == (0, None)
+    assert answer.message.startswith(f"RuntimeError: {described}"), answer.message
+    assert "SECRETZZ" not in answer.message.upper()
+    assert runner.handler_exception_to_error_data(caught.value) is None
+
+
+async def test_an_unknown_prompts_name_is_sent_escaped_and_redacted() -> None:
+    """The manager's text is recognised as it wrote it. What is sent is the
+    rendered text, so a name that rendering changes keeps its reason too."""
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.client.manager import ClientManager
+    from pmcp.secret_registry import register_secret_value, reset_registered_secrets
+    from pmcp.server import _described_errors, _proxied
+
+    manager = ClientManager()
+    secret = "SECRETzz-registered-0001"
+
+    async def answer(name: str) -> tuple[int, str]:
+        async def handler() -> None:
+            await _proxied(
+                manager.get_prompt(name), "acme", "prompts/get", prompt_id=name
+            )
+
+        with pytest.raises(ValueError) as caught:
+            await _described_errors(handler)()
+        error = dispatcher.handler_exception_to_error_data(caught.value)
+        assert error is not None, "left to the SDK"
+        return error.code, error.message
+
+    assert await answer("acme::a\x1b[31m") == (0, "Unknown prompt: acme::a\\x1b[31m")
+    register_secret_value(secret)
+    try:
+        assert await answer(f"acme::{secret}") == (
+            0,
+            "Unknown prompt: acme::[REDACTED]",
+        )
+    finally:
+        reset_registered_secrets()
+
+
 async def test_the_managers_own_failures_keep_their_reason() -> None:
     """`ClientManager` reports some failures as builtin exceptions. Each is
     raised here by the manager itself, so a change of its text is noticed."""
@@ -3763,6 +3863,10 @@ def test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk() -> None:
         assert ask("prompts/get", {"name": "acme::p"}) == {
             "code": 0,
             "message": "Unknown prompt: acme::p",
+        }
+        assert ask("prompts/get", {"name": "acme::a\x1b[31m"}) == {
+            "code": 0,
+            "message": "Unknown prompt: acme::a\\x1b[31m",
         }
         words = DownstreamError("Unknown project: acme", code=-32602)
         with patch.object(manager, "get_prompt", AsyncMock(side_effect=words)):
