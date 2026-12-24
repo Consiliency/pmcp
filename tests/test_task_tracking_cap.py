@@ -769,7 +769,9 @@ async def test_restart_survives_a_record_evicted_mid_teardown(
     config = manager._clients["tasks"].config
     connected: list[str] = []
 
-    async def connect(cfg: Any, *, prepared: Any = None) -> list[str]:
+    async def connect(
+        cfg: Any, *, prepared: Any = None, request: int | None = None
+    ) -> list[str]:
         # A restart always hands its resolution to the connect
         # (Consiliency/pmcp#499 r2 A4).
         connected.append(cfg.name)
@@ -831,7 +833,9 @@ async def test_forced_refresh_reports_a_server_it_could_not_disconnect(
     refresh said ok. Its failure is now reported."""
     manager, _replies = _manager("tasks")
 
-    async def failing(name: str, force: bool = False) -> tuple[bool, int, str | None]:
+    async def failing(
+        name: str, force: bool = False, **_: Any
+    ) -> tuple[bool, int, str | None]:
         return (False, 0, "Error closing transport")
 
     monkeypatch.setattr(manager, "disconnect_server", failing)
@@ -5268,7 +5272,7 @@ async def test_the_refresh_gate_and_its_counts_see_a_task_held_in_a_custody(
     async def nothing(server_name: str | None = None) -> tuple[int, list[str]]:
         return 0, []
 
-    async def kept(name: str, force: bool = False) -> tuple[bool, int, None]:
+    async def kept(name: str, force: bool = False, **_: Any) -> tuple[bool, int, None]:
         return True, 0, None
 
     # isolate the count: nothing cancels or disconnects during this refresh

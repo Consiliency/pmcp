@@ -1145,13 +1145,22 @@ class TestTargetServerLifecycle:
         events: list[str] = []
 
         async def disconnect(
-            name: str, force: bool = False, *, task_counts: Any = None
+            name: str,
+            force: bool = False,
+            *,
+            task_counts: Any = None,
+            request: int | None = None,
+            replacing: bool = False,
         ) -> tuple[bool, int, str | None]:
             events.append(f"disconnect:{name}:{force}")
             return (True, 0, None)
 
         async def connect(
-            config: ResolvedServerConfig, retry: bool = True, *, prepared: Any = None
+            config: ResolvedServerConfig,
+            retry: bool = True,
+            *,
+            prepared: Any = None,
+            request: int | None = None,
         ) -> list[str]:
             # The restart's resolution always goes with the connect
             # (Consiliency/pmcp#499 r2 A4).
