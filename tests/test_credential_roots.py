@@ -4792,7 +4792,7 @@ def no_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in (
         *("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"),
         *("XDG_CACHE_HOME", "XDG_DATA_HOME", "UV_TOOL_DIR"),
-        *("PLANTED_372", "NEW_372"),
+        *("PLANTED_372", "NEW_372", "PMCP_CONFIG", "PMCP_MANIFEST_PATH"),
     ):
         monkeypatch.delenv(name, raising=False)
     if os.name == "posix":
@@ -5139,6 +5139,9 @@ async def test_the_registry_tools_answer_without_a_home_directory(
 
     if xdg_cache_home is not None:
         monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home)
+    # No CLI of the host is probed: one (`az`) writes its device id under the
+    # working directory when it has no HOME.
+    monkeypatch.setenv("PATH", str(no_home.parent / "no-clis"))
     before = _tree(no_home)
     tools = GatewayTools(
         client_manager=MockClientManager(),  # type: ignore[arg-type]
