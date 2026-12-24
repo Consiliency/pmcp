@@ -15,7 +15,9 @@ read-only checks below. No automatic recovery exists.
 - Edit `manifest.json`, or set run identity by hand, to make a refusal pass.
 - Replace a published file with different bytes, or use `--clobber`.
 - Move or recreate the tag.
-- Skip `scripts/verify_release_bundle.py`, or treat a local pass as approval.
+- Skip or patch `scripts/verify_release_bundle.py` in a release run, or treat a
+  local pass as approval. For an approved repair by hand, the hash comparisons
+  below take its place, because its run identity exists only in the run.
 
 ## How a release runs
 
@@ -60,17 +62,26 @@ Change nothing until this record is complete.
    PyPI, so nothing else makes this comparison.
    ```bash
    curl -fsS "https://pypi.org/pypi/pmcp/<version>/json" |
-     jq '.urls[] | {filename, size, sha256: .digests.sha256}'
+     jq '.urls[] | {filename, size, sha256: .digests.sha256, yanked}'
    ```
+   HTTP status 404 means that PyPI has nothing for this version. Any other
+   failure is unknown.
 6. **GitHub.** List the assets, then download them to a new directory and hash them.
    ```bash
    gh release view "v<version>" -R Consiliency/pmcp --json isDraft,assets
    gh release download "v<version>" -R Consiliency/pmcp -D <another-new-dir>
    ```
+   `isDraft: true` means that the release and its files are **not public**.
+   `gh release create` uploads to a draft and publishes it last, so a job stopped
+   in between can leave a draft that holds both correct files. `release not
+   found` means that no published release exists. Only someone with write access
+   can see a draft, so ask one of them to rule a draft out. Any other failure is
+   unknown.
 
 For each file on PyPI and on GitHub, write down one of: **same** (name, size and
-SHA-256 equal the manifest), **missing**, or **different**. A failed lookup is
-unknown, not missing. Then find the case below. If more than one applies, use the
+SHA-256 equal the manifest), **missing**, or **different**. A file on a draft is
+missing from GitHub, whatever its hash. An unknown lookup is not "missing": repeat
+it before you go on. Then find the case below. If more than one applies, use the
 first in this order: mismatched, old attempt, partial, complete. If nothing is
 public, use the first option under old attempt, even when no job was re-run.
 
@@ -80,7 +91,7 @@ public, use the first option under old attempt, even when no job was re-run.
 or the original bundle does not match its own manifest.
 
 **What is refused.** `verify` and `main` in `scripts/verify_release_bundle.py`
-stop with one of these:
+stop with one of these, among others:
 
 | Message | Cause |
 |---|---|
@@ -90,6 +101,7 @@ stop with one of these:
 | `release identity mismatch` | the bundle's commit, run, attempt or tag is not this run's |
 | `remote release tag moved or disappeared` | the tag now names another commit |
 | `CalledProcessError` from `git ls-remote`, exit status 2 | the tag no longer exists |
+| `invalid manifest`, `not a verified release bundle` | the bundle itself is damaged or is not from `build` |
 
 Any other exit status from `git ls-remote` is a failed lookup, not a missing tag.
 
@@ -147,6 +159,7 @@ each action below needs its own approval:
 | State | Action the owner may approve |
 |---|---|
 | PyPI has both files; the GitHub release is absent or lacks files | Create the release for the existing tag, or add only the missing assets, from the **original** bundle. Check each file's SHA-256 against the manifest just before the upload, overwrite nothing, and read the assets back afterwards. |
+| PyPI has both files; the GitHub release is a draft | Publish that draft once its files are *same*, or add the missing assets to it first, as above. Adding assets does not publish it. Do not create a second release for the tag; removing the draft is also the owner's decision. |
 | PyPI has one of the two files | This repository has no way to finish that version. Prepare a separately reviewed recovery that uses the original bundle, or leave it, or yank it, and release a new version from a new commit. |
 | GitHub has files and PyPI has none | `release.yml` publishes to PyPI first, so it does not cause this. Find out what did, and treat it as mismatched until then. |
 
@@ -158,8 +171,8 @@ recorded hashes, but a new build cannot stand in for the original bundle.
 
 ## Complete: everything is public and the same
 
-**Recognise it.** PyPI and GitHub each have exactly the two files, all *same*, and
-the tag still names the manifest's commit. The run can still be red, for example
+**Recognise it.** PyPI and GitHub each have exactly the two files, all *same*, the
+GitHub release is not a draft, and the tag still names the manifest's commit. The run can still be red, for example
 when a step failed after its upload finished.
 
 **What is refused.** Nothing about the files: `verify` accepts a complete, equal
@@ -190,5 +203,6 @@ files and local git repositories, without PyPI, GitHub or a real tag:
 - `test_current_remote_tag_must_still_name_the_released_commit`: unchanged, moved
   and deleted tags
 
-They do not rehearse PyPI's answers, GitHub's re-run buttons, `gh` or any repair.
-The statements about those here come from reading `release.yml`, not from a trial.
+They do not rehearse PyPI's answers, GitHub's re-run buttons, `gh`, a draft release
+or any repair. The statements about those here come from reading `release.yml` and
+the `gh` source, not from a trial.
