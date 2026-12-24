@@ -14,6 +14,7 @@ import pytest
 
 import pmcp.client.manager as manager_module
 from pmcp.client.manager import ClientManager, DownstreamError, ServerStartError
+from pmcp.client.result_guard import UnsupportedProtocolVersion
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools import handlers
 from pmcp.tools.handlers import GatewayTools
@@ -193,6 +194,39 @@ async def test_a_server_that_never_answers_is_reported_with_its_phase(
     assert "failed to start (phase: initialize, no answer in time)" in error
 
 
+async def test_a_timeout_names_an_exit_status_that_is_already_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server ended while a child of it held its output open, so pmcp saw
+    no end of the output, only the timeout."""
+    manager = ClientManager()
+
+    async def ended(managed: Any) -> None:
+        managed.process.stdin.write(b"\n")
+        await managed.process.wait()
+        raise TimeoutError("Request initialize timed out")
+
+    monkeypatch.setattr(manager, "_send_initialize", ended)
+    (error,) = await manager.connect_server(_config("quiet"), retry=False)
+    assert "(phase: initialize, no answer in time, exit status 3)" in error
+
+
+async def test_a_protocol_version_refusal_does_not_point_at_the_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tools, manager = _gateway(monkeypatch, _config("refuses"))
+
+    async def refused(*_args: Any, **_: Any) -> None:
+        raise UnsupportedProtocolVersion()
+
+    monkeypatch.setattr(manager, "_send_initialize", refused)
+    out = await tools.connect_server({"server_name": NAME})
+    health = await _health(tools)
+    for next_step in (out.next_step, health.next_step):
+        assert next_step and "protocol version" in next_step
+        assert "stderr" not in next_step
+
+
 async def test_a_servers_own_error_is_still_its_own_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -262,6 +296,8 @@ async def test_a_cancel_while_the_exit_status_is_awaited_leaves_nothing(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert manager._clients == {}
+    status = manager.get_server_status(NAME)
+    assert status is not None and status.last_error == "Connection cancelled"
     assert await asyncio.wait_for(seen[0].wait(), 30) != 0
 
 

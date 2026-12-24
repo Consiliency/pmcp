@@ -50,6 +50,7 @@ from pmcp.client.result_guard import (
     SUPPORTED_PROTOCOL_VERSIONS,
     GuardReason,
     ResultGuardObservation,
+    UnsupportedProtocolVersion,
     sanitize_files_metadata,
 )
 from pmcp.client.modern_partitions import request_scope
@@ -1394,6 +1395,11 @@ class GatewayTools:
             next_step = (
                 f"Check that the command configured for '{server_name}' exists and "
                 f"that pmcp may run it, then {connect}."
+            )
+        elif status.last_error == str(UnsupportedProtocolVersion()):
+            next_step = (
+                "The server and pmcp have no MCP protocol version in common. "
+                f"Update the server or pmcp, then {connect}."
             )
         else:
             next_step = (

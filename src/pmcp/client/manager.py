@@ -4753,15 +4753,22 @@ class ClientManager:
                     await asyncio.wait(
                         {managed.stderr_task}, timeout=_START_FAILURE_WAIT_S
                     )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancelled:
+            # As for a cancel during the handshake itself.
+            managed.status.last_error = _handshake_error(cancelled)
+            managed.status.startup_phase = None
             self._abandon_client_io(name, managed)
             self._drop_client(name, managed)
             raise
-        found = (
-            "no answer in time"
-            if silent
-            else _exit_text(None if process is None else process.returncode)
-        )
+        returncode = None if process is None else process.returncode
+        found = _exit_text(returncode)
+        if silent:
+            # The server may have ended while a child of it held its output.
+            found = (
+                "no answer in time"
+                if returncode is None
+                else f"no answer in time, {found}"
+            )
         return ServerStartError(
             f"Server {name} failed to start (phase: {phase}, {found}). "
             "Its stderr goes to pmcp's log, at debug level only."
