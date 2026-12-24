@@ -1678,8 +1678,10 @@ def _restore_url_tails(
 # One JSON escape in serialized text, at any depth of nesting: each document
 # inside another doubles the backslashes before the letter. A surrogate pair is
 # one escape; half of one is none, so it is never put back.
+# A run of backslashes is tried from its start only, or a long one takes
+# quadratic time.
 _JSON_ESCAPE = (
-    r"(?P<slashes>\\+)(?:(?P<letter>[bfnrt])"
+    r"(?<!\\)(?P<slashes>\\+)(?:(?P<letter>[bfnrt])"
     r"|u(?P<pair>[dD][89abAB][0-9a-fA-F]{2}(?P=slashes)u[dD][c-fC-F][0-9a-fA-F]{2})"
     r"|u(?P<code>(?![dD][89a-fA-F])[0-9a-fA-F]{4}))"
 )
@@ -1692,10 +1694,13 @@ _QUERY_TOKEN_RE = re.compile(
 
 
 def _escaped_char(escape: re.Match[str]) -> str:
-    """The character a `_JSON_ESCAPE` match spells ("" for a pair)."""
+    """The character a `_JSON_ESCAPE` match spells."""
     if escape["letter"]:
         return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}[escape["letter"]]
-    return chr(int(escape["code"], 16)) if escape["code"] else ""
+    if escape["code"]:
+        return chr(int(escape["code"], 16))
+    high, low = int(escape["pair"][:4], 16), int(escape["pair"][-4:], 16)
+    return chr(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
 
 
 def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
@@ -1709,9 +1714,11 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
     * every escape in the query, and the `=` after an escaped `&`;
     * from the first escaped character that no URL holds (white space, `<`,
       `>`, `'`) on, and in the `).,;` run before it, everything else the pass
-      re-quoted, lower-cased, added or dropped: that text is not the URL's.
+      re-quoted, added or dropped in the query: that text is not the URL's.
 
-    Never listed: a value the pass replaced, userinfo, a fragment other than a
+    Never listed: text read as part of the host, which the pass lower-cases
+    and whose `:0` it drops (`https://a.test` and `\\nTitle:` right after it), a
+    value the pass replaced, userinfo, a fragment other than a
     bare `#` run (a Markdown heading), a percent escape whose bytes the pass
     lost, and a backslash that is still the URL's: the one that escapes the
     quote right after a URL stays as the pass printed it
@@ -1725,7 +1732,8 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
     head, _, fragment = url.partition("#")
     end_of_url = len(url) + 1
     for escape in _JSON_ESCAPE_RE.finditer(head):
-        if (char := _escaped_char(escape)) and (char.isspace() or char in "<>'"):
+        char = _escaped_char(escape)
+        if char.isspace() or char in "<>'":
             end_of_url = escape.start()
             break
     try:
@@ -1755,15 +1763,7 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
         at += len(shown)
 
     put(prefix[:host_at], prefix[:host_at], False)
-    cut = end_of_url - host_at
-    if cut < len(netloc) and "@" not in netloc and "[" not in netloc:
-        # The text after the line break was read as part of the host. Its
-        # case is put back only if no rule wants the original spelling.
-        rest = _JSON_ESCAPE_RE.sub(" ", netloc[cut:])
-        put(host[:cut], netloc[:cut], False)
-        put(host[cut:], netloc[cut:], redact_additive(rest) == rest)
-    else:
-        put(host, netloc, False)
+    put(host, netloc, False)
     put(path, path, False)
 
     offset = len(prefix) + len(mark)
@@ -1809,6 +1809,51 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
     if fragment.strip("#") == "":
         put("", url[len(head) :], len(head) >= end_of_url)
     return spans if "".join(pieces) == printed else []
+
+
+_READER_ESCAPE_RE = re.compile(rf'{_JSON_ESCAPE}|(?P<quote>(?<!\\)\\+")')
+
+
+def _as_read(text: str, spans: list[_UrlTailSpan]) -> tuple[str, list[int]]:
+    """Serialized JSON ``text`` with ``spans`` put back and every escape
+    decoded, at any depth of nesting: what a reader sees. And the offset of
+    each of ``spans`` in it."""
+    work(len(text) + len(spans))
+    parts: list[str] = []
+    places: list[int] = []
+    cursor = at = 0
+
+    def add(stretch: str) -> None:
+        nonlocal at
+        stretch = _READER_ESCAPE_RE.sub(
+            lambda m: '"' if m["quote"] else _escaped_char(m), stretch
+        )
+        parts.append(stretch)
+        at += len(stretch)
+
+    for start, end, _, raw in spans:
+        add(text[cursor:start])
+        places.append(at)
+        add(raw)
+        cursor = end
+    add(text[cursor:])
+    return "".join(parts), places
+
+
+def _url_rule_edits(text: str) -> list[Edit]:
+    """The URLs in ``text`` of which `redact_auth_url` withholds something:
+    a query value, userinfo or a fragment."""
+
+    def markers(url: str) -> int:
+        return url.count("[REDACTED]") + url.count(quote("[REDACTED]"))
+
+    edits = []
+    for match in re.finditer(r"https?://[^\s\"'<>]+", text):
+        url = match.group()
+        host = re.split(r"[/?#]", url.partition("://")[2], maxsplit=1)[0]
+        if "@" in host or "#" in url or markers(redact_auth_url(url)) > markers(url):
+            edits.append(Edit(match.start(), match.end(), 0, 0, 0, 0))
+    return edits
 
 
 def _carry_respelled(

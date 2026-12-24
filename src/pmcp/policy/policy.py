@@ -28,7 +28,9 @@ from pmcp.types import (
 from pmcp.auth import (
     _URL_TAIL_RECORD,
     _UrlTailSpan,
+    _as_read,
     _carry_respelled,
+    _url_rule_edits,
     _registered_then_encodable,
     _respell,
     _restore_url_tails,
@@ -962,12 +964,64 @@ class PolicyManager:
             redacted = self._redact_secrets_main(output)
             if record.poisoned or not record.respelled:
                 return _restore_url_tails(redacted, record)
-            spans = record.respelled
+            spans = self._harmless_respellings(redacted, record.respelled)
             if record.snapshot == redacted:
                 # `_restore_url_tails`, under its own condition. No overlap: a
                 # URL with an escape in it has no restorable tail.
                 spans = sorted([*spans, *record.spans])
             return _respell(redacted, spans)
+
+    def _harmless_respellings(
+        self, text: str, spans: list[_UrlTailSpan]
+    ) -> list[_UrlTailSpan]:
+        """Those of ``spans`` on a line where no rule would replace anything
+        once they are put back.
+
+        The rules read `ACME%3AQWERTYUI` and may not know it, although they
+        withhold `ACME:QWERTYUI`. So the text is read once more as its reader
+        will see it, by the base rules, every default and operator pattern and
+        the additive rules. A line any of them would change keeps the URL
+        rule's spelling, line break included. The escape of a quote
+        (`_swallowed_quote_escape`) spells nothing and is not judged."""
+        judged = [span for span in spans if not span.raw.endswith('"')]
+        if not judged:
+            return spans
+        seen, places = _as_read(text, judged)
+        # Something before the text, or it could be taken for JSON, whose keys
+        # and numbers the additive rules skip.
+        seen = ".\n" + seen
+        starts = [0, *(match.start() for match in re.finditer("\n", seen))]
+        ends = [*starts[1:], len(seen)]
+        lines = [
+            _UrlTailSpan(start, end, "", str(start))
+            for start, end in zip(starts, ends, strict=True)
+        ]
+        # Rules that read a URL see the text as it is ...
+        checks = [_url_rule_edits(seen)]
+        for regex in self._redaction_regexes:
+            work(len(seen))
+            checks.append(
+                [
+                    Edit(*match.span(), 0, 0, 0, 0)
+                    for match in regex.finditer(seen)
+                    if _pattern_replacement(match.group()) != match.group()
+                ]
+            )
+        clean = {line.raw for line in lines}
+        for edits in checks:
+            clean &= {line.raw for line in _carry_respelled(lines, edits)}
+        # ... and all rules in their order see it without URLs, which the URL
+        # rule would respell again.
+        with _url_tail_restore() as record:
+            record.respelled = lines
+            self._redact_secrets_main(seen.replace("://", ":\0\0"))
+            clean &= {line.raw for line in record.respelled}
+        harmless = {
+            span
+            for span, place in zip(judged, places, strict=True)
+            if str(starts[bisect.bisect_right(starts, place + 2) - 1]) in clean
+        }
+        return [s for s in spans if s in harmless or s.raw.endswith('"')]
 
     def redact_configured_patterns(self, output: str) -> str:
         """Redact what the policy's own `redaction.patterns` match, and

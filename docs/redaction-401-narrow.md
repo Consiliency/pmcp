@@ -315,16 +315,26 @@ structured result only, the original spelling is put back for:
 
 - each JSON escape in a URL's query, and the `=` after an escaped `&`
   (`\u0026`, as Go writes it);
-- everything from the first escaped white space, `<`, `>` or `'` on (it ends
-  the URL), and a run of `).,;` just before it.
+- everything in the query from the first escaped white space, `<`, `>` or `'` on
+  (it ends the URL), and a run of `).,;` just before it.
 
-A part is put back only if it is a respelling of exactly the characters the URL
-pass printed for it, and only if no later pass changed any of them: the parts
-are carried through each pass's recorded edits. So nothing that was withheld can
-appear: not a query value, userinfo or a fragment that the pass read across the
-line break, nor a percent escape whose bytes it lost. Unlike the restore above,
-this one survives redactions elsewhere in the result, because each part is
-checked on its own.
+A part is put back only if both hold:
+
+- it is a respelling of exactly the characters the URL pass printed for it, and
+  no later pass changed any of them (the parts are carried through each pass's
+  recorded edits). A value, userinfo or fragment that a pass replaced or dropped
+  is not such a part, nor is a percent escape whose bytes the pass lost;
+- no rule would change anything on its line. The rules may not know a respelled
+  secret: an operator pattern for `PIN:QWE123` does not match `PIN%3AQWE123`. So
+  the text is read once more as its reader would see it, all parts put back and
+  every escape decoded, by the base rules, every default and operator pattern and
+  the additive rules. A line that any of them would change, line break included,
+  keeps the URL pass's spelling.
+
+This adds no redaction. What the passes print respelled or in clear stays as they
+print it: `?v=1\nghp_…` is still `?v=1%5Cnghp_…`, because the default pattern does
+not match a token right after an escaped line break, with or without a URL.
+Unlike the restore above, this one survives redactions on other lines.
 
 A URL is **not** ended at an escaped quote. The backslash before the quote that
 ends a URL stays `%5C` unless the restore above applies, so the dict-to-string
@@ -332,6 +342,11 @@ trade (Consiliency/pmcp#483) is unchanged.
 
 What is still lost, as before:
 
+- the spelling of a word right after a URL that has only a host. The URL pass
+  reads `https://a.test\nTitle:` as one host, lower-cases it and drops the colon,
+  or a port `:0`. A rule can no longer know a token after that, so none of it is
+  put back;
+- the spelling of a line that a rule would change;
 - the rest of the line's first word when a secret value, userinfo or a `#`
   directly touches the line break (`?code=abc\nTitle: x` is
   `?code=%5BREDACTED%5D x`, and the `#482` in `?v=1\n#482` is dropped). A run of

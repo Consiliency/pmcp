@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
-from pmcp.policy.policy import PolicyManager
+from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS, PolicyManager
 from pmcp.secret_registry import (
     keep_every_entry,
     redact_registered_in,
@@ -139,7 +139,6 @@ UNCHANGED = [
     "https://a.test/w?v=1\r\nhttps://b.test/w?page=2&z=a:b\nhttps://c.test/\tdone",
     "https://a.test/?q=caf\u00e9&b=\U0001f600 menu",
     "https://a.test/?v=1\u00a0price: 9.99\u2028id=7",
-    "https://a.test\nTitle: Foo",
     "https://a.test/x\n## Heading",
     "https://a.test/?v=1\n# Heading",
     'https://a.test/?v=1\tC++ & 100% a=b&&c "q"',
@@ -186,11 +185,93 @@ def test_what_was_withheld_after_a_url_stays_withheld(
     assert secret not in json.dumps(_result({"t": _nested(text, depth)}))
 
 
-def test_the_case_of_a_token_read_as_a_host_is_not_put_back() -> None:
-    """The host rule lower-cases what follows the line break, which hides the
-    token from the shape rule. Its own spelling must not come back."""
-    out = _result({"t": "https://a.test\nqZ8vK2mN5pX7wR3tLd9 x"})
-    assert "qZ8vK2mN5pX7wR3tLd9" not in json.dumps(out)
+#: Withheld on their own, by a default pattern, an operator's, the base rules or
+#: a shape rule. `Passcode:0000` is an operator's too; read as a host and a port,
+#: its value is dropped.
+_OPERATOR_PATTERNS = [
+    r"(?-i:ACME-[A-Z]{8})",
+    r"(?-i:PIN:[A-Z0-9]{6})",
+    r"Passcode:\d+",
+    r"https://int\.test/\S+",
+]
+_WITHHELD_ALONE = [
+    "ghp_aaaaBBBBccccDDDD",
+    "sk-svcacct-QwErTyUi-AsDfGhJk",
+    "ACME-QWERTYUI",
+    "Passcode:0000",
+    "PIN:QWE123",
+    "https://int.test/Abc",
+    "https://User:Pw77@b.test/x",
+    "tenant_id=Quokka77",
+    "BNVOQ9Al+x7Kp2QzR=",
+    "qZ8vK2mN5pX7wR3tLd9",
+]
+_BREAKS = ["\n", "\r\n", "\t", "\u00a0", "\n\n"]
+
+
+def _operator_policy() -> PolicyManager:
+    policy = _policy()
+    policy._policy.redaction.patterns = [
+        *DEFAULT_REDACTION_PATTERNS,
+        *_OPERATOR_PATTERNS,
+    ]
+    policy._compile_redaction_patterns()
+    return policy
+
+
+@pytest.mark.parametrize("depth", range(3))
+@pytest.mark.parametrize("line_break", _BREAKS, ids=ascii)
+@pytest.mark.parametrize("secret", _WITHHELD_ALONE)
+def test_a_secret_after_a_bare_host_never_shows_its_spelling(
+    secret: str, line_break: str, depth: int
+) -> None:
+    """The URL rule reads the word as part of the host: it lower-cases it and
+    drops `:0000`. No other rule then knows it, so it must stay that way."""
+    policy = _operator_policy()
+    assert secret not in policy.redact_secrets(f"a {secret} b")
+    for text in (
+        f"https://a.test{line_break}{secret}",
+        f"see https://A.test{line_break}{secret} and more",
+    ):
+        output = {"t": _nested(text, depth)}
+        shown = policy.process_output(output, redact=True)["result"]
+        assert secret not in json.dumps(shown)
+        assert "0000" not in json.dumps(shown)
+
+
+@pytest.mark.parametrize("depth", range(3))
+@pytest.mark.parametrize("line_break", _BREAKS, ids=ascii)
+@pytest.mark.parametrize("secret", _WITHHELD_ALONE)
+@pytest.mark.parametrize(
+    "url", ["https://a.test/x", "https://a.test/?v=1", "https://a.test/?q=caf\u00e9&b"]
+)
+def test_a_line_that_a_rule_would_change_is_not_respelled(
+    url: str, secret: str, line_break: str, depth: int
+) -> None:
+    """The rules read `PIN%3AQWE123`, which they do not know. It must not come
+    back as `PIN:QWE123`. The text rules' own output is the bound: a spelling
+    shows only if it showed before anything was put back."""
+    policy = _operator_policy()
+    output = {"t": _nested(f"{url}{line_break}{secret}, x", depth)}
+    before = policy.redact_secrets(json.dumps(output, indent=2))
+    shown = policy.process_output(output, redact=True)["result"]
+    text = shown if isinstance(shown, str) else json.dumps(shown)
+    if secret not in before:
+        assert secret not in text
+
+
+def test_a_benign_line_beside_a_withheld_one_comes_through() -> None:
+    policy = _operator_policy()
+    text = "https://a.test/?v=1\nTitle: foo\nhttps://b.test/?v=1\nPIN:QWE123\nEnd: x"
+    out = policy.process_output({"t": text}, redact=True)["result"]["t"]
+    assert out.startswith("https://a.test/?v=1\nTitle: foo\nhttps://b.test/?v=")
+    assert "QWE123" not in out
+
+
+def test_text_read_as_part_of_a_host_stays_as_the_url_rule_left_it() -> None:
+    assert _result({"t": "https://a.test\nTitle: Foo"}) == {
+        "t": "https://a.test\ntitle Foo"
+    }
 
 
 def test_a_url_before_an_escaped_quote_is_left_as_it_was() -> None:
@@ -230,6 +311,19 @@ def test_respelling_does_linear_work(monkeypatch: pytest.MonkeyPatch) -> None:
             for count in (1_000, 4_000)
         )
         assert large < 5 * small, unit
+
+
+def test_a_run_of_backslashes_is_only_tried_from_its_start() -> None:
+    """The work count does not see a regex retry at every backslash of a long
+    run, which takes quadratic time."""
+    from pmcp.auth import _JSON_ESCAPE_RE, _READER_ESCAPE_RE
+
+    for run in ("\\" * 5 + "n", "\\" * 5 + "u0041"):
+        assert _JSON_ESCAPE_RE.fullmatch(run)
+        assert not any(_JSON_ESCAPE_RE.match(run, at) for at in range(1, 5))
+    quote = "\\" * 5 + '"'
+    assert _READER_ESCAPE_RE.fullmatch(quote)
+    assert not any(_READER_ESCAPE_RE.match(quote, at) for at in range(1, 5))
 
 
 # ================================= a quoted value leaves its quote escaped = #
