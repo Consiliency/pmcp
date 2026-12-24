@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Short tool examples now make one invocation at a time and leave reply verification to the caller. The provisioning example checks job status at most once and omits private diagnostics.
 - `gateway.connect_server` on a running server whose credential or configuration has changed since it started says so and names `gateway.restart_server` as the next step. It still does not restart the server (see Consiliency/pmcp#496).
 - When `gateway.connect_server` or `gateway.restart_server` cannot stop a busy server whose key was deleted, `next_step` names the calls that stop it with `force=true` (see Consiliency/pmcp#496).
+- `gateway.connect_server` and `gateway.restart_server` that find the required key missing now also stop a server that is being started or replaced at that moment. They wait for that start and stop what it brought up, instead of leaving it running with the deleted key.
 - `gateway.config_status` reports `credential_unavailable` from its own lookup, so it agrees with the lifecycle tools when a credential store becomes unreadable, or readable again, after startup (see Consiliency/pmcp#497).
 - `gateway.provision` that starts an installation no longer reports `credential_rejected` for the key that was replaced (see Consiliency/pmcp#509).
 

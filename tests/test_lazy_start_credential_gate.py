@@ -24,6 +24,7 @@ import pytest
 from pmcp.client.manager import ClientManager
 from pmcp.config.loader import load_configs
 from pmcp.errors import GatewayException
+from pmcp.manifest import installer
 from pmcp.manifest.loader import load_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
@@ -719,6 +720,190 @@ def test_the_gate_runs_without_the_lifecycle_lock(
             monkeypatch.setattr(owner, method, observed)
         assert (await _invoke(tools)).ok
         assert held == [False, False]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# A key deleted while the server is being started or replaced
+# --------------------------------------------------------------------------- #
+
+
+async def _install(host: Host) -> str:
+    """An installation of brightdata whose process waits to be adopted."""
+    server = load_manifest(project_root=host.root).get_server("brightdata")
+    assert server is not None
+    jobs = installer.get_job_manager()
+    job_id = await jobs.start_install(server, "linux", host.root)
+    job = jobs.get_job(job_id)
+    assert job is not None
+    await eventually(lambda: job.status in ("server_ready", "failed"))
+    assert job.status == "server_ready", job.error
+    return str(job_id)
+
+
+def _announce(target: Any, method: str) -> asyncio.Event:
+    """An event set as ``target.method`` is entered.
+
+    The call goes on in the same step, up to its first real wait. So whoever
+    waits for the event sees everything the call decides before that wait.
+    """
+    entered = asyncio.Event()
+    original = getattr(target, method)
+
+    async def announced(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        return await original(*args, **kwargs)
+
+    setattr(target, method, announced)
+    return entered
+
+
+def _assert_stopped(manager: ClientManager, out: Any) -> None:
+    assert not out.ok and out.auth_state == "missing_auth"
+    assert "running instance was stopped" in out.message
+    assert not manager.is_server_online("brightdata")
+    assert "brightdata" not in manager.get_connected_configs()
+
+
+@pytest.mark.parametrize("action", ["connect", "restart"])
+def test_a_deleted_key_stops_a_server_that_is_being_replaced(
+    host: Host, npx: Npx, action: str
+) -> None:
+    """The previous instance is being taken down, and its status says OFFLINE."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200, 200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.connect_server({"server_name": "brightdata"})).ok
+        job_id = await _install(host)
+        replacing, release = asyncio.Event(), asyncio.Event()
+        cleanup = manager._cleanup_client_io
+
+        async def held(name: str, managed: Any) -> None:
+            managed.status.status = ServerStatusEnum.OFFLINE
+            replacing.set()
+            await release.wait()
+            await cleanup(name, managed)
+
+        manager._cleanup_client_io = held  # type: ignore[method-assign]
+        adopting = asyncio.create_task(tools.provision_status({"job_id": job_id}))
+        await replacing.wait()
+        host.write_store("UNRELATED=x\n")
+        asked = _announce(tools, "_stop_without_credential")
+        stopping = asyncio.create_task(
+            getattr(tools, f"{action}_server")({"server_name": "brightdata"})
+        )
+        await asked.wait()
+        release.set()
+        assert (await adopting).status == "complete"
+        _assert_stopped(manager, await stopping)
+        assert npx.spawns() == [KEY, KEY]  # nothing was started for it
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("starting", ["adoption", "connect"])
+def test_a_deleted_key_stops_a_server_whose_start_waits_for_the_lock(
+    host: Host, npx: Npx, starting: str
+) -> None:
+    """Nothing is registered for the server yet: only the operation is there."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        job_id = await _install(host) if starting == "adoption" else ""
+        await manager._lifecycle_lock.acquire()
+        if starting == "adoption":
+            waiting = _announce(manager, "adopt_process")
+            start = asyncio.create_task(tools.provision_status({"job_id": job_id}))
+        else:
+            waiting = _announce(manager, "connect_server")
+            start = asyncio.create_task(
+                tools.connect_server({"server_name": "brightdata"})
+            )
+        await waiting.wait()
+        host.write_store("UNRELATED=x\n")
+        asked = _announce(tools, "_stop_without_credential")
+        stopping = asyncio.create_task(
+            tools.connect_server({"server_name": "brightdata"})
+        )
+        await asked.wait()
+        assert not manager.is_server_online("brightdata")
+        manager._lifecycle_lock.release()
+        await start
+        _assert_stopped(manager, await stopping)
+        assert npx.spawns() == [KEY]
+        assert tools._lifecycle_operations == {}
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_deleted_key_cancels_a_queued_start_whose_caller_left(
+    host: Host, npx: Npx
+) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        queued, release = asyncio.Event(), asyncio.Event()
+        start = manager._connect_with_lifecycle_lock
+
+        async def held(*args: Any, **kwargs: Any) -> None:
+            queued.set()
+            await release.wait()
+            await start(*args, **kwargs)
+
+        manager._connect_with_lifecycle_lock = held  # type: ignore[method-assign]
+        caller = asyncio.create_task(_invoke(tools))
+        await queued.wait()
+        begun = manager._lazy_starts["brightdata"]
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        host.write_store("UNRELATED=x\n")
+        out = await tools.connect_server({"server_name": "brightdata"})
+        assert out.auth_state == "missing_auth"
+        release.set()
+        await asyncio.wait({begun})
+        assert begun.cancelled()
+        assert npx.spawns() == []
+        assert manager.is_lazy_server("brightdata")  # its next start is gated
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_missing_key_with_nothing_running_answers_at_once(
+    host: Host, npx: Npx
+) -> None:
+    """No wait for a lock another server's start may hold for long."""
+    host.write_store("UNRELATED=x\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        async with manager._lifecycle_lock:
+            # A hang guard, as above.
+            out = await asyncio.wait_for(
+                tools.connect_server({"server_name": "brightdata"}), timeout=30
+            )
+        assert out.auth_state == "missing_auth"
+        assert "stopped" not in out.message
+        assert npx.spawns() == []
         await manager.disconnect_all()
 
     _run(scenario())
