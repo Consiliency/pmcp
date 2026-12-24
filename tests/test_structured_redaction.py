@@ -225,3 +225,53 @@ def test_respelling_does_linear_work(monkeypatch: pytest.MonkeyPatch) -> None:
             for count in (1_000, 4_000)
         )
         assert large < 5 * small, unit
+
+
+# ================================= a quoted value leaves its quote escaped = #
+
+_PATTERN_KEYS = [
+    "api_key",
+    "apikey",
+    "password",
+    "secret",
+    "pwd",
+    "passwd",
+    "aws_secret",
+    "aws_access",
+]
+
+
+@pytest.mark.parametrize("depth", range(4))
+@pytest.mark.parametrize("key", _PATTERN_KEYS)
+def test_a_quoted_value_leaves_a_document(key: str, depth: int) -> None:
+    """The default pattern took the backslash before the opening quote, and
+    the bare quote ended the string: the whole result became text."""
+    for form in ('run {}="x9yzq" now', '{}: "x9yzq"', '{}="x9 yzq\\" t"'):
+        text = _nested(form.format(key), depth)
+        out = _result({"t": text, "page": 2, "code": 404})
+        assert isinstance(out, dict)
+        assert (out["page"], out["code"]) == (2, 404)
+        inner = _unnested(out["t"], depth)
+        assert "[REDACTED]" in inner and "yzq" not in inner
+
+
+@pytest.mark.parametrize("key", _PATTERN_KEYS)
+def test_a_value_before_a_quote_leaves_a_document(key: str) -> None:
+    out = _result({"t": f'say "{key}=x9yzq" ok', "d": _nested(f"{key}=x9yzq", 1)})
+    assert out["t"] == f'say "{key}= [REDACTED]" ok'
+    assert _unnested(out["d"], 1) == f"{key}= [REDACTED]"
+
+
+def test_a_backslash_of_the_value_stays_withheld() -> None:
+    """`x9yzq\\` before a quote: one backslash escapes the quote in the
+    document, the value's own stays withheld."""
+    out = _result({"t": 'say "password=x9yzq\\" ok'})
+    assert out == {"t": 'say "password= [REDACTED]" ok'}
+
+
+def test_a_key_withheld_beside_a_quoted_value_stays_withheld() -> None:
+    """In a document that did not parse, the additive rules also read keys and
+    bare numbers. Those redactions stand although the document parses now."""
+    out = _result({"t": 'password="x9yzq"', "qZ8vK2mN5pX7wR3tLd9": 1})
+    assert "qZ8vK2mN5pX7wR3tLd9" not in json.dumps(out)
+    assert isinstance(out, dict)

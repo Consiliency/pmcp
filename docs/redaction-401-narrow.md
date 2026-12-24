@@ -340,3 +340,24 @@ What is still lost, as before:
   (`?page=2\u0026per_page=5` in nested JSON);
 - half of a surrogate pair in a query, which stays `%5Cud83d`;
 - string results and `redact_secrets` on JSON text, which are unchanged.
+
+## Quoted values in a structured result (Consiliency/pmcp#290)
+
+The default pattern for `password="x"` matches up to the backslash that escapes
+the opening quote in serialized JSON. Replacing it left a bare quote, so the
+result no longer parsed and came back as a string.
+
+The patterns still replace what they did. Afterwards, for a structured result
+only, that backslash is put back when the quote after it survived every later
+pass. An odd run of backslashes before a quote always escapes it in valid JSON.
+For an opening quote the whole run is put back, so a document inside the result
+stays a document too. After a value (`password=x"`) only one backslash is put
+back: the others can be the value's own. The result is then an object, but a
+document inside it that quoted the value does not parse.
+
+Because the later rules still read the text without the backslash, they can
+withhold more beside such a value than in a result without one: a key that looks
+random, for example. Not covered: a bare number or a nested object under a
+secret key (`{"password": 12345678}`, `{"password": {"nested": "x"}}`), which are
+left visible, and `Authorization: Bearer x` at the end of a string, where the
+base pass takes the closing quote.

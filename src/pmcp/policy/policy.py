@@ -27,6 +27,7 @@ from pmcp.types import (
 )
 from pmcp.auth import (
     _URL_TAIL_RECORD,
+    _UrlTailSpan,
     _carry_respelled,
     _registered_then_encodable,
     _respell,
@@ -127,6 +128,29 @@ def _pattern_replacement(full_match: str) -> str:
         if char in ":=":
             return full_match[: i + 1] + " [REDACTED]"
     return "[REDACTED]"
+
+
+def _swallowed_quote_escape(match: re.Match[str]) -> str:
+    """The backslashes that escape the quote right after ``match``, a pattern
+    match in serialized JSON, and that the match took with it ("" if none).
+
+    `password=\\"x\\"` matches up to the backslash: replacing it left a bare
+    quote, so the document no longer parsed (Consiliency/pmcp#290). In valid
+    JSON an odd run before a quote always escapes it. When the run is all there
+    is after the separator, it is the opening quote's, at any depth of nesting.
+    After a value only one backslash is certain to be the escape: the others
+    can be the value's own, and stay withheld."""
+    text, end = match.string, match.end()
+    taken = match.group(0)
+    if not taken.endswith("\\") or text[end : end + 1] != '"':
+        return ""
+    start = end
+    while start and text[start - 1] == "\\":
+        start -= 1
+    if (end - start) % 2 == 0:
+        return ""
+    before = taken.rstrip("\\").rstrip()
+    return "\\" * (end - start) if before.endswith((":", "=")) else "\\"
 
 
 def _url_query_ranges(text: str) -> list[tuple[int, int]]:
@@ -924,7 +948,8 @@ class PolicyManager:
         the URL rule only spelled differently after a JSON escape, and no
         other rule changed, gets its spelling back: `?v=1\\nTitle: x` was
         returned as `?v=1%5CnTitle%3A x` (Consiliency/pmcp#410; see
-        `pmcp.auth._respelled_url_parts`).
+        `pmcp.auth._respelled_url_parts`). So does the backslash before a
+        quote that a pattern took with a value (`_swallowed_quote_escape`).
         """
         output = encodable(output)
         with _url_tail_restore(json_text=json_text) as record:
@@ -971,19 +996,31 @@ class PolicyManager:
 
         for regex in self._redaction_regexes:
             edits: list[Edit] = []
+            quotes: list[_UrlTailSpan] = []
 
-            def replace_match(match: re.Match[str], edits: list[Edit] = edits) -> str:
+            def replace_match(
+                match: re.Match[str],
+                edits: list[Edit] = edits,
+                quotes: list[_UrlTailSpan] = quotes,
+            ) -> str:
                 full_match = match.group(0)
                 out = _pattern_replacement(full_match)
                 # Recorded for Consiliency/pmcp#478; the bytes are unchanged.
                 if out != full_match:
                     edits.append(make_edit(match.start(), match.end(), full_match, out))
+                if record is not None and record.json_text:
+                    escape = _swallowed_quote_escape(match)
+                    if escape:
+                        # in the input's offsets; `_carry_respelled` shifts them
+                        at = match.end()
+                        quotes.append(_UrlTailSpan(at, at + 1, '"', escape + '"'))
                 return out
 
             result = regex.sub(replace_match, result)
             pattern_edits.append(edits)
             if record is not None:
-                record.respelled = _carry_respelled(record.respelled, edits)
+                respelled = sorted([*record.respelled, *quotes])
+                record.respelled = _carry_respelled(respelled, edits)
 
         edited = any(pattern_edits)
         # Nested spans are dropped only in the text the additive rules read
