@@ -298,6 +298,22 @@ _START = (
 )
 
 
+def _start_in(home: Path, project: Path, *argv: str) -> tuple[str, str]:
+    """A real start in ``project``: what it logged, and its stderr."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PMCP")}
+    done = subprocess.run(
+        [sys.executable, "-c", _START, *argv],
+        cwd=project,
+        env={**env, "HOME": str(home), "USERPROFILE": str(home)},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr[-800:]
+    return (project / ".pmcp" / "logs" / "gateway.log").read_text(), done.stderr
+
+
 @pytest.mark.parametrize(
     "argv", [(), ("--quiet",), ("--log-level", "error"), ("--log-format", "json")]
 )
@@ -310,26 +326,31 @@ def test_project_env_notices_reach_the_log_once_without_values(
     secret = "hunter2-sentinel-value"
     (project / ".env").write_text(f"PMCP_POLICY=/planted/{secret}.yaml\n")
     (project / ".env.pmcp").write_text(f"X_TOKEN={secret}${{NOT_IN_THIS_FILE}}\n")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PMCP")}
 
-    done = subprocess.run(
-        [sys.executable, "-c", _START, *argv],
-        cwd=project,
-        env={**env, "HOME": str(home), "USERPROFILE": str(home)},
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-    assert done.returncode == 0, done.stderr[-800:]
-    log = (project / ".pmcp" / "logs" / "gateway.log").read_text()
-    for text in (log, done.stderr):
+    log, stderr = _start_in(home, project, *argv)
+    for text in (log, stderr):
         assert text.count("Ignoring PMCP_POLICY in .env:") == 1, text
         assert text.count("Ignoring X_TOKEN in .env.pmcp:") == 1, text
         assert secret not in text
     notices = [line for line in log.splitlines() if "Ignoring " in line]
     assert all("WARNING" in line for line in notices)
+
+
+def test_a_project_file_cannot_flood_the_log_with_notices(tmp_path: Path) -> None:
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    (project / ".git").mkdir(parents=True)
+    names = [f"X_{i:03}_{'N' * 2000}" for i in range(60)]
+    (project / ".env.pmcp").write_text(
+        "".join(f"{name}=a${{NOT_IN_THIS_FILE}}\n" for name in names)
+    )
+
+    log, stderr = _start_in(home, project)
+    assert stderr.count("Ignoring X_") == 60
+    notices = [line for line in log.splitlines() if "Ignoring X_" in line]
+    assert len(notices) == 50
+    assert max(map(len, notices)) < 600
+    assert "10 more startup notices are on stderr only" in log
 
 
 # --------------------------------------------------------------------------- #

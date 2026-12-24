@@ -142,6 +142,13 @@ def setup_logging(
     return None
 
 
+#: How many startup notices are copied to the log, and how much of each. A
+#: checkout chooses their number and the names in them, and the log rotates:
+#: without a limit, one file could push out the operator's earlier log.
+_MAX_STARTUP_NOTICES = 50
+_MAX_STARTUP_NOTICE_CHARS = 500
+
+
 def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
     """Copy the credential-file notices of the startup load to the log file.
 
@@ -162,8 +169,13 @@ def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
     log_file.setLevel(logging.WARNING)
     notices.addHandler(log_file)
     try:
-        for message in sorted({said for _, said, _ in env_store._WARNED_REFUSALS}):
+        messages = sorted({said for _, said, _ in env_store._WARNED_REFUSALS})
+        for message in messages[:_MAX_STARTUP_NOTICES]:
+            if len(message) > _MAX_STARTUP_NOTICE_CHARS:
+                message = message[:_MAX_STARTUP_NOTICE_CHARS] + "..."
             notices.warning("%s", message)
+        if (more := len(messages) - _MAX_STARTUP_NOTICES) > 0:
+            notices.warning("%d more startup notices are on stderr only", more)
     finally:
         notices.removeHandler(log_file)
         log_file.setLevel(level)
