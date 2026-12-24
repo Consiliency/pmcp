@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 import functools
 import hmac
 import itertools
@@ -153,6 +153,7 @@ from pmcp.types import (
     RiskHint,
     ServerStatus,
     ServerStatusEnum,
+    StartupPhase,
     TaskMetadataInput,
     TaskSupportMode,
     ToolInfo,
@@ -1870,6 +1871,32 @@ class TaskCancelCounts:
     skipped: int = 0
 
 
+class ServerStartError(ConnectionError):
+    """A local server did not start: its command could not be run, or it ended
+    or fell silent before pmcp had its tools (Consiliency/pmcp#302).
+
+    The text says which phase failed, the exit status when it is known, and
+    where the server's stderr is. It never quotes the stderr, which can hold a
+    credential."""
+
+
+#: How long a failed start waits for the exit status of a server that closed
+#: its output, and then for the rest of its stderr to reach the log.
+_START_FAILURE_WAIT_S = 1.0
+
+
+def _exit_text(returncode: Any) -> str:
+    """A child's ``returncode`` in words."""
+    if type(returncode) is not int:
+        return "it closed its output; exit status unknown"
+    if returncode < 0:
+        try:
+            return f"ended by signal {signal.Signals(-returncode).name}"
+        except ValueError:
+            return f"ended by signal {-returncode}"
+    return f"exit status {returncode}"
+
+
 class StartRefusedError(Exception):
     """Raised by the check of a lazy start (`ensure_connected`): the server
     came up, but may not run. The check has stopped it."""
@@ -2143,6 +2170,7 @@ class ClientManager:
                 self._servers[name] = status
             status.status = ServerStatusEnum.ERROR
             status.last_error = state
+            status.startup_phase = None
         logger.warning(message)
         return message
 
@@ -3389,6 +3417,10 @@ class ClientManager:
             )
         if _reserved_name(config.name):
             raise ValueError(RESERVED_NAME_REFUSAL)
+        previous = self._servers.get(config.name)
+        if previous is not None:
+            # This attempt may be refused before it makes a status of its own.
+            previous.startup_phase = None
         if isinstance(config.config, RemoteMcpServerConfig):
             if config.config.type in ("http", "streamable-http"):
                 await self._connect_streamable_http(config)
@@ -4536,23 +4568,36 @@ class ClientManager:
         credential = _auth_check.spawn_credential(config.auth_check, env)
 
         # Spawn process (semaphore caps concurrent spawns to avoid FD exhaustion)
+        process: asyncio.subprocess.Process | None = None
         async with self._spawn_semaphore:
-            process = await spawn_owned(
-                lambda: asyncio.create_subprocess_exec(
-                    local_config.command,
-                    *local_config.args,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=local_config.cwd,
-                    env=env,
-                    limit=_stdio_read_limit(),
-                    # New session/process group so we can reap the whole tree
-                    # (e.g. browsers launched by the server) on disconnect, and
-                    # no controlling terminal (`start_new_session=True` on POSIX).
-                    **detached(),
+            try:
+                process = await spawn_owned(
+                    lambda: asyncio.create_subprocess_exec(
+                        local_config.command,
+                        *local_config.args,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        cwd=local_config.cwd,
+                        env=env,
+                        limit=_stdio_read_limit(),
+                        # New session/process group so we can reap the whole tree
+                        # (e.g. browsers launched by the server) on disconnect, and
+                        # no controlling terminal (`start_new_session=True` on POSIX).
+                        **detached(),
+                    )
                 )
+            except OSError as e:
+                not_spawned = describe_exception(e)
+        if process is None:
+            # Raised here, not in the handler: see `exception_text`.
+            not_started = ServerStartError(
+                f"Server {name} could not be started (phase: spawn): {not_spawned}"
             )
+            status.status = ServerStatusEnum.ERROR
+            status.startup_phase = "spawn"
+            status.last_error = describe_exception(not_started)
+            raise not_started
 
         managed = ManagedClient(
             config=config,
@@ -4577,6 +4622,7 @@ class ClientManager:
                 name,
             )
 
+        phase: StartupPhase = "initialize"
         try:
             # Start reading stdout
             managed.read_task = self._track_background_task(
@@ -4586,6 +4632,7 @@ class ClientManager:
 
             # Initialize connection
             await self._send_initialize(managed)
+            phase = "list"
 
             indexed, resource_count, prompt_count = await self._index_capabilities(
                 managed
@@ -4614,8 +4661,15 @@ class ClientManager:
             raise
         except Exception as e:
             status.status = ServerStatusEnum.ERROR
+            status.startup_phase = phase
             status.last_error = describe_exception(e)
+            failure = e
             try:
+                if isinstance(e, (ConnectionError, TimeoutError)):
+                    failure = await self._start_failure(
+                        name, managed, phase, silent=isinstance(e, TimeoutError)
+                    )
+                    status.last_error = describe_exception(failure)
                 await self._abort_stdio_handshake(name, managed, process)
             except asyncio.CancelledError:
                 # Cancelled while tearing down a failed handshake.
@@ -4626,7 +4680,45 @@ class ClientManager:
                 # connection on the next connect attempt (issue: stale entry +
                 # leak) -- also when a teardown step raises.
                 self._drop_client(name, managed)
+            if failure is not e:
+                raise failure from e
             raise
+
+    async def _start_failure(
+        self, name: str, managed: ManagedClient, phase: StartupPhase, *, silent: bool
+    ) -> ServerStartError:
+        """What to report for a local server that ended, or with ``silent``
+        gave no answer in time, during ``phase`` (Consiliency/pmcp#302).
+
+        Its output can close a moment before its exit status is known, so that
+        is waited for, and then the reader of its stderr: the teardown cancels
+        that reader, and what it had not read would be missing from the log
+        this error points at. Both waits are bounded. A caller cancelled here
+        abandons the connection as the handshake's own handler does.
+        """
+        process = managed.process
+        try:
+            if not silent and process is not None:
+                if process.returncode is None:
+                    with suppress(asyncio.TimeoutError):
+                        await bounded_wait(process.wait(), _START_FAILURE_WAIT_S)
+                if process.returncode is not None and managed.stderr_task is not None:
+                    await asyncio.wait(
+                        {managed.stderr_task}, timeout=_START_FAILURE_WAIT_S
+                    )
+        except asyncio.CancelledError:
+            self._abandon_client_io(name, managed)
+            self._drop_client(name, managed)
+            raise
+        found = (
+            "no answer in time"
+            if silent
+            else _exit_text(None if process is None else process.returncode)
+        )
+        return ServerStartError(
+            f"Server {name} failed to start (phase: {phase}, {found}). "
+            "Its stderr goes to pmcp's log, at debug level only."
+        )
 
     async def _abort_stdio_handshake(
         self,
@@ -6576,6 +6668,7 @@ class ClientManager:
                 name,
             )
 
+        phase: StartupPhase = "initialize"
         try:
             # Start reading stdout for JSON-RPC responses
             managed.read_task = self._track_background_task(
@@ -6585,6 +6678,7 @@ class ClientManager:
 
             # Initialize MCP connection
             await self._send_initialize(managed)
+            phase = "list"
 
             indexed, resource_count, prompt_count = await self._index_capabilities(
                 managed
@@ -6613,7 +6707,14 @@ class ClientManager:
         except Exception as e:
             status.status = ServerStatusEnum.ERROR
             status.last_error = describe_exception(e)
+            failure = e
+            if isinstance(e, (ConnectionError, TimeoutError)):
+                failure = await self._start_failure(
+                    name, managed, phase, silent=isinstance(e, TimeoutError)
+                )
             await self._cleanup_client(name, managed)
+            if failure is not e:
+                raise failure from e
             raise
 
     def set_result_guard_sink(

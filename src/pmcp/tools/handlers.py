@@ -1369,6 +1369,32 @@ class GatewayTools:
             ServerStatusEnum.CONNECTING,
         )
 
+    def _failed_start(self, server_name: str) -> tuple[str, str] | None:
+        """``(error, next_step)`` when the last start of a local server failed,
+        else ``None`` (Consiliency/pmcp#302). Whether the server lacks a login
+        is then not known: ``auth_state`` is ``unknown``, not ``none``."""
+        status = self._client_manager.get_server_status(server_name)
+        phase = getattr(status, "startup_phase", None)
+        if (
+            status is None
+            or status.status is not ServerStatusEnum.ERROR
+            or phase is None
+        ):
+            return None
+        connect = f"gateway.connect_server(server_name='{server_name}')"
+        if phase == "spawn":
+            next_step = (
+                f"Check that the command configured for '{server_name}' exists and "
+                f"that pmcp may run it, then {connect}."
+            )
+        else:
+            next_step = (
+                "Read what the server wrote to stderr: run pmcp with "
+                f"--log-level debug, call {connect} again, then "
+                f"`pmcp logs --server {server_name}`."
+            )
+        return self._sanitize_error(Exception(status.last_error or "")), next_step
+
     def _rejection_outranks(self, server_name: str, *states: str) -> bool:
         """Is ``credential_rejected`` what to report for the server, when the
         reporting surface computed ``states`` itself (plan 3.8)?
@@ -3416,6 +3442,9 @@ class GatewayTools:
                         else "missing_auth"
                     )
                     info.next_step = "Resolve remote authorization out of band, then retry connection."
+            failed = self._failed_start(status.name)
+            if failed is not None and info.auth_state == "none":
+                info.auth_state, info.next_step = "unknown", failed[1]
             if self._rejection_outranks(status.name, observed, info.auth_state):
                 info.auth_state = "credential_rejected"
                 info.next_step = self._credential_rejected_next_step(status.name)
@@ -3750,6 +3779,9 @@ class GatewayTools:
                 if auth_challenge.missing_scopes
                 else "missing_auth"
             )
+        failed = self._failed_start(server_name) if errors else None
+        if failed is not None and auth_challenge is None:
+            auth_state = "unknown"
         return self._lifecycle_output(
             ok=not errors,
             server=server_name,
@@ -3765,6 +3797,8 @@ class GatewayTools:
             next_step=(
                 "Resolve remote authorization out of band, then retry connection."
                 if auth_challenge
+                else failed[1]
+                if failed is not None
                 else None
             ),
         )
@@ -3953,6 +3987,7 @@ class GatewayTools:
             config, force=force, task_counts=tasks
         )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
+        failed = None if ok else self._failed_start(server_name)
         return self._lifecycle_output(
             ok=ok,
             server=server_name,
@@ -3966,6 +4001,8 @@ class GatewayTools:
             if ok
             else f"Server '{server_name}' could not be restarted.",
             errors=errors or None,
+            auth_state="none" if failed is None else "unknown",
+            next_step=None if failed is None else failed[1],
         )
 
     def _check_api_key_available(self, env_var: str | None) -> bool:
@@ -5952,6 +5989,7 @@ class GatewayTools:
                     feedback_hint=None,
                 )
 
+            failed = self._failed_start(server_name)
             return ProvisionOutput(
                 ok=False,
                 server=server_name,
@@ -5959,8 +5997,10 @@ class GatewayTools:
                 message=(
                     f"Server '{server_name}' is configured but could not be started. "
                     "Run gateway.refresh and check gateway.health for connection errors."
+                    + ("" if failed is None else f" Last error: {failed[0]}")
                 ),
                 auth_state="unknown",
+                next_step=None if failed is None else failed[1],
                 feedback_hint=self._feedback_hint(),
             )
 
@@ -6121,7 +6161,11 @@ class GatewayTools:
                         auth_state=cast(Any, auth_state),
                         auth_challenge=auth_challenge,
                         auth_metadata=self._auth_metadata_for_server(server_config),
-                        next_step="Resolve remote authorization out of band, then retry gateway.provision.",
+                        next_step=(
+                            "Resolve remote authorization out of band, then retry gateway.provision."
+                            if auth_challenge
+                            else "Check the error and the server's URL, then retry gateway.provision."
+                        ),
                         feedback_hint=self._feedback_hint(),
                     )
 

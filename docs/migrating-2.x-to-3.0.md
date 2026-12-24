@@ -387,7 +387,7 @@ running gateway, which has not loaded `envcheck`, and nothing is written.
   from:
 
   ```bash
-  pmcp status --probe --server envcheck     # reports "envcheck error (Server envcheck disconnected)"; that is expected
+  pmcp status --probe --server envcheck     # reports "envcheck error (Server envcheck failed to start ...)"; that is expected
   grep -c . /tmp/pmcp-envcheck.txt && grep -E 'YOUR_KEY_NAME' /tmp/pmcp-envcheck.txt
   ```
 
