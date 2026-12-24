@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gateway.invoke` and `gateway.tasks_result` now honor the effective `max_output_bytes` ceiling even when callers request more via `options.max_output_chars` (see Consiliency/pmcp#356). Larger requests may now return a truncated result. The marker counts toward the ceiling. PMCP withholds results that exceed it after redaction.
 - The code execution guide's Python example now stops on incomplete or ambiguous `gateway.invoke` replies, preserves task handles separately and checks source and passage before counting a citation.
 - Short tool examples now make one invocation at a time and leave reply verification to the caller. The provisioning example checks job status at most once and omits private diagnostics.
+- A server that pmcp replaces no longer comes back by itself. When a newly installed server took over the name of one that was online, tearing the old one down was mistaken for a crash and scheduled a reconnect, so the old server could return about 5 seconds later if the new one failed to start or was cancelled. A server that really exits still reconnects (see Consiliency/pmcp#336).
 
 ## [4.0.1] - 2026-12-08
 

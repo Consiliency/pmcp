@@ -6157,6 +6157,13 @@ class ClientManager:
         # `while True` writer is not a background-task sweep target on this path
         # (`_cleanup_client` deliberately does NOT call `_cancel_background_tasks`),
         # so without this it leaked one writer task per reconnect generation.
+        #
+        # An ONLINE client is marked OFFLINE before its reader is cancelled:
+        # the reader's `finally` takes ONLINE for an unexpected exit and
+        # schedules a reconnect, which would bring this client back if its
+        # replacement then failed or was cancelled (Consiliency/pmcp#336).
+        if managed.status.status == ServerStatusEnum.ONLINE:
+            managed.status.status = ServerStatusEnum.OFFLINE
         try:
             await self._cleanup_client_io(name, managed)
         except asyncio.CancelledError:
