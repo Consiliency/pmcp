@@ -24,9 +24,12 @@ import pytest
 from pmcp import sdk_rejections as sr
 from pmcp.client.manager import _downstream_error
 
-#: Far above the measured cost (well under 10 ms on a loaded host), far below
-#: what the old regexes took at these sizes (seconds).
+#: Thread CPU seconds. Above the measured cost (at most about 12 ms, at
+#: 10 MiB), far below what the old regexes took at these sizes (seconds).
 _BUDGET_S = 0.05
+
+#: How many times a call is measured before it is over budget.
+_SAMPLES = 3
 
 
 def _templates() -> list[sr.LiteralTemplate]:
@@ -47,22 +50,36 @@ def _assert_bounded(
     budget: float = _BUDGET_S,
     template_index: int | None = None,
 ) -> None:
-    """Retain the wall oracle; report work and scheduling separately.
+    """The call's own work fits the budget: its thread's CPU time, in the
+    cheapest of up to ``_SAMPLES`` runs (Consiliency/pmcp#400).
+
+    Not wall time: that also counts the time a loaded runner gives to other
+    processes, and failed CI at 0.0506 s for a call costing microseconds.
+    Contention only ever adds CPU time, so one run within the budget proves
+    the bound, and a superlinear matcher has no such run. Wall and process
+    time are reported, never judged.
 
     Only fixed class names, size and worker identity appear in diagnostics,
     never peer text, template contents or exception values.
     """
-    wall_start = time.perf_counter()
-    process_start = time.process_time()
-    thread_start = time.thread_time()
-    call(*args)
-    thread_cpu = time.thread_time() - thread_start
-    process_cpu = time.process_time() - process_start
-    wall = time.perf_counter() - wall_start
+    samples: list[tuple[float, float, float]] = []
+    while len(samples) < _SAMPLES:
+        wall_start = time.perf_counter()
+        process_start = time.process_time()
+        thread_start = time.thread_time()
+        call(*args)
+        thread_cpu = time.thread_time() - thread_start
+        process_cpu = time.process_time() - process_start
+        wall = time.perf_counter() - wall_start
+        if thread_cpu < budget:
+            return
+        samples.append((thread_cpu, process_cpu, wall))
+    thread_cpu, process_cpu, wall = min(samples)
     diagnostics: dict[str, object] = {
         "wall_s": wall,
         "process_cpu_s": process_cpu,
         "thread_cpu_s": thread_cpu,
+        "samples": len(samples),
         "worker": os.environ.get("PYTEST_XDIST_WORKER", "controller"),
         "input_class": input_class,
         "size": size,
@@ -70,7 +87,7 @@ def _assert_bounded(
     }
     if template_index is not None:
         diagnostics["template_index"] = template_index
-    assert wall < budget, json.dumps(diagnostics, sort_keys=True)
+    assert thread_cpu < budget, json.dumps(diagnostics, sort_keys=True)
 
 
 def test_timing_failure_keeps_safe_diagnostics_under_pytest_rewriting() -> None:
@@ -101,6 +118,32 @@ def test_timing_failure_keeps_safe_diagnostics_under_pytest_rewriting() -> None:
     assert diagnostics["budget_s"] == 0.0
     assert diagnostics["template_index"] == 7
     assert sentinel not in rendered
+
+
+def _burn_cpu(seconds: float) -> None:
+    until = time.thread_time() + seconds
+    while time.thread_time() < until:
+        pass
+
+
+def test_time_spent_descheduled_is_not_counted_as_work() -> None:
+    """A call kept off the CPU for longer than the budget is within it: the
+    wall-clock oracle this replaced failed here, as it did on a loaded
+    runner (Consiliency/pmcp#400). ``sleep`` never returns early."""
+    wall_start = time.perf_counter()
+    _assert_bounded(time.sleep, _BUDGET_S * 2, input_class="descheduled", size=0)
+    assert time.perf_counter() - wall_start >= _BUDGET_S * 2
+
+
+def test_one_run_within_budget_is_enough_and_none_is_a_failure() -> None:
+    """Contended runs before a clean one do not fail a cheap call; work over
+    the budget in every run does."""
+    costs = iter([_BUDGET_S, _BUDGET_S, 0.0])
+    _assert_bounded(lambda: _burn_cpu(next(costs)), input_class="contended", size=0)
+    assert next(costs, None) is None  # all three runs were needed
+    with pytest.raises(AssertionError) as failure:
+        _assert_bounded(_burn_cpu, _BUDGET_S, input_class="costly", size=0)
+    assert json.loads(str(failure.value).splitlines()[0])["samples"] == _SAMPLES
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -294,3 +337,76 @@ def test_feedback_email_scrubbing_is_linear(unit: str) -> None:
     assert scrub(_Self(), "write to dev.null+x@example.org now") == (
         "write to [REDACTED_EMAIL] now"
     )
+
+
+# --- the oracles above still reject the matchers they were written against ----
+
+
+@pytest.fixture
+def one_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These matchers cost seconds a run, tens of times the budget: one run
+    shows it, and three would only triple the time."""
+    monkeypatch.setitem(globals(), "_SAMPLES", 1)
+
+
+def _failed_measurement(
+    failure: pytest.ExceptionInfo[AssertionError],
+) -> dict[str, object]:
+    return json.loads(str(failure.value).splitlines()[0])
+
+
+def test_the_template_oracle_rejects_the_backtracking_regexes(
+    monkeypatch: pytest.MonkeyPatch, one_sample: None
+) -> None:
+    """Each template matched by its equivalent regex, as before the fix."""
+    import re
+
+    def backtracking(self: sr.LiteralTemplate, text: str) -> bool:
+        return re.fullmatch(self.pattern, text, re.DOTALL) is not None
+
+    monkeypatch.setattr(sr.LiteralTemplate, "fullmatch", backtracking)
+    with pytest.raises(AssertionError) as failure:
+        test_every_template_matches_an_adversarial_input_in_bounded_time(64 << 10)
+    measured = _failed_measurement(failure)
+    assert (measured["input_class"], measured["size"]) == ("template-prefix", 64 << 10)
+
+
+def test_the_elicitation_oracle_rejects_the_unanchored_regex(
+    monkeypatch: pytest.MonkeyPatch, one_sample: None
+) -> None:
+    """``re.search(r"(\\{.*\\})")``, which restarts at every ``{``."""
+    import re
+
+    from pmcp import auth
+
+    def unanchored(text: str) -> str | None:
+        found = re.search(r"(\{.*\})", text)
+        return found.group(1) if found else None
+
+    monkeypatch.setattr(auth, "_embedded_object_text", unanchored)
+    with pytest.raises(AssertionError) as failure:
+        test_the_elicitation_payload_object_is_found_in_bounded_time("open-only", "{")
+    measured = _failed_measurement(failure)
+    assert (measured["input_class"], measured["size"]) == ("open-only", 64 << 10)
+
+
+def test_the_email_oracle_rejects_the_pattern_without_its_lookbehind(
+    monkeypatch: pytest.MonkeyPatch, one_sample: None
+) -> None:
+    """The feedback scrubber as it was, trying every start in a long run."""
+    import re
+
+    from pmcp.tools.handlers import GatewayTools
+
+    def scrub(_self: object, text: str) -> str:
+        return re.sub(
+            r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+            "[REDACTED_EMAIL]",
+            text,
+        )
+
+    monkeypatch.setattr(GatewayTools, "_scrub_sensitive_text", scrub)
+    with pytest.raises(AssertionError) as failure:
+        test_feedback_email_scrubbing_is_linear("a")
+    measured = _failed_measurement(failure)
+    assert (measured["input_class"], measured["size"]) == ("email-adversary", 64 << 10)

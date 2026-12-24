@@ -61,6 +61,11 @@ class _MockClientManager:
         self.connected_configs.append(config)
         return []
 
+    async def disconnect_server(
+        self, name: str, force: bool = False
+    ) -> tuple[bool, int, str | None]:
+        return (True, 0, None)
+
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -208,15 +208,19 @@ class TestStartupProcessOwnership:
     ) -> None:
         args = ["-c", "import time; time.sleep(299.123)", str(tmp_path)]
         config = self._make_config(sys.executable, args)
-        foreign = subprocess.Popen(
-            [sys.executable, *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        server = GatewayServer(project_root=tmp_path)
+        # Started inside the `try`, so nothing that fails afterwards -- the
+        # constructor below included -- can leave it running
+        # (Consiliency/pmcp#406).
+        foreign: subprocess.Popen[bytes] | None = None
         try:
+            foreign = subprocess.Popen(
+                [sys.executable, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            server = GatewayServer(project_root=tmp_path)
             with (
                 patch("pmcp.server.load_configs", return_value=[config]),
                 patch("pmcp.server._manifest_for", return_value=MagicMock(servers={})),
@@ -246,5 +250,6 @@ class TestStartupProcessOwnership:
                 with pytest.raises(subprocess.TimeoutExpired):
                     foreign.wait(timeout=0.2)
         finally:
-            foreign.terminate()
-            foreign.wait(timeout=5)
+            if foreign is not None:
+                foreign.kill()
+                foreign.wait(timeout=30)  # a hang guard: it was SIGKILLed
