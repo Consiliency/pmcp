@@ -1232,9 +1232,10 @@ def _merge_manifest_defaults(
         # {"API_TOKEN": "${API_TOKEN}"} (or a hand-authored "$API_TOKEN") is a
         # non-functional literal that merely clobbers the inherited value; treat
         # such an unexpanded placeholder as unset and resolve the real credential.
-        # A concrete value is a genuine user override and is preserved. One rule
-        # with the credential gates and `_configured_credential_lookup`, or the
-        # child gets a value here that they count as none.
+        # A concrete value is a genuine user override and is preserved. For a
+        # value in a config, this is one rule with the credential gates and
+        # `_configured_credential_lookup`, or the child gets a value here that
+        # they count as none.
         if not is_usable_credential_value(existing):
             for lookup_key in credential_lookup_keys(manifest_server):
                 # ``env_lookup``: the credential lookup of the project this

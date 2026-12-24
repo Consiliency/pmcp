@@ -2828,9 +2828,9 @@ class ClientManager:
         self, config: ResolvedServerConfig, secrets: SpawnSecrets | None = None
     ) -> None:
         """A lazy start, in the task `ensure_connected` shares
-        (`_lazy_starts`, `_lazy_start`). It records its own outcome under the lock, and
-        nobody else does: every waiter may have been cancelled by the time
-        it ends.
+        (`_lazy_starts`, `_lazy_start`). It records its own outcome under the
+        lock, and nobody else does: every waiter may have been cancelled by
+        the time it ends.
 
         It waits for the lifecycle lock like any other caller, so another
         one can be served first (Consiliency/pmcp#491, PR 515 round 3 G1):
