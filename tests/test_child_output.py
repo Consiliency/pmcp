@@ -3704,3 +3704,114 @@ async def test_the_direct_signal_remains_when_there_is_no_group_to_signal(
         if process.returncode is None:
             process.kill()
             await process.wait()
+
+
+# --- Consiliency/pmcp#391: a second stop signal during the grace period ----------
+
+#: Runs a child through ``run_echoed`` or ``run_captured``, and sends itself
+#: the second signal once the first one's grace period has begun: the wait is
+#: entered (so the child's group already has the first signal) and not over.
+_SECOND_SIGNAL = textwrap.dedent(
+    """
+    import os, signal, sys
+    from pmcp import child_output
+
+    runner, second, script, out = sys.argv[1:5]
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    real_wait = child_output._exited_unreaped
+
+    def wait(pid, within):
+        open(os.path.join(out, "second-sent"), "w").close()
+        os.kill(os.getpid(), int(second))
+        return real_wait(pid, 0.2)  # the child ignores the first signal
+
+    child_output._exited_unreaped = wait
+    try:
+        getattr(child_output, runner)([sys.executable, script, out])
+    except KeyboardInterrupt:
+        sys.exit(130)
+    """
+)
+
+_IGNORES_STOP_SIGNALS = textwrap.dedent(
+    """
+    import os, signal, subprocess, sys, time
+    out = sys.argv[1]
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    grandchild = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+    )
+    open(os.path.join(out, "child"), "w").write(str(os.getpid()))
+    with open(os.path.join(out, "grandchild.tmp"), "w") as handle:
+        handle.write(str(grandchild.pid))
+    os.rename(os.path.join(out, "grandchild.tmp"), os.path.join(out, "grandchild"))
+    time.sleep(60)
+    """
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize(
+    ("runner", "first", "second"),
+    [
+        ("run_echoed", "SIGTERM", "SIGTERM"),
+        ("run_echoed", "SIGHUP", "SIGTERM"),
+        ("run_echoed", "SIGTERM", "SIGHUP"),
+        ("run_echoed", "SIGINT", "SIGTERM"),
+        ("run_captured", "SIGTERM", "SIGTERM"),
+    ],
+)
+def test_a_second_stop_signal_does_not_escape_the_cleanup(
+    runner: str, first: str, second: str, tmp_path: Path
+) -> None:
+    """A second SIGTERM or SIGHUP while the first is being forwarded raised
+    out of that step: a traceback and status 1 instead of 128+n. The status
+    is now the first signal's, and the child that ignores every one of them
+    is still killed with its grandchild when the grace period ends."""
+    import signal
+
+    script = tmp_path / "child.py"
+    script.write_text(_IGNORES_STOP_SIGNALS)
+
+    def default_dispositions() -> None:
+        for each in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(each, signal.SIG_DFL)
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PMCP_")}
+    env.update(PYTHONPATH=str(SRC.parent), HOME=str(tmp_path))
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _SECOND_SIGNAL,
+            runner,
+            str(int(getattr(signal, second))),
+            str(script),
+            str(tmp_path),
+        ],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        preexec_fn=default_dispositions,  # noqa: PLW1509
+    )
+    try:
+        _wait_for(tmp_path / "grandchild", within=30)
+        parent.send_signal(getattr(signal, first))
+        _, err = parent.communicate(timeout=30)
+        assert (tmp_path / "second-sent").exists(), "no second signal was sent"
+        assert parent.returncode == 128 + getattr(signal, first), (
+            parent.returncode,
+            err[-1500:],
+        )
+        assert b"Traceback" not in err, err[-1500:]
+        assert _gone(int((tmp_path / "child").read_text())), "the child survived"
+        _grandchild_gone(tmp_path, f"{runner} at {first} then {second}")
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
