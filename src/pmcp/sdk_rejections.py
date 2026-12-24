@@ -11,7 +11,9 @@ raised into its wire ``ErrorData``; the modern HTTP path's envelope ladder
 writes its own (``_write_rejection``). pmcp wraps both. An error raised by
 pmcp's own handlers passes unchanged: ``pmcp.server._described_errors`` marks
 every exception it lets escape (:data:`PMCP_HANDLER_MARK`), and has already
-applied pmcp's rule to it. Every other error is the SDK's, and is rebuilt
+applied pmcp's rule to it. (SDK 2.4 itself answers a handler's exception that
+is not an `MCPError` with `-32603 "Internal server error"`, where 2.2 and 2.3
+sent its text.) Every other error is the SDK's, and is rebuilt
 from what pmcp has reviewed:
 
 - the code is kept, and so is the request id (the dispatcher writes it);
@@ -24,6 +26,11 @@ from what pmcp has reviewed:
   with ``supported`` and a ``requested`` that is a protocol revision (else
   ``""``), ``""``, or a literal ``reason``. Anything else -- the method name
   among it -- is dropped.
+
+SDK 2.4 also answers a malformed request before any dispatch, on stdio
+(``mcp.server._malformed.error_reply``) and over HTTP, echoing the request's
+id when it is a valid one. Those messages are string literals, and
+``tests/test_http_transport.py`` pins that they are.
 
 The SDK's server-side loggers (``mcp.server.*``, ``mcp.shared.*``) and
 ``sse_starlette`` log request content too (the method of a dropped
@@ -57,6 +64,12 @@ _MESSAGE_ARGUMENTS: dict[str, tuple[str, int | None]] = {
     "ErrorData": ("message", None),
     "MCPError": ("message", 1),
     "McpError": ("message", 1),
+    # SDK 2.4's `MCPError` subclasses, which keep its signature. Unregistered,
+    # a positional message would be read as the code before it.
+    "ConnectionClosedError": ("message", 1),
+    "RequestTimeoutError": ("message", 1),
+    "SessionNotFoundError": ("message", 1),
+    "_SessionNotFoundError": ("message", 1),
     "InboundLadderRejection": ("message", None),
     "_create_error_response": ("error_message", 0),
     "_error_response": ("message", 0),
@@ -538,12 +551,17 @@ def install_value_free_sdk_errors() -> None:
 #: is kept unless it matches a template the SDK itself builds -- the SDK's
 #: client transport hands its own `ErrorData` (`Unexpected content type:
 #: <type>`) to the session as if the peer had sent it (round-24 claude F001).
-#: `tests/test_http_transport.py` pins this set against the SDK's raises.
+#: `tests/test_http_transport.py` pins this set against the SDK's raises, for
+#: each reviewed SDK minor: a site exists only in the minors named beside it.
+#: SDK 2.4's `shared/direct_dispatcher.py::_dispatch_request` also relays, but
+#: raises `MCPError(message=str(e))` from the same function, so it is not here
+#: and its text is withheld.
 RECEIVED_ERROR_SITES = frozenset(
     {
         "client/_input_required.py::_dispatch_all",
         "client/session.py::_on_request",
-        "server/runner.py::_dump_result",
+        "server/runner.py::_dump_result",  # SDK 2.2 and 2.3
+        "shared/_middleware.py::dump_result",  # SDK 2.4: `_dump_result`, moved
         "server/runner.py::_inner",
         "server/runner.py::on_request",
         "shared/jsonrpc_dispatcher.py::send_raw_request",
@@ -662,11 +680,14 @@ def withheld_sdk_error(error: BaseException) -> bool:
     text only when it is positively matched where the SDK raised it itself
     (the deciding frame is the raising frame): an empty message, a literal
     of the SDK's source, a reviewed template, or -- at a
-    :data:`RECEIVED_ERROR_SITES` raise -- a relayed message that matches no
-    template the SDK builds. Everything else is withheld: text the SDK
-    formats, ``str(e)``, and anything a library helper raised beneath an SDK
-    frame (`ipaddress` quoting a rejected endpoint host, round-25 grok and
-    codex F001). A missing site never lets an error through."""
+    :data:`RECEIVED_ERROR_SITES` raise of an `MCPError` -- a relayed message
+    that matches no template the SDK builds. SDK 2.4 raises a transport's own
+    exception from `send_raw_request` too (`raise outcome.cause`, an OAuth
+    failure for one): that is not a peer's message, so it is not kept.
+    Everything else is withheld: text the SDK formats, ``str(e)``, and
+    anything a library helper raised beneath an SDK frame (`ipaddress`
+    quoting a rejected endpoint host, round-25 grok and codex F001). A
+    missing site never lets an error through."""
     from pmcp.argument_errors import exception_walk
 
     walk = exception_walk(error)
@@ -684,7 +705,9 @@ def withheld_sdk_error(error: BaseException) -> bool:
     literals, _patterns = _sdk_message_texts()
     if text in literals or _reviewed_message(text, getattr(error, "code", None)):
         return False
-    if site not in RECEIVED_ERROR_SITES:
+    from mcp.shared.exceptions import MCPError
+
+    if site not in RECEIVED_ERROR_SITES or not isinstance(error, MCPError):
         return True
     return sdk_built_message(text, getattr(error, "code", None))
 
