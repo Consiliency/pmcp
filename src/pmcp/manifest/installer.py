@@ -57,6 +57,16 @@ HEARTBEAT_TIMEOUT = 120  # seconds
 # Time to wait before assuming uvx server is ready (they don't output startup messages)
 UVX_STARTUP_SECONDS = 3
 
+# How often the monitor looks at the process and its timers while the output is
+# quiet. An exit is not always announced: on Python 3.11 `Process.wait()` also
+# waits for the pipes to close, which a grandchild can hold open.
+MONITOR_POLL_SECONDS = 1.0
+
+# How long, after the installer exited, the monitor may take to read what it
+# left in its pipes. A grandchild that keeps a pipe open delays the result by
+# this much at most.
+EXIT_DRAIN_SECONDS = 2.0
+
 # How long a `server_ready` job's running server waits to be adopted by
 # `gateway.provision_status` before it is killed with its group (round 9,
 # grok F001): the job owns the process until the handoff, and an owner that
@@ -351,7 +361,9 @@ class JobManager:
 
         # Detect uvx-based servers (they don't output startup messages)
         is_uvx = "uvx" in job.command.lower()
-        start_time = time.time()
+        # Durations are monotonic: after a suspend or a clock change, wall time
+        # would make a healthy installer look stalled.
+        start_time = last_output = time.monotonic()
 
         # Create tasks to read from both streams
         async def read_line(
@@ -365,46 +377,75 @@ class JobManager:
                 logger.debug(f"stream reader error: {exception_text(e)}")
                 return (name, None)
 
+        # The pipes still open, and the one pending read of each. A pipe at its
+        # end is dropped: reading it again returns at once, forever.
+        streams = {
+            name: stream
+            for name, stream in (("stdout", process.stdout), ("stderr", process.stderr))
+            if stream is not None
+        }
+        reads: dict[str, asyncio.Task[tuple[str, bytes | None]]] = {}
+        last_stderr: str | None = None
+
+        def start_reads() -> None:
+            for name, stream in streams.items():
+                if name not in reads:
+                    reads[name] = asyncio.create_task(read_line(stream, name))
+
+        def take_line(name: str) -> str | None:
+            """Keep the line a finished read returned, redacted; return it."""
+            nonlocal last_stderr, last_output
+            line = reads.pop(name).result()[1]
+            if not line:
+                broken = streams[name].exception()
+                if line is not None or broken is not None:
+                    del streams[name]  # at its end, or broken for good
+                else:  # a line over the reader's limit is output all the same
+                    last_output = time.monotonic()
+                return None
+            # Got output - update heartbeat
+            job.last_heartbeat = time.time()
+            last_output = time.monotonic()
+            try:
+                decoded = line.decode().strip()
+            except Exception:
+                decoded = str(line)
+            # Exact-value redaction of resolved secrets before
+            # the line is kept, logged or shown (plan 3.7).
+            decoded = redact_registered(decoded)
+            if not decoded:
+                return None
+            job.output_lines.append(f"[{name}] {decoded}")
+            # Keep last 20 lines
+            job.output_lines = job.output_lines[-20:]
+            if name == "stderr":
+                last_stderr = job.output_lines[-1]
+            # Try to parse progress from npm output
+            try:
+                job.progress = self._parse_progress(decoded, job.progress)
+            except Exception:
+                pass
+            logger.debug(f"Install {job.id} [{name}]: {decoded}")
+            return decoded
+
+        exited = asyncio.create_task(process.wait())
         try:
-            # Track active read tasks
-            stdout_task: asyncio.Task | None = None
-            stderr_task: asyncio.Task | None = None
+            try:
+                while process.returncode is None and not exited.done():
+                    start_reads()
 
-            while True:
-                # Check if process has exited
-                if process.returncode is not None:
-                    break
-
-                # Create read tasks if not already pending
-                if stdout_task is None and process.stdout:
-                    stdout_task = asyncio.create_task(
-                        read_line(process.stdout, "stdout")
-                    )
-                if stderr_task is None and process.stderr:
-                    stderr_task = asyncio.create_task(
-                        read_line(process.stderr, "stderr")
-                    )
-
-                # Wait for either stream to have output (or timeout)
-                pending_tasks = [t for t in [stdout_task, stderr_task] if t is not None]
-                if not pending_tasks:
-                    await asyncio.sleep(0.1)
-                    continue
-
-                try:
-                    # Use shorter timeout for uvx to check readiness more frequently
-                    poll_timeout = 1.0 if is_uvx else HEARTBEAT_TIMEOUT
-
-                    done, pending = await asyncio.wait(
-                        pending_tasks,
-                        timeout=poll_timeout,
+                    # Wait for output, the exit, or the next look at the timers
+                    quiet_limit = UVX_STARTUP_SECONDS if is_uvx else HEARTBEAT_TIMEOUT
+                    done, _ = await asyncio.wait(
+                        {exited, *reads.values()},
+                        timeout=min(MONITOR_POLL_SECONDS, quiet_limit),
                         return_when=asyncio.FIRST_COMPLETED,
                     )
 
                     if not done:
                         # Timeout - no output from either stream
-                        elapsed_since_heartbeat = time.time() - job.last_heartbeat
-                        elapsed_since_start = time.time() - start_time
+                        elapsed_since_heartbeat = time.monotonic() - last_output
+                        elapsed_since_start = time.monotonic() - start_time
 
                         # For uvx servers: ready after process runs stable for UVX_STARTUP_SECONDS
                         if is_uvx and elapsed_since_start >= UVX_STARTUP_SECONDS:
@@ -414,9 +455,6 @@ class JobManager:
                                 )
                                 job.status = "server_ready"
                                 job.progress = 100
-                                # Cancel pending tasks
-                                for task in pending:
-                                    task.cancel()
                                 return
                             # Process exited - will be handled below
 
@@ -425,13 +463,13 @@ class JobManager:
                             continue
 
                         # Regular heartbeat timeout check
-                        if elapsed_since_heartbeat >= HEARTBEAT_TIMEOUT:
+                        if (
+                            process.returncode is None
+                            and elapsed_since_heartbeat >= HEARTBEAT_TIMEOUT
+                        ):
                             logger.warning(
                                 f"Install job {job.id} stalled (no output for {elapsed_since_heartbeat:.0f}s), killing"
                             )
-                            # Cancel pending tasks
-                            for task in pending:
-                                task.cancel()
                             await self._safe_terminate_process(
                                 process, job.id, force=True
                             )
@@ -439,68 +477,45 @@ class JobManager:
                             job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
                             return
 
-                    # Process completed tasks
-                    for task in done:
-                        stream_name, line = task.result()
+                    # Process completed reads
+                    for name in [n for n, read in reads.items() if read in done]:
+                        decoded = take_line(name)
+                        # Check both stdout AND stderr for server started
+                        # (some servers like memory-mcp write startup to stderr)
+                        if decoded and self._is_server_started(decoded):
+                            logger.info(
+                                f"Install {job.id}: Server started on {name}, ready for handoff"
+                            )
+                            job.status = "server_ready"
+                            job.progress = 100
+                            # DON'T terminate - process stays running for ClientManager
+                            return
 
-                        # Clear the task so we create a new one next iteration
-                        if stream_name == "stdout":
-                            stdout_task = None
-                        else:
-                            stderr_task = None
+                # Exited. What it wrote last -- for a fast failure, all it
+                # wrote -- may still be unread: read on to the end of both
+                # pipes. An unfinished line in a pipe still held open at the
+                # bound is not shown: cut there, it could hold part of a
+                # secret, which the exact-value redaction does not match.
+                loop = asyncio.get_running_loop()
+                drain_until = loop.time() + EXIT_DRAIN_SECONDS
+                while streams and (left := drain_until - loop.time()) > 0:
+                    start_reads()
+                    finished, _ = await asyncio.wait(
+                        reads.values(),
+                        timeout=left,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for name in [n for n, read in reads.items() if read in finished]:
+                        take_line(name)
 
-                        if line:
-                            # Got output - update heartbeat
-                            job.last_heartbeat = time.time()
-                            try:
-                                decoded = line.decode().strip()
-                            except Exception:
-                                decoded = str(line)
-                            # Exact-value redaction of resolved secrets before
-                            # the line is kept, logged or shown (plan 3.7).
-                            decoded = redact_registered(decoded)
+            except asyncio.CancelledError:
+                raise  # the job is ended by the handler below
 
-                            if decoded:
-                                job.output_lines.append(f"[{stream_name}] {decoded}")
-                                # Keep last 20 lines
-                                job.output_lines = job.output_lines[-20:]
-                                # Try to parse progress from npm output
-                                try:
-                                    job.progress = self._parse_progress(
-                                        decoded, job.progress
-                                    )
-                                except Exception:
-                                    pass
-                                logger.debug(
-                                    f"Install {job.id} [{stream_name}]: {decoded}"
-                                )
-
-                                # Check both stdout AND stderr for server started
-                                # (some servers like memory-mcp write startup to stderr)
-                                try:
-                                    if self._is_server_started(decoded):
-                                        logger.info(
-                                            f"Install {job.id}: Server started on {stream_name}, ready for handoff"
-                                        )
-                                        job.status = "server_ready"
-                                        job.progress = 100
-                                        # Cancel pending tasks
-                                        for t in pending:
-                                            t.cancel()
-                                        # DON'T terminate - process stays running for ClientManager
-                                        return
-                                except Exception as e:
-                                    logger.warning(
-                                        f"Install {job.id}: Error in server detection: {exception_text(e)}"
-                                    )
-
-                except asyncio.CancelledError:
-                    # Task was cancelled - clean up
-                    if stdout_task:
-                        stdout_task.cancel()
-                    if stderr_task:
-                        stderr_task.cancel()
-                    raise
+            finally:
+                # On every exit, the handoff included: no read left behind may
+                # take a line from the process's next owner.
+                for task in (exited, *reads.values()):
+                    task.cancel()
 
             # Process finished - check return code
             try:
@@ -516,8 +531,14 @@ class JobManager:
             else:
                 job.status = "failed"
                 job.error = f"Process exited with code {process.returncode}"
-                if job.output_lines:
-                    job.error += f": {job.output_lines[-1]}"
+                # The last stderr line, where installers put the reason, and
+                # the last line of all when that is another one: the two pipes
+                # are read independently, so their relative order is not known.
+                last = job.output_lines[-1:]
+                reason = [last_stderr] if last_stderr else []
+                reason += [line for line in last if line != last_stderr]
+                if reason:
+                    job.error += f": {'; '.join(reason)}"
                 logger.error(f"Install job {job.id} failed: {job.error}")
 
         except asyncio.CancelledError:
