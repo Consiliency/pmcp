@@ -2943,7 +2943,8 @@ In more detail:
   `supported` means the installed MCP SDK's streamable HTTP client accepts the
   limit (`max_sse_event_size`, SDK 2.3.0 and later) and pmcp passed it.
   `unsupported` means pmcp could not pass it: the streamable HTTP client of SDK
-  2.2, and the legacy HTTP+SSE client of every SDK version. `unsupported`
+  2.2, and the legacy HTTP+SSE client with every SDK version (the one in SDK
+  2.4 accepts a limit, but pmcp does not pass it yet). `unsupported`
   makes no claim either way; the SDK or httpx2 may apply its own limit. An
   event over that limit then ends as an ordinary downstream error or
   disconnect, as before, and raising `PMCP_MAX_SSE_EVENT_SIZE_BYTES` does not

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Admit MCP SDK 2.4 (2.4.0 and 2.4.1), which a fresh install already resolves to. Its new error and log text has been reviewed, and pmcp's rule still holds there: an error the SDK writes itself reaches a caller only as text pmcp has reviewed. SDK 2.4's client can raise a transport's own exception where it relays a downstream's error; pmcp withholds that exception's text and does not show it as the downstream's message. The declared range is unchanged (`mcp>=2.2.0,<3.0.0`). With SDK 2.4, a malformed request is answered with its own id and fixed text, and over stdio and legacy HTTP a failed `resources/read` or `prompts/get` reads `Internal server error` instead of pmcp's reason.
 - Text resource reads return a truncation marker when redaction expands the text past the byte limit. If the marker cannot fit, the read fails so clients can distinguish it from an empty resource.
 - `gateway.invoke` and `gateway.tasks_result` now honor the effective `max_output_bytes` ceiling even when callers request more via `options.max_output_chars` (see Consiliency/pmcp#356). Larger requests may now return a truncated result. The marker counts toward the ceiling. PMCP withholds results that exceed it after redaction.
 - The code execution guide's Python example now stops on incomplete or ambiguous `gateway.invoke` replies, preserves task handles separately and checks source and passage before counting a citation.
