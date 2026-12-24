@@ -40,6 +40,10 @@ _SCOPED_GATEWAY_TOOLS = {
     "gateway.describe",
     "gateway.invoke",
 }
+#: The one tool whose calls carry correlations, an evidence label, a downstream
+#: tool and a public source (Consiliency/pmcp#305). ``gateway.describe`` declares
+#: a ``tool_id`` too, but nothing is invoked there and no reader correlates it.
+_CORRELATED_GATEWAY_TOOL = "gateway.invoke"
 #: A Skills decision (``specs/mcp-skills.md``): metadata only.
 SKILLS_DECISION_EVENT = "audit.skills_decision"
 _SKILLS_OPERATIONS = {"skills/list", "skills/get", "resources/read"}
@@ -210,7 +214,15 @@ class ScopedAdvisorAudit:
         arguments: dict[str, Any] | None,
         result: Any,
     ) -> None:
-        arguments = arguments or {}
+        """Record one gateway call.
+
+        The correlations, evidence label, downstream tool id and source hash
+        are read for ``gateway.invoke`` only. They are ``None`` for any other
+        tool: its arguments do not reach the record, and its result does only
+        as a digest. A URL in a ``catalog_search`` query is not a source.
+        """
+        correlated = gateway_tool == _CORRELATED_GATEWAY_TOOL
+        arguments = (arguments or {}) if correlated else {}
         downstream_tool_id = arguments.get("tool_id")
         run_correlation_id = arguments.get("run_correlation_id")
         seat_correlation_id = arguments.get("seat_correlation_id")
@@ -241,8 +253,11 @@ class ScopedAdvisorAudit:
                 else None,
                 "terminal_status": terminal_status,
                 "redacted_result_digest": _digest(result),
-                "source_reference_hash": _public_source_hash(result)
-                or _public_source_hash(arguments),
+                "source_reference_hash": (
+                    _public_source_hash(result) or _public_source_hash(arguments)
+                )
+                if correlated
+                else None,
                 "evidence_label_digest": evidence_label_digest
                 if isinstance(evidence_label_digest, str)
                 and _DIGEST_PATTERN.fullmatch(evidence_label_digest)
