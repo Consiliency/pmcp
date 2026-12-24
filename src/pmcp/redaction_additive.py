@@ -88,27 +88,31 @@ QUERY_SECRET_KEYS = {
 }
 
 #: Query names that carry a signed URL's signature or token: whoever holds the
-#: URL holds the access (Consiliency/pmcp#411). AWS (SigV4 and SigV2),
-#: CloudFront, Google Cloud Storage, Azure SAS (`sig`), Alibaba OSS, Tencent
-#: COS and Akamai (`hdnea`, `hdnts`, `hdntl`). Kept apart from
-#: `QUERY_SECRET_KEYS`, which mirrors the base pass. Not listed, because each
-#: names a key or a policy and grants nothing without the signature:
-#: `AWSAccessKeyId`, `OSSAccessKeyId`, `Key-Pair-Id`, `Policy`, `Expires`.
-#: (`GoogleAccessId` is one too, but the base pass withholds it: it holds
-#: `sid`.)
-SIGNED_URL_QUERY_KEYS = frozenset(
-    {
-        "hdnea",
-        "hdntl",
-        "hdnts",
-        "q-signature",
-        "sig",
-        "signature",
-        "x-amz-signature",
-        "x-goog-signature",
-        "x-oss-signature",
-    }
+#: URL holds the access (Consiliency/pmcp#411). Read with `_` for its joiners
+#: and without an index (`_joined_name`), so `X-Amz-Signature`,
+#: `X_Amz_Signature`, `sig[]` and `__hdnea__` are all here. AWS SigV4, and the
+#: services that copy its `X-<vendor>-Signature` (Google Cloud Storage,
+#: Alibaba OSS, Volcengine TOS); AWS SigV2 and CloudFront (`Signature`); Azure
+#: SAS (`sig`); Tencent COS (`q-signature`); Akamai (`hdnea`, `hdnts`,
+#: `hdntl`). Not here, because each names a key or a policy and grants nothing
+#: without the signature: `AWSAccessKeyId`, `OSSAccessKeyId`, `Key-Pair-Id`,
+#: `Policy`, `Expires`. (`GoogleAccessId` is one too, but the base pass
+#: withholds it: it holds `sid`.)
+_SIGNED_URL_NAME_RE = re.compile(
+    r"(?:q_|x_(?:[a-z0-9]+_)?)?signature|sig|hdnea|hdnts|hdntl", re.IGNORECASE
 )
+#: Akamai's older token. Only with its underscores: `gda` alone is any word.
+_AKAMAI_GDA_NAME = "__gda__"
+#: Where a word of a joined name starts: at the start, after a `_`, or at a
+#: camelCase capital.
+_NAME_WORD_START = r"(?:^|_|(?-i:(?<=[a-z0-9])(?=[A-Z])))"
+#: Names that hold a signature on some providers (`hmac` on Shopify, `sign` on
+#: Tencent CDN and Alipay) and an algorithm, a flag or a word elsewhere
+#: (`hmac=sha256`, `sign=leo`): they count only over a hex digest.
+_DIGEST_NAME_RE = re.compile(
+    _NAME_WORD_START + r"(?:hmac|sign|signature)$", re.IGNORECASE
+)
+_HEX_DIGEST_RE = re.compile(r"[0-9a-fA-F]{32}")
 
 
 ADDITIVE_SECRET_KEYS = {
@@ -971,38 +975,80 @@ Covers = Callable[[str], bool]
 
 #: An index in a query name (`token[0]`, `token[]`): dropped.
 _QUERY_NAME_INDEX_RE = re.compile(r"\[[0-9]*\]")
-#: What else joins the words of a query name (`api.key`, `api+key`,
-#: `user[password]`): read as `_`.
-_QUERY_NAME_JOINER_RE = re.compile(r"[\s.+\[\]-]+")
+#: What else joins the words of a query name (`api.key`, `api+key`, `api:key`,
+#: `user[password]`): any run of anything but letters and digits, read as `_`.
+_QUERY_NAME_JOINER_RE = re.compile(r"[\W_]+")
 #: The families read across those joiners (Consiliency/pmcp#422): only names
 #: that always mean a credential, as whole words. `key` alone is not one, so
-#: `sort-key` and `x-key` stay visible.
+#: `sort-key` and `x-key` stay visible, and neither are `code`, `session` or
+#: `ticket`: `code[]=SKU-12345` and `ticket[0]=OPS-12345` are ordinary data.
+#: The first group also counts with a suffix (`token.x`); the second only as
+#: the last word, because `private.key.path` and `jwt.issuer` name other things.
 _STRONG_QUERY_FAMILY_RE = re.compile(
-    r"(?:^|_|(?-i:(?<=[a-z0-9])(?=[A-Z])))(?:token|api_?key|password|secret)s?(?:_|$)",
+    _NAME_WORD_START
+    + r"(?:(?:token|api_?key|password|passwd|secret(?:_?key)?)s?(?:_|$)"
+    r"|(?:pwd|jwt|private_?key)s?$)",
     re.IGNORECASE,
 )
+#: Names that hold a credential or something harmless (`access_key=readonly`,
+#: `session[id]=12`, `credentials[]=include`): they count only as the last word
+#: and over a value that looks like a credential. No rule read `access_key`
+#: before, in any spelling, so it is read here in its own (`accessKey`) too.
+_SHAPED_QUERY_FAMILY_RE = re.compile(
+    _NAME_WORD_START + r"(?:access_?key|session_?id|credential)s?$", re.IGNORECASE
+)
+
+
+def _decoded_name(key: str) -> str:
+    """``key`` percent-decoded until nothing changes, at most
+    `_MAX_DECODE_DEPTH` times: a URL that was encoded twice on its way into a
+    log spells `token.x` as `token%252Ex`."""
+    for _ in range(_MAX_DECODE_DEPTH):
+        work(len(key))
+        decoded = unquote(key)
+        if decoded == key:
+            break
+        key = decoded
+    return key
+
+
+def _joined_name(name: str) -> str:
+    """A decoded query name with one `_` for each run of joiners and no
+    index: `user[api.key][0]` is `user_api_key`."""
+    name = _QUERY_NAME_INDEX_RE.sub("", name)
+    return _QUERY_NAME_JOINER_RE.sub("_", name).strip("_")
 
 
 def _names_a_secret(key: str, value: str) -> bool:
     """Does the raw query pair ``key=value`` hold a secret by its name, where
     `QUERY_SECRET_KEYS` and the keyword passes do not see it: a signed URL's
-    signature, or a strong family spelled with other joiners?
+    signature, or a credential family spelled with other joiners?
 
     The joined name is read with `_` for its joiners. `api.key` is then
     `api_key`, whose value is withheld whatever it is. A name with a suffix
     (`token.x`) counts only when its value looks like a credential:
     `token.x=quokka` and `token.type=bearer` are kept, although the base pass
     withholds `token_x=quokka`. A leading `amp;` is an HTML-escaped `&`."""
-    decoded = unquote(key)
-    name = decoded.removeprefix("amp;")
-    if name.lower() in SIGNED_URL_QUERY_KEYS:
+    decoded = _decoded_name(key).removeprefix("amp;")
+    name = _joined_name(decoded)
+    if (
+        _SIGNED_URL_NAME_RE.fullmatch(name) is not None
+        or decoded.lower() == _AKAMAI_GDA_NAME
+    ):
         return True
-    name = _QUERY_NAME_INDEX_RE.sub("", name)
-    name = _QUERY_NAME_JOINER_RE.sub("_", name).strip("_")
-    if name == decoded or _STRONG_QUERY_FAMILY_RE.search(name) is None:
-        return False
+    shown = unquote(value)
+    if _DIGEST_NAME_RE.search(name) and _HEX_DIGEST_RE.search(shown):
+        return True
+    if (
+        _SHAPED_QUERY_FAMILY_RE.search(name)
+        and "://" not in shown
+        and _value_could_be_a_credential(shown)
+    ):
+        return True
+    if name == unquote(key) or _STRONG_QUERY_FAMILY_RE.search(name) is None:
+        return False  # an undecorated name is the base pass's to read
     return name.lower() in QUERY_SECRET_KEYS or bool(
-        _keyword_sep_spans(f"{name}={unquote(value)}")
+        _keyword_sep_spans(f"{name}={shown}")
     )
 
 
@@ -1970,17 +2016,76 @@ def _is_plus_joined_secret(value: str) -> bool:
         pieces = _SEGMENT_SPLIT_RE.split(run.rstrip("="))
         if not all(_reads_as_search_word(piece) for piece in pieces):
             return True
-    return False
+    return _is_split_by_the_url_pass(value)
+
+
+#: A word of a search (`red`, `Shoes`), not a piece of a random string.
+_SEARCH_WORD_RE = re.compile(r"[A-Za-z]?[a-z]{3,}")
+
+
+def _is_split_by_the_url_pass(value: str) -> bool:
+    """Does the base pass's `%20` for each `+` of ``value`` make the shape rule
+    take one piece and leave the rest? In `tI+OIyy9DwcB`, printed as
+    `tI%20OIyy9DwcB`, the rule reads `20OIyy9DwcB` as one opaque run, and `tI`
+    stays visible. Then the value goes whole, unless a piece of it reads as a
+    word (`order+A1b2C3d4`) or every piece reads as a search word."""
+    if "+" not in value:
+        return False
+    printed = quote(value.replace("+", " "))
+    work(len(printed))
+    if not any(
+        _run_spans(0, match.group()) for match in _OPAQUE_RUN_RE.finditer(printed)
+    ):
+        return False
+    pieces = _SEGMENT_SPLIT_RE.split(value.rstrip("="))
+    return not (
+        any(_SEARCH_WORD_RE.fullmatch(piece) for piece in pieces)
+        or all(_reads_as_search_word(piece) for piece in pieces)
+    )
+
+
+#: A run of text a URL without `http://` can be: what `URL_RE` reads after a
+#: scheme.
+_URL_TEXT_RE = re.compile(r"[^\s\"'<>]+")
+_RELATIVE_QUERY_END_RE = re.compile(r"[#`]")
+
+
+def _queries(text: str) -> Iterator[tuple[int, str]]:
+    """Each URL query in ``text``, with its offset, and without the
+    punctuation after the URL: of absolute `http(s)` URLs, of URLs with
+    another scheme (`wss://h/a?...`) or none (`/a?...`, `//h/a?...`), and a
+    query on its own (`?...`). Prose and regular expressions have a `?` too, so
+    without `http(s)://` a `?` opens a query only after a `/` or at the start of
+    its run (not in `ready?sig=1`), and not after a bracket, a quantifier or a
+    backslash (`/v1/(?:token)=`). There a backtick ends the query, as in
+    Markdown."""
+    for match in _counted(URL_RE.finditer(text)):
+        url = match.group().rstrip(").,;\\").partition("#")[0]
+        head, _, query = url.partition("?")
+        yield match.start() + len(head) + 1, query
+    for match in _counted(_URL_TEXT_RE.finditer(text)):
+        run = match.group()
+        if "?" not in run:
+            continue
+        absolute = URL_RE.search(run)
+        if absolute is not None:
+            run = run[: absolute.start()]  # the rest was read above
+        head, mark, query = run.partition("?")
+        head = head.lstrip("`")
+        if mark and (not head or ("/" in head and head[-1] not in "()[]{}*+|\\")):
+            query = _RELATIVE_QUERY_END_RE.split(query, maxsplit=1)[0].rstrip(").,;\\")
+            yield match.start() + run.index("?") + 1, query
 
 
 def _query_value_spans(
     text: str, covers: Covers | None, string_start: int
 ) -> list[tuple[int, int]]:
-    """The secret query values of the URLs in ``text`` (the raw text or a
-    decoded view) that only this pass sees: those `_names_a_secret`
-    recognises, also in a URL held in the value (`to=https%3A%2F%2F...`),
-    and those with a literal `+` and a secret, by shape or by a policy
-    pattern (``covers``).
+    """The secrets in the URL queries of ``text`` (the raw text or a decoded
+    view) that only this pass sees: the values `_names_a_secret` recognises,
+    also in a URL held in the value (`to=https%3A%2F%2F...`), and the values
+    and names with a `+` and a secret, by shape or by a policy pattern
+    (``covers``). A name can be the secret: `?BNVOQ9Al+x7Kp2QzR=` is one
+    base64 token, whose padding reads as the `=` of a pair.
 
     A named value ends where its URL does, or at a JSON escape (`\\n`, `\\"`,
     `\\\\`): the next view reads on from there, so `sig=1\\nERROR` gives up
@@ -1989,18 +2094,15 @@ def _query_value_spans(
     opens. Anywhere else, and before a character no JSON escape has, a
     backslash is part of the value (`sig=ab\\cd`). A `+` value ends at any
     backslash."""
-    work(len(text))
+    work(2 * len(text))
     spans: list[tuple[int, int]] = []
-    for match in _counted(URL_RE.finditer(text)):
-        url = match.group().rstrip(").,;\\").partition("#")[0]
-        head, _, query = url.partition("?")
-        position = match.start() + len(head) + 1
+    for position, query in _queries(text):
+        in_a_string = position > string_start
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
             start = position + len(key) + 1
-            position += len(pair) + 1
             named = value
-            if match.start() > string_start:
+            if in_a_string:
                 escape = _JSON_DECODABLE_ESCAPE_RE.search(value)
                 named = value[: escape.start()] if escape else value
             if named and (
@@ -2010,6 +2112,13 @@ def _query_value_spans(
             plus = value.partition("\\")[0]
             if "+" in plus and _plus_value_is_secret(unquote(plus), covers):
                 spans.append((start, start + len(plus)))
+            # the base pass decodes a name before it prints it, so a `%2B` in
+            # one splits it as a `+` does
+            name = key.partition("\\")[0]
+            shown = unquote(name)
+            if "+" in shown and _plus_value_is_secret(shown, covers):
+                spans.append((position, position + len(name)))
+            position += len(pair) + 1
     return spans
 
 
@@ -2019,10 +2128,10 @@ def _holds_a_named_secret(value: str, depth: int) -> bool:
     `_covers_anything` of the other URL rule already withholds it."""
     work(len(value))
     decoded = unquote(value)
-    if "://" not in decoded or depth >= _MAX_DECODE_DEPTH:
+    if "?" not in decoded or depth >= _MAX_DECODE_DEPTH:
         return False
-    for match in _counted(URL_RE.finditer(decoded)):
-        for pair in match.group().partition("?")[2].split("&"):
+    for _, query in _queries(decoded):
+        for pair in query.split("&"):
             key, _, inner = pair.partition("=")
             if inner and (
                 _names_a_secret(key, inner) or _holds_a_named_secret(inner, depth + 1)
@@ -2197,13 +2306,13 @@ def escape_view_spans(
                 for outer in reversed(layers):
                     start, end = outer.to_outer(start), outer.to_outer(end)
                 out.append((start, end, replacement))
-            if query_values is not None:
-                string_start = layer.first_decoded(current, '"')
-                for start, end in _query_value_spans(current, covers, string_start):
-                    work(len(layers))
-                    for outer in reversed(layers):
-                        start, end = outer.to_outer(start), outer.to_outer(end)
-                    query_values.append((start, end))
+        if query_values is not None and "?" in current:
+            string_start = layer.first_decoded(current, '"')
+            for start, end in _query_value_spans(current, covers, string_start):
+                work(len(layers))
+                for outer in reversed(layers):
+                    start, end = outer.to_outer(start), outer.to_outer(end)
+                query_values.append((start, end))
         if "\\" not in current:
             break
     return widen_over_escapes(raw, out)
