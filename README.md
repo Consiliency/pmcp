@@ -1640,6 +1640,22 @@ entry never declared relaxable. A server naming its own credential as its own
 relaxer is ignored, and an unset, empty, or unexpanded `${VAR}` value fails
 closed: the credential stays required.
 
+A server listed in your MCP config with its own `command` (or `url`) that is
+the manifest's server, but works without the key the manifest requires, needs
+only this (it replaces the manifest entry, so pmcp then knows no key, keywords
+or install command for that name; without a `command` in your MCP config, add
+`command` and `args` here too):
+
+```yaml
+servers:
+  brightdata:
+    requires_api_key: false
+```
+
+Run `gateway.refresh` afterwards. An MCP config entry that runs something else
+than the manifest's server, or that carries a credential of its own in `args`,
+`env` or `headers`, needs no declaration for its first start by a tool call.
+
 Overlay loading is **fail-soft**: a missing file is skipped silently, and a
 malformed file logs a warning and is skipped; so does a single entry that pmcp
 could not use: a field some part of pmcp would fail on, such as `keywords: [1]`,
@@ -2165,12 +2181,20 @@ For service users, `~/.config/pmcp/pmcp.env` is ideal for shared tokens used by 
 
 A credential lookup reads the current user store, so a key you add, rotate or
 delete there is used the next time pmcp starts the server that needs it
-(`gateway.restart_server`, `gateway.connect_server`, `gateway.refresh`); the
-gateway itself need not restart. Only those calls read the store again: a lazy
-server's first start and the automatic reconnect after a crash reuse the
-credential resolved at the gateway's start or its last `gateway.refresh`, and
-`gateway.connect_server` leaves an already-running server as it is, so run
-`gateway.refresh` or `gateway.restart_server` after a rotation. A variable in the gateway's own environment
+(`gateway.restart_server`, `gateway.connect_server`, `gateway.provision`,
+`gateway.refresh`, or the first tool call to a lazy server); the
+gateway itself need not restart. If a required key is missing, or the store
+cannot be read, a tool call to a lazy server starts nothing: `gateway.invoke`
+answers with the `auth_state`, `missing_env_vars` and `next_step` that
+`gateway.connect_server` gives, and `gateway.describe` names them in its error,
+or in `safety_notes` next to a cached description. Only the credential is read
+again: what starts is the server as it was last loaded, so an edit to a config
+file or manifest overlay needs `gateway.refresh`. The automatic reconnect after
+a crash still reuses the credential the server was started with, and
+`gateway.connect_server` leaves an already-running server as it is (its
+`next_step` names `gateway.restart_server` when the server's credential or
+configuration has changed), so run `gateway.refresh` or
+`gateway.restart_server` after a rotation. A variable in the gateway's own environment
 (your shell, systemd `EnvironmentFile=`, a launcher that sources a file) or in
 `~/.env` still wins and stays fixed until the gateway restarts. Deleting one
 store entry is not revocation if a lower layer (the project `.env.pmcp`) or a
@@ -2344,11 +2368,13 @@ resolved from `op://` -- in a header.
   keeps it until the provider accepts it, also when the server's command or
   package changed: the evidence is about the value. A key re-enabled at the
   provider with the same value is cleared by the next check that is answered
-  200 (`gateway.restart_server` makes one) or by a gateway restart.
+  200 (`gateway.restart_server` makes one, if the key is still one pmcp checks:
+  see below) or by a gateway restart.
 - It also ends when the server is started without the key, and when the key is
   gone from every layer and no instance runs, which `gateway.connect_server`,
-  `gateway.restart_server`, `gateway.provision` and `gateway.refresh` notice
-  (the first three then answer `missing_auth`, as without a rejection). While an
+  `gateway.restart_server`, `gateway.provision`, `gateway.refresh` and a
+  `gateway.invoke` that would start the server notice (all but `gateway.refresh`
+  then answer `missing_auth`, as without a rejection). While an
   instance still runs with the rejected key, it stays. A remote server connected
   under the name, and a config entry removed at `gateway.refresh` whose server no
   longer runs, reset it.

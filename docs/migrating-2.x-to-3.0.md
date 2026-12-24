@@ -1515,10 +1515,29 @@ If the key is gone from every layer, `gateway.restart_server` and
 `gateway.connect_server` stop a running instance of that server and report
 `missing_auth`, and `gateway.refresh` stops it too.
 
-Only those three calls read the store again. In this release a lazy server's
-first start (its first tool call) and the automatic reconnect after a crash
-reuse the credential resolved at the gateway's start or its last
-`gateway.refresh`, and `gateway.connect_server` leaves an already-running
+In 3.1.0 through 4.0.1 only those three calls read the store again: a lazy
+server's first start (its first tool call) reuses the credential resolved at the
+gateway's start or its last `gateway.refresh`. Later releases look the key up
+again at that start, and refuse it when a required key is missing. Only the key
+is looked up again: the server starts as it was last loaded, and an edit to a
+config file or manifest overlay still needs `gateway.refresh`. If the manifest
+names other keys for the server than when it was loaded, the start is refused
+until then.
+
+For a server in your MCP config, the manifest's key counts as required at that
+start only if the entry runs the manifest's server of that name: the same
+command and arguments apart from a version pin, or the same URL, and no `env`
+value or header of its own that could be a credential. So `linear` through
+`npx mcp-remote`, or `postgres` with its URL in `args`, starts without it.
+`gateway.connect_server`, `gateway.restart_server` and `gateway.provision` ask
+for the key by name alone, as before: `gateway.connect_server` or
+`gateway.restart_server` on a running `linear` of that kind stops it and answers
+`missing_auth` when the manifest's key is absent. If the manifest's server works
+without its key, say so in `~/.pmcp/manifest.yaml` and run `gateway.refresh`; see
+[Private manifest overlay](../README.md#private-manifest-overlay).
+
+In every release the automatic reconnect after a crash reuses the credential the
+server was started with, and `gateway.connect_server` leaves an already-running
 server as it is. After rotating or deleting a key, run `gateway.refresh` or
 `gateway.restart_server` for the servers that use it.
 
