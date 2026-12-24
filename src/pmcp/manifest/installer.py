@@ -361,7 +361,9 @@ class JobManager:
 
         # Detect uvx-based servers (they don't output startup messages)
         is_uvx = "uvx" in job.command.lower()
-        start_time = time.time()
+        # Durations are monotonic: after a suspend or a clock change, wall time
+        # would make a healthy installer look stalled.
+        start_time = last_output = time.monotonic()
 
         # Create tasks to read from both streams
         async def read_line(
@@ -392,7 +394,7 @@ class JobManager:
 
         def take_line(name: str) -> str | None:
             """Keep the line a finished read returned, redacted; return it."""
-            nonlocal last_stderr
+            nonlocal last_stderr, last_output
             line = reads.pop(name).result()[1]
             if not line:
                 if line is not None or streams[name].exception() is not None:
@@ -400,6 +402,7 @@ class JobManager:
                 return None
             # Got output - update heartbeat
             job.last_heartbeat = time.time()
+            last_output = time.monotonic()
             try:
                 decoded = line.decode().strip()
             except Exception:
@@ -438,8 +441,8 @@ class JobManager:
 
                     if not done:
                         # Timeout - no output from either stream
-                        elapsed_since_heartbeat = time.time() - job.last_heartbeat
-                        elapsed_since_start = time.time() - start_time
+                        elapsed_since_heartbeat = time.monotonic() - last_output
+                        elapsed_since_start = time.monotonic() - start_time
 
                         # For uvx servers: ready after process runs stable for UVX_STARTUP_SECONDS
                         if is_uvx and elapsed_since_start >= UVX_STARTUP_SECONDS:

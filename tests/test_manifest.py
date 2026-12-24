@@ -1950,6 +1950,9 @@ def monitor_after_exit(monkeypatch: pytest.MonkeyPatch) -> None:
         await monitor(self, job)
 
     monkeypatch.setattr(JobManager, "_monitor_install", after_exit)
+    # A pause of the runner must not cut the drain short. The tests that
+    # keep a pipe open set their own bound.
+    monkeypatch.setattr(installer, "EXIT_DRAIN_SECONDS", _GUARD_SECONDS / 2)
 
 
 class TestFailedInstallOutput:
@@ -2016,12 +2019,16 @@ class TestFailedInstallOutput:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("exited_first", [True, False])
     async def test_a_grandchild_holding_the_pipes_does_not_hold_the_result(
-        self, request: pytest.FixtureRequest, exited_first: bool
+        self,
+        request: pytest.FixtureRequest,
+        monkeypatch: pytest.MonkeyPatch,
+        exited_first: bool,
     ) -> None:
         """The grandchild outlives the guard, so only the bound ends the read.
         The unfinished line is withheld: it could be part of a secret."""
         if exited_first:
             request.getfixturevalue("monitor_after_exit")
+        monkeypatch.setattr(installer, "EXIT_DRAIN_SECONDS", 2.0)
         script = "sleep 120 & echo reason >&2; printf unfinished >&2; exit 1"
         async with _install("bash", "-c", script) as job:
             await _monitor_done(job)
