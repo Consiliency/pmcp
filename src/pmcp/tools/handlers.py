@@ -288,6 +288,7 @@ from pmcp.manifest.loader import (
 )
 from pmcp.parsing import load_json, load_json_file
 from pmcp.auth_check import SpawnEvidence
+from pmcp.credential_state import next_step_for, with_next_step
 from pmcp.secret_refs import (
     apply_health_capability,
     apply_overlay,
@@ -4091,7 +4092,7 @@ class GatewayTools:
             next_step=(
                 "Make ~/.config/pmcp/pmcp.env a readable regular file, then retry."
                 if reason == "store_unreadable"
-                else None
+                else next_step_for(reason)
             ),
             feedback_hint=self._feedback_hint(),
         )
@@ -4132,7 +4133,7 @@ class GatewayTools:
             next_step=(
                 "Make ~/.config/pmcp/pmcp.env a readable regular file, then retry."
                 if reason == "store_unreadable"
-                else None
+                else next_step_for(reason)
             ),
         )
         output.credential_reason = reason
@@ -7194,9 +7195,10 @@ class GatewayTools:
                         server=server_name,
                         package_type=package_type,
                         package_name=package_name,
-                        message=(
+                        message=with_next_step(
                             "Update probe not started: "
-                            f"credential_unavailable ({exc.reason})"
+                            f"credential_unavailable ({exc.reason})",
+                            exc.reason,
                         ),
                     )
             probe_env = sanitized_subprocess_env(

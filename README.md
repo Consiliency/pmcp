@@ -267,11 +267,11 @@ character (U+0000 to U+001F, or DEL) left after that strip is refused, a
 backslash is refused anywhere in the URL, and, for a JWKS or metadata URL,
 so is any whitespace character (anything Python's `str.isspace` matches,
 so a trailing space, a no-break space or U+2028 too). A DNS name is not
-resolved (see below), and only the exact name `localhost` is treated as
-loopback: `*.localhost` is a name like any other and passes unresolved.
+resolved (see below); the names treated as loopback are `localhost`,
+`*.localhost`, `localhost6` and `ip6-localhost`. Port 0 is refused.
 Userinfo such as `user:pass@` is accepted and dropped. Everything else is
 refused, including plain `http://` to any host, loopback hosts too, and
-`https://` to `localhost` or a loopback address. (Plain `http://` to
+`https://` to a loopback name or address. (Plain `http://` to
 `localhost`, `127.0.0.0/8`, `[::1]` or `[::ffff:127.x.y.z]` is accepted in
 one place only: a URL the operator types into `gateway.auth_connect`.) For
 example, as a JWKS URL or a metadata URL:
@@ -287,11 +287,13 @@ example, as a JWKS URL or a metadata URL:
 | `http://127.0.0.1:8080/jwks.json` | refused: plain http |
 | `http://localhost/jwks.json` | refused: plain http |
 | `https://localhost/jwks.json` | refused: non-public host |
+| `https://app.localhost/jwks.json` | refused: non-public host |
 | `https://127.0.0.1/jwks.json` | refused: non-public host |
 | `https://10.0.0.5/jwks.json` | refused: non-public host |
 | `/.well-known/oauth-protected-resource` | refused: not an absolute http(s) URL |
 | `ftp://auth.example.com/jwks.json` | refused: not an absolute http(s) URL |
 | `https://auth.example.com:abc/jwks.json` | refused: invalid URL |
+| `https://auth.example.com:0/jwks.json` | refused: invalid URL |
 | `https://auth.example.com/key set.json` | refused: whitespace |
 | `https://xn--bcher-kva.example/jwks.json` | accepted |
 | `https://１２７.0.0.1/jwks.json` | refused: host not in canonical form |
@@ -1504,7 +1506,7 @@ Create `~/.claude/gateway-guidance.yaml`:
 guidance:
   level: "minimal"  # Options: "off", "minimal", "standard"
 
-  layers:
+  layers:                    # set by `level`; values here have no effect
     mcp_instructions: true   # L0 philosophy
     code_hints: true         # L1 hints
     code_snippets: false     # L2 examples (default: off)
@@ -2231,7 +2233,11 @@ at the next restart of the server, without restarting the gateway.
   `~/.local/bin/op`; or `"op_path": "/path/to/op"` at the top level of your
   user `.mcp.json` or `-c` config. The binary and every directory above it
   must be owned by root or you and not group- or world-writable. Never a
-  `PATH` search.
+  `PATH` search. If a config that may set `op_path` cannot be read or parsed,
+  every reference is refused (`op_path_unknown`) until you fix the file and run
+  `gateway.refresh`. `pmcp doctor` names the file if it is your user config or
+  `PMCP_CONFIG`, and then exits 1 even when you use no reference; for a `-c`
+  file, see the gateway log.
 - **Where references are resolved**: the credential a server looks up (its
   `secret_key`/`env_var`) when it comes from your user store, and the own
   `env` of a server whose entry in YOUR config (user scope or `-c`, or your
@@ -2251,7 +2257,7 @@ at the next restart of the server, without restarting the gateway.
   `token_invalid`, `op_missing`, `op_untrusted`, `auth_failed`, `not_found`,
   `rate_limited`, `network`, `timeout`, `output_invalid`,
   `reference_unsupported`, `reference_not_allowed_here`,
-  `remote_reference_unsupported`, `op_name_not_allowed`), is not started, and a running instance
+  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`), is not started, and a running instance
   is left running by a failed restart or refresh. Never a stale value, an
   empty one, or the literal reference.
 - **Remote servers**: a reference in a remote header is refused in this

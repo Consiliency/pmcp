@@ -36,6 +36,9 @@ TIMEOUT = "timeout"
 OP_MISSING = "op_missing"
 OP_UNTRUSTED = "op_untrusted"
 OUTPUT_INVALID = "output_invalid"
+#: An operator config that may set ``op_path`` cannot be read or parsed, so
+#: which ``op`` the operator chose is unknown (Consiliency/pmcp#501).
+OP_PATH_UNKNOWN = "op_path_unknown"
 #: An opted-in server names an ``OP_*`` variable in its own env (plan 3.2.4),
 #: or a credential lookup finds a 1Password control name in the process
 #: environment (plan 3.1).
@@ -65,11 +68,33 @@ REASONS = frozenset(
         OP_MISSING,
         OP_UNTRUSTED,
         OUTPUT_INVALID,
+        OP_PATH_UNKNOWN,
         OP_NAME_NOT_ALLOWED,
         CONFIG_CHANGED,
         RESOLUTION_REQUIRED,
     }
 )
+
+
+#: What to do about a reason whose cause the reason alone does not show.
+_NEXT_STEPS = {
+    OP_PATH_UNKNOWN: (
+        "Fix the MCP config file that cannot be read or parsed, then run "
+        "gateway.refresh. `pmcp doctor` names the file if it is your user config "
+        "or PMCP_CONFIG; for a `-c` file, see the gateway log."
+    ),
+}
+
+
+def next_step_for(reason: str) -> str | None:
+    """The operator's next step for ``reason``, value-free, or ``None``."""
+    return _NEXT_STEPS.get(reason)
+
+
+def with_next_step(text: str, reason: str) -> str:
+    """``text``, followed by the next step for ``reason`` when there is one."""
+    step = next_step_for(reason)
+    return text if step is None else f"{text}. {step}"
 
 
 class CredentialUnavailableError(Exception):

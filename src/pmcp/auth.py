@@ -7,7 +7,8 @@ import re
 import string
 import time
 import asyncio
-from collections.abc import Callable, Iterable, Iterator, Mapping
+import bisect
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -20,6 +21,8 @@ from urllib.parse import (
     parse_qsl,
     quote,
     urlparse,
+    unquote,
+    unquote_to_bytes,
     urlsplit,
     urlunparse,
     urlunsplit,
@@ -33,12 +36,13 @@ from jwt import PyJWKSet
 from pmcp.secret_registry import redact_registered
 from pmcp.argument_errors import exception_text, safe_exc_info
 from pmcp.keyword_matcher import key_start_pattern, redact_keyword_values
-from pmcp.parsing import load_json
+from pmcp.parsing import encodable, load_json
 from pmcp.redaction_additive import (
     Edit,
     carried_view_spans,
     make_edit,
     redact_additive,
+    work,
 )
 from pmcp.types import AuthChallengeInfo, AuthMetadataInfo, UrlElicitationInfo
 
@@ -736,6 +740,7 @@ _JWT_RE = re.compile(
 
 def redact_auth_url(url: str) -> str:
     """Strip URL userinfo and redact auth-bearing query values."""
+    url = encodable(url)  # `quote` raises on a lone surrogate
     try:
         parsed = urlparse(url)
         port = parsed.port
@@ -969,6 +974,20 @@ def _legacy_numeric_addresses(hostname: str) -> set[IPv4Address]:
     return addresses
 
 
+#: Names that hosts files and resolvers send to loopback, besides `localhost`.
+_LOOPBACK_NAMES = frozenset({"localhost", "localhost6", "ip6-localhost"})
+
+
+def _is_loopback_name(hostname: str) -> bool:
+    """`localhost`, a name under it (RFC 6761), `localhost6` or
+    `ip6-localhost`: names no public auth URL may have (Consiliency/pmcp#350).
+
+    Only a reason to refuse. `_is_loopback_host`, which allows an operator's
+    plain ``http://`` URL, does not accept these names."""
+    name = hostname.lower()
+    return name in _LOOPBACK_NAMES or name.endswith(".localhost")
+
+
 def _is_public_auth_host(hostname: str) -> bool:
     """Report whether an auth URL's host is a public IP literal or a DNS name.
 
@@ -981,7 +1000,7 @@ def _is_public_auth_host(hostname: str) -> bool:
     Legacy numeric forms are *not* names: anything readable as a number is
     canonicalised and classified as the literal it is.
     """
-    if hostname.lower() == "localhost":
+    if _is_loopback_name(hostname):
         return False
     # Only the parse is guarded: a ValueError escaping the classifier would
     # otherwise be misread as "not a literal" and fail open.
@@ -1011,7 +1030,7 @@ def _is_verified_public_auth_host(hostname: str) -> bool:
     defence without connection-time IP pinning -- so it does not know where one
     points and must not imply that it does.
     """
-    if hostname.lower() == "localhost":
+    if _is_loopback_name(hostname):
         return False
     address: IPv4Address | IPv6Address | None
     try:
@@ -1069,7 +1088,7 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     anywhere -- a C0 or C1 control, DEL, a format character (bidi, zero-width,
     tag), a line or paragraph separator, a space other than the ASCII one
     (`PUBLIC_URL_CONTROL_CHARACTER`); a backslash anywhere
-    (`PUBLIC_URL_BACKSLASH`); an unparseable port or host
+    (`PUBLIC_URL_BACKSLASH`); an unparseable port or host, or port 0
     (`PUBLIC_URL_INVALID`); no http(s) scheme or no host
     (`PUBLIC_URL_NOT_ABSOLUTE`); a host that is not
     a DNS name of dot-separated labels of 1 to 63 ASCII letters, digits and
@@ -1078,8 +1097,8 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     a dotted-quad IPv4 address with no leading zeros;
     or a bracketed IPv6 address with no zone id
     (`PUBLIC_URL_HOST_NOT_CANONICAL`); plain ``http://`` the caller does
-    not allow (`PUBLIC_URL_PLAIN_HTTP_REFUSED`); and ``localhost`` or a
-    non-public IP address, an IPv6 address also on every IPv4 address it
+    not allow (`PUBLIC_URL_PLAIN_HTTP_REFUSED`); and ``localhost``, a
+    name under it, ``localhost6``, ``ip6-localhost`` or a non-public IP address, an IPv6 address also on every IPv4 address it
     embeds (`PUBLIC_URL_NOT_PUBLIC`). A DNS name is not resolved. With
     ``allow_loopback_http`` (only the operator's URL-mode elicitation path),
     ``http://`` to ``localhost`` (any case), ``127.0.0.0/8``, ``::1`` or
@@ -1100,11 +1119,15 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         # `from None`: urllib's text quotes the rejected port, and a chained
         # cause reaches any traceback (Consiliency/pmcp#297).
         raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_INVALID)) from None
+    if port == 0:
+        # Nothing listens on port 0, and `redact_auth_url` would drop it: the
+        # URL stored would not be the one given (Consiliency/pmcp#350).
+        raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_INVALID))
 
     if not _is_absolute_http(parsed) or not hostname:
         raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_NOT_ABSOLUTE))
@@ -1561,13 +1584,21 @@ class _UrlTailRecord:
     ``base_edits`` holds each base pass's edits (URL, Authorization, Bearer,
     keyword, JWT), in that pass's input offsets, so spans found in the raw
     input can be carried to the base pass's output (Consiliency/pmcp#478).
-    Recording them does not change the output either."""
+    Recording them does not change the output either.
+
+    With ``json_text`` the text is one serialized JSON document, and
+    ``respelled`` holds what the pass only spelled differently after a JSON
+    escape (`_respelled_url_parts`), in the URL pass's output offsets. The
+    policy carries those spans through every later pass and puts the original
+    spelling back (Consiliency/pmcp#410)."""
 
     snapshot: str | None = None
     spans: list[_UrlTailSpan] = field(default_factory=list)
     claimed: bool = False
     poisoned: bool = False
     base_edits: list[list[Edit]] | None = None
+    json_text: bool = False
+    respelled: list[_UrlTailSpan] = field(default_factory=list)
 
 
 # Set only by the two public entry points, each with a fresh record, and reset
@@ -1594,9 +1625,9 @@ _RESTORABLE_URL_TAIL = ").,;\\"
 
 
 @contextmanager
-def _url_tail_restore() -> Iterator[_UrlTailRecord]:
+def _url_tail_restore(*, json_text: bool = False) -> Iterator[_UrlTailRecord]:
     """Record URL tails for the duration of one public redaction call."""
-    record = _UrlTailRecord()
+    record = _UrlTailRecord(json_text=json_text)
     token = _URL_TAIL_RECORD.set(record)
     try:
         yield record
@@ -1645,6 +1676,262 @@ def _restore_url_tails(
     return "".join(parts)
 
 
+# One JSON escape in serialized text, at any depth of nesting: each document
+# inside another doubles the backslashes before the letter. A surrogate pair is
+# one escape; half of one is none, so it is never put back.
+# A run of backslashes is tried from its start only, or a long one takes
+# quadratic time.
+_JSON_ESCAPE = (
+    r"(?<!\\)(?P<slashes>\\+)(?:(?P<letter>[bfnrt])"
+    r"|u(?P<pair>[dD][89abAB][0-9a-fA-F]{2}(?P=slashes)u[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|u(?P<code>(?![dD][89a-fA-F])[0-9a-fA-F]{4}))"
+)
+_JSON_ESCAPE_RE = re.compile(_JSON_ESCAPE)
+_QUERY_TOKEN_RE = re.compile(
+    rf"(?P<escape>{_JSON_ESCAPE})|\\+|(?:%[0-9a-fA-F]{{2}})+"
+    r"|[A-Za-z0-9_.~/-]+|.",
+    re.DOTALL,
+)
+
+
+def _escaped_char(escape: re.Match[str]) -> str:
+    """The character a `_JSON_ESCAPE` match spells."""
+    if escape["letter"]:
+        return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}[escape["letter"]]
+    if escape["code"]:
+        return chr(int(escape["code"], 16))
+    high, low = int(escape["pair"][:4], 16), int(escape["pair"][-4:], 16)
+    return chr(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+
+
+def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
+    """What `redact_auth_url` only spelled differently in ``url``, a URL match
+    in serialized JSON, and ``printed`` as ``printed`` (offsets into it).
+
+    The match runs over JSON escapes: over the line break after a URL into the
+    next line (`?v=1\\nTitle:` is printed `?v=1%5CnTitle%3A`), and over the
+    `\\u00e9` of a query (`%5Cu00e9`). Listed are
+
+    * every escape in the query, and the `=` after an escaped `&`;
+    * from the first escaped character that no URL holds (white space, `<`,
+      `>`, `'`) on, and in the `).,;` run before it, everything else the pass
+      printed differently, added or dropped: that text is not the URL's.
+
+    Listed is not put back: that takes `_spelled_out`, which a `+` printed as a
+    space, a lower-cased host or a dropped `#` never is. Not listed: a value
+    the pass replaced, and a backslash that is still the URL's: the one that
+    escapes the quote right after a URL stays as the pass printed it
+    (Consiliency/pmcp#483).
+
+    The walk below spells the whole of ``printed`` again, piece by piece; if
+    the result is not ``printed``, nothing is listed."""
+    if _JSON_ESCAPE_RE.search(url) is None:
+        return []
+    work(len(url) + len(printed))
+    head = url.partition("#")[0]
+    end_of_url = len(url) + 1
+    for escape in _JSON_ESCAPE_RE.finditer(head):
+        char = _escaped_char(escape)
+        if char.isspace() or char in "<>'":
+            end_of_url = escape.start()
+            break
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return []  # printed as it was
+    prefix, mark, query = head.partition("?")
+    host_at = len(parsed.scheme) + len("://")
+    path_at = host_at + len(parsed.netloc)
+    netloc, path = prefix[host_at:path_at], prefix[path_at:]
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if port:
+        host = f"{host}:{port}"
+
+    spans: list[_UrlTailSpan] = []
+    pieces: list[str] = []
+    at = 0
+
+    def put(shown: str, raw: str, back: bool) -> None:
+        nonlocal at
+        if back and shown != raw:
+            spans.append(_UrlTailSpan(at, at + len(shown), shown, raw))
+        pieces.append(shown)
+        at += len(shown)
+
+    put(prefix[:host_at], prefix[:host_at], False)
+    put(host, netloc, end_of_url < path_at)
+    put(path, path, False)
+
+    offset = len(prefix) + len(mark)
+    while end_of_url > offset and url[end_of_url - 1 : end_of_url] in tuple(").,;"):
+        end_of_url -= 1
+    after_ampersand = False
+
+    def put_query_text(text: str, offset: int) -> None:
+        nonlocal after_ampersand
+        for token in _QUERY_TOKEN_RE.finditer(text):
+            raw = token.group()
+            shown = quote(unquote(raw.replace("+", " ")))
+            back = offset + token.start() >= end_of_url
+            if token["escape"]:
+                back = True
+                after_ampersand = after_ampersand or _escaped_char(token) == "&"
+            elif raw == "=" and after_ampersand:
+                back, after_ampersand = True, False
+            put(shown, raw, back)
+
+    any_shown = False
+    for number, pair in enumerate(query.split("&") if query else []):
+        if number:
+            put("&" if pair and any_shown else "", "&", offset >= end_of_url)
+            offset += 1
+        if not pair:
+            continue  # the pass drops an empty pair
+        if not any_shown:
+            pieces.append("?")
+            at += 1
+            any_shown = True
+        key, equals, value = pair.partition("=")
+        put_query_text(key, offset)
+        value_at = offset + len(key) + len(equals)
+        if unquote(key.replace("+", " ")).lower() in AUTH_SECRET_QUERY_KEYS:
+            put("=" + quote("[REDACTED]"), "", False)
+        else:
+            put("=", equals, value_at >= end_of_url)
+            put_query_text(value, value_at)
+        offset += len(pair)
+    put("", url[len(head) :], len(head) >= end_of_url)
+    return spans if "".join(pieces) == printed else []
+
+
+def _spelled_out(span: _UrlTailSpan) -> bool:
+    """Does what the URL pass printed spell the whole original? Then putting
+    it back only decodes the pass's own percent escapes, and shows no character
+    that the pass had not printed. The policy puts nothing else back, whatever
+    its rules make of it."""
+    return unquote_to_bytes(span.canonical) == span.raw.encode()
+
+
+class _JsonView(NamedTuple):
+    """A serialized document (``leaf`` False), or one string of it, decoded.
+    ``at`` holds the offset in the whole document of each character, and of the
+    end."""
+
+    text: str
+    at: Sequence[int]
+    leaf: bool
+
+
+_JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_JSON_CHARS_RE = re.compile(
+    r"[^\\]+|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|\\u[0-9a-fA-F]{4}|\\.",
+    re.DOTALL,
+)
+
+
+def _json_views(text: str, wanted: list[int]) -> tuple[list[_JsonView], list[int]]:
+    """``text``, a JSON document, and each string in it that holds one of the
+    offsets ``wanted`` (ascending), decoded exactly once; and the same for a
+    string that is itself a document. A string that is not one is a leaf.
+
+    Then the offsets in ``text`` where a line starts, ascending: at each
+    string, and in a leaf at each line break. A line runs to the next start."""
+    views = [_JsonView(text, range(len(text) + 1), False)]
+    starts = {0}
+    for view in views:  # grows
+        if view.leaf:
+            for line_break in re.finditer(r"\r?\n", view.text):
+                starts.add(view.at[line_break.start()])
+            continue
+        work(len(view.text))
+        for literal in _JSON_STRING_RE.finditer(view.text):
+            start, end = view.at[literal.start()], view.at[literal.end()]
+            starts.add(start)
+            i = bisect.bisect_left(wanted, start)
+            if i == len(wanted) or wanted[i] >= end:
+                continue
+            parts: list[str] = []
+            at: list[int] = []
+            for token in _JSON_CHARS_RE.finditer(
+                view.text, literal.start() + 1, literal.end() - 1
+            ):
+                part = token.group()
+                if part[0] == "\\":
+                    # half of a surrogate pair cannot be encoded
+                    part = encodable(load_json(f'"{part}"', source="JSON escape"))
+                    at.append(view.at[token.start()])
+                else:
+                    at.extend(view.at[token.start() : token.end()])
+                parts.append(part)
+            at.append(view.at[literal.end() - 1])
+            string = "".join(parts)
+            views.append(_JsonView(string, at, not _is_json_document(string)))
+    return views, sorted(starts)
+
+
+def _is_json_document(text: str) -> bool:
+    """Is ``text`` a JSON document that can hold a string?"""
+    if text.lstrip()[:1] not in tuple('{["'):
+        return False
+    try:
+        load_json(text, source="redaction candidate")
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _carry_respelled(
+    spans: list[_UrlTailSpan], edits: list[Edit]
+) -> list[_UrlTailSpan]:
+    """``spans`` (ascending) in the output of the pass that made ``edits``. A
+    span the pass changed any part of is dropped."""
+    if not spans or not edits:
+        return spans
+    work(len(spans) + len(edits))
+    carried: list[_UrlTailSpan] = []
+    shift = i = 0
+    for span in spans:
+        while i < len(edits) and edits[i].end - edits[i].kept_suffix <= span.start:
+            shift += edits[i].new_len - (edits[i].end - edits[i].start)
+            i += 1
+        if i == len(edits) or edits[i].start + edits[i].kept_prefix >= span.end:
+            carried.append(
+                span._replace(start=span.start + shift, end=span.end + shift)
+            )
+    return carried
+
+
+def _respell(text: str, spans: list[_UrlTailSpan]) -> tuple[str, list[int]]:
+    """``text``, the output of every redaction pass, with the original spelling
+    of each of ``spans`` (ascending), and where each one then starts. Each one
+    replaces exactly the characters a pass wrote for it, and only where they
+    are all still there."""
+    parts: list[str] = []
+    places: list[int] = []
+    cursor = shift = 0
+    for start, end, shown, raw in spans:
+        places.append(start + shift)
+        if start >= cursor and text[start:end] == shown:
+            parts.extend((text[cursor:start], raw))
+            cursor = end
+            shift += len(raw) - len(shown)
+    parts.append(text[cursor:])
+    return "".join(parts), places
+
+
+def _registered_then_encodable(text: str) -> str:
+    """``text`` without registered values and with a UTF-8 encoding. The
+    values go first, as they were registered; and again when the text changed,
+    because joining a surrogate pair can spell one."""
+    text = redact_registered(text)
+    readable = encodable(text)
+    return text if readable == text else redact_registered(readable)
+
+
 def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> str:
     """Return a display-safe diagnostic string for auth failures.
 
@@ -1663,7 +1950,7 @@ def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> 
     # Exact-value redaction of resolved secrets and the service-account token
     # first, before every other pass and the cut (Consiliency/pmcp#487 plan
     # 3.7): unconditional, raw and JSON-escaped forms.
-    raw = redact_registered(raw)
+    raw = _registered_then_encodable(raw)
     with _url_tail_restore() as record:
         base = _sanitize_base(raw)
         carried = carried_view_spans(raw, base, _usable_edits(record))
@@ -1725,6 +2012,14 @@ def _sanitize_base(text: str) -> str:
         ):
             start = match.start() + shift
             record.spans.append(_UrlTailSpan(start, start + len(out), out, whole))
+        elif record is not None and record.json_text and out != whole:
+            start = match.start() + shift
+            record.respelled += [
+                span._replace(start=start + span.start, end=start + span.end)
+                for span in _respelled_url_parts(
+                    raw_url, out[: len(out) - len(whole) + len(raw_url)]
+                )
+            ]
         shift += len(out) - len(whole)
         if record is not None and out != whole:
             url_edits.append(make_edit(match.start(), match.end(), whole, out))

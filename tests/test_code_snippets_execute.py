@@ -13,6 +13,7 @@ downstream MCP `tools/call` result inside the real envelope.
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call
@@ -20,7 +21,9 @@ from unittest.mock import Mock, call
 import pytest
 
 from pmcp.config.guidance import GuidanceConfig
+from pmcp.manifest.loader import _SHIPPED_MANIFEST_PATH, load_manifest
 from pmcp.templates.code_snippets_loader import CodeSnippetsLoader
+from pmcp.tools.handlers import get_gateway_tool_definitions
 from pmcp.types import (
     CapabilityCard,
     CatalogSearchOutput,
@@ -39,14 +42,14 @@ _ROW = {
     "id": 1,
     "status": "active",
     "state": "open",
-    "labels": ["bug"],
+    "labels": [{"name": "bug"}],
     "created": "2026-10-01",
 }
 
 
 def _downstream_text(tool_id: str) -> str:
-    if tool_id == "filesystem::list_files":
-        return "main.py\nREADME.md\n"
+    if tool_id == "filesystem::list_directory":
+        return "[FILE] main.py\n[FILE] README.md\n"
     return json.dumps([_ROW])
 
 
@@ -135,19 +138,77 @@ _FREE_NAMES: dict[str, Any] = {
 _INVOKE_ARGUMENTS = {
     "playwright::browser_navigate": {"url": "https://example.com"},
     "playwright::browser_take_screenshot": {"filename": "shot_0.png"},
-    "playwright::browser_click": {"selector": ".button"},
-    "filesystem::list_files": {"path": "./"},
+    "playwright::browser_click": {"target": ".button"},
+    "filesystem::list_directory": {"path": "./"},
     "filesystem::read_file": {"path": "file.txt"},
     "filesystem::write_file": {"path": "a.txt", "content": "x"},
-    "github::listIssues": {"repo": "owner/repo"},
-    "github::createIssue": {"title": "Bug", "body": "Description"},
+    "github::list_issues": {"owner": "acme", "repo": "app"},
+    "github::create_issue": {
+        "owner": "acme",
+        "repo": "app",
+        "title": "Bug",
+        "body": "Description",
+    },
     "postgres::query": {"sql": "SELECT * FROM users"},
-    "sqlite::query": {"query": "SELECT * FROM items"},
-    "puppeteer::navigate": {"url": "https://example.net"},
-    "puppeteer::screenshot": {"filename": "page_0.png"},
+    "sqlite::read_query": {"query": "SELECT * FROM items"},
+    "puppeteer::puppeteer_navigate": {"url": "https://example.net"},
+    "puppeteer::puppeteer_screenshot": {"name": "page_0"},
     "gateway::invoke": {"input": "sample"},
     "context7::query-docs": {"libraryId": "/facebook/react", "query": "hooks"},
 }
+
+
+# The arguments each tool takes, required ones first, as the package the shipped
+# manifest installs declares them (read in December 2026: @playwright/mcp
+# 0.0.88, server-filesystem 2.5.0, server-github 2025.4.8, server-postgres
+# 0.6.2, mcp-server-sqlite 2025.4.25, server-puppeteer 2025.5.12,
+# @upstash/context7-mcp 4.9.19). Only what the snippets pass or must pass.
+_SERVER_TOOLS: dict[str, tuple[set[str], set[str]]] = {
+    "playwright::browser_navigate": ({"url"}, set()),
+    "playwright::browser_take_screenshot": (set(), {"filename"}),
+    "playwright::browser_click": ({"target"}, set()),
+    "filesystem::list_directory": ({"path"}, set()),
+    "filesystem::read_file": ({"path"}, set()),
+    "filesystem::write_file": ({"path", "content"}, set()),
+    "github::list_issues": ({"owner", "repo"}, set()),
+    "github::create_issue": ({"owner", "repo", "title"}, {"body"}),
+    "postgres::query": (set(), {"sql"}),
+    "sqlite::read_query": ({"query"}, set()),
+    "puppeteer::puppeteer_navigate": ({"url"}, set()),
+    "puppeteer::puppeteer_screenshot": ({"name"}, set()),
+    "context7::query-docs": ({"libraryId", "query"}, set()),
+}
+
+
+def test_gateway_snippet_keys_and_calls_name_registered_tools() -> None:
+    """A renamed gateway tool must take its snippet along (Consiliency/pmcp#357)."""
+    registered = {tool.name for tool in get_gateway_tool_definitions()}
+    keys = {k.replace("::", ".", 1) for k in _TOOL_IDS if k.startswith("gateway::")}
+    assert keys and keys <= registered
+    called = {
+        name
+        for snippet in _LOADER._snippets.values()
+        for name in re.findall(r'call_tool\("([^"]+)"', snippet)
+    }
+    assert called and called <= registered
+
+
+def test_server_snippets_name_real_tools_and_arguments() -> None:
+    """Every other key is a tool of a shipped server, called with its own
+    arguments: `gateway.describe` looks a snippet up by the exact tool ID, so
+    a snippet under any other name is never shown (Consiliency/pmcp#357)."""
+    keys = {k for k in _TOOL_IDS if not k.startswith("gateway::")}
+    assert keys == set(_SERVER_TOOLS)
+    assert {k.split("::")[0] for k in keys} <= set(
+        load_manifest(_SHIPPED_MANIFEST_PATH).servers
+    )
+    for tool_id, (required, optional) in _SERVER_TOOLS.items():
+        dispatch = Mock(wraps=_fake_mcp().call_tool)
+        _run(tool_id, dispatch)
+        request = dispatch.call_args.args[1]
+        assert request["tool_id"] == tool_id
+        passed = set(request["arguments"])
+        assert required <= passed <= required | optional, tool_id
 
 
 def _run(tool_id: str, dispatch: Mock) -> dict[str, Any]:
@@ -208,10 +269,25 @@ def test_lost_invoke_reply_propagates_without_retry(
 @pytest.mark.parametrize(
     ("tool_id", "name", "items", "expected"),
     [
-        ("filesystem::list_files", "py_files", ["main.py", "README.md"], ["main.py"]),
-        ("github::listIssues", "open_bugs", [_ROW, dict(_ROW, state="closed")], [_ROW]),
+        (
+            "filesystem::list_directory",
+            "py_files",
+            ["main.py", "README.md"],
+            ["main.py"],
+        ),
+        (
+            "github::list_issues",
+            "open_bugs",
+            [_ROW, dict(_ROW, state="closed")],
+            [_ROW],
+        ),
         ("postgres::query", "active", [_ROW, dict(_ROW, status="inactive")], [_ROW]),
-        ("sqlite::query", "recent", [_ROW, dict(_ROW, created="2025-01-01")], [_ROW]),
+        (
+            "sqlite::read_query",
+            "recent",
+            [_ROW, dict(_ROW, created="2025-01-01")],
+            [_ROW],
+        ),
     ],
 )
 def test_local_filters_accept_separately_verified_inputs(

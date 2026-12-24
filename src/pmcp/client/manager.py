@@ -70,6 +70,7 @@ from pmcp.credential_state import (
     OUTPUT_INVALID,
     REASONS,
     CredentialUnavailableError,
+    with_next_step,
 )
 from pmcp.env_store import (
     bind_project_root,
@@ -2109,7 +2110,7 @@ class ClientManager:
 
         Called where the manager is handed a replacement -- connect, connect
         all, restart, refresh, lazy registration, adoption, and
-        ``prepare_configs`` for ``gateway.refresh`` -- never by a resolution
+        ``prepare_validated`` for ``gateway.refresh`` -- never by a resolution
         or a reconnect (#499 r1 G1). A config whose fingerprint differs from
         the published one bumps the generation, so every resolution in
         flight for the old one is discarded.
@@ -2199,7 +2200,7 @@ class ClientManager:
         if reason not in REASONS:
             reason = OUTPUT_INVALID
         state = f"credential_unavailable ({reason})"
-        message = f"Failed to connect to {name}: {state}"
+        message = with_next_step(f"Failed to connect to {name}: {state}", reason)
         status = self._servers.get(name)
         if status is None or status.status != ServerStatusEnum.ONLINE:
             if status is None:
@@ -2334,16 +2335,15 @@ class ClientManager:
         return secrets, errors, failed
 
     async def prepare_validated(
-        self, configs: list[ResolvedServerConfig], *, publish: bool = True
+        self, configs: list[ResolvedServerConfig]
     ) -> ValidatedSpawns:
         """THE pre-teardown discipline of every lifecycle path that replaces a
         running server: ``gateway.refresh``, ``ClientManager.refresh`` and
         ``restart_server`` (plan 3.5; #499 r2 A5, r3 R3-N1).
 
-        Publishes ``configs`` (unless ``publish`` is false), resolves them
-        outside the lifecycle lock, then -- under the lock, BEFORE the caller
-        tears anything down -- checks each resolution against the config
-        published now. A config replaced while it resolved is re-resolved
+        Publishes ``configs``, resolves them outside the lifecycle lock, then
+        -- under the lock, BEFORE the caller tears anything down -- checks each
+        resolution against the config published now. A config replaced while it resolved is re-resolved
         once, outside the lock, against the CURRENT published config, and
         checked again. A second change (``config_changed``) or a failed
         lookup puts the name in ``held``: the caller keeps its running
@@ -2353,9 +2353,8 @@ class ClientManager:
         kept, refused = _without_reserved_names(configs)
         reserved = {config.name for config in configs} - {c.name for c in kept}
         kept = self._without_modern_entry(kept)
-        if publish:
-            for config in kept:
-                self.publish_config(config)
+        for config in kept:
+            self.publish_config(config)
         current = list(kept)
         secrets, errors, failed = await self._prepare_configs(current)
         errors = refused + errors
@@ -3392,7 +3391,9 @@ class ClientManager:
         """A restart that tore nothing down: the running instance stays up."""
         if reason not in REASONS:
             reason = OUTPUT_INVALID
-        message = f"Restart of {name} refused: credential_unavailable ({reason})"
+        message = with_next_step(
+            f"Restart of {name} refused: credential_unavailable ({reason})", reason
+        )
         logger.warning(message)
         return (False, 0, [message])
 

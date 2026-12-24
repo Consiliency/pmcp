@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import string
 from collections.abc import Iterator
 from urllib.parse import parse_qsl, quote, unquote
@@ -53,10 +54,18 @@ def _assert_unchanged(text: str, depth: int) -> None:
 def _assert_url_kept(text: str, depth: int) -> None:
     """A benign URL loses nothing: the output is the frozen redactor's, or the
     input itself where Consiliency/pmcp#401 puts back the `\\"` that the
-    frozen redactor, which predates it, prints as `%5C"`."""
+    frozen redactor, which predates it, prints as `%5C"`. In a structured
+    result an escaped character outside the BMP is itself again (#410)."""
     x = dumps(text, depth)
     for name, run in BENIGN_SURFACES.items():
         out, oracle = run(x), BENIGN_ORACLES[name](x)
+        if name == "POd" and isinstance(oracle, dict):
+            printed = re.sub(
+                r"((?:%5C)+)ud83c\1udf89",
+                lambda match: match.group().replace("%5C", "\\"),
+                json.dumps(oracle),
+            )
+            oracle = json.loads(printed)
         assert "REDACTED" not in str(oracle), name
         assert out in (oracle, {"t": x} if name == "POd" else x), name
 
@@ -356,6 +365,11 @@ QUERY_BENIGN = [
 
 
 @pytest.mark.parametrize("depth", DEPTHS)
+def test_an_emoji_in_a_query_is_unchanged(depth: int) -> None:
+    _assert_url_kept("https://h.test/s?q=happy%20birthday%20\U0001f389", depth)
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
 @pytest.mark.parametrize("text", QUERY_BENIGN)
 def test_query_look_alikes_are_unchanged(text: str, depth: int) -> None:
     _assert_url_kept(text, depth)
@@ -399,11 +413,27 @@ TEXT_AFTER_A_NAMED_VALUE = [
 def test_a_named_value_takes_no_text_after_its_url(
     text: str, values: list[str], depth: int
 ) -> None:
-    """Exactly the value goes: the output is the frozen redactor's with the
-    value replaced, so all it kept of the following text is still there."""
+    """Exactly the value goes. In a structured result the output is the input
+    with the value replaced (Consiliency/pmcp#410); elsewhere it is the frozen
+    redactor's, so all that kept of the following text is still there."""
     x = dumps(text, depth)
     for name, run in BENIGN_SURFACES.items():
-        out, expected = run(x), BENIGN_ORACLES[name](x)
+        out = run(x)
+        # A URL right before a quote keeps the frozen redactor's `%5C"`, and
+        # the result its string form (Consiliency/pmcp#483).
+        if name == "POd" and f'{values[-1]}"' not in text:
+            wanted = x
+            for value in values:
+                shown = "=[REDACTED]" if value.startswith("=") else "[REDACTED]"
+                wanted = wanted.replace(value, shown)
+            # the URL's own brackets, before any line break, stay quoted
+            wanted = wanted.replace("tokens[]", "tokens%5B%5D")
+            # the shape rule, on main too, reads `3DfakeSig1Zq` as one token
+            assert isinstance(out, dict)
+            assert out["t"].replace("%[REDACTED]", "=[REDACTED]") == wanted
+            assert all(value not in str(out) for value in values), name
+            continue
+        expected = BENIGN_ORACLES[name](x)
         rendered = expected if isinstance(expected, str) else json.dumps(expected)
         for value in values:
             assert value in rendered, name
@@ -717,13 +747,16 @@ def test_text_that_cannot_be_encoded_does_not_raise(
 @pytest.mark.parametrize("depth", DEPTHS)
 @pytest.mark.parametrize("lone", ["\ud800", "\udc00", "\udf89\ud83c"])
 def test_a_raw_lone_surrogate_does_not_raise(lone: str, depth: int) -> None:
-    """Not in JSON: the character itself. Not in an `https://` URL at depth 0,
-    which the base pass refuses to encode, nor for a string result, whose size
-    is counted in UTF-8: both raise without these rules too."""
+    """Not in JSON: the character itself. In a text it comes back as U+FFFD
+    (`pmcp.parsing.encodable`); in a structured result it is unchanged."""
     for query in (f"q=a+{lone}", f"{lone}+a=1", f"q={lone}+a&page=2"):
         x = dumps(f"GET /s?{query}", depth)
         for name in ("E", "P", "POd") if depth == 0 else BENIGN_SURFACES:
-            assert BENIGN_SURFACES[name](x) == BENIGN_ORACLES[name](x), name
+            expected = BENIGN_ORACLES[name](x)
+            if name in ("E", "P") and depth == 0:
+                # text that cannot be encoded comes back as U+FFFD
+                expected = x.replace(lone, "\ufffd" * len(lone))
+            assert BENIGN_SURFACES[name](x) == expected, name
 
 
 def test_a_url_the_base_pass_refuses_does_not_raise() -> None:
@@ -736,7 +769,7 @@ def test_a_url_the_base_pass_refuses_does_not_raise() -> None:
 def test_a_structured_result_with_an_emoji_in_a_search() -> None:
     payload = {"url": "https://h.test/s?q=happy+birthday+\U0001f389"}
     out = PolicyManager().process_output(payload, redact=True)["result"]
-    assert out == {"url": "https://h.test/s?q=happy%20birthday%20%5Cud83c%5Cudf89"}
+    assert out == {"url": "https://h.test/s?q=happy%20birthday%20\U0001f389"}
 
 
 def test_mutant_no_search_word_guard(monkeypatch: pytest.MonkeyPatch) -> None:

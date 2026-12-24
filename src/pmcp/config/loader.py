@@ -620,6 +620,34 @@ def _parse_operator_config_or_warn(
     return config
 
 
+def may_hide_op_path(path: Path, config: McpConfigFile | None) -> bool:
+    """Could the operator config at ``path``, parsed as ``config``, set an
+    ``op_path`` pmcp cannot see? (Consiliency/pmcp#501)
+
+    THE rule, for :func:`load_configs` (which refuses references then) and for
+    ``pmcp doctor`` (which says so). No for a config that parsed, for no file
+    at all (a missing file or a dangling link: only the kernel's own "no such
+    file"), for an empty file, and for JSON with no ``op_path`` key that is
+    unusable for another reason. Yes for anything that cannot be read or is
+    not JSON.
+    """
+    if config is not None:
+        return False
+    try:
+        content = path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        return True
+    if not content.strip():
+        return False
+    try:
+        data = load_json(content, source="config file")
+    except Exception:  # noqa: BLE001 - not JSON: what it sets is unknown
+        return True
+    return isinstance(data, dict) and ("op_path" in data or "opPath" in data)
+
+
 def _parse_project_config_or_warn(path: Path) -> McpConfigFile | None:
     """``_parse_config_or_warn`` for the project file: gated, and read once.
 
@@ -1447,6 +1475,9 @@ def load_configs(
         else default_user_config_paths()
     )
     operator_op_path: str | None = None
+    # Until a file has set ``op_path``, one that is there and cannot be used
+    # may be the one that sets it (Consiliency/pmcp#501).
+    op_path_known = True
     # Every operator-source ``modern`` claim, counted from the raw documents
     # before entry coercion, project shadowing, reserved-name pruning or
     # self-reference filtering can drop an entry: those remove an opt-in, and
@@ -1454,6 +1485,8 @@ def load_configs(
     modern_claims: set[tuple[str, str | None]] = set()
     for user_path in user_paths:
         user_config = _parse_operator_config_or_warn(user_path, modern_claims)
+        if operator_op_path is None and may_hide_op_path(user_path, user_config):
+            op_path_known = False
         if user_config and user_config.op_path and operator_op_path is None:
             operator_op_path = user_config.op_path
 
@@ -1487,6 +1520,10 @@ def load_configs(
         custom_config = _parse_operator_config_or_warn(
             resolved_custom_path, modern_claims
         )
+        if operator_op_path is None and may_hide_op_path(
+            resolved_custom_path, custom_config
+        ):
+            op_path_known = False
         if custom_config and custom_config.op_path and operator_op_path is None:
             operator_op_path = custom_config.op_path
 
@@ -1539,7 +1576,7 @@ def load_configs(
     # never a project ``.mcp.json`` (Consiliency/pmcp#487 plan 3.4).
     from pmcp.secret_refs import set_operator_op_path
 
-    set_operator_op_path(operator_op_path)
+    set_operator_op_path(operator_op_path, known=op_path_known)
 
     logger.info(
         f"Loaded {len(configs)} server configs from {len(seen_servers)} unique servers"

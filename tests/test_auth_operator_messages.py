@@ -858,10 +858,10 @@ def test_the_site_check_sees_every_site() -> None:
                 counts["raise"] += 1
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_reject":
                 counts["_reject"] += 1
-    assert counts == {"raise": 54, "_reject": 7}, (
+    assert counts == {"raise": 55, "_reject": 7}, (
         counts
     )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +7 v14 C5,
-    # +4 v14 C4 (authorization discovery, +1 in round 1)
+    # +4 v14 C4 (authorization discovery, +1 in round 1), +1 #350 (port 0)
 
 
 _STATIC_SHAPES = {
