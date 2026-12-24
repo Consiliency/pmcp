@@ -7,6 +7,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -230,6 +231,51 @@ def _listed_resource(resource: ResourceInfo, listed_uri: str) -> Resource:
         except pydantic.ValidationError:
             continue
     return Resource(**fields)
+
+
+def _spell_non_finite(value: Any) -> Any:
+    """A copy of ``value`` with every non-finite number spelled as a string.
+    One frame per level, no more than ``json`` itself uses to write it."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        members = {}
+        for key, item in value.items():
+            members[_spell_non_finite(key)] = _spell_non_finite(item)
+        return members
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            items.append(_spell_non_finite(item))
+        return items
+    return value
+
+
+def _with_json_numbers(value: Any) -> Any:
+    """``value``, holding only numbers JSON can write (Consiliency/pmcp#335).
+
+    JSON has no NaN and no infinity, but Python's parser reads them (and
+    ``1e400``, as an infinity) off a downstream's wire, and its encoder writes
+    them back as bare words a strict client cannot parse. Each becomes the
+    string ``"NaN"``, ``"Infinity"`` or ``"-Infinity"``, the spelling ProtoJSON
+    uses. A ``null`` would lose which of the three it was and read as a value
+    the downstream left empty; refusing would lose the whole result.
+
+    Anything ``json`` can already write is returned as the same object, so a
+    valid result is never copied or changed. A value it cannot write for
+    another reason is returned too, for the caller's own dump to refuse.
+    """
+    try:
+        json.dumps(value, allow_nan=False)
+    except ValueError:
+        pass
+    except (TypeError, RecursionError):
+        return value
+    else:
+        return value
+    return _spell_non_finite(value)
 
 
 class _RequestRefused(ValueError):
@@ -1005,6 +1051,10 @@ class GatewayServer:
                 # or serialized -- whatever path built it.
                 before_redaction = result
                 result = redact_registered_in(result)
+                # The one exit every gateway tool's result takes, so strict
+                # JSON is settled here: before the size check, which a longer
+                # spelling can fail, and before the audit's result digest.
+                result = _with_json_numbers(result)
                 # Recursive replacement can grow even an exact fit (#356).
                 # Only these two handlers return a policy-budgeted payload.
                 if (
@@ -1042,7 +1092,12 @@ class GatewayServer:
                     result=result,
                 )
 
-                return [TextContent(type="text", text=json.dumps(result, indent=2))]
+                return [
+                    TextContent(
+                        type="text",
+                        text=json.dumps(result, indent=2, allow_nan=False),
+                    )
+                ]
 
             except ScopedAdvisorAuditError:
                 logger.error("Scoped advisor audit channel failed")
