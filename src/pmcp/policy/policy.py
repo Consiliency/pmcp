@@ -990,9 +990,10 @@ class PolicyManager:
         rules read `ACME%3AQWERTYUI` and may not know it, although they withhold
         `ACME:QWERTYUI`. So they read the text again with all of ``pieces`` put
         back: the serialized document, and each string in it decoded to exactly
-        its own depth (`_json_views`). A line that any of them would change, or
-        of which the URL rule lost a piece, keeps the rule's spelling. So does
-        the whole text if it is not a document even then.
+        its own depth (`_json_views`). Each rule reads it by itself, and all of
+        them in their order read each line. A line that any of them would
+        change, or of which the URL rule lost a piece, keeps the rule's
+        spelling. So does the whole text if it is not a document even then.
 
         ``others`` go back in any case: they only add the backslash that keeps
         a quote escaped (`_swallowed_quote_escape`, `_restore_url_tails`)."""
@@ -1011,10 +1012,12 @@ class PolicyManager:
             return range(first, max(first + 1, bisect.bisect_left(starts, end)))
 
         kept: set[int] = set()
+        touched: set[int] = set()
         for piece in pieces:
+            on = lines(place_of[piece], place_of[piece] + len(piece.raw))
+            touched.update(on)
             if not _spelled_out(piece):
-                place = place_of[piece]
-                kept.update(lines(place, place + len(piece.raw)))
+                kept.update(on)
         for view in views:
             probes = []
             for number in lines(view.at[0], view.at[-1]):
@@ -1027,6 +1030,15 @@ class PolicyManager:
                 for edits in passes:
                     left = _carry_respelled(left, edits)
                 kept.update({int(p.raw) for p in probes} - {int(p.raw) for p in left})
+            if view.leaf:
+                for probe in probes:
+                    number = int(probe.raw)
+                    if (
+                        number in touched
+                        and number not in kept
+                        and self._withholds(view.text[probe.start : probe.end])
+                    ):
+                        kept.add(number)
         return [
             piece
             for piece in pieces
@@ -1035,6 +1047,17 @@ class PolicyManager:
                 lines(place_of[piece], place_of[piece] + len(piece.raw))
             )
         ]
+
+    def _withholds(self, text: str) -> bool:
+        """Do the rules, in their order, withhold anything of ``text``? The
+        later ones know some values only as the URL rule prints them."""
+        with _url_tail_restore():
+            out = self._redact_secrets_main(text)
+        # The URL rule prints a marker that was there before as `%5BREDACTED%5D`.
+        before, after = (
+            each.count(REDACTED) + each.count("%5BREDACTED%5D") for each in (text, out)
+        )
+        return after > before
 
     def _rule_edits(self, text: str) -> Iterator[list[list[Edit]]]:
         """What each rule would change in ``text``, read on its own: for each

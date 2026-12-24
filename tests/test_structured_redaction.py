@@ -354,14 +354,30 @@ def test_a_rule_reads_the_text_exactly_as_it_was(
 
 
 @pytest.mark.parametrize(
-    "secret",
-    ["code:abc", "jwt:zz", "token\nzz"],
-    ids=["a base rule", "an additive rule", "a default pattern"],
+    ("secret", "shown"),
+    [
+        ("sid\nabc", "\nsid%5Cnabc"),
+        ("https://User:Pw77@b.test/x", "%5Cnhttps%3A//User%3APw77%40b.test/x"),
+        ("token\nzz", "%5Cntoken%5Cnzz"),
+        ("code:abc", "%5Cncode%3Aabc"),
+    ],
+    ids=["base", "additive", "default pattern", "any"],
 )
-def test_each_kind_of_rule_is_asked(secret: str) -> None:
-    """In a key, where one kind alone knows each of these."""
-    output = {f"https://a.test/w?v=1\n{secret}": 1}
-    assert _result(output) == _as_main(output)
+def test_each_kind_of_rule_is_asked(secret: str, shown: str) -> None:
+    """In a key, where one kind of rule alone sees each of the first three."""
+    out = _result({f"https://a.test/w?v=1\n{secret}": 1})
+    assert out == {f"https://a.test/w?v=1{shown}": 1}
+
+
+def test_the_rules_are_also_asked_in_their_order() -> None:
+    """The additive rules know this one only as the URL rule prints it."""
+    secret = "https://b.test/w?v=1https://User:Pw77@c.test/x"
+    assert "Pw77" not in _policy().redact_secrets(secret)
+    output = {
+        "t": f"https://a.test/w?v=1\n\n{secret}",
+        f"https://a.test/?v=1\n{secret}": 1,
+    }
+    assert "User:Pw77@" not in json.dumps(_result(output))
 
 
 def _decodes_to(printed: str, shown: str) -> bool:

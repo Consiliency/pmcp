@@ -366,16 +366,19 @@ already in the output, whatever the rules below make of it. A value that a pass
 replaced is not a piece, and a piece that a later pass changed is dropped (the
 pieces are carried through each pass's recorded edits).
 
-**2. No rule may match on the line.** A rule may not know a respelled secret: an
+**2. No rule may want anything of the line.** A rule may not know a respelled secret: an
 operator pattern for `PIN:QWE123` does not match `PIN%3AQWE123`. So the output is
 read again with every piece put back, those that fail check 1 included, in two
 ways: as the serialized document, and as each string in it that holds a piece,
 decoded once for each document it is nested in. Each of these texts is read on
-its own by the base rules other than the URL rule, by every default and operator
-pattern, and by the additive rules. A line, line break included, that a match
-touches keeps the form the URL pass printed. What was withheld before is
-`[REDACTED]` in this reading too, so a pattern that needs a withheld word does
-not match.
+its own by each base rule other than the URL rule, by every default and operator
+pattern, and by the additive rules. Each line of a string that holds no document
+is also read by all rules in their order, the URL rule first, because the
+additive rules know some values only as that rule prints them. A line, line break
+included, that a pattern's match touches, or of which another rule would withhold
+something, keeps the form the URL pass printed. What was
+withheld before is `[REDACTED]` in these readings too, so a pattern that needs a
+withheld word does not match.
 
 If the output is not a JSON document even with every piece put back, its strings
 cannot be read, and nothing is put back. The result is then a string, as before.
@@ -398,7 +401,7 @@ What is still lost, as before:
   (`C++`, `a+b`), a `#`, so a Markdown heading right after a URL too, an empty
   parameter (`&&`), the case of a percent escape, or the `=` it adds to a
   parameter without a value (`?debug\nTitle: x` is `?debug%5CnTitle%3A= x`);
-- the spelling of a line that a rule matches on;
+- the spelling of a line that check 2 holds back;
 - everything, in a result that comes back as a string because a URL right before
   a quote broke the document (Consiliency/pmcp#483);
 - the rest of the line's first word when a secret value, userinfo or a `#`
