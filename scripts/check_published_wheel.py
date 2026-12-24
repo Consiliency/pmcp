@@ -26,8 +26,8 @@ ARCHIVE_HOST = "files.pythonhosted.org"
 REPORT_SCHEMA = 2
 
 # Removed from every child: names that redirect Python, pytest, npm or pnpm
-# (the same eight as release_artifacts.py), and operator configuration that the
-# installed CLI reads.
+# (the same eight as release_artifacts.py), and operator configuration of pmcp
+# and of the servers it starts.
 STRIPPED_NAMES = frozenset(
     {
         "PYTHONPATH",

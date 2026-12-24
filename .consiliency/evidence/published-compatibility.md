@@ -29,8 +29,8 @@ failed the HTTP rejected-value no-echo oracle. Its exact wheel SHA-256 is
 c95c898e3b26bec0e4edd618b8c23389bab8ba8e85d1ccf4582649aafec471cc;
 the failed report preserves all 44 installed dependencies. Keep this red product
 observation until a separately authorized fixed release passes. No production
-release is authorized by this lane. Hosted scheduling and failure-artifact wiring
-remain to be demonstrated after landing; observations have not started.
+release is authorized by this lane. Scheduled runs started on 2026-11-02; that
+first run failed and still uploaded its report (Actions run 41414149094).
 
 ## Download origins
 
