@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import string
 from urllib.parse import parse_qsl, quote, unquote
 
@@ -52,10 +53,19 @@ def _assert_unchanged(text: str, depth: int) -> None:
 def _assert_url_kept(text: str, depth: int) -> None:
     """A benign URL loses nothing: the output is the frozen redactor's, or the
     input itself where Consiliency/pmcp#401 puts back the `\\"` that the
-    frozen redactor, which predates it, prints as `%5C"`."""
+    frozen redactor, which predates it, prints as `%5C"`. In a structured
+    result an escaped character outside the BMP is itself again (#410)."""
     x = dumps(text, depth)
     for name, run in BENIGN_SURFACES.items():
         out, oracle = run(x), BENIGN_ORACLES[name](x)
+        if name == "POd":
+            printed = oracle if isinstance(oracle, str) else json.dumps(oracle)
+            printed = re.sub(
+                r"((?:%5C)+)ud83c\1udf89",
+                lambda match: match.group().replace("%5C", "\\"),
+                printed,
+            )
+            oracle = printed if isinstance(oracle, str) else json.loads(printed)
         assert "REDACTED" not in str(oracle), name
         assert out in (oracle, {"t": x} if name == "POd" else x), name
 
@@ -206,6 +216,11 @@ QUERY_BENIGN = [
 
 
 @pytest.mark.parametrize("depth", DEPTHS)
+def test_an_emoji_in_a_query_is_unchanged(depth: int) -> None:
+    _assert_url_kept("https://h.test/s?q=happy%20birthday%20\U0001f389", depth)
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
 @pytest.mark.parametrize("text", QUERY_BENIGN)
 def test_query_look_alikes_are_unchanged(text: str, depth: int) -> None:
     _assert_url_kept(text, depth)
@@ -249,11 +264,27 @@ TEXT_AFTER_A_NAMED_VALUE = [
 def test_a_named_value_takes_no_text_after_its_url(
     text: str, values: list[str], depth: int
 ) -> None:
-    """Exactly the value goes: the output is the frozen redactor's with the
-    value replaced, so all it kept of the following text is still there."""
+    """Exactly the value goes. In a structured result the output is the input
+    with the value replaced (Consiliency/pmcp#410); elsewhere it is the frozen
+    redactor's, so all that kept of the following text is still there."""
     x = dumps(text, depth)
     for name, run in BENIGN_SURFACES.items():
-        out, expected = run(x), BENIGN_ORACLES[name](x)
+        out = run(x)
+        # A URL right before a quote keeps the frozen redactor's `%5C"`, and
+        # the result its string form (Consiliency/pmcp#483).
+        if name == "POd" and f'{values[-1]}"' not in text:
+            wanted = x
+            for value in values:
+                shown = "=[REDACTED]" if value.startswith("=") else "[REDACTED]"
+                wanted = wanted.replace(value, shown)
+            # the URL's own brackets, before any line break, stay quoted
+            wanted = wanted.replace("tokens[]", "tokens%5B%5D")
+            # the shape rule, on main too, reads `3DfakeSig1Zq` as one token
+            assert isinstance(out, dict)
+            assert out["t"].replace("%[REDACTED]", "=[REDACTED]") == wanted
+            assert all(value not in str(out) for value in values), name
+            continue
+        expected = BENIGN_ORACLES[name](x)
         rendered = expected if isinstance(expected, str) else json.dumps(expected)
         for value in values:
             assert value in rendered, name
