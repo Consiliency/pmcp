@@ -1060,7 +1060,7 @@ class PolicyManager:
         rules: list[Callable[[str], list[Span]]] = [lambda v: matches(v, regexes)]
         if not configured_only:
             rules.append(fixed_shape_spans)
-        escaped = escaped_spans(raw, rules) if regexes else []
+        escaped = escaped_spans(raw, rules) if regexes or not configured_only else []
         # A quote stands where a string begins and ends, and `^PIN` does not
         # match behind it. So such a pattern also reads each string alone.
         edged = [

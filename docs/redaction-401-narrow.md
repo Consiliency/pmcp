@@ -484,14 +484,15 @@ decoded as well, and a pattern can match there.
 
 **Cost.** One pattern used to read a text twice. It now also reads each view: one
 for each layer of escapes the text has, at most four. A pattern with an anchor or
-a lookaround reads the strings once more for each level of nesting. Text without
+a lookaround reads the strings once more for each level of nesting, and the
+number of levels grows only with the logarithm of the size. Text without
 a backslash costs what it did, except for such a pattern on a JSON document. CPU
 grows linearly for the default patterns: from 32 KiB to 128 KiB each shape tried
 took 3.8 to 4.2 times as long. Against the version before, `redact_secrets` took
 8 to 14% longer on ordinary JSON text at 128 KiB, and up to about 45% on text
 made of nothing but matches or backslashes. An anchored pattern on text escaped
 three times added about 30%. Peak memory was 11 bytes per character on ordinary
-JSON text, and 46 with an anchored pattern. **pmcp does not limit how long an
+JSON text, and up to about 120 with an anchored pattern. **pmcp does not limit how long an
 operator's own pattern backtracks**: one that is slow on a text is slow on each of
 its views.
 

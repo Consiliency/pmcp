@@ -2499,8 +2499,9 @@ def carry_escaped_spans(
     return _clip_to_json_strings(final, carried, keys=keys)
 
 
-#: An escaped control character, at any depth: no part of a value.
-_CONTROL_ESCAPE_RE = re.compile(r"\\+[bfnrt]")
+#: An escaped control character, at any depth: no part of a value. Tried once
+#: for each run of backslashes, not once for each backslash in it.
+_CONTROL_ESCAPE_RE = re.compile(r"(?<!\\)\\+[bfnrt]")
 
 
 def _holds_a_value(stretch: str) -> bool:

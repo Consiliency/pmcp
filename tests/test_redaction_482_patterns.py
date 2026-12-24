@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from pmcp import auth, redaction_additive
 from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS, PolicyManager
+from tests._matcher_growth_probe import grew_nonlinearly
 
 BIG = 10**8
 
@@ -402,3 +404,43 @@ def test_the_views_take_linear_work(unit: str, monkeypatch: pytest.MonkeyPatch) 
     for start in ("", "https://a.test/?v=1"):
         small, large = (cost(start + unit * count) for count in (500, 2_000))
         assert large < 5 * small
+
+
+def _backslashes_beside_a_marker(count: int) -> str:
+    return (
+        r'{"a":"-----BEGIN\u0020PRIVATE KEY-----'
+        + "\\" * count
+        + '[REDACTED]-----END PRIVATE KEY-----"}'
+    )
+
+
+def test_a_run_of_backslashes_beside_a_marker_takes_linear_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The work count cannot see a regex that starts again at each backslash
+    of a run, so this one is judged on CPU time."""
+
+    def costs(count: int, samples: int = 3) -> list[float]:
+        text, taken = _backslashes_beside_a_marker(count), []
+        for _ in range(samples):
+            started = time.thread_time()
+            sanitize_auth_diagnostic(text, max_length=None)
+            taken.append(time.thread_time() - started)
+        return taken
+
+    real = costs(4_000), costs(16_000)
+    assert not grew_nonlinearly(*real), real
+    name = "_CONTROL_ESCAPE_RE"
+    monkeypatch.setattr(redaction_additive, name, re.compile(r"\\+[bfnrt]"))
+    slow = costs(4_000), costs(16_000, samples=1)
+    assert grew_nonlinearly(*slow), slow
+
+
+def test_a_fixed_shape_needs_no_usable_operator_pattern() -> None:
+    """All configured patterns are invalid: the built-in shapes still apply."""
+    policy = _policy()
+    policy._policy.redaction.patterns = ["("]
+    policy._compile_redaction_patterns()
+    assert policy._redaction_regexes == []
+    text = json.dumps({"t": "id\nAKIAIOSFODNN7EXAMPLZ"})
+    assert "AKIAIOSFODNN7EXAMPLZ" not in policy.redact_secrets(text)
