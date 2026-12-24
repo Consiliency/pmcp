@@ -51,6 +51,11 @@ class MockClientManager:
         self.connected_configs.append(config)
         return []
 
+    async def disconnect_server(
+        self, name: str, force: bool = False
+    ) -> tuple[bool, int, str | None]:
+        return (True, 0, None)
+
     def get_all_tools(self) -> list[Any]:
         return []
 

@@ -23,7 +23,6 @@ from collections.abc import (
     Callable,
     Coroutine,
     Iterable,
-    Iterator,
     Mapping,
 )
 from contextvars import ContextVar
@@ -1102,9 +1101,6 @@ class GatewayTools:
         # so concurrent polls cannot double-adopt or re-refresh a finished job.
         self._provision_finalize_locks: dict[str, asyncio.Lock] = {}
         self._provision_finalized: set[str] = set()
-        #: The starts and replacements under way, by server name
-        #: (`_lifecycle_operation`).
-        self._lifecycle_operations: dict[str, set[asyncio.Event]] = {}
         self._feedback_events: list[dict[str, Any]] = []
         self._audit_events: deque[GatewayAuditEvent] = deque(maxlen=64)
         self._provisioned_registry: dict[str, str | None] = (
@@ -1479,37 +1475,17 @@ class GatewayTools:
 
         # Check if server needs lazy-start
         if self._client_manager.is_lazy_server(server_name):
-            if not self._client_manager.is_server_online(server_name):
+            starting = not self._client_manager.is_server_online(server_name)
+            if starting:
                 self._gate_lazy_start(server_name)
             logger.info(f"Triggering lazy-start for server: {server_name}")
-            return await self._start_registered(server_name)
+            connected = await self._client_manager.ensure_connected(server_name)
+            if starting and connected:
+                await self._recheck_lazy_start(server_name)
+            return connected
 
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
-
-    @contextlib.contextmanager
-    def _lifecycle_operation(self, *server_names: str) -> Iterator[None]:
-        """Mark that this call is starting or replacing ``server_names``.
-
-        Until such an operation has the lifecycle lock, nothing the client
-        manager reports shows it (`_stop_without_credential`).
-        """
-        done = asyncio.Event()
-        for name in server_names:
-            self._lifecycle_operations.setdefault(name, set()).add(done)
-        try:
-            yield
-        finally:
-            done.set()
-            for name in server_names:
-                running = self._lifecycle_operations.get(name, set())
-                running.discard(done)
-                if not running:
-                    self._lifecycle_operations.pop(name, None)
-
-    async def _start_registered(self, server_name: str) -> bool:
-        with self._lifecycle_operation(server_name):
-            return await self._client_manager.ensure_connected(server_name)
 
     def _gate_lazy_start(self, server_name: str) -> None:
         """Hold a lazy start to the gate ``gateway.connect_server`` uses.
@@ -1523,15 +1499,7 @@ class GatewayTools:
 
         Synchronous, and run before the start takes the lifecycle lock.
         """
-        gating = _GATING_TOOL_CALL.set(True)
-        try:
-            config, failure, lookup = self._resolve_lifecycle_target(
-                server_name,
-                action="connect",
-                prior_status=self._status_value(server_name),
-            )
-        finally:
-            _GATING_TOOL_CALL.reset(gating)
+        config, failure, lookup = self._resolve_for_tool_call(server_name)
         if failure is not None:
             if lookup is None and failure.auth_state != "policy_denied":
                 # No definition has the name any more, so none says what it
@@ -1543,6 +1511,37 @@ class GatewayTools:
             raise _LazyStartRefused(failure)
         if config is not None:
             self._update_lazy_registration(config)
+
+    async def _recheck_lazy_start(self, server_name: str) -> None:
+        """Stop what a tool call just started if its key was deleted meanwhile.
+
+        Resolving an ``op://`` reference takes seconds, outside the lifecycle
+        lock. A stop asked for in that time finds nothing to stop yet, and the
+        start then goes ahead with what the gate had read.
+        """
+        _config, failure, _lookup = self._resolve_for_tool_call(server_name)
+        if failure is not None and failure.auth_state == "missing_auth":
+            raise _LazyStartRefused(
+                await self._stop_without_credential(server_name, failure, force=False)
+            )
+
+    def _resolve_for_tool_call(
+        self, server_name: str
+    ) -> tuple[
+        ResolvedServerConfig | None,
+        LifecycleServerOutput | None,
+        _LifecycleLookup | None,
+    ]:
+        """`_resolve_lifecycle_target` for a connect that a tool call needs."""
+        gating = _GATING_TOOL_CALL.set(True)
+        try:
+            return self._resolve_lifecycle_target(
+                server_name,
+                action="connect",
+                prior_status=self._status_value(server_name),
+            )
+        finally:
+            _GATING_TOOL_CALL.reset(gating)
 
     def _update_lazy_registration(self, config: ResolvedServerConfig) -> None:
         """Have the lazy start of ``config``'s server use ``config``.
@@ -2742,7 +2741,6 @@ class GatewayTools:
         pending_cancelled = 0
         active_tasks_seen = 0
         active_tasks_cancelled = 0
-        operation = contextlib.ExitStack()
 
         try:
             self.begin_config_generation()
@@ -2796,10 +2794,6 @@ class GatewayTools:
                 is_auth_available=self._credential_present,
                 legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
                 project_root=self._project_root,
-            )
-            # Any of these may be connected below with the credential just read.
-            operation.enter_context(
-                self._lifecycle_operation(*(c.name for c in resolution.eager_configs))
             )
 
             counts = summarize_startup_resolution(resolution)
@@ -3120,8 +3114,6 @@ class GatewayTools:
                 mcp_tasks_seen=active_tasks_seen,
                 mcp_tasks_cancelled=active_tasks_cancelled,
             )
-        finally:
-            operation.close()
 
     async def _deliver_modern_config(
         self, current: ModernPeerConfig | None, generation: int
@@ -3560,8 +3552,7 @@ class GatewayTools:
                 next_step=next_step,
             )
 
-        with self._lifecycle_operation(server_name):
-            errors = await self._client_manager.connect_server(config)
+        errors = await self._client_manager.connect_server(config)
         url_elicitations = parse_url_elicitation_error("; ".join(errors))
         if url_elicitations:
             return self._lifecycle_output(
@@ -3704,11 +3695,12 @@ class GatewayTools:
         before the deletion, and ``ensure_connected`` would respawn it with
         that old value; the next ``gateway.refresh`` registers it again.
 
-        A start or adoption already under way still has the old credential,
-        and the status does not show it yet, or shows OFFLINE while it takes a
-        previous instance down. So those that began before this call are waited
-        for first, and what they brought up is stopped. No lock is held while
-        waiting, and none of them waits for this call (Consiliency/pmcp#515).
+        ``disconnect_server`` is called whatever the status says: a start or
+        an adoption that has not registered its client yet does not show
+        there. It waits for the lifecycle lock behind the work queued before
+        it, cancels a start still queued, and finishes the teardown when it is
+        cancelled itself. With no client it leaves the lazy registration, so
+        a server that was not running stays as it was.
 
         Only ``missing_auth``: a typed ``credential_unavailable`` (an
         unreadable store) leaves the running instance up (plan 3.5), and a
@@ -3716,19 +3708,14 @@ class GatewayTools:
         """
         if failure.auth_state != "missing_auth":
             return failure
-        self._withdraw_queued_start(server_name)
-        for done in tuple(self._lifecycle_operations.get(server_name, ())):
-            await done.wait()
-        status = self._client_manager.get_server_status(server_name)
-        if (
-            status is None
-            or status.status in (ServerStatusEnum.OFFLINE, ServerStatusEnum.LAZY)
-        ) and not self._has_client(server_name):
-            return failure
+        # Read before the wait: the result does not say what there was to stop.
+        # A server that a start queued ahead brings up is stopped as well, but
+        # is not reported as an instance that was running.
+        running = self._is_running(server_name)
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
             server_name, force=force
         )
-        if disconnected:
+        if disconnected and running:
             # This server's registration only: pruning to "every other lazy
             # name" also reached the start of a server that is no longer a
             # lazy name (Consiliency/pmcp#491, PR 515 round 5 I2).
@@ -3737,7 +3724,7 @@ class GatewayTools:
                 f"{failure.message} The running instance was stopped: its "
                 "credential is no longer available."
             )
-        else:
+        elif not disconnected:
             failure.errors = [
                 *(failure.errors or []),
                 error or f"Server '{server_name}' could not be disconnected.",
@@ -3753,30 +3740,13 @@ class GatewayTools:
         failure.new_status = self._status_value(server_name)
         return failure
 
-    def _has_client(self, server_name: str) -> bool:
-        """Is a client registered for the server, whatever its status says?"""
+    def _is_running(self, server_name: str) -> bool:
+        """Is there an instance of the server, connected or being replaced?"""
+        status = self._client_manager.get_server_status(server_name)
+        if status is not None and status.status == ServerStatusEnum.ONLINE:
+            return True
         connected = getattr(self._client_manager, "get_connected_configs", None)
         return callable(connected) and server_name in connected()
-
-    def _withdraw_queued_start(self, server_name: str) -> None:
-        """Cancel a lazy start of the server that has not begun to connect.
-
-        Its caller may be gone (the start outlives it), so no operation here
-        stands for it. The server stays registered: its next start is gated.
-        """
-        status = self._client_manager.get_server_status(server_name)
-        lazy_configs = getattr(self._client_manager, "lazy_configs", None)
-        if (
-            status is None
-            or status.status != ServerStatusEnum.LAZY
-            or self._has_client(server_name)
-            or not callable(lazy_configs)
-        ):
-            return
-        registered = lazy_configs().get(server_name)
-        if registered is not None:
-            self._client_manager.drop_lazy_config(server_name)
-            self._client_manager.register_lazy_configs([registered])
 
     async def _restart_resolved_server(
         self,
@@ -3799,10 +3769,9 @@ class GatewayTools:
         with an unresolved or unverified config would bypass all three.
         """
         active_tasks_before = len(self._client_manager.get_active_tasks(server_name))
-        with self._lifecycle_operation(server_name):
-            ok, cancelled, errors = await self._client_manager.restart_server(
-                config, force=force
-            )
+        ok, cancelled, errors = await self._client_manager.restart_server(
+            config, force=force
+        )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
         return self._lifecycle_output(
             ok=ok,
@@ -5702,7 +5671,7 @@ class GatewayTools:
             # Start what was just checked, not an earlier lookup's credential.
             self._update_lazy_registration(configured)
             try:
-                connected = await self._start_registered(server_name)
+                connected = await self._client_manager.ensure_connected(server_name)
             except ValueError:
                 connected = False
             except Exception as e:
@@ -5861,8 +5830,7 @@ class GatewayTools:
                         next_step=f"gateway.auth_connect(server_name='{server_name}')",
                         feedback_hint=self._feedback_hint(),
                     )
-                with self._lifecycle_operation(server_name):
-                    errors = await self._client_manager.connect_all([resolved_config])
+                errors = await self._client_manager.connect_all([resolved_config])
                 if errors:
                     message = "; ".join(errors)
                     url_elicitations = parse_url_elicitation_error(message)
@@ -7080,9 +7048,52 @@ class GatewayTools:
         # the same resolve+disconnect+connect machinery gateway.restart_server
         # already exercises, so the freshly-fetched package is what's actually
         # running.
+        #
+        # Resolved once more: the refresh and the version lookup took time, and
+        # restarting with what was read before them would bring a deleted or
+        # replaced key back.
+        restart_config, refusal, _lookup = self._resolve_lifecycle_target(
+            server_name,
+            action="restart",
+            prior_status=self._status_value(server_name),
+        )
+        if refusal is not None:
+            refusal = await self._stop_without_credential(
+                server_name, refusal, force=parsed.force
+            )
+            not_restarted = refusal.message
+            if refusal.next_step:
+                not_restarted += f" Next step: {refusal.next_step}"
+        elif restart_config is None or not _refresh_config_unchanged(
+            recheck_config, restart_config
+        ):
+            not_restarted = (
+                "Its configuration or credential changed meanwhile. Use "
+                f"gateway.restart_server(server_name='{server_name}') to start it "
+                "with the current one."
+            )
+        else:
+            not_restarted = None
+        if not_restarted is not None or restart_config is None:
+            return UpdateServerOutput(
+                ok=False,
+                server=server_name,
+                package_type=package_type,
+                package_name=package_name,
+                refreshed=refresh_result.ok,
+                latest_version=latest_version,
+                cancelled_request_count=(
+                    refusal.cancelled_request_count if refusal is not None else 0
+                ),
+                message=(
+                    f"Fetched the update for '{server_name}' "
+                    f"({package_type}:{package_name}), but did not restart the "
+                    f"server: {not_restarted}"
+                ),
+            )
         restart_result = await self._restart_resolved_server(
             server_name,
-            recheck_config,
+            restart_config,
             force=parsed.force,
             prior_status=self._status_value(server_name),
         )
@@ -7647,8 +7658,8 @@ class GatewayTools:
             # call could stop it; adopted, it would run without a credential
             # `provision` requires. As in `_stop_without_credential`, only a
             # MISSING one: an unreadable store is left to the calls below.
-            # Nothing awaits between here and the operation registered below,
-            # so a deletion after this is that method's to see.
+            # Nothing awaits between here and the adoption queueing for the
+            # lifecycle lock, so a stop asked for after this runs after it.
             if server_config.env_var:
                 with contextlib.suppress(CredentialUnavailableError):
                     await check_api_key(server_config, self._project_root)
@@ -7658,15 +7669,14 @@ class GatewayTools:
             )
 
             # Adopt the process into ClientManager
-            with self._lifecycle_operation(job_server_name):
-                if evidence is None:
-                    await self._client_manager.adopt_process(
-                        job_server_name, process, resolved_config
-                    )
-                else:
-                    await self._client_manager.adopt_process(
-                        job_server_name, process, resolved_config, evidence=evidence
-                    )
+            if evidence is None:
+                await self._client_manager.adopt_process(
+                    job_server_name, process, resolved_config
+                )
+            else:
+                await self._client_manager.adopt_process(
+                    job_server_name, process, resolved_config, evidence=evidence
+                )
             evidence = None
 
             # Mark job complete and clear process reference
