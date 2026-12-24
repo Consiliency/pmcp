@@ -958,12 +958,11 @@ gateway.catalog_search({
 ```
 
 This uses pre-cached tool descriptions from `.mcp-gateway/descriptions.yaml`,
-relative to the gateway's working directory. `pmcp refresh` writes to `.pmcp/`
-by default, so point it at the directory the gateway reads (see
-[Consiliency/pmcp#352](https://github.com/Consiliency/pmcp/issues/352)):
+relative to the gateway's working directory. `pmcp refresh` writes the same file
+by default, so run it from the directory the gateway runs in:
 
 ```bash
-pmcp refresh --cache-dir .mcp-gateway
+pmcp refresh
 ```
 
 A cached `gateway.describe` summary lacks the argument schema. An empty
@@ -2661,12 +2660,13 @@ pmcp status --probe             # Actively connect to each configured server
 # View logs (reads .pmcp/logs/gateway.log in the current directory)
 pmcp logs
 pmcp logs --follow              # Live tail
-pmcp logs --tail 100            # Last 100 lines (default 50)
-pmcp logs --level error         # Filter by level
+pmcp logs --tail 100            # Last 100 matching lines (default 50)
+pmcp logs --level warn          # Only that level: debug, info, warn or error
+                                # (a line whose level cannot be read is kept)
 pmcp logs --server github       # Filter by server name
 
-# Regenerate cached tool descriptions (default cache dir: .pmcp; the gateway
-# reads .mcp-gateway, so pass --cache-dir .mcp-gateway for offline discovery)
+# Regenerate the cached tool descriptions the gateway uses for offline discovery
+# (default cache dir: .mcp-gateway, relative to the current directory)
 pmcp refresh
 pmcp refresh --server github    # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
@@ -2765,9 +2765,10 @@ Other environment variables:
 
 Use `pmcp doctor` to diagnose common PMCP startup and connectivity issues. It checks:
 
-- `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it)
+- `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it). If the gateway runs with `--lock-dir` or `PMCP_LOCK_DIR`, give doctor the same one: `pmcp doctor --lock-dir /custom/path`
 - `mode`: detects local command-mode MCP config conflicts when a shared PMCP system service is running
 - `http`: probes the unauthenticated `/health` endpoint derived from `PMCP_GATEWAY_URL` or `http://127.0.0.1:3344/mcp`
+- `trust`: names each project file pmcp is ignoring because you have not approved its current content (`.mcp.json`, `.pmcp/manifest.yaml`, `.mcp-gateway-policy.yaml` or `.json`), with the `pmcp trust approve` command to run once you have read it
 - `remote`: detects unresolved remote downstream header environment references
 - `install`: detects conflicting `uv tool` and `pip --user` installs
 

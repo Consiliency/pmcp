@@ -10,6 +10,7 @@ import importlib.metadata
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess  # noqa: F401 -- tests patch `cli.subprocess`
@@ -28,6 +29,7 @@ from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
     collect_credential_sources,
     collect_gateway_secret_refs,
+    collect_project_consent_diagnostics,
     collect_token_diagnostics,
     collect_remote_header_diagnostics,
     collect_resolution_diagnostics,
@@ -66,6 +68,7 @@ from pmcp.env_store import (
 )
 from pmcp.validation import is_valid_package_version, parse_package_spec
 from pmcp.manifest.loader import load_manifest
+from pmcp.manifest.refresher import DEFAULT_CACHE_DIR
 from pmcp.parsing import load_json, load_json_file
 from pmcp.child_output import run_captured, run_echoed
 from pmcp.provision_gate import operator_safe
@@ -149,6 +152,15 @@ def _manifest_for(project_root: Path | None) -> Any:
     return _load_manifest(project_root=project_root)
 
 
+#: Commands that log warnings and errors only, unless ``-l`` says otherwise.
+_WARN_LEVEL_COMMANDS = frozenset({"status", "doctor", "upgrade"})
+
+
+def _default_log_level(command: str | None) -> str:
+    """The log level when no ``-l`` was given, before or after the command."""
+    return "warn" if command in _WARN_LEVEL_COMMANDS else "info"
+
+
 def parse_args() -> argparse.Namespace:
     """Parse command line arguments."""
     examples = """Examples:
@@ -200,7 +212,9 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="info",
+        # Unset until parsed: `_default_log_level` fills it in, so a
+        # subcommand keeps its own default (Consiliency/pmcp#365).
+        default=None,
         help="Log level (default: info)",
     )
     parser.add_argument(
@@ -379,9 +393,8 @@ Environment overrides:
         help="Refresh capability descriptions for MCP servers",
         description="Connect to MCP servers, fetch their tool lists and cache "
         "keyword-derived capability summaries in <cache-dir>/descriptions.yaml. "
-        "The gateway reads .mcp-gateway/descriptions.yaml relative to its working "
-        "directory, so pass --cache-dir .mcp-gateway to refresh the cache it uses "
-        "(see Consiliency/pmcp#352).",
+        "The default directory is the one the gateway reads, relative to its "
+        "working directory, so run this from the directory the gateway runs in.",
     )
     refresh_parser.add_argument(
         "--server",
@@ -403,14 +416,15 @@ Environment overrides:
     refresh_parser.add_argument(
         "--cache-dir",
         type=Path,
-        default=Path(".pmcp"),
-        help="Cache directory (default: .pmcp; the gateway reads .mcp-gateway)",
+        default=DEFAULT_CACHE_DIR,
+        help=f"Cache directory (default: {DEFAULT_CACHE_DIR}, which the gateway reads)",
     )
     refresh_parser.add_argument(
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="info",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: info)",
     )
 
@@ -440,7 +454,8 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="info",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: info)",
     )
 
@@ -504,7 +519,8 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="warn",  # Default to warn for status command
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: warn)",
     )
 
@@ -679,7 +695,8 @@ Environment overrides:
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Diagnose PMCP configuration conflicts",
-        description="Detect lock, mode, HTTP reachability, remote header, and install issues.",
+        description="Detect lock, mode, HTTP reachability, remote header, project "
+        "file approval, and install issues.",
     )
     doctor_parser.add_argument(
         "-p",
@@ -702,6 +719,13 @@ Environment overrides:
         type=Path,
         default=argparse.SUPPRESS,
         help="Policy file path (YAML or JSON)",
+    )
+    doctor_parser.add_argument(
+        "--lock-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Lock directory the gateway was started with. Also read from "
+        "PMCP_LOCK_DIR. Default: ~/.pmcp",
     )
     doctor_parser.add_argument(
         "--timeout",
@@ -727,7 +751,8 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="warn",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: warn)",
     )
 
@@ -761,7 +786,8 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="warn",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: warn)",
     )
 
@@ -1041,6 +1067,8 @@ Environment overrides:
     args = parser.parse_args()
     if args.command == "doctor" and args.probe is None and (args.config or args.policy):
         parser.error("doctor --config and --policy require --probe")
+    if args.log_level is None:
+        args.log_level = _default_log_level(args.command)
     return args
 
 
@@ -1840,6 +1868,59 @@ async def run_status(args: argparse.Namespace) -> None:
         await client_manager.disconnect_all()
 
 
+#: ``pmcp logs --level`` choices -> the level name a log line carries.
+_LOG_LEVEL_NAMES = {
+    "debug": "DEBUG",
+    "info": "INFO",
+    "warn": "WARNING",
+    "error": "ERROR",
+}
+#: The start of a text-format record (`setup_logging`'s ``text_format``).
+_TEXT_RECORD = re.compile(r"\[[^\]]*\] \[(DEBUG|INFO|WARNING|ERROR|CRITICAL)\]")
+#: A damaged line: it opens like a record of either format, or holds bytes that
+#: could not be decoded.
+_DAMAGED_RECORD = re.compile(r'\[\d|\{"|.*\ufffd')
+
+
+class _LogLevelFilter:
+    """Whether each line of the log, read in order, is at the level asked for.
+
+    Reads both log formats, which one file can mix. A line that does not open
+    a record (a traceback, a message with line breaks) belongs to the record
+    above it. A line whose level cannot be read -- a damaged record, or text
+    above the first record -- is kept, so it is never hidden silently
+    (Consiliency/pmcp#365).
+    """
+
+    def __init__(self, level: str | None) -> None:
+        self._wanted = _LOG_LEVEL_NAMES[level] if level else None
+        self._keep = True
+
+    def matches(self, line: str) -> bool:
+        if self._wanted is None:
+            return True
+        level = self._level_of(line)
+        if level is not None:
+            self._keep = level == self._wanted
+        elif _DAMAGED_RECORD.match(line):
+            self._keep = True
+        return self._keep
+
+    @staticmethod
+    def _level_of(line: str) -> str | None:
+        text = _TEXT_RECORD.match(line)
+        if text is not None:
+            return text.group(1)
+        if not line.startswith("{"):
+            return None
+        try:
+            record = load_json(line, source="log line")
+        except Exception:  # noqa: BLE001 - a damaged line has no readable level
+            return None
+        level = record.get("level") if isinstance(record, dict) else None
+        return level if isinstance(level, str) else None
+
+
 async def run_logs(args: argparse.Namespace) -> None:
     """View gateway logs."""
 
@@ -1848,22 +1929,23 @@ async def run_logs(args: argparse.Namespace) -> None:
         print(f"Log file location: {LOG_FILE}")
         return
 
+    level_filter = _LogLevelFilter(args.level)
+
     def filter_line(line: str) -> bool:
         """Check if line matches filters."""
-        if args.level:
-            level_upper = args.level.upper()
-            if f"[{level_upper}]" not in line:
-                return False
+        # First, for every line: the filter follows the records in order.
+        if not level_filter.matches(line):
+            return False
         if args.server:
             if args.server not in line:
                 return False
         return True
 
     def read_last_lines(n: int) -> list[str]:
-        """Read last n lines from log file."""
-        with open(LOG_FILE) as f:
-            lines = f.readlines()
-        return [line.rstrip() for line in lines[-n:] if filter_line(line)]
+        """The last n lines that match, however far back they are."""
+        with open(LOG_FILE, errors="replace") as f:
+            lines = [line.rstrip() for line in f if filter_line(line)]
+        return lines[-n:]
 
     # Show initial lines
     lines = read_last_lines(args.tail)
@@ -1879,7 +1961,7 @@ async def run_logs(args: argparse.Namespace) -> None:
                 await asyncio.sleep(0.5)
                 current_size = LOG_FILE.stat().st_size
                 if current_size > last_pos:
-                    with open(LOG_FILE) as f:
+                    with open(LOG_FILE, errors="replace") as f:
                         f.seek(last_pos)
                         new_lines = f.readlines()
                         for line in new_lines:
@@ -2216,8 +2298,13 @@ def run_config(args: argparse.Namespace) -> None:
                 dry_run=not args.apply,
             )
         )
+        # A refused write is a failure (Consiliency/pmcp#365). A refused
+        # preview is not: nothing was to be written.
+        refused = args.apply and not preview_output.ok
         if args.json:
             print(preview_output.model_dump_json(indent=2))
+            if refused:
+                sys.exit(1)
             return
         print(preview_output.message)
         if preview_output.path:
@@ -2230,6 +2317,8 @@ def run_config(args: argparse.Namespace) -> None:
             print("Trust approval carried forward to the rewritten file.")
         for diagnostic in preview_output.diagnostics:
             print(f"WARN {diagnostic.code}: {diagnostic.message}")
+        if refused:
+            sys.exit(1)
         return
     if command == "status":
         policy = get_startup_policy(known_server_names=known_names)
@@ -2480,19 +2569,26 @@ async def run_doctor(args: argparse.Namespace) -> None:
     from pmcp.identity import singleton_lock_held
 
     # The lock file persists between runs (Consiliency/pmcp#372 round 32): what
-    # matters is whether a gateway HOLDS it, not whether it exists.
-    lock_dir = optional_home_path(".pmcp")
-    state = (
-        singleton_lock_held(lock_dir, home_scoped=True)
-        if lock_dir is not None
-        else "absent"
-    )
+    # matters is whether a gateway HOLDS it, not whether it exists. The same
+    # directory `run_server` locks, so a custom one is not reported as free.
+    custom_lock_dir = _resolve_lock_dir(args)
+    if custom_lock_dir is not None:
+        lock_name = operator_safe(str(custom_lock_dir / "gateway.lock"))
+        state = singleton_lock_held(custom_lock_dir)
+    else:
+        lock_name = "~/.pmcp/gateway.lock"
+        lock_dir = optional_home_path(".pmcp")
+        state = (
+            singleton_lock_held(lock_dir, home_scoped=True)
+            if lock_dir is not None
+            else "absent"
+        )
     if state == "held":
         checks.append(
             (
                 "lock",
                 "warn",
-                "A gateway holds the singleton lock (~/.pmcp/gateway.lock): another "
+                f"A gateway holds the singleton lock ({lock_name}): another "
                 "local launch will not start. Use the running gateway, or stop it first.",
             )
         )
@@ -2501,9 +2597,9 @@ async def run_doctor(args: argparse.Namespace) -> None:
             (
                 "lock",
                 "warn",
-                "~/.pmcp/gateway.lock is not a plain regular file (a link, a fifo, a "
+                f"{lock_name} is not a plain regular file (a link, a fifo, a "
                 "directory or a file with other names); a gateway refuses it. Remove "
-                "it: rm ~/.pmcp/gateway.lock",
+                f"it: rm {lock_name}",
             )
         )
     elif state == "free":
@@ -2573,6 +2669,12 @@ async def run_doctor(args: argparse.Namespace) -> None:
                 "PMCP_GATEWAY_URL if the gateway uses a custom URL.",
             )
         )
+
+    checks.extend(
+        collect_project_consent_diagnostics(
+            args.project if hasattr(args, "project") else None
+        )
+    )
 
     remote_checks = collect_remote_header_diagnostics(
         config_data, args.project if hasattr(args, "project") else None
@@ -2733,6 +2835,33 @@ async def run_upgrade(args: argparse.Namespace) -> None:
         _restart_local_pmcp_service()
 
 
+def _resolve_lock_dir(args: argparse.Namespace) -> Path | None:
+    """The lock directory the operator chose: ``--lock-dir``, then
+    ``PMCP_LOCK_DIR``; ``None`` for the default, ``~/.pmcp``."""
+    lock_dir = getattr(args, "lock_dir", None)
+    if not lock_dir and os.environ.get("PMCP_LOCK_DIR"):
+        lock_dir = Path(os.environ["PMCP_LOCK_DIR"])
+    return lock_dir or None
+
+
+def _drop_ignored_trust_env_var(variable: str) -> None:
+    """Report that ``variable`` is ignored, then unset it.
+
+    An error, because the gateway then runs without the policy or config the
+    file asked for: ``--quiet`` and ``--log-level error`` must not hide that.
+
+    Unset, so it is ignored everywhere and told once: the config loader checks
+    ``PMCP_CONFIG`` again on every load, and would repeat the line. The value
+    came from a file, so the line is redacted before it is logged.
+    """
+    value = os.environ.pop(variable)
+    logging.getLogger(__name__).error(
+        sanitize_auth_diagnostic(
+            describe_ignored_trust_env_var(variable, value), max_length=None
+        )
+    )
+
+
 def resolve_env_config_and_policy(args: argparse.Namespace) -> None:
     """Adopt ``$PMCP_CONFIG`` / ``$PMCP_POLICY`` into ``args`` -- only if exported.
 
@@ -2746,21 +2875,16 @@ def resolve_env_config_and_policy(args: argparse.Namespace) -> None:
     ``--config``/``--policy`` on the command line already takes precedence here --
     and the refusal is logged operator-safe, naming the variable and path.
     """
-    logger = logging.getLogger(__name__)
     if not args.config and os.environ.get("PMCP_CONFIG"):
         if env_key_is_operator_supplied("PMCP_CONFIG"):
             args.config = Path(os.environ["PMCP_CONFIG"])
         else:
-            logger.warning(
-                describe_ignored_trust_env_var("PMCP_CONFIG", os.environ["PMCP_CONFIG"])
-            )
+            _drop_ignored_trust_env_var("PMCP_CONFIG")
     if not args.policy and os.environ.get("PMCP_POLICY"):
         if env_key_is_operator_supplied("PMCP_POLICY"):
             args.policy = Path(os.environ["PMCP_POLICY"])
         else:
-            logger.warning(
-                describe_ignored_trust_env_var("PMCP_POLICY", os.environ["PMCP_POLICY"])
-            )
+            _drop_ignored_trust_env_var("PMCP_POLICY")
 
 
 def _check_auth_args(args: argparse.Namespace) -> None:
@@ -2833,14 +2957,26 @@ async def run_server(args: argparse.Namespace) -> None:
     """Run the MCP gateway server."""
     from pmcp.server import GatewayServer
 
+    # Logging first: everything below can warn, and a warning logged before it
+    # reaches stderr only, never gateway.log (Consiliency/pmcp#365).
+    if os.environ.get("PMCP_LOG_LEVEL"):
+        args.log_level = os.environ["PMCP_LOG_LEVEL"]
+    if args.debug:
+        log_level = "debug"
+    elif args.quiet:
+        log_level = "error"
+    else:
+        log_level = args.log_level
+
+    setup_logging(log_level, log_format=getattr(args, "log_format", "text"))
+    logger = logging.getLogger(__name__)
+
     # Check environment variables. PMCP_CONFIG/PMCP_POLICY are trust-bearing and
     # are honoured only when the operator exported them (S-11); see
     # resolve_env_config_and_policy.
     resolve_env_config_and_policy(args)
     if not getattr(args, "audit_jsonl", None) and os.environ.get("PMCP_AUDIT_JSONL"):
         args.audit_jsonl = Path(os.environ["PMCP_AUDIT_JSONL"])
-    if os.environ.get("PMCP_LOG_LEVEL"):
-        args.log_level = os.environ["PMCP_LOG_LEVEL"]
 
     # Transport environment overrides
     if os.environ.get("PMCP_TRANSPORT"):
@@ -2944,21 +3080,8 @@ async def run_server(args: argparse.Namespace) -> None:
             if o.strip()
         ]
 
-    # Lock directory - CLI flag takes precedence over env var
-    lock_dir = getattr(args, "lock_dir", None)
-    if not lock_dir and os.environ.get("PMCP_LOCK_DIR"):
-        lock_dir = Path(os.environ["PMCP_LOCK_DIR"])
-
-    # Determine log level
-    if args.debug:
-        log_level = "debug"
-    elif args.quiet:
-        log_level = "error"
-    else:
-        log_level = args.log_level
-
-    setup_logging(log_level, log_format=getattr(args, "log_format", "text"))
-    logger = logging.getLogger(__name__)
+    # Lock directory: --lock-dir, then PMCP_LOCK_DIR
+    lock_dir = _resolve_lock_dir(args)
 
     if auth_token_from_cli:
         logger.warning(
@@ -2970,10 +3093,10 @@ async def run_server(args: argparse.Namespace) -> None:
 
     # Bind the trust store's checkout-residency guard to the project we are
     # about to SERVE, before any config is loaded. Without this the guard keys
-    # on the launch directory's checkout, so `pmcp serve --project <checkout>`
+    # on the launch directory's checkout, so `pmcp --project <checkout>`
     # run from elsewhere fails to refuse a store planted inside that checkout
     # and loads its self-approved `.mcp.json` (EC-TRUST-5, see
-    # Consiliency/pmcp#251, #230). `None` (bare `pmcp serve`) restores the
+    # Consiliency/pmcp#251, #230). `None` (bare `pmcp`) restores the
     # cwd-derived behaviour.
     trust_store.set_active_project_root(args.project)
 

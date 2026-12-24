@@ -49,6 +49,9 @@ Thumbs.db
 .pmcp/
 .playwright-mcp/
 
+# Descriptions cache written by `pmcp refresh`
+.mcp-gateway/
+
 # Env files
 .env
 .env.local
