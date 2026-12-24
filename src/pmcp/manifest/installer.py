@@ -397,8 +397,11 @@ class JobManager:
             nonlocal last_stderr, last_output
             line = reads.pop(name).result()[1]
             if not line:
-                if line is not None or streams[name].exception() is not None:
+                broken = streams[name].exception()
+                if line is not None or broken is not None:
                     del streams[name]  # at its end, or broken for good
+                else:  # a line over the reader's limit is output all the same
+                    last_output = time.monotonic()
                 return None
             # Got output - update heartbeat
             job.last_heartbeat = time.time()
