@@ -19,7 +19,7 @@ from urllib.parse import parse_qsl, quote, unquote
 import pytest
 
 import pmcp.redaction_additive as A
-from pmcp.auth import redact_auth_url
+from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
 from pmcp.policy.policy import PolicyManager
 from tests.test_redaction_478_escaped import (
     BENIGN_ORACLES,
@@ -724,6 +724,13 @@ def test_a_raw_lone_surrogate_does_not_raise(lone: str, depth: int) -> None:
         x = dumps(f"GET /s?{query}", depth)
         for name in ("E", "P", "POd") if depth == 0 else BENIGN_SURFACES:
             assert BENIGN_SURFACES[name](x) == BENIGN_ORACLES[name](x), name
+
+
+def test_a_url_the_base_pass_refuses_does_not_raise() -> None:
+    """Its port is invalid, so the base pass prints it as it was, and a lone
+    surrogate in its query is never encoded."""
+    out = sanitize_auth_diagnostic(f"https://h.test:99999/a?sig[]={FAKE}&q=\ud800#x")
+    assert FAKE not in out
 
 
 def test_a_structured_result_with_an_emoji_in_a_search() -> None:

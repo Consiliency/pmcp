@@ -294,7 +294,9 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
     then goes whole, unless it is not base64 (`version=1.2.3.dev4+g3f9ab12c`)
     or a piece of it is a word of three letters or more (`q=order+A1b2C3d4`
     keeps `order`) or a commit id. This applies only to the `http(s)://` URLs
-    the base pass rewrites: nothing splits a value in `GET /a?version=...`.
+    the base pass rewrites. A `+` does not split a value in
+    `GET /a?version=...`, but an encoded one can: `/a?state=BNVOQ9Al%2Bx7Kp2QzR%3D`
+    still shows `BNVOQ9Al`.
 
 Left visible on purpose:
 
@@ -308,7 +310,8 @@ Left visible on purpose:
   often hold ordinary data (`code[]=SKU-12345`, `ticket[0]=OPS-12345`);
 - generic names that a CDN or server can be set up to sign with: `md5`,
   `hash`, `verify`, `st`. A checksum has the same shape;
-- a query after a word with no `/` (`index.php?sig=…`) without `http(s)://`;
+- a query after a word with no `/` (`index.php?sig=…`) without `http(s)://`, and
+  a relative URL inside such a query (`index.php?u=/a?sig=…`);
 - a suffixed strong name whose value is a plain word (`token.x=quokka`);
 - a single-quoted value that is one single-case or Titlecase word
   (`response='qzhunterwombat'`), as for a bare one;

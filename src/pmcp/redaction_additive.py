@@ -2273,6 +2273,8 @@ def _requoted_spans(
     others = [
         (a, b, REDACTED) for a, b in spans if not (query_start < b and a < query_end)
     ]
+    if not inside:
+        return [], others  # nothing to map, so the query need not be encodable
     offsets, length = _requoted_offsets(
         query, sorted({position for span in inside for position in span})
     )
