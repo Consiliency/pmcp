@@ -325,10 +325,10 @@ def test_mutant_a_query_opens_after_any_character(
     text = "is the build ready?sig=1 or not"
     assert E(text) == text
 
-    def anywhere(text: str) -> Iterator[tuple[int, str]]:
+    def anywhere(text: str) -> Iterator[tuple[int, str, int | None]]:
         for i, char in enumerate(text):
             if char == "?":
-                yield i + 1, text[i + 1 :].split()[0]
+                yield i + 1, text[i + 1 :].split()[0], None
 
     monkeypatch.setattr(A, "_queries", anywhere)
     assert E(text) != text
