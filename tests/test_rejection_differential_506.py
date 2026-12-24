@@ -9,7 +9,17 @@ provider check -- answered. It was written by this same file there::
 
     PMCP_REJECTION_GOLDEN=<golden file> pytest tests/test_rejection_differential_506.py
 
-(so nothing here imports anything main did not have). Nothing is contacted:
+(so nothing here imports anything main did not have). These answers were changed
+on purpose since, each derived from its cause rather than recorded again:
+
+* a tool call to a lazy server without its required credential, or whose
+  credential lookup fails, starts nothing and says why (Consiliency/pmcp#507).
+  The server stays ``lazy``, so there is no instance to stop afterwards;
+* ``config_status`` reports ``credential_unavailable`` from its own lookup
+  before the first refresh, and over a provider's challenge
+  (Consiliency/pmcp#497).
+
+Nothing is contacted:
 ``npx`` is a fake that speaks MCP, nothing else is on ``PATH``, and ``op`` is
 the fake one of ``tests/test_secret_refs_487.py``.
 """
