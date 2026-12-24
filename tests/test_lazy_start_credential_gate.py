@@ -730,8 +730,9 @@ def test_the_gate_runs_without_the_lifecycle_lock(
 # --------------------------------------------------------------------------- #
 
 
-async def _install(host: Host) -> str:
+async def _install(host: Host, npx: Npx) -> str:
     """An installation of brightdata whose process waits to be adopted."""
+    (npx.directory / "announce").write_text("")  # or it never reads as ready
     server = load_manifest(project_root=host.root).get_server("brightdata")
     assert server is not None
     jobs = installer.get_job_manager()
@@ -780,7 +781,7 @@ def test_a_deleted_key_stops_a_server_that_is_being_replaced(
         manager = ClientManager(project_root=host.root)
         tools = _tools(manager, host)
         assert (await tools.connect_server({"server_name": "brightdata"})).ok
-        job_id = await _install(host)
+        job_id = await _install(host, npx)
         replacing, release = asyncio.Event(), asyncio.Event()
         cleanup = manager._cleanup_client_io
 
@@ -820,7 +821,7 @@ def test_a_deleted_key_stops_a_server_whose_start_waits_for_the_lock(
     async def scenario() -> None:
         manager = ClientManager(project_root=host.root)
         tools = _tools(manager, host)
-        job_id = await _install(host) if starting == "adoption" else ""
+        job_id = await _install(host, npx) if starting == "adoption" else ""
         await manager._lifecycle_lock.acquire()
         if starting == "adoption":
             waiting = _announce(manager, "adopt_process")
