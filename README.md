@@ -1640,6 +1640,22 @@ entry never declared relaxable. A server naming its own credential as its own
 relaxer is ignored, and an unset, empty, or unexpanded `${VAR}` value fails
 closed: the credential stays required.
 
+A server listed in your MCP config with its own `command` (or `url`) that is
+the manifest's server, but works without the key the manifest requires, needs
+only this (it replaces the manifest entry, so pmcp then knows no key, keywords
+or install command for that name; without a `command` in your MCP config, add
+`command` and `args` here too):
+
+```yaml
+servers:
+  brightdata:
+    requires_api_key: false
+```
+
+An MCP config entry that runs something else than the manifest's server, or
+that carries a credential of its own in `args`, `env` or `headers`, needs no
+declaration for its first start by a tool call.
+
 Overlay loading is **fail-soft**: a missing file is skipped silently, and a
 malformed file logs a warning and is skipped; so does a single entry that pmcp
 could not use: a field some part of pmcp would fail on, such as `keywords: [1]`,

@@ -16,6 +16,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -107,7 +109,7 @@ def _assert_refused_missing(out: Any) -> None:
     assert not out.ok
     assert out.auth_state == "missing_auth"
     assert {NAMESPACED, LEGACY} <= set(out.missing_env_vars)
-    assert out.next_step == "gateway.auth_connect(server_name='brightdata')"
+    assert out.next_step.startswith("gateway.auth_connect(server_name='brightdata')")
     assert NAMESPACED in " ".join(out.errors or [])
 
 
@@ -932,19 +934,28 @@ def test_a_cancelled_stop_still_stops_the_server(host: Host, npx: Npx) -> None:
     _run(scenario())
 
 
+@pytest.mark.parametrize("args", [None, ["-y", "@brightdata/mcp", "--own"]])
 def test_a_start_that_misses_the_stop_is_stopped_once_it_is_up(
-    host: Host, npx: Npx
+    host: Host, npx: Npx, args: list[str] | None
 ) -> None:
     """Its credential is still being resolved, outside the lock, during the
-    stop: there is nothing to stop yet."""
+    stop: there is nothing to stop yet. Also for an entry that may run without
+    the manifest's key: this one was started with it."""
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(200)
 
     async def scenario() -> None:
         manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host)
-        manager.register_lazy_configs([_brightdata(host)])
+        entries = {} if args is None else {"brightdata": {**_BRIGHT, "args": args}}
+        tools = _tools(manager, host, entries)
+        manager.register_lazy_configs(
+            [
+                _brightdata(host)
+                if args is None
+                else _configured(host, tools, "brightdata")
+            ]
+        )
         resolved, release = asyncio.Event(), asyncio.Event()
         prepare = manager.prepare_spawn
 
@@ -1093,6 +1104,330 @@ def test_an_installed_server_is_adopted_while_its_key_is_there(
         polled = await tools.provision_status({"job_id": await _install(host, npx)})
         assert polled.status == "complete", polled
         assert manager.is_server_online("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# A configured server that only shares its name with the manifest's
+# --------------------------------------------------------------------------- #
+
+_PACKAGES = {
+    "linear": "@modelcontextprotocol/server-linear",
+    "postgres": "@modelcontextprotocol/server-postgres",
+    "notion": "@notionhq/notion-mcp-server",
+}
+
+
+@pytest.fixture
+def no_keys(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """None of the manifest's keys these servers have is stored or exported."""
+    for name in (*_PACKAGES, "github"):
+        server = load_manifest(project_root=host.root).get_server(name)
+        assert server is not None and server.requires_api_key and server.env_var
+        monkeypatch.delenv(server.env_var, raising=False)
+    host.write_store("UNRELATED=x\n")
+    _start(host)
+
+
+def _argv(npx: Npx) -> list[list[str]]:
+    log = npx.directory / "spawns.jsonl"
+    if not log.exists():
+        return []
+    return [json.loads(line)["argv"] for line in log.read_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "env"),
+    [
+        ("linear", ["-y", "mcp-remote", "https://mcp.linear.example/sse"], None),
+        (
+            "postgres",
+            ["-y", _PACKAGES["postgres"], "postgresql://db.example/app"],
+            None,
+        ),
+        (
+            "notion",
+            ["-y", _PACKAGES["notion"]],
+            {"OPENAPI_MCP_HEADERS": '{"Authorization": "Bearer not-a-real-token"}'},
+        ),
+    ],
+)
+def test_a_server_that_authenticates_in_its_own_way_starts(
+    host: Host,
+    npx: Npx,
+    no_keys: None,
+    name: str,
+    args: list[str],
+    env: dict[str, str] | None,
+) -> None:
+    """The manifest's key is not this entry's: it says nothing about it."""
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        entry: dict[str, Any] = {"command": "npx", "args": args}
+        if env is not None:
+            entry["env"] = env
+        tools = _tools(manager, host, {name: entry})
+        assert (await tools.refresh({"reason": "test"})).ok
+        out = await _invoke(tools, f"{name}::search")
+        assert out.ok, out
+        assert _argv(npx) == [args]
+        assert manager.is_server_online(name)
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("value", ["Bearer not-a-real-token", "Bearer ${OWN_TOKEN}"])
+@pytest.mark.parametrize("name", ["github", "github-remote"])
+def test_a_remote_server_with_its_own_token_starts(
+    host: Host,
+    no_keys: None,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    value: str,
+) -> None:
+    """Under the name of the manifest's local or remote server."""
+    monkeypatch.setenv("OWN_TOKEN", "not-a-real-token")
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        entry = {
+            "type": "http",
+            "url": "https://api.githubcopilot.com/mcp/",
+            "headers": {"Authorization": value},
+        }
+        tools = _tools(manager, host, {name: entry})
+        assert (await tools.refresh({"reason": "test"})).ok
+        started: list[str] = []
+
+        async def ensure_connected(server: str) -> bool:
+            started.append(server)  # nothing is contacted
+            return False
+
+        manager.ensure_connected = ensure_connected  # type: ignore[method-assign]
+        out = await _invoke(tools, f"{name}::search")
+        assert out.auth_state != "missing_auth"
+        assert started == [name]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("pin", ["", "@1.2.3"])
+@pytest.mark.parametrize("name", sorted(_PACKAGES))
+def test_the_manifests_server_without_its_key_names_a_way_out_that_works(
+    host: Host, npx: Npx, no_keys: None, name: str, pin: str
+) -> None:
+    """The control: the entry runs what the manifest runs, pinned or not."""
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        manifest = load_manifest(project_root=host.root).get_server(name)
+        assert manifest is not None and manifest.env_var is not None
+        args = [
+            f"{arg}{pin}" if arg == _PACKAGES[name] else arg for arg in manifest.args
+        ]
+        # A placeholder, as `pmcp init` writes one, is not a credential.
+        env = {manifest.env_var: f"${{{manifest.env_var}}}"}
+        entry = {"command": "npx", "args": args, "env": env}
+        tools = _tools(manager, host, {name: entry})
+        assert (await tools.refresh({"reason": "test"})).ok
+
+        out = await _invoke(tools, f"{name}::search")
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert manifest.env_var in out.missing_env_vars
+        assert out.next_step.startswith(f"gateway.auth_connect(server_name='{name}')")
+        assert _argv(npx) == []
+
+        declared = re.search(r"`([^`]*)`", out.next_step)
+        assert declared is not None, out.next_step
+        overlay = host.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        overlay.write_text(declared.group(1) + "\n")
+        out = await _invoke(tools, f"{name}::search")
+        assert out.ok, out
+        assert _argv(npx) == [args]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_an_own_way_server_that_got_the_manifests_key_is_stopped_without_it(
+    host: Host, npx: Npx
+) -> None:
+    """#487, #496: whatever its arguments, pmcp gave it the key it runs with."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        entry = {**_BRIGHT, "args": [*_BRIGHT["args"], "--own"]}
+        tools = _tools(manager, host, {"brightdata": entry})
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert (await _invoke(tools)).ok
+        assert npx.spawns() == [KEY]
+        host.write_store("UNRELATED=x\n")
+        out = await tools.connect_server({"server_name": "brightdata"})
+        assert out.auth_state == "missing_auth"
+        assert "running instance was stopped" in out.message
+        assert not manager.is_server_online("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# A config entry that can no longer be read is not replaced by another one
+# --------------------------------------------------------------------------- #
+
+
+def _filesystem(directory: str) -> dict[str, Any]:
+    package = "@modelcontextprotocol/server-filesystem"
+    return {"command": "npx", "args": ["-y", package, directory]}
+
+
+def _document(entry: dict[str, Any] | None) -> str:
+    return json.dumps({"mcpServers": {"filesystem": entry} if entry else {}})
+
+
+@pytest.mark.parametrize(
+    ("source", "change", "code", "says"),
+    [
+        # A half-saved project file has not been approved either.
+        ("project", "half", "E102", "not approved"),
+        ("project", "half-approved", "E102", "cannot be read"),
+        ("project", "edited", "E102", "not approved"),
+        ("project", "removed", "E203", "no longer in the configuration"),
+        ("custom", "half", "E102", "cannot be read"),
+        ("custom", "removed", "E203", "no longer in the configuration"),
+        ("user", "half", "E102", "cannot be read"),
+    ],
+)
+def test_a_tool_call_never_starts_the_manifests_server_in_a_config_entrys_place(
+    host: Host,
+    npx: Npx,
+    approve_project_file: Callable[[Path], None],
+    source: str,
+    change: str,
+    code: str,
+    says: str,
+) -> None:
+    """The manifest's ``filesystem`` serves ``/``; the entry one directory."""
+    _start(host)
+    restricted = _filesystem("/srv/only")
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        path = {
+            "project": host.root / ".mcp.json",
+            "custom": host.home / "pmcp.json",
+            "user": host.home / ".mcp.json",
+        }[source]
+        saved = _document(restricted)
+
+        def save(text: str, *, approve: bool = True) -> None:
+            path.write_text(text)
+            if source == "project" and approve:
+                approve_project_file(path)
+
+        save(saved)
+        assert (await tools.refresh({"reason": "test"})).ok
+        registered = manager.lazy_configs()["filesystem"]
+        assert registered.source == source
+        assert registered.config.args == restricted["args"]
+
+        if change == "removed":
+            save(_document(None))
+        elif change == "edited":
+            save(_document(_filesystem("/srv/other")), approve=False)
+        else:
+            save(saved[: len(saved) // 2], approve=change == "half-approved")
+
+        out = await _invoke(tools, "filesystem::search")
+        assert not out.ok
+        error = json.loads((out.errors or [""])[0])
+        assert error["code"] == code
+        assert says in error["message"]
+        assert out.next_step
+        with pytest.raises(GatewayException) as caught:
+            await tools.describe({"tool_id": "filesystem::search"})
+        assert caught.value.to_error().code == code
+        assert _argv(npx) == []
+        assert manager.lazy_configs()["filesystem"] is registered
+        assert manager.published_configs()["filesystem"] is registered
+
+        save(saved)
+        out = await _invoke(tools, "filesystem::search")
+        assert out.ok, out
+        assert _argv(npx) == [restricted["args"]]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("removed", [True, False])
+def test_another_configs_entry_stands_in_only_for_a_removed_one(
+    host: Host,
+    npx: Npx,
+    approve_project_file: Callable[[Path], None],
+    removed: bool,
+) -> None:
+    _start(host)
+    wide = _filesystem("/srv")
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, {"filesystem": wide})
+        path = host.root / ".mcp.json"
+        path.write_text(_document(_filesystem("/srv/only")))
+        approve_project_file(path)
+        assert (await tools.refresh({"reason": "test"})).ok
+        registered = manager.lazy_configs()["filesystem"]
+        assert registered.source == "project"
+        path.write_text(_document(None))
+        if removed:
+            approve_project_file(path)
+        out = await _invoke(tools, "filesystem::search")
+        assert out.ok is removed
+        assert _argv(npx) == ([wide["args"]] if removed else [])
+        if not removed:
+            assert manager.lazy_configs()["filesystem"] is registered
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_server_no_definition_names_does_not_start_with_a_stored_key(
+    host: Host, npx: Npx
+) -> None:
+    """Whether that key still exists can no longer be looked up."""
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs(
+            [
+                ResolvedServerConfig(
+                    name="removed",
+                    source="custom",
+                    config=LocalMcpServerConfig(
+                        command="npx", args=["-y", "removed"], env={LEGACY: KEY}
+                    ),
+                    credential_sources={LEGACY: "user_store"},
+                )
+            ]
+        )
+        out = await _invoke(tools, "removed::search")
+        assert not out.ok
+        assert json.loads((out.errors or [""])[0])["code"] == "E203"
+        assert KEY not in out.model_dump_json()
+        assert npx.spawns() == []
         await manager.disconnect_all()
 
     _run(scenario())

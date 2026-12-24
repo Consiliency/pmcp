@@ -1504,7 +1504,19 @@ If the key is gone from every layer, `gateway.restart_server` and
 In 3.1.0 through 4.0.1 only those three calls read the store again: a lazy
 server's first start (its first tool call) reuses the credential resolved at the
 gateway's start or its last `gateway.refresh`. Later releases read it again at
-that start too, and refuse it when a required key is missing. In every release
+that start too, and refuse it when a required key is missing. For a server in
+your MCP config, the manifest's key counts as required there only if the entry
+runs the manifest's server of that name: the same command and arguments apart
+from a version pin, or the same URL, and no `env` value or header of its own
+that could be a credential. So `linear` through `npx mcp-remote`, or `postgres`
+with its URL in `args`, starts without it. (`gateway.connect_server`,
+`gateway.restart_server` and `gateway.provision` ask for the key by name alone,
+as before.) If the manifest's server works without its key, say so in
+`~/.pmcp/manifest.yaml`; see
+[Private manifest overlay](../README.md#private-manifest-overlay). Later
+releases also refuse a tool call when the config entry the server came from can
+no longer be read, is not approved or was removed, instead of starting a
+same-named server from the manifest. In every release
 the automatic reconnect after a crash reuses the credential the server was
 started with, and `gateway.connect_server` leaves an already-running server as
 it is. After rotating or deleting a key, run `gateway.refresh` or

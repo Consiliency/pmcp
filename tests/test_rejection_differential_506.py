@@ -14,7 +14,10 @@ on purpose since, each derived from its cause rather than recorded again:
 
 * a tool call to a lazy server without its required credential, or whose
   credential lookup fails, starts nothing and says why (Consiliency/pmcp#507).
-  The server stays ``lazy``, so there is no instance to stop afterwards;
+  The server stays ``lazy``, so there is no instance to stop afterwards. Its
+  ``next_step`` also says how to declare the key optional. A configured entry
+  that runs something else than the manifest's server of its name
+  (``browser_use-configured-none``) still answers as main did;
 * ``config_status`` reports ``credential_unavailable`` from its own lookup
   before the first refresh, and over a provider's challenge
   (Consiliency/pmcp#497);
