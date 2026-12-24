@@ -3587,6 +3587,7 @@ def test_every_reviewed_reason_reaches_a_handshake_era_caller() -> None:
     from pmcp.client.manager import DownstreamError
     from pmcp.client.result_guard import UnsupportedResult
     from pmcp.client.sse_limits import SseEventLimitExceeded
+    from pmcp.errors import StdioLineLimitExceeded
     from pmcp.resource_routing import ResourceReadRefused, UnknownResource
     from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
     from pmcp.server import _REVIEWED_REASONS, _GatewayFault, _RequestRefused
@@ -3598,6 +3599,7 @@ def test_every_reviewed_reason_reaches_a_handshake_era_caller() -> None:
         ResourceReadRefused("not_connected"),
         ScopedAdvisorAuditError("scoped advisor audit sink is unavailable"),
         SseEventLimitExceeded(1048576),
+        StdioLineLimitExceeded(10485760),
         UnknownResource("Unknown resource"),
         UnsupportedResult("interaction_required"),
     ]

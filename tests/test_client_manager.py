@@ -41,6 +41,7 @@ from pmcp.client.manager import (
     _truncate_description,
 )
 from pmcp.env_store import write_env_file
+from pmcp.errors import StdioLineLimitExceeded
 from pmcp.remote_auth import MissingRemoteHeaderAuthError
 from pmcp.types import (
     LimitsPolicy,
@@ -4091,6 +4092,7 @@ class TestReadStdoutFailureSurfacing:
         err = f1.exception()
         assert err is not None and "stdout line limit" in str(err)
         assert not isinstance(err, ConnectionError)
+        assert type(err) is StdioLineLimitExceeded and err.limit_bytes == 50
         # Request 2 arrived AFTER the oversized line and was processed normally —
         # proving the stream stayed aligned and the server was not torn down.
         assert f2.done() and f2.result() == {"ok": True}

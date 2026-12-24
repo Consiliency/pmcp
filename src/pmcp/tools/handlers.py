@@ -94,7 +94,14 @@ from pmcp.config.loader import (
     with_current_credential,
 )
 from pmcp.credential_state import CONFIG_CHANGED, REASONS
-from pmcp.errors import ErrorCode, GatewayException, make_error
+from pmcp.errors import (
+    SSE_EVENT_LIMIT_SUGGESTION,
+    STDIO_LINE_LIMIT_SUGGESTION,
+    ErrorCode,
+    GatewayException,
+    StdioLineLimitExceeded,
+    make_error,
+)
 from pmcp.home_identity import (
     HOME_UNKNOWN,
     HomeInsideCheckoutError,
@@ -2883,9 +2890,15 @@ class GatewayTools:
             logger.info(
                 f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok=False elapsed_ms={elapsed_ms} reason=exception"
             )
+            suggestion = None
+            if isinstance(e, StdioLineLimitExceeded):
+                suggestion = STDIO_LINE_LIMIT_SUGGESTION
+            elif isinstance(e, SseEventLimitExceeded):
+                suggestion = SSE_EVENT_LIMIT_SUGGESTION
             error = make_error(
                 ErrorCode.E302_TOOL_EXECUTION_FAILED,
                 message=self._sanitize_error(e),
+                suggestion=suggestion,
                 tool_id=parsed.tool_id,
             )
             self._audit(

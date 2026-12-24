@@ -74,6 +74,7 @@ from pmcp.env_store import (
     credential_value,
     sanitized_subprocess_env,
 )
+from pmcp.errors import StdioLineLimitExceeded
 from pmcp import auth_check as _auth_check
 from pmcp import secret_refs as _secret_refs
 from pmcp.secret_refs import SpawnSecrets
@@ -5340,15 +5341,11 @@ class ClientManager:
         request with an actionable message, leaving the connection and other
         pending requests intact.
         """
-        msg = (
-            f"Downstream response exceeded the {limit}-byte stdout line limit and "
-            f"was dropped; the server stays connected. Raise PMCP_STDIO_READ_LIMIT "
-            f"or reduce the tool's output size."
-        )
-        logger.warning(f"[{name}] {msg}")
+        too_long = StdioLineLimitExceeded(limit)
+        logger.warning(f"[{name}] {too_long}")
         for req_id, pending in list(managed.pending_requests.items()):
             if not pending.future.done():
-                pending.future.set_exception(Exception(msg))
+                pending.future.set_exception(too_long)
             managed.pending_requests.pop(req_id, None)
             managed.status.pending_request_count = len(managed.pending_requests)
             break
