@@ -5,30 +5,32 @@
 [![PyPI version](https://badge.fury.io/py/pmcp.svg)](https://pypi.org/project/pmcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**A gateway that lets your AI coding assistant use dozens of external tools without loading them all up front.**
+**One MCP gateway for assistants that share tools, server configuration and operator policy.**
 
-PMCP sits between your assistant (Claude Code, Codex, and others) and the services it can plug into — GitHub, Jira, databases, 90+ more. Instead of loading every tool's full schema before you've asked a question, it offers a short menu first and fetches the detailed schema only when a tool is actually used.
+PMCP connects clients such as Claude Code and Codex to downstream services.
+Clients can search compact tool cards, ask for an argument summary and invoke
+an operation by ID. Downstream servers can start on demand.
 
 ## Why it exists
 
-Assistants reach external services through **MCP** (Model Context Protocol) — a common interface for an AI to talk to other software. When an assistant connects to a dozen MCP servers directly, it loads *all* of their tool definitions into context at once.
-
-Context is limited and metered: every tool definition costs tokens and crowds out room for the actual work. Loading 50+ tools you may never call is slow and expensive, and adding a new service usually means restarting the assistant. Anthropic has [highlighted context bloat](https://www.anthropic.com/news) as a key challenge with MCP tooling.
-
-PMCP is the single connection point that keeps this compact and on-demand.
+The Model Context Protocol (MCP) gives assistants a common way to call tools.
+How much of a tool catalog reaches the model depends on the host. A host that
+already defers tool definitions can use that feature with PMCP.
 
 ## Who it's for
 
-Developers and teams running AI coding assistants with many connected tools — especially anyone hitting "too many tools" or context-full limits.
+Use PMCP when several clients need a shared set of integrations, startup rules
+or output limits. For a single client with a few integrations, a direct MCP
+connection may be simpler.
 
 ## What you get
 
-- **Lower token cost** — the assistant sees a compact capability card, not 50+ full schemas, before doing real work.
-- **Load tools only when needed** — downstream servers stay dormant until first use ("lazy by default"), and eager-start only when listed in `autoStart`.
-- **Add tools without restarting** — provision a new server on demand from a manifest of 90+.
-- **One stable connection** — your assistant sees ~26 steady meta-tools instead of a shifting set of many.
-- **Guardrails built in** — output size caps and optional secret redaction.
-- **Works out of the box** — core capability matching needs no API key.
+- **Discovery on demand** through a searchable catalog and argument summaries.
+- **Shared server management** with lazy startup by default and `autoStart` for servers you want ready immediately.
+- **Explicit provisioning** for approved servers from the manifest.
+- **A stable client interface** as downstream tools change.
+- **Operator controls** for tool access, output limits and redaction.
+- **Local capability matching** without an API key.
 
 ## Quick Start
 
@@ -46,14 +48,26 @@ pip install pmcp
 
 ```
 
+### Upgrading from 3.x
+
+4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
+in resource-server mode: an audience that is not a URL now needs
+`--protected-resource-metadata-url`, and tokens without a `sub` claim need
+`--principal-claim`. Downstream servers must negotiate a supported protocol
+version, a resource URI two servers list must be read in qualified form, and
+`--request-timeout` no longer ends a started HTTP request.
+[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
+breaking change and how to roll back to 3.1.0. To stay on 3.x for now, pin
+`pmcp<4`.
+
 ### Upgrading from 2.x
 
 3.0.0 refuses several things 2.7.3 accepted. Most importantly, a repository's
 `.mcp.json`, `.pmcp/manifest.yaml` and `.mcp-gateway-policy.yaml` are ignored
 until you approve them with `pmcp trust approve <absolute path>`.
-[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
-breaking change (with a check, the fix and how to verify it), and how to roll
-back. To stay on 2.x for now, pin `pmcp<3`.
+The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md) has an upgrade
+checklist, a section for each breaking change (with a check, the fix and how
+to verify it), and how to roll back. To stay on 2.x for now, pin `pmcp<3`.
 
 > **Capability matching is built-in** — no API key needed. `gateway.request_capability`
 > uses a pure-Python matcher that can return direct CLI guidance for installed
@@ -253,11 +267,11 @@ character (U+0000 to U+001F, or DEL) left after that strip is refused, a
 backslash is refused anywhere in the URL, and, for a JWKS or metadata URL,
 so is any whitespace character (anything Python's `str.isspace` matches,
 so a trailing space, a no-break space or U+2028 too). A DNS name is not
-resolved (see below), and only the exact name `localhost` is treated as
-loopback: `*.localhost` is a name like any other and passes unresolved.
+resolved (see below); the names treated as loopback are `localhost`,
+`*.localhost`, `localhost6` and `ip6-localhost`. Port 0 is refused.
 Userinfo such as `user:pass@` is accepted and dropped. Everything else is
 refused, including plain `http://` to any host, loopback hosts too, and
-`https://` to `localhost` or a loopback address. (Plain `http://` to
+`https://` to a loopback name or address. (Plain `http://` to
 `localhost`, `127.0.0.0/8`, `[::1]` or `[::ffff:127.x.y.z]` is accepted in
 one place only: a URL the operator types into `gateway.auth_connect`.) For
 example, as a JWKS URL or a metadata URL:
@@ -273,11 +287,13 @@ example, as a JWKS URL or a metadata URL:
 | `http://127.0.0.1:8080/jwks.json` | refused: plain http |
 | `http://localhost/jwks.json` | refused: plain http |
 | `https://localhost/jwks.json` | refused: non-public host |
+| `https://app.localhost/jwks.json` | refused: non-public host |
 | `https://127.0.0.1/jwks.json` | refused: non-public host |
 | `https://10.0.0.5/jwks.json` | refused: non-public host |
 | `/.well-known/oauth-protected-resource` | refused: not an absolute http(s) URL |
 | `ftp://auth.example.com/jwks.json` | refused: not an absolute http(s) URL |
 | `https://auth.example.com:abc/jwks.json` | refused: invalid URL |
+| `https://auth.example.com:0/jwks.json` | refused: invalid URL |
 | `https://auth.example.com/key set.json` | refused: whitespace |
 | `https://xn--bcher-kva.example/jwks.json` | accepted |
 | `https://１２７.0.0.1/jwks.json` | refused: host not in canonical form |
@@ -558,8 +574,8 @@ Returns: Screenshot of google.com
                              ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                          PMCP                               │
-│  • 26 meta-tools (catalog, invoke, tasks, config, etc.)     │
-│  • Progressive disclosure (compact cards → full schemas)    │
+│  • 26 meta-tools by default (catalog, invoke, tasks, etc.)  │
+│  • Compact cards and on-demand argument summaries           │
 │  • Policy enforcement (allow/deny lists)                    │
 └────────────────────────────┬────────────────────────────────┘
                              │
@@ -567,8 +583,8 @@ Returns: Screenshot of google.com
         ▼                    ▼                    ▼
 ┌───────────────┐  ┌─────────────────┐  ┌─────────────────┐
 │  Explicit     │  │    Manifest     │  │  Custom Servers │
-│  autoStart    │  │   (90+ servers  │  │  (your own MCP  │
-│  servers      │  │   on-demand)    │  │  servers)       │
+│  autoStart    │  │   servers on    │  │  (your own MCP  │
+│  servers      │  │     demand      │  │  servers)       │
 └───────────────┘  └─────────────────┘  └─────────────────┘
 ```
 
@@ -577,14 +593,14 @@ The gateway discovers and manages all other servers.
 
 ### Why Single-Gateway?
 
-1. **No context bloat** - Claude sees 26 tools, not 50+
+1. **Compact discovery** - Search downstream tools through one catalog
 2. **No restarts** - Provision new servers without restarting Claude Code
-3. **Consistent interface** - All tools accessed via `gateway.invoke`
+3. **Consistent interface** - Call downstream tools through `gateway.invoke`
 4. **Policy control** - Centralized allow/deny rules
 
 ## Gateway Tools
 
-The gateway exposes **26 meta-tools** organized into four categories:
+The default interface defines **26 meta-tools**. Operator policy can narrow the set available to a client.
 
 Tool annotations are preserved as untrusted hints only; policy and safety notes
 continue to use PMCP's own risk model. When a tool schema omits `$schema`, PMCP
@@ -596,8 +612,8 @@ compliance matrix and next-revision tracking checklist.
 
 | Tool | Purpose |
 |------|---------|
-| `gateway.catalog_search` | Search available tools, returns compact capability cards with small metadata such as title, icons, execution hints, and schema dialect, plus additive compact CLI hints, registry candidates, and (with `include_offline=true`) manifest provision candidates (`manifest_candidates`) carrying `provisionable`/`provision_tool`/`requires_api_key`/`api_key_available`/`env_var` so an agent can provision the exact server |
-| `gateway.describe` | Get detailed schema and richer metadata for a specific tool, including output schema, annotations, execution/task support, icons, and schema dialect |
+| `gateway.catalog_search` | Search online tools for compact cards with availability, execution hints and schema dialect. A query may also return CLI hints and registry candidates. Set `include_offline=true` to include cached offline cards and, with a query, possible `manifest_candidates` |
+| `gateway.describe` | Get an argument summary and available metadata such as output schema, annotations, task support, icons and schema dialect |
 | `gateway.invoke` | Call a downstream tool with required argument key checking, including task-augmented execution for task-capable tools |
 | `gateway.refresh` | Reload backend configs and reconnect; refuses while requests or active MCP tasks are pending unless `force=true` |
 | `gateway.health` | Get gateway and server health status |
@@ -785,7 +801,11 @@ and hands back a *search* URL, because the issue may already exist.
 
 ## Progressive Disclosure Workflow
 
-PMCP follows a progressive disclosure pattern - start with natural language, get recommendations, drill down as needed.
+If you know the permitted tool ID and its current arguments, you can go
+straight to `gateway.invoke`. Check any task collection and audit requirements
+before calling. Otherwise, use `gateway.catalog_search` to find an operation
+or `gateway.request_capability` for CLI or server suggestions. The steps below
+illustrate one possible route.
 
 ### Step 1: Request a Capability
 
@@ -795,8 +815,8 @@ You: "I need to look up library documentation"
 gateway.request_capability({ query: "library documentation" })
 ```
 
-For local work where an installed native CLI is the right surface, PMCP returns
-compact CLI guidance and does not execute the command:
+PMCP can check for local CLIs and suggest servers without starting those
+servers. For example, it can suggest a Git command without executing it.
 
 ```
 gateway.request_capability({ query: "git commits", available_clis: ["git"] })
@@ -819,25 +839,13 @@ Returns:
 }
 ```
 
-After `status: "use_cli"`, use Bash/direct CLI. PMCP stops at guidance here:
-it does not execute the command and does not fetch full native help output for
-the normal compact path. If PMCP returns server candidates instead, continue
-with MCP provisioning, `gateway.describe`, and `gateway.invoke`.
+A `use_cli` response is a suggestion. Check that the command is available
+and permitted before running it. For a server candidate, check whether you can use
+an existing connection. Provisioning is a separate decision.
 
-Returns:
-```json
-{
-  "status": "candidates",
-  "candidates": [{
-    "name": "context7",
-    "candidate_type": "server",
-    "relevance_score": 0.95,
-    "is_running": true,
-    "reasoning": "Context7 provides up-to-date documentation for any package"
-  }],
-  "recommendation": "Use context7 - already running"
-}
-```
+For example, a `candidates` response may list `context7` for library
+documentation. Even when `is_running` is true, confirm that the server
+offers the operation you need.
 
 ### Step 2: Search Available Tools
 
@@ -899,12 +907,9 @@ Returns:
 }
 ```
 
-Use `cli_hints` as recommendations for Bash/direct CLI commands. They are not
-MCP tools, do not appear in `results`, and cannot be passed to
-`gateway.describe` or `gateway.invoke`. Start with either
-`gateway.request_capability` or `gateway.catalog_search`; when PMCP returns
-`use_cli` or matching `cli_hints`, that is enough context to switch to
-Bash/direct CLI. Otherwise stay on the MCP path.
+Treat `cli_hints` as suggestions for a local command. They cannot be passed to
+`gateway.describe` or `gateway.invoke`. Verify the operation and permissions
+before choosing a CLI or MCP tool.
 
 Registry-backed matches can appear as `registry_candidates` in
 `gateway.catalog_search` or as `status="candidates"` from
@@ -917,13 +922,23 @@ the latest published version. PMCP does not install, connect, or pass
 credentials for a registry result until you explicitly register and provision
 the selected server.
 
-### Step 3: Get Tool Details
+### Step 3: Check the Argument Summary if Needed
 
 ```
 gateway.describe({ tool_id: "context7::query-docs" })
 ```
 
+Calling `gateway.describe` may connect the server. It summarizes argument
+names, types and required flags. Nested constraints and allowed values can
+be missing. For example, an array of strings can require a specific format
+even if the card shows only the item type. Replace template placeholders
+with actual values. If a required choice is unclear, check the current
+downstream contract before calling.
+
 ### Step 4: Invoke the Tool
+
+The shipped `context7` and `playwright` entries leave the package version
+unpinned. Confirm the tool ID and arguments against the version you use.
 
 ```
 gateway.invoke({
@@ -932,16 +947,12 @@ gateway.invoke({
 })
 ```
 
-Downstream tool names and arguments come from the downstream server, not from
-PMCP; the shipped `context7` and `playwright` entries run the latest published
-package, so use `gateway.describe` for the current schema.
-
 ### Offline Tool Discovery
 
-When using `gateway.catalog_search`, you can discover tools from servers that haven't started yet:
+`gateway.catalog_search` returns online tool cards by default. Set
+`include_offline` to include cached cards for offline servers when available.
 
 ```
-// Search all tools including offline/lazy servers
 gateway.catalog_search({
   "query": "browser",
   "include_offline": true
@@ -949,15 +960,19 @@ gateway.catalog_search({
 ```
 
 This uses pre-cached tool descriptions from `.mcp-gateway/descriptions.yaml`,
-relative to the gateway's working directory. `pmcp refresh` writes to `.pmcp/`
-by default, so point it at the directory the gateway reads (see
-[Consiliency/pmcp#352](https://github.com/Consiliency/pmcp/issues/352)):
+relative to the gateway's working directory. `pmcp refresh` writes the same file
+by default, so run it from the directory the gateway runs in:
 
 ```bash
-pmcp refresh --cache-dir .mcp-gateway
+pmcp refresh
 ```
 
-**Note**: Cached tools show metadata only. Full schemas are available after the server starts (use `gateway.describe` to trigger lazy start).
+A cached `gateway.describe` summary lacks the argument schema. An empty
+argument list alone cannot tell you whether the tool accepts `{}`.
+
+A query with `include_offline=true` may also return `manifest_candidates`
+separately from tool cards. Check `provisionable`, `provision_tool`,
+`requires_api_key`, `api_key_available` and `env_var` when evaluating setup.
 
 The MCP Registry cache is stored separately, at
 `$XDG_CACHE_HOME/pmcp/registry-cache.json` (`~/.cache/pmcp/registry-cache.json`
@@ -990,7 +1005,7 @@ production discovery**; with the flag off, behavior is unchanged.
 
 ## Dynamic Server Provisioning
 
-PMCP can install and start MCP servers on-demand from a curated manifest of 90+ servers.
+PMCP can install and start MCP servers on-demand from a curated manifest.
 
 ### Example: Adding GitHub Support
 
@@ -1024,11 +1039,18 @@ the underlying entry still has `requires_api_key: true`. See
 
 ### Provisioning
 
-```bash
-# 1. Set API key (if required)
-export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
+If the operation needs a new server and you have approval to install and
+start it, use `gateway.provision` as a separate step.
 
-# 2. Provision via gateway
+Set the key if required in the shell that starts PMCP.
+
+```bash
+export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
+```
+
+Then call the gateway tool from your MCP client.
+
+```
 gateway.provision({ server_name: "github" })
 ```
 
@@ -1293,7 +1315,9 @@ below, so only a blob is guaranteed to arrive byte-identical.
 
 **Text.** Registered secret values are redacted, and the text is capped at
 the policy's `limits.max_output_bytes` with the same truncation marker as tool
-output. The patterns listed under the policy's `redaction.patterns` (in the
+output. If redaction expands the text past the limit, only the marker is
+returned. If the marker itself cannot fit, the resource read fails.
+The patterns listed under the policy's `redaction.patterns` (in the
 user policy or an approved project policy) are applied to it, each match
 replaced as it is in tool output. The built-in rules of tool-output redaction
 are not applied to resource text: neither the default patterns that stand in
@@ -1421,7 +1445,7 @@ Host support for MCP skills varies and is not qualified by this release.
 
 ## Available Servers
 
-The manifest includes 90+ servers that can be provisioned on-demand:
+These examples illustrate the servers available through the manifest.
 
 ### No API Key Required
 
@@ -1457,27 +1481,21 @@ The manifest includes 90+ servers that can be provisioned on-demand:
 | `airtable` | Spreadsheet database | `AIRTABLE_API_KEY` |
 | `hubspot` | CRM and marketing | `HUBSPOT_ACCESS_TOKEN` |
 | `twilio` | SMS and voice | `TWILIO_ACCOUNT_SID` |
-| `...and 70+ more` | Use `gateway.catalog_search` to explore | — |
 
 See `.env.example` for all supported environment variables.
 
 ## Code Execution Guidance
 
-PMCP includes built-in guidance to encourage models to use code execution patterns, reducing context bloat and improving workflow efficiency.
+If your host can call MCP tools from code, you can filter a large result
+locally and send just the relevant records to the model. The host supplies
+the runtime and determines which intermediate results enter model context.
 
 ### Guidance Layers
 
-**L0 (MCP Instructions)**: Brief philosophy in server instructions (~60-90 tokens)
-- "Write code to orchestrate tools - use loops, filters, conditionals"
-
-**L1 (Code Hints)**: Ultra-terse hints in search results (~8-12 tokens/card)
-- Single-word hints: "loop", "filter", "try", "poll" (cut to `max_hint_length`, default 8 characters)
-
-**L2 (Code Snippets)**: Minimal examples in describe output (~40-80 tokens, opt-in)
-- 3-4 line code examples showing practical usage
-
-**L3 (Methodology Resource)**: Full guide (lazy-loaded, 0 tokens)
-- Accessible via `pmcp://guidance/code-execution` resource
+- **L0** carries workflow guidance in MCP server instructions.
+- **L1** adds short code hints to matching search results.
+- **L2** adds examples to selected `gateway.describe` results.
+- **L3** provides the guide on demand at `pmcp://guidance/code-execution`.
 
 ### Guidance Configuration
 
@@ -1487,7 +1505,7 @@ Create `~/.claude/gateway-guidance.yaml`:
 guidance:
   level: "minimal"  # Options: "off", "minimal", "standard"
 
-  layers:
+  layers:                    # set by `level`; values here have no effect
     mcp_instructions: true   # L0 philosophy
     code_hints: true         # L1 hints
     code_snippets: false     # L2 examples (default: off)
@@ -1498,10 +1516,16 @@ guidance:
   # custom_instructions: "..."     # optional: replaces the default L0 workflow text
 ```
 
-**Levels**:
-- `minimal` (default): L0 + L1 (~230 tokens overhead)
-- `standard`: L0 + L1 + L2 (~290 tokens overhead)
-- `off`: No guidance
+The default `minimal` preset enables L0, L1 and L3. The `standard` preset adds L2.
+The `off` preset clears all four layer flags. In ordinary profiles the
+startup snapshot remains visible, even for an empty index. Default workflow
+hints mention only controls permitted by gateway policy.
+
+With L0 enabled, `custom_instructions` replaces the default workflow even
+when the index is empty. An empty string suppresses those hints. PMCP keeps
+operator text verbatim, so check that it names controls available to your
+clients. Mentioning a control never grants access. The scoped advisor uses
+its own fixed instructions.
 
 `level` is a preset that sets all four `layers` flags, and it is applied after
 the file is read, so it overrides whatever `layers:` says: `level: minimal`
@@ -1517,15 +1541,18 @@ pmcp guidance --telemetry on|off           # Feedback telemetry
 pmcp guidance --feedback-submission on|off # Let PMCP post feedback (default: off)
 ```
 
-`pmcp guidance` prints both switches, and each `--` form above persists the
-decision to `~/.claude/gateway-guidance.yaml` before printing the new state. See
+`pmcp guidance` prints both switches. The `--telemetry` and
+`--feedback-submission` options save your settings in
+`~/.claude/gateway-guidance.yaml` before printing the new state. See
 [Feedback Telemetry](#feedback-telemetry) for what submission requires.
 
 ### Token Budget
 
-- **Minimal mode**: ~230 tokens typical workflow (L0 + a 15-card search)
-- **Standard mode**: ~290 tokens (L0 + search + 1 describe)
-- **80% reduction** vs loading all tool schemas upfront!
+`pmcp guidance --show-budget` prints estimates. To measure the effect for
+your workload, compare PMCP and direct MCP connections on the same tasks
+with the same host, model, tools and permissions. Record which definitions
+the host defers, how much intermediate output the model sees, and the cost
+per correct answer including failed attempts.
 
 ## Configuration
 
@@ -1613,6 +1640,22 @@ operator supplies it — so no overlay can unilaterally relax a credential the
 entry never declared relaxable. A server naming its own credential as its own
 relaxer is ignored, and an unset, empty, or unexpanded `${VAR}` value fails
 closed: the credential stays required.
+
+A server listed in your MCP config with its own `command` (or `url`) that is
+the manifest's server, but works without the key the manifest requires, needs
+only this (it replaces the manifest entry, so pmcp then knows no key, keywords
+or install command for that name; without a `command` in your MCP config, add
+`command` and `args` here too):
+
+```yaml
+servers:
+  brightdata:
+    requires_api_key: false
+```
+
+Run `gateway.refresh` afterwards. An MCP config entry that runs something else
+than the manifest's server, or that carries a credential of its own in `args`,
+`env` or `headers`, needs no declaration for its first start by a tool call.
 
 Overlay loading is **fail-soft**: a missing file is skipped silently, and a
 malformed file logs a warning and is skipped; so does a single entry that pmcp
@@ -2139,12 +2182,20 @@ For service users, `~/.config/pmcp/pmcp.env` is ideal for shared tokens used by 
 
 A credential lookup reads the current user store, so a key you add, rotate or
 delete there is used the next time pmcp starts the server that needs it
-(`gateway.restart_server`, `gateway.connect_server`, `gateway.refresh`); the
-gateway itself need not restart. Only those calls read the store again: a lazy
-server's first start and the automatic reconnect after a crash reuse the
-credential resolved at the gateway's start or its last `gateway.refresh`, and
-`gateway.connect_server` leaves an already-running server as it is, so run
-`gateway.refresh` or `gateway.restart_server` after a rotation. A variable in the gateway's own environment
+(`gateway.restart_server`, `gateway.connect_server`, `gateway.provision`,
+`gateway.refresh`, or the first tool call to a lazy server); the
+gateway itself need not restart. If a required key is missing, or the store
+cannot be read, a tool call to a lazy server starts nothing: `gateway.invoke`
+answers with the `auth_state`, `missing_env_vars` and `next_step` that
+`gateway.connect_server` gives, and `gateway.describe` names them in its error,
+or in `safety_notes` next to a cached description. Only the credential is read
+again: what starts is the server as it was last loaded, so an edit to a config
+file or manifest overlay needs `gateway.refresh`. The automatic reconnect after
+a crash still reuses the credential the server was started with, and
+`gateway.connect_server` leaves an already-running server as it is (its
+`next_step` names `gateway.restart_server` when the server's credential or
+configuration has changed), so run `gateway.refresh` or
+`gateway.restart_server` after a rotation. A variable in the gateway's own environment
 (your shell, systemd `EnvironmentFile=`, a launcher that sources a file) or in
 `~/.env` still wins and stays fixed until the gateway restarts. Deleting one
 store entry is not revocation if a lower layer (the project `.env.pmcp`) or a
@@ -2181,7 +2232,11 @@ at the next restart of the server, without restarting the gateway.
   `~/.local/bin/op`; or `"op_path": "/path/to/op"` at the top level of your
   user `.mcp.json` or `-c` config. The binary and every directory above it
   must be owned by root or you and not group- or world-writable. Never a
-  `PATH` search.
+  `PATH` search. If a config that may set `op_path` cannot be read or parsed,
+  every reference is refused (`op_path_unknown`) until you fix the file and run
+  `gateway.refresh`. `pmcp doctor` names the file if it is your user config or
+  `PMCP_CONFIG`, and then exits 1 even when you use no reference; for a `-c`
+  file, see the gateway log.
 - **Where references are resolved**: the credential a server looks up (its
   `secret_key`/`env_var`) when it comes from your user store, and the own
   `env` of a server whose entry in YOUR config (user scope or `-c`, or your
@@ -2201,7 +2256,7 @@ at the next restart of the server, without restarting the gateway.
   `token_invalid`, `op_missing`, `op_untrusted`, `auth_failed`, `not_found`,
   `rate_limited`, `network`, `timeout`, `output_invalid`,
   `reference_unsupported`, `reference_not_allowed_here`,
-  `remote_reference_unsupported`), is not started, and a running instance
+  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`), is not started, and a running instance
   is left running by a failed restart or refresh. Never a stale value, an
   empty one, or the literal reference.
 - **Remote servers**: a reference in a remote header is refused in this
@@ -2318,11 +2373,13 @@ resolved from `op://` -- in a header.
   keeps it until the provider accepts it, also when the server's command or
   package changed: the evidence is about the value. A key re-enabled at the
   provider with the same value is cleared by the next check that is answered
-  200 (`gateway.restart_server` makes one) or by a gateway restart.
+  200 (`gateway.restart_server` makes one, if the key is still one pmcp checks:
+  see below) or by a gateway restart.
 - It also ends when the server is started without the key, and when the key is
   gone from every layer and no instance runs, which `gateway.connect_server`,
-  `gateway.restart_server`, `gateway.provision` and `gateway.refresh` notice
-  (the first three then answer `missing_auth`, as without a rejection). While an
+  `gateway.restart_server`, `gateway.provision`, `gateway.refresh` and a
+  `gateway.invoke` that would start the server notice (all but `gateway.refresh`
+  then answer `missing_auth`, as without a rejection). While an
   instance still runs with the rejected key, it stays. A remote server connected
   under the name, and a config entry removed at `gateway.refresh` whose server no
   longer runs, reset it.
@@ -2571,7 +2628,7 @@ project storage and reference only placeholders from config:
 `${TENANT_CODE_MODE_MCP_TOKEN}` and `${TENANT_CODE_MODE_TENANT_ID}`. Use
 `pmcp secrets set ... --scope project` or `gateway.auth_connect` to populate
 env-store values (a key also in your user store wins over the project's; see
-[MIGRATING.md](MIGRATING.md#a-project-file-supplies-credentials-only)); the
+[the 2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md#a-project-file-supplies-credentials-only)); the
 gateway does not select a per-tenant env file itself
 (see [Auth And Elicitation](#auth-and-elicitation)). PMCP diagnostics report missing
 field or env-var names such as
@@ -2609,12 +2666,13 @@ pmcp status --probe             # Actively connect to each configured server
 # View logs (reads .pmcp/logs/gateway.log in the current directory)
 pmcp logs
 pmcp logs --follow              # Live tail
-pmcp logs --tail 100            # Last 100 lines (default 50)
-pmcp logs --level error         # Filter by level
+pmcp logs --tail 100            # Last 100 matching lines (default 50)
+pmcp logs --level warn          # Only that level: debug, info, warn or error
+                                # (a line whose level cannot be read is kept)
 pmcp logs --server github       # Filter by server name
 
-# Regenerate cached tool descriptions (default cache dir: .pmcp; the gateway
-# reads .mcp-gateway, so pass --cache-dir .mcp-gateway for offline discovery)
+# Regenerate the cached tool descriptions the gateway uses for offline discovery
+# (default cache dir: .mcp-gateway, relative to the current directory)
 pmcp refresh
 pmcp refresh --server github    # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
@@ -2713,9 +2771,10 @@ Other environment variables:
 
 Use `pmcp doctor` to diagnose common PMCP startup and connectivity issues. It checks:
 
-- `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it)
+- `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it). If the gateway runs with `--lock-dir` or `PMCP_LOCK_DIR`, give doctor the same one: `pmcp doctor --lock-dir /custom/path`
 - `mode`: detects local command-mode MCP config conflicts when a shared PMCP system service is running
 - `http`: probes the unauthenticated `/health` endpoint derived from `PMCP_GATEWAY_URL` or `http://127.0.0.1:3344/mcp`
+- `trust`: names each project file pmcp is ignoring because you have not approved its current content (`.mcp.json`, `.pmcp/manifest.yaml`, `.mcp-gateway-policy.yaml` or `.json`), with the `pmcp trust approve` command to run once you have read it
 - `remote`: detects unresolved remote downstream header environment references
 - `install`: detects conflicting `uv tool` and `pip --user` installs
 
@@ -2909,7 +2968,8 @@ In more detail:
   `supported` means the installed MCP SDK's streamable HTTP client accepts the
   limit (`max_sse_event_size`, SDK 2.3.0 and later) and pmcp passed it.
   `unsupported` means pmcp could not pass it: the streamable HTTP client of SDK
-  2.2, and the legacy HTTP+SSE client of every SDK version. `unsupported`
+  2.2, and the legacy HTTP+SSE client with every SDK version (the one in SDK
+  2.4 accepts a limit, but pmcp does not pass it yet). `unsupported`
   makes no claim either way; the SDK or httpx2 may apply its own limit. An
   event over that limit then ends as an ordinary downstream error or
   disconnect, as before, and raising `PMCP_MAX_SSE_EVENT_SIZE_BYTES` does not
@@ -3006,7 +3066,7 @@ pmcp/
 │   │   └── http.py           # Streamable HTTP transport
 │   ├── auth.py               # HTTP auth modes (shared-secret, resource-server)
 │   └── manifest/
-│       ├── manifest.yaml     # Server manifest (90+ servers)
+│       ├── manifest.yaml     # Server manifest
 │       ├── loader.py         # Manifest loading and overlays
 │       ├── installer.py      # Server provisioning
 │       └── environment.py    # Platform/CLI detection

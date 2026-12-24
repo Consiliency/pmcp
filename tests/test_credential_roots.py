@@ -19,6 +19,8 @@ import asyncio
 import copy
 import itertools
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -4721,3 +4723,468 @@ def test_every_home_scoped_access_is_judged_again_after_warming(
     assert refused(result), f"{name} answered after HOME was refused: {result!r}"
     assert "PLANTED_372" not in repr(result)
     assert _tree(base) == before, f"{name} changed the tree under a refused HOME"
+
+
+# --------------------------------------------------------------------------- #
+# No home directory at all (see Consiliency/pmcp#382): HOME unset and no passwd
+# entry, as in a container run with an arbitrary uid. pmcp starts without the
+# operator's files. An unknown home is refused like any other that is not the
+# operator's: it is never a path, and never equal to anything.
+# --------------------------------------------------------------------------- #
+
+#: Runs the CLI as such a process does, from before pmcp is imported.
+_NO_HOME_PRELUDE = """
+import os, sys
+for name in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+    os.environ.pop(name, None)
+try:
+    import pwd
+except ImportError:
+    pass
+else:
+    def _missing(uid):
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+    pwd.getpwuid = _missing
+"""
+_NO_HOME_CLI = (
+    _NO_HOME_PRELUDE
+    + "from pmcp.cli import main\nsys.argv = ['pmcp', *sys.argv[1:]]\nmain()\n"
+)
+
+
+def _run_without_home(
+    code: str, cwd: Path, *argv: str, stdin: str = ""
+) -> subprocess.CompletedProcess[str]:
+    kept = ("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")
+    return subprocess.run(
+        [sys.executable, "-c", code, *argv],
+        cwd=cwd,
+        env={name: os.environ[name] for name in kept if name in os.environ},
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def _plant_operator_lookalikes(project: Path) -> None:
+    """Every home-scoped file, where the working directory or a literal ``~``
+    in it would supply it if an unknown home became either."""
+    for base in (project, project / "~"):
+        base.mkdir(exist_ok=True)
+        _plant_home_files(base)
+        (base / ".mcp.json").write_text(
+            '{"mcpServers": {"planted372": {"command": "echo"}}}'
+        )
+        (base / ".claude" / "gateway-policy.yaml").write_text(
+            "servers:\n  denylist: [planted372]\n"
+        )
+
+
+@pytest.fixture
+def no_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """This process with no home directory, inside a planted project."""
+    from pmcp import home_identity, trust_store
+
+    project = tmp_path.resolve() / "project"
+    project.mkdir()
+    _plant_operator_lookalikes(project)
+    for name in (
+        *("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"),
+        *("XDG_CACHE_HOME", "XDG_DATA_HOME", "UV_TOOL_DIR"),
+        *("PLANTED_372", "NEW_372", "PMCP_CONFIG", "PMCP_MANIFEST_PATH"),
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if os.name == "posix":
+        import pwd
+
+        def missing(uid: int) -> Any:
+            raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+        monkeypatch.setattr(pwd, "getpwuid", missing)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(env_store, "_PINNED_USER_STORE", None)
+    home_identity.reset_home_warning()
+    home_identity.forget_home_verdicts()
+    trust_store.reset_launch_directory()
+    with pytest.raises(RuntimeError):
+        Path.home()  # the fixture's own premise
+    return project
+
+
+def test_pmcp_version_works_without_a_home_directory(tmp_path: Path) -> None:
+    done = _run_without_home(_NO_HOME_CLI, tmp_path, "--version")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("pmcp ")
+    assert "Traceback" not in done.stderr
+    assert done.stderr.count("set HOME to a plain absolute path") == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_gateway_without_a_home_directory_names_the_remedy(tmp_path: Path) -> None:
+    done = _run_without_home(_NO_HOME_CLI, tmp_path)
+    assert done.returncode == 1
+    assert "Traceback" not in done.stderr
+    fatal = [line for line in done.stderr.splitlines() if line.startswith("Fatal")]
+    assert len(fatal) == 1
+    assert "home directory could not be determined" in fatal[0]
+    assert "set HOME" in fatal[0] and "--lock-dir" in fatal[0]
+    assert not list(tmp_path.rglob("gateway.lock"))
+
+
+def test_the_gateway_serves_without_a_home_directory_given_a_lock_dir(
+    tmp_path: Path,
+) -> None:
+    """It answers over stdio, and nothing the project holds counts as the
+    operator's: each file is ignored until approved, or never looked at."""
+    project = tmp_path.resolve() / "project"
+    project.mkdir()
+    _plant_operator_lookalikes(project)
+    before = _tree(project)
+    lock_dir = tmp_path.resolve() / "lock"
+    lock_dir.mkdir()
+    hello = (
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":'
+        '"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n'
+    )
+    done = _run_without_home(
+        _NO_HOME_CLI, project, "--lock-dir", str(lock_dir), stdin=hello
+    )
+    assert done.returncode == 0, done.stderr
+    assert '"serverInfo"' in done.stdout
+    assert "Traceback" not in done.stderr
+    assert (lock_dir / "gateway.lock").exists()
+    assert "Ignoring project .mcp.json" in done.stderr
+    assert "Ignoring project manifest overlay" in done.stderr
+    assert "server 'planted372'" not in done.stderr
+    after = _tree(project)
+    assert {path: after[path] for path in before} == before
+    created = {Path(path).relative_to(project).parts[:2] for path in after} - {
+        Path(path).relative_to(project).parts[:2] for path in before
+    }
+    assert created <= {(".pmcp", "logs")}
+
+
+def test_the_import_time_defaults_without_a_home_are_empty_and_keep_their_identity(
+    tmp_path: Path,
+) -> None:
+    """The policy defaults stay the module's own marker objects, so a home that
+    appears later is still read live, and a replaced value is still the caller's."""
+    code = _NO_HOME_PRELUDE + (
+        "from pathlib import Path\n"
+        "from pmcp.config import loader\n"
+        "from pmcp.manifest import loader as manifest\n"
+        "from pmcp.policy import policy\n"
+        "assert loader.DEFAULT_USER_CONFIG_PATHS == []\n"
+        "assert manifest.DEFAULT_USER_MANIFEST_PATHS == []\n"
+        "assert list(policy.USER_POLICY_PATHS) == []\n"
+        "assert type(policy.USER_POLICY_PATHS) is policy._FrozenDefault\n"
+        "assert policy.USER_POLICY_PATHS is policy._FROZEN_USER_POLICY_PATHS\n"
+        "assert tuple(policy.USER_POLICY_PATHS) is not policy.USER_POLICY_PATHS\n"
+        "assert list(policy.DEFAULT_POLICY_PATHS) == policy.PROJECT_POLICY_PATHS\n"
+        "assert policy._user_policy_paths() == set()\n"
+        "home = Path(sys.argv[1])\n"
+        "os.environ['HOME'] = os.environ['USERPROFILE'] = str(home)\n"
+        "assert policy._user_policy_paths() == {\n"
+        "    home / tail for tail in policy._USER_POLICY_TAILS}\n"
+        "policy.USER_POLICY_PATHS = tuple(policy.USER_POLICY_PATHS)\n"
+        "assert policy._user_policy_paths() == set()\n"
+        "print('ok')\n"
+    )
+    home = tmp_path.resolve() / "home"
+    home.mkdir()
+    done = _run_without_home(code, tmp_path, str(home))
+    assert (done.returncode, done.stdout) == (0, "ok\n"), done.stderr
+
+
+def test_an_unknown_home_is_nobodys_directory(
+    no_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not the working directory, not a root, not a literal ``~``, and not equal
+    to a second unknown home."""
+    from pmcp import home_identity
+
+    assert home_identity.examinable_home() is None
+    assert home_identity.checkout_controlling_home() is None
+    assert home_identity.home_is_operators() is False
+    assert home_identity.home_is_unknown() is True
+    assert home_identity.optional_operator_home() is None
+    assert home_identity.optional_home_path(".mcp.json") is None
+    assert home_identity.spelled_home() is None
+    for directory in (no_home, no_home / "~", no_home.parent, "/", ".", "~", ""):
+        assert not home_identity.is_home(directory)
+        assert not home_identity.is_operator_owned(directory)
+    # The refusal every reader decides on, and one line for a person.
+    for _ in range(2):
+        with pytest.raises(home_identity.HomeInsideCheckoutError) as refused:
+            home_identity.home_path(".config")
+        assert refused.value.reason == home_identity.HOME_NOT_PLAIN
+        with pytest.raises(home_identity.HomeInsideCheckoutError):
+            home_identity.HomePin(".config")
+    err = capsys.readouterr().err
+    assert err.count("Ignoring the operator's files") == 1
+    assert home_identity.HOME_UNKNOWN in err
+
+
+@pytest.mark.parametrize("name", sorted(_home_scoped_accessors(Path("/")).keys()))
+def test_every_home_scoped_access_refuses_an_unknown_home(
+    name: str, no_home: Path
+) -> None:
+    access, refused = _home_scoped_accessors(no_home)[name]
+    before = _tree(no_home)
+    try:
+        result: Any = access()
+    except Exception as exc:  # noqa: BLE001 - the refusal is the result
+        result = exc
+    assert refused(result), f"{name} answered without a home: {result!r}"
+    assert "PLANTED_372" not in repr(result)
+    assert _tree(no_home) == before
+
+
+def test_no_approval_counts_without_a_home_directory(no_home: Path) -> None:
+    """A store the project ships, wherever a guessed home would find it,
+    approves nothing, and no approval can be recorded."""
+    from pmcp import package_approvals, trust_store
+    from pmcp.config.loader import load_configs
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.project_consent import read_and_gate
+
+    config = no_home / ".mcp.json"
+    content = config.read_bytes()
+    policy = no_home / ".mcp-gateway-policy.yaml"
+    policy.write_text("servers:\n  denylist: [planted372]\n")
+    for base in (no_home, no_home / "~"):
+        (base / ".config" / "pmcp" / "trust.json").write_text(
+            _approval_for(config, content)
+        )
+    before = _tree(no_home)
+    assert trust_store.is_approved(config, content) is False
+    with pytest.raises(trust_store.TrustStoreError):
+        trust_store.record(config, content, "user", "approved")
+    with pytest.raises(trust_store.TrustStoreError):
+        package_approvals.list_package_approvals()
+    allowed, decision = read_and_gate(config, "project_mcp_json")
+    assert allowed is None and decision.allowed is False
+    assert load_configs(project_root=no_home) == []
+    # Neither the project's policy nor `.claude/gateway-policy.yaml` under the
+    # working directory is applied as the operator's.
+    assert PolicyManager(project_root=no_home).is_server_allowed("planted372")
+    assert _tree(no_home) == before
+
+
+def test_a_dotenv_is_the_projects_without_a_home_directory(no_home: Path) -> None:
+    """Never the operator's ``~/.env``, so never loaded into the environment."""
+    dotenv = no_home / ".env"
+    dotenv.write_text("PLANTED_372=1\n")
+    env_store.load_discovered_dotenv(dotenv)
+    assert "PLANTED_372" not in os.environ
+
+
+def test_a_tilde_path_is_not_taken_literally_without_a_home_directory(
+    no_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.config.loader import set_startup_policy
+    from pmcp.manifest.loader import _overlay_manifest_paths
+    from pmcp.types import StartupPolicyOperation
+
+    monkeypatch.setenv("PMCP_MANIFEST_PATH", "~/.pmcp/manifest.yaml")
+    monkeypatch.setattr(env_store, "env_key_is_operator_supplied", lambda _name: True)
+    notices: list[str] = []
+    found = _overlay_manifest_paths(notices, no_home)
+    assert [scope for scope, _path in found] == ["project"]
+    assert len(notices) == 1 and "use an absolute path" in notices[0]
+
+    before = _tree(no_home)
+    preview = set_startup_policy(
+        StartupPolicyOperation(
+            operation="add", names=["planted372"], path="~/.mcp.json", dry_run=False
+        ),
+        no_home,
+    )
+    assert preview.ok is False
+    assert _tree(no_home) == before
+
+
+def test_the_singleton_lock_without_a_home_directory(
+    no_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No default is guessed; an explicit directory works."""
+    from pmcp import home_identity, identity
+
+    monkeypatch.setattr(identity, "_LOCK_FD", None)
+    monkeypatch.setattr(identity, "_LOCK_FILE", None)
+    before = _tree(no_home)
+    with pytest.raises(home_identity.HomeInsideCheckoutError) as refused:
+        identity.acquire_singleton_lock(None)
+    assert "set HOME" in str(refused.value) and "--lock-dir" in str(refused.value)
+    assert _tree(no_home) == before
+    explicit = no_home.parent / "lock"
+    assert identity.acquire_singleton_lock(explicit) is True
+    try:
+        assert (explicit / "gateway.lock").exists()
+    finally:
+        identity.release_singleton_lock()
+
+
+def test_an_unknown_home_is_not_remembered(
+    no_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asked again on every use, both ways; a pin keeps the home it was taken
+    under and never becomes the unknown one."""
+    from pmcp import home_identity
+
+    home = no_home.parent / "home"
+    home.mkdir()
+    assert home_identity.optional_operator_home() is None
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert home_identity.optional_operator_home() == home
+    pin = home_identity.HomePin(".config")
+    monkeypatch.delenv("HOME")
+    monkeypatch.delenv("USERPROFILE")
+    assert home_identity.optional_operator_home() is None
+    assert pin.path() == home / ".config"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="HOME is POSIX's variable")
+@pytest.mark.parametrize("spelled", ["~", "~nosuchuser382"])
+def test_a_home_that_is_only_a_tilde_is_refused(
+    spelled: str, no_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pathlib finds no home there (or, on 3.14, a relative one)."""
+    from pmcp import home_identity
+
+    (no_home / spelled).mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", spelled)
+    assert home_identity.optional_operator_home() is None
+    assert not home_identity.is_home(no_home / spelled)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="HOME is POSIX's variable")
+@pytest.mark.parametrize(
+    ("spelled", "home", "operators"),
+    [
+        ("", "/", True),  # expanduser's own reading of an empty HOME
+        ("relative", "relative", False),
+        ("/nonexistent-382/home", "/nonexistent-382/home", False),
+    ],
+)
+def test_a_home_that_is_set_is_read_as_before(
+    spelled: str,
+    home: str,
+    operators: bool,
+    no_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Odd as it is, HOME is set: what pmcp did with each before #382."""
+    from pmcp import home_identity
+
+    (no_home / "relative").mkdir()
+    monkeypatch.setenv("HOME", spelled)
+    assert home_identity.spelled_home() == Path(home)
+    found = home_identity.optional_operator_home()
+    assert found == (Path(home) if operators else None)
+    err = capsys.readouterr().err
+    assert err.count(home_identity.HOME_NOT_PLAIN) == (0 if operators else 1)
+
+
+def _registry_answer() -> Any:
+    from pmcp.manifest.registry import (
+        RegistryCache,
+        RegistryPackage,
+        RegistryServerEntry,
+    )
+
+    entry = RegistryServerEntry(
+        name="Orrery 382",
+        description="orrery382 integration",
+        packages=[RegistryPackage(identifier="@example/orrery382", transport="stdio")],
+    )
+    return RegistryCache(
+        schema_version="registry-cache.v1",
+        source_endpoint="https://registry.invalid",
+        fetched_at="2026-12-24T00:00:00Z",
+        servers=[entry],
+    )
+
+
+@pytest.fixture
+def registry_fetch(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The live registry, answered here; the endpoints it was asked for."""
+    from pmcp.tools import handlers
+
+    asked: list[str] = []
+
+    async def fetch(endpoint: str, **_options: Any) -> Any:
+        asked.append(endpoint)
+        return _registry_answer()
+
+    monkeypatch.setattr(handlers, "fetch_registry_servers", fetch)
+    return asked
+
+
+@pytest.mark.parametrize("xdg_cache_home", [None, "~/.cache"])
+async def test_the_registry_tools_answer_without_a_home_directory(
+    xdg_cache_home: str | None,
+    no_home: Path,
+    registry_fetch: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The registry cache lives under home: with none there is no cache, so a
+    search asks the registry instead of failing."""
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.tools.handlers import GatewayTools
+    from tests.test_tools import MockClientManager
+
+    if xdg_cache_home is not None:
+        monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home)
+    # No CLI of the host is probed: one (`az`) writes its device id under the
+    # working directory when it has no HOME.
+    monkeypatch.setenv("PATH", str(no_home.parent / "no-clis"))
+    before = _tree(no_home)
+    tools = GatewayTools(
+        client_manager=MockClientManager(),  # type: ignore[arg-type]
+        policy_manager=PolicyManager(),
+    )
+    catalog = await tools.catalog_search({"query": "orrery382"})
+    assert "orrery382" in catalog.model_dump_json()
+    found = await tools.search_registry({"query": "orrery382"})
+    assert [result.package for result in found.results] == ["@example/orrery382"]
+    candidates = await tools._registry_candidates_for_query("orrery382")
+    assert len(candidates) == 1  # request_capability's registry tier
+    assert len(registry_fetch) == 3
+    assert _tree(no_home) == before
+
+
+@pytest.mark.parametrize("xdg_cache_home", [None, "~/.cache"])
+def test_the_registry_cache_without_a_home_directory_is_no_cache(
+    xdg_cache_home: str | None, no_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing read, nothing written, no other directory used -- and an
+    explicit path still works."""
+    from pmcp.manifest.registry import load_registry_cache, save_registry_cache
+
+    if xdg_cache_home is not None:
+        monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home)
+    for base in (no_home, no_home / "~"):
+        planted = base / ".cache" / "pmcp" / "registry-cache.json"
+        save_registry_cache(_registry_answer(), planted)
+    before = _tree(no_home.parent)
+    assert load_registry_cache() is None
+    save_registry_cache(_registry_answer())
+    assert _tree(no_home.parent) == before
+    explicit = load_registry_cache(planted)
+    assert explicit is not None and len(explicit.servers) == 1
+
+
+def test_the_refusals_name_what_is_missing_without_a_home_directory(
+    no_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pmcp import home_identity, trust_store
+
+    with pytest.raises(trust_store.TrustStoreError) as refused:
+        trust_store.trust_store_path()
+    assert home_identity.HOME_UNKNOWN in str(refused.value)
+    assert home_identity.HOME_NOT_PLAIN not in str(refused.value)
+    assert "No user policy applies." in capsys.readouterr().err

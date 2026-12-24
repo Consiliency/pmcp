@@ -23,7 +23,7 @@ spec.loader.exec_module(reports)
 
 
 def produce(
-    tmp_path: Path, source: str, *, workers: int = 2
+    tmp_path: Path, source: str, *, workers: int = 2, restarts: int | None = 0
 ) -> tuple[Path, subprocess.CompletedProcess[str]]:
     # Copy the exact plugin/package shape used by CI. No checkout PYTHONPATH.
     tests = tmp_path / "tests"
@@ -49,7 +49,8 @@ def produce(
             str(workers),
             "--dist",
             "loadfile",
-            "--max-worker-restart=0",
+            # None keeps xdist's default, as CI's own command does.
+            *([] if restarts is None else [f"--max-worker-restart={restarts}"]),
             "-p",
             "tests.ci_diagnostics",
             "--junitxml=" + str(raw / "junit.xml"),
@@ -142,6 +143,42 @@ def test_c_unexecuted(): pass
     assert len(crashed) == 1
     assert crashed[0]["completed"] >= 1
     assert crashed[0]["selected"] >= 1
+    reports.sanitize_junit((raw / "junit.xml").read_bytes())
+
+
+def test_default_restart_adds_the_replacement_to_the_crashed_worker(
+    tmp_path: Path,
+) -> None:
+    # loadfile hands the crashed file's unfinished tests, including the one that
+    # crashed, to the replacement. The marker makes the crash happen only once.
+    raw, result = produce(
+        tmp_path,
+        """import os
+from pathlib import Path
+MARKER = Path(__file__).with_name("crashed-once")
+def test_a_completed(): pass
+def test_b_crashes_once():
+    if not MARKER.exists():
+        MARKER.touch()
+        os._exit(17)
+def test_c_after_the_crash(): pass
+""",
+        restarts=None,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    timing = reports.sanitize_timings(raw)
+    workers = {w["worker"]: w for w in timing["workers"]}
+    # Two started, three recorded: the replacement neither overwrites the
+    # crashed worker's evidence nor raises the expected count.
+    assert timing["expected_workers"] == 2
+    assert set(workers) == {"gw0", "gw1", "gw2"}
+    [crashed] = [w for w in timing["workers"] if w["crashed"]]
+    assert crashed["worker"] != "gw2" and crashed["completed"] == 1
+    replacement = workers["gw2"]
+    assert replacement["finished"] and not replacement["crashed"]
+    assert replacement["completed"] == 2
+    # Every test passed in the end, but the run is still not complete evidence.
+    assert timing["complete"] is False
     reports.sanitize_junit((raw / "junit.xml").read_bytes())
 
 

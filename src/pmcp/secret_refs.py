@@ -142,10 +142,12 @@ def capture_startup_environment() -> None:
 
 def reset_for_tests() -> None:
     """Forget the captured startup state, the token cache and resolvers. **Test-only.**"""
-    global _CREDENTIALS_DIRECTORY, _CAPTURED, _OPERATOR_OP_PATH
+    global _CREDENTIALS_DIRECTORY, _CAPTURED
+    global _OPERATOR_OP_PATH, _OPERATOR_OP_PATH_KNOWN
     _CREDENTIALS_DIRECTORY = None
     _CAPTURED = False
     _OPERATOR_OP_PATH = None
+    _OPERATOR_OP_PATH_KNOWN = True
     _TOKEN_CACHE.clear()
     _RESOLVERS.clear()
     _test_overrides.clear()
@@ -427,12 +429,23 @@ DEFAULT_OP_PATHS = (
 #: ``op_path`` from an operator config (user-scope ``.mcp.json`` or ``-c``),
 #: set by the config loader. Never from the environment or a repository file.
 _OPERATOR_OP_PATH: str | None = None
+#: ``False`` when a config that decides ``op_path`` could not be read or parsed.
+_OPERATOR_OP_PATH_KNOWN = True
 
 
-def set_operator_op_path(path: str | None) -> None:
-    """Record the operator's ``op_path`` (from a user-scope or ``-c`` config)."""
-    global _OPERATOR_OP_PATH
+def set_operator_op_path(path: str | None, *, known: bool = True) -> None:
+    """Record the operator's ``op_path`` (from a user-scope or ``-c`` config).
+
+    ``known=False``: a config that may set it cannot be read or parsed. No
+    ``op`` runs until a load can tell (Consiliency/pmcp#501).
+    """
+    global _OPERATOR_OP_PATH, _OPERATOR_OP_PATH_KNOWN
+    # In this order: a reader in between never sees "known" with no path.
+    if not known:
+        _OPERATOR_OP_PATH_KNOWN = False
     _OPERATOR_OP_PATH = path or None
+    if known:
+        _OPERATOR_OP_PATH_KNOWN = True
 
 
 def _expand_home(spelled: str) -> str | None:
@@ -488,8 +501,12 @@ def trusted_op_executable() -> str:
     An explicit ``op_path`` that is absent is ``op_missing``; one that fails
     the trust check is ``op_untrusted`` -- never a fallback to the search list.
     The search list: the first path that exists and passes; none present
-    ``op_missing``; present but none trusted ``op_untrusted``.
+    ``op_missing``; present but none trusted ``op_untrusted``. While the
+    operator's ``op_path`` is unknown, ``op_path_unknown``: never the search
+    list in its place.
     """
+    if not _OPERATOR_OP_PATH_KNOWN:
+        raise CredentialUnavailableError(cs.OP_PATH_UNKNOWN)
     explicit = _OPERATOR_OP_PATH
     if explicit is not None:
         candidates = [explicit]

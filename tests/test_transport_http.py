@@ -111,16 +111,30 @@ class TestHealthEndpoint:
     def test_health_returns_200(self) -> None:
         client = _make_app()
         r = client.get("/health")
-        assert r.status_code == 200
-        data = r.json()
-        assert data["ok"] is True
-        assert data["version"] == __version__
-        assert data["transport"] == "http"
-        assert (
-            data["gateway_diagnostics"]["header_compatibility"]["MCP-Protocol-Version"]
-            == "accepted"
-        )
-        assert data["gateway_diagnostics"]["trace_context_supported"] is True
+        problems = [] if r.status_code == 200 else [f"status {r.status_code}"]
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+            problems.append("body is not JSON")
+        diagnostics = data.get("gateway_diagnostics") or {}
+        # Collected, so a bad status does not hide a stale version.
+        for name, ok in [
+            ("ok", data.get("ok") is True),
+            ("version", data.get("version") == __version__),
+            ("transport", data.get("transport") == "http"),
+            (
+                "header_compatibility",
+                (diagnostics.get("header_compatibility") or {}).get(
+                    "MCP-Protocol-Version"
+                )
+                == "accepted",
+            ),
+            ("trace_context", diagnostics.get("trace_context_supported") is True),
+        ]:
+            if not ok:
+                problems.append(name)
+        assert not problems, problems
 
     def test_health_unauthenticated_even_when_auth_configured(self) -> None:
         """Health endpoint must not require auth — load balancers won't have tokens."""
@@ -138,10 +152,14 @@ class TestMetricsEndpoint:
     def test_metrics_returns_200(self) -> None:
         client = _make_app()
         r = client.get("/metrics")
-        assert r.status_code == 200
-        # prometheus_client is installed in dev: generate_latest() includes our registered counters
-        assert "# TYPE" in r.text
-        assert "pmcp_requests_total" in r.text
+        # prometheus_client is installed in dev: generate_latest() includes our
+        # registered counters. Collected, so a bad status hides no other check.
+        problems = [] if r.status_code == 200 else [f"status {r.status_code}"]
+        if "# TYPE" not in r.text:
+            problems.append("no Prometheus # TYPE line")
+        if "pmcp_requests_total" not in r.text:
+            problems.append("pmcp_requests_total missing")
+        assert not problems, problems
 
     def test_request_metrics_reset_keeps_every_key(
         self, monkeypatch: pytest.MonkeyPatch
@@ -187,11 +205,6 @@ class TestMetricsEndpoint:
         client = _make_app(auth_token="secret")
         r = client.get("/metrics")
         assert r.status_code == 200
-
-    def test_metrics_prometheus_text_format(self) -> None:
-        client = _make_app()
-        r = client.get("/metrics")
-        assert "# TYPE" in r.text
 
 
 # ---------------------------------------------------------------------------
@@ -732,12 +745,6 @@ class TestRequestTimeout:
         r = client.post("/mcp", content=b"{}")
         assert r.status_code != 504
 
-    def test_timeout_zero_not_used_in_normal_path(self) -> None:
-        """Default 60s timeout doesn't affect fast handlers."""
-        client = _make_app()  # default request_timeout=60
-        r = client.get("/health")
-        assert r.status_code == 200  # health is not subject to handle_mcp timeout
-
 
 # ---------------------------------------------------------------------------
 # Version consistency
@@ -751,12 +758,6 @@ class TestVersionConsistency:
         from pmcp import __version__ as v
 
         assert re.match(r"^\d+\.\d+\.\d+$", v), f"Version {v!r} is not semver"
-
-    def test_health_reports_correct_version(self) -> None:
-        """GET /health returns the package version, not a stale value."""
-        client = _make_app()
-        data = client.get("/health").json()
-        assert data["version"] == __version__
 
 
 # ---------------------------------------------------------------------------

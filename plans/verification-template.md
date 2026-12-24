@@ -27,19 +27,35 @@ termination or hangup, once pytest exits. On POSIX it forwards those signals to
 pytest's whole process group. Before deleting anything it stops every process
 pytest left behind:
 
-- Linux: the runner is a child subreaper, so every orphaned descendant (including
-  ones that started their own session) is adopted, reaped as soon as it exits, and
-  stopped after pytest exits. Scratch is removed only once the kernel reports no
-  remaining children. If the subreaper cannot be enabled, or that cannot be
-  confirmed, scratch is retained and the reason is printed. If the runner
-  already has child processes when it starts (a shell that `exec`s it hands over
-  its background jobs or a `>(tee ...)` helper), it never touches them: it stops
-  only pytest's process group and retains the scratch with that reason.
+- Linux: the runner starts a supervisor process, in its own session, and only
+  forwards signals to it. The supervisor is a child subreaper, so every orphaned
+  descendant of pytest (including ones that started their own session) is
+  adopted, reaped as soon as it exits, and stopped after pytest exits. Scratch is
+  removed only once the kernel reports no remaining children. If the subreaper
+  cannot be enabled, or that cannot be confirmed, scratch is retained and the
+  reason is printed. Children the runner already had (a shell that `exec`s it
+  hands over its background jobs or a `>(tee ...)` helper) are not the
+  supervisor's, so they are never touched and do not prevent the cleanup.
 - macOS: only pytest's process group is covered (TERM, then KILL, on CPython
   3.13+; before 3.13 the group is only checked after pytest exits and scratch is
   retained if it still exists); descendants that started their own session are
   not tracked.
-- Windows: only pytest itself is stopped.
+- Windows: only pytest itself is stopped. Read-only files in scratch are made
+  writable to remove them, except one that has other hard links: the attribute is
+  shared with them, so the scratch is retained. This is tested only with a stub,
+  not on a Windows host.
+
+SIGKILL of the runner:
+
+- Linux: the supervisor notices, sends pytest SIGTERM and, 5 seconds later,
+  SIGKILL, then stops what is left and removes the scratch as usual. If the
+  supervisor is killed too, the kernel kills pytest at once, but other processes
+  pytest started may keep running and the scratch is retained.
+- macOS and Windows: pytest keeps running and the scratch is retained.
+
+To look for a run that was left behind, use `pgrep -af '<printed scratch root>'`.
+It finds pytest itself, whose arguments name the scratch, but not every process
+pytest started.
 
 A signal the caller already ignores (for example SIGHUP under `nohup`) stays
 ignored. The runner returns pytest's exit status. If scratch is retained or
@@ -56,5 +72,6 @@ In that case the completion receipt must name the retained path printed by the
 runner, evidence purpose, owner and retention deadline. Archive the needed files
 and then remove only that owned path when no running/open thread or PR needs it.
 Do not retain whole virtualenvs or repeat a full suite just to collect evidence
-that the plan could have exported on the first run. Crashes/SIGKILL require an
-explicit later liveness/ownership check; there is no unconditional global sweep.
+that the plan could have exported on the first run. A host crash, or a SIGKILL
+that the cases above do not clean up after, requires an explicit later
+liveness/ownership check; there is no unconditional global sweep.

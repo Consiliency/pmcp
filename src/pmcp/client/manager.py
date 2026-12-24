@@ -17,7 +17,7 @@ import signal
 import string
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import NamedTuple, Any, Iterator, TypeVar
@@ -68,6 +68,7 @@ from pmcp.credential_state import (
     OUTPUT_INVALID,
     REASONS,
     CredentialUnavailableError,
+    with_next_step,
 )
 from pmcp.env_store import (
     bind_project_root,
@@ -108,7 +109,12 @@ from pmcp.resource_routing import (
     redact_resource_result,
     with_safe_meta,
 )
-from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_terminal
+from pmcp.client.task_registry import (
+    TERMINAL_TASK_STATUSES,
+    TaskCustody,
+    TaskRegistry,
+    task_is_terminal,
+)
 from pmcp.client.modern_partitions import (
     OWNER,
     Principal,
@@ -1851,6 +1857,25 @@ class ManagedClient:
     connection_id: int = field(default_factory=lambda: next(_CONNECTION_IDS))
 
 
+@dataclass
+class TaskCancelCounts:
+    """What a forced teardown did with one server's active MCP tasks
+    (Consiliency/pmcp#349). A task that finished by itself is in neither."""
+
+    #: The server answered `tasks/cancel` with this task, cancelled.
+    cancelled: int = 0
+    #: Let go without that: no cancel could be sent (the task's connection was
+    #: gone, or the server does not support tasks), or the server's answer left
+    #: the task unfinished or held no task pmcp could read. An empty answer or
+    #: an error result does not say the task was cancelled.
+    skipped: int = 0
+
+
+class StartRefusedError(Exception):
+    """Raised by the check of a lazy start (`ensure_connected`): the server
+    came up, but may not run. The check has stopped it."""
+
+
 class ClientManager:
     """Manages connections to downstream MCP servers."""
 
@@ -2019,7 +2044,7 @@ class ClientManager:
 
         Called where the manager is handed a replacement -- connect, connect
         all, restart, refresh, lazy registration, adoption, and
-        ``prepare_configs`` for ``gateway.refresh`` -- never by a resolution
+        ``prepare_validated`` for ``gateway.refresh`` -- never by a resolution
         or a reconnect (#499 r1 G1). A config whose fingerprint differs from
         the published one bumps the generation, so every resolution in
         flight for the old one is discarded.
@@ -2109,7 +2134,7 @@ class ClientManager:
         if reason not in REASONS:
             reason = OUTPUT_INVALID
         state = f"credential_unavailable ({reason})"
-        message = f"Failed to connect to {name}: {state}"
+        message = with_next_step(f"Failed to connect to {name}: {state}", reason)
         status = self._servers.get(name)
         if status is None or status.status != ServerStatusEnum.ONLINE:
             if status is None:
@@ -2243,16 +2268,15 @@ class ClientManager:
         return secrets, errors, failed
 
     async def prepare_validated(
-        self, configs: list[ResolvedServerConfig], *, publish: bool = True
+        self, configs: list[ResolvedServerConfig]
     ) -> ValidatedSpawns:
         """THE pre-teardown discipline of every lifecycle path that replaces a
         running server: ``gateway.refresh``, ``ClientManager.refresh`` and
         ``restart_server`` (plan 3.5; #499 r2 A5, r3 R3-N1).
 
-        Publishes ``configs`` (unless ``publish`` is false), resolves them
-        outside the lifecycle lock, then -- under the lock, BEFORE the caller
-        tears anything down -- checks each resolution against the config
-        published now. A config replaced while it resolved is re-resolved
+        Publishes ``configs``, resolves them outside the lifecycle lock, then
+        -- under the lock, BEFORE the caller tears anything down -- checks each
+        resolution against the config published now. A config replaced while it resolved is re-resolved
         once, outside the lock, against the CURRENT published config, and
         checked again. A second change (``config_changed``) or a failed
         lookup puts the name in ``held``: the caller keeps its running
@@ -2262,9 +2286,8 @@ class ClientManager:
         kept, refused = _without_reserved_names(configs)
         reserved = {config.name for config in configs} - {c.name for c in kept}
         kept = self._without_modern_entry(kept)
-        if publish:
-            for config in kept:
-                self.publish_config(config)
+        for config in kept:
+            self.publish_config(config)
         current = list(kept)
         secrets, errors, failed = await self._prepare_configs(current)
         errors = refused + errors
@@ -2415,11 +2438,17 @@ class ClientManager:
         errors: list[str] = []
         for config, result in zip(configs, results):
             if isinstance(result, Exception):
-                error_msg = (
-                    f"Failed to connect to {config.name}: {exception_text(result)}"
-                )
-                logger.error(error_msg)
-                errors.append(error_msg)
+                described = describe_exception(result)
+                logger.error(f"Failed to connect to {config.name}: {described}")
+                # `gateway.provision` reads sign-in data (a `WWW-Authenticate`
+                # challenge, URL elicitation JSON) back out of the returned
+                # string, so a plain error keeps its own text there: redacted
+                # or cut, it no longer parses. A group's own text names
+                # nothing, so its causes are returned as they are logged
+                # (Consiliency/pmcp#365).
+                grouped = next(_iter_leaf_exceptions(result)) is not result
+                returned = described if grouped else exception_text(result)
+                errors.append(f"Failed to connect to {config.name}: {returned}")
 
         self._revision_id = _generate_revision_id()
         self._last_refresh_ts = time.time()
@@ -2670,17 +2699,27 @@ class ClientManager:
         if status is not None and status.status == ServerStatusEnum.LAZY:
             self._servers.pop(name, None)
 
-    async def ensure_connected(self, server_name: str) -> bool:
+    async def ensure_connected(
+        self,
+        server_name: str,
+        *,
+        check: Callable[[str], Awaitable[None]] | None = None,
+    ) -> bool:
         """Ensure a server is connected, triggering lazy-start if needed.
 
         Args:
             server_name: Name of the server to ensure is connected
+            check: Awaited with the name once a start this call begins has
+                connected the server. It runs in the shared start, so it also
+                runs when every caller has gone (Consiliency/pmcp#507).
 
         Returns:
             True if server is online, False if connection failed
 
         Raises:
             ValueError: If server is not registered (neither connected nor lazy)
+            StartRefusedError: What the check of the shared start raised, for
+                every caller waiting for that start
         """
         # Resolve the server's references BEFORE taking the lifecycle lock
         # (Consiliency/pmcp#487 plan 3.5); re-checked under it.
@@ -2726,7 +2765,7 @@ class ClientManager:
                         server_name,
                         self._track_background_task(
                             asyncio.create_task(
-                                self._connect_with_lifecycle_lock(config, secrets)
+                                self._lazy_start(config, secrets, check)
                             ),
                             server_name,
                         ),
@@ -2756,6 +2795,8 @@ class ClientManager:
         # written here: by now another caller may have connected the server,
         # and a second ERROR would overwrite its ONLINE.
         failure = task.exception()
+        if isinstance(failure, StartRefusedError):
+            raise failure
         if failure is not None:
             logger.error(
                 f"Failed to lazy-start {server_name}: {describe_exception(failure)}"
@@ -2763,13 +2804,32 @@ class ClientManager:
             return False
         return True
 
+    async def _lazy_start(
+        self,
+        config: ResolvedServerConfig,
+        secrets: SpawnSecrets | None,
+        check: Callable[[str], Awaitable[None]] | None,
+    ) -> None:
+        """The task `ensure_connected` shares: the start, then its caller's
+        check, with the lifecycle lock released, since the check may stop the
+        server."""
+        await self._connect_with_lifecycle_lock(config, secrets)
+        task = asyncio.current_task()
+        if check is None or task is None:
+            return
+        # The start is over. A disconnect of the server, which cancels the
+        # server's starts, is no reason to cancel the check: whoever waits for
+        # it still gets its answer. A shutdown cancels it.
+        self._background_task_servers[task] = None
+        await check(config.name)
+
     async def _connect_with_lifecycle_lock(
         self, config: ResolvedServerConfig, secrets: SpawnSecrets | None = None
     ) -> None:
-        """A lazy start, as the task `ensure_connected` shares
-        (`_lazy_starts`). It records its own outcome under the lock, and
-        nobody else does: every waiter may have been cancelled by the time
-        it ends.
+        """A lazy start, in the task `ensure_connected` shares
+        (`_lazy_starts`, `_lazy_start`). It records its own outcome under the
+        lock, and nobody else does: every waiter may have been cancelled by
+        the time it ends.
 
         It waits for the lifecycle lock like any other caller, so another
         one can be served first (Consiliency/pmcp#491, PR 515 round 3 G1):
@@ -2964,9 +3024,17 @@ class ClientManager:
         return cancelled
 
     async def disconnect_server(
-        self, name: str, force: bool = False
+        self,
+        name: str,
+        force: bool = False,
+        *,
+        task_counts: TaskCancelCounts | None = None,
     ) -> tuple[bool, int, str | None]:
-        """Disconnect one server, refusing active requests unless forced."""
+        """Disconnect one server, refusing active requests unless forced.
+
+        ``task_counts`` (an out-parameter) receives what became of the
+        server's active MCP tasks (Consiliency/pmcp#349).
+        """
         pending_requests = self.get_pending_requests(name)
         active_tasks = self.get_active_tasks(name)
         if (pending_requests or active_tasks) and not force:
@@ -2985,14 +3053,13 @@ class ClientManager:
         # at either await still gets the synchronous teardown, then the cancel.
         # The tasks are cancelled through the one teardown helper
         # (Consiliency/pmcp#338): it owes every active task tracked now, an
-        # eviction meanwhile included. It returns how many it cancelled or
-        # found finished, which this caller does not use. When its custody is
-        # released, a task it did not cancel goes back to the registry only if
-        # it is unfinished, on its server's current connection, and owed by no
-        # other running teardown (R4).
+        # eviction meanwhile included. When its custody is released, a task it
+        # did not cancel goes back to the registry only if it is unfinished, on
+        # its server's current connection, and owed by no other running
+        # teardown (R4).
         try:
             if active_tasks:
-                await self._cancel_tracked_for_teardown([name])
+                await self._cancel_tracked_for_teardown([name], counts=task_counts)
             await self._lifecycle_lock.acquire()
         except asyncio.CancelledError:
             before_lock = self._clients.get(name)
@@ -3206,7 +3273,11 @@ class ClientManager:
             status.status = ServerStatusEnum.LAZY
 
     async def restart_server(
-        self, config: ResolvedServerConfig, force: bool = False
+        self,
+        config: ResolvedServerConfig,
+        force: bool = False,
+        *,
+        task_counts: TaskCancelCounts | None = None,
     ) -> tuple[bool, int, list[str]]:
         """Restart one server by disconnecting then connecting the same config.
 
@@ -3215,6 +3286,8 @@ class ClientManager:
         3.5): a failed lookup leaves the running instance up and returns the
         typed error -- no new spawn uses an old value, so this is not a
         fallback.
+
+        ``task_counts``: see :meth:`disconnect_server`.
         """
         name = config.name
         # Validated BEFORE anything destructive (#499 r2 A5): the shared
@@ -3224,7 +3297,9 @@ class ClientManager:
             return self._restart_refused(name, validated.held[name])
         target = validated.configs[0]
         prepared = validated.secrets[name]
-        disconnected, cancelled, error = await self.disconnect_server(name, force)
+        disconnected, cancelled, error = await self.disconnect_server(
+            name, force, task_counts=task_counts
+        )
         if not disconnected:
             return (False, cancelled, [error or "Restart refused."])
 
@@ -3239,7 +3314,9 @@ class ClientManager:
         """A restart that tore nothing down: the running instance stays up."""
         if reason not in REASONS:
             reason = OUTPUT_INVALID
-        message = f"Restart of {name} refused: credential_unavailable ({reason})"
+        message = with_next_step(
+            f"Restart of {name} refused: credential_unavailable ({reason})", reason
+        )
         logger.warning(message)
         return (False, 0, [message])
 
@@ -3703,7 +3780,9 @@ class ClientManager:
         cancelled = await self._cancel_tracked_for_teardown(servers)
         return cancelled, []
 
-    async def _cancel_tracked_for_teardown(self, server_names: list[str]) -> int:
+    async def _cancel_tracked_for_teardown(
+        self, server_names: list[str], *, counts: TaskCancelCounts | None = None
+    ) -> int:
         """Force-cancel every active task of each server in `server_names`.
 
         The only place a teardown cancels tasks (Consiliency/pmcp#338).
@@ -3749,9 +3828,11 @@ class ClientManager:
           with a custody's record whenever the registry no longer holds the
           key.
 
-        Returns how many were cancelled or found finished. A downstream error
-        propagates, as it always has: a teardown that fails or is cancelled
-        ends its obligation with it, and its caller sees the failure.
+        Returns how many were asked to cancel or found finished. ``counts``
+        receives what the servers confirmed (Consiliency/pmcp#349). A
+        downstream error propagates, as it always has: a teardown that fails or
+        is cancelled ends its obligation with it, and its caller sees the
+        failure.
         """
         snapshot = [
             task
@@ -3759,10 +3840,13 @@ class ClientManager:
             for task in self.get_active_tasks(server_name)
         ]
         cancelled = 0
+        if counts is None:
+            counts = TaskCancelCounts()
         with self._custody(snapshot):
             for snapped in snapshot:
                 server_name, task_id = snapped.server_name, snapped.task_id
                 if self._task_client_unavailable(server_name, bound_to=snapped):
+                    counts.skipped += 1
                     continue
                 # this entry's own tasks/cancel is a request in flight like
                 # any other: its key is pinned until the reply lands, and the
@@ -3775,11 +3859,12 @@ class ClientManager:
                         # the record is in the registry or a custody, and the
                         # pin has put it in the registry. An explicit skip,
                         # not an `assert` (round-9 N1).
+                        counts.skipped += 1
                         continue
                     if self._terminal_task(current):
                         cancelled += 1
                         continue
-                    await self._send_task_cancel(
+                    _record, answered = await self._send_task_cancel(
                         server_name,
                         task_id,
                         force=True,
@@ -3787,6 +3872,14 @@ class ClientManager:
                         bound_to=snapped,
                     )
                     cancelled += 1
+                    if (
+                        answered is None
+                        or answered.task_id != task_id
+                        or answered.status not in TERMINAL_TASK_STATUSES
+                    ):
+                        counts.skipped += 1
+                    elif answered.status == "cancelled":
+                        counts.cancelled += 1
         return cancelled
 
     def _index_tools(
@@ -6157,6 +6250,13 @@ class ClientManager:
         # `while True` writer is not a background-task sweep target on this path
         # (`_cleanup_client` deliberately does NOT call `_cancel_background_tasks`),
         # so without this it leaked one writer task per reconnect generation.
+        #
+        # An ONLINE client is marked OFFLINE before its reader is cancelled:
+        # the reader's `finally` takes ONLINE for an unexpected exit and
+        # schedules a reconnect, which would bring this client back if its
+        # replacement then failed or was cancelled (Consiliency/pmcp#336).
+        if managed.status.status == ServerStatusEnum.ONLINE:
+            managed.status.status = ServerStatusEnum.OFFLINE
         try:
             await self._cleanup_client_io(name, managed)
         except asyncio.CancelledError:
@@ -7447,6 +7547,19 @@ class ClientManager:
             )
         return None
 
+    def can_list_tasks(self, server_name: str) -> bool:
+        """Whether `list_tasks(server_name)` has a connection to ask right now.
+        Never starts a server.
+
+        A server that crashed or is shutting down keeps its client for a
+        while, so its status has to be ONLINE as well."""
+        managed = self._clients.get(server_name)
+        return (
+            managed is not None
+            and managed.status.status == ServerStatusEnum.ONLINE
+            and self._task_client_unavailable(server_name, bound_to=None) is None
+        )
+
     def _task_client(
         self, server_name: str, *, bound_to: McpTaskRecord | None
     ) -> ManagedClient:
@@ -7628,7 +7741,7 @@ class ClientManager:
             return (True, record, f"Task is already terminal: {record.status}")
         if record is None:
             return (False, None, f"Task not found: {server_name}::{task_id}")
-        cancelled = await self._send_task_cancel(
+        cancelled, _answered = await self._send_task_cancel(
             server_name,
             task_id,
             force=force,
@@ -7645,11 +7758,15 @@ class ClientManager:
         force: bool,
         requestor_context: dict[str, Any] | None,
         bound_to: McpTaskRecord,
-    ) -> McpTaskRecord:
+    ) -> tuple[McpTaskRecord, McpTaskInfo | None]:
         """Send `tasks/cancel` with `requestor_context` and record the reply:
         the one sender, for `cancel_task` and the forced teardowns
         (Consiliency/pmcp#338). Sent only on the connection `bound_to` came
-        from (rev 5); the caller has pinned the task's key (rev 9)."""
+        from (rev 5); the caller has pinned the task's key (rev 9).
+
+        Returns the record, and the task the server answered with. That is
+        ``None`` when the answer has no task pmcp can parse; the record then
+        says "cancelled" although the server did not."""
         managed = self._task_client(server_name, bound_to=bound_to)
         params = self._task_request_params(
             task_id=task_id, requestor_context=requestor_context
@@ -7658,8 +7775,9 @@ class ClientManager:
         result = await self._send_request(managed, "tasks/cancel", params)
         result = self._guard_result(managed, "tasks/cancel", result, classify=False)
         found = task_answer_of(result)
-        if found is not None:
-            task_info = found[1]
+        answered = found[1] if found is not None else None
+        if answered is not None:
+            task_info = answered
         else:
             # The answer carries no task pmcp can parse, so nothing in it was
             # read: `raw` stays empty rather than holding the whole answer
@@ -7670,12 +7788,13 @@ class ClientManager:
                 status="cancelled",
                 updated_at=time.time(),
             )
-        return self._record_task(
+        record = self._record_task(
             server_name,
             task_info,
             requestor_context=None,  # a reply supplies no context
             connection=managed,
         )
+        return record, answered
 
     def known_server_names(self) -> frozenset[str]:
         """Every server name this manager knows: connected, tracked or

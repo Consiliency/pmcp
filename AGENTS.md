@@ -20,8 +20,10 @@
   retention deadline in the run receipt. Remove only that owned directory after
   the evidence is archived and no open thread/PR or active process needs it.
 - Do not run blanket cleanup on other runs, caches, shared environments, or
-  worktrees. SIGKILL, power loss and host crashes cannot execute cleanup: record
-  the printed scratch path so an owner can check and reclaim it later.
+  worktrees. Power loss and host crashes cannot execute cleanup, and SIGKILL of
+  the runner is cleaned up after only on Linux, and not if its supervisor is
+  killed too (elsewhere pytest also keeps running): record the printed scratch
+  path so an owner can check and reclaim it later.
 - Preserve existing test selectors, oracles and evidence requirements. Heavy
   suites run on `ai`; use an isolated process HOME before project imports and
   collection when a suite can read operator configuration. Scratch cleanup is

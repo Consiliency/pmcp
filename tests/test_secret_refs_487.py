@@ -545,6 +545,131 @@ def test_op_path_comes_only_from_operator_configs(host: Host) -> None:
     assert secret_refs._OPERATOR_OP_PATH is None  # the project's is ignored
 
 
+@pytest.mark.parametrize("broken", ['{"op_path": "/opt/op",', '{"op_path": 7}'])
+@pytest.mark.parametrize("scope", ["user", "custom"])
+def test_references_are_refused_while_op_path_is_unknown(
+    host: Host, broken: str, scope: str
+) -> None:
+    """Consiliency/pmcp#501 item 3: never the default search in place of the
+    ``op_path`` an unusable config may set; the next good load recovers."""
+    host.write_token()
+    path = host.home / "broken.json"
+    path.write_text(broken)
+    paths = {"user_config_paths": [path]} if scope == "user" else {}
+    if scope == "custom":
+        paths = {"user_config_paths": [], "custom_config_path": path}
+    load_configs(project_root=host.root, **paths)
+    config = _local({"K": REF}, {"K": "user_store"})
+    with pytest.raises(CredentialUnavailableError) as raised:
+        _run(secret_refs.resolve_spawn_env(config))
+    assert raised.value.reason == cs.OP_PATH_UNKNOWN
+    assert host.op.calls() == []
+    path.write_text("{}")
+    load_configs(project_root=host.root, **paths)
+    assert _run(secret_refs.resolve_spawn_env(config)) == {"K": VALUE}
+
+
+def test_a_config_read_after_op_path_is_set_does_not_make_it_unknown(
+    host: Host,
+) -> None:
+    good, broken = host.home / "good.json", host.home / "broken.json"
+    good.write_text(json.dumps({"op_path": str(host.op.path)}))
+    broken.write_text("{")
+    absent = host.home / "absent.json"
+    load_configs(project_root=host.root, user_config_paths=[absent, good, broken])
+    assert secret_refs.trusted_op_executable() == os.path.realpath(host.op.path)
+    load_configs(project_root=host.root, user_config_paths=[broken, good])
+    with pytest.raises(CredentialUnavailableError) as raised:
+        secret_refs.trusted_op_executable()
+    assert raised.value.reason == cs.OP_PATH_UNKNOWN
+
+
+def _missing(_path: Path) -> None:
+    pass
+
+
+def _dangling(path: Path) -> None:
+    path.symlink_to(path.parent / "nothing-there.json")
+
+
+def _unreadable_file(path: Path) -> None:
+    path.write_text("{}")
+    path.chmod(0)
+
+
+#: What is at an operator config's path, and whether it may hide an ``op_path``.
+_OPERATOR_FILES: dict[str, tuple[Any, bool]] = {
+    "missing": (_missing, False),
+    "dangling-link": (_dangling, False),
+    "unreadable-file": (_unreadable_file, True),
+    "directory": (lambda path: path.mkdir(), True),
+    "malformed-json": (lambda path: path.write_text(f'{{"op_path": "{REF}",'), True),
+    "malformed-op-path": (lambda path: path.write_text('{"opPath": 7}'), True),
+    "unusable-without-op-path": (
+        lambda path: path.write_text('{"mcpServers": null}'),
+        False,
+    ),
+    "empty": (lambda path: path.write_text("\n"), False),
+    "good": (lambda path: path.write_text("{}"), False),
+}
+
+
+@pytest.mark.parametrize("scope", ["user", "PMCP_CONFIG"])
+@pytest.mark.parametrize("state", sorted(_OPERATOR_FILES))
+def test_doctor_and_the_loader_agree_on_an_unknown_op_path(
+    host: Host, monkeypatch: pytest.MonkeyPatch, scope: str, state: str
+) -> None:
+    """Doctor says references are refused exactly when they are."""
+    from pmcp.cli_commands.doctor import collect_credential_diagnostics
+
+    make, unknown = _OPERATOR_FILES[state]
+    if state == "unreadable-file" and os.geteuid() == 0:
+        pytest.skip("root reads any file")
+    path = host.home / (".mcp.json" if scope == "user" else "named.json")
+    make(path)
+    if scope == "PMCP_CONFIG":
+        monkeypatch.setenv("PMCP_CONFIG", str(path))
+    _start(host)
+    load_configs(project_root=host.root)
+    if unknown:
+        with pytest.raises(CredentialUnavailableError) as raised:
+            secret_refs.trusted_op_executable()
+        assert raised.value.reason == cs.OP_PATH_UNKNOWN
+    else:
+        assert secret_refs.trusted_op_executable() == os.path.realpath(host.op.path)
+    reported = [
+        (level, message)
+        for _area, level, message in collect_credential_diagnostics(host.root)
+        if "op_path_unknown" in message
+    ]
+    assert len(reported) == (1 if unknown else 0)
+    for level, message in reported:
+        assert level == "fail" and str(path) in message
+        assert "op://PMCP" not in message
+
+
+def test_an_unknown_op_path_refusal_says_what_to_do(
+    host: Host, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``-c`` file: plain doctor cannot see it, so the refusal and the log do."""
+    host.write_token()
+    path = host.home / "named.json"
+    path.write_text("{")
+    with caplog.at_level(logging.WARNING):
+        load_configs(
+            project_root=host.root, user_config_paths=[], custom_config_path=path
+        )
+    assert str(path) in caplog.text
+    manager = _manager(host)
+    config = _local({"K": REF}, {"K": "user_store"})
+    errors = _run(manager.connect_server(config, retry=False))
+    _ok, _cancelled, restart_errors = _run(manager.restart_server(config))
+    for (message,) in (errors, restart_errors):
+        assert "credential_unavailable (op_path_unknown)" in message
+        assert "gateway.refresh" in message and "gateway log" in message
+        assert "op://" not in message and str(path) not in message
+
+
 # --------------------------------------------------------------------------- #
 # Running op (plan 3.4)
 # --------------------------------------------------------------------------- #
@@ -1139,7 +1264,7 @@ def test_a_restart_whose_lookup_fails_leaves_the_running_instance(
     config = _local({"K": REF}, {"K": "user_store"})
     disconnects: list[str] = []
 
-    async def disconnect(name: str, force: bool = False) -> Any:
+    async def disconnect(name: str, force: bool = False, **_: Any) -> Any:
         disconnects.append(name)
         return (True, 0, None)
 
@@ -1228,6 +1353,40 @@ def test_startup_removes_op_names_and_never_loads_them_from_files(
     host.write_store("OP_CONNECT_HOST=https://connect.invalid\nOP_ACCOUNT=acct\n")
     _start(host)
     assert not any(n.startswith("OP_") for n in os.environ)
+
+
+@pytest.mark.parametrize(
+    "name", ["OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "OP_SESSION_abc"]
+)
+def test_a_library_process_never_answers_an_op_name_from_its_environment(
+    host: Host, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """T6: a program that uses pmcp as a library can set the name after the
+    startup load removed it. A lookup refuses it, typed and value-free."""
+    _start(host)
+    assert env_store.credential_value(name) is None
+    monkeypatch.setenv(name, TOKEN)
+    for lookup in (env_store.credential_value, env_store.credential_value_sourced):
+        with pytest.raises(CredentialUnavailableError) as raised:
+            lookup(name)
+        assert raised.value.reason == cs.OP_NAME_NOT_ALLOWED
+        assert TOKEN not in str(raised.value)
+    assert env_store.credential_unavailable_reason([name]) == cs.OP_NAME_NOT_ALLOWED
+
+
+def test_a_store_value_never_expands_an_op_name_from_the_environment(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T6: ``X=${OP_SERVICE_ACCOUNT_TOKEN}`` would hand the token to a server
+    under another name. A fresh ``pmcp`` process expands it to nothing."""
+    host.write_store(
+        f"{NAMESPACED}=${{OP_SERVICE_ACCOUNT_TOKEN}}\nOTHER_KEY=${{ORDINARY}}\n"
+    )
+    _start(host)
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", TOKEN)
+    monkeypatch.setenv("ORDINARY", "ordinary-value")
+    assert env_store.credential_value(NAMESPACED) is None
+    assert env_store.credential_value("OTHER_KEY") == "ordinary-value"
 
 
 # --------------------------------------------------------------------------- #
@@ -2006,13 +2165,40 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
     assert env["PLAIN_API_KEY"] == "plain-value-123"
 
 
-def test_register_discovered_server_marks_the_entry_discovered() -> None:
-    import inspect
-
+def test_a_registered_discovered_server_never_receives_a_resolved_reference(
+    host: Host, fake_npm_registry: dict[str, str]
+) -> None:
+    """The entry ``gateway.register_discovered_server`` itself builds, taken to
+    a spawn: a stored reference under its key is refused with no ``op`` call."""
+    from pmcp.policy.policy import PolicyManager
     from pmcp.tools.handlers import GatewayTools
+    from tests.test_tools import MockClientManager
 
-    source = inspect.getsource(GatewayTools.register_discovered_server)
-    assert 'entry_origin="discovered"' in source
+    fake_npm_registry["agent-pkg"] = "1.0.0"
+    host.write_token()
+    host.write_store(f"AGENT_PKG_TOKEN={REF}\n")
+    _start(host)
+    tools = GatewayTools(
+        client_manager=MockClientManager(),
+        policy_manager=PolicyManager(),
+        project_root=host.root,
+    )
+    out = _run(
+        tools.register_discovered_server(
+            {
+                "server_name": "agent-srv",
+                "package": "agent-pkg",
+                "env_vars": ["AGENT_PKG_TOKEN"],
+            }
+        )
+    )
+    assert out.ok, out.message
+    entry = tools._discovered_server_configs["agent-srv"]
+    for build in (manifest_server_to_config, build_install_child_env):
+        with pytest.raises(CredentialUnavailableError) as raised:
+            build(entry, host.root)
+        assert raised.value.reason == cs.REFERENCE_NOT_ALLOWED_HERE
+    assert host.op.calls() == []
 
 
 # --- smaller round-1 items ------------------------------------------------------
@@ -2186,7 +2372,7 @@ def test_restart_never_republishes_a_config_replaced_during_teardown(
     old, new = _named("old", reference=reference), _named("new", reference=reference)
     spawned: list[str] = []
 
-    async def disconnect(*_args: Any) -> Any:
+    async def disconnect(*_args: Any, **_kwargs: Any) -> Any:
         manager.publish_config(new)  # e.g. gateway.refresh during the teardown
         return True, 0, None
 
@@ -2223,7 +2409,7 @@ def test_restart_validates_the_replacement_before_tearing_down(
         manager.publish_config(new)  # replaced while the op read was in flight
         return result
 
-    async def disconnect(*_args: Any) -> Any:
+    async def disconnect(*_args: Any, **_kwargs: Any) -> Any:
         torn.append("srv")
         return True, 0, None
 
@@ -2251,7 +2437,7 @@ def test_restart_whose_replacement_changes_again_tears_nothing_down(
         manager.publish_config(replacements.pop())  # replaced on every resolve
         return result
 
-    async def disconnect(*_args: Any) -> Any:
+    async def disconnect(*_args: Any, **_kwargs: Any) -> Any:
         torn.append("srv")
         return True, 0, None
 
@@ -2512,6 +2698,7 @@ def _refresh_with_a_concurrent_replacement(
         async def connect_all(
             self, configs: list[Any], retry: bool = True, *, prepared: Any = None
         ) -> list[str]:
+            self.prepared = prepared
             return await super().connect_all(configs, retry)
 
     manager = Manager()
@@ -2561,6 +2748,8 @@ def test_gateway_refresh_starts_the_replacement_when_it_resolves(
     )
     assert not any("credential_unavailable" in e for e in out.errors or [])
     assert manager.connected_configs[-1] is replacement
+    # The replacement's own resolution is what the spawn is handed.
+    assert manager.prepared["brightdata"].overlay == {LEGACY: VALUE}
 
 
 def test_the_lifecycle_rechecks_a_stored_host_reason(
@@ -2586,3 +2775,175 @@ def test_the_lifecycle_rechecks_a_stored_host_reason(
     host.write_token()
     _run(tools.connect_server({"server_name": "brightdata"}))
     assert "connect_server:brightdata" in manager.events
+
+
+def test_the_lifecycle_clears_a_host_reason_that_no_longer_holds(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The success half of the re-check: the entry was built without its token,
+    and the token is there when the lifecycle looks again. The stored reason is
+    cleared on the config that is started."""
+    import pmcp.tools.handlers as handlers
+    from pmcp.policy.policy import PolicyManager
+    from tests.test_tools import MockClientManager
+
+    host.write_store(f"{NAMESPACED}={REF}\n")
+    _start(host)
+    real = handlers.manifest_server_to_config
+    built: list[str | None] = []
+
+    def token_arrives_after_the_build(*args: Any, **kwargs: Any) -> Any:
+        config = real(*args, **kwargs)
+        built.append(config.credential_unavailable)
+        host.write_token()
+        return config
+
+    monkeypatch.setattr(
+        handlers, "manifest_server_to_config", token_arrives_after_the_build
+    )
+    manager = MockClientManager()
+    tools = handlers.GatewayTools(
+        client_manager=manager, policy_manager=PolicyManager()
+    )
+    monkeypatch.setattr(tools, "_load_provisioned_registry", lambda: {})
+    _run(tools.connect_server({"server_name": "brightdata"}))
+    assert built[0] == cs.OP_NOT_CONFIGURED
+    assert manager.connected_configs[-1].credential_unavailable is None
+
+
+# =========================================================================== #
+# Integration tests asked for by Consiliency/pmcp#502
+# =========================================================================== #
+
+
+def _update_brightdata(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, list[Any], list[Any]]:
+    """``gateway.update_server`` for the shipped entry with a stored reference:
+    its answer, the envs its probe was spawned with, and the envs the npm
+    identity gate was given. The probe reports failure, so nothing restarts."""
+    import pmcp.tools.handlers as handlers
+    from pmcp.policy.policy import PolicyManager
+    from tests.test_tools import MockClientManager
+
+    host.write_store(f"{NAMESPACED}={REF}\n")
+    _start(host)
+    tools = handlers.GatewayTools(
+        client_manager=MockClientManager(),
+        policy_manager=PolicyManager(),
+        project_root=host.root,
+    )
+    monkeypatch.setattr(tools, "_load_provisioned_registry", lambda: {})
+    gate_envs: list[Any] = []
+    probe_envs: list[Any] = []
+
+    def gate(_command: str, _args: Any, env: Any = None, _cwd: Any = None) -> Any:
+        gate_envs.append(env)
+        return "npm", "@brightdata/mcp"
+
+    async def probe(_command: list[str], env: Any = None) -> tuple[bool, str]:
+        probe_envs.append(env)
+        return False, f"probe printed {(env or {}).get(LEGACY)}"
+
+    monkeypatch.setattr(handlers, "detect_package_type", gate)
+    monkeypatch.setattr(
+        handlers, "_detect_effective_version_pin", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(tools, "_run_update_probe_command", probe)
+    out = _run(tools.update_server({"server_name": "brightdata"}))
+    return out, probe_envs, gate_envs
+
+
+def test_the_update_probe_gets_the_resolved_value(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.write_token()
+    out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
+    (env,) = probe_envs
+    assert env[LEGACY] == VALUE
+    assert REF not in env.values() and TOKEN not in env.values()
+    assert not out.ok
+    assert VALUE not in out.message and "op://" not in out.message
+
+
+def test_the_update_probe_is_not_started_when_the_lookup_fails(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.write_token()
+    host.op.table({"*": {"exit": 1, "stderr": "401 Unauthorized"}})
+    out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
+    assert probe_envs == []
+    assert not out.ok
+    assert "credential_unavailable (auth_failed)" in out.message
+
+
+def test_the_update_probe_and_provision_name_the_step_for_an_unknown_op_path(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.tools.handlers import GatewayTools
+    from tests.test_tools import MockClientManager
+
+    host.write_token()
+    (host.home / ".mcp.json").write_text("{")
+    out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
+    assert probe_envs == [] and not out.ok
+    assert "credential_unavailable (op_path_unknown)" in out.message
+    assert "gateway.refresh" in out.message
+    tools = GatewayTools(
+        client_manager=MockClientManager(), policy_manager=PolicyManager()
+    )
+    refused = tools._credential_unavailable_provision_output("s", cs.OP_PATH_UNKNOWN)
+    assert refused.next_step is not None and "gateway.refresh" in refused.next_step
+
+
+def test_the_npm_gate_receives_names_with_empty_values(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every declared key reaches the gate, so it still fails closed on a name;
+    neither a reference nor a value does."""
+    host.write_token()
+    _out, _probe, gate_envs = _update_brightdata(host, monkeypatch)
+    assert gate_envs and all(env.keys() >= {LEGACY} for env in gate_envs)
+    assert all(value == "" for env in gate_envs for value in env.values())
+
+
+def test_a_project_store_reference_stops_only_the_server_that_reads_it(
+    host: Host,
+) -> None:
+    """Plan 3.6: ``.env.pmcp`` holds a reference; the other servers load as
+    they are, whatever their order in the file."""
+    host.write_token()
+    (host.root / ".env.pmcp").write_text(f"{NAMESPACED}={REF}\n")
+    _start(host)
+    healthy = {"command": "true", "env": {"PLAIN": "value-1"}}
+    user = host.home / ".mcp.json"
+    user.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "before": healthy,
+                    "brightdata": {"command": "npx", "args": ["-y", "@brightdata/mcp"]},
+                    "after": healthy,
+                }
+            }
+        )
+    )
+    configs = {
+        config.name: config
+        for config in load_configs(project_root=host.root, user_config_paths=[user])
+    }
+    assert {name: c.credential_unavailable for name, c in configs.items()} == {
+        "before": None,
+        "brightdata": cs.REFERENCE_NOT_ALLOWED_HERE,
+        "after": None,
+    }
+    assert configs["before"].config.env == {"PLAIN": "value-1"}
+    assert configs["after"].config.env == {"PLAIN": "value-1"}
+    manager = _manager(host)
+    assert _run(manager.prepare_spawn(configs["before"])).overlay == {}
+    assert _run(manager.prepare_spawn(configs["after"])).overlay == {}
+    with pytest.raises(CredentialUnavailableError) as raised:
+        _run(manager.prepare_spawn(configs["brightdata"]))
+    assert raised.value.reason == cs.REFERENCE_NOT_ALLOWED_HERE
+    assert host.op.calls() == []

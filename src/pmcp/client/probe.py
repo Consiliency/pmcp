@@ -8,9 +8,11 @@ and initialize use separate connections; advertisements in errors prove nothing.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
+from io import BytesIO
 import json
 import logging
 import math
@@ -74,6 +76,8 @@ Reason = Literal[
 ]
 _MODERN = "2026-07-28"
 _MAX_SERVER_REQUESTS = 16
+_MAX_LINE_BYTES = 1 << 20
+_MAX_PEER_BYTES = DEFAULT_LIMITS.response_bytes
 # Strong ownership through bounded cleanup after an abandoned doctor call.
 # The cap includes retiring owners, so repeated cancellation cannot accumulate
 # unlimited clients. No descriptors or credentials are retained after exit.
@@ -151,6 +155,60 @@ class ProbeReport:
     reason: Reason = "none"
 
 
+class _PeerByteBudget:
+    """Count all input on one disposable connection, including initialize retries."""
+
+    def __init__(self, scope: anyio.CancelScope | None = None) -> None:
+        self.remaining = _MAX_PEER_BYTES
+        self.scope = scope
+
+    def charge(self, size: int) -> None:
+        self.remaining -= size
+        if self.remaining < 0:
+            if self.scope is not None:
+                # SDK background readers may swallow an exception or try to send
+                # it before the probe has a receive stream (SSE setup).
+                self.scope.cancel()
+            raise ValueError("probe byte budget exceeded")
+
+
+async def _stdout_lines(stdout: asyncio.StreamReader) -> AsyncIterator[bytes]:
+    """Charge partial lines as they arrive, even if the peer never finishes one."""
+    budget = _PeerByteBudget()
+    line = bytearray()
+    while chunk := await stdout.read(min(64 << 10, budget.remaining + 1)):
+        for part in BytesIO(chunk):
+            budget.charge(len(part))
+            line.extend(part)
+            terminated = part.endswith(b"\n")
+            if len(line) > _MAX_LINE_BYTES + int(terminated):
+                raise ValueError("probe line too long")
+            if terminated:
+                yield bytes(line)
+                line.clear()
+    if line:
+        yield bytes(line)
+
+
+class _BudgetedStream(httpx2.AsyncByteStream):
+    def __init__(self, stream: httpx2.AsyncByteStream, budget: _PeerByteBudget) -> None:
+        self.stream = stream
+        self.budget = budget
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunks = self.stream.__aiter__()
+        try:
+            async for chunk in chunks:
+                self.budget.charge(len(chunk))
+                yield chunk
+        finally:
+            if isinstance(chunks, AsyncGenerator):
+                await chunks.aclose()
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
 class _Connection(ClientManager):
     """Only adapt R6's handshake I/O; never initialize a manager or its caches."""
 
@@ -159,6 +217,11 @@ class _Connection(ClientManager):
         self.read_stream = read_stream
         self.request_id = 0
         self.replies_lost = False
+        self.stdout_lines = (
+            _stdout_lines(managed.process.stdout)
+            if managed.process is not None and managed.process.stdout is not None
+            else None
+        )
 
     async def _send_request(
         self,
@@ -214,17 +277,14 @@ class _Connection(ClientManager):
                     raise ConnectionError("unavailable probe stream") from None
                 frame = incoming.message.model_dump(by_alias=True, exclude_none=True)
             else:
-                assert (
-                    managed.process is not None and managed.process.stdout is not None
-                )
-                line = await managed.process.stdout.readline()
+                assert self.stdout_lines is not None
+                line = await anext(self.stdout_lines, b"")
                 if not line:
                     raise ConnectionError("probe stream closed")
                 try:
                     frame = load_json(line, source="probe frame")
                 except (ValueError, RecursionError):
                     # Match the live reader: banners are not protocol evidence.
-                    # readline's size limit and the enclosing deadline still apply.
                     await asyncio.sleep(0)
                     continue
             if jsonrpc_envelope_problem(frame) is not None:
@@ -256,6 +316,8 @@ class _Connection(ClientManager):
                                 (json.dumps(reply) + "\n").encode()
                             )
                             await managed.process.stdin.drain()
+                        except TimeoutError:
+                            raise
                         except OSError:
                             # A reply is a courtesy, not evidence. A peer that
                             # stops reading must not turn what it already wrote
@@ -336,7 +398,7 @@ async def _connection(
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                limit=1 << 20,
+                limit=_MAX_LINE_BYTES,
                 **detached(),
             )
         )
@@ -351,9 +413,11 @@ async def _connection(
             release(process)
     else:
         async with AsyncExitStack() as stack:
+            scope = stack.enter_context(anyio.CancelScope())
+            client_factory = partial(_http_client, budget=_PeerByteBudget(scope))
             if effective.type in ("http", "streamable-http"):
                 client = await stack.enter_async_context(
-                    _http_client(effective.headers)
+                    client_factory(effective.headers)
                 )
                 context = streamable_http_client(
                     effective.url,
@@ -364,7 +428,7 @@ async def _connection(
                 context = sse_client(
                     effective.url,
                     headers=effective.headers,
-                    httpx_client_factory=_http_client,
+                    httpx_client_factory=client_factory,
                     timeout=timeout,
                     sse_read_timeout=timeout,
                 )
@@ -378,14 +442,40 @@ async def _connection(
                 ),
                 read_stream,
             )
+        if scope.cancel_called:
+            raise ValueError("probe byte budget exceeded")
 
 
 def _http_client(
     headers: dict[str, str] | None = None,
     timeout: httpx2.Timeout | None = None,
     auth: httpx2.Auth | None = None,
+    *,
+    budget: _PeerByteBudget,
 ) -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth)
+    async def bound_body(response: httpx2.Response) -> None:
+        if response.headers.get("content-encoding", "identity").strip().lower() not in (
+            "",
+            "identity",
+        ):
+            # A compressed body could expand beyond the raw stream budget.
+            assert budget.scope is not None
+            budget.scope.cancel()
+            raise ValueError("encoded probe response")
+        if response.is_stream_consumed:
+            budget.charge(len(response.content))
+        else:
+            assert isinstance(response.stream, httpx2.AsyncByteStream)
+            response.stream = _BudgetedStream(response.stream, budget)
+
+    request_headers = httpx2.Headers(headers)
+    request_headers["Accept-Encoding"] = "identity"
+    return httpx2.AsyncClient(
+        headers=request_headers,
+        timeout=timeout,
+        auth=auth,
+        event_hooks={"response": [bound_body]},
+    )
 
 
 def _probe_error(error: dict[str, Any]) -> DownstreamError:

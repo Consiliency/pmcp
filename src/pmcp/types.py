@@ -583,6 +583,25 @@ class StartupPolicyOutput(BaseModel):
     diagnostics: list[StartupPolicyDiagnostic] = Field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CredentialLookup:
+    """How pmcp looked up the credential of a resolved server: names only.
+
+    Recorded when the definition is resolved, so that a later start can look
+    the credential up again without reading a definition again.
+    """
+
+    #: The store keys, in the order they were tried. The last one is the
+    #: variable the server reads (``manifest.loader.credential_lookup_keys``).
+    keys: tuple[str, ...]
+    #: A tool call does not start the server without it.
+    required: bool = False
+    #: Registered by an agent: a reference is never resolved for it.
+    discovered: bool = False
+    #: The provider check for a credential this lookup finds.
+    auth_check: AuthCheck | None = None
+
+
 class ResolvedServerConfig(BaseModel):
     """A server config resolved from a config file."""
 
@@ -608,6 +627,9 @@ class ResolvedServerConfig(BaseModel):
     #: too. A key with no entry is never resolved (passed through verbatim);
     #: a reference whose source is not trusted is refused. Not serialized.
     credential_sources: dict[str, str] = Field(default_factory=dict, exclude=True)
+    #: The lookup behind the credential, also when it found nothing. ``None``
+    #: when pmcp looks up none for this server. Not serialized.
+    credential_lookup: CredentialLookup | None = Field(default=None, exclude=True)
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)
@@ -1268,8 +1290,8 @@ class InvokeOptions(GatewayArguments):
         ge=100,
         le=100000,
         description=(
-            "Output size budget for this call: output is truncated at 4x "
-            "this many UTF-8 bytes"
+            "Limit the result to 4 times this many UTF-8 bytes. "
+            "The policy's max_output_bytes ceiling still applies."
         ),
     )
     redact_secrets: bool = Field(
@@ -1446,7 +1468,11 @@ class LifecycleServerOutput(BaseModel):
     new_status: str
     cancelled_request_count: int = 0
     active_task_count: int = 0
+    # Active MCP tasks the server confirmed cancelled, and those pmcp let go
+    # without that (Consiliency/pmcp#349). An empty answer to the cancel, or one
+    # without a readable task, confirms nothing: the task counts as skipped.
     cancelled_task_count: int = 0
+    skipped_task_count: int = 0
     message: str
     errors: list[str] | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
@@ -1977,6 +2003,7 @@ class UpdateServerOutput(BaseModel):
     latest_version: str | None = None
     cancelled_request_count: int = 0
     cancelled_task_count: int = 0
+    skipped_task_count: int = 0
     message: str
     # Set only when the server's manifest entry carries a version pin that
     # pmcp itself materialised into the argv that runs (Consiliency/pmcp#294

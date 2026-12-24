@@ -18,7 +18,12 @@ from pmcp.parsing import load_yaml
 
 
 class GuidanceLayers(BaseModel):
-    """Configuration for individual guidance layers."""
+    """The four guidance layers, as ``GuidanceConfig.level`` sets them.
+
+    Derived, not a setting: the level preset overwrites all four after the
+    file is read, so a value under ``layers:`` has no effect
+    (Consiliency/pmcp#357).
+    """
 
     mcp_instructions: bool = Field(
         default=True,
@@ -54,7 +59,13 @@ class GuidanceConfig(BaseModel):
             "'standard' = L0+L1+L2 (~290 tokens with one describe)"
         ),
     )
-    layers: GuidanceLayers = Field(default_factory=GuidanceLayers)
+    layers: GuidanceLayers = Field(
+        default_factory=GuidanceLayers,
+        description=(
+            "Set by 'level', which overwrites whatever is given here. "
+            "To change a layer, change the level."
+        ),
+    )
     custom_instructions: str | None = Field(
         default=None,
         description="Custom L0 text replacing default workflow guidance. Capabilities list still auto-generated.",
@@ -87,7 +98,7 @@ class GuidanceConfig(BaseModel):
         self._apply_level_preset()
 
     def _apply_level_preset(self):
-        """Apply preset layer configurations based on level."""
+        """Set every layer from ``level``, overwriting what the file gave."""
         if self.level == "off":
             self.layers.mcp_instructions = False
             self.layers.code_hints = False

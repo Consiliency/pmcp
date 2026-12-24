@@ -26,7 +26,7 @@ from pmcp.auth_check import (
     declares_auth_check,
     parse_auth_check,
 )
-from pmcp.home_identity import optional_home_path, spelled_home
+from pmcp.home_identity import home_is_unknown, optional_home_path, spelled_home
 
 from pmcp.manifest.attribution import attribution_pass, quiet_during_attribution
 from pmcp.parsing import load_yaml, safe_yaml_loader
@@ -241,8 +241,12 @@ ServerTransport = Literal["local", "remote", "sse", "http", "streamable-http"]
 # Private/custom manifest overlay locations (mirrors config.loader's
 # DEFAULT_USER_CONFIG_PATHS). The user path is recomputed from Path.home() at
 # call time in _overlay_manifest_paths() so HOME monkeypatching works in tests;
-# this constant documents the default location.
-DEFAULT_USER_MANIFEST_PATHS = [spelled_home() / ".pmcp" / "manifest.yaml"]
+# this constant documents the default location. Empty when there was no home
+# directory at import (Consiliency/pmcp#382).
+_IMPORT_HOME = spelled_home()
+DEFAULT_USER_MANIFEST_PATHS: list[Path] = (
+    [] if _IMPORT_HOME is None else [_IMPORT_HOME / ".pmcp" / "manifest.yaml"]
+)
 
 
 @dataclass
@@ -1734,8 +1738,24 @@ def _overlay_manifest_paths(
     env_value = os.environ.get("PMCP_MANIFEST_PATH")
     if env_value:
         if env_key_is_operator_supplied("PMCP_MANIFEST_PATH"):
-            env_path = Path(env_value).expanduser()
-            if env_path.exists():
+            env_path: Path | None
+            try:
+                env_path = Path(env_value).expanduser()
+            except RuntimeError:
+                if not home_is_unknown():
+                    raise
+                # `~` with no home directory to stand for (Consiliency/pmcp#382):
+                # it names no file, and is never taken as a literal `~`.
+                env_path = None
+                notice = (
+                    "Ignoring PMCP_MANIFEST_PATH: it starts with `~` and the home "
+                    "directory could not be determined; use an absolute path"
+                )
+                if notices is None:
+                    logger.warning(notice)
+                else:
+                    notices.append(notice)
+            if env_path is not None and env_path.exists():
                 paths.append(("env", env_path))
         else:
             notice = describe_ignored_trust_env_var("PMCP_MANIFEST_PATH", env_value)

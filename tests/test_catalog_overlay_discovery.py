@@ -34,6 +34,7 @@ import contextlib
 import functools
 import dataclasses
 import re
+import shutil
 import sys
 import itertools
 import json
@@ -98,11 +99,22 @@ def _no_env_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # Each fresh GatewayTools probes every shipped CLI once (`gcloud --version`,
 # `az --version`, ... take up to a second each), and these tests build many.
-# A CLI's probe result depends only on its name, its exact check_command and
-# PATH, so the real `check_cli` runs once per distinct (name, command, PATH)
-# for the module, and the result is reused. `probe_clis` itself, its guard and
-# its log lines run for real every time; an exception is never cached.
+# A CLI's probe result depends on its name, its exact check_command and the
+# binary PATH resolves it to, so the real `check_cli` runs once per distinct
+# (name, command, binary) for the module, and the result is reused. A binary
+# that is removed or replaced on an unchanged PATH is probed again
+# (Consiliency/pmcp#380). `probe_clis` itself, its guard and its log lines run
+# for real every time; an exception is never cached.
 _CHECK_CLI_RESULTS: dict[tuple[Any, ...], Any] = {}
+
+
+def _resolved_binary(command: str) -> tuple[Any, ...] | None:
+    """Which file ``command`` runs now: its path, device, inode and mtime."""
+    path = shutil.which(command)
+    if path is None:
+        return None
+    found = os.stat(path)
+    return (path, found.st_dev, found.st_ino, found.st_mtime_ns)
 
 
 @pytest.fixture(autouse=True)
@@ -112,12 +124,45 @@ def _probe_each_cli_once(monkeypatch: pytest.MonkeyPatch) -> None:
     real = environment.check_cli
 
     async def check_cli(name: str, check_command: list[str]) -> Any:
-        key = (name, tuple(check_command), os.environ.get("PATH", ""))
+        key = (name, tuple(check_command), _resolved_binary(check_command[0]))
         if key not in _CHECK_CLI_RESULTS:
             _CHECK_CLI_RESULTS[key] = await real(name, check_command)
         return _CHECK_CLI_RESULTS[key]
 
     monkeypatch.setattr(environment, "check_cli", check_cli)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stub is a shell script")
+def test_a_cli_replaced_on_an_unchanged_path_is_probed_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cached probe above follows the binary, not the PATH string."""
+    from pmcp.manifest import environment
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runs = tmp_path / "runs"
+    stub = bin_dir / "zz-stub"
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]))
+
+    def install(version: str) -> None:
+        # Written beside the old stub, then moved over it: another inode.
+        new = tmp_path / f"stub-{version}"
+        new.write_text(f"#!/bin/sh\necho run >> '{runs}'\necho {version}\n")
+        new.chmod(0o755)
+        os.replace(new, stub)
+
+    def probe() -> str | None:
+        info = asyncio.run(environment.check_cli("zz", ["zz-stub", "--version"]))
+        return None if info is None else info.version
+
+    install("1.0")
+    assert [probe(), probe()] == ["1.0", "1.0"]
+    assert runs.read_text().count("run") == 1  # the second one was cached
+    install("2.0")
+    assert probe() == "2.0"
+    stub.unlink()
+    assert probe() is None
 
 
 @pytest.fixture(autouse=True)
@@ -3116,7 +3161,8 @@ def test_the_field_diagnostic_names_a_field_never_a_value() -> None:
 # --- the docs' field claims, generated and held to the code -----------------------
 # (Consiliency/pmcp#375 board rounds 1 and 2: the docs drifted from the code
 # twice.) DOC_CLAIMS is the only statement of what README, CHANGELOG and
-# MIGRATING.md say about which overlay fields are skipped or accepted. Each
+# the archived 2.x -> 3.0 guide (docs/migrating-2.x-to-3.0.md, formerly
+# MIGRATING.md) say about which overlay fields are skipped or accepted. Each
 # claim quotes the doc text it supports and lists the rows that prove it:
 # (kind, field, YAML value, base) with base `local` (no url), `url` or `cli`.
 # `branch` is the expected outcome here; `main` is the expected outcome on
@@ -3149,7 +3195,10 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "such as `keywords: [1]`"),
             ("CHANGELOG.md", "(`keywords: [1]`, an `args` list"),
-            ("MIGRATING.md", "`keywords: [1]`, a number in `args` or `command`"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "`keywords: [1]`, a number in `args` or `command`",
+            ),
         ],
         "mentions": ["keywords"],
         "rows": [("server", "keywords", "[1]", b) for b in ("local", "url")]
@@ -3162,7 +3211,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "an `args` list holding a number"),
             ("CHANGELOG.md", "an `args` list holding a\n  number"),
-            ("MIGRATING.md", "a number in `args` or `command`"),
+            ("docs/migrating-2.x-to-3.0.md", "a number in `args` or `command`"),
         ],
         "mentions": ["args"],
         "rows": [
@@ -3178,7 +3227,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "a `command` or `transport` that is not a\nstring"),
             ("CHANGELOG.md", "a `command` or `transport` that is not a string"),
-            ("MIGRATING.md", "a number in `args` or `command`"),
+            ("docs/migrating-2.x-to-3.0.md", "a number in `args` or `command`"),
         ],
         "mentions": ["command"],
         "rows": [
@@ -3192,7 +3241,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "a `command` or `transport` that is not a\nstring"),
             ("CHANGELOG.md", "a `command` or `transport` that is not a string"),
-            ("MIGRATING.md", "a `transport` that is not a\nstring"),
+            ("docs/migrating-2.x-to-3.0.md", "a `transport` that is not a\nstring"),
         ],
         "mentions": ["transport"],
         "rows": [
@@ -3212,7 +3261,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
                 "a `cli_alternatives`\n  entry with an empty `check_command`",
             ),
             (
-                "MIGRATING.md",
+                "docs/migrating-2.x-to-3.0.md",
                 "a `cli_alternatives` entry with an empty `check_command`",
             ),
         ],
@@ -3291,7 +3340,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
                 'A blank field\n(`description:` with nothing after it) means "not set".',
             ),
             (
-                "MIGRATING.md",
+                "docs/migrating-2.x-to-3.0.md",
                 'A blank field (`description:` with nothing\nafter it) means "not set" and takes its default.',
             ),
         ],
@@ -3312,7 +3361,10 @@ DOC_CLAIMS += [
             ("README.md", "The warning names the field, not\nits value"),
             ("CHANGELOG.md", "with a WARNING naming the field but not its value"),
             ("CHANGELOG.md", "The warning names the field, never its value"),
-            ("MIGRATING.md", "WARNING that names the field but not its value"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "WARNING that names the field but not its value",
+            ),
         ],
         "mentions": [],
         "rows": [
@@ -3357,7 +3409,10 @@ DOC_CLAIMS += [
         "id": "warning-shows-only-a-shipped-name",
         "docs": [
             ("README.md", "does not show the entry's name unless pmcp ships it"),
-            ("MIGRATING.md", "and not the entry's name\nunless pmcp ships it"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "and not the entry's name\nunless pmcp ships it",
+            ),
             (
                 "CHANGELOG.md",
                 "shows an overlay entry's\n  name only when pmcp ships that name",
@@ -3437,7 +3492,7 @@ DOC_PASSAGES = [
         "(https://github.com/Consiliency/pmcp/issues/342).",
     ),
     (
-        "MIGRATING.md",
+        "docs/migrating-2.x-to-3.0.md",
         "### An overlay entry pmcp cannot use is skipped",
         "**What to do.**",
     ),
@@ -3710,6 +3765,45 @@ def test_attribution_passes_do_not_silence_another_context() -> None:
     finally:
         base.removeHandler(handler)
     assert seen == ["outside the pass", "after the pass"]
+
+
+def test_a_task_started_inside_an_attribution_pass_stays_silent() -> None:
+    """The limit the module docstring states (Consiliency/pmcp#379): a task
+    copies its creator's context, so one started inside a pass logs nothing,
+    even after the pass. One that was already running logs throughout."""
+    from pmcp.manifest.attribution import attribution_pass, quiet_during_attribution
+
+    seen: list[str] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append(record.getMessage())
+
+    handler = _Keep(level=logging.WARNING)
+    base = logging.getLogger("pmcp.manifest.loader")
+    base.addHandler(handler)
+    log = quiet_during_attribution("pmcp.manifest.loader")
+
+    async def run() -> None:
+        ended = asyncio.Event()
+
+        async def record(message: str) -> None:
+            log.warning(f"{message} during")
+            await ended.wait()
+            log.warning(f"{message} after")
+
+        already_running = asyncio.create_task(record("already running"))
+        with attribution_pass():
+            started_inside = asyncio.create_task(record("started inside"))
+            await asyncio.sleep(0)  # both log, up to their wait
+        ended.set()
+        await asyncio.gather(already_running, started_inside)
+
+    try:
+        asyncio.run(run())
+    finally:
+        base.removeHandler(handler)
+    assert seen == ["already running during", "already running after"]
 
 
 def test_no_logger_emits_during_an_attribution_pass(

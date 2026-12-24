@@ -12,17 +12,19 @@ What pmcp can and cannot do with it:
   the installed callable declares that keyword by name (`accepts_limit_keyword`).
   A ``**kwargs`` catch-all is not proof, and the call is never retried without
   the keyword after a ``TypeError``: by then a transport may be open.
-* SDK 2.2's ``streamable_http_client`` and the legacy ``sse_client`` of every
-  SDK version take no such argument. Enforcement there is reported as
-  ``unsupported``. That is a statement about what pmcp configured, not about
-  what the SDK or its HTTP library does: either may apply a limit of its own.
+* SDK 2.2's ``streamable_http_client`` and the legacy ``sse_client`` of SDK
+  2.2 and 2.3 take no such argument. SDK 2.4's ``sse_client`` takes the same
+  keyword, but pmcp does not pass it yet. Enforcement on all of these is
+  reported as ``unsupported``. That is a statement about what pmcp
+  configured, not about what the SDK or its HTTP library does: either may
+  apply a limit of its own (SDK 2.4's ``sse_client`` applies 1 MiB).
 * ``None`` (the SDK's spelling of "no limit") is never passed.
 
-How an oversized event reaches pmcp, as read from SDK 2.3.0 and httpx2:
+How an oversized event reaches pmcp, as read from SDK 2.3.0, 2.4.1 and httpx2:
 
 * httpx2's SSE decoder raises ``SSEError("Server-sent event exceeded the N
   byte limit.")`` once the bytes of one event's lines pass the limit.
-* For the response stream of a request, SDK 2.3 catches that error itself and
+* For the response stream of a request, the SDK catches that error itself and
   puts a JSON-RPC error for the request on the read stream: code
   ``CONNECTION_CLOSED`` and message ``"SSE stream failed: "`` plus the text
   above. Nothing is raised to the caller of the transport, so the frame is
@@ -44,7 +46,7 @@ How an oversized event reaches pmcp, as read from SDK 2.3.0 and httpx2:
   connection, which is closed and can be started again.
 * Should the error reach pmcp as an exception instead (alone, as a cause or a
   context, or inside an exception group), `is_overflow_exception` finds it.
-  No SDK 2.2 or 2.3 transport delivers it that way to the reader of the
+  No SDK 2.2, 2.3 or 2.4 transport delivers it that way to the reader of the
   stream; the check is there so that one that does is not read as an ordinary
   disconnect.
 
@@ -214,8 +216,8 @@ def enforcement_report(transport: str, limit_bytes: int, supported: bool) -> str
 
 
 def is_overflow_error_frame(frame: Any, limit_bytes: int) -> bool:
-    """True when ``frame`` carries the error SDK 2.3 puts on the read stream
-    for a response stream that passed ``limit_bytes``.
+    """True when ``frame`` carries the error the SDK (2.3 and later) puts on
+    the read stream for a response stream that passed ``limit_bytes``.
 
     The error must be the SDK's own, whole: its code, its message and
     nothing else. The code, the whole message and the number must all match:
@@ -253,7 +255,7 @@ def sent_error_members(message: Any) -> frozenset[str] | None:
     ``message`` is the SDK's model of one frame, as it is on the read stream.
     A pydantic model records the fields it was built from
     (``model_fields_set``), whatever their values: an error a peer sent with
-    ``"data": null`` has ``data`` among them, and the error SDK 2.3 builds
+    ``"data": null`` has ``data`` among them, and the error the SDK builds
     for its own overflow report (``ErrorData(code=..., message=...)``) has a
     code and a message only. On both, ``data`` is ``None``.
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import os
+from copy import copy
+from textwrap import indent
 from typing import TYPE_CHECKING, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -51,21 +53,6 @@ def _make_contract_client(
 
 class TestGatewayTransportType:
     """Test GatewayTransport type definition."""
-
-    def test_transport_type_accepts_stdio(self) -> None:
-        """GatewayTransport should accept 'stdio'."""
-        from pmcp.types import GatewayTransport
-
-        # Literal types accept specific string values
-        valid_values = get_args(GatewayTransport)
-        assert "stdio" in valid_values
-
-    def test_transport_type_accepts_http(self) -> None:
-        """GatewayTransport should accept 'http'."""
-        from pmcp.types import GatewayTransport
-
-        valid_values = get_args(GatewayTransport)
-        assert "http" in valid_values
 
     def test_transport_type_rejects_invalid(self) -> None:
         """GatewayTransport should only allow 'stdio' and 'http'."""
@@ -166,42 +153,52 @@ class TestCliHttpArguments:
             args = parse_args()
         assert args.port == 3344
 
-    def test_env_override_transport(self) -> None:
-        """PMCP_TRANSPORT env var should override default."""
-        from pmcp.cli import parse_args
+    async def _run_server_with_env(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env_var: str,
+        value: str,
+    ) -> MagicMock:
+        from pmcp.cli import parse_args, run_server
 
-        with patch("sys.argv", ["pmcp"]):
-            args = parse_args()
+        # Clear every PMCP_* setting so an operator's environment cannot make
+        # run_server exit for an unrelated reason.
+        for var in [k for k in os.environ if k.startswith("PMCP_")]:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv(env_var, value)
+        monkeypatch.setattr("sys.argv", ["pmcp"])
+        monkeypatch.setattr(
+            "pmcp.cli.install_shutdown_signals", lambda loop, handle: None
+        )
+        args = parse_args()
 
-        # Environment override happens in run_server, test that logic
-        with patch.dict(os.environ, {"PMCP_TRANSPORT": "http"}):
-            if os.environ.get("PMCP_TRANSPORT"):
-                args.transport = os.environ["PMCP_TRANSPORT"]
-        assert args.transport == "http"
+        with patch("pmcp.server.GatewayServer") as gs:
+            gs.return_value.run = AsyncMock()
+            await run_server(args)
+        return gs
 
-    def test_env_override_host(self) -> None:
-        """PMCP_HOST env var should override default."""
-        from pmcp.cli import parse_args
+    @pytest.mark.asyncio
+    async def test_env_override_transport(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PMCP_TRANSPORT env var should override default via run_server."""
+        gs = await self._run_server_with_env(monkeypatch, "PMCP_TRANSPORT", "http")
+        gs.return_value.run.assert_awaited_once_with(transport="http")
 
-        with patch("sys.argv", ["pmcp"]):
-            args = parse_args()
+    @pytest.mark.asyncio
+    async def test_env_override_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """PMCP_HOST env var should override default via run_server."""
+        gs = await self._run_server_with_env(monkeypatch, "PMCP_HOST", "0.0.0.0")
+        assert gs.call_args.kwargs["host"] == "0.0.0.0"
+        gs.return_value.run.assert_awaited_once_with(transport="stdio")
 
-        with patch.dict(os.environ, {"PMCP_HOST": "0.0.0.0"}):
-            if os.environ.get("PMCP_HOST"):
-                args.host = os.environ["PMCP_HOST"]
-        assert args.host == "0.0.0.0"
-
-    def test_env_override_port(self) -> None:
-        """PMCP_PORT env var should override default."""
-        from pmcp.cli import parse_args
-
-        with patch("sys.argv", ["pmcp"]):
-            args = parse_args()
-
-        with patch.dict(os.environ, {"PMCP_PORT": "8080"}):
-            if os.environ.get("PMCP_PORT"):
-                args.port = int(os.environ["PMCP_PORT"])
-        assert args.port == 8080
+    @pytest.mark.asyncio
+    async def test_env_override_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """PMCP_PORT env var should override default and convert to int via run_server."""
+        gs = await self._run_server_with_env(monkeypatch, "PMCP_PORT", "8080")
+        assert gs.call_args.kwargs["port"] == 8080
+        assert type(gs.call_args.kwargs["port"]) is int
+        gs.return_value.run.assert_awaited_once_with(transport="stdio")
 
 
 class TestHttpTransportRoutes:
@@ -220,19 +217,6 @@ class TestHttpTransportRoutes:
         # Check routes — new transport uses a single /mcp endpoint
         route_paths = [route.path for route in app.routes]
         assert "/mcp" in route_paths
-
-    def test_creates_messages_endpoint(self) -> None:
-        """HTTP app /mcp endpoint handles both GET and POST (streamable-HTTP)."""
-        from pmcp.transport.http import create_http_app
-
-        mock_server = MagicMock()
-        mock_server.create_initialization_options = MagicMock(return_value={})
-
-        app = create_http_app(mock_server)
-
-        # The single /mcp route replaces the old /sse + /messages/ pair
-        route_paths = [route.path for route in app.routes]
-        assert any("/mcp" in path for path in route_paths)
 
     def test_routes_use_correct_methods(self) -> None:
         """/mcp endpoint accepts POST and DELETE only -- GET is retired
@@ -1458,14 +1442,129 @@ _SDK_ERROR_CONSTRUCTIONS: dict[tuple[str, str, str, str], str] = {
     ): _CLIENT,
     ("mcp.shared.jsonrpc_dispatcher", "ErrorData", "message", "str(e)"): _WRITE,
 }
-_DATA_CALLS = {"ErrorData", "MCPError", "McpError", "InboundLadderRejection"}
+#: SDK 2.4 (2.4.0 and 2.4.1, read in full against 2.3.0): what it adds and what
+#: it no longer builds. Its new server-side text is all literal, except in the
+#: extensions it ships, which pmcp does not apply.
+_EXTENSION = (
+    "unreachable: pmcp applies no SDK extension; its text would leave through "
+    "handler_exception_to_error_data, rebuilt by pmcp.sdk_rejections"
+)
+_SDK_24_ERROR_CONSTRUCTIONS: dict[tuple[str, str, str, str], str] = {
+    (
+        "mcp.client.session",
+        "ErrorData",
+        "message",
+        "f'Elicitation mode {p.mode!r} not supported'",
+    ): _CLIENT,
+    (
+        "mcp.client.sse",
+        "ErrorData",
+        "message",
+        "f'HTTP request failed: {type(exc).__name__}'",
+    ): _CLIENT,
+    (
+        "mcp.client.streamable_http",
+        "_resolve_abandoned_request",
+        "message",
+        "f'HTTP request failed: {type(exc).__name__}'",
+    ): _CLIENT,
+    (
+        "mcp.client.streamable_http",
+        "_resolve_abandoned_request",
+        "message",
+        "reason",
+    ): _CLIENT,
+    ("mcp.extensions.skills.server", "MCPError", "data", "{'uri': uri}"): _EXTENSION,
+    (
+        "mcp.extensions.skills.server",
+        "MCPError",
+        "message",
+        "_INVALID_RESULT",
+    ): _EXTENSION,
+    (
+        "mcp.extensions.skills.server",
+        "MCPError",
+        "message",
+        "f'Unknown {kind}: {uri}'",
+    ): _EXTENSION,
+    ("mcp.extensions.skills.server", "MCPError", "message", "str(exc)"): _EXTENSION,
+    (
+        "mcp.server._apply_extensions",
+        "MCPError",
+        "data",
+        "{'uri': params.uri}",
+    ): _EXTENSION,
+    (
+        "mcp.server._apply_extensions",
+        "MCPError",
+        "message",
+        "f'Unknown resource: {params.uri}'",
+    ): _EXTENSION,
+    ("mcp.server._extensions", "MCPError", "data", "ctx.method"): _EXTENSION,
+    ("mcp.server.mcpserver._resources", "MCPError", "data", "{'uri': uri}"): _EXTENSION,
+    ("mcp.server.mcpserver._resources", "MCPError", "message", "str(err)"): _EXTENSION,
+    (
+        "mcp.shared.direct_dispatcher",
+        "RequestTimeoutError",
+        "message",
+        "f\"Timed out after {opts.get('timeout')}s waiting for {method!r}\"",
+    ): _UNUSED,
+    (
+        "mcp.shared.jsonrpc_dispatcher",
+        "RequestTimeoutError",
+        "message",
+        "f'Request {method!r} timed out'",
+    ): _CLIENT,
+}
+_SDK_24_REMOVED_ERROR_CONSTRUCTIONS: frozenset[tuple[str, str, str, str]] = frozenset(
+    {
+        ("mcp.server.mcpserver.server", "MCPError", "data", "method.method"),
+        ("mcp.server.mcpserver.server", "MCPError", "data", "{'uri': str(params.uri)}"),
+        (
+            "mcp.server.streamable_http",
+            "_create_error_response",
+            "error_message",
+            "f'Parse error: {str(e)}'",
+        ),
+        (
+            "mcp.server.streamable_http",
+            "_create_error_response",
+            "error_message",
+            "f'Validation error: {str(e)}'",
+        ),
+        (
+            "mcp.shared.direct_dispatcher",
+            "MCPError",
+            "message",
+            "f\"Timed out after {opts.get('timeout')}s waiting for {method!r}\"",
+        ),
+        ("mcp.shared.jsonrpc_dispatcher", "MCPError", "data", "outcome.data"),
+        (
+            "mcp.shared.jsonrpc_dispatcher",
+            "MCPError",
+            "message",
+            "f'Request {method!r} timed out'",
+        ),
+        ("mcp.shared.jsonrpc_dispatcher", "MCPError", "message", "outcome.message"),
+    }
+)
+#: `MCPError` and the subclasses that keep its signature (SDK 2.4's four).
+_MCP_ERROR_CALLS = {
+    "MCPError",
+    "McpError",
+    "ConnectionClosedError",
+    "RequestTimeoutError",
+    "SessionNotFoundError",
+    "_SessionNotFoundError",
+}
+_DATA_CALLS = _MCP_ERROR_CALLS | {"ErrorData", "InboundLadderRejection"}
 
 
 def _sdk_minor() -> tuple[int, int]:
     from importlib.metadata import version
 
     minor = tuple(map(int, version("mcp").split(".")[:2]))
-    assert minor in {(2, 2), (2, 3)}, (
+    assert minor in {(2, 2), (2, 3), (2, 4)}, (
         f"Review the MCP {version('mcp')} construction and direct-plumbing "
         "inventories and add explicit minor-version deltas before admitting it"
     )
@@ -1483,7 +1582,7 @@ def _sdk_error_inventory() -> set[tuple[str, str, str, str]]:
             "redirect",
         )
     }
-    if _sdk_minor() == (2, 3):
+    if _sdk_minor() >= (2, 3):
         expected.add(
             (
                 "mcp.client.streamable_http",
@@ -1492,6 +1591,10 @@ def _sdk_error_inventory() -> set[tuple[str, str, str, str]]:
                 "f'SSE stream failed: {exc}'",
             )
         )
+    if _sdk_minor() == (2, 4):
+        assert _SDK_24_REMOVED_ERROR_CONSTRUCTIONS <= expected
+        expected -= _SDK_24_REMOVED_ERROR_CONSTRUCTIONS
+        expected |= set(_SDK_24_ERROR_CONSTRUCTIONS)
     return expected
 
 
@@ -1504,6 +1607,10 @@ def _direct_message_plumbing(
         "ErrorData": ("message", None),
         "MCPError": ("message", 1),
         "McpError": ("message", 1),
+        "ConnectionClosedError": ("message", 1),
+        "RequestTimeoutError": ("message", 1),
+        "SessionNotFoundError": ("message", 1),
+        "_SessionNotFoundError": ("message", 1),
         "_create_error_response": ("error_message", 0),
         "_error_response": ("message", 0),
     }
@@ -1570,7 +1677,7 @@ def test_every_sdk_direct_message_plumbing_is_registered() -> None:
             path.relative_to(root.parent).with_suffix("").as_posix().replace("/", ".")
         )
         found |= _direct_message_plumbing(module, ast.parse(path.read_text()))
-    # Reviewed exact inventories for SDK 2.2 and 2.3 have no plumbing delta.
+    # Reviewed exact inventories for SDK 2.2, 2.3 and 2.4 have no plumbing delta.
     _sdk_minor()
     assert found == {
         (
@@ -1616,6 +1723,19 @@ def test_every_sdk_direct_message_plumbing_is_registered() -> None:
             "def renamed(*, message):\n    return _create_error_response(message)",
             "renamed",
             None,
+        ),
+        *(
+            (
+                f"def renamed(code, message):\n    raise {subclass}(code, message)",
+                "renamed",
+                1,
+            )
+            for subclass in (
+                "ConnectionClosedError",
+                "RequestTimeoutError",
+                "SessionNotFoundError",
+                "_SessionNotFoundError",
+            )
         ),
     ],
 )
@@ -1682,7 +1802,7 @@ def _sdk_error_constructions() -> set[tuple[str, str, str, str]]:
             ]
             if index is not None and len(node.args) > index:
                 arguments.append((keyword, node.args[index]))
-            if name in ("MCPError", "McpError") and len(node.args) > 2:
+            if name in _MCP_ERROR_CALLS and len(node.args) > 2:
                 arguments.append(("data", node.args[2]))
             for label, value in arguments:
                 if isinstance(value, ast.Constant):
@@ -2248,6 +2368,592 @@ _SDK_EXCEPTION_CONSTRUCTIONS: frozenset[tuple[str, str, str]] = frozenset(
 )
 
 
+#: SDK 2.4's delta. Each is withheld by origin like the rest: among them are the
+#: token endpoint's response text (`_token_request`), an authorization server's
+#: `error` value, skill URIs and SKILL.md frontmatter.
+_SDK_24_EXCEPTION_CONSTRUCTIONS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        (
+            "mcp._method",
+            "TypeError",
+            "f'{self.name!r} is a request, not a notification'",
+        ),
+        (
+            "mcp._method",
+            "ValueError",
+            "f'{self.name!r} is a core method; use middleware to change what it does'",
+        ),
+        (
+            "mcp.client.auth._token_request",
+            "OAuthTokenError",
+            "f'Token exchange failed ({first.status_code}): {first.text}; retry without client_id in the body failed ({retry.status_code}){redirect_note(retry)}: {retry.text}'",
+        ),
+        (
+            "mcp.client.auth.oauth2",
+            "OAuthRegistrationError",
+            "f\"No usable authorization server metadata ({', '.join(asm_attempts)}), so registration fell back to /register on the MCP server. {e}\"",
+        ),
+        (
+            "mcp.client.client",
+            "RuntimeError",
+            "f'Tool {name} was called, but its result could not be fetched: {exc}'",
+        ),
+        (
+            "mcp.client.client",
+            "ValueError",
+            "f'client extension {extension_type.__name__!r} is not registered'",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            "'The authorization request failed' + (f': {error_code!r}' if error_code else '')",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            'f"The callback\'s iss is not {server.issuer!r:.200}"',
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            "f'The callback has conflicting {name} values'",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "AuthorizationFailedError",
+            "message",
+        ),
+        (
+            "mcp.client.oauth._authorization_endpoint",
+            "OAuthError",
+            "_clients.ISS_NOT_ADVERTISED",
+        ),
+        ("mcp.client.oauth._authorization_endpoint", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._browser",
+            "OAuthError",
+            "f'Could not listen for the callback on {url.netloc}'",
+        ),
+        (
+            "mcp.client.oauth._clients",
+            "OAuthError",
+            "f'The client or settings are not for {server.issuer!r:.200}'",
+        ),
+        ("mcp.client.oauth._clients", "OAuthError", "message"),
+        ("mcp.client.oauth._code_flow", "AuthorizationFailedError", "failure.message"),
+        (
+            "mcp.client.oauth._discovery",
+            "OAuthError",
+            "f'{issuer!a:.200} is not a valid issuer URL'",
+        ),
+        (
+            "mcp.client.oauth._discovery",
+            "OAuthError",
+            "f'{issuer!r:.200} publishes no authorization server metadata'",
+        ),
+        ("mcp.client.oauth._discovery", "OAuthError", "message"),
+        ("mcp.client.oauth._http", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._http",
+            "OAuthUnavailableError",
+            "f'A request to {origin(url)} failed'",
+        ),
+        (
+            "mcp.client.oauth._http",
+            "OAuthUnavailableError",
+            "f'A request to {origin(url)} timed out'",
+        ),
+        (
+            "mcp.client.oauth._httpx_auth",
+            "RuntimeError",
+            "f'{type(self).__name__} needs an httpx2.AsyncClient'",
+        ),
+        (
+            "mcp.client.oauth._models",
+            "ValueError",
+            "f\"Unknown fields: {', '.join(model.model_extra)}\"",
+        ),
+        (
+            "mcp.client.oauth._records",
+            "OAuthError",
+            "f'Refusing to store a value larger than {max_bytes} bytes'",
+        ),
+        (
+            "mcp.client.oauth._request_authorizer",
+            "AuthorizationRequiredError",
+            "message",
+        ),
+        ("mcp.client.oauth._request_authorizer", "OAuthError", "message"),
+        ("mcp.client.oauth._settings", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._settings",
+            "ValueError",
+            "f'The only placeholder allowed in redirect_uri is {ISSUER_HASH}, and it must be in the path'",
+        ),
+        (
+            "mcp.client.oauth._settings",
+            "ValueError",
+            "f'redirect_uri needs {ISSUER_HASH} in its path, as in /{ISSUER_HASH}/callback. If you trust the MCP server, you can use ServerSettings(redirect_uri=..., allow_fixed_redirect_uri=True)'",
+        ),
+        ("mcp.client.oauth._step_runner", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._token_endpoint",
+            "OAuthError",
+            'f"Can\'t send a client secret with {method!r:.50}"',
+        ),
+        (
+            "mcp.client.oauth._token_state",
+            "AuthorizationRequiredError",
+            "self.failure.message",
+        ),
+        (
+            "mcp.client.oauth._urls",
+            "OAuthError",
+            "f'Refusing the private address {origin(url)}'",
+        ),
+        (
+            "mcp.client.oauth._urls",
+            "OAuthError",
+            "f'Refusing {origin(url)} because it is not HTTPS'",
+        ),
+        ("mcp.client.oauth._user_auth", "OAuthError", "message"),
+        (
+            "mcp.client.oauth._utils",
+            "ValueError",
+            "f'{name}= must be a non-empty string'",
+        ),
+        (
+            "mcp.client.session",
+            "RuntimeError",
+            "f'Server returned an InputRequiredResult for the custom method {method.name!r}'",
+        ),
+        (
+            "mcp.client.session",
+            "RuntimeError",
+            "f'Tool {name} ran, but its output schema could not be fetched: {exc}'",
+        ),
+        (
+            "mcp.client.session",
+            "TypeError",
+            "f'{method.name!r} has no result_type, so it is a notification; send it with notify()'",
+        ),
+        (
+            "mcp.client.session",
+            "TypeError",
+            "f'{method.name!r} is a request, not a notification'",
+        ),
+        (
+            "mcp.client.session",
+            "ValueError",
+            "f'{method} requires params[{name_param!r}] for Mcp-Name'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter cannot contain {ambiguous[0]!r}'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter is longer than {_MAX_LENGTH} characters'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter is not valid YAML: {exc}'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter key {key!r} must be a unique string'",
+        ),
+        (
+            "mcp.extensions.skills._frontmatter",
+            "ValueError",
+            "f'frontmatter value {text} is not a JSON number; put it in quotes'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'the entry for {skill.uri!r} lists a file twice'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{path!r} is not a file inside the skill {skill.uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{path!r} is not listed in the entry for {skill.uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{skill.uri!r} is dynamic and has no digests; pass allow_dynamic=True to read it'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} does not match the digest in its entry'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} does not match the frontmatter in its entry'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} is invalid: {exc}'",
+        ),
+        (
+            "mcp.extensions.skills._verification",
+            "SkillVerificationError",
+            "f'{uri!r} is {len(content)} bytes, but its entry says {listed.size}'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f\"name {name!r} must be 1-64 lowercase letters, digits, or hyphens, like 'stock-import'\"",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f\"{path!r} must be a relative path like 'my-skill/SKILL.md'\"",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'No SKILL.md found under {root}'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'name must be {folder.name!r}, to match its directory'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{folder} is a symlink to a directory that contains it'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{folder} is both a file and a directory'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{folder}/SKILL.md: {reason}'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is a symlink; use SkillCatalog(..., follow_symlinks=True) to follow it'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is in more than one source'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is not a regular file'",
+        ),
+        (
+            "mcp.extensions.skills.catalog",
+            "ValueError",
+            "f'{path} is not in a directory with a SKILL.md'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "SkillVerificationError",
+            "f'server did not return exactly one valid text or blob item for {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            'f"server does not advertise {EXTENSION_ID!r}\'s directoryRead setting"',
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'resources/directory/read has more than {_MAX_PAGES} pages'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server does not advertise the {EXTENSION_ID!r} extension'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server repeated resources/directory/read pagination cursor {page.next_cursor!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server repeated skills/list pagination cursor {page.next_cursor!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'server returned skill {result.skill.uri!r} for requested {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.client",
+            "ValueError",
+            "f'skills/list has more than {_MAX_PAGES} pages'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f\"invalid SHA-256 digest {value!r}; expected 'sha256:' + 64 lowercase hex characters\"",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'directory URI {uri!r} must not have a trailing slash'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'directory {uri!r} contains a duplicate child {resource.uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource URI {resource_uri!r} is outside the skill root {skill_uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource URI {resource_uri!r} names a directory, not a file'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource {resource.uri!r} is not a child of directory {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'resource {resource.uri!r} is not a direct child of directory {uri!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill URI {uri!r} has no skill name'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill URI {uri!r} must end in /SKILL.md'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} frontmatter description must contain 1 to 1024 characters'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} frontmatter name must be 1-64 lowercase letters, digits, or hyphens'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} frontmatter name {frontmatter_name!r} does not match URI name {name!r}'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} lists resource {resource.uri!r} more than once'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skill {self.uri!r} resources does not include its own SKILL.md'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'skills/list result lists skill {skill.uri!r} more than once'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} is longer than {DEFAULT_MAX_URI_LENGTH} characters'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} {uri!r} contains a traversal segment'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} {uri!r} contains an empty segment'",
+        ),
+        (
+            "mcp.extensions.skills.types",
+            "ValueError",
+            "f'{role} {uri!r} is not a valid absolute resource URI'",
+        ),
+        ("mcp.os.win32.utilities", "RtlNtStatusToDosError", "status"),
+        ("mcp.os.win32.utilities", "WinError", "exc.winerror"),
+        ("mcp.os.win32.utilities", "WinError", "ntdll.RtlNtStatusToDosError(status)"),
+        (
+            "mcp.server._apply_extensions",
+            "TypeError",
+            "f'Extension {extension.identifier!r} contributes tools, so it needs an MCPServer'",
+        ),
+        (
+            "mcp.server._apply_extensions",
+            "ValueError",
+            "f'Extensions contribute the resource {binding.resource.uri!r} more than once'",
+        ),
+        (
+            "mcp.server._extensions",
+            "ValueError",
+            "f'Extension {extension.identifier!r} binds method {method!r}, which is already registered; extension methods are additive and cannot replace another handler'",
+        ),
+        (
+            "mcp.server._extensions",
+            "ValueError",
+            "f'Extension {extension.identifier!r} is already registered'",
+        ),
+        (
+            "mcp.server._method_middleware",
+            "TypeError",
+            "f'{cls.__name__}.{name} is not a hook. The hooks are {hooks}. To wrap any other method, or every message, use an async (ctx, call_next) function.'",
+        ),
+        (
+            "mcp.server._results",
+            "TypeError",
+            "f'{ctx.method!r} is a custom method, so it cannot return an InputRequiredResult'",
+        ),
+        (
+            "mcp.server.context",
+            "ValueError",
+            "f'The server is not running a lifespan for the extension {name!r}'",
+        ),
+        (
+            "mcp.server.lowlevel.server",
+            "ValueError",
+            "f'{method.name!r} is a core method; use add_request_handler or add_notification_handler'",
+        ),
+        (
+            "mcp.server.mcpserver._resources",
+            "TypeError",
+            "f'Resource.read() must return str or bytes, not {type(content).__name__}'",
+        ),
+        (
+            "mcp.server.mcpserver._resources",
+            "UnexpectedResourceError",
+            "f'Error reading resource {uri}'",
+        ),
+        (
+            "mcp.server.mcpserver.prompts.base",
+            "InvalidPromptParamsError",
+            "f'Missing required arguments: {missing}'",
+        ),
+        (
+            "mcp.server.mcpserver.prompts.manager",
+            "InvalidPromptParamsError",
+            "f'Unknown prompt: {name}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "InvalidPromptParamsError",
+            "f'Unknown prompt: {name}'",
+        ),
+        (
+            "mcp.server.session",
+            "TypeError",
+            "f'{method.name!r} is a request, not a notification'",
+        ),
+        (
+            "mcp.shared._extensions",
+            "RuntimeError",
+            "f'Extension {extension.identifier!r} requires the {name!r} {kind}'",
+        ),
+        (
+            "mcp.shared._extensions",
+            "TypeError",
+            "f'Extension {extension.identifier!r} must give its dependencies as a list: [{names!r}]'",
+        ),
+        (
+            "mcp.shared._middleware",
+            "RuntimeError",
+            "f'Middleware cannot change the method from {before!r} to {after!r}'",
+        ),
+        (
+            "mcp.shared._middleware",
+            "TypeError",
+            "f'Middleware returned None for the request {method!r}; return the result of call_next'",
+        ),
+        (
+            "mcp.shared._middleware",
+            "TypeError",
+            "f'handler or middleware returned {type(result).__name__}; expected BaseModel, dict, or None'",
+        ),
+    }
+)
+_SDK_24_REMOVED_EXCEPTION_CONSTRUCTIONS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        (
+            "mcp.client.session",
+            "ValueError",
+            "f'{method} requires params[{key!r}] for Mcp-Name'",
+        ),
+        (
+            "mcp.server.mcpserver.prompts.base",
+            "ValueError",
+            "f'Missing required arguments: {missing}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "TypeError",
+            "f'Resource.read() must return str or bytes, not {type(content).__name__}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "UnexpectedResourceError",
+            "f'Error reading resource {uri}'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "ValueError",
+            "f'Extension {identifier!r} binds method {method.method!r}, which is already registered; extension methods are additive and cannot replace another handler'",
+        ),
+        (
+            "mcp.server.mcpserver.server",
+            "ValueError",
+            "f'Extension {identifier!r} is already registered'",
+        ),
+        ("mcp.server.mcpserver.server", "ValueError", "f'Unknown prompt: {name}'"),
+        (
+            "mcp.server.runner",
+            "TypeError",
+            "f'handler returned {type(result).__name__}; expected BaseModel, dict, or None'",
+        ),
+    }
+)
+
+
+def _sdk_exception_inventory() -> set[tuple[str, str, str]]:
+    # SDK 2.2 and 2.3 have the same reviewed exception inventory.
+    expected = set(_SDK_EXCEPTION_CONSTRUCTIONS)
+    if _sdk_minor() == (2, 4):
+        assert _SDK_24_REMOVED_EXCEPTION_CONSTRUCTIONS <= expected
+        expected -= _SDK_24_REMOVED_EXCEPTION_CONSTRUCTIONS
+        expected |= _SDK_24_EXCEPTION_CONSTRUCTIONS
+    return expected
+
+
 def test_every_sdk_exception_construction_is_withheld() -> None:
     """The whole `mcp` package, exact both ways (rev 26)."""
     import ast
@@ -2257,7 +2963,7 @@ def test_every_sdk_exception_construction_is_withheld() -> None:
 
     from pmcp.sdk_rejections import _MESSAGE_ARGUMENTS, error_message_arguments
 
-    _sdk_minor()  # SDK 2.2 and 2.3 have the same reviewed exception inventory.
+    expected = _sdk_exception_inventory()
     root = Path(mcp.__file__).parent
     found: set[tuple[str, str, str]] = set()
     for path in sorted(root.rglob("*.py")):
@@ -2269,9 +2975,9 @@ def test_every_sdk_exception_construction_is_withheld() -> None:
             if name in _MESSAGE_ARGUMENTS or isinstance(argument, ast.Constant):
                 continue
             found.add((module, name, ast.unparse(argument)))
-    assert found == set(_SDK_EXCEPTION_CONSTRUCTIONS), (
-        sorted(found - set(_SDK_EXCEPTION_CONSTRUCTIONS)),
-        sorted(set(_SDK_EXCEPTION_CONSTRUCTIONS) - found),
+    assert found == expected, (
+        sorted(found - expected),
+        sorted(expected - found),
     )
 
 
@@ -2279,7 +2985,9 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
     """`RECEIVED_ERROR_SITES` is exactly the SDK's raises of an `MCPError`
     that relays an `ErrorData` built elsewhere -- a peer's response, or
     pmcp's own handler or callback result -- and not one that formats
-    `str(e)` (rev 26)."""
+    `str(e)` (rev 26). A site is reviewed per SDK minor. One that also
+    formats is not in the set, and nor is one that raises a module constant:
+    that is a literal by another name."""
     import ast
     from pathlib import Path
 
@@ -2290,6 +2998,7 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
     root = Path(mcp.__file__).parent
     relays: set[str] = set()
     formats: set[str] = set()
+    constants: set[str] = set()
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         functions = [
@@ -2297,6 +3006,13 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
             for n in ast.walk(tree)
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
+        fixed = {
+            target.id
+            for n in tree.body
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+            for target in n.targets
+            if isinstance(target, ast.Name)
+        }
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)):
                 continue
@@ -2310,7 +3026,7 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
             message: ast.expr | None = None
             if name in ("from_error_data", "from_jsonrpc_error"):
                 message = call.args[0] if call.args else None
-            elif name in ("MCPError", "McpError"):
+            elif name in _MCP_ERROR_CALLS:
                 message = next(
                     (k.value for k in call.keywords if k.arg == "message"),
                     call.args[1] if len(call.args) > 1 else None,
@@ -2328,10 +3044,372 @@ def test_the_received_error_sites_are_the_sdks_relays() -> None:
             site = f"{path.relative_to(root).as_posix()}::{owner.name}"
             if isinstance(message, ast.Call):  # `str(e)`: the SDK formats it
                 formats.add(site)
+            elif isinstance(message, ast.Name) and message.id in fixed:
+                constants.add(site)
             else:  # a received `ErrorData`, or its `.message`
                 relays.add(site)
-    assert relays == set(RECEIVED_ERROR_SITES), (relays, formats)
-    assert not relays & formats, relays & formats
+    before_24 = {"server/runner.py::_dump_result"}
+    since_24 = {"shared/_middleware.py::dump_result"}
+    assert before_24 | since_24 <= RECEIVED_ERROR_SITES
+    if _sdk_minor() == (2, 4):
+        absent = before_24
+        mixed = {"shared/direct_dispatcher.py::_dispatch_request"}
+        assert constants == {
+            "extensions/skills/server.py::_handle_get",
+            "extensions/skills/server.py::_handle_read_directory",
+        }
+    else:
+        absent, mixed = since_24, set()
+        assert not constants, constants
+    assert relays - mixed == RECEIVED_ERROR_SITES - absent, (relays, formats)
+    assert relays & formats == mixed, relays & formats
+    assert not mixed & RECEIVED_ERROR_SITES
+
+
+def test_the_sdk_relay_sites_raise_nothing_else_unreviewed() -> None:
+    """A relay site keeps text, so everything else it raises matters. In SDK
+    2.4 `send_raw_request` raises the transport's own exception as it is
+    (`raise outcome.cause`); the runtime guard is
+    `test_an_sdk_relay_site_keeps_only_an_mcp_error`."""
+    from pathlib import Path
+
+    import mcp
+
+    from pmcp.sdk_rejections import RECEIVED_ERROR_SITES
+
+    root = Path(mcp.__file__).parent
+    found: set[tuple[str, str]] = set()
+    for site in RECEIVED_ERROR_SITES:
+        path, function = site.split("::")
+        if not (root / path).exists():
+            continue
+        for owner in ast.walk(ast.parse((root / path).read_text(encoding="utf-8"))):
+            if (
+                isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and owner.name == function
+            ):
+                found |= {
+                    (site, ast.unparse(node.exc))
+                    for node in ast.walk(owner)
+                    if isinstance(node, ast.Raise)
+                    and node.exc is not None
+                    and not isinstance(node.exc, ast.Call)
+                }
+    expected = (
+        {("shared/jsonrpc_dispatcher.py::send_raw_request", "outcome.cause")}
+        if _sdk_minor() == (2, 4)
+        else set()
+    )
+    assert found == expected
+
+
+def test_every_sdk_mcp_error_subclass_is_reviewed() -> None:
+    """An `MCPError` subclass carries wire text too. One with `MCPError`'s own
+    signature is registered, so its message argument is found; the two that
+    build their own message are not."""
+    from pathlib import Path
+
+    import mcp
+
+    from pmcp.sdk_rejections import _MESSAGE_ARGUMENTS
+
+    root = Path(mcp.__file__).parent
+    bases = [
+        (node.name, {ast.unparse(base).split(".")[-1] for base in node.bases})
+        for path in sorted(root.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.ClassDef)
+    ]
+    found = {"MCPError"}
+    while more := {name for name, over in bases if over & found} - found:
+        found |= more
+    own_message = {"NoBackChannelError", "UrlElicitationRequiredError"}
+    since_24 = _MCP_ERROR_CALLS - {"MCPError", "McpError"}
+    expected = {"MCPError"} | own_message
+    if _sdk_minor() == (2, 4):
+        expected |= since_24
+    assert found == expected
+    assert all(_MESSAGE_ARGUMENTS[name] == ("message", 1) for name in _MCP_ERROR_CALLS)
+
+
+def test_an_sdk_relay_site_keeps_only_an_mcp_error() -> None:
+    """The text kept at a relay site is a peer's, carried by an `MCPError`.
+    Any other exception raised there is the transport's own failure (SDK
+    2.4's `raise outcome.cause`), whose text can quote a token endpoint's
+    answer: withheld."""
+    from mcp.shared.exceptions import MCPError
+
+    from pmcp.argument_errors import exception_text
+    from pmcp.sdk_rejections import withheld_sdk_error
+    from tests.test_parse_error_echo import _raised_at
+
+    class TransportFailure(Exception):
+        """Stands for SDK 2.4's `PerRequestError`, on every SDK."""
+
+    site = "shared/jsonrpc_dispatcher.py::send_raw_request"
+    failure = _raised_at(site, TransportFailure("the token was refused: SECRETzz"))
+    assert withheld_sdk_error(failure)
+    assert "SECRETzz" not in exception_text(failure)
+    relayed = _raised_at(site, MCPError(-32000, "the peer's own words"))
+    assert not withheld_sdk_error(relayed)
+    assert exception_text(relayed) == "the peer's own words"
+
+
+async def _relayed_error(message: str, metadata: object = None) -> Exception:
+    """What the SDK's real dispatcher raises for a request that ends with an
+    error of ``message``, delivered on its read stream with ``metadata``."""
+    import anyio
+    from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
+    from mcp.shared.message import SessionMessage
+    from mcp_types import ErrorData, JSONRPCError
+
+    async def unused(*_args: object) -> None:
+        raise AssertionError("the peer sent nothing but the error")
+
+    to_client, from_peer = anyio.create_memory_object_stream(1)
+    to_peer, from_client = anyio.create_memory_object_stream(1)
+    dispatcher = JSONRPCDispatcher(from_peer, to_peer)
+    caught: Exception | None = None
+
+    async def answer() -> None:
+        sent = await from_client.receive()
+        error = ErrorData(code=-32000, message=message)
+        reply = JSONRPCError(jsonrpc="2.0", id=sent.message.id, error=error)
+        await to_client.send(SessionMessage(reply, metadata))
+
+    async with to_client, from_client, anyio.create_task_group() as tasks:
+        await tasks.start(dispatcher.run, unused, unused)
+        tasks.start_soon(answer)
+        try:
+            await dispatcher.send_raw_request("tools/list", None)
+        except Exception as error:  # noqa: BLE001 -- returned
+            caught = error
+        await to_client.aclose()  # the dispatcher's loop ends
+    assert caught is not None
+    return caught
+
+
+async def test_the_sdk_dispatcher_relays_a_peers_words() -> None:
+    """The real `send_raw_request`: a peer's own message is kept."""
+    from pmcp.argument_errors import exception_text
+    from pmcp.sdk_rejections import raise_site, withheld_sdk_error
+
+    relayed = await _relayed_error("the peer's own words")
+    assert raise_site(relayed) == "shared/jsonrpc_dispatcher.py::send_raw_request"
+    assert not withheld_sdk_error(relayed)
+    assert exception_text(relayed) == "the peer's own words"
+
+
+@pytest.mark.parametrize("raised_before", [False, True])
+async def test_the_sdk_dispatcher_raises_a_transport_failure_withheld(
+    raised_before: bool,
+) -> None:
+    """The real path behind `test_an_sdk_relay_site_keeps_only_an_mcp_error`.
+    SDK 2.4's `send_raw_request` raises a transport's `PerRequestError` as it
+    is (`raise outcome.cause`), and any other transport failure as the cause
+    of an `MCPError`. Neither one's text is shown. SDK 2.2 and 2.3 carry no
+    cause."""
+    import importlib.util
+
+    if _sdk_minor() < (2, 4):
+        assert importlib.util.find_spec("mcp.shared._error_metadata") is None
+        return
+    import httpx2
+    from mcp.shared._error_metadata import ErrorMetadata
+    from mcp.shared._per_request_error import PerRequestError
+    from mcp.shared.exceptions import ConnectionClosedError
+
+    from pmcp.argument_errors import exception_text
+    from pmcp.sdk_rejections import withheld_sdk_error
+    from tests.test_parse_error_echo import _raised_at
+
+    class TokenRefused(PerRequestError):
+        """As the SDK's OAuth errors are."""
+
+    text = "HTTP request failed: TokenRefused"
+    refused: Exception = TokenRefused("the token endpoint answered SECRETzz")
+    if raised_before:  # as in a transport: raised, caught, handed on
+        raised = _raised_at("client/streamable_http.py::post_writer", refused)
+        assert raised is refused
+    failure = await _relayed_error(
+        text, ErrorMetadata(error_type=ConnectionClosedError, cause=refused)
+    )
+    assert failure is refused
+    assert withheld_sdk_error(failure)
+    assert "SECRETzz" not in exception_text(failure)
+
+    network = httpx2.ConnectError("no route to SECRETzz")
+    failure = await _relayed_error(
+        "HTTP request failed: ConnectError",
+        ErrorMetadata(error_type=ConnectionClosedError, cause=network),
+    )
+    assert type(failure) is ConnectionClosedError
+    assert failure.__cause__ is network
+    assert "SECRETzz" not in exception_text(failure)
+
+
+#: A downstream's ordinary words, each of which a template of SDK 2.4's
+#: optional packages matches, and a module that holds the template.
+_ORDINARY_DOWNSTREAM_WORDS = [
+    ("Unknown project: acme", "mcp.extensions.skills.server"),
+    ("'acme' is invalid: no such project", "mcp.extensions.skills._verification"),
+    ("A request to the billing service failed", "mcp.client.oauth._http"),
+]
+
+
+#: SDK packages pmcp does not load, written out apart from its own list.
+_UNUSED_SDK_PACKAGES = ("mcp.extensions", "mcp.client.oauth")
+
+
+def _unload_optional_sdk_packages(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    for name in list(sys.modules):
+        if name.startswith(tuple(f"{package}." for package in _UNUSED_SDK_PACKAGES)):
+            monkeypatch.delitem(sys.modules, name)
+
+
+@pytest.mark.parametrize(("words", "module"), _ORDINARY_DOWNSTREAM_WORDS)
+def test_a_downstreams_ordinary_words_are_shown(
+    words: str, module: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A template of an SDK module this process never loaded does not claim a
+    downstream's message: the SDK cannot have built it here. Once the module
+    is loaded the message is withheld again."""
+    import sys
+    import types
+
+    from pmcp.client.manager import _downstream_error
+
+    _unload_optional_sdk_packages(monkeypatch)
+    answered = {"code": -32602, "message": words, "data": {"id": 1}}
+    shown = _downstream_error(answered)
+    assert (str(shown), shown.code, shown.data) == (words, -32602, {"id": 1})
+
+    monkeypatch.setitem(sys.modules, module, types.ModuleType(module))
+    withheld = _downstream_error(answered)
+    if _sdk_minor() == (2, 4):
+        assert (str(withheld), withheld.data) == ("Invalid params", None)
+    else:  # no such module, so no such template
+        assert str(withheld) == words
+
+
+@pytest.mark.parametrize(
+    ("message", "since"),
+    [
+        ("Unexpected content type: text/SECRETzz", (2, 2)),
+        ("SSE stream failed: got 'text/SECRETzz'", (2, 3)),
+        ("HTTP request failed: SECRETzz", (2, 4)),
+        ("Unknown resource: x://SECRETzz", (2, 2)),
+    ],
+)
+def test_text_a_loaded_sdk_module_formats_stays_withheld(
+    message: str, since: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The narrowing is by module: what the SDK's transports and servers, and
+    every other module pmcp may load, can format is still withheld."""
+    from pmcp.client.manager import _downstream_error
+
+    _unload_optional_sdk_packages(monkeypatch)
+    error = _downstream_error({"code": -32600, "message": message, "data": message})
+    if _sdk_minor() >= since:
+        assert (str(error), error.data) == ("Invalid request", None)
+
+
+def test_pmcp_loads_no_optional_sdk_package() -> None:
+    """In a fresh interpreter, with every pmcp module that uses the SDK
+    imported, so those packages' templates are out of play in a gateway."""
+    import subprocess
+    import sys
+
+    from pmcp.sdk_rejections import OPTIONAL_SDK_PACKAGES
+
+    assert OPTIONAL_SDK_PACKAGES == _UNUSED_SDK_PACKAGES
+    code = (
+        "import sys, pmcp.cli, pmcp.server, pmcp.client.manager\n"
+        "import pmcp.client.modern_adapter, pmcp.transport.http\n"
+        f"packages = {OPTIONAL_SDK_PACKAGES!r}\n"
+        "print([n for n in sys.modules if n in packages\n"
+        "       or n.startswith(tuple(p + '.' for p in packages))])\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize(
+    ("message", "data"),
+    [
+        ("Unknown skill: skill://SECRETzz/SKILL.md", {"uri": "skill://SECRETzz"}),
+        ("Unknown resource: x://SECRETzz", {"uri": "x://SECRETzz"}),
+        ("skill URI 'x://SECRETzz' must end in /SKILL.md", None),
+    ],
+)
+def test_sdk_extension_errors_are_rebuilt_on_the_wire(
+    message: str, data: dict[str, str] | None
+) -> None:
+    """SDK 2.4's extensions answer with the caller's URI, in the message and
+    in `data`. pmcp applies none; were one applied, neither would be sent."""
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+    from mcp.shared.exceptions import MCPError
+
+    import pmcp  # noqa: F401 - installs the write-side rewrite
+
+    error = dispatcher.handler_exception_to_error_data(
+        MCPError(code=-32602, message=message, data=data)
+    )
+    assert error is not None
+    assert (error.code, error.message, error.data) == (-32602, "Invalid params", None)
+
+
+@pytest.mark.parametrize(
+    ("raw", "code", "message", "request_id"),
+    [
+        (
+            '{"jsonrpc":"2.0","id":7,"method":{"SECRETzz":1}}',
+            -32600,
+            "Invalid request",
+            7,
+        ),
+        (
+            '{"jsonrpc":"2.0","id":{"SECRETzz":1},"method":"ping"}',
+            -32600,
+            "Invalid request",
+            None,
+        ),
+        (
+            '{"jsonrpc":"2.0","id":7,"method":"SECRETzz\\ud800"}',
+            -32700,
+            "Parse error",
+            7,
+        ),
+    ],
+)
+def test_sdk_malformed_request_replies_carry_no_request_text(
+    raw: str, code: int, message: str, request_id: int | None
+) -> None:
+    """SDK 2.4's stdio server answers a malformed request itself, on the write
+    stream, past the exception mapping pmcp wraps. Its reply is fixed text and
+    the request's id if valid. SDK 2.2 and 2.3 have no such reply."""
+    import importlib.util
+
+    if _sdk_minor() < (2, 4):
+        assert importlib.util.find_spec("mcp.server._malformed") is None
+        return
+    from mcp.server._malformed import check_request_id, error_reply
+    from mcp_types import jsonrpc_message_adapter
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError) as caught:
+        # As `stdio_server` reads a line.
+        check_request_id(jsonrpc_message_adapter.validate_json(raw, by_name=False), raw)
+    reply = error_reply(raw, caught.value)
+    assert reply is not None
+    assert reply.model_dump(exclude_none=True) == {
+        "jsonrpc": "2.0",
+        "error": {"code": code, "message": message},
+        **({} if request_id is None else {"id": request_id}),
+    }
 
 
 def test_no_sdk_template_is_too_general_to_recognise() -> None:
@@ -2440,12 +3518,11 @@ def test_an_sdk_server_log_record_carries_no_request_text(
 def test_a_pmcp_handler_error_reaches_the_caller_as_pmcp_wrote_it(
     tmp_path: object,
 ) -> None:
-    """End to end over stdio, on a handshake-era connection (where the SDK
-    sends a handler's error text; the modern era sends `Internal server
-    error` for any non-MCP error, as it always has): an error pmcp's own
-    handler raises keeps its text through the SDK-side rewrite (it carries
-    `PMCP_HANDLER_MARK`); an SDK rejection on the same connection is
-    rebuilt (rev 20)."""
+    """End to end over stdio, on a handshake-era connection (the modern era
+    sends `Internal server error` for any non-MCP error, as it always has):
+    a refusal pmcp's own handler raises keeps its text and code on every SDK
+    (it carries `PMCP_REASON_ATTRIBUTE`; SDK 2.4 would send `Internal server
+    error`); an SDK rejection on the same connection is rebuilt (rev 20)."""
     import json
 
     frames = [
@@ -2473,9 +3550,545 @@ def test_a_pmcp_handler_error_reaches_the_caller_as_pmcp_wrote_it(
     assert replies[2]["error"]["message"] == "Unknown resource: x://no-such-resource", (
         replies[2]
     )
+    assert replies[2]["error"]["code"] == 0
     assert replies[3]["error"] == {"code": -32601, "message": "Method not found"}, (
         replies[3]
     )
+
+
+def _wire_answers(error: Exception) -> tuple[object, object]:
+    """How the handshake era and the modern era answer ``error`` once a pmcp
+    handler raised it: pmcp's (code, message), or ``None`` where the SDK is
+    left to answer."""
+    import asyncio
+
+    import mcp.server.runner as runner
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+
+    async def handler() -> None:
+        raise error
+
+    with pytest.raises(type(error)) as caught:
+        asyncio.run(_described_errors(handler)())
+    assert caught.value is error  # its class and identity are kept
+    answers = []
+    for module in (dispatcher, runner):
+        data = module.handler_exception_to_error_data(error)
+        answers.append(None if data is None else (data.code, data.message, data.data))
+    return answers[0], answers[1]
+
+
+def test_every_reviewed_reason_reaches_a_handshake_era_caller() -> None:
+    """Each kind of exception whose text pmcp reviewed is answered with that
+    text and code 0, whatever SDK is installed. The modern era's answer stays
+    the SDK's own."""
+    from pmcp.client.manager import DownstreamError
+    from pmcp.client.result_guard import UnsupportedResult
+    from pmcp.client.sse_limits import SseEventLimitExceeded
+    from pmcp.resource_routing import ResourceReadRefused, UnknownResource
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+    from pmcp.server import _REVIEWED_REASONS, _GatewayFault, _RequestRefused
+
+    errors: list[Exception] = [
+        _RequestRefused("Resource blocked by policy"),
+        _GatewayFault("Code execution guide not found"),
+        DownstreamError("Unknown project: acme", code=-32602, data={"id": 1}),
+        ResourceReadRefused("not_connected"),
+        ScopedAdvisorAuditError("scoped advisor audit sink is unavailable"),
+        SseEventLimitExceeded(1048576),
+        UnknownResource("Unknown resource"),
+        UnsupportedResult("interaction_required"),
+    ]
+    assert {type(error) for error in errors} == set(_REVIEWED_REASONS)
+    for error in errors:
+        assert _wire_answers(error) == ((0, str(error), None), None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("SECRETzz"),
+        ValueError("Unknown thing: SECRETzz"),
+        KeyError("SECRETzz"),
+        FileNotFoundError(2, "No such file or directory", "/home/SECRETzz"),
+        ConnectionError("SECRETzz"),
+        TimeoutError("SECRETzz"),
+        Exception("SECRETzz"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_an_unexpected_exception_gains_no_text(error: Exception) -> None:
+    """An exception pmcp did not review is left to the SDK in both eras, also
+    when it leaves a downstream request: SDK 2.4 answers it with fixed text."""
+    import mcp.server.runner as runner
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors, _proxied
+
+    async def request() -> None:
+        raise error
+
+    async def handler() -> None:
+        await _proxied(request(), "acme", "prompts/get", prompt_id="acme::p")
+
+    with pytest.raises(type(error)) as caught:
+        await _described_errors(handler)()
+    for module in (dispatcher, runner):
+        assert module.handler_exception_to_error_data(caught.value) is None
+
+
+def _answer_records(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The level and formatted text of every record that reports a request's
+    error, by pmcp or by the SDK in its place."""
+    import logging
+
+    formatter = logging.Formatter("%(message)s")
+    return [
+        (record.levelno, formatter.format(record))
+        for record in caplog.records
+        if record.name in ("pmcp.sdk_rejections", "mcp.shared.jsonrpc_dispatcher")
+    ]
+
+
+def test_a_wrapped_decode_error_is_logged_as_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unexpected failure over a rejected value: one ERROR record, with
+    what the caller was told and the original exception's traceback, and
+    nothing of the value."""
+    import asyncio
+    import logging
+
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+
+    def decode_the_file() -> None:
+        try:
+            b"SECRETzz\xff".decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise RuntimeError(f"could not read SECRETzz: {error}") from error
+
+    async def handler() -> None:
+        decode_the_file()
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(ValueError) as caught:
+        asyncio.run(_described_errors(handler)())
+    answer = dispatcher.handler_exception_to_error_data(caught.value)
+    described = "RuntimeError: could not decode utf-8 text (UnicodeDecodeError)"
+    assert (answer.code, answer.message) == (0, described)
+    [(level, text)] = _answer_records(caplog)
+    assert level == logging.ERROR
+    assert text.startswith(f"request failed: {described}\n")
+    assert "Traceback (most recent call last):" in text
+    assert "in decode_the_file" in text
+    # The frames quote this test's source line, so look for the value only in
+    # the lines that are not source.
+    shown = [line for line in text.splitlines() if not line.startswith("    ")]
+    assert not [line for line in shown if "SECRETzz" in line], text
+
+
+def test_a_refusal_is_logged_as_one_quiet_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A deliberate refusal, a caller's unknown prompt and a downstream's own
+    error: one INFO line with the class. The text is not logged: it can name
+    what the caller asked for."""
+    import logging
+
+    from pmcp.client.manager import DownstreamError
+    from pmcp.resource_routing import ResourceReadRefused
+    from pmcp.server import _RequestRefused
+
+    caplog.set_level(logging.DEBUG)
+    for error in (
+        _RequestRefused("Unknown resource: x://SECRETzz"),
+        ResourceReadRefused("invalid_uri"),
+        DownstreamError("no SECRETzz here", code=-32602),
+    ):
+        caplog.clear()
+        _wire_answers(error)
+        line = f"request answered with an error: {type(error).__name__}"
+        assert _answer_records(caplog) == [(logging.INFO, line)]
+
+
+def test_a_gateway_fault_is_logged_as_an_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A missing packaged file and a failed audit sink are pmcp's own
+    failures: ERROR, with the reason and a traceback that shows every chained
+    exception by its class alone."""
+    import logging
+
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+    from pmcp.server import _GatewayFault
+
+    audit = ScopedAdvisorAuditError("scoped advisor audit write failed")
+    audit.__cause__ = OSError(28, "No space left", "/home/SECRETzz")
+    caplog.set_level(logging.DEBUG)
+    for error in (_GatewayFault("Code execution guide not found"), audit):
+        caplog.clear()
+        assert _wire_answers(error)[0] == (0, str(error), None)
+        [(level, text)] = _answer_records(caplog)
+        assert level == logging.ERROR
+        assert text.startswith(f"request failed: {error}\n")
+        assert "Traceback (most recent call last):" in text
+        assert "SECRETzz" not in text
+
+
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (TimeoutError("Request prompts/get timed out"), "WARNING"),
+        (ConnectionError("Server acme disconnected"), "WARNING"),
+        (RuntimeError("Server acme is offline"), "WARNING"),
+        (ValueError("Unknown prompt: acme::p"), "INFO"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else type(value).__name__,
+)
+def test_a_downstream_failure_is_logged_with_its_reason(
+    error: Exception, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A timeout or a lost connection is the downstream's failure: one WARNING
+    with the reason. An unknown prompt is the caller's, and stays quiet."""
+    import asyncio
+    import logging
+
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors, _proxied
+
+    async def request() -> None:
+        raise error
+
+    async def handler() -> None:
+        await _proxied(request(), "acme", "prompts/get", prompt_id="acme::p")
+
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(type(error)):
+        asyncio.run(_described_errors(handler)())
+    dispatcher.handler_exception_to_error_data(error)
+    kind = type(error).__name__
+    line = (
+        f"request failed: {error} ({kind})"
+        if level == "WARNING"
+        else f"request answered with an error: {kind}"
+    )
+    assert _answer_records(caplog) == [(getattr(logging, level), line)]
+
+
+async def test_the_packaged_guide_is_read_as_utf_8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the default encoding is not UTF-8 (cp1252 on Windows) the guide
+    still reads as written. The default is forced here for `pmcp.server`."""
+    from pathlib import Path
+
+    from mcp.types import ReadResourceRequestParams
+
+    import pmcp.server
+    from pmcp.resource_routing import GUIDANCE_RESOURCE_URI
+
+    def windows_open(file: object, mode: str = "r", **options: object) -> object:
+        options.setdefault("encoding", "cp1252")
+        return open(file, mode, **options)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(pmcp.server, "open", windows_open, raising=False)
+    gateway = pmcp.server.GatewayServer()
+    result = await gateway._handle_read_resource(
+        MagicMock(), ReadResourceRequestParams(uri=GUIDANCE_RESOURCE_URI)
+    )
+    guide = Path(pmcp.server.__file__).parent / "resources" / "code_execution_guide.md"
+    text = guide.read_text(encoding="utf-8")
+    assert not text.isascii()  # else this test shows nothing
+    assert result.contents[0].text == text
+
+
+def test_a_subclass_of_a_reviewed_exception_is_not_reviewed() -> None:
+    """pmcp reviewed the text of its own classes, not of one derived from
+    them elsewhere: that is unexpected, and is left to the SDK."""
+    from pmcp.client.manager import DownstreamError
+    from pmcp.server import _RequestRefused
+
+    class EmbedderRefused(_RequestRefused):
+        pass
+
+    class EmbedderError(DownstreamError):
+        pass
+
+    assert _wire_answers(EmbedderRefused("SECRETzz")) == (None, None)
+    assert _wire_answers(EmbedderError("SECRETzz")) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("cause", "described"),
+    [
+        ("validation", "1 validation error for McpTaskInfo: $.task_id: "),
+        ("parse", "could not parse JSON (JSONDecodeError) at line 1, column 7"),
+        ("http", "an HTTP request failed (HTTPStatusError, status 503)"),
+    ],
+)
+async def test_an_unexpected_exception_over_a_rejected_value_is_described(
+    cause: str, described: str
+) -> None:
+    """An unexpected exception whose chain holds a validation, parse or HTTP
+    error is answered, in the handshake era, with pmcp's description of that
+    error and code 0 on every SDK. The exception's own words, which can quote
+    the rejected value, are never sent. The modern era's answer stays the
+    SDK's."""
+    import json
+
+    import httpx2
+    import mcp.server.runner as runner
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.server import _described_errors
+    from pmcp.types import McpTaskInfo
+
+    def reject() -> None:
+        if cause == "validation":
+            McpTaskInfo.model_validate({"task_id": {"v": "SECRETzz"}})
+        elif cause == "parse":
+            json.loads('{"a": SECRETzz}')
+        else:
+            request = httpx2.Request("GET", "http://SECRETzz.example/")
+            httpx2.Response(503, request=request).raise_for_status()
+
+    async def handler() -> None:
+        try:
+            reject()
+        except Exception as error:
+            raise RuntimeError(f"could not use SECRETzz: {error}") from error
+
+    with pytest.raises(ValueError) as caught:
+        await _described_errors(handler)()
+    answer = dispatcher.handler_exception_to_error_data(caught.value)
+    assert (answer.code, answer.data) == (0, None)
+    assert answer.message.startswith(f"RuntimeError: {described}"), answer.message
+    assert "SECRETZZ" not in answer.message.upper()
+    assert runner.handler_exception_to_error_data(caught.value) is None
+
+
+async def test_an_unknown_prompts_name_is_sent_escaped_and_redacted() -> None:
+    """The manager's text is recognised as it wrote it. What is sent is the
+    rendered text, so a name that rendering changes keeps its reason too."""
+    import mcp.shared.jsonrpc_dispatcher as dispatcher
+
+    from pmcp.client.manager import ClientManager
+    from pmcp.secret_registry import register_secret_value, reset_registered_secrets
+    from pmcp.server import _described_errors, _proxied
+
+    manager = ClientManager()
+    secret = "SECRETzz-registered-0001"
+
+    async def answer(name: str) -> tuple[int, str]:
+        async def handler() -> None:
+            await _proxied(
+                manager.get_prompt(name), "acme", "prompts/get", prompt_id=name
+            )
+
+        with pytest.raises(ValueError) as caught:
+            await _described_errors(handler)()
+        error = dispatcher.handler_exception_to_error_data(caught.value)
+        assert error is not None, "left to the SDK"
+        return error.code, error.message
+
+    assert await answer("acme::a\x1b[31m") == (0, "Unknown prompt: acme::a\\x1b[31m")
+    register_secret_value(secret)
+    try:
+        assert await answer(f"acme::{secret}") == (
+            0,
+            "Unknown prompt: acme::[REDACTED]",
+        )
+    finally:
+        reset_registered_secrets()
+
+
+async def test_the_managers_own_failures_keep_their_reason() -> None:
+    """`ClientManager` reports some failures as builtin exceptions. Each is
+    raised here by the manager itself, so a change of its text is noticed."""
+    import asyncio
+
+    from pmcp.client.manager import ClientManager
+    from pmcp.server import _proxied
+    from pmcp.sdk_rejections import PMCP_REASON_ATTRIBUTE
+    from pmcp.types import PromptInfo, ServerStatusEnum
+
+    manager = ClientManager()
+
+    async def reason(name: str) -> object:
+        try:
+            await _proxied(
+                manager.get_prompt(name, timeout_ms=1),
+                "acme",
+                "prompts/get",
+                prompt_id=name,
+            )
+        except Exception as error:  # noqa: BLE001 -- inspected
+            marked = getattr(error, PMCP_REASON_ATTRIBUTE, None)
+            assert marked in (None, str(error))
+            return marked
+        raise AssertionError("did not raise")
+
+    assert await reason("acme::absent") == "Unknown prompt: acme::absent"
+    manager._prompts = {
+        "acme::p": PromptInfo(
+            prompt_id="acme::p", server_name="acme", name="p", description=""
+        )
+    }
+    assert await reason("acme::p") == "Server acme is not connected"
+
+    managed = MagicMock(is_remote=True, sse_overflow_limit=None, pending_requests={})
+    managed.config.name = "acme"
+    manager._clients["acme"] = managed
+    managed.status.status = ServerStatusEnum.OFFLINE
+    assert await reason("acme::p") == "Server acme is offline"
+
+    managed.status.status = ServerStatusEnum.ONLINE
+    managed.write_stream.send = AsyncMock()
+    assert await reason("acme::p") == "Request prompts/get timed out"
+
+    async def oversized(_message: object) -> None:
+        manager._fail_oversized_line("acme", managed, 4096)
+
+    managed.write_stream.send = oversized
+    text = await reason("acme::p")
+    assert isinstance(text, str) and "4096-byte stdout line limit" in text
+
+    managed.write_stream.send = AsyncMock(side_effect=OSError("/home/SECRETzz"))
+    assert await reason("acme::p") is None
+    await asyncio.sleep(0)
+
+
+def test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """End to end on `/mcp`: a handshake-era session gets pmcp's reasons and a
+    downstream's words with code 0, from a read, a prompt and a listing. A
+    modern request for the same resource gets `Internal server error`, as on
+    every SDK; so does an unexpected exception once SDK 2.4 is installed."""
+    import json
+
+    from pmcp.client.manager import DownstreamError
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+    from pmcp.server import GatewayServer
+    from pmcp.transport.http import create_http_app
+
+    gateway = GatewayServer()
+    gateway._create_server(instructions="test")
+    assert gateway._server is not None
+    manager = gateway._client_manager
+    session_headers = {**_MCP_HEADERS, "mcp-protocol-version": "2025-06-18"}
+
+    def answer(response: object) -> dict[str, object]:
+        text = str(getattr(response, "text"))
+        lines = [line[6:] for line in text.splitlines() if line.startswith("data: ")]
+        for body in [line for line in lines if line.strip()] or [text]:
+            error = json.loads(body).get("error")
+            if error is not None:
+                return error
+        raise AssertionError(text)
+
+    with TestClient(
+        create_http_app(gateway._server), base_url="http://127.0.0.1"
+    ) as client:
+
+        def ask(method: str, params: dict[str, object]) -> dict[str, object]:
+            frame = {"jsonrpc": "2.0", "id": 7, "method": method, "params": params}
+            return answer(
+                client.post("/mcp", content=json.dumps(frame), headers=session_headers)
+            )
+
+        opened = client.post(
+            "/mcp",
+            content=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "c", "version": "1"},
+                    },
+                }
+            ),
+            headers=_MCP_HEADERS,
+        )
+        session_headers["mcp-session-id"] = opened.headers["mcp-session-id"]
+        client.post(
+            "/mcp",
+            content=json.dumps(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            ),
+            headers=session_headers,
+        )
+        missing = {"uri": "x://no-such-resource"}
+        assert ask("resources/read", missing) == {
+            "code": 0,
+            "message": "Unknown resource: x://no-such-resource",
+        }
+        assert ask("prompts/get", {"name": "acme::p"}) == {
+            "code": 0,
+            "message": "Unknown prompt: acme::p",
+        }
+        assert ask("prompts/get", {"name": "acme::a\x1b[31m"}) == {
+            "code": 0,
+            "message": "Unknown prompt: acme::a\\x1b[31m",
+        }
+        words = DownstreamError("Unknown project: acme", code=-32602)
+        with patch.object(manager, "get_prompt", AsyncMock(side_effect=words)):
+            assert ask("prompts/get", {"name": "acme::p"}) == {
+                "code": 0,
+                "message": "Unknown project: acme",
+            }
+        broken = OSError("/home/SECRETzz")
+        with patch.object(manager, "get_prompt", AsyncMock(side_effect=broken)):
+            unexpected = ask("prompts/get", {"name": "acme::p"})
+        if _sdk_minor() == (2, 4):
+            assert unexpected == {"code": -32603, "message": "Internal server error"}
+
+        async def undecodable(*_args: object) -> None:
+            b"\xff".decode("utf-8")
+
+        caplog.clear()
+        with patch.object(manager, "get_prompt", undecodable):
+            assert ask("prompts/get", {"name": "acme::p"}) == {
+                "code": 0,
+                "message": "could not decode utf-8 text (UnicodeDecodeError)",
+            }
+        # Logged once, whoever logs it.
+        [(level, _text)] = [r for r in _answer_records(caplog) if r[0] >= 30]
+        assert level == 40
+        modern = {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": {**missing, "_meta": _META},
+        }
+        modern_headers = {
+            **_MCP_HEADERS,
+            "mcp-protocol-version": _MODERN,
+            "mcp-method": "resources/read",
+            "mcp-name": str(missing["uri"]),
+        }
+        assert answer(
+            client.post("/mcp", content=json.dumps(modern), headers=modern_headers)
+        ) == {"code": -32603, "message": "Internal server error"}
+
+        audit = MagicMock()
+        audit.require_available.side_effect = ScopedAdvisorAuditError(
+            "scoped advisor audit sink is unavailable"
+        )
+        with patch.object(gateway, "_scoped_advisor_audit", audit):
+            for method in ("tools/list", "resources/list", "prompts/list"):
+                assert ask(method, {}) == {
+                    "code": 0,
+                    "message": "scoped advisor audit sink is unavailable",
+                }
 
 
 def test_a_reviewed_template_is_bound_to_its_code_and_vocabulary() -> None:
@@ -2701,6 +4314,7 @@ _REQUEST_PROPAGATORS: dict[str, str] = {
     "principal_of": "selects the authenticated caller partition; never rendered",
     "bound_http_request": "binds the request principal for preflight and dispatch",
     "self._client_manager.drop_modern_partition": "drops the request-local caller cache",
+    "_request_body_method": "reads the method for transport decisions",
     "_validated_jsonrpc_id": "validates an exact int/string body id; stays tainted "
     "except in a JSON-RPC envelope with proven parsed-body provenance",
     "next": "selects the first raw protocol version for the SDK era decision; "
@@ -2789,6 +4403,11 @@ def _taint_sources(function: ast.AST) -> set[str]:
     return sources
 
 
+#: Marks a wide taint set (`_request_metadata_sinks`): one that decides what is a
+#: request value, and never what a store into one is excused by.
+_WIDE = "()"
+
+
 def _tainted(node: ast.AST | None, names: set[str]) -> bool:
     """Whether ``node`` carries a request value, given the tainted names."""
     if node is None or isinstance(node, (ast.Constant, ast.Lambda)):
@@ -2841,6 +4460,8 @@ def _tainted(node: ast.AST | None, names: set[str]) -> bool:
             return False
         if isinstance(node.func, ast.Attribute) and _tainted(node.func.value, names):
             return True
+        if _WIDE in names and callee in names:
+            return True  # a saved getter, or `receive()`
         return any(
             _tainted(value, names)
             for value in [*node.args, *(k.value for k in node.keywords)]
@@ -2908,19 +4529,969 @@ def _route_endpoints(tree: ast.AST) -> set[str]:
     return found
 
 
-def _request_metadata_sinks(tree: ast.AST) -> list[int]:
+def _bound_name(node: ast.AST) -> str | None:
+    """One Python binding site, including those represented by a string in the AST."""
+    match node:
+        case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+            return name
+        case (
+            ast.FunctionDef(name=name)
+            | ast.AsyncFunctionDef(name=name)
+            | ast.ClassDef(name=name)
+        ):
+            return name
+        case (
+            ast.ExceptHandler(name=name)
+            | ast.MatchAs(name=name)
+            | ast.MatchStar(name=name)
+            | ast.MatchMapping(rest=name)
+        ):
+            return name
+        case ast.alias(name=name, asname=alias):
+            return alias or name.split(".")[0]
+    return None
+
+
+def _simple_target(node: ast.AST) -> ast.Name | None:
+    match node:
+        case (
+            ast.Assign(targets=[ast.Name() as target])
+            | ast.AnnAssign(target=ast.Name() as target)
+        ):
+            return target
+    return None
+
+
+def _bounded_body_inputs(
+    scope: ast.AST,
+    bindings: dict[str, list[ast.AST]],
+    protected: set[str],
+) -> set[str]:
+    """Follow the single bindings from request._receive to the capped byte read."""
+    if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return set()
+    receivers = set()
+    inputs = set()
+    nodes = _own_nodes(scope)
+    request_params = _taint_sources(scope)
+    for node in nodes:
+        match node:
+            case ast.Assign(
+                targets=[ast.Name(id=name)],
+                value=ast.Attribute(value=ast.Name(id=req), attr="_receive"),
+            ) if req in request_params:
+                protected.update((req, name))
+                if len(bindings[req]) == len(bindings[name]) == 1:
+                    receivers.add(name)
+    for node in nodes:
+        match node:
+            case ast.Assign(
+                targets=[ast.Tuple(elts=[ast.Name(id=name), _])],
+                value=ast.Await(
+                    value=ast.Call(
+                        func=ast.Name(id="bounded_wait"),
+                        args=[
+                            ast.Call(
+                                func=ast.Name(id="_read_body_capped"),
+                                args=[ast.Name(id=recv), _],
+                            )
+                        ],
+                    )
+                ),
+            ):
+                protected.update((recv, name))
+                if recv in receivers and len(bindings[name]) == 1:
+                    inputs.add(name)
+    return inputs
+
+
+# Threat model (#553): catch accidental changes to our transport and hook.
+# The guard closes whole classes cheaply rather than listing attacks: both
+# modules are free of introspection (frames, namespaces, eval/exec, dunder
+# attributes, computed setattr names, getattr) except the exact (scope,
+# expression) uses allowlisted below; http.py never binds the builtins its
+# readers rely on; nothing but the one replay writes request._receive; the
+# hook's binding, decorator and classifier are pinned.
+# Out of scope (deliberate attack, not accident): code in another module or
+# package reached from here (an imported helper that walks frames, patches
+# builtins or mutates the body), builtins shadowed in server.py or patched
+# from elsewhere, object graphs reached through allowed reads (a pydantic
+# model's internals, a str subclass), operator.attrgetter-style indirection,
+# and edits to this oracle, star-unpacked setattr/delattr arguments, coroutine
+# or generator frames (cr_frame/gi_frame/ag_frame, f_globals), rebinding len or
+# callable, and a changed replay_receive body or SDK hand-off (handle_request
+# with a substitute receiver). This is a source guard, not a Python sandbox.
+# Review the full scalar readers, including their identity and signature, at
+# the boundary that allows an id into the refusal. The other trusted handoff
+# is the hook installed on the SDK server by GatewayServer: http.py fetches
+# _pmcp_modern_http_scope with getattr; the guard also checks its implementation
+# in server.py. A replacement supplied by an external SDK host is trusted code.
+_BODY_SCALAR_READERS = {
+    "_request_body_method": """\
+def _request_body_method(body: Any) -> str | None:
+    method = body.get('method') if isinstance(body, dict) else None
+    return method if isinstance(method, str) else None
+""",
+    "_validated_jsonrpc_id": """\
+def _validated_jsonrpc_id(body: Any) -> int | str | None:
+    value = body.get('id') if isinstance(body, dict) else None
+    return value if type(value) in (int, str) else None
+""",
+}
+
+_CAPPED_READER = """\
+async def _read_body_capped(receive: Callable[[], Any], max_bytes: int) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    total = 0
+    more_body = True
+    while more_body:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            break
+        chunk = message.get("body", b"")
+        if chunk:
+            total += len(chunk)
+            if total > max_bytes:
+                return b"", True
+            chunks.append(chunk)
+        more_body = message.get("more_body", False)
+    return b"".join(chunks), False
+"""
+_NEVER_BOUND_IN_HTTP = {"isinstance", "type", "dict", "int", "str", "getattr"}
+
+_TRUSTED_IMPORTS = {"load_json": "pmcp.parsing", "bounded_wait": "pmcp.waits"}
+
+
+def _trusted_body_bindings(
+    tree: ast.Module, parents: dict[ast.AST, ast.AST]
+) -> list[int]:
+    expected = {
+        name: ast.parse(source).body[0] for name, source in _BODY_SCALAR_READERS.items()
+    }
+    expected["_read_body_capped"] = ast.parse(_CAPPED_READER).body[0]
+    trusted = (
+        expected.keys()
+        | _TRUSTED_IMPORTS.keys()
+        | {"modern_http_preflight"}
+        | _NEVER_BOUND_IN_HTTP
+    )
+    seen: set[str] = set()
+    found = []
+    for node, parent in parents.items():
+        name = _bound_name(node)
+        if (
+            name == "*"
+            or isinstance(node, (ast.Nonlocal, ast.Global))
+            and trusted.intersection(node.names)
+        ):
+            found.append(node.lineno)
+        if name not in trusted:
+            continue
+        valid = False
+        if (
+            name in expected
+            and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and parent is tree
+        ):
+            # Strip just the optional docstring from a shallow copy.
+            reader = copy(node)
+            if ast.get_docstring(reader) is not None:
+                reader.body = reader.body[1:]
+            valid = ast.dump(reader) == ast.dump(expected[name])
+        elif (
+            name in _TRUSTED_IMPORTS
+            and isinstance(node, ast.alias)
+            and isinstance(parent, ast.ImportFrom)
+        ):
+            valid = (
+                parents[parent] is tree
+                and not parent.level
+                and parent.module == _TRUSTED_IMPORTS[name]
+                and node.name == name
+                and node.asname is None
+            )
+        elif name == "modern_http_preflight" and _simple_target(parent) is node:
+            valid = (
+                parent.value is not None
+                and ast.unparse(parent.value)
+                == "getattr(mcp_server, '_pmcp_modern_http_scope', None)"
+            )
+        if not valid or name in seen:
+            found.append(node.lineno)
+        seen.add(name)
+    if expected.keys() - seen:
+        found.append(1)  # missing module-level reader
+    return found
+
+
+def _call_aliases(tree: ast.AST, originals: set[str]) -> set[str]:
+    """Resolve imports and simple aliases conservatively, independent of order."""
+    names = originals.copy()
+    references = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names.update(
+                alias.asname or alias.name
+                for alias in node.names
+                if alias.name in originals
+            )
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(
+            node.value, (ast.Name, ast.Attribute)
+        ):
+            source = (
+                node.value.id if isinstance(node.value, ast.Name) else node.value.attr
+            )
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            references.extend(
+                (target.id, source)
+                for target in targets
+                if isinstance(target, ast.Name)
+            )
+    while True:
+        before = len(names)
+        names.update(target for target, source in references if source in names)
+        if len(names) == before:
+            return names
+
+
+# Existing reflection is confined to these qualified scopes and exact operations.
+# Consume each exception once so copying an allowed statement is reviewed too.
+_PREFLIGHT_GETATTR = "getattr(mcp_server, '_pmcp_modern_http_scope', None)"
+_HTTP_REFLECTION = {("create_http_app.handle_mcp.serve", _PREFLIGHT_GETATTR)}
+_SERVER_REFLECTION = {
+    ("", "import inspect"),
+    ("_described_errors", "import inspect"),
+    ("_described_errors", "inspect.isasyncgenfunction(handler)"),
+    ("_ensure_modern", "inspect.isawaitable(pending)"),
+    ("_described_errors.wrapper", "getattr(handler, '__self__', None)"),
+    ("_described_errors.wrapper", "getattr(owner, '_client_manager', None)"),
+    (
+        "_described_errors.wrapper",
+        "getattr(manager, 'modern_loopback_unauthenticated', None)",
+    ),
+    ("_described_errors.wrapper", "getattr(manager, '_modern_binding', None)"),
+    ("_described_errors.wrapper", "getattr(manager, 'drop_modern_partition', None)"),
+    ("_ensure_modern", "getattr(manager, 'ensure_modern_partition', None)"),
+    ("_is_modern_target", "getattr(manager, 'is_modern_tool', None)"),
+    (
+        "_described_errors._described",
+        "setattr(error, PMCP_HANDLER_MARK, True)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_HANDLER_MARK, True)",
+    ),
+    # The answer and log marks `pmcp.sdk_rejections` reads: constant names, set
+    # on an exception, holding a log level or text that `exception_text` or
+    # `safe_traceback_text` has already rendered. Never the request object.
+    (
+        "_described_errors._described",
+        "setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, level)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_REASON_ATTRIBUTE, described)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_LOG_LEVEL_ATTRIBUTE, logging.ERROR)",
+    ),
+    (
+        "_described_errors._described",
+        "setattr(replacement, PMCP_TRACEBACK_ATTRIBUTE, frames)",
+    ),
+    (
+        "_proxied",
+        "setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))",
+    ),
+    (
+        "_proxied",
+        "setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, logging.WARNING)",
+    ),
+}
+#: Imports neither guarded module needs; each reaches frames, objects or
+#: the builtins namespace by another route.
+_REFLECTION_MODULES = {"inspect", "gc", "builtins", "importlib", "ctypes"}
+#: The only dunder names either module reads: logger and resource lookups,
+#: the package version, and exception type names.
+_PLAIN_DUNDER_NAMES = {
+    "__name__",
+    "__file__",
+    "__version__",
+    "__all__",
+    "__slots__",
+    "__qualname__",
+    "__module__",
+}
+_FRAME_NAMES = {
+    "_getframe",
+    "currentframe",
+    "_current_frames",
+    "f_locals",
+    "f_back",
+    "tb_frame",
+    "__traceback__",
+    "__code__",
+    "__dict__",
+}
+_DYNAMIC_BODY_NAMES = {
+    "locals",
+    "vars",
+    "globals",
+    "eval",
+    "exec",
+    "getattr",
+} | _FRAME_NAMES
+
+
+def _scope_path(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
+    parts = []
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            parts.append(node.name)
+    return ".".join(reversed(parts))
+
+
+def _attribute_write(node: ast.AST) -> str | None:
+    match node:
+        case ast.Attribute(attr=name, ctx=ast.Store() | ast.Del()):
+            return name
+        case ast.Call(args=[_, ast.Constant(value=str() as name), *_]) if _callee(
+            node
+        ).split(".")[-1] in {"setattr", "delattr", "__setattr__", "__delattr__"}:
+            return name
+    return None
+
+
+def _reflection_operation(
+    node: ast.AST, parents: dict[ast.AST, ast.AST], dynamic: set[str]
+) -> ast.AST | None:
+    parent = parents.get(node)
+    called = isinstance(parent, ast.Call) and parent.func is node
+    match node:
+        case ast.Import(names=aliases) if any(
+            a.name.split(".")[0] in _REFLECTION_MODULES for a in aliases
+        ):
+            return node
+        case ast.ImportFrom(module=module, names=aliases) if module and (
+            module.split(".")[0] in _REFLECTION_MODULES
+            or module == "sys"
+            and any(a.name == "modules" or a.name in _FRAME_NAMES for a in aliases)
+        ):
+            return node
+        case ast.Name(id="setattr" | "delattr") if not called:
+            return node  # an alias would hide the attribute name below
+        case ast.Call(args=[_, name, *_]) if _callee(node) in {
+            "setattr",
+            "delattr",
+        } and not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+            return node  # a computed attribute name
+        case ast.Attribute(attr=name) if (
+            name.startswith("__")
+            and name.endswith("__")
+            and name != "__name__"
+            and not (
+                name == "__init__" and called and ast.unparse(node.value) == "super()"
+            )
+        ):
+            # __dict__, __setattr__, __globals__, __class__, __subclasses__ ...
+            return parent if called else node
+        case ast.Name(id=name) if (
+            name.startswith("__")
+            and name.endswith("__")
+            and name not in _PLAIN_DUNDER_NAMES
+        ):
+            return parent if called else node  # __import__, __builtins__ ...
+        case ast.Name(id="inspect"):
+            # Audit uses of the two existing inspect imports too.
+            attr = parents[node]
+            return (
+                parents[attr]
+                if isinstance(attr, ast.Attribute)
+                and isinstance(parents[attr], ast.Call)
+                else node
+            )
+        case ast.Name(id=name) | ast.Attribute(attr=name) if name in dynamic:
+            return parent if called else node
+        case ast.Attribute(attr="modules"):
+            # No legitimate .modules lookup in either guarded module; this
+            # also covers an arbitrary local alias for sys.
+            return node
+    return None
+
+
+def _approved_replay_write(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    stmt = parents[node]
+    branch = parents.get(stmt)
+    return (
+        isinstance(stmt, ast.Assign)
+        and ast.unparse(stmt) == "request._receive = replay_receive"
+        and isinstance(branch, ast.If)
+        and ast.unparse(branch.test) == "request.method == 'POST'"
+        and branch.body[-1] is stmt
+        and isinstance(parents[branch], ast.AsyncFunctionDef)
+        and _scope_path(node, parents) == "create_http_app.handle_mcp"
+        and any(
+            isinstance(s, ast.Assign)
+            and ast.unparse(s) == "original_receive = request._receive"
+            for s in branch.body
+        )
+    )
+
+
+def _reflection_uses(
+    tree: ast.Module, parents: dict[ast.AST, ast.AST]
+) -> list[tuple[tuple[str, str], int]]:
+    """Every introspection operation in the module, keyed by (scope, expression)."""
+    # Resolve aliases across the whole module: a sibling helper's frame or
+    # namespace lookup reaches a parse scope as easily as an inline one.
+    dynamic = _call_aliases(tree, _DYNAMIC_BODY_NAMES)
+    uses = []
+    for node in parents:
+        operation = _reflection_operation(node, parents, dynamic)
+        if operation is not None:
+            key = (_scope_path(operation, parents), ast.unparse(operation))
+            uses.append((key, operation.lineno))
+    return uses
+
+
+def _module_body_boundary(tree: ast.Module, *, server: bool) -> list[int]:
+    """Check sibling functions, imports, the SDK hook registration and its reader."""
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    allowed = (_SERVER_REFLECTION if server else _HTTP_REFLECTION).copy()
+    hook = "GatewayServer._modern_http_scope"
+    registration = "self._server._pmcp_modern_http_scope = self._modern_http_scope"
+    required = {
+        "_modern_http_scope",
+        "_pmcp_modern_http_scope",
+        "classify_inbound_request",
+        "asynccontextmanager",
+    }
+    seen: set[str] = set()  # names bound
+    written: set[str] = set()  # attributes written
+    found = []
+    for key, line in _reflection_uses(tree, parents):
+        if key in allowed:
+            allowed.remove(key)  # each allowance covers one occurrence
+        else:
+            found.append(line)
+    for node, parent in parents.items():
+        attr = _attribute_write(node)
+        if attr and attr.startswith("__") and attr.endswith("__"):
+            found.append(node.lineno)
+        if attr == "_receive":
+            # The SDK reads request.receive after the hook returns, so the
+            # hook in server.py may not substitute it either: the only write
+            # allowed is http.py's replay, installed after the capped read.
+            if attr in written or not _approved_replay_write(node, parents):
+                found.append(node.lineno)
+            written.add(attr)
+        name = _bound_name(node)
+        if attr == "_pmcp_modern_http_scope":
+            if not (
+                server
+                and attr not in written
+                and isinstance(parent, ast.Assign)
+                and ast.unparse(parent) == registration
+                and _scope_path(node, parents) == "GatewayServer._create_server"
+            ):
+                found.append(node.lineno)
+            written.add(attr)
+        if not server:
+            continue
+        if (
+            attr == "_modern_http_scope"
+            or name == "*"
+            or (
+                isinstance(node, (ast.Global, ast.Nonlocal))
+                and required.intersection(node.names)
+            )
+        ):
+            found.append(node.lineno)
+        if name not in required:
+            continue
+        valid = False
+        if name == "_modern_http_scope" and isinstance(node, ast.AsyncFunctionDef):
+            valid = _scope_path(node, parents) == "GatewayServer" and [
+                ast.unparse(d) for d in node.decorator_list
+            ] == ["asynccontextmanager"]
+        elif (
+            name in {"asynccontextmanager", "classify_inbound_request"}
+            and isinstance(node, ast.alias)
+            and isinstance(parent, ast.ImportFrom)
+        ):
+            module, scope = (
+                ("contextlib", "")
+                if name == "asynccontextmanager"
+                else ("mcp.shared.inbound", hook)
+            )
+            valid = (
+                parent.module == module
+                and not parent.level
+                and not node.asname
+                and node.name == name
+                and _scope_path(node, parents) == scope
+            )
+        if not valid or name in seen:
+            found.append(node.lineno)
+        seen.add(name)
+    if server and required - seen - written:
+        found.append(1)
+    return sorted(set(found))
+
+
+def _none_check(node: ast.AST, use: ast.Name) -> bool:
+    return (
+        isinstance(node, ast.Compare)
+        and node.left is use
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], (ast.Is, ast.IsNot))
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value is None
+    )
+
+
+def _parsed_body_uses(tree: ast.Module) -> tuple[list[int], set[ast.Call]]:
+    """Reject the first escape, including from a closure or a cross-scope declaration."""
+    validated_ids: set[ast.Call] = set()
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    found = _trusted_body_bindings(tree, parents)
+    parser_names = _call_aliases(tree, {"loads", "load_json"})
+    protected = {"raw", "receive"}
+    for parse in parents:
+        if (
+            not isinstance(parse, ast.Call)
+            or _callee(parse).split(".")[-1] not in parser_names
+        ):
+            continue
+        scope = parents[parse]
+        while scope is not tree and not isinstance(
+            scope, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            scope = parents[scope]
+        if (
+            isinstance(scope, ast.FunctionDef)
+            and parents[scope] is tree
+            and scope.name == "value_free_rejection"
+            and ast.unparse(parse) == "load_json(body, source='transport rejection')"
+        ):
+            continue  # SDK response bytes, not the request
+        assignment = parents[parse]
+        target = _simple_target(assignment)
+        if target is None or assignment.value is not parse:
+            found.append(parse.lineno)
+            continue
+        name = target.id
+        protected.add(name)
+        bindings: dict[str, list[ast.AST]] = {}
+        for node in ast.walk(scope):
+            if (bound := _bound_name(node)) is not None:
+                bindings.setdefault(bound, []).append(node)
+        stores = list(bindings[name])
+        stores.remove(target)
+        for stmt in scope.body:
+            if stmt.lineno >= parse.lineno:
+                break
+            initial = _simple_target(stmt)
+            if (
+                initial
+                and initial.id == name
+                and isinstance(stmt.value, ast.Constant)
+                and stmt.value.value is None
+            ):
+                stores.remove(initial)
+                break
+        found.extend(node.lineno for node in stores)
+        inputs = _bounded_body_inputs(scope, bindings, protected)
+        # Only the pinned load_json implementation can authorize the id echo.
+        bounded = (
+            _callee(parse) == "load_json"
+            and len(parse.args) == 1
+            and isinstance(parse.args[0], ast.Name)
+            and parse.args[0].id in inputs
+        )
+        requests = (
+            _taint_sources(scope)
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else set()
+        )
+        reads = {
+            f"_request_body_method({name})",
+            f"jsonrpc_message_adapter.validate_python({name}, by_name=False)",
+        }
+        reads.update(
+            f"modern_http_preflight({req}, {name})"
+            for req in requests
+            if len(bindings[req]) == 1
+        )
+        for use in ast.walk(scope):
+            if (
+                not isinstance(use, ast.Name)
+                or use.id != name
+                or not isinstance(use.ctx, ast.Load)
+            ):
+                continue
+            parent = parents[use]
+            if _none_check(parent, use):
+                continue
+            if isinstance(parent, ast.Call):
+                expression = ast.unparse(parent)
+                if expression == f"_validated_jsonrpc_id({name})" and bounded:
+                    validated_ids.add(parent)
+                    continue
+                if expression in reads:
+                    continue
+            found.append(use.lineno)
+    found.extend(
+        node.lineno
+        for node in parents
+        if isinstance(node, (ast.Global, ast.Nonlocal))
+        and protected.intersection(node.names)
+    )
+    return found, validated_ids
+
+
+def _view_of(value: ast.AST | None, names: set[str]) -> bool:
+    """Could the expression reuse an object from one of these bindings?"""
+    match value:
+        case ast.Name(id=name):
+            return name in names
+        case ast.Attribute(value=base) | ast.Subscript(value=base):
+            return _view_of(base, names)
+        case ast.Call(
+            func=ast.Attribute(
+                value=base, attr="get" | "values" | "items" | "setdefault"
+            )
+        ):
+            return _view_of(base, names)
+        case ast.Call(
+            func=ast.Name(id="enumerate" | "iter" | "next" | "reversed" | "zip"),
+            args=parts,
+        ):  # new iterators over the same elements
+            return any(_view_of(part, names) for part in parts)
+        case ast.IfExp(body=left, orelse=right):
+            return _view_of(left, names) or _view_of(right, names)
+        case ast.BoolOp(values=parts) | ast.Tuple(elts=parts) | ast.List(elts=parts):
+            return any(_view_of(part, names) for part in parts)
+    return False
+
+
+def _view_names(nodes: list[ast.AST], origins: set[str]) -> set[str]:
+    """Follow local aliases and names bound to elements of the original container."""
+    views = origins.copy()
+    bindings = []
+    for node in nodes:
+        match node:
+            case ast.Assign(targets=targets, value=value):
+                bindings.extend((target, value) for target in targets)
+            case (
+                ast.AnnAssign(target=target, value=value)
+                | ast.NamedExpr(target=target, value=value)
+            ):
+                bindings.append((target, value))
+            case (
+                ast.For(target=target, iter=value)
+                | ast.AsyncFor(target=target, iter=value)
+                | ast.comprehension(target=target, iter=value)
+            ):
+                bindings.append((target, value))
+    while True:
+        before = len(views)
+        for target, value in bindings:
+            if _view_of(value, views):
+                _bind(target, views)
+        if len(views) == before:
+            return views
+
+
+_READ_ONLY_METHODS = {
+    "get",
+    "items",
+    "keys",
+    "values",
+    "count",
+    "index",
+    "startswith",
+    "endswith",
+    "lower",
+    "upper",
+    "casefold",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "split",
+    "rsplit",
+    "partition",
+    "rpartition",
+    "removeprefix",
+    "removesuffix",
+    "find",
+    "rfind",
+    "isdigit",
+    "isidentifier",
+}
+
+
+def _writes_body_view(node: ast.AST, views: set[str]) -> bool:
+    match node:
+        case (
+            ast.Attribute(value=base, ctx=ast.Store() | ast.Del())
+            | ast.Subscript(value=base, ctx=ast.Store() | ast.Del())
+        ):
+            return _view_of(base, views)
+        case ast.AugAssign(target=target):
+            return _view_of(target, views)
+        case ast.Call(func=ast.Attribute(value=base, attr=method), args=args):
+            # The hook only reads JSON values: an allowlist of methods that
+            # return new objects or views and never change the receiver.
+            receiver = (
+                args[0]
+                if args and isinstance(base, ast.Name) and base.id in {"dict", "list"}
+                else base
+            )
+            return _view_of(receiver, views) and method not in _READ_ONLY_METHODS
+        case ast.Call(func=ast.Name(id="setattr" | "delattr"), args=[base, *_]):
+            return _view_of(base, views)
+    return False
+
+
+def _preflight_body_uses(function: ast.AsyncFunctionDef | ast.FunctionDef) -> list[int]:
+    """The SDK hook can inspect fixed fields and pass the envelope to its classifier."""
+    positional = [*function.args.posonlyargs, *function.args.args]
+    if len(positional) != 3:
+        return [function.lineno]
+    body = positional[2]
+    name = body.arg
+    reads = {f"isinstance({name}, dict)", f"classify_inbound_request({name})"}
+    # Match how a getter result is consumed as well: a getter used as the
+    # receiver of a mutating call is not a read.
+    field_reads = {
+        f"params = {name}.get('params') if isinstance({name}, dict) else None",
+        f"{name}.get('jsonrpc') != '2.0'",
+        f"type({name}.get('id'))",
+        f"method = {name}.get('method')",
+    }
+    parents = {
+        child: node
+        for node in ast.walk(function)
+        for child in ast.iter_child_nodes(node)
+    }
+    views = _view_names(list(parents), {name})
+    found = [node.lineno for node in parents if _writes_body_view(node, views)]
+    for node, parent in parents.items():
+        if node is body:
+            continue
+        if (
+            _bound_name(node) == name
+            or isinstance(node, (ast.Global, ast.Nonlocal))
+            and name in node.names
+        ):
+            found.append(node.lineno)
+        elif isinstance(node, ast.Name) and node.id == name:
+            if _none_check(parent, node):
+                continue
+            if isinstance(parent, ast.Call) and ast.unparse(parent) in reads:
+                continue
+            if isinstance(parent, ast.Attribute) and isinstance(
+                call := parents[parent], ast.Call
+            ):
+                consumer = parents[call]
+                if isinstance(consumer, ast.IfExp):
+                    consumer = parents[consumer]
+                if ast.unparse(consumer) in field_reads:
+                    continue
+            found.append(node.lineno)
+    return found
+
+
+#: The context variable holding the current HTTP request's scope and principal
+#: (`pmcp.client.modern_partitions`): request metadata without a parameter.
+_REQUEST_CONTEXT = "_HTTP_REQUEST"
+
+
+def _bindings(node: ast.AST) -> list[tuple[ast.expr, ast.expr | None]]:
+    """The (target, value) pairs that ``node`` binds."""
+    match node:
+        case ast.Assign(targets=targets, value=value):
+            return [(target, value) for target in targets]
+        case (
+            ast.AnnAssign(target=target, value=value)
+            | ast.AugAssign(target=target, value=value)
+            | ast.NamedExpr(target=target, value=value)
+            | ast.For(target=target, iter=value)
+            | ast.AsyncFor(target=target, iter=value)
+            | ast.comprehension(target=target, iter=value)
+        ):
+            return [(target, value)]
+        case ast.With(items=items) | ast.AsyncWith(items=items):
+            return [
+                (item.optional_vars, item.context_expr)
+                for item in items
+                if item.optional_vars is not None
+            ]
+    return []
+
+
+def _outer_declarations(nodes: list[ast.AST]) -> set[str]:
+    """The names a function declares `global` or `nonlocal`."""
+    return {
+        name
+        for node in nodes
+        if isinstance(node, (ast.Global, ast.Nonlocal))
+        for name in node.names
+    }
+
+
+def _defaults(
+    arguments: ast.arguments,
+) -> list[tuple[ast.arg, ast.expr | None]]:
+    """The parameters that have a default value, each with it."""
+    positional = [*arguments.posonlyargs, *arguments.args]
+    first = len(positional) - len(arguments.defaults)
+    return [
+        *zip(positional[first:], arguments.defaults),
+        *zip(arguments.kwonlyargs, arguments.kw_defaults),
+    ]
+
+
+def _header_nodes(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[ast.AST]:
+    """The nodes of ``function``'s decorators, defaults and annotations. They
+    run in the enclosing scope, so ``function``'s own names mean nothing there."""
+    roots = [
+        *function.decorator_list,
+        *function.args.defaults,
+        *(default for default in function.args.kw_defaults if default),
+        *(
+            node.annotation
+            for node in ast.iter_child_nodes(function.args)
+            if isinstance(node, ast.arg) and node.annotation
+        ),
+        *([function.returns] if function.returns else []),
+    ]
+    return {node for root in roots for node in ast.walk(root)}
+
+
+def _foreign_names(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, nodes: list[ast.AST]
+) -> set[str]:
+    """The names in ``function`` whose object outlives it or is shared with
+    other code: parameters, imports, `global`/`nonlocal` names, names it never
+    assigns (a module's or an enclosing function's), and local views of any of
+    them. A comprehension target is its comprehension's, not the function's, a
+    `:=` in a lambda is the lambda's, and one in the function's header is the
+    enclosing scope's. A lambda's parameter is its caller's object."""
+    not_its_own = _header_nodes(function) | {
+        name
+        for node in nodes
+        if isinstance(node, (ast.comprehension, ast.Lambda))
+        for name in ast.walk(
+            node.target if isinstance(node, ast.comprehension) else node.body
+        )
+    }
+    used = {node.id for node in nodes if isinstance(node, ast.Name)}
+    assigned = {
+        node.id
+        for node in nodes
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Store)
+        and node not in not_its_own
+    }
+    parameters = {node.arg for node in nodes if isinstance(node, ast.arg)}
+    # An import counts even when the function also assigns the name, as in
+    # `try: from m import SEEN` / `except ImportError: SEEN = []`.
+    imported = {
+        name
+        for node in nodes
+        if isinstance(node, ast.alias) and (name := _bound_name(node))
+    }
+    outer = parameters | imported | _outer_declarations(nodes)
+    return _view_names(nodes, (used - assigned) | outer)
+
+
+def _request_context_names(tree: ast.Module) -> set[str]:
+    """Every spelling of the request context variable in ``tree``: its name,
+    import and assignment aliases, `module._HTTP_REQUEST`, and a saved getter
+    (`read = _HTTP_REQUEST.get`). A method of a tainted name is tainted, so a
+    wide set seeded with these makes `.get()` a source."""
+    names = _call_aliases(tree, {_REQUEST_CONTEXT}) | {
+        ast.unparse(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == _REQUEST_CONTEXT
+    }
+    return names | {
+        target.id
+        for node in ast.walk(tree)
+        for target, value in _bindings(node)
+        if isinstance(target, ast.Name)
+        and isinstance(value, ast.Attribute)
+        and value.attr == "get"
+        and ast.unparse(value.value) in names
+    }
+
+
+def _stored_into(node: ast.AST, bound: set[str]) -> ast.expr | None:
+    """The container a `name.append(...)`-like call puts its arguments into:
+    `name`, or the first argument of a builtin's unbound method, as in
+    `dict.update(container, ...)`. A builtin's name counts as one only where
+    the module binds it nowhere (``bound``). A call with more arguments than
+    the method takes may be an unbound one on another type's name: the call
+    itself is returned, which no function owns."""
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _CONTAINER_STORES
+        and isinstance(node.func.value, ast.Name)
+    ):
+        return None
+    if node.args and node.func.value.id in {"dict", "list", "set"} - bound:
+        return node.args[0]
+    takes = 2 if node.func.attr in {"insert", "setdefault"} else 1
+    if node.func.value.id in {"dict", "list", "set"}:
+        takes = 1 - bool(node.keywords)
+    if len(node.args) > takes:
+        return node
+    return node.func.value
+
+
+def _request_metadata_sinks(
+    tree: ast.Module, *, transport: bool = True, server: bool = False
+) -> list[int]:
     """Every place a request value reaches a call, a store or a raise that is
     not a reviewed classifier or propagator: a log, `print`, a response, a
     header assignment, a metric label, an exception, a helper (rev 30:
     fail-closed taint walk, flow-insensitive, through assignments,
     attributes, `.get`, subscripts, f-strings, `+=`, walrus, `for` targets,
-    and nested functions)."""
-    found: list[int] = []
+    and nested functions). The request sources are typed or positional
+    parameters and `_HTTP_REQUEST.get()`. A container call may store a value
+    only into the function's own container: a module's, an enclosing function's
+    or a caller's outlives the walk.
+
+    Two taint sets are followed. The wide one decides what is a request value;
+    it also holds what comes from the request context, from calling a tainted
+    name, from a tainted default and out of a container. The narrow one decides
+    what is the request itself, which may be stored into and called. So a wider
+    source can add findings but never excuse a store."""
+    found, validated_ids = _parsed_body_uses(tree) if transport else ([], set())
+    if transport or server:
+        found.extend(_module_body_boundary(tree, server=server))
     endpoints = _route_endpoints(tree)
     propagators = {name.split(".")[-1] for name in _REQUEST_PROPAGATORS}
     #: `self.<attr>` (or `cls.<attr>`) assigned a request value anywhere in
-    #: the module: tracked in every function (rev 31).
-    held: set[str] = set()
+    #: the module: tracked in every function (rev 31), by taint set.
+    held_wide: set[str] = set()
+    held_narrow: set[str] = set()
+    bound_names = {name for node in ast.walk(tree) if (name := _bound_name(node))}
     report = False
 
     def sources(function: ast.AST) -> set[str]:
@@ -2940,172 +5511,49 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
             out |= set(positional)
         return out
 
-    def visit(
-        function: ast.AST,
-        inherited: set[str],
-        inherited_body: dict[str, str] | None = None,
-    ) -> None:
-        names = set(inherited) | sources(function) | held
+    def spread(function: ast.AST, inherited: set[str]) -> set[str]:
+        """``inherited`` and every name the function taints from it."""
         nodes = _own_nodes(function)
-        # A name is not provenance. Trace the one permitted echo from the
-        # request receive callable, through the bounded body read and JSON
-        # parser. Any other assignment or container write invalidates it.
-        body_origins = dict(inherited_body or {})
-        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
-        for parameter in (
-            *function.args.posonlyargs,
-            *function.args.args,
-            *function.args.kwonlyargs,
-            *([function.args.vararg] if function.args.vararg else []),
-            *([function.args.kwarg] if function.args.kwarg else []),
-        ):
-            body_origins.pop(parameter.arg, None)
-        for parameter in _taint_sources(function):
-            body_origins[parameter] = "request"
-        writes: dict[str, list[tuple[ast.AST | None, int | None]]] = {}
-        poisoned: set[str] = set()
-        for node in nodes:
-            if isinstance(
-                node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)
-            ):
-                targets = (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                )
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        writes.setdefault(target.id, []).append((node.value, None))
-                    elif isinstance(target, (ast.Tuple, ast.List)):
-                        for index, item in enumerate(target.elts):
-                            if isinstance(item, ast.Name):
-                                writes.setdefault(item.id, []).append(
-                                    (node.value, index)
-                                )
-                    elif isinstance(target, ast.Subscript):
-                        if isinstance(target.value, ast.Name):
-                            poisoned.add(target.value.id)
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if node.func.attr in _CONTAINER_STORES and isinstance(
-                    node.func.value, ast.Name
-                ):
-                    poisoned.add(node.func.value.id)
-        # The supported proof deliberately excludes aliases of parsed data:
-        # they could mutate the id through a different name. Fail closed on
-        # any such alias, rather than assuming an alias is read-only.
-        parsed_candidates = {
-            name
-            for name, assignments in writes.items()
-            if any(
-                isinstance(value, ast.Call) and _callee(value) == "load_json"
-                for value, _ in assignments
-            )
-        } | {name for name, kind in body_origins.items() if kind == "parsed"}
-        for assignments in writes.values():
-            for value, _ in assignments:
-                if isinstance(value, ast.Name) and value.id in parsed_candidates:
-                    poisoned.add(value.id)
-        for name in writes.keys() | poisoned:
-            body_origins.pop(name, None)
-
-        def origin(value: ast.AST | None, index: int | None) -> str | None:
-            if index is None and isinstance(value, ast.Attribute):
-                if value.attr == "_receive" and isinstance(value.value, ast.Name):
-                    if body_origins.get(value.value.id) == "request":
-                        return "receive"
-            if index == 0 and isinstance(value, ast.Await):
-                call = value.value
-                if (
-                    isinstance(call, ast.Call)
-                    and _callee(call) == "bounded_wait"
-                    and call.args
-                ):
-                    read = call.args[0]
-                    if (
-                        isinstance(read, ast.Call)
-                        and _callee(read) == "_read_body_capped"
-                        and read.args
-                    ):
-                        receiver = read.args[0]
-                        if (
-                            isinstance(receiver, ast.Name)
-                            and body_origins.get(receiver.id) == "receive"
-                        ):
-                            return "bytes"
-            if (
-                index is None
-                and isinstance(value, ast.Call)
-                and _callee(value) == "load_json"
-                and value.args
-            ):
-                raw = value.args[0]
-                if isinstance(raw, ast.Name) and body_origins.get(raw.id) == "bytes":
-                    return "parsed"
-            return None
-
-        for _ in range(len(writes)):
-            before_origins = dict(body_origins)
-            for name, assignments in writes.items():
-                if name in poisoned:
-                    continue
-                non_null = [
-                    (v, i)
-                    for v, i in assignments
-                    if not isinstance(v, ast.Constant) or v.value is not None
-                ]
-                kinds = {origin(v, i) for v, i in non_null}
-                if len(kinds) == 1 and None not in kinds:
-                    body_origins[name] = next(iter(kinds))
-            if body_origins == before_origins:
-                break
+        wide = _WIDE in inherited
+        held = held_wide if wide else held_narrow
+        names = inherited | sources(function) | held
         changed = True
         while changed:
             before = len(names)
             for node in nodes:
-                if isinstance(node, ast.Assign) and _tainted(node.value, names):
-                    for target in node.targets:
-                        _bind(target, names)
-                elif isinstance(
-                    node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)
-                ) and (_tainted(node.value, names)):
-                    _bind(node.target, names)
-                elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and (
-                    _tainted(node.iter, names)
+                for target, value in _bindings(node):
+                    if not _tainted(value, names):
+                        continue
+                    _bind(target, names)
+                    if (
+                        isinstance(node, (ast.Assign, ast.AnnAssign))
+                        and isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in ("self", "cls")
+                    ):
+                        key = ast.unparse(target)
+                        names.add(key)
+                        held.add(key)
+                if not wide:
+                    continue
+                if isinstance(node, ast.arguments):
+                    names |= {p.arg for p, v in _defaults(node) if _tainted(v, names)}
+                container = _stored_into(node, bound_names)
+                if isinstance(container, ast.Name) and any(
+                    _tainted(v, names)
+                    for v in [*node.args, *(k.value for k in node.keywords)]
                 ):
-                    _bind(node.target, names)
-                elif isinstance(node, (ast.With, ast.AsyncWith)):
-                    for item in node.items:
-                        if item.optional_vars is not None and _tainted(
-                            item.context_expr, names
-                        ):
-                            _bind(item.optional_vars, names)
-                elif (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in _CONTAINER_STORES
-                    and isinstance(node.func.value, ast.Name)
-                    and any(
-                        _tainted(v, names)
-                        for v in [*node.args, *(k.value for k in node.keywords)]
-                    )
-                ):
-                    names.add(node.func.value.id)
-                if (
-                    isinstance(node, (ast.Assign, ast.AnnAssign))
-                    and node.value is not None
-                ):
-                    targets = (
-                        node.targets if isinstance(node, ast.Assign) else [node.target]
-                    )
-                    for target in targets:
-                        if (
-                            isinstance(target, ast.Attribute)
-                            and isinstance(target.value, ast.Name)
-                            and target.value.id in ("self", "cls")
-                            and _tainted(node.value, names)
-                        ):
-                            key = ast.unparse(target)
-                            names.add(key)
-                            held.add(key)
+                    names.add(container.id)
             changed = len(names) != before
+        return names
+
+    def visit(function: ast.AST, wide: set[str], narrow: set[str]) -> None:
+        assert isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        nodes = _own_nodes(function)
+        names = spread(function, wide)
+        request_names = spread(function, narrow)
+        if report and function.name == "_modern_http_scope":
+            found.extend(_preflight_body_uses(function))
         if not report:
             for node in ast.walk(function):
                 if (
@@ -3113,8 +5561,11 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                     and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     and node in _own_children(function)
                 ):
-                    visit(node, names, body_origins)
+                    visit(node, names, request_names)
             return
+        foreign = _foreign_names(function, nodes)
+        header = _header_nodes(function)
+        declared = _outer_declarations(nodes)
         for node in nodes:
             if isinstance(node, ast.Call):
                 callee = _callee(node)
@@ -3134,26 +5585,24 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                         [ast.unparse(key) if key else None for key in envelope.keys]
                         == ["'jsonrpc'", "'id'", "'error'"]
                         and ast.unparse(envelope.values[0]) == "'2.0'"
-                        and isinstance(envelope.values[1], ast.Call)
-                        and _callee(envelope.values[1]) == "_validated_jsonrpc_id"
-                        and len(envelope.values[1].args) == 1
-                        and not envelope.values[1].keywords
-                        and isinstance(envelope.values[1].args[0], ast.Name)
-                        and body_origins.get(envelope.values[1].args[0].id) == "parsed"
+                        and envelope.values[1] in validated_ids
                     ):
                         values = [envelope.values[2], *(k.value for k in node.keywords)]
                 if not any(_tainted(v, names) for v in values):
                     continue
+                container = _stored_into(node, bound_names)
+                if container is not None:
+                    if (
+                        not isinstance(container, ast.Name)
+                        or container.id in foreign
+                        or node in header
+                    ):
+                        found.append(node.lineno)
+                    continue  # only the function's own container may hold it
                 if isinstance(node.func, ast.Attribute) and _tainted(
-                    node.func.value, names
+                    node.func.value, request_names
                 ):
                     continue  # a method of the request value itself
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and node.func.attr in _CONTAINER_STORES
-                    and isinstance(node.func.value, ast.Name)
-                ):
-                    continue  # into a local container, which is now tracked
                 if (
                     callee in _REQUEST_CLASSIFIERS
                     or short in _REQUEST_CLASSIFIERS
@@ -3163,6 +5612,12 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                 found.append(node.lineno)
             elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
                 value = node.value
+                if (
+                    isinstance(node, ast.AugAssign)
+                    and _view_of(node.target, foreign)
+                    and _tainted(value, names)
+                ):
+                    found.append(node.lineno)
                 targets = (
                     node.targets if isinstance(node, ast.Assign) else [node.target]
                 )
@@ -3176,17 +5631,24 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
                         isinstance(target, (ast.Subscript, ast.Attribute))
                         and not held_attribute
                         and _tainted(value, names)
-                        and not _tainted(target.value, names)
+                        and not _tainted(target.value, request_names)
                     ):
                         found.append(node.lineno)  # stored into another object
             elif isinstance(node, ast.Raise) and _tainted(node.exc, names):
                 found.append(node.lineno)
+            if isinstance(node, (ast.AugAssign, ast.comprehension)):
+                continue  # reported above; a comprehension's own target
+            for target, value in _bindings(node):
+                bound: set[str] = set()
+                _bind(target, bound)
+                if bound & declared and _tainted(value, names):
+                    found.append(target.lineno)  # rebinds an outer variable
         for node in ast.walk(function):
             if node is not function and isinstance(
                 node, (ast.FunctionDef, ast.AsyncFunctionDef)
             ):
                 if node in _own_children(function):
-                    visit(node, names, body_origins)
+                    visit(node, names, request_names)
 
     def _own_children(function: ast.AST) -> list[ast.AST]:
         out: list[ast.AST] = []
@@ -3202,16 +5664,17 @@ def _request_metadata_sinks(tree: ast.AST) -> list[int]:
             pending.extend(ast.iter_child_nodes(node))
         return out
 
+    wide_sources = _request_context_names(tree) | {_WIDE}
     # Collect the held attributes to a fixed point, then report.
     while True:
-        before = len(held)
+        before = len(held_wide) + len(held_narrow)
         for top in _own_children(tree):
-            visit(top, set())
-        if len(held) == before:
+            visit(top, wide_sources, set())
+        if len(held_wide) + len(held_narrow) == before:
             break
     report = True
     for top in _own_children(tree):
-        visit(top, set())
+        visit(top, wide_sources, set())
     return found
 
 
@@ -3228,9 +5691,21 @@ def test_no_request_metadata_reaches_a_log_or_a_response() -> None:
     for path in sorted(src.rglob("*.py")):
         if "baml_client" in path.parts:
             continue
-        for line in _request_metadata_sinks(ast.parse(path.read_text())):
+        for line in _request_metadata_sinks(
+            ast.parse(path.read_text()),
+            transport=path == src / "transport/http.py",
+            server=path == src / "server.py",
+        ):
             found.append(f"{path.relative_to(src)}:{line}")
     assert not found, found
+
+
+def _transport_snippet(source: str) -> ast.Module:
+    # Append the reviewed definitions so findings refer to the snippet's own
+    # lines and a missing reader cannot satisfy a negative control.
+    return ast.parse(
+        source + "\n" + "\n".join(_BODY_SCALAR_READERS.values()) + _CAPPED_READER
+    )
 
 
 _R = "from starlette.requests import Request\n"
@@ -3356,14 +5831,956 @@ _REQUEST_SAFE_SHAPES: dict[str, str] = {
 }
 
 
+# Use a genuine bounded read and no response sink: each violation has to be
+# reported where the parsed object is used, even if nobody later echoes its id.
+_PARSED_REQUEST = """\
+async def handler(request: Request):
+    receive = request._receive
+    raw, large = await bounded_wait(_read_body_capped(receive, 100), timeout=1)
+    parsed = load_json(raw, source='request body')
+"""
+
+_PARSED_BODY_VIOLATIONS = {
+    "direct alias": "alias = parsed",
+    "pop": "parsed.pop('id')",
+    "starred": "items = [*parsed]",
+    "comprehension": "items = [key for key in parsed]",
+    "lambda": "read = lambda: parsed",
+    "match": "match 1:\n        case parsed: pass",
+    "delete": "del parsed",
+    "yield": "yield parsed",
+    "attribute chain": "parsed.items.__call__()",
+    "subscript chain": "parsed['a']['b'] = 42",
+    "tuple subscript": "alias = (parsed,)[0]",
+    "boolean fallback": "alias = parsed or {}",
+    "unpacking": "alias, other = parsed, None",
+    "for rebinding": "for parsed in [{}]: pass",
+    "walrus alias": "if (alias := parsed): pass",
+    "walrus rebinding": "if (parsed := {}): pass",
+    "augmented assignment": "parsed |= {}",
+    "item assignment": "parsed['id'] = 42",
+    "setattr": "setattr(parsed, 'id', 42)",
+    "dict.update": "dict.update(parsed, id=42)",
+    "update": "parsed.update(id=42)",
+    "setdefault": "parsed.setdefault('id', 42)",
+    "unknown call": "unreviewed(parsed)",
+    "wrong argument": "modern_http_preflight(parsed, request)",
+    "extra argument": "_validated_jsonrpc_id(parsed, extra=True)",
+    "closure mutation": "def inner():\n        parsed['id'] = 42",
+    "closure nonlocal": "def inner():\n        nonlocal parsed\n        parsed = {}",
+    "return": "return parsed",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_PARSED_BODY_VIOLATIONS))
+def test_parsed_request_body_is_read_only(shape: str) -> None:
+    source = _PARSED_REQUEST + "    " + _PARSED_BODY_VIOLATIONS[shape]
+    # The last line contains the offending reference or binding, including
+    # for nested functions. An unrelated finding must not satisfy this test.
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+def test_parsed_request_body_reads_in_a_closure() -> None:
+    source = (
+        _PARSED_REQUEST
+        + """\
+    def refusal():
+        return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})
+"""
+    )
+    assert not _request_metadata_sinks(_transport_snippet(source))
+
+
+def test_jsonrpc_id_reader_cannot_write_to_the_body() -> None:
+    source = """\
+def _validated_jsonrpc_id(body: Any) -> int | str | None:
+    body['id'] = 42
+    value = body.get('id') if isinstance(body, dict) else None
+    return value if type(value) in (int, str) else None
+"""
+    assert _request_metadata_sinks(
+        ast.parse(
+            source + _BODY_SCALAR_READERS["_request_body_method"] + _CAPPED_READER
+        )
+    ) == [1]
+
+
+@pytest.mark.parametrize("name", ["parsed", "raw", "receive"])
+def test_global_body_bindings_are_reported_at_the_declaration(name: str) -> None:
+    source = _PARSED_REQUEST.replace(
+        "    receive =", f"    global {name}\n    receive ="
+    )
+    source += """\
+    alter(request)
+    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})
+def alter(request):
+    parsed.update(id=request.headers['x'])
+"""
+    assert 2 in _request_metadata_sinks(_transport_snippet(source))
+
+
+def test_nonlocal_parse_cannot_escape_into_an_outer_function() -> None:
+    source = (
+        "def outer():\n    parsed = None\n"
+        + indent(
+            _PARSED_REQUEST.replace(
+                "    receive =", "    nonlocal parsed\n    receive ="
+            ),
+            "    ",
+        )
+        + "    return parsed\n"
+    )
+    assert 4 in _request_metadata_sinks(_transport_snippet(source))
+
+
+def test_sibling_declaration_cannot_escape_a_nested_parse() -> None:
+    source = "def outer():\n    parsed = None\n" + indent(_PARSED_REQUEST, "    ")
+    source += "    def sibling():\n        nonlocal parsed\n"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize("name", ["_validated_jsonrpc_id", "_request_body_method"])
+@pytest.mark.parametrize(
+    "change", ["decorator", "signature", "import", "lambda", "missing", "duplicate"]
+)
+def test_only_the_reviewed_reader_definition_is_trusted(name: str, change: str) -> None:
+    readers = _BODY_SCALAR_READERS.copy()
+    reader = readers.pop(name)
+    changed = {
+        "decorator": "@wrap\n" + reader,
+        "signature": reader.replace("(body: Any)", "(body: Any = None)"),
+        "import": f"from elsewhere import {name}",
+        "lambda": f"{name} = lambda body: body",
+        "missing": "",
+        "duplicate": reader + reader,
+    }[change]
+    assert _request_metadata_sinks(
+        ast.parse(_CAPPED_READER + "".join(readers.values()) + changed)
+    )
+
+
+def test_local_reader_shadow_in_a_refusal_is_reported() -> None:
+    source = (
+        _PARSED_REQUEST
+        + """\
+    _validated_jsonrpc_id = lambda body: request.headers['authorization']
+    return JSONResponse({'jsonrpc': '2.0', 'id': _validated_jsonrpc_id(parsed), 'error': None})
+"""
+    )
+    assert 5 in _request_metadata_sinks(_transport_snippet(source))
+
+
+@pytest.mark.parametrize(
+    "name", [*_TRUSTED_IMPORTS, "_read_body_capped", "modern_http_preflight"]
+)
+def test_request_body_dependencies_cannot_be_rebound(name: str) -> None:
+    source = _PARSED_REQUEST + f"    {name} = something_else"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize(
+    ("imports", "parser"),
+    [
+        ("import json", "json.loads"),
+        ("import json as codec", "codec.loads"),
+        ("from json import loads as decode", "decode"),
+        ("from json import loads as decode\nsecond = decode", "second"),
+        ("import pmcp.parsing as codec", "codec.load_json"),
+    ],
+)
+def test_other_parser_spellings_enforce_body_uses(imports: str, parser: str) -> None:
+    source = (
+        imports
+        + "\n"
+        + _PARSED_REQUEST.replace(
+            "load_json(raw, source='request body')", f"{parser}(raw)"
+        )
+    )
+    source += "    parsed['id'] = 7\n"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "locals()",
+        "vars()",
+        "globals()",
+        "eval('parsed')",
+        "exec('pass')",
+        "sys._getframe()",
+    ],
+)
+def test_dynamic_access_in_a_parse_scope(call: str) -> None:
+    source = _PARSED_REQUEST + f"    {call}"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+def test_dynamic_access_through_a_module_import_alias() -> None:
+    source = "from sys import _getframe as frame\n" + _PARSED_REQUEST + "    frame()"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+def test_annotation_cannot_shadow_preflight_hook() -> None:
+    source = _PARSED_REQUEST + "    modern_http_preflight: Any"
+    assert len(source.splitlines()) in _request_metadata_sinks(
+        _transport_snippet(source)
+    )
+
+
+@pytest.mark.parametrize("initialize", ["parsed = None", "parsed: Any = None"])
+@pytest.mark.parametrize("assign", ["parsed =", "parsed: Any ="])
+def test_optional_body_and_reviewed_preflight_reads(
+    initialize: str, assign: str
+) -> None:
+    source = _PARSED_REQUEST.replace("request: Request", "req: Request").replace(
+        "request._receive", "req._receive"
+    )
+    source = source.replace(
+        "    receive =", f"    {initialize}\n    receive ="
+    ).replace("parsed = load_json", f"{assign} load_json")
+    source += "    if parsed is None: return\n    if parsed is not None: modern_http_preflight(req, parsed)\n"
+    assert not _request_metadata_sinks(_transport_snippet(source))
+
+
+def test_response_parser_exemption_requires_a_top_level_function() -> None:
+    source = """\
+def outer():
+    def value_free_rejection(body):
+        payload = load_json(body, source='transport rejection')
+        return payload
+"""
+    assert 4 in _request_metadata_sinks(_transport_snippet(source))
+
+
+@pytest.mark.parametrize(
+    "write", ["request._receive = fake", "setattr(request, '_receive', fake)"]
+)
+def test_substituting_the_request_receiver_is_reported(write: str) -> None:
+    source = _PARSED_REQUEST.replace("    receive =", f"    {write}\n    receive =")
+    assert 2 in _request_metadata_sinks(_transport_snippet(source))
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "body.update(id=request.headers['authorization'])",
+        "body['id'] = 7",
+        "alias = body",
+        "other(body)",
+        "body = {}",
+        "def inner(): body.clear()",
+        "body.get('params').clear()",
+    ],
+)
+def test_preflight_hook_cannot_mutate_or_escape_the_envelope(statement: str) -> None:
+    source = (
+        "class Server:\n    async def _modern_http_scope(self, request: Request, body):\n        "
+        + statement
+    )
+    assert 3 in _request_metadata_sinks(ast.parse(source), transport=False)
+
+
+def test_container_parameter_cannot_absorb_request_taint() -> None:
+    source = (
+        "def store(request: Request, dest):\n    dest.update(id=request.headers['x'])"
+    )
+    assert 2 in _request_metadata_sinks(ast.parse(source), transport=False)
+
+
+def _capped_reader_changed() -> str:
+    changed = _CAPPED_READER.replace("total > max_bytes", "total > max_bytes * 2")
+    assert changed != _CAPPED_READER
+    return changed
+
+
+#: Round-2 review bypasses in http.py, each built on the genuine bounded read
+#: of _PARSED_REQUEST (lines 1-4) and reported at exactly these lines.
+_HTTP_BYPASSES: dict[str, tuple[str, set[int]]] = {
+    "sibling frame locals": (
+        _PARSED_REQUEST
+        + "def peek():\n    sys._getframe(1).f_locals['parsed']['id'] = 1\n",
+        {6},
+    ),
+    "inspect current frame": (
+        "import inspect\n"
+        + _PARSED_REQUEST
+        + "    inspect.currentframe().f_locals['parsed']['id'] = 1\n",
+        {1, 6},
+    ),
+    "receiver through __dict__": (
+        _PARSED_REQUEST.replace(
+            "    receive =", "    request.__dict__['_receive'] = fake\n    receive ="
+        ),
+        {2},
+    ),
+    "receiver on a loop back-edge": (
+        "async def handler(request: Request):\n"
+        + "    for _ in range(2):\n"
+        + indent(_PARSED_REQUEST.split("\n", 1)[1], "    ")
+        + "        request._receive = fake\n",
+        {6},
+    ),
+    "receiver through an alias": (
+        _PARSED_REQUEST + "    alias = request\n    alias._receive = fake\n",
+        {6},
+    ),
+    "receiver through a computed setattr": (
+        _PARSED_REQUEST + "    setattr(request, '_rec' + 'eive', fake)\n",
+        {5},
+    ),
+    "setattr alias": (_PARSED_REQUEST + "    put = setattr\n", {5}),
+    "hook rebound on the SDK server": (
+        _PARSED_REQUEST + "    mcp_server._pmcp_modern_http_scope = fake\n",
+        {5},
+    ),
+    "top-level def isinstance": (
+        "def isinstance(value, kind):\n    return True\n" + _PARSED_REQUEST,
+        {1},
+    ),
+    "imported builtin name": (
+        "from typing import cast as type\n" + _PARSED_REQUEST,
+        {1},
+    ),
+    "builtin loop target": (_PARSED_REQUEST + "    for str in []: pass\n", {5}),
+    "getattr assigned": ("getattr = object\n" + _PARSED_REQUEST, {1}),
+    "dunder read": (_PARSED_REQUEST + "    request.__class__\n", {5}),
+    "__import__": (_PARSED_REQUEST + "    __import__('inspect')\n", {5}),
+    "importlib": ("import importlib\n" + _PARSED_REQUEST, {1}),
+    "sys.modules": ("import sys\n" + _PARSED_REQUEST + "    sys.modules['os']\n", {6}),
+    "globals alias": ("namespace = globals\n" + _PARSED_REQUEST, {1}),
+    "unreviewed getattr": (_PARSED_REQUEST + "    getattr(request, 'url')\n", {5}),
+    "copied preflight getattr": (
+        _PARSED_REQUEST + f"    {_PREFLIGHT_GETATTR}\n",
+        {5},
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_HTTP_BYPASSES))
+def test_http_bypass_is_reported_at_its_line(shape: str) -> None:
+    source, lines = _HTTP_BYPASSES[shape]
+    assert sorted(set(_request_metadata_sinks(_transport_snippet(source)))) == sorted(
+        lines
+    )
+
+
+def test_changed_capped_reader_is_reported_at_its_definition() -> None:
+    source = (
+        _PARSED_REQUEST
+        + "".join(_BODY_SCALAR_READERS.values())
+        + _capped_reader_changed()
+    )
+    line = len(source.splitlines()) - len(_CAPPED_READER.splitlines()) + 1
+    assert sorted(set(_request_metadata_sinks(ast.parse(source)))) == [line]
+
+
+#: A parameter's aliases and augmented assignments cannot absorb request taint.
+_CONTAINER_BYPASSES = {
+    "alias update": "    alias = dest\n    alias.update(id=request.headers['x'])",
+    "reassigned parameter": (
+        "    dest = dest or []\n    dest.append(request.headers['x'])"
+    ),
+    "in-place union": "    pad = 0\n    dest |= {'id': request.headers['x']}",
+    "in-place extend": "    pad = 0\n    dest += [request.headers['x']]",
+    "alias in-place union": "    alias = dest\n    alias |= {'id': request.headers['x']}",
+    "unbound update": "    pad = 0\n    dict.update(dest, id=request.headers['x'])",
+    "setdefault bucket": (
+        "    bucket = dest.setdefault('k', {})\n    bucket.update(id=request.headers['x'])"
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_CONTAINER_BYPASSES))
+def test_parameter_alias_cannot_absorb_request_taint(shape: str) -> None:
+    source = "def store(request: Request, dest):\n" + _CONTAINER_BYPASSES[shape]
+    assert _request_metadata_sinks(ast.parse(source), transport=False) == [3]
+
+
+#: Consiliency/pmcp#565, gap 1: request values stored where the function's own
+#: walk ends, in a module's or an enclosing function's object. Each is reported
+#: at exactly this line.
+_OUTER_STORES: dict[str, tuple[str, int]] = {
+    "module list append": (
+        "SEEN = []\ndef f(request: Request):\n    SEEN.append(request.headers['x'])\n",
+        3,
+    ),
+    "module dict update": (
+        "SEEN = {}\ndef f(request: Request):\n    SEEN.update(x=request.headers['x'])\n",
+        3,
+    ),
+    "module dict setdefault": (
+        "SEEN = {}\ndef f(request: Request):\n"
+        "    SEEN.setdefault(request.headers['x'], 1)\n",
+        3,
+    ),
+    "unbound method on a module list": (
+        "SEEN = []\ndef f(request: Request):\n"
+        "    list.append(SEEN, request.headers['x'])\n",
+        3,
+    ),
+    "global declaration": (
+        "def f(request: Request):\n    global SEEN\n    SEEN = []\n"
+        "    SEEN.append(request.headers['x'])\n",
+        4,
+    ),
+    "global rebinding": (
+        "LAST = None\ndef f(request: Request):\n    global LAST\n"
+        "    LAST = request.headers['x']\n",
+        4,
+    ),
+    "global in-place extend": (
+        "SEEN = []\ndef f(request: Request):\n    global SEEN\n"
+        "    SEEN += [request.headers['x']]\n",
+        4,
+    ),
+    "alias of a module list": (
+        "SEEN = []\ndef f(request: Request):\n    seen = SEEN\n"
+        "    seen.append(request.headers['x'])\n",
+        4,
+    ),
+    "bucket of a module dict": (
+        "SEEN = {}\ndef f(request: Request):\n"
+        "    bucket = SEEN.setdefault('k', [])\n"
+        "    bucket.append(request.headers['x'])\n",
+        4,
+    ),
+    "element of a module dict": (
+        "SEEN = {}\ndef f(request: Request):\n    for row in SEEN.values():\n"
+        "        row.append(request.headers['x'])\n",
+        4,
+    ),
+    "enumerated element of a module list": (
+        "SEEN = [[]]\ndef f(request: Request):\n    for _, row in enumerate(SEEN):\n"
+        "        row.append(request.headers['x'])\n",
+        4,
+    ),
+    "alias of another module's attribute": (
+        "import store\ndef f(request: Request):\n    seen = store.SEEN\n"
+        "    seen.append(request.headers['x'])\n",
+        4,
+    ),
+    "function-level import": (
+        "def f(request: Request):\n    try:\n        from store import SEEN\n"
+        "    except ImportError:\n        SEEN = []\n"
+        "    SEEN.append(request.headers['x'])\n",
+        6,
+    ),
+    "comprehension target of the same name": (
+        "SEEN = []\ndef f(request: Request):\n    names = [SEEN for SEEN in 'ab']\n"
+        "    SEEN.append(request.headers['x'])\n",
+        4,
+    ),
+    "module variable called list": (
+        "list = []\ndef f(request: Request):\n    v = request.headers['x'].lower()\n"
+        "    list.append(v)\n",
+        4,
+    ),
+    "enclosing function's list": (
+        "def outer():\n    seen = []\n    def f(request: Request):\n"
+        "        seen.append(request.headers['x'])\n    return f, seen\n",
+        4,
+    ),
+    "nonlocal rebinding": (
+        "def outer():\n    last = None\n    def f(request: Request):\n"
+        "        nonlocal last\n        last = request.headers['x']\n"
+        "    return f, last\n",
+        5,
+    ),
+}
+
+#: Gap 2: `_HTTP_REQUEST.get()` reads the request without a parameter.
+_REQUEST_CONTEXT_SINKS: dict[str, tuple[str, int]] = {
+    "direct": ("def f():\n    logger.info(_HTTP_REQUEST.get()[0]['headers'])\n", 2),
+    "local": (
+        "def f():\n    bound = _HTTP_REQUEST.get()\n    logger.info(bound[0])\n",
+        3,
+    ),
+    "through the module": (
+        "from pmcp.client import modern_partitions\ndef f():\n"
+        "    logger.info(modern_partitions._HTTP_REQUEST.get())\n",
+        3,
+    ),
+    "import alias": (
+        "from pmcp.client.modern_partitions import _HTTP_REQUEST as current\n"
+        "def f():\n    logger.info(current.get())\n",
+        3,
+    ),
+    "module alias": (
+        "current = _HTTP_REQUEST\ndef f():\n    logger.info(current.get())\n",
+        3,
+    ),
+    "local alias": (
+        "def f():\n    current = _HTTP_REQUEST\n    logger.info(current.get())\n",
+        3,
+    ),
+    "function-level import alias": (
+        "def f():\n    from pmcp.client.modern_partitions import _HTTP_REQUEST as now\n"
+        "    logger.info(now.get())\n",
+        3,
+    ),
+    "saved getter": (
+        "def f():\n    read = _HTTP_REQUEST.get\n    logger.info(read())\n",
+        3,
+    ),
+    "module-level saved getter": (
+        "read = _HTTP_REQUEST.get\ndef f():\n    logger.info(read())\n",
+        3,
+    ),
+    "saved header getter": (
+        "def f(request: Request):\n    read = request.headers.get\n"
+        "    logger.info(read('x'))\n",
+        3,
+    ),
+    "received message": (
+        "async def app(scope, receive, send):\n    logger.info(await receive())\n",
+        2,
+    ),
+    "raise": ("def f():\n    raise ValueError(_HTTP_REQUEST.get())\n", 2),
+    "module container": (
+        "SEEN = []\ndef f():\n    SEEN.append(_HTTP_REQUEST.get())\n",
+        3,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_OUTER_STORES))
+def test_outer_container_cannot_absorb_request_taint(shape: str) -> None:
+    source, line = _OUTER_STORES[shape]
+    assert _request_metadata_sinks(ast.parse(source), transport=False) == [line]
+
+
+@pytest.mark.parametrize("shape", sorted(_REQUEST_CONTEXT_SINKS))
+def test_request_context_variable_is_a_source(shape: str) -> None:
+    source, line = _REQUEST_CONTEXT_SINKS[shape]
+    # A set: a tainted call inside a `raise` is reported as both.
+    assert set(_request_metadata_sinks(ast.parse(source), transport=False)) == {line}
+
+
+#: Names that mean something else in the function's own scope: a variable called
+#: like a builtin container, and one called like an alias of the request context
+#: elsewhere in the module. Neither may hide a store or a sink.
+_SHADOWED_NAMES: dict[str, tuple[str, int]] = {
+    "list parameter": (
+        "def f(request: Request, list):\n    v = request.headers['x'].lower()\n"
+        "    list.append(v)\n",
+        3,
+    ),
+    "set parameter": (
+        "def f(request: Request, set):\n    v = request.headers['x'].lower()\n    set.add(v)\n",
+        3,
+    ),
+    "dict parameter": (
+        "def f(request: Request, dict):\n    v = request.headers.copy()\n    dict.update(v)\n",
+        3,
+    ),
+    "local list": (
+        "def f(request: Request):\n    v = request.headers['x'].lower()\n    list = []\n"
+        "    list.append(v)\n    logger.info(list)\n",
+        5,
+    ),
+    "enclosing function's list parameter": (
+        "def outer(list):\n    def f(request: Request):\n"
+        "        v = request.headers['x'].lower()\n        list.append(v)\n",
+        4,
+    ),
+    "list as a comprehension target": (
+        "def f(request: Request, rows):\n    v = request.headers['x'].lower()\n"
+        "    [list.append(v) for list in rows]\n",
+        3,
+    ),
+    "parameter called like a module alias": (
+        "current = _HTTP_REQUEST\ndef g(request: Request, current):\n"
+        "    current['x'] = request.headers['x']\n",
+        3,
+    ),
+    "local called like a module alias": (
+        "current = _HTTP_REQUEST\ndef g(request: Request):\n    current = {}\n"
+        "    current['x'] = request.headers['x']\n",
+        4,
+    ),
+    "module dict called like another function's alias": (
+        "current = {}\ndef f():\n    current = _HTTP_REQUEST\n"
+        "def g(request: Request):\n    current['x'] = request.headers['x']\n",
+        5,
+    ),
+    "name bound in a lambda": (
+        "def f(seen):\n    def g(request: Request):\n        k = lambda: (seen := [])\n"
+        "        seen.append(request.headers['x'])\n",
+        4,
+    ),
+    "lambda parameter called like an owned list": (
+        "def f(request: Request):\n    seen = []\n"
+        "    return lambda seen: seen.append(request.headers['x'])\n",
+        3,
+    ),
+    "type called dict": (
+        "def f(request: Request, out):\n    dict = type({})\n"
+        "    dict.update(out, request.headers['x'])\n",
+        3,
+    ),
+    "type called dict, stored by keyword": (
+        "def f(request: Request, out):\n    dict = type({})\n"
+        "    dict.update(out, x=request.headers['x'])\n",
+        3,
+    ),
+    "type under another name": (
+        "def f(request: Request, out):\n    kind = type([])\n"
+        "    kind.append(out, request.headers['x'])\n",
+        3,
+    ),
+    "nested parameter called like an enclosing alias": (
+        "def outer():\n    current = _HTTP_REQUEST\n"
+        "    def g(request: Request, current):\n"
+        "        current['x'] = request.headers['x']\n",
+        4,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_SHADOWED_NAMES))
+def test_shadowing_name_cannot_hide_request_taint(shape: str) -> None:
+    source, line = _SHADOWED_NAMES[shape]
+    assert _request_metadata_sinks(ast.parse(source), transport=False) == [line]
+
+
+_V = "def outer(request: Request):\n    v = request.headers['x']\n"
+
+#: A default or a decorator is evaluated in the enclosing scope, and a parameter
+#: carries its default's value into the function.
+_ENCLOSING_SCOPE_SINKS: dict[str, tuple[str, int]] = {
+    "default": (_V + "    def g(v=v):\n        logger.info(v)\n", 4),
+    "keyword-only default": (_V + "    def g(*, v=v):\n        logger.info(v)\n", 4),
+    "request default": (
+        "def outer(request: Request):\n    def g(request=request):\n"
+        "        logger.info(request.url)\n",
+        3,
+    ),
+    "default in a response": (
+        _V + "    def g(v=v):\n        return JSONResponse({'e': v})\n",
+        4,
+    ),
+    "call in a decorator": (_V + "    @log(v)\n    def g(v):\n        pass\n", 3),
+    "call in a default": (_V + "    def g(v=log(v)):\n        pass\n", 3),
+    "default under another name": (
+        _V + "    def g(a, w=v):\n        logger.info(w)\n",
+        4,
+    ),
+    "keyword-only default under another name": (
+        _V + "    def g(*, a, w=v):\n        logger.info(w)\n",
+        4,
+    ),
+    "lambda default": (_V + "    return lambda w=v: logger.info(w)\n", 3),
+    "store in a default": (
+        "def f(request: Request, seen):\n"
+        "    def g(x=seen.append(request.headers['x'])):\n        seen = []\n",
+        2,
+    ),
+    "store in a keyword-only default": (
+        "def f(request: Request, seen):\n"
+        "    def g(*, x=seen.append(request.headers['x'])):\n        seen = []\n",
+        2,
+    ),
+    "store in a decorator": (
+        "def f(request: Request, seen):\n"
+        "    @seen.append(request.headers['x'])\n    def g():\n        seen = []\n",
+        2,
+    ),
+    "store in an annotation": (
+        "def f(request: Request, seen):\n"
+        "    def g(x: seen.append(request.headers['x'])):\n        seen = []\n",
+        2,
+    ),
+    "store in a return annotation": (
+        "def f(request: Request, seen):\n"
+        "    def g() -> seen.append(request.headers['x']):\n        seen = []\n",
+        2,
+    ),
+    "name bound in a default": (
+        "def f(request: Request):\n    def g(x=(seen := [])):\n"
+        "        seen.append(request.headers['x'])\n",
+        3,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_ENCLOSING_SCOPE_SINKS))
+def test_enclosing_scope_expression_is_scanned(shape: str) -> None:
+    source, line = _ENCLOSING_SCOPE_SINKS[shape]
+    assert _request_metadata_sinks(ast.parse(source), transport=False) == [line]
+
+
+#: A store is excused only by the request itself, never by an object that is
+#: tainted through a wider source: each store is reported.
+_UNEXCUSED_STORES: dict[str, tuple[str, list[int]]] = {
+    "application state from the context": (
+        "def f(request: Request):\n"
+        "    _HTTP_REQUEST.get()[0]['app'].state.last = request.headers['x']\n",
+        [2],
+    ),
+    "context or a module dict": (
+        "SEEN = {}\ndef f(request: Request):\n    d = _HTTP_REQUEST.get() or SEEN\n"
+        "    d['k'] = request.headers['x']\n",
+        [4],
+    ),
+    "method of an object from the context": (
+        "def f(request: Request):\n"
+        "    _HTTP_REQUEST.get()[0]['app'].record(request.headers['x'])\n",
+        [2],
+    ),
+    "attribute held from the context": (
+        "class C:\n    def f(self, request: Request):\n"
+        "        self.app = _HTTP_REQUEST.get()[0]['app']\n"
+        "        self.app.last = request.headers['x']\n",
+        [4],
+    ),
+    "result of a saved getter": (
+        "def f(request: Request):\n    read = request.app.get\n    d = read('cache')\n"
+        "    d['k'] = request.headers['x']\n",
+        [4],
+    ),
+    "parameter with a tainted default": (
+        "def outer(request: Request):\n    def g(cache=request.app.cache):\n"
+        "        cache['k'] = request.headers['x']\n",
+        [3],
+    ),
+    "dict filled by an unbound update": (
+        "def f(request: Request):\n    own = {}\n"
+        "    dict.update(own, x=request.headers['x'])\n"
+        "    own['k'] = request.headers['x']\n",
+        [4],
+    ),
+    "container that is not a plain name": (
+        "def f(request: Request, out):\n"
+        "    dict.update(out.rows, x=request.headers['x'])\n",
+        [2],
+    ),
+    "module list stored into, then logged": (
+        "SEEN = []\ndef f(request: Request):\n    SEEN.append(request.headers['x'])\n"
+        "    logger.info(SEEN)\n",
+        [3, 4],
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_UNEXCUSED_STORES))
+def test_wider_source_cannot_excuse_a_store(shape: str) -> None:
+    source, lines = _UNEXCUSED_STORES[shape]
+    found = _request_metadata_sinks(ast.parse(source), transport=False)
+    assert sorted(found) == lines
+
+
+#: A container the function made itself may hold request values, and other
+#: context variables and untainted module stores are not reported.
+_OWNED_STORES: dict[str, str] = {
+    "list append": "def f(request: Request):\n    seen = []\n"
+    "    seen.append(request.headers['x'])\n    return len(seen)\n",
+    "annotated set add": "def f(request: Request):\n    seen: set[str] = set()\n"
+    "    seen.add(request.headers['x'])\n",
+    "dict setdefault": "def f(request: Request):\n    seen = {}\n"
+    "    seen.setdefault('x', request.headers['x'])\n",
+    "unbound update": "def f(request: Request):\n    seen = {}\n"
+    "    dict.update(seen, x=request.headers['x'])\n",
+    "alias of an owned list": "def f(request: Request):\n    seen = []\n"
+    "    alias = seen\n    alias.append(request.headers['x'])\n",
+    "in-place extend": "def f(request: Request):\n    seen = []\n"
+    "    seen += [request.headers['x']]\n",
+    "local shadows a module name": "SEEN = []\ndef f(request: Request):\n"
+    "    SEEN = []\n    SEEN.append(request.headers['x'])\n",
+    "nested function's own list": "def outer(seen):\n    def f(request: Request):\n"
+    "        seen = []\n        seen.append(request.headers['x'])\n",
+    "fixed value in a module list": "SEEN = []\ndef f(request: Request):\n"
+    "    SEEN.append('seen')\n",
+    "decision in a module list": "SEEN = []\ndef f(request: Request):\n"
+    "    SEEN.append(request.headers.get('x') == 'y')\n",
+    "comprehension target called like a global": "def f(request: Request):\n"
+    "    global SEEN\n    return [SEEN for SEEN in request.headers]\n",
+    "context presence": "def f():\n    if _HTTP_REQUEST.get() is None:\n"
+    "        logger.info('no request')\n",
+    "context set and reset": "def f(scope):\n    token = _HTTP_REQUEST.set((scope, 1))\n"
+    "    _HTTP_REQUEST.reset(token)\n",
+    "another context variable": "def f():\n    logger.info(_OTHER.get())\n",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_OWNED_STORES))
+def test_owned_container_may_hold_a_request_value(shape: str) -> None:
+    assert (
+        _request_metadata_sinks(ast.parse(_OWNED_STORES[shape]), transport=False) == []
+    )
+
+
+@pytest.mark.parametrize(
+    "store",
+    ["seen.append(request.headers['x'])", "list.append(seen, request.headers['x'])"],
+)
+def test_owned_container_is_tainted_by_what_it_holds(store: str) -> None:
+    source = (
+        f"def f(request: Request):\n    seen = []\n    {store}\n    logger.info(seen)\n"
+    )
+    assert _request_metadata_sinks(ast.parse(source), transport=False) == [4]
+
+
+#: The smallest server module the hook pin accepts (a negative control).
+_SERVER_HOOK = """\
+from contextlib import asynccontextmanager
+class GatewayServer:
+    def _create_server(self):
+        self._server._pmcp_modern_http_scope = self._modern_http_scope
+    @asynccontextmanager
+    async def _modern_http_scope(self, request: Request, body: Any):
+        from mcp.shared.inbound import classify_inbound_request
+        params = body.get('params') if isinstance(body, dict) else None
+        if body.get('jsonrpc') != '2.0' or type(body.get('id')) not in (int, str):
+            yield None
+            return
+        route = classify_inbound_request(body)
+        method = body.get('method')
+        yield None
+"""
+
+
+def _server_sinks(source: str) -> list[int]:
+    return sorted(
+        set(_request_metadata_sinks(ast.parse(source), transport=False, server=True))
+    )
+
+
+def _hook_with(line: int, text: str = "", *, replace: bool = False) -> str:
+    """_SERVER_HOOK with ``text`` inserted after (or replacing) ``line``."""
+    lines = _SERVER_HOOK.splitlines()
+    lines[line - 1 if replace else line : line] = text.splitlines()
+    return "\n".join(lines) + "\n"
+
+
+def test_minimal_server_hook_passes() -> None:
+    assert _server_sinks(_SERVER_HOOK) == []
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        "        if isinstance(method, str) and method.startswith('tools/'): pass",
+        "        names = list(params.keys()) if isinstance(params, dict) else []",
+        "        vals = list(params.values()) if isinstance(params, dict) else []",
+        "        kind = method.lower() if isinstance(method, str) else None",
+    ],
+)
+def test_server_hook_read_only_methods_pass(read: str) -> None:
+    assert _server_sinks(_hook_with(13, read)) == []
+
+
+def test_ordinary_module_dunders_pass() -> None:
+    assert _server_sinks("__all__ = ['GatewayServer']\n" + _SERVER_HOOK) == []
+
+
+_SERVER_BYPASSES: dict[str, tuple[str, list[int]]] = {
+    "extra decorator": (_hook_with(5, "    @wrap"), [7]),
+    "missing decorator": (_hook_with(5, replace=True), [5]),
+    "second hook binding": (
+        _hook_with(4, "        self._server._pmcp_modern_http_scope = other"),
+        [5],
+    ),
+    "hook bound by setattr": (
+        _hook_with(
+            4,
+            "        setattr(self._server, '_pmcp_modern_http_scope',"
+            " self._modern_http_scope)",
+            replace=True,
+        ),
+        [4],
+    ),
+    "missing hook binding": (_hook_with(4, "        pass", replace=True), [1]),
+    "local hook name": (_hook_with(3, "        _pmcp_modern_http_scope = None"), [4]),
+    "hook method rebound": (
+        _hook_with(4, "        self._modern_http_scope = other"),
+        [5],
+    ),
+    "classifier shadowed": (
+        _hook_with(11, "        classify_inbound_request = len"),
+        [12],
+    ),
+    "classifier aliased": (
+        _hook_with(
+            7,
+            "        from mcp.shared.inbound import classify_inbound_request as"
+            " classify_inbound_request",
+            replace=True,
+        ),
+        [7],
+    ),
+    "params item write": (_hook_with(13, "        params['name'] = 'x'"), [14]),
+    "params setdefault": (
+        _hook_with(13, "        params.setdefault('name', 'x')"),
+        [14],
+    ),
+    "params alias update": (
+        _hook_with(13, "        held = params\n        held.update(name='x')"),
+        [15],
+    ),
+    "hook substitutes the receiver": (
+        _hook_with(13, "        request._receive = fake"),
+        [14],
+    ),
+    "hook receiver through __dict__": (
+        _hook_with(13, "        request.__dict__['_receive'] = fake"),
+        [14],
+    ),
+    "hook frame": (_hook_with(13, "        sys._getframe(1)"), [14]),
+    "hook inspect": (_hook_with(13, "        import inspect"), [14]),
+    "hook getattr": (_hook_with(13, "        getattr(self, 'x')"), [14]),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_SERVER_BYPASSES))
+def test_server_hook_bypass_is_reported_at_its_line(shape: str) -> None:
+    source, lines = _SERVER_BYPASSES[shape]
+    assert _server_sinks(source) == lines
+
+
+@pytest.mark.parametrize(
+    ("module", "allowed"),
+    [("transport/http.py", _HTTP_REFLECTION), ("server.py", _SERVER_REFLECTION)],
+)
+def test_every_reflection_allowance_is_used(module: str, allowed: set) -> None:
+    """Each allowance matches exactly one existing use: a stale entry would
+    silently admit a new copy of the same expression in that scope."""
+    from collections import Counter
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "src/pmcp" / module
+    tree = ast.parse(path.read_text())
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    uses = Counter(key for key, _ in _reflection_uses(tree, parents))
+    assert uses == Counter(allowed)
+
+
 @pytest.mark.parametrize("shape", sorted(_REQUEST_SINK_SHAPES))
 def test_the_request_metadata_check_flags_each_shape(shape: str) -> None:
-    assert _request_metadata_sinks(ast.parse(_REQUEST_SINK_SHAPES[shape])), shape
+    assert _request_metadata_sinks(_transport_snippet(_REQUEST_SINK_SHAPES[shape])), (
+        shape
+    )
 
 
 @pytest.mark.parametrize("shape", sorted(_REQUEST_SAFE_SHAPES))
 def test_the_request_metadata_check_passes_decisions(shape: str) -> None:
-    assert not _request_metadata_sinks(ast.parse(_REQUEST_SAFE_SHAPES[shape])), shape
+    assert not _request_metadata_sinks(
+        _transport_snippet(_REQUEST_SAFE_SHAPES[shape])
+    ), shape
 
 
 def test_every_reviewed_request_callee_is_used() -> None:
@@ -3402,7 +6819,7 @@ def test_modern_preflight_request_metadata_is_scanned() -> None:
     leak.lineno = 999999
     leak.value.lineno = 999999
     scope.body.append(leak)
-    assert 999999 in _request_metadata_sinks(tree)
+    assert 999999 in _request_metadata_sinks(tree, transport=False, server=True)
 
 
 @pytest.mark.parametrize("value", [None, True, False, 1.0, [], {}, b"secret"])

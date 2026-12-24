@@ -86,19 +86,48 @@ class TestGatewayServerShutdown:
 
     @pytest.mark.asyncio
     async def test_shutdown_handles_timeout(self) -> None:
-        """Test that shutdown handles timeout gracefully."""
-        server = GatewayServer()
+        """A timed-out disconnect is cancelled and abandoned before lock release."""
+        from collections.abc import Awaitable
 
-        # Mock client manager that takes too long
-        async def slow_disconnect() -> None:
-            await asyncio.sleep(20)  # Longer than timeout
+        from pmcp.waits import bounded_wait
+
+        server = GatewayServer()
+        events: list[str] = []
+        budgets: list[float] = []
+
+        async def blocked_disconnect() -> None:
+            events.append("disconnect:start")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("disconnect:cancelled")
+                raise
+
+        async def short_wait(aw: Awaitable[None], timeout: float) -> None:
+            budgets.append(timeout)
+            # bounded_wait gives the disconnect one step even at zero timeout.
+            await bounded_wait(aw, timeout=0)
 
         server._client_manager = MagicMock()
-        server._client_manager.disconnect_all = slow_disconnect
+        server._client_manager.disconnect_all = blocked_disconnect
+        abandon = server._client_manager.abandon_all_now
+        abandon.side_effect = lambda: events.append("abandon")
 
-        # Should complete without error (timeout is 10s internally)
-        # We'll just verify it doesn't raise
-        await asyncio.wait_for(server.shutdown(), timeout=15)
+        with (
+            patch("pmcp.server.bounded_wait", short_wait),
+            patch("pmcp.server.release_singleton_lock") as release_lock,
+        ):
+            release_lock.side_effect = lambda: events.append("release")
+            await asyncio.wait_for(server.shutdown(), timeout=15)
+
+        assert budgets == [10.0]
+        abandon.assert_called_once_with()
+        assert events == [
+            "disconnect:start",
+            "disconnect:cancelled",
+            "abandon",
+            "release",
+        ]
 
     @pytest.mark.asyncio
     async def test_shutdown_handles_error(self) -> None:
@@ -179,15 +208,19 @@ class TestStartupProcessOwnership:
     ) -> None:
         args = ["-c", "import time; time.sleep(299.123)", str(tmp_path)]
         config = self._make_config(sys.executable, args)
-        foreign = subprocess.Popen(
-            [sys.executable, *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        server = GatewayServer(project_root=tmp_path)
+        # Started inside the `try`, so nothing that fails afterwards -- the
+        # constructor below included -- can leave it running
+        # (Consiliency/pmcp#406).
+        foreign: subprocess.Popen[bytes] | None = None
         try:
+            foreign = subprocess.Popen(
+                [sys.executable, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            server = GatewayServer(project_root=tmp_path)
             with (
                 patch("pmcp.server.load_configs", return_value=[config]),
                 patch("pmcp.server._manifest_for", return_value=MagicMock(servers={})),
@@ -217,5 +250,6 @@ class TestStartupProcessOwnership:
                 with pytest.raises(subprocess.TimeoutExpired):
                     foreign.wait(timeout=0.2)
         finally:
-            foreign.terminate()
-            foreign.wait(timeout=5)
+            if foreign is not None:
+                foreign.kill()
+                foreign.wait(timeout=30)  # a hang guard: it was SIGKILLed

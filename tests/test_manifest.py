@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
+import shutil
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -11,6 +15,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import yaml
 
+from pmcp.child_output import kill_tree, release
+from pmcp.manifest import installer
 from pmcp.manifest.environment import (
     CLIInfo,
     detect_platform,
@@ -46,6 +52,7 @@ from pmcp.manifest.registry import (
     RegistryServerEntry,
 )
 from pmcp.manifest.sync import sync_registry_to_manifest
+from pmcp.secret_registry import register_secret_value
 from tests._timing import eventually
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -1601,19 +1608,6 @@ class TestStartInstall:
         assert job.status in ("installing", "complete")  # May complete quickly
 
     @pytest.mark.asyncio
-    async def test_start_install_starts_monitor_task(
-        self, server_config: ServerConfig
-    ) -> None:
-        """_monitor_task is set."""
-        manager = JobManager.get_instance()
-        job_id = await manager.start_install(server_config, "linux")
-
-        job = manager.get_job(job_id)
-        assert job is not None
-        # Monitor task should be set (or completed if fast)
-        # For echo command, it completes almost instantly
-
-    @pytest.mark.asyncio
     async def test_start_install_wsl_fallback_to_linux(self) -> None:
         """WSL uses linux command if no wsl."""
         server_config = ServerConfig(
@@ -1683,13 +1677,9 @@ class TestMonitorInstall:
             name="test",
             description="Test",
             keywords=["test"],
-            # The child must STAY ALIVE until the monitor has read its line.
-            # `_monitor_install` breaks out of its loop as soon as
-            # `process.returncode is not None` and never drains leftover
-            # stdout, so a bare `echo` can exit before the monitor's first
-            # iteration -- leaving output_lines empty and the heartbeat at its
-            # start-install value. Same shape as
-            # test_monitor_detects_server_ready_pattern below.
+            # The child stays alive, so this is a LIVE installer's heartbeat:
+            # a bare `echo` can exit first, and its line would then be read by
+            # the drain after the exit (TestFailedInstallOutput) instead.
             install={"linux": ["bash", "-c", "echo output line && sleep 5"]},
             command="echo",
             args=["test"],
@@ -1744,25 +1734,35 @@ class TestMonitorInstall:
         try:
             assert job.process is not None
             assert job._monitor_task is not None
-            await eventually(
-                lambda: any("stderr_message" in line for line in job.output_lines),
-                timeout=5.0,
-                message=f"Expected stderr in output: {job.output_lines}",
-            )
+            try:
+                await eventually(
+                    lambda: any("stderr_message" in line for line in job.output_lines),
+                    timeout=5.0,
+                )
+            except AssertionError:
+                # Built now: the output as it is at the failure.
+                raise AssertionError(
+                    f"Expected stderr in output: {job.output_lines}"
+                ) from None
             assert job.process.returncode is None
             assert job.process.stdin is not None
             job.process.stdin.write(b"read\n")
             await job.process.stdin.drain()
-            await asyncio.wait_for(job._monitor_task, timeout=5.0)
+            # Not `wait_for`: it cancels the monitor at its timeout, and the
+            # monitor absorbs that and returns, which looks like completion.
+            done, _ = await asyncio.wait({job._monitor_task}, timeout=5.0)
+            assert done, f"monitor still running: {job.status}, {job.output_lines}"
+            # The child exits 0 only when it read the exact acknowledgement.
+            assert job.status == "complete", f"{job.status}: {job.error}"
             stderr_found = any("stderr_message" in line for line in job.output_lines)
             assert stderr_found, f"Expected stderr in output: {job.output_lines}"
         finally:
-            await manager.cancel_job(job_id)
-            if job._monitor_task is not None:
-                await asyncio.wait_for(
-                    asyncio.gather(job._monitor_task, return_exceptions=True),
-                    timeout=5.0,
-                )
+            try:
+                await manager.cancel_job(job_id)
+            finally:
+                # Also when the line above was itself cancelled.
+                if job._monitor_task is not None:
+                    await asyncio.wait({job._monitor_task}, timeout=5.0)
 
     @pytest.mark.asyncio
     async def test_monitor_keeps_last_20_lines(self) -> None:
@@ -1895,6 +1895,233 @@ class TestMonitorInstall:
         assert result is True
         assert job.status == "failed"
         assert "Cancelled" in (job.error or "")
+
+
+# A hang guard, never a measurement (tests/_timing.py).
+_GUARD_SECONDS = 20.0
+
+
+@contextlib.asynccontextmanager
+async def _install(*command: str) -> AsyncIterator[InstallJob]:
+    """A background install job running ``command``, ended with everything it
+    started when the block ends."""
+    server_config = ServerConfig(
+        name="test",
+        description="Test",
+        keywords=["test"],
+        install={"linux": list(command)},
+        command="echo",
+        args=["test"],
+        requires_api_key=False,
+    )
+    manager = JobManager.get_instance()
+    job_id = await manager.start_install(server_config, "linux")
+    job = manager.get_job(job_id)
+    assert job is not None
+    process, monitor = job.process, job._monitor_task
+    assert process is not None and monitor is not None, job.error
+    try:
+        yield job
+    finally:
+        try:
+            await manager.cancel_job(job_id)
+        finally:
+            kill_tree(process)
+            release(process)
+            await asyncio.wait({monitor}, timeout=_GUARD_SECONDS)
+
+
+async def _monitor_done(job: InstallJob) -> None:
+    assert job._monitor_task is not None
+    done, _ = await asyncio.wait({job._monitor_task}, timeout=_GUARD_SECONDS)
+    assert done, f"monitor still running: {job.status}, {job.output_lines}"
+
+
+@pytest.fixture
+def monitor_after_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The monitor first runs once the installer has exited: the schedule in
+    which a fast failure lost its output (Consiliency/pmcp#408)."""
+    monitor = JobManager._monitor_install
+
+    async def after_exit(self: JobManager, job: InstallJob) -> None:
+        process = job.process
+        assert process is not None
+        await eventually(lambda: process.returncode is not None, timeout=_GUARD_SECONDS)
+        await monitor(self, job)
+
+    monkeypatch.setattr(JobManager, "_monitor_install", after_exit)
+    # A pause of the runner must not cut the drain short. The tests that
+    # keep a pipe open set their own bound.
+    monkeypatch.setattr(installer, "EXIT_DRAIN_SECONDS", _GUARD_SECONDS / 2)
+
+
+class TestFailedInstallOutput:
+    """What an installer wrote before it exited is reported
+    (Consiliency/pmcp#408), and reading it delays or changes nothing else."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("write", ["echo boom", "printf boom"])
+    async def test_fast_failure_reports_its_stderr(
+        self, monitor_after_exit: None, write: str
+    ) -> None:
+        async with _install("bash", "-c", f"{write} >&2; exit 1") as job:
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert "exited with code" in (job.error or "")
+            assert "[stderr] boom" in (job.error or "")
+            assert job.output_lines == ["[stderr] boom"]
+
+    @pytest.mark.asyncio
+    async def test_drained_output_keeps_the_last_20_lines_in_order(
+        self, monitor_after_exit: None
+    ) -> None:
+        script = "for i in $(seq 1 30); do echo line$i; done; exit 0"
+        async with _install("bash", "-c", script) as job:
+            await _monitor_done(job)
+            assert job.status == "complete"
+            assert job.output_lines == [f"[stdout] line{i}" for i in range(11, 31)]
+
+    @pytest.mark.asyncio
+    async def test_stderr_reason_survives_a_longer_stdout(
+        self, monitor_after_exit: None
+    ) -> None:
+        """The cap may drop the stderr line; the error still has it."""
+        script = "echo reason >&2; for i in $(seq 1 30); do echo line$i; done; exit 1"
+        async with _install("bash", "-c", script) as job:
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert "[stderr] reason" in (job.error or "")
+            assert "[stdout] line30" in (job.error or "")
+
+    @pytest.mark.asyncio
+    async def test_drained_output_is_redacted(
+        self, monitor_after_exit: None, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "registered-install-canary"
+        register_secret_value(secret)
+        script = f"echo out {secret}; echo denied for {secret} >&2; exit 1"
+        with caplog.at_level(logging.DEBUG, logger="pmcp.manifest.installer"):
+            async with _install("bash", "-c", script) as job:
+                await _monitor_done(job)
+        assert job.status == "failed"
+        assert "[stderr] denied for [REDACTED]" in (job.error or "")
+        assert sorted(job.output_lines) == [
+            "[stderr] denied for [REDACTED]",
+            "[stdout] out [REDACTED]",
+        ]
+        child_records = [
+            r.getMessage() for r in caplog.records if "denied for" in r.getMessage()
+        ]
+        # The start line shows the command, redacted by its own rules.
+        assert child_records
+        assert not any(secret in message for message in child_records)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exited_first", [True, False])
+    async def test_a_grandchild_holding_the_pipes_does_not_hold_the_result(
+        self,
+        request: pytest.FixtureRequest,
+        monkeypatch: pytest.MonkeyPatch,
+        exited_first: bool,
+    ) -> None:
+        """The grandchild outlives the guard, so only the bound ends the read.
+        The unfinished line is withheld: it could be part of a secret."""
+        if exited_first:
+            request.getfixturevalue("monitor_after_exit")
+        monkeypatch.setattr(installer, "EXIT_DRAIN_SECONDS", 2.0)
+        script = "sleep 120 & echo reason >&2; printf unfinished >&2; exit 1"
+        async with _install("bash", "-c", script) as job:
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert "[stderr] reason" in (job.error or "")
+            assert job.output_lines == ["[stderr] reason"]
+            assert job.process is None
+
+    @pytest.mark.asyncio
+    async def test_cancel_while_draining(
+        self, monitor_after_exit: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(installer, "EXIT_DRAIN_SECONDS", 600.0)
+        async with _install("bash", "-c", "sleep 120 & echo reason >&2; exit 1") as job:
+            # Only the drain can read it: the monitor starts after the exit.
+            await eventually(lambda: job.output_lines, timeout=_GUARD_SECONDS)
+            assert job.status == "installing"
+            assert await JobManager.get_instance().cancel_job(job.id)
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert "cancelled" in (job.error or "").lower()
+
+    @pytest.mark.asyncio
+    async def test_silent_installer_still_times_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(installer, "HEARTBEAT_TIMEOUT", 0.5)
+        async with _install("sleep", "120") as job:
+            process = job.process
+            assert process is not None
+            await _monitor_done(job)
+            assert job.status == "timeout"
+            assert "stalled" in (job.error or "")
+            assert process.returncode is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closed", [("stdout",), ("stderr",), ("stdout", "stderr")])
+    async def test_live_installer_with_closed_pipes_still_times_out(
+        self, monkeypatch: pytest.MonkeyPatch, closed: tuple[str, ...]
+    ) -> None:
+        """A pipe at its end reads as `b""` at once, every time; the monitor
+        must not spin on it and starve its own timeout."""
+        closing = {"stdout": "exec >&-", "stderr": "exec 2>&-"}
+        script = "; ".join([*(closing[name] for name in closed), "read -r _"])
+        async with _install("bash", "-c", script) as job:
+            process = job.process
+            assert process is not None
+            await eventually(
+                lambda: all(getattr(process, name).at_eof() for name in closed),
+                timeout=_GUARD_SECONDS,
+            )
+            assert job.status == "installing"
+            monkeypatch.setattr(installer, "HEARTBEAT_TIMEOUT", 0.0)
+            await _monitor_done(job)
+            assert job.status == "timeout"
+            assert process.returncode is not None
+
+    @pytest.mark.asyncio
+    async def test_uvx_server_with_closed_stderr_becomes_ready(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        bash = shutil.which("bash")
+        assert bash is not None
+        uvx = tmp_path / "uvx"
+        uvx.symlink_to(bash)
+        monkeypatch.setattr(installer, "UVX_STARTUP_SECONDS", 600.0)
+        async with _install(str(uvx), "-c", "exec 2>&-; read -r _") as job:
+            process = job.process
+            assert process is not None and process.stderr is not None
+            await eventually(process.stderr.at_eof, timeout=_GUARD_SECONDS)
+            monkeypatch.setattr(installer, "UVX_STARTUP_SECONDS", 0.0)
+            await _monitor_done(job)
+            assert job.status == "server_ready"
+            assert job.process is process and process.returncode is None
+
+    @pytest.mark.asyncio
+    async def test_handoff_leaves_the_running_server_and_its_pipes_alone(
+        self,
+    ) -> None:
+        script = 'echo initialized; read -r line; echo "got $line"; read -r _'
+        async with _install("bash", "-c", script) as job:
+            await _monitor_done(job)
+            assert job.status == "server_ready"
+            process = job.process
+            assert process is not None and process.returncode is None
+            assert process.stdin is not None and process.stdout is not None
+            process.stdin.write(b"ping\n")
+            await process.stdin.drain()
+            # Raises, or misses the line, if a monitor read were left behind.
+            reply = await asyncio.wait_for(
+                process.stdout.readline(), timeout=_GUARD_SECONDS
+            )
+            assert reply == b"got ping\n"
 
 
 class TestProgressParsing:

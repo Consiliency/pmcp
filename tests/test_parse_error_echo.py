@@ -30,12 +30,16 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import functools
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -141,7 +145,7 @@ _EXEMPT: dict[str, tuple[str, str]] = {
     "skills/upstream.py::<module>": ("yaml", "Reader, Scanner, Parser, Composer"),
     "skills/upstream.py::__init__": ("yaml", "Reader, Scanner, Parser, Composer"),
     "skills/upstream.py::construct_mapping": ("yaml", "MappingNode, ScalarNode"),
-    "skills/upstream.py::_screen_yaml_events": ("yaml", "parse"),
+    "skills/upstream.py::get_event": ("yaml", "screen composer events"),
     # The packaged manifest: strict JSON (no duplicate keys, no NaN); a
     # failure is the fixed `unsafe_metadata` catalog refusal, never echoed.
     "skills/upstream.py::_strict_json": ("json", "loads"),
@@ -1658,36 +1662,168 @@ _GRID_TOKEN: list[str] = ["none"]
 _GRID_URL: list[str] = ["http://127.0.0.1:9/none"]
 
 
-def _serve_once_per_connection(payload: bytes | list[bytes]) -> tuple[Any, int]:
-    """A listener answering each connection with ``payload`` -- or, given a
-    one-item list, with whatever the list holds when the connection comes."""
-    import socket
-    import threading
+#: How long a stopped server's threads get to end: a hang guard, not a
+#: measurement (tests/_timing.py). Longer than any one socket wait below.
+_STOP_GUARD_S = 30.0
 
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(64)
+#: What a server does with one connection. The event is set when the server
+#: stops: a handler that holds its connection open waits on it, never sleeps.
+_Handler = Callable[[socket.socket, threading.Event], None]
 
-    def loop() -> None:
+
+def _shut(sock: socket.socket) -> None:
+    """Wake whichever thread is blocked on ``sock``. On Linux closing it does
+    not: the blocked call keeps the socket alive and never returns."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # closed or never connected; not every platform shuts a listener
+
+
+@contextlib.contextmanager
+def _accepting(
+    handle: _Handler,
+    *,
+    family: int = socket.AF_INET,
+    host: str = "127.0.0.1",
+    serial: bool = False,
+    stop_guard: float = _STOP_GUARD_S,
+) -> Iterator[int]:
+    """A local server's port, for the ``with`` body: each connection goes to
+    ``handle``, on a thread of its own or (``serial``) one after the other.
+
+    However the body ends, every thread it started is stopped and joined
+    before this returns, and one that is not stopped fails the test by name
+    (Consiliency/pmcp#415: each case used to leave its accept thread blocked).
+    """
+    stopping = threading.Event()
+    lock = threading.Lock()
+    connections: set[socket.socket] = set()
+    workers: list[threading.Thread] = []
+
+    def serve(conn: socket.socket) -> None:
+        try:
+            handle(conn, stopping)
+        except OSError:
+            pass  # the client, or the end of the test, closed the connection
+        finally:
+            with lock:
+                connections.discard(conn)
+            conn.close()
+
+    def accept() -> None:
         while True:
             try:
                 conn, _ = listener.accept()
             except OSError:
                 return
-            try:
-                conn.settimeout(5)
-                try:
-                    _GRID_REQUESTS.append(conn.recv(65536))
-                except OSError:
-                    pass
-                conn.sendall(payload[0] if isinstance(payload, list) else payload)
-            except OSError:
-                pass
-            finally:
-                conn.close()
+            with lock:
+                if stopping.is_set():
+                    conn.close()
+                    return
+                connections.add(conn)
+            if serial:
+                serve(conn)
+                continue
+            worker = threading.Thread(
+                target=serve, args=(conn,), name="echo-server-connection", daemon=True
+            )
+            workers.append(worker)
+            worker.start()
 
-    threading.Thread(target=loop, daemon=True).start()
-    return listener, listener.getsockname()[1]
+    with socket.socket(family) as listener:
+        listener.bind((host, 0))
+        listener.listen(64)
+        acceptor = threading.Thread(
+            target=accept, name="echo-server-accept", daemon=True
+        )
+        acceptor.start()
+        try:
+            yield listener.getsockname()[1]
+        finally:
+            with lock:
+                stopping.set()
+                for conn in connections:
+                    _shut(conn)
+            _shut(listener)  # before the close: see `_shut`
+            listener.close()
+            deadline = time.monotonic() + stop_guard
+            # The acceptor first: once it has ended, `workers` is complete.
+            acceptor.join(stop_guard)
+            for worker in list(workers):
+                worker.join(max(0.0, deadline - time.monotonic()))
+            alive = [t.name for t in (acceptor, *workers) if t.is_alive()]
+            assert not alive, f"still running {stop_guard}s after the stop: {alive}"
+
+
+def _serve_once_per_connection(
+    payload: bytes | list[bytes],
+) -> contextlib.AbstractContextManager[int]:
+    """A server answering each connection with ``payload`` -- or, given a
+    one-item list, with whatever the list holds when the connection comes."""
+
+    def answer(conn: socket.socket, _stopping: threading.Event) -> None:
+        conn.settimeout(5)
+        try:
+            _GRID_REQUESTS.append(conn.recv(65536))
+        except OSError:
+            pass
+        conn.sendall(payload[0] if isinstance(payload, list) else payload)
+
+    return _accepting(answer, serial=True)
+
+
+def _echo_server_threads() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if t.name.startswith("echo-server-")}
+
+
+@pytest.mark.parametrize("serial", [True, False])
+@pytest.mark.parametrize(
+    "ending", [None, AssertionError, asyncio.CancelledError, KeyboardInterrupt]
+)
+def test_a_local_server_leaves_no_thread_however_its_case_ends(
+    ending: type[BaseException] | None, serial: bool
+) -> None:
+    """The success, assertion-failure and cancellation paths, repeated, each
+    with a connection still open that never sent a byte."""
+    before = _echo_server_threads()
+    for _ in range(5):
+        reading = threading.Event()
+
+        def read(conn: socket.socket, _stopping: threading.Event) -> None:
+            reading.set()
+            conn.recv(65536)  # no timeout: only the stop can end it
+
+        expected = pytest.raises(ending) if ending else contextlib.nullcontext()
+        with expected, _accepting(read, serial=serial) as port:
+            client = socket.create_connection(("127.0.0.1", port), timeout=30)
+            with client:
+                assert reading.wait(30), "never connected"
+                assert len(_echo_server_threads() - before) == (1 if serial else 2)
+                if ending is not None:
+                    raise ending()
+        assert _echo_server_threads() - before == set()
+
+
+def test_a_local_server_that_cannot_stop_fails_by_name() -> None:
+    """The bounded join is loud: a handler that ignores the stop is named."""
+    entered, release = threading.Event(), threading.Event()
+
+    def ignore_the_stop(_conn: socket.socket, _stopping: threading.Event) -> None:
+        entered.set()
+        release.wait(60)
+
+    before = _echo_server_threads()
+    try:
+        with pytest.raises(AssertionError, match="echo-server-connection"):
+            with _accepting(ignore_the_stop, stop_guard=0.1) as port:
+                with socket.create_connection(("127.0.0.1", port), timeout=30):
+                    assert entered.wait(30), "never connected"
+    finally:
+        release.set()
+        for thread in _echo_server_threads() - before:
+            thread.join(30)
+    assert _echo_server_threads() - before == set()
 
 
 #: Every function in `src/pmcp` that sends an HTTP request -- found by the
@@ -1962,10 +2098,9 @@ def test_no_rejected_http_response_reaches_any_output(
     s = _GRID_S
     caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("HOME", str(tmp_path))
-    listener, port = _serve_once_per_connection(_http_shapes(s)[shape])
-    _redirect_every_client(monkeypatch, port)
     failures = []
-    try:
+    with _serve_once_per_connection(_http_shapes(s)[shape]) as port:
+        _redirect_every_client(monkeypatch, port)
         for site, drivers in sorted(_HTTP_SITE_DRIVERS.items()):
             for driver in drivers:
                 caplog.clear()
@@ -1983,8 +2118,6 @@ def test_no_rejected_http_response_reaches_any_output(
                 for surface, text in (("result", outcome), ("log", logs)):
                     if any(form in text for form in _forbidden_any_case(s)):
                         failures.append((site, surface, text[:300]))
-    finally:
-        listener.close()
     assert not failures, failures
 
 
@@ -2153,18 +2286,17 @@ def test_no_proxy_refusal_reaches_any_output(
     caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("HOME", str(tmp_path))
     refusal = [b""]
-    listener, port = _serve_once_per_connection(refusal)
     statuses: set[int] = set()
     rotation = 0 if scheme == "https" else 1
-    proxy = f"http://127.0.0.1:{port}"
     for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        monkeypatch.setenv(name, proxy)
-    _redirect_every_client(monkeypatch, port)
-    _proxy_every_opener(monkeypatch, proxy)
     failures = []
-    try:
+    with _serve_once_per_connection(refusal) as port:
+        proxy = f"http://127.0.0.1:{port}"
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            monkeypatch.setenv(name, proxy)
+        _redirect_every_client(monkeypatch, port)
+        _proxy_every_opener(monkeypatch, proxy)
         for site, drivers in sorted(_HTTP_SITE_DRIVERS.items()):
             if site not in _proxied_sites():
                 continue
@@ -2189,8 +2321,6 @@ def test_no_proxy_refusal_reaches_any_output(
                 for surface, text in (("result", outcome), ("log", logs)):
                     if any(form in text for form in _forbidden_any_case(s)):
                         failures.append((site, surface, text[:300]))
-    finally:
-        listener.close()
     assert not failures, failures
     assert statuses == set(_PROXY_STATUSES), statuses
 
@@ -2291,8 +2421,7 @@ def test_no_client_error_prints_a_rejected_response(
 
     s = _GRID_S
     caplog.set_level(logging.DEBUG)
-    listener, port = _serve_once_per_connection(_http_shapes(s)[shape])
-    try:
+    with _serve_once_per_connection(_http_shapes(s)[shape]) as port:
         try:
             result = _client_calls()[client](f"http://127.0.0.1:{port}/")
         except Exception as error:  # noqa: BLE001 -- inspected
@@ -2300,8 +2429,6 @@ def test_no_client_error_prints_a_rejected_response(
             outcome = exception_text(error) + safe_traceback_text(error)
         else:
             outcome = repr(result)
-    finally:
-        listener.close()
     logs = "\n".join(_record_text(record) for record in caplog.records)
     for surface, text in (("error", outcome), ("log", logs)):
         assert not any(form in text for form in _forbidden_any_case(s)), (
@@ -2375,16 +2502,12 @@ def test_no_proxy_refusal_reaches_any_renderer(
 
     s = _GRID_S
     caplog.set_level(logging.DEBUG)
-    listener, port = _serve_once_per_connection(
-        f"HTTP/1.1 {status} {s}\r\nContent-Length: 0\r\n\r\n".encode()
-    )
+    refusal = f"HTTP/1.1 {status} {s}\r\nContent-Length: 0\r\n\r\n".encode()
     token = f"proxied{len(_GRID_REQUESTS)}"
-    try:
+    with _serve_once_per_connection(refusal) as port:
         call = _proxied_client_calls(f"http://127.0.0.1:{port}")[client]
         with pytest.raises(Exception) as caught:
             call(f"{scheme}://{token}.invalid/{token}")
-    finally:
-        listener.close()
     error = caught.value
     assert any(token.encode() in request for request in _GRID_REQUESTS)
     logging.getLogger("pmcp.test").error("failed", exc_info=error)
@@ -2428,13 +2551,12 @@ def test_no_proxy_refusal_reaches_any_renderer(
 # for `localhost` only.
 
 
-def _tls_mismatch_target(tmp: Path) -> tuple[Any, int, Path, str]:
+@contextlib.contextmanager
+def _tls_mismatch_target(tmp: Path) -> Iterator[tuple[int, Path, str]]:
     """A TLS server for `<sentinel>.localhost` with a certificate for
-    `localhost`, and the CA file that signs it."""
+    `localhost`: its port, the CA file that signs it, and its host name."""
     import datetime
-    import socket
     import ssl
-    import threading
 
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -2486,28 +2608,19 @@ def _tls_mismatch_target(tmp: Path) -> tuple[Any, int, Path, str]:
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(tmp / "leaf.pem"), str(tmp / "leaf.key"))
-    listener = socket.socket(family)
-    listener.bind((address[0], 0))
-    listener.listen(64)
 
-    def serve(conn: Any) -> None:
+    def serve(conn: socket.socket, _stopping: threading.Event) -> None:
+        # `wrap_socket` takes the descriptor over, so the stop cannot reach
+        # it: bounded by its own timeout instead.
+        conn.settimeout(5)
         try:
-            context.wrap_socket(conn, server_side=True).recv(65536)
+            with context.wrap_socket(conn, server_side=True) as secured:
+                secured.recv(65536)
         except Exception:  # noqa: BLE001 -- the client refuses the certificate
             pass
-        finally:
-            conn.close()
 
-    def loop() -> None:
-        while True:
-            try:
-                conn, _ = listener.accept()
-            except OSError:
-                return
-            threading.Thread(target=serve, args=(conn,), daemon=True).start()
-
-    threading.Thread(target=loop, daemon=True).start()
-    return listener, listener.getsockname()[1], tmp / "ca.pem", host
+    with _accepting(serve, family=family, host=address[0]) as port:
+        yield port, tmp / "ca.pem", host
 
 
 def _tls_client_calls(ca: Path) -> dict[str, Callable[[str], Any]]:
@@ -2566,7 +2679,6 @@ def test_a_redirect_to_a_tls_mismatch_is_not_echoed(
 
     s = _GRID_S
     caplog.set_level(logging.DEBUG)
-    target, port, ca, host = _tls_mismatch_target(tmp_path)
     for name in (
         "HTTPS_PROXY",
         "https_proxy",
@@ -2576,17 +2688,19 @@ def test_a_redirect_to_a_tls_mismatch_is_not_echoed(
         "all_proxy",
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
     path = "sse" if client == "remote-sse" else "mcp"
-    origin, origin_port = _serve_once_per_connection(
-        (
+    redirect = [b""]
+    texts: dict[str, str] = {}
+    with (
+        _tls_mismatch_target(tmp_path) as (port, ca, host),
+        _serve_once_per_connection(redirect) as origin_port,
+    ):
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+        redirect[0] = (
             f"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://{host}:{port}/{path}"
             "\r\nContent-Length: 0\r\n\r\n"
         ).encode()
-    )
-    url = f"http://127.0.0.1:{origin_port}/{path}"
-    texts: dict[str, str] = {}
-    try:
+        url = f"http://127.0.0.1:{origin_port}/{path}"
         if client.startswith("remote-"):
             _GRID_URL[0] = url
             errors, last = asyncio.run(_drive_remote(client.split("-")[1], origin_port))
@@ -2601,9 +2715,6 @@ def test_a_redirect_to_a_tls_mismatch_is_not_echoed(
             texts["safe_traceback_text"] = safe_traceback_text(error)
             texts["describe_exception"] = describe_exception(error)
             logging.getLogger("pmcp.test").warning("failed", exc_info=error)
-    finally:
-        origin.close()
-        target.close()
     texts["log"] = "\n".join(_record_text(record) for record in caplog.records)
     leaked = {
         name: text[:300]
@@ -2697,16 +2808,14 @@ def test_a_client_calling_back_into_other_code_is_not_the_clients() -> None:
 # --- the MCP SDK's client transports (rev 26, round-24 claude F001) ---------
 
 
-def _sdk_transport_handler(kind: str, s: str) -> Callable[[Any], None]:
-    import time
-
+def _sdk_transport_handler(kind: str, s: str) -> _Handler:
     def reply(status: str, headers: dict[str, str], body: str) -> bytes:
         head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
         return (
             f"HTTP/1.1 {status}\r\n{head}Content-Length: {len(body)}\r\n\r\n{body}"
         ).encode()
 
-    def handle(conn: Any) -> None:
+    def handle(conn: socket.socket, stopping: threading.Event) -> None:
         try:
             line = conn.recv(65536).decode("latin-1").split("\r\n", 1)[0]
             _GRID_REQUESTS.append(line.encode())
@@ -2729,7 +2838,7 @@ def _sdk_transport_handler(kind: str, s: str) -> Callable[[Any], None]:
                         + body
                     ).encode()
                 )
-                time.sleep(2)
+                stopping.wait(2)
         except OSError:
             pass
         finally:
@@ -2762,9 +2871,6 @@ def test_no_sdk_transport_rejection_reaches_any_output(
     remote transports: the connect errors, `gateway.health`'s error, every
     log record at DEBUG and its traceback. (An `endpoint` event exists only
     on legacy SSE.)"""
-    import socket
-    import threading
-
     import pmcp  # noqa: F401 - installs the scrubbers
 
     s = _GRID_S
@@ -2778,24 +2884,10 @@ def test_no_sdk_transport_rejection_reaches_any_output(
     ):
         monkeypatch.delenv(name, raising=False)
     caplog.set_level(logging.DEBUG)
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(64)
-    handle = _sdk_transport_handler(kind, s)
-
-    def loop() -> None:
-        while True:
-            try:
-                conn, _ = listener.accept()
-            except OSError:
-                return
-            threading.Thread(target=handle, args=(conn,), daemon=True).start()
-
-    threading.Thread(target=loop, daemon=True).start()
     path = "sse" if transport == "sse" else "mcp"
-    _GRID_URL[0] = f"http://127.0.0.1:{listener.getsockname()[1]}/{path}"
     before = len(_GRID_REQUESTS)
-    try:
+    with _accepting(_sdk_transport_handler(kind, s)) as port:
+        _GRID_URL[0] = f"http://127.0.0.1:{port}/{path}"
         try:
             # A rejected `endpoint` leaves the SSE connect waiting for one
             # that never comes: everything is logged within the first second,
@@ -2816,8 +2908,6 @@ def test_no_sdk_transport_rejection_reaches_any_output(
             from pmcp.argument_errors import exception_text, safe_traceback_text
 
             outcome = exception_text(error) + safe_traceback_text(error)
-    finally:
-        listener.close()
     assert len(_GRID_REQUESTS) > before, "never connected"
     texts = {
         "result (connect errors, gateway.health)": outcome,
@@ -3064,10 +3154,6 @@ def test_a_rejected_sse_endpoint_host_reaches_no_log(
     origin, then one whose bracketed host `urllib.parse` rejects
     (`ipaddress` quotes it). The SDK sends that error on the read stream,
     and pmcp's `_read_sse` logs it (rev 27, grok's and codex's case)."""
-    import socket
-    import threading
-    import time
-
     import pmcp  # noqa: F401 - installs the scrubbers
 
     s = _GRID_S
@@ -3081,12 +3167,8 @@ def test_a_rejected_sse_endpoint_host_reaches_no_log(
     ):
         monkeypatch.delenv(name, raising=False)
     caplog.set_level(logging.DEBUG)
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(64)
-    port = listener.getsockname()[1]
 
-    def handle(conn: Any) -> None:
+    def handle(conn: socket.socket, stopping: threading.Event) -> None:
         try:
             line = conn.recv(65536).decode("latin-1").split("\r\n", 1)[0]
             _GRID_REQUESTS.append(line.encode())
@@ -3101,7 +3183,7 @@ def test_a_rejected_sse_endpoint_host_reaches_no_log(
                         + body
                     ).encode()
                 )
-                time.sleep(3)
+                stopping.wait(3)
             else:
                 conn.sendall(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
         except OSError:
@@ -3109,18 +3191,9 @@ def test_a_rejected_sse_endpoint_host_reaches_no_log(
         finally:
             conn.close()
 
-    def loop() -> None:
-        while True:
-            try:
-                conn, _ = listener.accept()
-            except OSError:
-                return
-            threading.Thread(target=handle, args=(conn,), daemon=True).start()
-
-    threading.Thread(target=loop, daemon=True).start()
-    _GRID_URL[0] = f"http://127.0.0.1:{port}/sse"
     before = len(_GRID_REQUESTS)
-    try:
+    with _accepting(handle) as port:
+        _GRID_URL[0] = f"http://127.0.0.1:{port}/sse"
         try:
             errors, last = asyncio.run(asyncio.wait_for(_drive_remote("sse", port), 20))
             outcome = json.dumps([errors, last], default=str)
@@ -3128,8 +3201,6 @@ def test_a_rejected_sse_endpoint_host_reaches_no_log(
             from pmcp.argument_errors import exception_text, safe_traceback_text
 
             outcome = exception_text(error) + safe_traceback_text(error)
-    finally:
-        listener.close()
     assert len(_GRID_REQUESTS) > before, "never connected"
     texts = {
         "result": outcome,
@@ -3435,18 +3506,14 @@ def test_a_masked_record_keeps_no_valued_argument(logger_name: str) -> None:
         assert "kept 7 True None" in records[2].getMessage(), records[2].getMessage()
 
 
-def _redirect_then_status_server(status: int, s: str) -> tuple[Any, int]:
+def _redirect_then_status_server(
+    status: int, s: str
+) -> contextlib.AbstractContextManager[int]:
     """A server whose `/start*` paths redirect to `/<sentinel>`, which
     answers ``status`` (rev 30)."""
-    import socket
-    import threading
 
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(64)
-    port = listener.getsockname()[1]
-
-    def handle(conn: Any) -> None:
+    def handle(conn: socket.socket, _stopping: threading.Event) -> None:
+        port = conn.getsockname()[1]
         try:
             line = conn.recv(65536).decode("latin-1").split("\r\n", 1)[0]
             _GRID_REQUESTS.append(line.encode())
@@ -3468,16 +3535,7 @@ def _redirect_then_status_server(status: int, s: str) -> tuple[Any, int]:
         finally:
             conn.close()
 
-    def loop() -> None:
-        while True:
-            try:
-                conn, _ = listener.accept()
-            except OSError:
-                return
-            threading.Thread(target=handle, args=(conn,), daemon=True).start()
-
-    threading.Thread(target=loop, daemon=True).start()
-    return listener, port
+    return _accepting(handle)
 
 
 @pytest.mark.parametrize("status", [404, 500, 502])
@@ -3509,10 +3567,9 @@ def test_a_followed_redirect_to_a_refusing_target_is_not_logged(
     ):
         monkeypatch.delenv(name, raising=False)
     caplog.set_level(logging.DEBUG)
-    listener, port = _redirect_then_status_server(status, s)
     before = len(_GRID_REQUESTS)
     texts: dict[str, str] = {}
-    try:
+    with _redirect_then_status_server(status, s) as port:
         if client.startswith("remote-"):
             transport = client.split("-")[1]
             _GRID_URL[0] = f"http://127.0.0.1:{port}/start-{transport}"
@@ -3528,8 +3585,6 @@ def test_a_followed_redirect_to_a_refusing_target_is_not_logged(
                 _client_calls()[client](url)
             except Exception as error:  # noqa: BLE001 -- inspected
                 texts["error"] = exception_text(error) + safe_traceback_text(error)
-    finally:
-        listener.close()
     assert any(s.encode() in r for r in _GRID_REQUESTS[before:]), "never redirected"
     texts["log"] = "\n".join(_record_text(r) for r in caplog.records)
     leaked = {

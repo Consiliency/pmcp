@@ -57,6 +57,8 @@ def _policy() -> PolicyManager:
     global _POLICY
     if _POLICY is None:
         _POLICY = PolicyManager()
+        # Exercise the entire generated input even above the default ceiling.
+        _POLICY._policy.limits.max_output_bytes = G.BIG
     return _POLICY
 
 
@@ -851,7 +853,7 @@ def test_mutant_params_gate_accepts_one_bare_param(
     """A source-patched rule that accepts any single param: the logfmt
     guards change (`authorization=none user=bob status=200`)."""
     mutant = _patched_rule(
-        'counts = bool(params.group("more")) or _param_counts(text, params)',
+        "counts = _run_counts(text, params)",
         "counts = True",
     )
     monkeypatch.setattr(A, "_authorization_credential_spans", mutant)
@@ -1305,7 +1307,10 @@ def test_mutant_views_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         A,
         "escape_view_spans",
-        lambda raw, covers=None, url_edits=None: A._authorization_credential_spans(raw),
+        # ``query_values`` is left empty: no view is read for them either
+        lambda raw, covers=None, url_edits=None, query_values=None: (
+            A._authorization_credential_spans(raw)
+        ),
     )
     assert _mutant_leaks() >= 50
 

@@ -2153,7 +2153,6 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("disconnect_server", "LifecycleServerOutput.server"): _LOOKUP,
     ("disconnect_server", "_lifecycle_output.server"): _LOOKUP,
     ("disconnect_server", "_lifecycle_output.active_task_count"): _DERIVED,
-    ("disconnect_server", "_lifecycle_output.cancelled_task_count"): _DERIVED,
     ("restart_server", "LifecycleServerOutput.server"): _LOOKUP,
     ("restart_server", "_lifecycle_output.server"): _LOOKUP,
     ("invoke", "InvokeOutput.tool_id"): _LOOKUP,

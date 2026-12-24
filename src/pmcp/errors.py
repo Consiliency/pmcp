@@ -100,7 +100,10 @@ ERROR_SUGGESTIONS: dict[ErrorCode, str] = {
     ErrorCode.E302_TOOL_EXECUTION_FAILED: "Check tool arguments and server status",
     ErrorCode.E303_TOOL_TIMEOUT: "Increase timeout in options or simplify request",
     ErrorCode.E304_INVALID_ARGUMENTS: "Use gateway.describe to see required arguments",
-    ErrorCode.E305_OUTPUT_TRUNCATED: "Increase max_output_chars in options",
+    ErrorCode.E305_OUTPUT_TRUNCATED: (
+        "Request less output or increase options.max_output_chars "
+        "within the policy's max_output_bytes ceiling"
+    ),
     # Policy
     ErrorCode.E401_SERVER_DENIED: "Update policy file to allow this server",
     ErrorCode.E402_TOOL_DENIED: "Update policy file to allow this tool",

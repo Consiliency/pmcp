@@ -284,7 +284,7 @@
           "type": "null"
          }
         ],
-        "description": "Output size budget for this call: output is truncated at 4x this many UTF-8 bytes"
+        "description": "Limit the result to 4 times this many UTF-8 bytes. The policy's max_output_bytes ceiling still applies."
        },
        "redact_secrets": {
         "default": false,
@@ -908,7 +908,7 @@
           "type": "null"
          }
         ],
-        "description": "Output size budget for this call: output is truncated at 4x this many UTF-8 bytes"
+        "description": "Limit the result to 4 times this many UTF-8 bytes. The policy's max_output_bytes ceiling still applies."
        },
        "redact_secrets": {
         "default": false,

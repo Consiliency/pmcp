@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pmcp.argument_errors import exception_text
 from pmcp.home_identity import spelled_home as _spelled_home
 from pmcp.project_consent import log_refusal, read_and_gate
-from pmcp.secret_registry import redact_registered
+from pmcp.secret_registry import bound_nesting, keep_every_entry
 from pmcp.types import (
     GatewayPolicy,
     PackagePolicy,
@@ -27,20 +27,31 @@ from pmcp.types import (
 )
 from pmcp.auth import (
     _URL_TAIL_RECORD,
+    _UrlTailSpan,
+    _carry_respelled,
+    _is_json_document,
+    _json_views,
+    _registered_then_encodable,
+    _respell,
     _restore_url_tails,
     _sanitize_base,
+    _spelled_out,
     _url_tail_restore,
     _usable_edits,
 )
-from pmcp.parsing import load_json, load_yaml
+from pmcp.parsing import encodable, load_json, load_yaml
 from pmcp.redaction_additive import (
     REDACTED,
     URL_RE,
     Edit,
     Span,
+    _clip_to_json_strings,
+    apply_redaction_spans,
     _context_spans,
     carried_view_spans,
+    collect_redaction_spans,
     make_edit,
+    merge_redaction_spans,
     redact_additive,
     transport_spans,
     widen_over_escapes,
@@ -120,6 +131,29 @@ def _pattern_replacement(full_match: str) -> str:
         if char in ":=":
             return full_match[: i + 1] + " [REDACTED]"
     return "[REDACTED]"
+
+
+def _swallowed_quote_escape(match: re.Match[str]) -> str:
+    """The backslashes that escape the quote right after ``match``, a pattern
+    match in serialized JSON, and that the match took with it ("" if none).
+
+    `password=\\"x\\"` matches up to the backslash: replacing it left a bare
+    quote, so the document no longer parsed (Consiliency/pmcp#290). In valid
+    JSON an odd run before a quote always escapes it. When the run is all there
+    is after the separator, it is the opening quote's, at any depth of nesting.
+    After a value only one backslash is certain to be the escape: the others
+    can be the value's own, and stay withheld."""
+    text, end = match.string, match.end()
+    taken = match.group(0)
+    if not taken.endswith("\\") or text[end : end + 1] != '"':
+        return ""
+    start = end
+    while start and text[start - 1] == "\\":
+        start -= 1
+    if (end - start) % 2 == 0:
+        return ""
+    before = taken.rstrip("\\").rstrip()
+    return "\\" * (end - start) if before.endswith((":", "=")) else "\\"
 
 
 def _url_query_ranges(text: str) -> list[tuple[int, int]]:
@@ -228,8 +262,13 @@ class _FrozenDefault(tuple[Path, ...]):
 # exact object, the live home is used; if a caller replaced it, that caller's
 # value is used verbatim and the live home is never consulted. Immutable, so an
 # in-place mutation raises instead of being silently ignored.
+# With no home directory at import (Consiliency/pmcp#382) it is an EMPTY
+# `_FrozenDefault` -- still its own object, never the shared `()`.
+_IMPORT_HOME = _spelled_home()
 USER_POLICY_PATHS: Sequence[Path] = _FrozenDefault(
-    _spelled_home() / tail for tail in _USER_POLICY_TAILS
+    ()
+    if _IMPORT_HOME is None
+    else tuple(_IMPORT_HOME / tail for tail in _USER_POLICY_TAILS)
 )
 _FROZEN_USER_POLICY_PATHS = USER_POLICY_PATHS
 
@@ -303,6 +342,34 @@ def _effective_redaction_patterns(policy: GatewayPolicy) -> list[str]:
     unioned without the empty list swallowing the defaults.
     """
     return list(policy.redaction.patterns) or list(DEFAULT_REDACTION_PATTERNS)
+
+
+def _output_text(output: Any) -> str:
+    """The payload measured by policy, before gateway framing. A structure
+    nested too deeply to be written keeps its outer levels."""
+    if isinstance(output, str):
+        return output
+    try:
+        return json.dumps(output, indent=2)
+    except RecursionError:
+        return json.dumps(bound_nesting(output), indent=2)
+
+
+def _every_pair(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An `object_pairs_hook` that keeps a repeated key's entries. Which of
+    two equal keys was redacted is not known here, so the first keeps it."""
+    return keep_every_entry([(key, item, False) for key, item in pairs])
+
+
+def _utf8(text: str) -> bytes:
+    """``text`` as UTF-8. A lone surrogate, which has no encoding, counts the
+    three bytes of the U+FFFD that `process_output` returns for it."""
+    return text.encode("utf-8", "surrogatepass")
+
+
+def _truncation_marker(size: int, limit: int) -> str:
+    marker = f"\n\n[... OUTPUT TRUNCATED: {size} bytes -> {limit} bytes ...]"
+    return marker if len(marker.encode("utf-8")) <= limit else ""
 
 
 class PolicyManager:
@@ -826,6 +893,15 @@ class PolicyManager:
         """Get max output tokens (rough estimate)."""
         return self._composed_limit("max_output_tokens")
 
+    def _output_budget(self, max_bytes: int | None) -> int:
+        ceiling = self.get_max_output_bytes()
+        return max(0, ceiling if max_bytes is None else min(ceiling, max_bytes))
+
+    def output_fits(self, output: Any, max_bytes: int | None = None) -> bool:
+        """Check the payload again after edits that can expand it."""
+        budget = self._output_budget(max_bytes)
+        return len(_utf8(_output_text(output))) <= budget
+
     def truncate_output(
         self, output: str, max_bytes: int | None = None
     ) -> tuple[str, bool, int]:
@@ -834,27 +910,27 @@ class PolicyManager:
 
         Returns: (result, truncated, original_size)
         """
-        max_size = max_bytes or self.get_max_output_bytes()
-        original_size = len(output.encode("utf-8"))
+        max_size = self._output_budget(max_bytes)
+        if max_bytes is not None and max_bytes > max_size:
+            logger.debug(
+                "Output policy clamped %d bytes to %d bytes", max_bytes, max_size
+            )
+        encoded = _utf8(output)
+        original_size = len(encoded)
 
         if original_size <= max_size:
             return (output, False, original_size)
 
-        # Truncate to max bytes, being careful with UTF-8
-        encoded = output.encode("utf-8")
-        truncated_bytes = encoded[: max_size - 100]  # Leave room for message
+        marker = _truncation_marker(original_size, max_size)
+        if not marker:
+            return ("", True, original_size)
+        # Keep the historical reserve without letting a negative slice retain
+        # the tail of a large result under a tiny policy.
+        end = max(0, max_size - max(100, len(marker.encode("utf-8"))))
+        prefix = encoded[:end].decode("utf-8", errors="ignore")
+        return (prefix + marker, True, original_size)
 
-        # Decode, ignoring incomplete characters at the end
-        truncated_str = truncated_bytes.decode("utf-8", errors="ignore")
-
-        # Add truncation indicator
-        truncated_str += (
-            f"\n\n[... OUTPUT TRUNCATED: {original_size} bytes -> {max_size} bytes ...]"
-        )
-
-        return (truncated_str, True, original_size)
-
-    def redact_secrets(self, output: str) -> str:
+    def redact_secrets(self, output: str, *, json_text: bool = False) -> str:
         """Redact secrets from output.
 
         The redactor's own rules run first, unchanged: the engine's
@@ -875,9 +951,139 @@ class PolicyManager:
         the base pass's and each pattern's recorded edits to the text the
         additive rules read; when a pattern changed anything, the context
         rules' spans of the base output are carried through its edits too.
+
+        With ``json_text``, ``output`` is one serialized JSON document. Every
+        rule reads and replaces exactly what it does without it. Then what
+        the URL rule only spelled differently after a JSON escape, and no
+        other rule changed, gets its spelling back: `?v=1\\nTitle: x` was
+        returned as `?v=1%5CnTitle%3A x` (Consiliency/pmcp#410; see
+        `pmcp.auth._respelled_url_parts`). So does the backslash before a
+        quote that a pattern took with a value (`_swallowed_quote_escape`).
         """
+        output = encodable(output)
+        with _url_tail_restore(json_text=json_text) as record:
+            redacted = self._redact_secrets_main(output)
+            if record.poisoned or not record.respelled:
+                return _restore_url_tails(redacted, record)
+            # `_restore_url_tails`, under its own condition. No overlap: a URL
+            # with an escape in it has no restorable tail.
+            tails = record.spans if record.snapshot == redacted else []
+            pieces = [s for s in record.respelled if not s.raw.endswith('"')]
+            quotes = [s for s in record.respelled if s.raw.endswith('"')]
+            others = sorted([*quotes, *tails])
+            harmless = self._harmless_respellings(redacted, pieces, others)
+            return _respell(redacted, sorted([*harmless, *others]))[0]
+
+    def _harmless_respellings(
+        self,
+        text: str,
+        pieces: list[_UrlTailSpan],
+        others: list[_UrlTailSpan],
+    ) -> list[_UrlTailSpan]:
+        """Those of ``pieces`` to put back into ``text``.
+
+        First, only a piece that the URL rule's own form spells out completely
+        (`_spelled_out`). So nothing comes back that the rule had not printed,
+        whatever the rest of this method makes of it.
+
+        Second, only a line that no rule would change, line break included. The
+        rules read `ACME%3AQWERTYUI` and may not know it, although they withhold
+        `ACME:QWERTYUI`. So they read the text again with all of ``pieces`` put
+        back: the serialized document, and each string in it decoded to exactly
+        its own depth (`_json_views`). Each rule reads it by itself, and all of
+        them in their order read each line. A line that any of them would
+        change, or of which the URL rule lost a piece, keeps the rule's
+        spelling. So does the whole text if it is not a document even then.
+
+        ``others`` go back in any case: they only add the backslash that keeps
+        a quote escaped (`_swallowed_quote_escape`, `_restore_url_tails`)."""
+        if not any(map(_spelled_out, pieces)):
+            return []
+        spans = sorted([*pieces, *others])
+        whole, places = _respell(text, spans)
+        if not _is_json_document(whole):
+            return []
+        place_of = dict(zip(spans, places, strict=True))
+        views, starts = _json_views(whole, places)
+
+        def lines(start: int, end: int) -> range:
+            """The numbers of the lines that ``whole[start:end]`` is on."""
+            first = bisect.bisect_right(starts, start) - 1
+            return range(first, max(first + 1, bisect.bisect_left(starts, end)))
+
+        kept: set[int] = set()
+        touched: set[int] = set()
+        for piece in pieces:
+            on = lines(place_of[piece], place_of[piece] + len(piece.raw))
+            touched.update(on)
+            if not _spelled_out(piece):
+                kept.update(on)
+        for view in views:
+            probes = []
+            for number in lines(view.at[0], view.at[-1]):
+                start = bisect.bisect_left(view.at, starts[number])
+                following = starts[number + 1 : number + 2] or [len(whole)]
+                end = min(bisect.bisect_left(view.at, following[0]), len(view.text))
+                probes.append(_UrlTailSpan(start, end, "", str(number)))
+            for passes in self._rule_edits(view.text):
+                left = probes
+                for edits in passes:
+                    left = _carry_respelled(left, edits)
+                kept.update({int(p.raw) for p in probes} - {int(p.raw) for p in left})
+            if view.leaf:
+                for probe in probes:
+                    number = int(probe.raw)
+                    if (
+                        number in touched
+                        and number not in kept
+                        and self._withholds(view.text[probe.start : probe.end])
+                    ):
+                        kept.add(number)
+        return [
+            piece
+            for piece in pieces
+            if _spelled_out(piece)
+            and kept.isdisjoint(
+                lines(place_of[piece], place_of[piece] + len(piece.raw))
+            )
+        ]
+
+    def _withholds(self, text: str) -> bool:
+        """Do the rules, in their order, withhold anything of ``text``? The
+        later ones know some values only as the URL rule prints them."""
+        with _url_tail_restore():
+            out = self._redact_secrets_main(text)
+        # The URL rule prints a marker that was there before as `%5BREDACTED%5D`.
+        before, after = (
+            each.count(REDACTED) + each.count("%5BREDACTED%5D") for each in (text, out)
+        )
+        return after > before
+
+    def _rule_edits(self, text: str) -> Iterator[list[list[Edit]]]:
+        """What each rule would change in ``text``, read on its own: for each
+        rule, the edits of its passes in order. A pattern's edit is its whole
+        match, the key included.
+
+        Not the URL rule: it reads a line break in serialized text as a part of
+        the URL, which is what is being undone. The query values and userinfo
+        it withholds are known to the additive rules too."""
+        for regex in self._redaction_regexes:
+            work(len(text))
+            yield [
+                [
+                    Edit(*match.span(), 0, 0, 0, 0)
+                    for match in regex.finditer(text)
+                    if _pattern_replacement(match.group()) != match.group()
+                ]
+            ]
+        spans = collect_redaction_spans(text, covers=self._pattern_matches)
+        spans += self._additive_spans(text)
+        merged = merge_redaction_spans(text, _clip_to_json_strings(text, spans))
+        yield [[Edit(a, b, len(new), 0, 0, 0) for a, b, new in merged]]
+        # The base rules, without the URLs that the first of them respells.
         with _url_tail_restore() as record:
-            return _restore_url_tails(self._redact_secrets_main(output), record)
+            _sanitize_base(text.replace("://", ":\0\0"))
+            yield (_usable_edits(record) or [])[1:]
 
     def redact_configured_patterns(self, output: str) -> str:
         """Redact what the policy's own `redaction.patterns` match, and
@@ -906,20 +1112,37 @@ class PolicyManager:
         record = _URL_TAIL_RECORD.get()
         base = result = _sanitize_base(output)
         pattern_edits: list[list[Edit]] = []
+        for base_edits in (_usable_edits(record) or [])[1:]:
+            assert record is not None
+            record.respelled = _carry_respelled(record.respelled, base_edits)
 
         for regex in self._redaction_regexes:
             edits: list[Edit] = []
+            quotes: list[_UrlTailSpan] = []
 
-            def replace_match(match: re.Match[str], edits: list[Edit] = edits) -> str:
+            def replace_match(
+                match: re.Match[str],
+                edits: list[Edit] = edits,
+                quotes: list[_UrlTailSpan] = quotes,
+            ) -> str:
                 full_match = match.group(0)
                 out = _pattern_replacement(full_match)
                 # Recorded for Consiliency/pmcp#478; the bytes are unchanged.
                 if out != full_match:
                     edits.append(make_edit(match.start(), match.end(), full_match, out))
+                if record is not None and record.json_text:
+                    escape = _swallowed_quote_escape(match)
+                    if escape:
+                        # in the input's offsets; `_carry_respelled` shifts them
+                        at = match.end()
+                        quotes.append(_UrlTailSpan(at, at + 1, '"', escape + '"'))
                 return out
 
             result = regex.sub(replace_match, result)
             pattern_edits.append(edits)
+            if record is not None:
+                respelled = sorted([*record.respelled, *quotes])
+                record.respelled = _carry_respelled(respelled, edits)
 
         edited = any(pattern_edits)
         # Nested spans are dropped only in the text the additive rules read
@@ -938,6 +1161,15 @@ class PolicyManager:
             # edits instead (review A-S5), with the escape views'.
             carried = carried + _context_spans(base, self._pattern_matches)
             carried = transport_spans(carried, pattern_edits, result)
+        if record is not None and record.respelled:
+            # `redact_additive`, one step at a time: the spans it applies are
+            # needed to carry the respelled parts through it.
+            spans = collect_redaction_spans(result, covers=self._pattern_matches)
+            spans += self._additive_spans(result) + carried
+            merged = merge_redaction_spans(result, _clip_to_json_strings(result, spans))
+            replaced = [Edit(a, b, len(new), 0, 0, 0) for a, b, new in merged]
+            record.respelled = _carry_respelled(record.respelled, replaced)
+            return apply_redaction_spans(result, merged)
         return self._redact_additive(result, carried)
 
     def _redact_additive(self, text: str, carried: list[Span] | None = None) -> str:
@@ -1013,48 +1245,69 @@ class PolicyManager:
 
         Returns dict with: result, truncated, raw_size, summary
         """
-        # Convert to string
-        if isinstance(output, str):
-            output_str = output
-        else:
-            output_str = json.dumps(output, indent=2)
-
         # Exact-value redaction of every resolved secret and the service-account
         # token: UNCONDITIONAL (independent of ``redact``) and BEFORE the
         # truncation and the summary, so a value cut by the size cap is never
         # half-shown (Consiliency/pmcp#487 plan 3.7). Raw and JSON-escaped
         # forms are matched.
-        output_str = redact_registered(output_str)
-
-        raw_size = len(output_str.encode("utf-8"))
-
-        # Truncate first
-        truncated_str, truncated, _ = self.truncate_output(output_str, max_bytes)
+        # Text that has no UTF-8 encoding is given one here, so that neither
+        # the size check, a redaction rule nor the caller's reply raises on it.
+        output_text = _output_text(output)
+        output_str = _registered_then_encodable(output_text)
+        truncated_str, truncated, raw_size = self.truncate_output(output_str, max_bytes)
 
         # Redact if requested
-        if not redact:
+        if not redact or (truncated and not truncated_str):
             final_str = truncated_str
         elif configured_patterns_only:
             final_str = self.redact_configured_patterns(truncated_str)
         else:
-            final_str = self.redact_secrets(truncated_str)
+            final_str = self.redact_secrets(
+                truncated_str, json_text=not isinstance(output, str)
+            )
 
-        # Generate summary if truncated
+        # Withhold overflow rather than slicing through a replacement. A cut
+        # preview is always text, even if it happens to parse.
+        result: Any = final_str
+        if final_str is not truncated_str:
+            edited_size = len(final_str.encode("utf-8"))
+            limit = self._output_budget(max_bytes)
+            if edited_size > limit:
+                # Resource text has no separate truncated flag. Keep a visible
+                # marker without retaining any part of a replacement.
+                # Keep the original size if the input was already cut. Only
+                # an intact edit measures the entire post-redaction value.
+                result = _truncation_marker(
+                    raw_size if truncated else edited_size, limit
+                )
+                truncated = True
+        if not truncated and not isinstance(output, str):
+            try:
+                # Two keys that were redacted to the same text stay two
+                # entries. In text no redaction changed, keys are the source's.
+                result = load_json(
+                    final_str,
+                    source="redacted output",
+                    object_pairs_hook=(
+                        None if final_str == output_text else _every_pair
+                    ),
+                )
+            except json.JSONDecodeError:
+                # Keep as text if redaction broke JSON.
+                pass
+            else:
+                # Remeasure in the policy's indented JSON representation.
+                if not self.output_fits(result, max_bytes):
+                    result = ""
+                    truncated = True
+
         summary: str | None = None
         if truncated:
             lines = output_str.count("\n") + 1
-            summary_source = final_str if redact else output_str
-            first_line = summary_source.split("\n")[0][:100] if summary_source else ""
-            summary = f'Output was {raw_size} bytes ({lines} lines). First line: "{first_line}..."'
-
-        # Try to parse back to object if original was not string
-        result: Any = final_str
-        if not isinstance(output, str):
-            try:
-                result = load_json(final_str, source="redacted output")
-            except json.JSONDecodeError:
-                # Keep as string if truncation broke JSON
-                pass
+            summary = f"Output was {raw_size} bytes ({lines} lines)."
+            first_line = result[:100].partition("\n")[0]
+            if first_line:
+                summary += f' First line: "{first_line}..."'
 
         return {
             "result": result,

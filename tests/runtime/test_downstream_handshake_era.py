@@ -81,12 +81,12 @@ def legacy_1x_downstream(
     work = tmp_path_factory.mktemp("pmcp-rt-mcp1x")
     venv_dir = work / "venv"
 
-    # The RUNNING interpreter's own version, not a hardcoded one: CI's
-    # matrix covers 3.10/3.11/3.12 (`.github/workflows/test.yml`), and
-    # pinning "3.11" here would force `uv` to fetch a managed CPython
-    # mid-test on the 3.10/3.12 legs -- a network/toolchain dependency this
-    # fixture doesn't need. mcp==1.25.0 supports all three (Requires-Python
-    # >=3.10).
+    # The RUNNING interpreter's own version, not a hardcoded one: a pin would
+    # force `uv` to fetch a managed CPython mid-test wherever the suite runs on
+    # another version -- a network/toolchain dependency this fixture doesn't
+    # need. CI runs this suite on Python 3.12 only (the `test` job's matrix in
+    # `.github/workflows/test.yml`), but the package supports 3.10 and later,
+    # and so does mcp==1.25.0 (Requires-Python >=3.10).
     python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     venv_result = subprocess.run(
         [uv, "venv", str(venv_dir), "--python", python_version],

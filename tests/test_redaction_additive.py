@@ -13,6 +13,8 @@ redactor's own rules unchanged, then the additive rules
    one too, and a structured result that came back a dict still does.
 3. **Linear time and memory** of the additive pass on every entry point, on a
    deterministic work count and tracemalloc peaks -- never on the clock.
+   The work count cannot see a regex's own backtracking, so that alone is
+   judged on CPU time (never wall time, which a busy machine inflates).
 4. **Markers** are never split, doubled into one another, or re-spelled.
 
 Plus what the additive rules are for: credentials the base pass keeps are
@@ -26,6 +28,7 @@ import multiprocessing
 import random
 import re
 import string
+import time
 import tracemalloc
 import uuid
 from collections.abc import Callable, Iterator
@@ -37,6 +40,7 @@ from pmcp.auth import AUTH_SECRET_QUERY_KEYS, _sanitize_base, sanitize_auth_diag
 from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS, PolicyManager
 from tests import _main_redactor as M
 from tests import _redaction_grammar as G
+from tests._matcher_growth_probe import grew_nonlinearly
 
 MAIN_PATTERNS = M.compiled_default_patterns()
 
@@ -60,6 +64,8 @@ def _policy() -> PolicyManager:
     global _POLICY
     if _POLICY is None:
         _POLICY = PolicyManager()
+        # The input sizes measure the redactor, including the last character.
+        _POLICY._policy.limits.max_output_bytes = G.BIG
     return _POLICY
 
 
@@ -893,13 +899,22 @@ def test_operator_pattern_padding_is_kept_whole() -> None:
 
 
 def _entry_points() -> dict[str, Callable[[str], object]]:
-    policy = PolicyManager()
+    policy = _policy()
     return {
         "E": lambda t: sanitize_auth_diagnostic(t, max_length=None),
         "P": policy.redact_secrets,
         "POs": lambda t: policy.process_output(t, redact=True, max_bytes=G.BIG),
         "POd": lambda t: policy.process_output({"t": t}, redact=True, max_bytes=G.BIG),
     }
+
+
+def test_linearity_inputs_reach_both_process_output_paths() -> None:
+    text = "x" * 262_144
+    surfaces = _entry_points()
+    for label, expected in (("POs", text), ("POd", {"t": text})):
+        out = surfaces[label](text)
+        assert isinstance(out, dict) and not out["truncated"]
+        assert out["result"] == expected
 
 
 def _work(run: Callable[[str], object], text: str) -> int:
@@ -967,6 +982,40 @@ LINEAR_SHAPES: dict[str, Callable[[int], str]] = {
     "space-joined names without a value": lambda n: 'Authorization: X response="a"' + " nonce" * (n // 6),
     "a known param, then a long space run": lambda n: "Authorization: X response=ab1" + " " * n + "x",
     "space-joined runs before an unterminated quote": lambda n: "authorization=none username=bob x=\"" + "authorization: s username=bob y=\"" * (n // 33),
+    # Consiliency/pmcp#494: single-quoted auth-params
+    "single-quoted params that do not count": lambda n: "authorization=none a='1'" + ",a='1'" * (n // 6),
+    "single-quoted runs, many anchors": lambda n: "authorization=none user='bob', retry='2' " * (n // 41),
+    "anchors at alternating quote parity": lambda n: "authorization=s a='" + ",n=',authorization=s a='" * (n // 23),
+    "unterminated single-quoted params, one per line": lambda n: "Authorization: Digest response='ab12cd34\n" * (n // 41),
+    # Consiliency/pmcp#411, #422: query names
+    "signed query pairs": lambda n: "https://h/?" + "sig=x&" * (n // 6),
+    "joined query names": lambda n: "https://h/?" + "token.x=abc12345&" * (n // 17),
+    "one long joined query name": lambda n: "https://h/?token" + ".x" * (n // 2) + "=abc12345",
+    "one long run of name joiners": lambda n: "https://h/?token" + "[" * n + "=abc12345",
+    "signed pairs in a relative URL": lambda n: "/a?" + "sig=x&" * (n // 6),
+    "relative URLs, one per word": lambda n: "/a?sig=x " * (n // 9),
+    "question marks in one relative run": lambda n: "/a" + "?" * n + "sig=x",
+    "slashes before no query": lambda n: "/" * n + " ?sig=x",
+    "schemes in a relative query": lambda n: "/a?u=" + "http://" * (n // 7),
+    "one relative URL nested in itself": lambda n: "/a?u=" * (n // 5) + "&sig=x",
+    "encoded relative URLs in values": lambda n: "https://h/?" + "u=%2Fa%3Fsig%3Dx&" * (n // 17),
+    "relative URLs before escapes": lambda n: json.dumps({"t": "/a?sig=x\n" * (n // 10)}),
+    "a name of encoded percent signs": lambda n: "https://h/?token" + "%25" * (n // 3) + "2Ex=abc12345",
+    "names encoded three times": lambda n: "https://h/?" + "token%25252Ex=abc12345&" * (n // 23),
+    "one long run of mixed name joiners": lambda n: "https://h/?token" + "_.~:" * (n // 4) + "=abc12345",
+    "a repeated key family in one name": lambda n: "https://h/?" + "access_key_" * (n // 11) + "=abc12345",
+    "a long near-digest": lambda n: "https://h/?hmac=" + ("a" * 31 + "g") * (n // 32),
+    # Consiliency/pmcp#421: `+` values carried through the re-quoted query
+    "plus-joined secrets as names": lambda n: "https://h/?" + "BNVOQ9Al+x7Kp2QzR=&" * (n // 19),
+    "one plus-joined name": lambda n: "https://h/?" + "x7Kp2QzR+" * (n // 9),
+    "values the URL pass splits": lambda n: "https://h/?" + "s=tI+OIyy9DwcB&" * (n // 15),
+    "plus-joined secrets in one URL": lambda n: "https://h/?" + "s=BNVOQ9Al+x7Kp2QzR=&" * (n // 21),
+    "named values before escapes": lambda n: json.dumps({"t": "https://h/?sig=x\n" * (n // 17)}),
+    "named values in nested URLs": lambda n: "https://h/?" + "u=https://b/?sig=x&" * (n // 19),
+    "one URL nested in itself": lambda n: "https://h/?u=" * (n // 13) + "&sig=x",
+    "one plus-joined value": lambda n: "https://h/?s=" + "x7Kp2QzR+" * (n // 9),
+    "plus-joined secrets, one URL each": lambda n: "https://h/?s=BNVOQ9Al+x7Kp2QzR= " * (n // 32),
+    "plus-joined secrets behind escaped ampersands": lambda n: "https://h/?a=1" + "\\u0026s=BNVOQ9Al+x7Kp2QzR=" * (n // 26),
     # Consiliency/pmcp#478: escape views over the raw input, carried spans
     "escaped quotes before a key": lambda n: '\\"' * (n // 2) + '\\"token\\": \\"abc123\\"',
     "backslash run before an escaped key": lambda n: "\\\\" * (n // 2) + '\\"password\\": \\"x\\"',
@@ -1223,12 +1272,12 @@ def _quantifier_shapes() -> dict[str, Callable[[int], str]]:
     return S.quantifier_shapes(S.redactor_patterns())
 
 
+#: CPU seconds of the calling thread, not wall time: a worker waiting for a
+#: core on a busy machine is not backtracking.
 _CAPS = {4_096: 1.0, 16_384: 2.0, 65_536: 5.0}
 
 
 def _over_cap(name: str, sizes: tuple[int, ...], leaf: bool = True) -> list[str]:
-    import time
-
     shape = _QSHAPES[name] if _QSHAPES else _quantifier_shapes()[name]
     over = []
     surfaces = dict(_entry_points())
@@ -1239,11 +1288,11 @@ def _over_cap(name: str, sizes: tuple[int, ...], leaf: bool = True) -> list[str]
     for size in sizes:
         text = shape(size)
         for label, run in surfaces.items():
-            started = time.perf_counter()
+            started = time.thread_time()
             run(text)
-            elapsed = time.perf_counter() - started
-            if elapsed > _CAPS[size]:
-                over.append(f"{name} {label} {size}: {elapsed:.2f}s")
+            cpu = time.thread_time() - started
+            if cpu > _CAPS[size]:
+                over.append(f"{name} {label} {size}: {cpu:.2f}s")
     return over
 
 
@@ -1259,7 +1308,7 @@ def _screen_quantifier(name: str) -> list[str]:
 def test_no_regex_backtracks_on_its_own_quantifier_structure() -> None:
     """Every quantifier of every redactor regex, reached by the shortest text
     that leads to it, one unit repeated to 4 KB, and each of six failing
-    tails: on the engine, in worker processes, under a 1 s cap (rev 15's
+    tails: on the engine, in worker processes, under a 1 s CPU cap (rev 15's
     list body took 30 s here; now every shape takes milliseconds). The work
     counter cannot see a regex's own backtracking; this can."""
     names = sorted(_quantifier_shapes())
@@ -1278,7 +1327,7 @@ def test_no_regex_backtracks_on_its_own_quantifier_structure() -> None:
 @pytest.mark.parametrize("chunk", range(4))
 def test_no_regex_backtracks_at_64_kb_on_any_surface(chunk: int) -> None:
     """The same shapes at 4, 16 and 64 KB on every entry point and inside a
-    JSON string leaf, under generous caps (1, 2 and 5 s)."""
+    JSON string leaf, under generous CPU caps (1, 2 and 5 s)."""
     names = sorted(_quantifier_shapes())[chunk::4]
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(min(20, multiprocessing.cpu_count())) as pool:
@@ -1296,22 +1345,51 @@ def _full_quantifier(name: str) -> list[str]:
     return _over_cap(name, (4_096, 16_384, 65_536))
 
 
+def _engine_cpu(text: str, samples: int = 3) -> list[float]:
+    """CPU seconds the engine spends on `text`, once per sample."""
+    costs = []
+    for _ in range(samples):
+        started = time.thread_time()
+        sanitize_auth_diagnostic(text, max_length=None)
+        costs.append(time.thread_time() - started)
+    return costs
+
+
+def _assert_only_the_mutant_backtracks(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    mutant: re.Pattern[str],
+    small: str,
+    large: str,
+) -> None:
+    """`large` is four times `small`. The engine's CPU cost grows linearly
+    between them, and stops doing so with the regex `name` replaced by
+    `mutant`: growth on one machine, so neither its speed nor its load
+    decides (Consiliency/pmcp#311, Consiliency/pmcp#400). Contention only
+    adds CPU time, so the mutant's slow `large` run is needed only once."""
+    real = _engine_cpu(small), _engine_cpu(large)
+    assert not grew_nonlinearly(*real), real
+    monkeypatch.setattr(A, name, mutant)
+    slow = _engine_cpu(small), _engine_cpu(large, samples=1)
+    assert grew_nonlinearly(*slow), slow
+
+
 def test_list_backtracking_mutant(monkeypatch: pytest.MonkeyPatch) -> None:
     """Rev 15's list body (three `\\s*` that could split one run) restored:
-    `tokens: [` + 2 KB of spaces and no `]` is over the cap again."""
+    `tokens: [` + spaces and no `]` is superlinear again by 2 KB (cubic: 64x
+    the cost for 4x the spaces). The current body is linear there."""
     old_body = (
         r"(?P<list>\[\s*(?:(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|-?[0-9][0-9.eE+-]*"
         r"|null|true|false)\s*,\s*)*(?:(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'"
         r"|-?[0-9][0-9.eE+-]*|null|true|false))?\s*,?\s*\])"
     )
-    monkeypatch.setattr(
-        A, "_KEYWORD_LIST_RE", re.compile(A._KEYWORD_KEY_SEP + old_body, re.IGNORECASE)
+    _assert_only_the_mutant_backtracks(
+        monkeypatch,
+        "_KEYWORD_LIST_RE",
+        re.compile(A._KEYWORD_KEY_SEP + old_body, re.IGNORECASE),
+        small="tokens: [" + " " * 512 + "x",
+        large="tokens: [" + " " * 2048 + "x",
     )
-    import time
-
-    started = time.perf_counter()
-    sanitize_auth_diagnostic("tokens: [" + " " * 2048 + "x", max_length=None)
-    assert time.perf_counter() - started > 1.0
 
 
 # ======================================= values the redactor partly marked ==== #
@@ -1457,7 +1535,7 @@ def _tail_surfaces(text: str) -> dict[str, str]:
     """The four entry points. A JSON form goes to the structured path as the
     object it spells (a JSON document inside a JSON string is a class of its
     own, disclosed in the plan)."""
-    policy = PolicyManager()
+    policy = _policy()
     obj = json.loads(text) if text.startswith("{") else {"t": text}
     return {
         "E": _ours_e(text),
@@ -1842,17 +1920,11 @@ def test_a_pem_block_with_a_marker_inside_is_redacted_whole() -> None:
         assert "eXno5n8I" not in out, out
 
 
-def test_bearer_value_lookahead_mutant() -> None:
+def test_bearer_value_lookahead_mutant(monkeypatch: pytest.MonkeyPatch) -> None:
     """A lookahead that asks whether a run of whitespace escapes is followed
     by a value rescans the run at every split of the separator: quadratic on
     `bearer` + many `\\n` escapes in a JSON string (the slow-tier sweep found
     it during rev 17). The one-character form is linear."""
-    import time
-
-    text = json.dumps({"t": "bearer" + "\n" * 16_384})
-    started = time.perf_counter()
-    sanitize_auth_diagnostic(text, max_length=None)
-    assert time.perf_counter() - started < 1.0
     one_char = "(?!" + A._JSON_SPACE_ESCAPE + ")"
     assert one_char in A._BEARER_RE.pattern
     slow = re.compile(
@@ -1862,6 +1934,10 @@ def test_bearer_value_lookahead_mutant() -> None:
         ),
         A._BEARER_RE.flags,
     )
-    started = time.perf_counter()
-    list(slow.finditer(json.dumps({"t": "bearer" + "\n" * 16_384})))
-    assert time.perf_counter() - started > 0.3
+    _assert_only_the_mutant_backtracks(
+        monkeypatch,
+        "_BEARER_RE",
+        slow,
+        small=json.dumps({"t": "bearer" + "\n" * 4_096}),
+        large=json.dumps({"t": "bearer" + "\n" * 16_384}),
+    )

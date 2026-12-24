@@ -1143,7 +1143,7 @@ class TestTargetServerLifecycle:
         events: list[str] = []
 
         async def disconnect(
-            name: str, force: bool = False
+            name: str, force: bool = False, *, task_counts: Any = None
         ) -> tuple[bool, int, str | None]:
             events.append(f"disconnect:{name}:{force}")
             return (True, 0, None)

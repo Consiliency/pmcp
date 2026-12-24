@@ -1,8 +1,17 @@
-"""MIGRATING.md stays true to the CHANGELOG and to the code (see Consiliency/pmcp#351).
+"""The upgrade guides stay true to the CHANGELOG and to the code (see Consiliency/pmcp#351).
+
+There are two guides. ``MIGRATING.md`` is the current one ("Upgrading from 3.x
+to 4.0"); ``docs/migrating-2.x-to-3.0.md`` is the archived 2.x -> 3.0 guide.
+Each guide's title names the major it upgrades to (M) and so the CHANGELOG
+block it follows (the ``### Upgrade notes`` of ``[M.0.0]``) and the release it
+rolls back to (the newest dated release below M). The checks that hold for any
+guide -- sections, commands, quoted output, versions, rollback rows, snippets
+-- run on both. The 2.7.3-specific ones (pinned facts, the gate table, the log
+grep, the approval and backup runs, the task-unit rollback) run on the archive.
 
 What a wrong guide fails on:
 
-* **Sections.** Every bolded title in the CHANGELOG's first ``### Upgrade notes``
+* **Sections.** Every bolded title in the guide's ``### Upgrade notes``
   block has a ``###`` section of the same name; every breaking-change section
   answers the four questions, and its *What to do* shows something to run or
   write (code), not prose alone.
@@ -75,6 +84,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATING = ROOT / "MIGRATING.md"
+#: The 2.x -> 3.0 guide, moved out of MIGRATING.md when 4.0.0 replaced it.
+ARCHIVE = ROOT / "docs" / "migrating-2.x-to-3.0.md"
 CHANGELOG = ROOT / "CHANGELOG.md"
 SRC = ROOT / "src" / "pmcp"
 
@@ -119,11 +130,29 @@ _FACTS_273: tuple[tuple[str, str], ...] = (
 
 
 def _guide() -> str:
+    """The archived 2.x -> 3.0 guide, which the 2.7.3-specific checks pin."""
+    return ARCHIVE.read_text(encoding="utf-8")
+
+
+def _current_guide() -> str:
+    """MIGRATING.md: the guide for upgrading to the current major."""
     return MIGRATING.read_text(encoding="utf-8")
 
 
-def _upgrade_note_titles() -> list[str]:
+def _upgrade_note_titles(version: str = "3.0.0") -> list[str]:
+    """The bolded titles of the ``### Upgrade notes`` block of ``[version]``."""
     text = CHANGELOG.read_text(encoding="utf-8")
+    heading = re.search(
+        rf"^## \[{re.escape(version)}\] - \d{{4}}-\d\d-\d\d$", text, re.MULTILINE
+    )
+    assert heading, f"no ## [{version}] heading in CHANGELOG.md"
+    following = re.search(r"^## ", text[heading.end() :], flags=re.MULTILINE)
+    release = (
+        text[heading.end() : heading.end() + following.start()]
+        if following
+        else text[heading.end() :]
+    )
+    text = "\n" + release
     start = text.index("\n### Upgrade notes\n")
     body = text[start + len("\n### Upgrade notes\n") :]
     end = re.search(r"^#{2,3} ", body, flags=re.MULTILINE)
@@ -194,7 +223,8 @@ def _norm(text: str) -> str:
 def _check_sections(text: str) -> list[str]:
     problems = []
     headings = _headings(text)
-    for title in _upgrade_note_titles():
+    previous, target = _versions(text)
+    for title in _upgrade_note_titles(f"{target}.0.0"):
         if title not in headings:
             problems.append(f"no section for Upgrade-notes item {title!r}")
             continue
@@ -209,7 +239,7 @@ def _check_sections(text: str) -> list[str]:
         )
         if todo and not re.search(r"`[^`]+`|```", todo.group(1)):
             problems.append(f"{title!r}: 'What to do' shows nothing to run or write")
-    for name in ("Upgrade checklist", "Rolling back to 2.7.3"):
+    for name in ("Upgrade checklist", f"Rolling back to {previous}"):
         if name not in _headings(text, "##"):
             problems.append(f"no '## {name}' section")
     return problems
@@ -516,7 +546,9 @@ def _is_message(quote: str) -> bool:
 
 
 def _table_cells_273(text: str) -> set[str]:
-    """Spans in a table column whose header names 2.7.3 (text quoted from 2.7.3)."""
+    """Spans in a table column whose header names the release the guide rolls
+    back to (text quoted from it: 2.7.3 for the archive)."""
+    previous = _versions(text)[0]
     exempt: set[str] = set()
     header: list[str] | None = None
     for line in text.splitlines():
@@ -528,7 +560,7 @@ def _table_cells_273(text: str) -> set[str]:
             header = cells
             continue
         for name, cell in zip(header, cells):
-            if "2.7.3" in name:
+            if previous in name:
                 exempt.update(re.findall(r"`([^`]+)`", cell))
     return exempt
 
@@ -536,9 +568,10 @@ def _table_cells_273(text: str) -> set[str]:
 def _quotes(text: str) -> list[str]:
     """Message-like and code-like quotes the guide makes about 3.0."""
     exempt = _table_cells_273(text)
+    quote_tag = f"quote: {_versions(text)[0]}"
     quotes = [s for s in _spans(text) if s not in exempt]
     for tag, lang, body in _fences(text):
-        if lang == "text" and "quote: 2.7.3" not in tag:
+        if lang == "text" and quote_tag not in tag:
             quotes.extend(line for line in body.splitlines() if line.strip())
     return quotes
 
@@ -650,28 +683,39 @@ def _check_gate(text: str) -> list[str]:
 # -- versions ----------------------------------------------------------------
 
 
-def _previous_release() -> str:
+def _previous_release(target: str | None = None) -> str:
+    """The newest dated release below major ``target`` (the archive's: 3)."""
+    target = target or _target_major()
     for version in re.findall(
         r"^## \[(\d+\.\d+\.\d+)\] - \d{4}-\d\d-\d\d",
         CHANGELOG.read_text(encoding="utf-8"),
         flags=re.MULTILINE,
     ):
-        if not version.startswith(_target_major() + "."):
+        if int(version.split(".")[0]) < int(target):
             return version
     raise AssertionError("no previous release heading in CHANGELOG.md")
 
 
-def _target_major() -> str:
-    match = re.match(r"# Upgrading from (\d+)\.x to (\d+)\.0", _guide())
-    assert match, "MIGRATING.md title must read 'Upgrading from N.x to M.0'"
+def _target_major(text: str | None = None) -> str:
+    match = re.match(
+        r"# Upgrading from (\d+)\.x to (\d+)\.0", _guide() if text is None else text
+    )
+    assert match, "a guide's title must read 'Upgrading from N.x to M.0'"
     return match.group(2)
+
+
+def _versions(text: str) -> tuple[str, str]:
+    """(release the guide rolls back to, major it upgrades to)."""
+    target = _target_major(text)
+    return _previous_release(target), target
 
 
 def _check_versions(text: str) -> list[str]:
     import pmcp
 
     problems = []
-    previous, target = _previous_release(), _target_major()
+    previous, target = _versions(text)
+    current = int(pmcp.__version__.split(".")[0]) <= int(target)
     for pinned in re.findall(r"pmcp==([0-9][0-9.]*)", text):
         if pinned != previous:
             problems.append(
@@ -682,7 +726,11 @@ def _check_versions(text: str) -> list[str]:
             problems.append(
                 f"bound pmcp<{bound} is not the major being upgraded to ({target})"
             )
-    if not (pmcp.__version__ == previous or pmcp.__version__.split(".")[0] == target):
+    # Only the guide for the installed major pins __version__: the archive
+    # describes an older major by design.
+    if current and not (
+        pmcp.__version__ == previous or pmcp.__version__.split(".")[0] == target
+    ):
         problems.append(
             f"__version__ {pmcp.__version__} is neither {previous} nor {target}.x"
         )
@@ -917,11 +965,11 @@ def _load_overlay(body: str) -> None:
         loader.clear_manifest_cache()
 
 
-def _check_snippets(text: str, tmp: Path) -> list[str]:
+def _check_snippets(text: str, tmp: Path, minimum: int = 8) -> list[str]:
     problems = []
     snippets = _snippets(text)
-    if len(snippets) < 8:
-        problems.append("expected at least eight tagged YAML/JSON snippets")
+    if len(snippets) < minimum:
+        problems.append(f"expected at least {minimum} tagged YAML/JSON snippets")
     for index, (kind, attrs, body) in enumerate(snippets):
         work = tmp / f"snippet-{index}"
         work.mkdir()
@@ -1116,6 +1164,33 @@ _REVERSE_STEPS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+#: The same, for MIGRATING.md's rollback to 3.1.0: each "Reverse:" step was
+#: checked against v3.1.0's own source (its argument parser exits 2 on the
+#: new flags, its `create_http_app` takes no new keyword and its
+#: `read_resource` answers `Unknown resource` for a URI no server lists).
+_REVERSE_STEPS_4: dict[str, tuple[str, ...]] = {
+    "Resource-server mode publishes authorization metadata and checks it at startup": (
+        "3.1.0 exits 2 on `--protected-resource-metadata-url` and "
+        "`--authorization-server-issuer`, so remove both flags",
+        "go back to `authorization_server_metadata_url`",
+    ),
+    "Resource-server tokens must carry the principal claim": (
+        "3.1.0 exits 2 on `--principal-claim`, so remove the flag",
+        "must read `subject` again and treat `audience` as a list",
+    ),
+    "Resource reads are routed by origin and bounded": (
+        "3.1.0 has no qualified form, so a read of a `pmcp://resource/` URI "
+        "answers `Unknown resource: <uri>` there",
+        "Read the bare URI again",
+    ),
+}
+
+#: Pinned rollback steps by the major a guide upgrades to.
+_REVERSE_STEPS_BY_TARGET: dict[str, dict[str, tuple[str, ...]]] = {
+    "3": _REVERSE_STEPS,
+    "4": _REVERSE_STEPS_4,
+}
+
 
 def _breaking_sections(text: str) -> list[str]:
     start = text.index("\n## Breaking changes\n")
@@ -1148,9 +1223,12 @@ def _anchor(title: str) -> str:
 
 
 def _check_rollback(text: str) -> list[str]:
-    """Every breaking change says what rolling back to 2.7.3 does to the
-    migrated form: either it is safe there, or how to reverse it."""
+    """Every breaking change says what rolling back to the previous release
+    (2.7.3 for the archive) does to the migrated form: either it is safe
+    there, or how to reverse it."""
     problems = []
+    previous, target = _versions(text)
+    pinned = _REVERSE_STEPS_BY_TARGET.get(target, {})
     rows = _rollback_rows(text)
     if not rows:
         return ["no '<!-- rollback-table -->' table in the rollback section"]
@@ -1165,11 +1243,11 @@ def _check_rollback(text: str) -> list[str]:
             problems.append(
                 f"rollback row {title!r} links #{anchor}, not #{_anchor(title)}"
             )
-        if not status.startswith(("Safe on 2.7.3", "Reverse:")):
+        if not status.startswith((f"Safe on {previous}", "Reverse:")):
             problems.append(
-                f"rollback row {title!r} must start 'Safe on 2.7.3' or 'Reverse:'"
+                f"rollback row {title!r} must start 'Safe on {previous}' or 'Reverse:'"
             )
-        steps = _REVERSE_STEPS.get(title)
+        steps = pinned.get(title)
         if status.startswith("Reverse:") and steps is None:
             problems.append(
                 f"rollback row {title!r} reverses with no pinned step in _REVERSE_STEPS"
@@ -1178,7 +1256,7 @@ def _check_rollback(text: str) -> list[str]:
             continue
         if not status.startswith("Reverse:"):
             problems.append(
-                f"rollback row {title!r} must say how to reverse it on 2.7.3"
+                f"rollback row {title!r} must say how to reverse it on {previous}"
             )
         cell = _norm(status)
         for phrase in steps:
@@ -1266,18 +1344,124 @@ def test_the_guide_shows_commands_anywhere() -> None:
     assert 'pmcp trust approve "$PWD/$f"' in bash
 
 
-def test_the_previous_release_is_tagged_when_tags_exist() -> None:
+@pytest.mark.parametrize("guide", [_guide, _current_guide], ids=["archive", "current"])
+def test_the_previous_release_is_tagged_when_tags_exist(
+    guide: Callable[[], str],
+) -> None:
     tags = subprocess.run(
         ["git", "tag", "-l", "v*"], cwd=ROOT, capture_output=True, text=True
     ).stdout.split()
     if not tags:
         pytest.skip("no git tags in this checkout")
-    assert f"v{_previous_release()}" in tags
+    assert f"v{_versions(guide())[0]}" in tags
 
 
 def test_the_guide_links_from_changelog_readme_and_security() -> None:
     for doc in ("CHANGELOG.md", "README.md", "SECURITY.md"):
         assert "(MIGRATING.md)" in (ROOT / doc).read_text(encoding="utf-8"), doc
+
+
+def test_the_archived_guide_stays_reachable() -> None:
+    """The 2.x -> 3.0 guide moved to docs/ when 4.0.0 took MIGRATING.md: the
+    new guide, the 3.0.0 Upgrade notes and the README still lead to it, and it
+    leads back."""
+    link = "(docs/migrating-2.x-to-3.0.md"
+    for doc in ("MIGRATING.md", "CHANGELOG.md", "README.md"):
+        assert link in (ROOT / doc).read_text(encoding="utf-8"), doc
+    assert "(../MIGRATING.md)" in _guide()
+    assert "(../SECURITY.md)" in _guide()
+    assert not re.search(r"\]\((?!https?:|#|\.\./)[^)]+\)", _guide()), (
+        "the archived guide has a relative link that its move to docs/ broke"
+    )
+
+
+# -- the current guide (MIGRATING.md) -------------------------------------------
+
+
+def test_the_current_guide_targets_the_installed_major() -> None:
+    import pmcp
+
+    previous, target = _versions(_current_guide())
+    assert pmcp.__version__ == previous or pmcp.__version__.split(".")[0] == target
+    assert target != _target_major(_guide())
+
+
+def test_the_changelog_has_current_upgrade_notes_to_cover() -> None:
+    titles = _upgrade_note_titles(f"{_target_major(_current_guide())}.0.0")
+    assert len(titles) >= 8, titles
+
+
+@pytest.mark.parametrize(
+    "check",
+    [_check_sections, _check_commands, _check_quotes, _check_versions, _check_rollback],
+    ids=lambda f: f.__name__.removeprefix("_check_"),
+)
+def test_the_current_guide_passes(check: Callable[[str], list[str]]) -> None:
+    assert check(_current_guide()) == []
+
+
+def test_the_current_guide_snippets_load(work: Path) -> None:
+    assert _check_snippets(_current_guide(), work / "snippets", minimum=2) == []
+
+
+def test_the_current_guide_shows_commands() -> None:
+    bash, other = _code_blocks_with_commands(_current_guide())
+    assert len(bash) >= 10 and len(other) >= 8
+
+
+def _current_problems(text: str, tmp: Path) -> list[str]:
+    return (
+        _check_sections(text)
+        + _check_commands(text)
+        + _check_quotes(text)
+        + _check_versions(text)
+        + _check_rollback(text)
+        + _check_snippets(text, tmp / "snippets", minimum=2)
+    )
+
+
+def _seeded_wrong_current_guides(text: str) -> dict[str, str]:
+    mutations: dict[str, Callable[[str], str]] = {
+        "rollback-pins-the-new-release": lambda t: t.replace(
+            "'pmcp==3.1.0'", "'pmcp==4.0.0'", 1
+        ),
+        "rollback-calls-principal-claim-safe": lambda t: t.replace(
+            "| Reverse: 3.1.0 exits 2 on `--principal-claim`",
+            "| Safe on 3.1.0: it ignores `--principal-claim`",
+        ),
+        "rollback-keeps-the-qualified-uri": lambda t: t.replace(
+            "Read the bare URI again", "Keep reading the qualified URI"
+        ),
+        "invented-flag": lambda t: t.replace(
+            "--principal-claim oid", "--principal-claim-name oid", 1
+        ),
+        "invented-refusal": lambda t: t.replace(
+            "`Resource blocked by policy`", "`Resource denied by the policy`", 1
+        ),
+        "section-out-of-the-changelog": lambda t: t.replace(
+            "### Resource reads are routed by origin and bounded",
+            "### Resource reads are bounded",
+        ),
+        "what-to-do-shows-nothing": lambda t: re.sub(
+            r"(### `pmcp doctor` refuses.*?)\*\*What to do\.\*\*.*?(?=\*\*How to verify)",
+            r"\1**What to do.** Nothing.\n\n",
+            t,
+            count=1,
+            flags=re.S,
+        ),
+    }
+    out = {}
+    for name, mutate in mutations.items():
+        wrong = mutate(text)
+        assert wrong != text, f"seeded mutation {name} no longer applies"
+        out[name] = wrong
+    return out
+
+
+@pytest.mark.parametrize("name", sorted(_seeded_wrong_current_guides(_current_guide())))
+def test_seeded_wrong_current_guides_fail(name: str, work: Path) -> None:
+    wrong = _seeded_wrong_current_guides(_current_guide())[name]
+    assert _current_problems(wrong, work), f"the wrong guide {name} passed"
 
 
 def _seeded_wrong_guides(text: str) -> dict[str, str]:

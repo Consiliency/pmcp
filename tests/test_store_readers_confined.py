@@ -860,7 +860,7 @@ def test_pmcp_installed_in_the_checkout_still_loads_a_legitimate_env(
 def test_a_user_install_still_loads_the_home_env_its_walk_reaches(
     lay: dict[str, Path],
 ) -> None:
-    """MIGRATING.md documents it: a ``uv tool``/``pip --user`` install's walk
+    """The 2.x -> 3.0 guide (docs/migrating-2.x-to-3.0.md) documents it: a ``uv tool``/``pip --user`` install's walk
     reaches ``~/.env``, outside any project, and that file still loads."""
     site = lay["home"] / ".local" / "lib" / "python3" / "site-packages"
     _install_pmcp_in(site)

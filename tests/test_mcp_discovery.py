@@ -554,9 +554,19 @@ def _run_cli(
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("sys.argv", ["pmcp", "--transport", transport, *argv])
     args = parse_args()
-    with patch("pmcp.server.GatewayServer") as gs:
-        gs.return_value.run = AsyncMock()
-        asyncio.run(run_server(args))
+    # `run_server` sets up logging before it checks the settings. Undo that, so
+    # later requests are not logged to the stderr that a test compares.
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    try:
+        with patch("pmcp.server.GatewayServer") as gs:
+            gs.return_value.run = AsyncMock()
+            asyncio.run(run_server(args))
+    finally:
+        root.setLevel(level)
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+            handler.close()
     return gs
 
 

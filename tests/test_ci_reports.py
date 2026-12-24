@@ -19,6 +19,12 @@ assert spec and spec.loader
 reports = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reports)
 
+REFUSAL = "::error::Diagnostic evidence missing or unsafe; upload refused\n"
+INCOMPLETE = (
+    "::warning::Timing evidence incomplete; observed phases retained; "
+    "not success evidence\n"
+)
+
 
 def inputs(raw: Path) -> None:
     raw.mkdir()
@@ -179,7 +185,10 @@ def test_failure_never_installs_safe_output(
     monkeypatch.setattr(sys, "argv", ["ci_reports", str(raw), str(safe)])
     assert reports.main() == 1
     assert not safe.exists()
-    assert "SECRET-CANARY" not in capsys.readouterr().out
+    # A traceback goes to stderr, so checking stdout alone would miss one.
+    captured = capsys.readouterr()
+    assert "SECRET-CANARY" not in captured.out + captured.err
+    assert (captured.out, captured.err) == (REFUSAL, "")
 
 
 def test_report_size_is_bounded_before_parse(
@@ -277,12 +286,61 @@ def test_deep_json_uses_fixed_refusal_without_traceback(
 ) -> None:
     raw, safe = tmp_path / "raw", tmp_path / "safe"
     inputs(raw)
-    (raw / "timings.json").write_text("[" * 2000 + '"SECRET-CANARY"' + "]" * 2000)
+    # 2000 levels parse without error on Python 3.12 and later, and the refusal
+    # then comes from the schema check instead of the RecursionError catch.
+    deep = "[" * 100_000 + '"SECRET-CANARY"' + "]" * 100_000
+    with pytest.raises(RecursionError):
+        json.loads(deep)
+    (raw / "timings.json").write_text(deep)
     monkeypatch.setattr(sys, "argv", ["ci_reports", str(raw), str(safe)])
     assert reports.main() == 1
     captured = capsys.readouterr()
-    assert (
-        captured.out
-        == "::error::Diagnostic evidence missing or unsafe; upload refused\n"
-    )
+    assert captured.out == REFUSAL
     assert captured.err == "" and not safe.exists()
+
+
+@pytest.mark.parametrize(
+    ("started", "replacements", "status", "output"),
+    [
+        pytest.param(128, 0, 0, "", id="128-started"),
+        pytest.param(127, 1, 0, INCOMPLETE, id="127-started-1-replacement"),
+        pytest.param(128, 1, 1, REFUSAL, id="128-started-1-replacement"),
+    ],
+)
+def test_worker_bound_counts_replacements_and_never_truncates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    run_identity: None,
+    started: int,
+    replacements: int,
+    status: int,
+    output: str,
+) -> None:
+    """The bound is on workers seen: a crashed worker and its replacement are two."""
+    raw, safe = tmp_path / "raw", tmp_path / "safe"
+    inputs(raw)
+    path = raw / "timings.json"
+    data = json.loads(path.read_text())
+    [template] = data["workers"]
+    names = [f"gw{number}" for number in range(started + replacements)]
+    # xdist sets the expected count once, at startup, and gives each replacement
+    # a new id. The crashed worker stays in the inventory.
+    data["expected_workers"] = started
+    data["workers"] = [
+        {**template, "worker": name, "crashed": index < replacements}
+        for index, name in enumerate(names)
+    ]
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(sys, "argv", ["ci_reports", str(raw), str(safe)])
+    assert reports.main() == status
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == (output, "")
+    if status:
+        assert not safe.exists()
+        return
+    controller = json.loads((safe / "timings-123-2-controller.json").read_text())
+    assert controller["complete"] is (replacements == 0)
+    assert controller["expected_workers"] == started
+    assert [worker["worker"] for worker in controller["workers"]] == names
+    assert all((safe / worker["report"]).is_file() for worker in controller["workers"])

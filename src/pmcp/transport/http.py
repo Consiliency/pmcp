@@ -348,6 +348,11 @@ def _envelope_problem(request_body: bytes) -> str:
     return "the request is not a JSON-RPC message"
 
 
+def _request_body_method(body: Any) -> str | None:
+    method = body.get("method") if isinstance(body, dict) else None
+    return method if isinstance(method, str) else None
+
+
 def _validated_jsonrpc_id(body: Any) -> int | str | None:
     """Only a parsed JSON-RPC body's scalar id can be echoed."""
     value = body.get("id") if isinstance(body, dict) else None
@@ -1059,7 +1064,7 @@ def create_http_app(
 
             try:
                 body_payload = load_json(body_bytes, source="request body")
-                body_method = body_payload.get("method")
+                body_method = _request_body_method(body_payload)
             except Exception:
                 pass
 

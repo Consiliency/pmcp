@@ -138,6 +138,34 @@ def redact_registered_in(value: Any) -> Any:
     return _redact_in(value, 0)
 
 
+def keep_every_entry(entries: Sequence[tuple[Any, Any, bool]]) -> dict[Any, Any]:
+    """A mapping of ``(key, item, own)`` entries that loses none of them.
+
+    Two keys that redaction made equal would leave one entry
+    (Consiliency/pmcp#409, #502). Each later one gets a number: `[REDACTED]`,
+    `[REDACTED] (2)`. ``own`` marks a key redaction did not change; it keeps
+    its name wherever it stands. The number counts equal keys in order and
+    skips a name any entry already has, so it says nothing about the value."""
+    result = {key: item for key, item, _ in entries}
+    if len(result) == len(entries):
+        return result
+    names = set(result)
+    used = {key for key, _, own in entries if own}
+    last: dict[Any, int] = {}
+    result = {}
+    for key, item, own in entries:
+        if not own and key in used:
+            number = last.get(key, 1) + 1
+            while f"{key} ({number})" in names:
+                number += 1
+            last[key] = number
+            key = f"{key} ({number})"
+            names.add(key)
+        used.add(key)
+        result[key] = item
+    return result
+
+
 def _redact_scalar(value: Any) -> Any:
     rendered = json.dumps(value) if isinstance(value, (int, float)) else str(value)
     redacted = redact_registered(rendered)
@@ -156,23 +184,33 @@ def _redact_in(value: Any, depth: int) -> Any:
     if isinstance(value, tuple):
         return tuple(_redact_in(item, depth + 1) for item in value)
     if isinstance(value, dict):
-        return {
-            (
+        entries = []
+        for key, item in value.items():
+            shown = (
                 redact_registered(key) if isinstance(key, str) else _redact_scalar(key)
-            ): _redact_in(item, depth + 1)
-            for key, item in value.items()
-        }
+            )
+            entries.append((shown, _redact_in(item, depth + 1), shown is key))
+        return keep_every_entry(entries)
     return _redact_scalar(value)
+
+
+def bound_nesting(value: Any) -> Any:
+    """``value`` with whatever is nested deeper than ``_MAX_DEPTH`` replaced
+    by :data:`REDACTION_MARKER`, and every registered value redacted. For a
+    value ``json.dumps`` cannot write because it is nested too deeply."""
+    return _redact_in(value, 0)
 
 
 def redact_registered_in_place(value: dict[str, Any]) -> None:
     """:func:`redact_registered_in` applied to ``value`` itself (keys too)."""
     if _pattern is None:
         return
-    items = list(value.items())
+    entries = []
+    for key, item in value.items():
+        shown = redact_registered_in(key)
+        entries.append((shown, redact_registered_in(item), shown is key))
     value.clear()
-    for key, item in items:
-        value[redact_registered_in(key)] = redact_registered_in(item)
+    value.update(keep_every_entry(entries))
 
 
 def reset_registered_secrets() -> None:
