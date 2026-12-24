@@ -903,10 +903,8 @@ async def test_disconnect_all_redelivers_a_cancel_and_kills_now() -> None:
 
 @pytest.fixture
 def killed_groups(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Record real group kills independently of asyncio's exit-status watcher.
-
-    Popen.poll can reap first, leaving the watcher to report 255 instead of
-    SIGKILL (Consiliency/pmcp#391). Tests must still prove both kill and exit.
+    """Record real group kills: a test proves both the kill and the exit it
+    caused. The exit status is always the kill's own (Consiliency/pmcp#420).
     """
     groups: list[int] = []
     real_killpg = os.killpg
@@ -948,7 +946,7 @@ async def test_a_cancelled_terminate_kills_a_sigterm_ignoring_tree(
             process.kill()
     assert kind == "cancelled"
     assert process.pid in killed_groups, killed_groups
-    assert returncode in {-signal.SIGKILL, 255}, returncode
+    assert returncode == -signal.SIGKILL, returncode
 
 
 # --- round 3 of the panel (codex): fan-out and handoff ------------------------------
@@ -996,7 +994,7 @@ async def test_disconnect_all_cancelled_before_its_workers_start_kills_every_tre
                 p.kill()
     assert kind == "cancelled", f"{kind} {detail!r}"
     assert {p.pid for p in processes} <= set(killed_groups), killed_groups
-    assert set(codes) <= {-signal.SIGKILL, 255}, codes
+    assert set(codes) == {-signal.SIGKILL}, codes
     assert mgr._clients == {} and not mgr._lifecycle_lock.locked()
 
 
@@ -2773,10 +2771,8 @@ async def test_a_client_adopted_during_disconnect_all_is_not_left_running(
                 adopting.cancel()
                 assert (await _outcome(adopting))[0] == "cancelled"
                 assert late.pid in killed_groups, killed_groups
-                assert await asyncio.wait_for(late.wait(), _HANG_GUARD_S) in {
-                    -signal.SIGKILL,
-                    255,
-                }
+                code = await asyncio.wait_for(late.wait(), _HANG_GUARD_S)
+                assert code == -signal.SIGKILL
                 assert (await _outcome(disconnecting))[0] == "returned"
             elif cancel == "disconnect_all":
                 # Its cancelled teardown kills what it was tearing down; the
@@ -2874,10 +2870,8 @@ async def test_an_adoption_waits_for_a_per_server_teardown(
             )
             mgr.abandon_all_now()
             assert late.pid in killed_groups, killed_groups
-            assert await asyncio.wait_for(late.wait(), _HANG_GUARD_S) in {
-                -signal.SIGKILL,
-                255,
-            }
+            code = await asyncio.wait_for(late.wait(), _HANG_GUARD_S)
+            assert code == -signal.SIGKILL
             await eventually(
                 lambda: not any(_pid_alive(p) for p in late_pids),
                 timeout=_HANG_GUARD_S,
@@ -2914,12 +2908,12 @@ async def test_a_cancel_while_adoption_waits_for_the_lock_kills_the_process(
             assert not task.done()
             task.cancel()
             assert (await _outcome(task))[0] == "cancelled"
-            assert kill.call_count == 1 and seen, seen
+            # Through its group only: a direct kill as well could reap it
+            # behind asyncio's watcher (Consiliency/pmcp#420).
+            assert kill.call_count == 0 and seen, seen
         assert late.pid in killed_groups, killed_groups
-        assert await asyncio.wait_for(late.wait(), _HANG_GUARD_S) in {
-            -signal.SIGKILL,
-            255,
-        }
+        code = await asyncio.wait_for(late.wait(), _HANG_GUARD_S)
+        assert code == -signal.SIGKILL
         assert mgr._clients == {} and mgr._background_tasks == set()
     finally:
         mgr._lifecycle_lock.release()

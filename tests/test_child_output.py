@@ -17,6 +17,7 @@ RLO to both of its streams, and read the parent's own descriptors.
 from __future__ import annotations
 
 import ast
+import contextlib
 import io
 import json
 import os
@@ -3598,3 +3599,108 @@ def test_a_sigterm_during_an_async_subcommand_ends_its_children(
         if parent.poll() is None:
             parent.kill()
             parent.wait()
+
+
+# --- Consiliency/pmcp#420: the kill leaves the exit status to asyncio ------------
+
+
+async def _sleeping_child(tmp_path: Path, **options: Any) -> Any:
+    """A real asyncio child that is past its start-up and sleeps."""
+    import asyncio
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; print('ready', flush=True); time.sleep(60)",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        **options,
+    )
+    assert process.stdout is not None
+    await asyncio.wait_for(process.stdout.readline(), 10)
+    return process
+
+
+def _wait_until_zombie(pid: int) -> None:
+    """Block until our child ``pid`` has exited, without reaping it (on
+    3.10/3.11 asyncio's watcher thread may have reaped it already)."""
+    with contextlib.suppress(ChildProcessError):
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "waitid"), reason="POSIX waitid"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminate", [False, True])
+async def test_a_group_kill_leaves_the_childs_own_exit_status(
+    terminate: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The group signal already reached the leader. A second, direct signal
+    goes through `Popen.send_signal`, which polls first: with the leader dead
+    by then (forced here), it was reaped behind asyncio's watcher and the
+    exit status read 255."""
+    import asyncio
+    import signal
+
+    from pmcp import child_output
+
+    process = await _sleeping_child(tmp_path, **child_output.detached())
+    real_killpg = os.killpg
+
+    def killpg_until_dead(pgid: int, sig: int) -> None:
+        real_killpg(pgid, sig)
+        if sig != 0:
+            _wait_until_zombie(process.pid)
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "killpg", killpg_until_dead)
+            child_output.kill_tree(process, terminate=terminate)
+            child_output.kill_tree(process, terminate=terminate)  # repeatable
+        code = await asyncio.wait_for(process.wait(), 10)
+        assert code == -(signal.SIGTERM if terminate else signal.SIGKILL)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "waitid"), reason="POSIX waitid"
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["leads no group", "group signal fails"])
+async def test_the_direct_signal_remains_when_there_is_no_group_to_signal(
+    why: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: a child in pmcp's own group (an adopted process), or one
+    whose group cannot be signalled, is still killed itself -- and pmcp's
+    group never is. A repeated kill leaves its status alone too."""
+    import asyncio
+    import signal
+
+    from pmcp import child_output
+
+    leads = why == "group signal fails"
+    options = child_output.detached() if leads else {}
+    process = await _sleeping_child(tmp_path, **options)
+    groups: list[int] = []
+
+    def refused(pgid: int, sig: int) -> None:
+        groups.append(pgid)
+        raise PermissionError("refused")
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "killpg", refused)
+            child_output.kill_process_tree_now(process)
+            _wait_until_zombie(process.pid)
+            child_output.kill_process_tree_now(process)
+        assert set(groups) == ({process.pid} if leads else set())
+        assert await asyncio.wait_for(process.wait(), 10) == -signal.SIGKILL
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
