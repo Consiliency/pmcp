@@ -796,7 +796,7 @@ def build_install_child_env(
     reach a non-default endpoint is to start the whole gateway with the variable
     already exported, which is process-global and invisible to the manifest.
 
-    ``project_root`` is the root the GATEWAY was given (``pmcp serve --project X``),
+    ``project_root`` is the root the GATEWAY was given (``pmcp --project X``),
     and it must be supplied by every production caller. Omitted, the strip below
     resolves the project store by walking up from ``Path.cwd()``, while
     ``_write_secret`` writes through the gateway's own root -- so a gateway started

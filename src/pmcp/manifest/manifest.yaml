@@ -682,7 +682,7 @@ servers:
     args: ["pangram-mcp"]
     requires_api_key: true
     env_var: "PANGRAM_API_KEY"
-    env_instructions: "Get an API key from https://pangram.com and set PANGRAM_API_KEY (e.g. `pmcp secrets set PANGRAM_API_KEY <key>`, or an op:// descriptor in the operator overlay)"
+    env_instructions: "Get an API key from https://pangram.com and set PANGRAM_API_KEY (e.g. `pmcp secrets set PANGRAM_API_KEY --scope user`, which prompts for the key, or an op:// descriptor in the operator overlay)"
 
   # === Finance & Data ===
 

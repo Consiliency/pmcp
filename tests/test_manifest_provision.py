@@ -12,12 +12,14 @@ Live smoke tier (opt-in, ``pytest -m live``):
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 import pmcp.manifest.loader as _loader_module
+from pmcp.cli import parse_args
 from pmcp.manifest.installer import JobManager
 from pmcp.manifest.loader import load_manifest
 from pmcp.policy.policy import PolicyManager
@@ -144,6 +146,21 @@ class TestManifestSchemaCompleteness:
         assert not failures, (
             f"Server '{server.name}' API key schema errors: {'; '.join(failures)}"
         )
+
+    def test_no_instruction_puts_a_secret_on_the_command_line(self):
+        """`pmcp secrets set NAME VALUE` leaves VALUE in the shell history and
+        the process list; without VALUE it prompts (Consiliency/pmcp#357)."""
+        suggested = {
+            server.name: command
+            for server in _all_servers
+            for command in re.findall(
+                r"pmcp secrets set[^`]*", server.env_instructions or ""
+            )
+        }
+        assert "pangram" in suggested
+        for name, command in suggested.items():
+            with patch("sys.argv", command.split()):
+                assert parse_args().value is None, name
 
     @pytest.mark.parametrize("server", _remote_servers, ids=lambda s: s.name)
     def test_remote_servers_have_url_and_transport(self, server):

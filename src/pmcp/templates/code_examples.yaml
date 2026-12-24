@@ -19,14 +19,14 @@
 "playwright::browser_click":
   snippet: |
     # Stop on errors, truncation, tasks or uncertainty. Never repeat an unconfirmed click.
-    request = {"tool_id": "playwright::browser_click", "arguments": {"selector": ".button"}}
+    request = {"tool_id": "playwright::browser_click", "arguments": {"target": ".button"}}
     out = mcp.call_tool("gateway.invoke", request)
 
 # Filesystem examples
-"filesystem::list_files":
+"filesystem::list_directory":
   snippet: |
     # Stop on errors, truncation, tasks or uncertainty. Filter only verified filenames.
-    out = mcp.call_tool("gateway.invoke", {"tool_id": "filesystem::list_files", "arguments": {"path": "./"}})
+    out = mcp.call_tool("gateway.invoke", {"tool_id": "filesystem::list_directory", "arguments": {"path": "./"}})
     def py_files(names):
         return [name for name in names if name.endswith(".py")]
 
@@ -45,17 +45,17 @@
         out = mcp.call_tool("gateway.invoke", {"tool_id": "filesystem::write_file", "arguments": {"path": name, "content": data}})
 
 # GitHub examples
-"github::listIssues":
+"github::list_issues":
   snippet: |
     # Stop on errors, truncation, tasks or uncertainty. Filter only verified issues.
-    out = mcp.call_tool("gateway.invoke", {"tool_id": "github::listIssues", "arguments": {"repo": "owner/repo"}})
+    out = mcp.call_tool("gateway.invoke", {"tool_id": "github::list_issues", "arguments": {"owner": "acme", "repo": "app"}})
     def open_bugs(issues):
-        return [i for i in issues if i["state"] == "open" and "bug" in i["labels"]]
+        return [i for i in issues if i["state"] == "open" and any(x["name"] == "bug" for x in i["labels"])]
 
-"github::createIssue":
+"github::create_issue":
   snippet: |
     # Stop on errors, truncation, tasks or uncertainty. Check for creation before any retry.
-    request = {"tool_id": "github::createIssue", "arguments": {"title": "Bug", "body": "Description"}}
+    request = {"tool_id": "github::create_issue", "arguments": {"owner": "acme", "repo": "app", "title": "Bug", "body": "Description"}}
     out = mcp.call_tool("gateway.invoke", request)
 
 # Database examples
@@ -66,26 +66,26 @@
     def active(rows):
         return [r for r in rows if r["status"] == "active"]
 
-"sqlite::query":
+"sqlite::read_query":
   snippet: |
     # Stop on errors, truncation, tasks or uncertainty. Filter only verified rows.
-    out = mcp.call_tool("gateway.invoke", {"tool_id": "sqlite::query", "arguments": {"query": "SELECT * FROM items"}})
+    out = mcp.call_tool("gateway.invoke", {"tool_id": "sqlite::read_query", "arguments": {"query": "SELECT * FROM items"}})
     def recent(rows):
         return [r for r in rows if r["created"] > cutoff_date]
 
 # Browser automation
-"puppeteer::navigate":
+"puppeteer::puppeteer_navigate":
   snippet: |
     # Stop on errors, truncation, tasks or uncertainty. Confirm the visited URL.
     page_url = next(iter(page_urls), None)
     if page_url:
-        out = mcp.call_tool("gateway.invoke", {"tool_id": "puppeteer::navigate", "arguments": {"url": page_url}})
+        out = mcp.call_tool("gateway.invoke", {"tool_id": "puppeteer::puppeteer_navigate", "arguments": {"url": page_url}})
 
-"puppeteer::screenshot":
+"puppeteer::puppeteer_screenshot":
   snippet: |
     # Verify urls[0] is current first. Stop on errors, truncation, tasks or uncertainty.
     if urls:
-        request = {"tool_id": "puppeteer::screenshot", "arguments": {"filename": "page_0.png"}}
+        request = {"tool_id": "puppeteer::puppeteer_screenshot", "arguments": {"name": "page_0"}}
         out = mcp.call_tool("gateway.invoke", request)
 
 # Gateway tools
