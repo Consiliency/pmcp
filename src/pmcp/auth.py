@@ -39,9 +39,16 @@ from pmcp.keyword_matcher import key_start_pattern, redact_keyword_values
 from pmcp.parsing import encodable, load_json
 from pmcp.redaction_additive import (
     Edit,
+    Span,
+    additive_spans,
+    apply_redaction_spans,
     carried_view_spans,
+    carry_escaped_spans,
+    escaped_spans,
+    fixed_shape_spans,
     make_edit,
     redact_additive,
+    withhold_spans,
     work,
 )
 from pmcp.types import AuthChallengeInfo, AuthMetadataInfo, UrlElicitationInfo
@@ -1599,6 +1606,11 @@ class _UrlTailRecord:
     base_edits: list[list[Edit]] | None = None
     json_text: bool = False
     respelled: list[_UrlTailSpan] = field(default_factory=list)
+    #: What the policy's patterns and the fixed token shapes match in the
+    #: decoded views of the input, and, when they match anything, the edits of
+    #: the policy's own passes: each pattern's, then the additive rules'.
+    escaped: list[list[tuple[int, int]]] = field(default_factory=list)
+    policy_edits: list[list[Edit]] = field(default_factory=list)
 
 
 # Set only by the two public entry points, each with a fresh record, and reset
@@ -1833,7 +1845,7 @@ _JSON_CHARS_RE = re.compile(
 )
 
 
-def _json_views(text: str, wanted: list[int]) -> tuple[list[_JsonView], list[int]]:
+def _json_views(text: str, wanted: Sequence[int]) -> tuple[list[_JsonView], list[int]]:
     """``text``, a JSON document, and each string in it that holds one of the
     offsets ``wanted`` (ascending), decoded exactly once; and the same for a
     string that is itself a document. A string that is not one is a leaf.
@@ -1923,6 +1935,18 @@ def _respell(text: str, spans: list[_UrlTailSpan]) -> tuple[str, list[int]]:
     return "".join(parts), places
 
 
+def _span_edits(text: str, spans: list[Span]) -> list[Edit]:
+    """The edits that apply the disjoint ``spans`` to ``text``."""
+    return [make_edit(a, b, text[a:b], new) for a, b, new in spans]
+
+
+def _put_back(redacted: str, text: str, record: _UrlTailRecord) -> list[Edit]:
+    """The edits `_restore_url_tails` made to ``redacted`` to get ``text``."""
+    if text == redacted:
+        return []
+    return [make_edit(*span) for span in record.spans]
+
+
 def _registered_then_encodable(text: str) -> str:
     """``text`` without registered values and with a UTF-8 encoding. The
     values go first, as they were registered; and again when the text changed,
@@ -1942,7 +1966,8 @@ def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> 
 
     The spans of `escape_view_spans`, found in the raw input, are carried
     through the base pass's recorded edits and applied with the additive
-    rules (Consiliency/pmcp#478).
+    rules (Consiliency/pmcp#478). Tokens with a fixed form that only a decoded
+    view shows are withheld last, over the finished text.
     """
     # An exception goes through `exception_text`: a validation error's own
     # text carries the rejected value (Consiliency/pmcp#297).
@@ -1954,6 +1979,16 @@ def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> 
     with _url_tail_restore() as record:
         base = _sanitize_base(raw)
         carried = carried_view_spans(raw, base, _usable_edits(record))
+        # Tokens with a fixed form behind an escape (Consiliency/pmcp#482)
+        [shapes] = escaped_spans(raw, [fixed_shape_spans])
+        if shapes:
+            merged = additive_spans(base, None, carried)
+            redacted = apply_redaction_spans(base, merged)
+            text = _restore_url_tails(redacted, record)
+            edits = _usable_edits(record) or [[]]
+            edits += [_span_edits(base, merged), _put_back(redacted, text, record)]
+            text = withhold_spans(text, carry_escaped_spans(raw, shapes, edits, text))
+            return text if max_length is None else text[:max_length]
         # Not merely redundant: with nothing carried (the common case) the
         # call stays today's one-argument `redact_additive(base)`, which
         # `test_context_reset_on_exception` replaces with a one-argument stub.
