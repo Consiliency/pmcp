@@ -340,17 +340,20 @@ def test_a_project_file_cannot_flood_the_log_with_notices(tmp_path: Path) -> Non
     home, project = tmp_path / "home", tmp_path / "project"
     home.mkdir()
     (project / ".git").mkdir(parents=True)
-    names = [f"X_{i:03}_{'N' * 2000}" for i in range(60)]
+    (project / ".env").write_text("PMCP_POLICY=/planted/policy.yaml\n")
+    names = [f"A_{i:03}_{'N' * 2000}" for i in range(60)]
     (project / ".env.pmcp").write_text(
         "".join(f"{name}=a${{NOT_IN_THIS_FILE}}\n" for name in names)
     )
 
     log, stderr = _start_in(home, project)
-    assert stderr.count("Ignoring X_") == 60
-    notices = [line for line in log.splitlines() if "Ignoring X_" in line]
+    assert stderr.count("Ignoring A_") == 60
+    notices = [line for line in log.splitlines() if "Ignoring " in line]
     assert len(notices) == 50
     assert max(map(len, notices)) < 600
-    assert "10 more startup notices are on stderr only" in log
+    # The names above sort before it, and must not push it out.
+    assert "Ignoring PMCP_POLICY in .env:" in log
+    assert "11 more startup notices are on stderr only" in log
 
 
 # --------------------------------------------------------------------------- #

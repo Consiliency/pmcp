@@ -169,7 +169,12 @@ def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
     log_file.setLevel(logging.WARNING)
     notices.addHandler(log_file)
     try:
-        messages = sorted({said for _, said, _ in env_store._WARNED_REFUSALS})
+        # Ignored pmcp settings first, so that names chosen to sort early cannot
+        # push them past the limit.
+        messages = sorted(
+            {said for _, said, _ in env_store._WARNED_REFUSALS},
+            key=lambda said: ("Ignoring PMCP_" not in said, said),
+        )
         for message in messages[:_MAX_STARTUP_NOTICES]:
             if len(message) > _MAX_STARTUP_NOTICE_CHARS:
                 message = message[:_MAX_STARTUP_NOTICE_CHARS] + "..."
