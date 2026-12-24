@@ -3915,7 +3915,8 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
     import asyncio
 
     from pmcp.client.manager import ClientManager
-    from pmcp.server import _proxied
+    from pmcp.errors import StdioLineLimitExceeded
+    from pmcp.server import _REVIEWED_REASONS, _proxied
     from pmcp.sdk_rejections import PMCP_REASON_ATTRIBUTE
     from pmcp.types import PromptInfo, ServerStatusEnum
 
@@ -3957,8 +3958,11 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
         manager._fail_oversized_line("acme", managed, 4096)
 
     managed.write_stream.send = oversized
-    text = await reason("acme::p")
-    assert isinstance(text, str) and "4096-byte stdout line limit" in text
+    # Not a builtin: `_described_errors` marks it by its class.
+    assert await reason("acme::p") is None
+    with pytest.raises(StdioLineLimitExceeded, match="4096-byte stdout line limit"):
+        await manager.get_prompt("acme::p", timeout_ms=1)
+    assert StdioLineLimitExceeded in _REVIEWED_REASONS
 
     managed.write_stream.send = AsyncMock(side_effect=OSError("/home/SECRETzz"))
     assert await reason("acme::p") is None
