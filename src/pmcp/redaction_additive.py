@@ -1005,12 +1005,12 @@ def _names_a_secret(key: str, value: str) -> bool:
 
 
 def _url_component_spans(
-    base: int, raw_url: str, depth: int, covers: Covers | None
+    base: int, raw_url: str, depth: int, covers: Covers | None, names: bool = True
 ) -> list[Span]:
     """The parts of one URL `redact_auth_url` would strip or redact, as spans
     over the text the URL sits in: the userinfo (dropped), each value under an
     `QUERY_SECRET_KEYS` key (`[REDACTED]`), and the fragment (dropped); and
-    each value whose name `_names_a_secret` recognises.
+    with ``names``, each value whose name `_names_a_secret` recognises.
 
     Spans, not a rewrite: a rewritten URL would be one span containing the
     query, and every keyed or shape span inside that query (`?pwd=hunter2`,
@@ -1046,7 +1046,7 @@ def _url_component_spans(
                 and value
                 and (
                     unquote(key).lower() in QUERY_SECRET_KEYS
-                    or _names_a_secret(key, value)
+                    or (names and _names_a_secret(key, value))
                 )
             ):
                 spans.append(
@@ -1094,7 +1094,9 @@ def _covers_anything(text: str, depth: int, covers: Covers | None) -> bool:
     return covers is not None and covers(text)
 
 
-def _url_spans(text: str, depth: int, covers: Covers | None) -> list[Span]:
+def _url_spans(
+    text: str, depth: int, covers: Covers | None, names: bool = True
+) -> list[Span]:
     spans: list[Span] = []
     for match in _counted(URL_RE.finditer(text)):
         raw_url = match.group(0)
@@ -1102,7 +1104,7 @@ def _url_spans(text: str, depth: int, covers: Covers | None) -> list[Span]:
         # backslash: in a serialised leaf it escapes the closing quote
         # (`…?sid=x\\"`), and a query-value span that ate it broke the JSON.
         raw_url = raw_url.rstrip(").,;\\")  # in one pass, as main does
-        spans.extend(_url_component_spans(match.start(), raw_url, depth, covers))
+        spans.extend(_url_component_spans(match.start(), raw_url, depth, covers, names))
     return spans
 
 
@@ -1889,7 +1891,8 @@ def _authorization_view_spans(text: str) -> list[Span]:
 def _context_spans(text: str, covers: Covers | None, view: bool = False) -> list[Span]:
     """The additive rules that need context (a key, a scheme or a URL), not
     the context-free shapes (`_shape_spans` reads the base output in
-    `redact_additive`)."""
+    `redact_additive`). In a ``view``, the names `_names_a_secret` recognises
+    are left to `_query_value_spans`, which are carried exactly."""
     keyed = _may_hold_a_key(text)
     return [
         *(_keyword_sep_spans(text) if keyed else ()),
@@ -1897,7 +1900,7 @@ def _context_spans(text: str, covers: Covers | None, view: bool = False) -> list
         *(_authorization_view_spans(text) if view else _authorization_spans(text)),
         *_bearer_spans(text),
         *(_keyword_ws_spans(text) if keyed else ()),
-        *_url_spans(text, 0, covers),
+        *_url_spans(text, 0, covers, names=not view),
     ]
 
 
@@ -1934,11 +1937,12 @@ def _swallowed_key_spans(
     return spans
 
 
-# --------------------------------------- `+` in a URL query value (#421) ---- #
+# ---------------------------- query values carried exactly (#421, #422) ---- #
 # The base pass reads a query as a form: a literal `+` becomes a space and is
 # printed as `%20`, so `state=BNVOQ9Al+x7Kp2QzR=` reaches the shape rules as
 # two pieces too short to judge. The value is judged in the raw input instead,
-# and withheld whole.
+# and withheld whole. The values `_names_a_secret` finds in a decoded view
+# travel the same way.
 
 _NAME_PART_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 
@@ -1970,13 +1974,15 @@ def _is_plus_joined_secret(value: str) -> bool:
     return False
 
 
-def _plus_value_spans(text: str, covers: Covers | None) -> list[tuple[int, int]]:
-    """The query values in ``text`` that hold a literal `+` and a secret: by
-    shape, or by a policy pattern (``covers``). A value ends at a backslash:
-    in escaped text that is the next escape, not the value."""
+def _query_value_spans(
+    text: str, covers: Covers | None, view: bool = False
+) -> list[tuple[int, int]]:
+    """The query values in ``text`` that hold a literal `+` and a secret, by
+    shape or by a policy pattern (``covers``); and, in a decoded ``view``,
+    those whose name `_names_a_secret` recognises (in the raw text,
+    `redact_additive` finds them itself). A value ends at a backslash: in
+    escaped text that is the next escape, not the value."""
     work(len(text))
-    if "+" not in text:
-        return []
     spans: list[tuple[int, int]] = []
     for match in _counted(URL_RE.finditer(text)):
         url = match.group().rstrip(").,;\\").partition("#")[0]
@@ -1985,15 +1991,18 @@ def _plus_value_spans(text: str, covers: Covers | None) -> list[tuple[int, int]]
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
             value = value.partition("\\")[0]
-            if "+" in value:
-                decoded = unquote(value)
-                if _is_plus_joined_secret(decoded) or (
-                    covers is not None and covers(decoded)
-                ):
-                    start = position + len(key) + 1
-                    spans.append((start, start + len(value)))
+            if value and (
+                (view and _names_a_secret(key, value))
+                or ("+" in value and _plus_value_is_secret(unquote(value), covers))
+            ):
+                start = position + len(key) + 1
+                spans.append((start, start + len(value)))
             position += len(pair) + 1
     return spans
+
+
+def _plus_value_is_secret(decoded: str, covers: Covers | None) -> bool:
+    return _is_plus_joined_secret(decoded) or (covers is not None and covers(decoded))
 
 
 #: The length of the base pass's marker once it is quoted into a query.
@@ -2046,15 +2055,18 @@ def _through_the_url_pass(
 ) -> list[Span]:
     """Carry query-value ``spans`` of ``raw`` into the URL pass's output.
     `_transport_one` sees one edit per URL and would widen a span over the
-    benign parameters around it; the base pass's re-quoting is known, so each
-    end maps exactly. A span outside a rewritten URL is dropped: there the
-    `+` is still in the text the shape rules read."""
+    name and the benign parameters around it; the base pass's re-quoting is
+    known, so each end maps exactly. A span that is not inside the query of
+    one rewritten URL goes through `_transport_one`, which is exact outside
+    an edit and never too narrow in one."""
     work(len(edits) + len(spans) * max(1, len(spans).bit_length()))
     ordered = sorted(set(spans))
     carried: list[Span] = []
+    others: list[Span] = []
     shift = i = 0
     for edit in edits:
         while i < len(ordered) and ordered[i][0] < edit.start:
+            others.append((*ordered[i], REDACTED))
             i += 1
         first = i
         while i < len(ordered) and ordered[i][0] < edit.end:
@@ -2063,43 +2075,53 @@ def _through_the_url_pass(
             whole = raw[edit.start : edit.end]
             url = whole.rstrip(").,;")
             new_end = edit.start + shift + edit.new_len - (len(whole) - len(url))
-            carried.extend(_requoted_spans(url, edit.start, new_end, ordered[first:i]))
+            exact, rest = _requoted_spans(url, edit.start, new_end, ordered[first:i])
+            carried += exact
+            others += rest
         shift += edit.new_len - (edit.end - edit.start)
-    return carried
+    others += [(*span, REDACTED) for span in ordered[i:]]
+    return carried + _transport_one(others, edits)
 
 
 def _requoted_spans(
     url: str, start: int, new_end: int, spans: list[tuple[int, int]]
-) -> list[Span]:
+) -> tuple[list[Span], list[Span]]:
     """`_through_the_url_pass` for one URL, at ``start`` in the raw text and
-    printed up to ``new_end``: its query is the last thing printed."""
+    printed up to ``new_end``: its query is the last thing printed. The
+    second list holds the spans that are not inside that query."""
     work(len(url))
+    head, _, query = url.partition("#")[0].partition("?")
+    query_start = start + len(head) + 1
+    query_end = query_start + len(query)
     try:
         urlparse(url).port  # the base pass's own test
     except ValueError:
-        return []  # printed as it was, `+` included
-    head, _, query = url.partition("#")[0].partition("?")
-    query_start = start + len(head) + 1
-    # a span may open before this query: `HTTPS://a/?u=https://b/?s=...`,
-    # where the base pass rewrites only the inner URL
-    clipped = [
-        (max(a - query_start, 0), min(b - query_start, len(query))) for a, b in spans
+        query_end = query_start  # printed as it was: nothing is re-quoted
+    inside = [
+        # a span may open before this query: `HTTPS://a/?u=https://b/?s=...`,
+        # where the base pass rewrites only the inner URL
+        (max(a, query_start) - query_start, min(b, query_end) - query_start)
+        for a, b in spans
+        if query_start < b and a < query_end
     ]
-    inside = [(a, b) for a, b in clipped if a < b]
+    others = [
+        (a, b, REDACTED) for a, b in spans if not (query_start < b and a < query_end)
+    ]
     offsets, length = _requoted_offsets(
         query, sorted({position for span in inside for position in span})
     )
     new_start = new_end - length
-    return [
+    exact = [
         (new_start + offsets[a], new_start + offsets[b], REDACTED) for a, b in inside
     ]
+    return exact, others
 
 
 def escape_view_spans(
     raw: str,
     covers: Covers | None = None,
     url_edits: list[tuple[int, int]] | None = None,
-    plus_values: list[tuple[int, int]] | None = None,
+    query_values: list[tuple[int, int]] | None = None,
 ) -> list[Span]:
     """Spans over ``raw``, the public entry point's input.
 
@@ -2110,13 +2132,13 @@ def escape_view_spans(
     rules, the credential rule and `_swallowed_key_spans` read it, and each
     span maps back to ``raw`` over whole escapes. ``url_edits`` are the
     ``(start, end)`` of the URL matches the URL pass changed, in ``raw``.
-    ``plus_values`` collects the `_plus_value_spans` of ``raw`` and of every
+    ``query_values`` collects the `_query_value_spans` of ``raw`` and of every
     view, in ``raw`` coordinates: they are carried on their own
     (`_through_the_url_pass`)."""
     work(len(raw))
     out: list[Span] = []
-    if plus_values is not None and url_edits:
-        plus_values.extend(_plus_value_spans(raw, covers))
+    if query_values is not None:
+        query_values.extend(_query_value_spans(raw, covers))
     if _AUTH_WORD_RE.search(raw) is not None:
         out.extend(_authorization_credential_spans(raw))
     if "\\" not in raw:
@@ -2140,12 +2162,12 @@ def escape_view_spans(
                 for outer in reversed(layers):
                     start, end = outer.to_outer(start), outer.to_outer(end)
                 out.append((start, end, replacement))
-            if plus_values is not None and url_edits:
-                for start, end in _plus_value_spans(current, covers):
+            if query_values is not None:
+                for start, end in _query_value_spans(current, covers, view=True):
                     work(len(layers))
                     for outer in reversed(layers):
                         start, end = outer.to_outer(start), outer.to_outer(end)
-                    plus_values.append((start, end))
+                    query_values.append((start, end))
         if "\\" not in current:
             break
     return widen_over_escapes(raw, out)
@@ -2349,19 +2371,20 @@ def carried_view_spans(
     spans of ``base`` itself (fail safe: the rules then read the base pass's
     output, as every other additive rule does). ``drop_nested`` as in
     `transport_spans`: False when a later pass still rewrites ``base``."""
+    query_values: list[tuple[int, int]] = []
     if base_edits is None:
-        return escape_view_spans(base, covers)
+        spans = escape_view_spans(base, covers, None, query_values)
+        return spans + [(start, end, REDACTED) for start, end in query_values]
     url_edits = [(edit.start, edit.end) for edit in base_edits[0]]
-    plus_values: list[tuple[int, int]] = []
     carried = transport_spans(
-        escape_view_spans(raw, covers, url_edits, plus_values),
+        escape_view_spans(raw, covers, url_edits, query_values),
         base_edits,
         base,
         drop_nested=drop_nested,
     )
-    if plus_values:
+    if query_values:
         carried += transport_spans(
-            _through_the_url_pass(raw, plus_values, base_edits[0]),
+            _through_the_url_pass(raw, query_values, base_edits[0]),
             base_edits[1:],
             base,
             drop_nested=drop_nested,

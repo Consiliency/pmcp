@@ -266,6 +266,12 @@ Left visible on purpose:
   (fewer than 16 letters and digits, for example), and a short one whose
   pieces all read as search words.
 
+These spans are mapped through the base pass's re-quoting one value at a time,
+so the name and the other parameters of the URL are kept at every depth. The
+older Consiliency/pmcp#478 spans are not: in escaped text, a `token=` value,
+userinfo or a fragment in a URL the base pass rewrote in several places can
+still take its other parameters with it. That over-redaction is unchanged.
+
 A new redaction beside a restorable URL tail cancels the restore, so the
 dict-to-string trade above (Consiliency/pmcp#483) now also applies to results
 holding one of these shapes.

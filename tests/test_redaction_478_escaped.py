@@ -1307,7 +1307,10 @@ def test_mutant_views_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         A,
         "escape_view_spans",
-        lambda raw, covers=None, url_edits=None: A._authorization_credential_spans(raw),
+        # ``query_values`` is left empty: no view is read for them either
+        lambda raw, covers=None, url_edits=None, query_values=None: (
+            A._authorization_credential_spans(raw)
+        ),
     )
     assert _mutant_leaks() >= 50
 

@@ -49,6 +49,17 @@ def _assert_unchanged(text: str, depth: int) -> None:
         assert run(x) == BENIGN_ORACLES[name](x), name
 
 
+def _assert_url_kept(text: str, depth: int) -> None:
+    """A benign URL loses nothing: the output is the frozen redactor's, or the
+    input itself where Consiliency/pmcp#401 puts back the `\\"` that the
+    frozen redactor, which predates it, prints as `%5C"`."""
+    x = dumps(text, depth)
+    for name, run in BENIGN_SURFACES.items():
+        out, oracle = run(x), BENIGN_ORACLES[name](x)
+        assert "REDACTED" not in str(oracle), name
+        assert out in (oracle, {"t": x} if name == "POd" else x), name
+
+
 # ============================================ single-quoted params (#494) ==== #
 
 SINGLE_QUOTED = [
@@ -197,7 +208,7 @@ QUERY_BENIGN = [
 @pytest.mark.parametrize("depth", DEPTHS)
 @pytest.mark.parametrize("text", QUERY_BENIGN)
 def test_query_look_alikes_are_unchanged(text: str, depth: int) -> None:
-    _assert_unchanged(text, depth)
+    _assert_url_kept(text, depth)
 
 
 # ================================================= `+` in a query value (#421) #
@@ -205,9 +216,9 @@ def test_query_look_alikes_are_unchanged(text: str, depth: int) -> None:
 PLUS_CASES = [
     f"https://h.test/cb?page=2&state={PLUS}&size=10 failed",
     f"https://h.test/cb?page=2&state={PLUS.replace('=', '%3D')}&size=10 failed",
-    # a benign parameter re-quoted before it, a dropped pair, a secret key
-    f"https://h.test/cb?q=red+shoes&&flag&token=x&page=2&state={PLUS}&size=10 failed",
-    f"https://user:pw@H.test:443/cb;v=1?page=2&state={PLUS}&size=10#frag failed",
+    # a benign parameter re-quoted before it, a dropped pair, a bare name
+    f"https://h.test/cb?q=red+shoes&&flag&page=2&state={PLUS}&size=10 failed",
+    f"https://H.test:443/cb;v=1?page=2&state={PLUS}&size=10 failed",
     f"https://a.test/?q=a+b then https://h.test/cb?page=2&state={PLUS}&size=10 failed",
 ]
 
@@ -222,6 +233,58 @@ def test_a_plus_joined_secret_is_withheld_whole(text: str, depth: int) -> None:
         for piece in PLUS_PIECES:
             assert piece not in out, name
         assert "page=2&state=[REDACTED]&size=10" in out, name
+
+
+#: Beside a value the base pass redacts itself. Once the text holds an escape,
+#: the Consiliency/pmcp#478 spans of `token=`, of the userinfo and of a
+#: fragment are carried as one stretch of the rewritten URL and take its other
+#: parameters too, on main as here: an over-redaction these rules neither add
+#: nor remove.
+PLUS_BESIDE_A_KEYED_SECRET = [
+    f"https://h.test/cb?q=red+shoes&token=quokka&page=2&state={PLUS}&size=10 failed",
+    f"https://user:quokka@h.test/cb?page=2&state={PLUS}&size=10 failed",
+    f"https://h.test/cb?q=a+b&page=2&state={PLUS}&size=10#quokka failed",
+]
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize("text", PLUS_BESIDE_A_KEYED_SECRET)
+def test_a_plus_joined_secret_beside_a_keyed_one(text: str, depth: int) -> None:
+    for secret in [*PLUS_PIECES, "quokka"]:
+        assert _leaks(dumps(text, depth), secret) == [], secret
+    if depth == 0:
+        for name in ("E", "P", "POs"):
+            out = SURFACES[name](text)
+            assert "page=2&state=[REDACTED]&size=10 failed" in out, name
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize("name", ["sig", "token[0]", "api+key", "user[password]"])
+def test_a_named_secret_takes_nothing_else_of_its_url(name: str, depth: int) -> None:
+    """The base pass rewrites this URL in several places; the redaction still
+    covers the value alone, with its name and the other parameters kept."""
+    text = f"https://h.test/a?q=red+shoes&{name}={FAKE}&page=2&r=a+b failed"
+    printed = quote(name.replace("+", " "))
+    expected = (
+        f"https://h.test/a?q=red%20shoes&{printed}=[REDACTED]&page=2&r=a%20b failed"
+    )
+    for surface, run in SURFACES.items():
+        assert expected in run(dumps(text, depth)), surface
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize("name", ["sig", "api.key"])
+def test_a_named_secret_in_a_url_the_base_pass_does_not_rewrite(
+    name: str, depth: int
+) -> None:
+    """A `\\/` scheme, a bad port, an escaped `?`: only a view reads these."""
+    for text in (
+        f"https:\\/\\/h.test\\/a?page=2&{name}={FAKE}&size=10",
+        f"https://h.test:99999/a?page=2\\u0026{name}={FAKE}\\u0026size=10",
+        f"https://h.test/a\\u003f{name}={FAKE}#frag",
+        f"https://h.test/a?page=2\\u0026{name}={FAKE}\\u0026size=10",
+    ):
+        assert _leaks(dumps(text, depth), FAKE) == [], text
 
 
 @pytest.mark.parametrize("depth", DEPTHS)
@@ -260,7 +323,7 @@ PLUS_BENIGN = [
 @pytest.mark.parametrize("depth", DEPTHS)
 @pytest.mark.parametrize("text", PLUS_BENIGN)
 def test_plus_joined_queries_are_unchanged(text: str, depth: int) -> None:
-    _assert_unchanged(text, depth)
+    _assert_url_kept(text, depth)
 
 
 def test_mutant_no_search_word_guard(monkeypatch: pytest.MonkeyPatch) -> None:
