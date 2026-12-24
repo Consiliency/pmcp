@@ -1157,14 +1157,6 @@ def set_startup_policy(
     )
 
 
-# A configured-env value that is ENTIRELY a single ${VAR} or $VAR reference.
-# Local stdio env is passed verbatim (no expansion), so such a value is a dead
-# literal for the runtime credential slot and must be resolved, not preserved.
-_LOCAL_ENV_PLACEHOLDER_RE = re.compile(
-    r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-)
-
-
 def _merge_manifest_defaults(
     name: str,
     config: LocalMcpServerConfig,
@@ -1228,7 +1220,10 @@ def _merge_manifest_defaults(
                     sources[f"extra_env:{key}"] = extra_sources.get(key, "unknown")
 
     if manifest_server and manifest_server.env_var:
-        from pmcp.manifest.loader import credential_lookup_keys
+        from pmcp.manifest.loader import (
+            credential_lookup_keys,
+            is_usable_credential_value,
+        )
 
         env_var = manifest_server.env_var
         existing = (merged.env or {}).get(env_var)
@@ -1237,11 +1232,10 @@ def _merge_manifest_defaults(
         # {"API_TOKEN": "${API_TOKEN}"} (or a hand-authored "$API_TOKEN") is a
         # non-functional literal that merely clobbers the inherited value; treat
         # such an unexpanded placeholder as unset and resolve the real credential.
-        # A concrete value is a genuine user override and is preserved.
-        is_placeholder = bool(
-            existing and re.fullmatch(_LOCAL_ENV_PLACEHOLDER_RE, existing)
-        )
-        if not existing or is_placeholder:
+        # A concrete value is a genuine user override and is preserved. One rule
+        # with the credential gates and `_configured_credential_lookup`, or the
+        # child gets a value here that they count as none.
+        if not is_usable_credential_value(existing):
             for lookup_key in credential_lookup_keys(manifest_server):
                 # ``env_lookup``: the credential lookup of the project this
                 # config is loaded for (Consiliency/pmcp#372 round 9), as

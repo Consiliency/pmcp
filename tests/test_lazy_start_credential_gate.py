@@ -1583,6 +1583,44 @@ def test_an_overlay_placeholder_leaves_the_key_to_the_store(
     _run(scenario())
 
 
+@pytest.mark.parametrize("written", [" ", "\t", " ${API_TOKEN} ", "${API_TOKEN"])
+@pytest.mark.parametrize("where", ["entry", "overlay"])
+def test_connect_and_a_tool_call_agree_on_what_is_no_key(
+    host: Host, npx: Npx, written: str, where: str
+) -> None:
+    """The gates count such a value as no key, and find the stored one: the
+    server gets that one, not the text, however it is started."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+    entry = {**_BRIGHT, "env": {LEGACY: written}} if where == "entry" else _BRIGHT
+    if where == "overlay":
+        overlay = host.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        overlay.write_text(_overlay(server_env={"brightdata": {LEGACY: written}}))
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, {"brightdata": entry})
+        assert _env(_configured(host, tools, "brightdata"))[LEGACY] == KEY
+        assert (await tools.connect_server({"server_name": "brightdata"})).ok
+        assert (await tools.disconnect_server({"server_name": "brightdata"})).ok
+        assert (await _invoke(tools)).ok
+        assert npx.spawns() == [KEY, KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("written", ["literal-value", " padded-value ", "a$API_TOKEN"])
+def test_a_key_written_in_the_entry_is_not_replaced(host: Host, written: str) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    entry = {**_BRIGHT, "env": {LEGACY: written}}
+    tools = _tools(ClientManager(project_root=host.root), host, {"brightdata": entry})
+    assert _env(_configured(host, tools, "brightdata"))[LEGACY] == written
+
+
 def test_an_edit_waits_for_a_refresh(host: Host, npx: Npx) -> None:
     """A definition that is valid, and different, is not picked up either."""
     _start(host)
