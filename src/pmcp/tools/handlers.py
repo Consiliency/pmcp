@@ -61,6 +61,7 @@ from pmcp.client.modern_adapter import (
     ModernPeerError,
 )
 from pmcp.client.manager import (
+    DownstreamError,
     RESERVED_NAME_REFUSAL,
     ClientManager,
     StartRefusedError,
@@ -8222,9 +8223,10 @@ class GatewayTools:
         """One server's answer for `tasks_list`, or ``None`` when the server
         went away while it was asked and the caller did not name it: it
         disconnected, or its request was cancelled for it (a forced
-        disconnect). An error a connected server answers with is raised, and
-        so is an answer over the event size limit: pmcp closes the connection
-        for it, and only the error says which setting to raise.
+        disconnect). An error the server answered with is raised, also when it
+        went away right after. So is an answer over the event size limit: pmcp
+        closes the connection for it, and only the error says which setting to
+        raise. Any other failure of a connected server is raised too.
 
         The request runs in a task of its own. A forced disconnect cancels the
         request, and in this task that would look like the cancellation of
@@ -8255,7 +8257,8 @@ class GatewayTools:
             failure,
             (ConnectionError, anyio.ClosedResourceError, anyio.BrokenResourceError),
         ) or not self._client_manager.can_list_tasks(server_name)
-        if parsed.server_name or not gone or isinstance(failure, SseEventLimitExceeded):
+        answered = isinstance(failure, (DownstreamError, SseEventLimitExceeded))
+        if parsed.server_name or answered or not gone:
             raise failure
         return None
 

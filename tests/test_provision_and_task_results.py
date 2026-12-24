@@ -17,9 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import pytest
 
-from pmcp.client.manager import ClientManager, ManagedClient
+from pmcp.client.manager import ClientManager, DownstreamError, ManagedClient
 from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.manifest.loader import Manifest, ServerConfig
 from pmcp.policy.policy import PolicyManager
@@ -386,6 +387,51 @@ async def test_an_error_answer_from_a_connected_server_fails_the_list() -> None:
         assert not out.ok and "the listing broke" in str(out.errors)
 
 
+async def test_an_error_answer_fails_the_list_when_the_server_exits_after_it() -> None:
+    """Its connection was gone by the time the answer was looked at, and the
+    list then left the server out as if it had not answered."""
+    tools, manager, _asked = _tasks_gateway()
+
+    async def send(managed: ManagedClient, *_args: Any, **_: Any) -> Any:
+        del manager._clients[managed.status.name]
+        raise DownstreamError("the listing broke", code=-32603)
+
+    manager._send_request = send  # type: ignore[method-assign, assignment]
+    out = await tools.tasks_list({})
+    assert not manager.can_list_tasks("d-tasks")
+    assert not out.ok and out.errors == ["the listing broke"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ConnectionError("Server d-tasks disconnected"),
+        anyio.ClosedResourceError(),
+        anyio.BrokenResourceError(),
+    ],
+    ids=lambda failure: type(failure).__name__,
+)
+async def test_a_connection_that_breaks_before_the_status_says_so_is_skipped(
+    failure: Exception,
+) -> None:
+    tools, manager, asked = _tasks_gateway()
+    answer = manager._send_request
+
+    async def send(managed: ManagedClient, method: str, params: Any, **_: Any) -> Any:
+        if managed.status.name == "d-tasks":
+            raise failure
+        return await answer(managed, method, params)
+
+    manager._send_request = send  # type: ignore[method-assign, assignment]
+    out = await tools.tasks_list({})
+    assert manager.can_list_tasks("d-tasks")  # still looks connected
+    assert out.ok, out.errors
+    assert [task.task_id for task in out.tasks] == ["t-e-tasks"]
+    assert asked == ["e-tasks"]
+    named = await tools.tasks_list({"server_name": "d-tasks"})
+    assert not named.ok and named.errors
+
+
 async def test_an_error_from_a_connected_server_still_fails_the_list() -> None:
     tools, manager, _asked = _tasks_gateway()
 
@@ -485,6 +531,52 @@ async def test_only_confirmed_cancels_count_as_cancelled(
     # skipped.
     assert (out.cancelled_task_count, out.skipped_task_count) == (1, 3)
     assert out.active_task_count == 0
+    assert "svc" not in manager._clients
+
+
+@pytest.mark.parametrize("restarted", [True, False])
+async def test_an_update_reports_what_its_restart_did_with_the_tasks(
+    restarted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also when the key was deleted meanwhile, and the server is stopped
+    instead of restarted."""
+    tools, manager, sent = _busy_gateway(monkeypatch)
+    config = ResolvedServerConfig(
+        name="svc",
+        source="custom",
+        config=LocalMcpServerConfig(command="npx", args=["-y", "@acme/svc"]),
+    )
+    refusal = LifecycleServerOutput(
+        ok=False,
+        server="svc",
+        action="restart",
+        prior_status="online",
+        new_status="online",
+        message="Server 'svc' requires authentication.",
+        auth_state="missing_auth",
+    )
+    # What the update resolves: before the probe, before the refresh, after it.
+    last = (config, None, "configured") if restarted else (None, refusal, "configured")
+    found = iter([(config, None, "configured")] * 2 + [last])
+    monkeypatch.setattr(
+        tools, "_resolve_lifecycle_target", lambda *_a, **_k: next(found)
+    )
+
+    async def answers(value: Any) -> Any:
+        return value
+
+    monkeypatch.setattr(
+        tools, "_run_update_probe_command", lambda *_a, **_k: answers((True, "ok"))
+    )
+    monkeypatch.setattr(tools, "refresh", lambda *_a: answers(SimpleNamespace(ok=True)))
+    monkeypatch.setattr(
+        handlers, "get_package_version", lambda *_a, **_k: answers(("1.2.3", "npm"))
+    )
+    out = await tools.update_server({"server_name": "svc", "force": True})
+    assert next(found, None) is None
+    assert (out.ok, out.restarted) == (restarted, restarted), out
+    assert sent == list(_ANSWERS)
+    assert (out.cancelled_task_count, out.skipped_task_count) == (1, 3)
     assert "svc" not in manager._clients
 
 
