@@ -123,3 +123,105 @@ def test_nan_and_a_large_flat_result_come_through() -> None:
     assert str(_result({"n": float("nan")})["n"]) == "nan"
     rows = [{"id": n, "price": 9.99, "page": 2} for n in range(5_000)]
     assert _result(rows) == rows
+
+
+# ================================== a URL ends where its JSON string breaks = #
+
+#: Ordinary text whose URL runs into a JSON escape once it is serialized.
+UNCHANGED = [
+    "Link: https://a.test/w?v=1\nTitle: foo",
+    "- [a](https://a.test/w?v=1)\n- [b](https://b.test/w?v=2)\n",
+    "https://a.test/w?v=1\r\nhttps://b.test/w?page=2&z=a:b\nhttps://c.test/\tdone",
+    "https://a.test/?q=caf\u00e9&b=\U0001f600 menu",
+    "https://a.test/?v=1\u00a0price: 9.99\u2028id=7",
+    "https://a.test\nTitle: Foo",
+    "https://a.test/x\n## Heading",
+    "https://a.test/?v=1\n# Heading",
+    'https://a.test/?v=1\tC++ & 100% a=b&&c "q"',
+    "https://a.test/?p=1\nC:\\Users\\bob x",
+    "https://a.test/?v=1\nbob@example.test",
+    "https://a.test/?v=1\n",
+]
+
+
+@pytest.mark.parametrize("depth", range(4))
+@pytest.mark.parametrize("text", UNCHANGED)
+def test_text_after_a_url_comes_through(text: str, depth: int) -> None:
+    out = _result({"t": _nested(text, depth), "code": 404})
+    assert isinstance(out, dict)
+    assert _unnested(out["t"], depth) == text
+
+
+def test_an_escaped_ampersand_in_a_nested_url_comes_through() -> None:
+    """Go's encoder writes `&` as `\\u0026`, so a page link in the text of a
+    result reads `?page=2\\u0026size=5`."""
+    text = r'{"next": "https://api.test/x?page=2\u0026size=5 ", "n": 1}'
+    assert _result({"text": text}) == {"text": text}
+
+
+@pytest.mark.parametrize("depth", range(4))
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("https://a.test/?token=hunter22\nTitle: x", "hunter22"),
+        ("https://a.test/?code=hunter22&v=1\nTitle: x", "hunter22"),
+        ("https://a.test/?v=1\nfoo&token=hunter22 x", "hunter22"),
+        ("https://a.test/?v=1\nfoo&key=hunter22 x", "hunter22"),
+        ("https://a.test/?v=1\nhttps://b.test/?token=hunter22\nx", "hunter22"),
+        ("https://a.test/?v=1\npassword: hunter22", "hunter22"),
+        ("https://a.test\nuser:hunter22@b.test/ x", "hunter22"),
+        ("https://a.test/x\n#hunter22 x", "hunter22"),
+        ("https://a.test/?q=caf\u00e9&token=hunter22 x", "hunter22"),
+        ("https://a.test/?q=1\n%FF%FEhunter: x", "%FF"),
+    ],
+)
+def test_what_was_withheld_after_a_url_stays_withheld(
+    text: str, secret: str, depth: int
+) -> None:
+    assert secret not in json.dumps(_result({"t": _nested(text, depth)}))
+
+
+def test_the_case_of_a_token_read_as_a_host_is_not_put_back() -> None:
+    """The host rule lower-cases what follows the line break, which hides the
+    token from the shape rule. Its own spelling must not come back."""
+    out = _result({"t": "https://a.test\nqZ8vK2mN5pX7wR3tLd9 x"})
+    assert "qZ8vK2mN5pX7wR3tLd9" not in json.dumps(out)
+
+
+def test_a_url_before_an_escaped_quote_is_left_as_it_was() -> None:
+    """Consiliency/pmcp#483 is on hold: beside a redaction, the tail of a URL
+    that a quote ends is not restored, with or without a line break
+    elsewhere."""
+    out = _result(
+        {
+            "t": '<a href="https://a.test/w?v=1">x</a> https://b.test/?v=1\nTitle: foo',
+            "password": "hunter22",
+        }
+    )
+    assert isinstance(out, str)
+    assert "w?v=1%5C" in out and r"b.test/?v=1\nTitle: foo" in out
+    assert "hunter22" not in out
+
+
+def test_text_that_is_not_a_structured_result_is_redacted_as_before() -> None:
+    text = json.dumps({"t": UNCHANGED[0]})
+    assert "v=1%5CnTitle%3A foo" in _result(text)
+    assert "v=1%5CnTitle%3A foo" in _policy().redact_secrets(text)
+    assert "v=1%5CnTitle%3A foo" in sanitize_auth_diagnostic(text)
+
+
+def test_respelling_does_linear_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pmcp import redaction_additive
+
+    def cost(output: Any) -> int:
+        counts = [0]
+        monkeypatch.setattr(redaction_additive, "WORK", counts)
+        _result(output)
+        return counts[0]
+
+    for unit in ("a:b\n", "&", "%C3", "\\", "https://b.test/?v=1\n"):
+        small, large = (
+            cost({"t": "https://a.test/?v=1\n" + unit * count})
+            for count in (1_000, 4_000)
+        )
+        assert large < 5 * small, unit

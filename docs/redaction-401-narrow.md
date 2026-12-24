@@ -302,3 +302,41 @@ dict-to-string trade above (Consiliency/pmcp#483) now also applies to results
 holding one of these shapes. No second URL is needed: a signed URL in an
 attribute (`<img src="…&Signature=…">`) is enough on its own, because its own
 closing `\"` is the tail that is not restored.
+
+## Text after a URL in a structured result (Consiliency/pmcp#410)
+
+`process_output` redacts a structured result as serialized JSON. There a URL
+match runs over JSON escapes: over the `\n` after a URL into the next line, and
+over the `\u00e9` of a query. The URL pass printed `?v=1\nTitle: foo` as
+`?v=1%5CnTitle%3A foo` and `?q=caf\u00e9` as `?q=caf%5Cu00e9`.
+
+Every pass still reads and replaces exactly what it did. Afterwards, for a
+structured result only, the original spelling is put back for:
+
+- each JSON escape in a URL's query, and the `=` after an escaped `&`
+  (`\u0026`, as Go writes it);
+- everything from the first escaped white space, `<`, `>` or `'` on (it ends
+  the URL), and a run of `).,;` just before it.
+
+A part is put back only if it is a respelling of exactly the characters the URL
+pass printed for it, and only if no later pass changed any of them: the parts
+are carried through each pass's recorded edits. So nothing that was withheld can
+appear: not a query value, userinfo or a fragment that the pass read across the
+line break, nor a percent escape whose bytes it lost. Unlike the restore above,
+this one survives redactions elsewhere in the result, because each part is
+checked on its own.
+
+A URL is **not** ended at an escaped quote. The backslash before the quote that
+ends a URL stays `%5C` unless the restore above applies, so the dict-to-string
+trade (Consiliency/pmcp#483) is unchanged.
+
+What is still lost, as before:
+
+- the rest of the line's first word when a secret value, userinfo or a `#`
+  directly touches the line break (`?code=abc\nTitle: x` is
+  `?code=%5BREDACTED%5D x`, and the `#482` in `?v=1\n#482` is dropped). A run of
+  `#` alone, a Markdown heading, is put back;
+- a word that only looks random with the escape's letters before it
+  (`?page=2\u0026per_page=5` in nested JSON);
+- half of a surrogate pair in a query, which stays `%5Cud83d`;
+- string results and `redact_secrets` on JSON text, which are unchanged.

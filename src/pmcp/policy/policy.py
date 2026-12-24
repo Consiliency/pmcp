@@ -27,7 +27,9 @@ from pmcp.types import (
 )
 from pmcp.auth import (
     _URL_TAIL_RECORD,
+    _carry_respelled,
     _registered_then_encodable,
+    _respell,
     _restore_url_tails,
     _sanitize_base,
     _url_tail_restore,
@@ -39,9 +41,13 @@ from pmcp.redaction_additive import (
     URL_RE,
     Edit,
     Span,
+    _clip_to_json_strings,
+    apply_redaction_spans,
     _context_spans,
     carried_view_spans,
+    collect_redaction_spans,
     make_edit,
+    merge_redaction_spans,
     redact_additive,
     transport_spans,
     widen_over_escapes,
@@ -891,7 +897,7 @@ class PolicyManager:
         prefix = encoded[:end].decode("utf-8", errors="ignore")
         return (prefix + marker, True, original_size)
 
-    def redact_secrets(self, output: str) -> str:
+    def redact_secrets(self, output: str, *, json_text: bool = False) -> str:
         """Redact secrets from output.
 
         The redactor's own rules run first, unchanged: the engine's
@@ -912,10 +918,25 @@ class PolicyManager:
         the base pass's and each pattern's recorded edits to the text the
         additive rules read; when a pattern changed anything, the context
         rules' spans of the base output are carried through its edits too.
+
+        With ``json_text``, ``output`` is one serialized JSON document. Every
+        rule reads and replaces exactly what it does without it. Then what
+        the URL rule only spelled differently after a JSON escape, and no
+        other rule changed, gets its spelling back: `?v=1\\nTitle: x` was
+        returned as `?v=1%5CnTitle%3A x` (Consiliency/pmcp#410; see
+        `pmcp.auth._respelled_url_parts`).
         """
         output = encodable(output)
-        with _url_tail_restore() as record:
-            return _restore_url_tails(self._redact_secrets_main(output), record)
+        with _url_tail_restore(json_text=json_text) as record:
+            redacted = self._redact_secrets_main(output)
+            if record.poisoned or not record.respelled:
+                return _restore_url_tails(redacted, record)
+            spans = record.respelled
+            if record.snapshot == redacted:
+                # `_restore_url_tails`, under its own condition. No overlap: a
+                # URL with an escape in it has no restorable tail.
+                spans = sorted([*spans, *record.spans])
+            return _respell(redacted, spans)
 
     def redact_configured_patterns(self, output: str) -> str:
         """Redact what the policy's own `redaction.patterns` match, and
@@ -944,6 +965,9 @@ class PolicyManager:
         record = _URL_TAIL_RECORD.get()
         base = result = _sanitize_base(output)
         pattern_edits: list[list[Edit]] = []
+        for base_edits in (_usable_edits(record) or [])[1:]:
+            assert record is not None
+            record.respelled = _carry_respelled(record.respelled, base_edits)
 
         for regex in self._redaction_regexes:
             edits: list[Edit] = []
@@ -958,6 +982,8 @@ class PolicyManager:
 
             result = regex.sub(replace_match, result)
             pattern_edits.append(edits)
+            if record is not None:
+                record.respelled = _carry_respelled(record.respelled, edits)
 
         edited = any(pattern_edits)
         # Nested spans are dropped only in the text the additive rules read
@@ -976,6 +1002,15 @@ class PolicyManager:
             # edits instead (review A-S5), with the escape views'.
             carried = carried + _context_spans(base, self._pattern_matches)
             carried = transport_spans(carried, pattern_edits, result)
+        if record is not None and record.respelled:
+            # `redact_additive`, one step at a time: the spans it applies are
+            # needed to carry the respelled parts through it.
+            spans = collect_redaction_spans(result, covers=self._pattern_matches)
+            spans += self._additive_spans(result) + carried
+            merged = merge_redaction_spans(result, _clip_to_json_strings(result, spans))
+            replaced = [Edit(a, b, len(new), 0, 0, 0) for a, b, new in merged]
+            record.respelled = _carry_respelled(record.respelled, replaced)
+            return apply_redaction_spans(result, merged)
         return self._redact_additive(result, carried)
 
     def _redact_additive(self, text: str, carried: list[Span] | None = None) -> str:
@@ -1067,7 +1102,9 @@ class PolicyManager:
         elif configured_patterns_only:
             final_str = self.redact_configured_patterns(truncated_str)
         else:
-            final_str = self.redact_secrets(truncated_str)
+            final_str = self.redact_secrets(
+                truncated_str, json_text=not isinstance(output, str)
+            )
 
         # Withhold overflow rather than slicing through a replacement. A cut
         # preview is always text, even if it happens to parse.
