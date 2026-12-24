@@ -57,7 +57,7 @@ def run(tree: Path, tmp: Path, label: str, tests: list[str], limit: int = 600) -
     return "\n".join([f"### {label}: exit={code} :: {total}", *shown])
 
 
-def proof(tmp: Path, number: int, head: str, base: str, shims: tuple = (), only: tuple = ()) -> str:
+def proof(tmp: Path, number: int, head: str, base: str, shims: tuple = (), only: tuple = (), stubs: tuple = ()) -> str:
     """The change's test files at its head, then with its non-test files as before."""
     tree = checkout(tmp, head, base)
     changed = sh(tree, "git", "diff", "--name-status", "--no-renames", base, head).splitlines()
@@ -85,5 +85,8 @@ def proof(tmp: Path, number: int, head: str, base: str, shims: tuple = (), only:
         path = tree / name
         assert path.read_text().count(before) == 1
         path.write_text(path.read_text().replace(before, after))
+    for name, text in stubs:  # names the old source lacks, so that tests import
+        path = tree / name
+        path.write_text((path.read_text() if path.exists() else "") + text)
     report.append(run(tree, tmp, "WITHOUT the change", tests))
     return "\n".join(report)
