@@ -39,7 +39,11 @@ from pmcp.types import (
     StartupPolicyPreview,
     StartupPolicySource,
 )
-from pmcp.home_identity import optional_operator_home, spelled_home
+from pmcp.home_identity import (
+    home_is_unknown,
+    optional_operator_home,
+    spelled_home,
+)
 from pmcp.project_consent import ConsentDecision, log_refusal, read_and_gate
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
 
@@ -82,10 +86,13 @@ def _env_pmcp_config_path() -> str | None:
 # HOME (e.g. in tests, or a re-homed process) would be ignored. Use
 # default_user_config_paths() instead, which resolves Path.home() at call time
 # (mirrors manifest/loader.py's overlay path handling).
-DEFAULT_USER_CONFIG_PATHS = [
-    spelled_home() / ".mcp.json",
-    spelled_home() / ".claude" / ".mcp.json",
-]
+# Empty when there was no home directory at import (Consiliency/pmcp#382).
+_IMPORT_HOME = spelled_home()
+DEFAULT_USER_CONFIG_PATHS: list[Path] = (
+    []
+    if _IMPORT_HOME is None
+    else [_IMPORT_HOME / ".mcp.json", _IMPORT_HOME / ".claude" / ".mcp.json"]
+)
 
 
 def default_user_config_paths() -> list[Path]:
@@ -814,7 +821,14 @@ def _select_policy_source(
     sources: Sequence[LoadedConfigSource],
 ) -> LoadedConfigSource | None:
     if operation.path:
-        target = Path(operation.path).expanduser()
+        try:
+            target = Path(operation.path).expanduser()
+        except RuntimeError:
+            if not home_is_unknown():
+                raise
+            # `~` with no home directory to stand for (Consiliency/pmcp#382):
+            # it names no file, and is never taken as a literal `~`.
+            return None
         for source in sources:
             if source.path == target:
                 return source

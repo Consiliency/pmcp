@@ -6,6 +6,7 @@ spawn another instance of the gateway, preventing infinite recursion.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import stat
@@ -353,9 +354,23 @@ def acquire_singleton_lock(lock_dir: Path | str | None = None) -> bool:
     if lock_dir is None:
         # Home-scoped (Consiliency/pmcp#372 round 22): refused while a
         # checkout controls the home directory.
-        from pmcp.home_identity import home_path
+        from pmcp.home_identity import (
+            HOME_UNKNOWN,
+            HomeInsideCheckoutError,
+            home_is_unknown,
+            home_path,
+        )
 
-        lock_dir = home_path(".pmcp")
+        try:
+            lock_dir = home_path(".pmcp")
+        except HomeInsideCheckoutError as exc:
+            if not home_is_unknown():
+                raise
+            # There is no home to keep the default lock in, and no other
+            # directory is safe to guess (Consiliency/pmcp#382).
+            raise HomeInsideCheckoutError(
+                errno.EPERM, f"{HOME_UNKNOWN}, or pass --lock-dir"
+            ) from exc
     elif isinstance(lock_dir, str):
         lock_dir = Path(lock_dir)
 
