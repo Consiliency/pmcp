@@ -228,8 +228,13 @@ class _FrozenDefault(tuple[Path, ...]):
 # exact object, the live home is used; if a caller replaced it, that caller's
 # value is used verbatim and the live home is never consulted. Immutable, so an
 # in-place mutation raises instead of being silently ignored.
+# With no home directory at import (Consiliency/pmcp#382) it is an EMPTY
+# `_FrozenDefault` -- still its own object, never the shared `()`.
+_IMPORT_HOME = _spelled_home()
 USER_POLICY_PATHS: Sequence[Path] = _FrozenDefault(
-    _spelled_home() / tail for tail in _USER_POLICY_TAILS
+    ()
+    if _IMPORT_HOME is None
+    else tuple(_IMPORT_HOME / tail for tail in _USER_POLICY_TAILS)
 )
 _FROZEN_USER_POLICY_PATHS = USER_POLICY_PATHS
 

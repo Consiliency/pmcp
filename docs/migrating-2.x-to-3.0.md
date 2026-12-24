@@ -609,6 +609,15 @@ and `Fatal error: [Errno 1] …` repeating that reason. Started with `--lock-dir
 `PMCP_LOCK_DIR`) naming a directory outside any checkout, it runs without those files. 2.7.3 used whatever `HOME` named. Only you set `HOME`, so a
 spelling pmcp cannot judge exactly is refused rather than guessed at.
 
+**With no home directory at all.** `HOME` may be unset for a user with no passwd entry,
+as in a container run with an arbitrary uid. pmcp 4.0.1 and earlier did not start there.
+Later versions start and print once on stderr: `pmcp: Ignoring the operator's files under
+the home directory: the home directory could not be determined; set HOME to a plain
+absolute path. No user policy applies.` Your `~/.claude/gateway-policy.yaml` is not read
+then, so name the policy with `--policy` if the gateway must have one. The gateway also
+needs `--lock-dir` (or `PMCP_LOCK_DIR`): without it, it exits with status 1 and asks you to
+set `HOME` or pass `--lock-dir`.
+
 **What to do.** Set `HOME` to the absolute path of your home directory, with no `.` or
 `..`, in the environment that starts pmcp -- your shell, a systemd unit, a container
 image:

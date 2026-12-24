@@ -11,7 +11,9 @@ cannot. So:
    else is not the operator's: every home-scoped file and every trust and
    approval decision is refused, with one value-free line asking for a plain
    absolute HOME. (HOME unset falls back to the passwd entry, as pathlib does;
-   that value passes the same test.)
+   that value passes the same test. With no passwd entry either there is no
+   home at all: ``None`` here, never a path, and refused the same way --
+   see Consiliency/pmcp#382.)
 2. **Every link on the way.** Every symlink met while resolving HOME, at any
    depth -- a link in HOME's spelling, a link inside that link's target, and
    so on, with ``..`` in a target applied after the earlier links -- must be
@@ -117,8 +119,19 @@ def _is_plain(spelled: str) -> bool:
 _SPELLING: tuple[tuple[object, ...], str] | None = None
 
 
-def _home_spelling() -> str:
-    """HOME as spelled. pathlib drops ``.`` components, so the raw value
+def _system_home() -> Path | None:
+    """What pathlib calls home, or ``None`` when it finds none: HOME unset and
+    no passwd entry (a container's arbitrary uid), or HOME only a ``~``
+    (Consiliency/pmcp#382)."""
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
+def _home_spelling() -> str | None:
+    """HOME as spelled, or ``None`` while there is none (never remembered: it is
+    asked again every time). pathlib drops ``.`` components, so the raw value
     ``expanduser`` reads (``HOME``; ``USERPROFILE`` on Windows; else the
     passwd entry) is used when it is the one pathlib read.
 
@@ -137,7 +150,10 @@ def _home_spelling() -> str:
     memo = _SPELLING
     if memo is not None and memo[0] == key:
         return memo[1]
-    home = os.fspath(Path.home())
+    found = _system_home()
+    if found is None:
+        return None
+    home = os.fspath(found)
     raw = os.path.expanduser("~")
     spelled = raw if os.fspath(Path(raw)) == home else home
     _SPELLING = (key, spelled) if (key[2] or key[3]) else None
@@ -238,8 +254,9 @@ def forget_home_verdicts() -> None:
     _SPELLING = None
 
 
-def _judge(spelled: str) -> _Verdict:
+def _judge(spelled: str | None) -> _Verdict:
     """Rules 1-3 for ``spelled``; ``real`` is ``None`` unless all pass.
+    ``None`` -- there is no home -- passes nothing.
 
     Cached per process: a verdict is reused only while everything it read
     still reads the same -- each prefix's ``lstat`` (identity and type),
@@ -249,6 +266,8 @@ def _judge(spelled: str) -> _Verdict:
     absent (Consiliency/pmcp#372 round 26). A spelling that is not plain, or
     that the system cannot resolve, is judged every time.
     """
+    if spelled is None:
+        return _Verdict(None)
     key = (spelled, id(os), id(has_checkout_marker))
     hit = _VERDICTS.get(key)
     if hit is not None and _still_seen(hit[0]):
@@ -489,6 +508,11 @@ HOME_NOT_PLAIN = (
     "HOME is not a plain absolute path the system resolves; "
     "set HOME to a plain absolute path"
 )
+#: What the operator is told while there is no home directory at all. The
+#: refusal's ``reason`` stays :data:`HOME_NOT_PLAIN`, the one readers decide on.
+HOME_UNKNOWN = (
+    "the home directory could not be determined; set HOME to a plain absolute path"
+)
 _WARNED_HOME = False
 
 
@@ -507,8 +531,9 @@ class HomeInsideCheckoutError(PermissionError):
         )
 
 
-def _refusal(spelled: str | None = None) -> str | None:
-    verdict = _judge(_home_spelling() if spelled is None else spelled)
+def _refusal(spelled: str | None) -> str | None:
+    """Why ``spelled`` (``None``: there is no home) is not the operator's."""
+    verdict = _judge(spelled)
     if verdict.real is not None:
         return None
     return _HOME_REFUSAL if verdict.checkout is not None else HOME_NOT_PLAIN
@@ -520,12 +545,19 @@ def reset_home_warning() -> None:
     _WARNED_HOME = False
 
 
-def _refuse(reason: str) -> NoReturn:
+def home_is_unknown() -> bool:
+    """Is there no home directory at all? For wording a refusal only: every
+    gate here already refuses then."""
+    return _home_spelling() is None
+
+
+def _refuse(reason: str, *, unknown: bool = False) -> NoReturn:
     global _WARNED_HOME
     if not _WARNED_HOME:
         _WARNED_HOME = True
         print(
-            f"pmcp: Ignoring the operator's files under the home directory: {reason}",
+            "pmcp: Ignoring the operator's files under the home directory: "
+            f"{HOME_UNKNOWN + '. No user policy applies.' if unknown else reason}",
             file=_sys.stderr,
         )
     raise HomeInsideCheckoutError(_errno.EPERM, reason)
@@ -533,10 +565,14 @@ def _refuse(reason: str) -> NoReturn:
 
 def operator_home() -> Path:
     """HOME, only while it is the operator's; otherwise raise (a PermissionError)."""
-    reason = _refusal()
+    spelled = _home_spelling()
+    reason = _refusal(spelled)
     if reason is not None:
-        _refuse(reason)
-    return Path.home()
+        _refuse(reason, unknown=spelled is None)
+    home = _system_home()
+    if home is None:  # the passwd entry went away since it was judged
+        _refuse(HOME_NOT_PLAIN, unknown=True)
+    return home
 
 
 class HomePin:
@@ -583,7 +619,9 @@ def optional_home_path(*parts: str) -> Path | None:
     return None if home is None else home.joinpath(*parts)
 
 
-def spelled_home() -> Path:
+def spelled_home() -> Path | None:
     """HOME as spelled, UNCHECKED: only for frozen import-time constants that
-    the documented test seams compare by identity and never read at runtime."""
-    return Path.home()
+    the documented test seams compare by identity and never read at runtime.
+    ``None`` while there is no home: such a constant is then empty, and pmcp
+    still imports (Consiliency/pmcp#382)."""
+    return _system_home()
