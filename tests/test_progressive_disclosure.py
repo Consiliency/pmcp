@@ -10,18 +10,38 @@ Each test scenario follows:
 4. Invoke - Use `gateway.invoke` to execute the tool
 
 Run with: pytest tests/test_progressive_disclosure.py -v
+
+The scenarios use the operator's own configuration: importing this module
+reads it, and where it names playwright or context7 they are really started.
+To run without them, give the process a HOME of its own and no ``PMCP_*``
+variables before pytest starts; a fixture here would be too late.
+
+The fixture and every test share one event loop, the module's
+(Consiliency/pmcp#361). A ``ClientManager`` belongs to the loop that connected
+it: on a loop per test, a request waited on a reader that was not running, and
+its outbound writer died unretrieved, reported by whichever later test the
+garbage collector ran in. So no test or class here carries an ``asyncio`` mark
+of its own -- the nearest mark wins, and a bare one means a loop per test.
 """
 
 from __future__ import annotations
 
-import pytest
-
+import asyncio
+import contextlib
+import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
+
+import pytest
+import pytest_asyncio
 
 from pmcp.client.manager import ClientManager
 from pmcp.config.loader import load_configs
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
+from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+
+pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 
 def get_all_configs():
@@ -59,7 +79,22 @@ skip_no_context7 = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
+@contextlib.asynccontextmanager
+async def _connected_gateway(
+    configs: list[ResolvedServerConfig],
+) -> AsyncIterator[GatewayTools]:
+    """The gateway's tools over ``configs``, disconnected on the way out."""
+    manager = ClientManager()
+    try:
+        errors = await manager.connect_all(configs)
+        if errors:
+            print(f"Connection errors: {errors}")
+        yield GatewayTools(client_manager=manager, policy_manager=PolicyManager())
+    finally:
+        await manager.disconnect_all()
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def gateway_with_servers():
     """Set up gateway with real servers for integration testing."""
     configs = get_all_configs()
@@ -69,21 +104,94 @@ async def gateway_with_servers():
     if not configs:
         pytest.skip("Neither playwright nor context7 servers configured")
 
-    policy = PolicyManager()
-    manager = ClientManager()
-
-    try:
-        errors = await manager.connect_all(configs)
-        if errors:
-            print(f"Connection errors: {errors}")
-
-        tools = GatewayTools(
-            client_manager=manager,
-            policy_manager=policy,
-        )
+    async with _connected_gateway(configs) as tools:
         yield tools
-    finally:
-        await manager.disconnect_all()
+
+
+#: One tool, ``ping_first``. Before it answers, it pings its client: the reply
+#: is what creates the client's outbound queue and writer task.
+_LOCAL_SERVER = r"""
+import json, sys
+
+def send(**frame):
+    print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if "id" not in msg or method is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": msg["params"]["protocolVersion"],
+                  "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "local", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping_first", "description": "pings first",
+                             "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        send(id=f"ping-{msg['id']}", method="ping")
+        while json.loads(sys.stdin.readline()).get("id") != f"ping-{msg['id']}":
+            pass
+        result = {"content": [{"type": "text", "text": "pinged"}]}
+    else:
+        result = {}
+    send(id=msg["id"], result=result)
+"""
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def gateway_with_local_server() -> AsyncIterator[GatewayTools]:
+    """The same gateway over a local server: no network, no operator config."""
+    config = ResolvedServerConfig(
+        name="local",
+        source="project",
+        config=LocalMcpServerConfig(command=sys.executable, args=["-c", _LOCAL_SERVER]),
+    )
+    async with _connected_gateway([config]) as tools:
+        yield tools
+
+
+class TestOneLoop:
+    """The fixture and its tests run on one loop (Consiliency/pmcp#361).
+
+    Unlike the scenarios, these run everywhere: they are what checks the
+    arrangement the scenarios depend on."""
+
+    @pytest.mark.parametrize("call", [1, 2])
+    async def test_the_gateway_is_used_on_the_loop_that_connected_it(
+        self, gateway_with_local_server: GatewayTools, call: int
+    ) -> None:
+        """Two tests, one connection. On a loop of its own, the first would
+        wait for a reader that is not running until the call timed out."""
+        result = await gateway_with_local_server.invoke(
+            {"tool_id": "local::ping_first", "arguments": {}}
+        )
+        assert result.ok, result.errors
+        client = gateway_with_local_server._client_manager._clients["local"]
+        assert client.read_task is not None and client.outbound_writer is not None
+        for task in (client.read_task, client.outbound_writer):
+            assert task.get_loop() is asyncio.get_running_loop()
+            assert not task.done()
+
+    async def test_no_test_here_asks_for_a_loop_of_its_own(self) -> None:
+        """A bare ``@pytest.mark.asyncio`` would override the module's."""
+        assert pytestmark.kwargs == {"loop_scope": "module"}
+        module = sys.modules[__name__]
+        classes = [c for n, c in vars(module).items() if n.startswith("Test")]
+        tests = [
+            f
+            for owner in (module, *classes)
+            for n, f in vars(owner).items()
+            if n.startswith("test_")
+        ]
+        assert len(classes) > 5 and len(tests) > 25
+        marked = [
+            marked.__qualname__
+            for marked in (*classes, *tests)
+            for mark in getattr(marked, "pytestmark", [])
+            if mark.name == "asyncio"
+        ]
+        assert marked == []
 
 
 class TestScenario7_LibraryDocumentation:
@@ -97,7 +205,6 @@ class TestScenario7_LibraryDocumentation:
     """
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_search_documentation_library(self, gateway_with_servers):
         """Step 1: Search for documentation-related tools."""
         result = await gateway_with_servers.catalog_search(
@@ -117,7 +224,6 @@ class TestScenario7_LibraryDocumentation:
         )
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_describe_resolve_library_id(self, gateway_with_servers):
         """Step 2: Get full schema for resolve-library-id."""
         result = await gateway_with_servers.describe(
@@ -133,7 +239,6 @@ class TestScenario7_LibraryDocumentation:
         assert len(result.args) > 0
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_invoke_resolve_library_id(self, gateway_with_servers):
         """Step 3: Invoke resolve-library-id for React."""
         result = await gateway_with_servers.invoke(
@@ -153,7 +258,6 @@ class TestScenario7_LibraryDocumentation:
             print(f"  Errors: {result.errors}")
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_describe_query_docs(self, gateway_with_servers):
         """Step 4: Get full schema for query-docs."""
         result = await gateway_with_servers.describe(
@@ -168,7 +272,6 @@ class TestScenario7_LibraryDocumentation:
         assert result.tool_name == "query-docs"
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_invoke_query_docs(self, gateway_with_servers):
         """Step 5: Invoke query-docs for React."""
         result = await gateway_with_servers.invoke(
@@ -201,7 +304,6 @@ class TestScenario1_WebNavigation:
     """
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_navigate_website(self, gateway_with_servers):
         """Step 1: Search for navigation-related tools."""
         result = await gateway_with_servers.catalog_search(
@@ -219,7 +321,6 @@ class TestScenario1_WebNavigation:
         )
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_describe_browser_navigate(self, gateway_with_servers):
         """Step 2: Get full schema for browser_navigate."""
         result = await gateway_with_servers.describe(
@@ -240,7 +341,6 @@ class TestScenario1_WebNavigation:
         reason="Integration test: requires running Playwright browser service"
     )
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_invoke_browser_navigate(self, gateway_with_servers):
         """Step 3: Navigate to example.com."""
         result = await gateway_with_servers.invoke(
@@ -260,7 +360,6 @@ class TestScenario1_WebNavigation:
             print(f"  Errors: {result.errors}")
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_screenshot(self, gateway_with_servers):
         """Step 4: Search for screenshot tools."""
         result = await gateway_with_servers.catalog_search({"query": "screenshot"})
@@ -276,7 +375,6 @@ class TestScenario1_WebNavigation:
         reason="Integration test: requires running Playwright browser service"
     )
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_invoke_browser_take_screenshot(self, gateway_with_servers):
         """Step 5: Take a screenshot."""
         result = await gateway_with_servers.invoke(
@@ -308,7 +406,6 @@ class TestScenario2_FormInteraction:
     """
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_fill_form(self, gateway_with_servers):
         """Step 1: Search for form-filling tools."""
         result = await gateway_with_servers.catalog_search({"query": "fill form"})
@@ -321,7 +418,6 @@ class TestScenario2_FormInteraction:
         assert len(result.results) > 0, "Expected to find form tools"
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_describe_browser_type(self, gateway_with_servers):
         """Step 2: Get schema for browser_type."""
         result = await gateway_with_servers.describe(
@@ -335,7 +431,6 @@ class TestScenario2_FormInteraction:
         assert result.tool_name == "browser_type"
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_click_button(self, gateway_with_servers):
         """Step 3: Search for click tools."""
         result = await gateway_with_servers.catalog_search({"query": "click button"})
@@ -359,7 +454,6 @@ class TestScenario3_PageDebugging:
     """
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_console_logs(self, gateway_with_servers):
         """Step 1: Search for console-related tools."""
         result = await gateway_with_servers.catalog_search({"query": "console logs"})
@@ -369,7 +463,6 @@ class TestScenario3_PageDebugging:
             print(f"  - {card.tool_id}: {card.short_description}")
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_network_requests(self, gateway_with_servers):
         """Step 2: Search for network tools."""
         result = await gateway_with_servers.catalog_search(
@@ -392,7 +485,6 @@ class TestScenario4_ElementInteraction:
     """
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_click_element(self, gateway_with_servers):
         """Step 1: Search for click tools."""
         result = await gateway_with_servers.catalog_search({"query": "click element"})
@@ -402,7 +494,6 @@ class TestScenario4_ElementInteraction:
             print(f"  - {card.tool_id}: {card.short_description}")
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_describe_browser_click(self, gateway_with_servers):
         """Step 2: Get schema for browser_click."""
         result = await gateway_with_servers.describe(
@@ -416,7 +507,6 @@ class TestScenario4_ElementInteraction:
         assert result.tool_name == "browser_click"
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_drag_drop(self, gateway_with_servers):
         """Step 3: Search for drag tools."""
         result = await gateway_with_servers.catalog_search({"query": "drag drop"})
@@ -436,7 +526,6 @@ class TestScenario5_TabManagement:
     """
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_tabs(self, gateway_with_servers):
         """Step 1: Search for tab tools."""
         result = await gateway_with_servers.catalog_search({"query": "tabs"})
@@ -446,7 +535,6 @@ class TestScenario5_TabManagement:
             print(f"  - {card.tool_id}: {card.short_description}")
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_describe_browser_tabs(self, gateway_with_servers):
         """Step 2: Get schema for browser_tabs."""
         result = await gateway_with_servers.describe(
@@ -460,7 +548,6 @@ class TestScenario5_TabManagement:
         assert result.tool_name == "browser_tabs"
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_resize_window(self, gateway_with_servers):
         """Step 3: Search for resize tools."""
         result = await gateway_with_servers.catalog_search({"query": "resize window"})
@@ -481,7 +568,6 @@ class TestScenario6_WaitingAndDialogs:
     """
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_wait(self, gateway_with_servers):
         """Step 1: Search for wait tools."""
         result = await gateway_with_servers.catalog_search({"query": "wait"})
@@ -491,7 +577,6 @@ class TestScenario6_WaitingAndDialogs:
             print(f"  - {card.tool_id}: {card.short_description}")
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_search_dialog_popup(self, gateway_with_servers):
         """Step 2: Search for dialog tools."""
         result = await gateway_with_servers.catalog_search({"query": "dialog popup"})
@@ -511,7 +596,6 @@ class TestScenario8_LibraryConcepts:
     """
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_search_library_docs(self, gateway_with_servers):
         """Step 1: Search for library docs tools."""
         result = await gateway_with_servers.catalog_search({"query": "library docs"})
@@ -521,7 +605,6 @@ class TestScenario8_LibraryConcepts:
             print(f"  - {card.tool_id}: {card.short_description}")
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_invoke_query_docs_conceptual(self, gateway_with_servers):
         """Step 2: Get conceptual docs about React hooks."""
         # Query docs for conceptual information about hooks
@@ -547,7 +630,6 @@ class TestToolsCoverageMatrix:
     """Verify coverage of all HIGH priority tools."""
 
     @skip_no_playwright
-    @pytest.mark.asyncio
     async def test_high_priority_playwright_tools_searchable(
         self, gateway_with_servers
     ):
@@ -573,7 +655,6 @@ class TestToolsCoverageMatrix:
             print(f"  {tool_name}: {'✓' if found else '✗'}")
 
     @skip_no_context7
-    @pytest.mark.asyncio
     async def test_high_priority_context7_tools_searchable(self, gateway_with_servers):
         """Verify HIGH priority Context7 tools are searchable."""
         high_priority_tools = [

@@ -2631,6 +2631,33 @@ async def test_a_refresh_in_flight_through_abandonment_spawns_nothing(
         await _drain(mgr)
 
 
+async def _connect_watching_retries(
+    mgr: ClientManager, cfg: ResolvedServerConfig
+) -> tuple[list[str], int, list[float]]:
+    """`connect_server`'s errors, how many attempts it made, and every delay
+    it slept. The sleeps return at once: a retry is seen by the call, never by
+    the time it took (Consiliency/pmcp#400)."""
+    attempts = 0
+    backoffs: list[float] = []
+    real_connect, real_sleep = mgr._connect_server, asyncio.sleep
+
+    async def counting_connect(*args: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        await real_connect(*args, **kwargs)
+
+    async def noting_sleep(delay: float, *_args: Any, **_kwargs: Any) -> None:
+        backoffs.append(delay)
+        await real_sleep(0)
+
+    with (
+        patch.object(mgr, "_connect_server", counting_connect),
+        patch.object(manager_mod.asyncio, "sleep", noting_sleep),
+    ):
+        errors = await asyncio.wait_for(mgr.connect_server(cfg), _HANG_GUARD_S)
+    return errors, attempts, backoffs
+
+
 async def test_a_connect_after_abandonment_is_refused_without_retrying(
     tmp_path: Path,
 ) -> None:
@@ -2648,14 +2675,26 @@ async def test_a_connect_after_abandonment_is_refused_without_retrying(
         ),
     )
     mgr.abandon_all_now()
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    errors = await asyncio.wait_for(mgr.connect_server(cfg), _HANG_GUARD_S)
-    elapsed = loop.time() - started
+    errors, attempts, backoffs = await _connect_watching_retries(mgr, cfg)
     assert len(errors) == 1 and "abandoned" in errors[0], errors
-    assert elapsed < manager_mod.RETRY_DELAYS[0], f"retried: {elapsed:.2f}s"
+    assert backoffs == [], f"slept before a retry: {backoffs}"
+    assert attempts == 1, f"retried: {attempts} attempts"
     assert _spawns(counter) == 0
     assert mgr._clients == {} and mgr._connect_tasks == {}
+
+
+async def test_an_ordinary_connect_failure_is_seen_retrying(tmp_path: Path) -> None:
+    """The control for the test above: a failure that IS retried reaches the
+    watched sleep, with the real delays, once per retry. If the backoff ever
+    moves off `asyncio.sleep`, this fails instead of the test above passing
+    without looking."""
+    mgr = ClientManager()
+    cfg = _stdio_config("srv")
+    with patch.object(mgr, "_connect_stdio", side_effect=RuntimeError("refused")):
+        errors, attempts, backoffs = await _connect_watching_retries(mgr, cfg)
+    assert len(errors) == 1 and "refused" in errors[0], errors
+    assert attempts == manager_mod.MAX_CONNECTION_RETRIES
+    assert backoffs == manager_mod.RETRY_DELAYS[: attempts - 1]
 
 
 async def test_adoption_after_abandonment_is_refused_and_registers_nothing() -> None:
