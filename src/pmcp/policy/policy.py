@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pmcp.argument_errors import exception_text
 from pmcp.home_identity import spelled_home as _spelled_home
 from pmcp.project_consent import log_refusal, read_and_gate
-from pmcp.secret_registry import bound_nesting
+from pmcp.secret_registry import bound_nesting, keep_every_entry
 from pmcp.types import (
     GatewayPolicy,
     PackagePolicy,
@@ -350,6 +350,12 @@ def _output_text(output: Any) -> str:
         return json.dumps(output, indent=2)
     except RecursionError:
         return json.dumps(bound_nesting(output), indent=2)
+
+
+def _every_pair(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """An `object_pairs_hook` that keeps a repeated key's entries. Which of
+    two equal keys was redacted is not known here, so the first keeps it."""
+    return keep_every_entry([(key, item, False) for key, item in pairs])
 
 
 def _utf8(text: str) -> bytes:
@@ -1130,7 +1136,8 @@ class PolicyManager:
         # forms are matched.
         # Text that has no UTF-8 encoding is given one here, so that neither
         # the size check, a redaction rule nor the caller's reply raises on it.
-        output_str = _registered_then_encodable(_output_text(output))
+        output_text = _output_text(output)
+        output_str = _registered_then_encodable(output_text)
         truncated_str, truncated, raw_size = self.truncate_output(output_str, max_bytes)
 
         # Redact if requested
@@ -1160,7 +1167,15 @@ class PolicyManager:
                 truncated = True
         if not truncated and not isinstance(output, str):
             try:
-                result = load_json(final_str, source="redacted output")
+                # Two keys that were redacted to the same text stay two
+                # entries. In text no redaction changed, keys are the source's.
+                result = load_json(
+                    final_str,
+                    source="redacted output",
+                    object_pairs_hook=(
+                        None if final_str == output_text else _every_pair
+                    ),
+                )
             except json.JSONDecodeError:
                 # Keep as text if redaction broke JSON.
                 pass

@@ -10,7 +10,12 @@ import pytest
 
 from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
 from pmcp.policy.policy import PolicyManager
-from pmcp.secret_registry import register_secret_value
+from pmcp.secret_registry import (
+    keep_every_entry,
+    redact_registered_in,
+    redact_registered_in_place,
+    register_secret_value,
+)
 from pmcp.types import InvokeOutput
 
 BIG = 10**8
@@ -275,3 +280,94 @@ def test_a_key_withheld_beside_a_quoted_value_stays_withheld() -> None:
     out = _result({"t": 'password="x9yzq"', "qZ8vK2mN5pX7wR3tLd9": 1})
     assert "qZ8vK2mN5pX7wR3tLd9" not in json.dumps(out)
     assert isinstance(out, dict)
+
+
+# ================================== two redacted keys stay two entries ==== #
+
+
+def test_two_redacted_keys_stay_two_entries() -> None:
+    out = _result(
+        {
+            "ghp_aaaaaaaaaaaa": 1,
+            "id": 7,
+            "ghp_bbbbbbbbbbbb": 2,
+            "in": {"key ghp_cccccccccccc": 3, "key ghp_dddddddddddd": 4},
+            "ghp_eeeeeeeeeeee": 5,
+        }
+    )
+    assert list(out.items()) == [
+        ("[REDACTED]", 1),
+        ("id", 7),
+        ("[REDACTED] (2)", 2),
+        ("in", {"key [REDACTED]": 3, "key [REDACTED] (2)": 4}),
+        ("[REDACTED] (3)", 5),
+    ]
+
+
+def test_the_number_never_takes_a_real_key() -> None:
+    out = _result(
+        {"ghp_aaaaaaaaaaaa": 1, "ghp_bbbbbbbbbbbb": 2, "[REDACTED] (2)": "real"}
+    )
+    assert out == {"[REDACTED]": 1, "[REDACTED] (3)": 2, "[REDACTED] (2)": "real"}
+
+
+def test_the_number_comes_from_the_position_alone() -> None:
+    names = ["ghp_aaaaaaaaaaaa", "ghp_bbbbbbbbbbbb", "ghp_cccccccccccc"]
+    results = [
+        _result({name: n for n, name in enumerate(order)})
+        for order in (names, names[::-1])
+    ]
+    assert results[0] == results[1]
+
+
+def test_a_redacted_result_is_not_renumbered() -> None:
+    once = _result({f"ghp_{n:012d}": n for n in range(3)})
+    assert _result(once) == once
+
+
+def test_keys_that_were_not_redacted_are_the_sources() -> None:
+    assert _result({1: "a", "1": "b", "2": 3}) == {"1": "b", "2": 3}
+
+
+def _registered_in_place(value: dict[Any, Any]) -> Any:
+    value = dict(value)
+    redact_registered_in_place(value)
+    return value
+
+
+@pytest.mark.parametrize("redact", [redact_registered_in, _registered_in_place])
+def test_registered_keys_stay_separate_entries(redact: Any) -> None:
+    """A key redaction did not change keeps its name wherever it stands."""
+    register_secret_value("quokkawombat1")
+    register_secret_value("8675309867")
+    out = redact(
+        {
+            "quokkawombat1": 1,
+            8675309867: 2,
+            "[REDACTED] (2)": "real",
+            "[REDACTED]": "own",
+            "a": {"x quokkawombat1": 3, "x 8675309867": 4},
+        }
+    )
+    assert list(out.items()) == [
+        ("[REDACTED] (3)", 1),
+        ("[REDACTED] (4)", 2),
+        ("[REDACTED] (2)", "real"),
+        ("[REDACTED]", "own"),
+        ("a", {"x [REDACTED]": 3, "x [REDACTED] (2)": 4}),
+    ]
+
+
+def test_registered_keys_stay_separate_in_a_result() -> None:
+    register_secret_value("quokkawombat1")
+    register_secret_value("numbatdingo22")
+    out = _result({"quokkawombat1": 1, "numbatdingo22": 2}, redact=False)
+    assert out == {"[REDACTED]": 1, "[REDACTED] (2)": 2}
+
+
+def test_many_equal_keys_are_numbered_in_linear_time() -> None:
+    count = 20_000
+    entries = [("[REDACTED]", n, False) for n in range(count)]
+    entries += [(f"[REDACTED] ({n})", -n, True) for n in range(2, count)]
+    out = keep_every_entry(entries)
+    assert len(out) == len(entries) and out["[REDACTED] (2)"] == -2

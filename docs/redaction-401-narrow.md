@@ -361,3 +361,15 @@ random, for example. Not covered: a bare number or a nested object under a
 secret key (`{"password": 12345678}`, `{"password": {"nested": "x"}}`), which are
 left visible, and `Authorization: Bearer x` at the end of a string, where the
 base pass takes the closing quote.
+
+## Keys that redaction makes equal (Consiliency/pmcp#409, #502)
+
+A key can be withheld whole or in part. When two keys of one object end up
+equal, the later ones are numbered: `[REDACTED]`, `[REDACTED] (2)`. The number
+counts equal keys in the order they stand and skips names the object already
+has, so it says nothing about the value. The exact redaction of resolved
+secrets knows which keys it changed: a key it did not change always keeps its
+name. A structured result is parsed again from redacted text, where that is not
+known, so there a real key that is literally `[REDACTED]` gets the number when it
+stands after a withheld one. Text results are not parsed and keep both keys as
+they are.
