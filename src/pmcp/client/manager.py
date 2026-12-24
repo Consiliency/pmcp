@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import random
 import re
+from secrets import randbelow
 import signal
 import string
 import time
@@ -715,6 +716,10 @@ def parse_request_id(request_id: str) -> tuple[str, int] | None:
     except ValueError:
         return None
 
+
+#: The largest request id pmcp sends: every integer up to it is exact in a
+#: server that reads JSON numbers as doubles, as JavaScript does.
+MAX_REQUEST_ID = 2**53 - 1
 
 #: Value-free text of a refused reserved-name peer (no name is echoed).
 RESERVED_NAME_REFUSAL = (
@@ -2041,7 +2046,6 @@ class ClientManager:
         # depth so overlapping reconciles of the same name nest correctly. Keyed
         # by server so a reconcile of A never swallows a genuine publish for B.
         self._catalog_suppressed: dict[str, int] = {}
-        self._request_counters: dict[str, int] = {}
         # Every tracked downstream task. Read-only mapping: `_record_task` is
         # the one writer (`TaskRegistry.put`), and `put` applies the per-server
         # and total caps (Consiliency/pmcp#338).
@@ -2674,10 +2678,16 @@ class ClientManager:
             )
         ]
 
-    def _next_request_id(self, server_name: str) -> int:
-        request_id = self._request_counters.get(server_name, 0) + 1
-        self._request_counters[server_name] = request_id
-        return request_id
+    @staticmethod
+    def _next_request_id(managed: ManagedClient) -> int:
+        """An id for a new request on ``managed``: random, and not one it is
+        waiting on. A server that prints what a caller sent would otherwise let
+        that caller answer another one's request: the text only has to hold a
+        response frame with the next id (Consiliency/pmcp#328)."""
+        while True:
+            request_id = randbelow(MAX_REQUEST_ID) + 1
+            if request_id not in managed.pending_requests:
+                return request_id
 
     def register_lazy_configs(self, configs: list[ResolvedServerConfig]) -> None:
         """Register configs for lazy (on-demand) server connections.
@@ -5956,7 +5966,7 @@ class ClientManager:
             # (`_fail_sse_overflow`): a request sent now could be carried out
             # by the server, and its answer would never be read.
             raise SseEventLimitExceeded(managed.sse_overflow_limit)
-        request_id = self._next_request_id(managed.config.name)
+        request_id = self._next_request_id(managed)
         now = self._clock()
 
         request = {
@@ -8329,8 +8339,9 @@ class ClientManager:
                 continue
             result.extend(list(managed.pending_requests.values()))
         result.extend(self._modern_pending(server, caller=caller))
+        # Oldest first for each server. The ids are random, so they say nothing.
         return sorted(
-            result, key=lambda pending: (pending.server_name, pending.request_id)
+            result, key=lambda pending: (pending.server_name, pending.started_at)
         )
 
     def cancel_all_pending_requests(self) -> int:

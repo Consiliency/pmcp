@@ -30,6 +30,7 @@ own non-protocol output by design (see the plan's *Non-goals*).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import queue
@@ -594,7 +595,11 @@ async def test_no_malformed_frame_value_reaches_pmcps_output(
                         manager._tasks.clear()
                         await manager.disconnect_server("frames", force=True)
                         # Same request ids for both sentinels of a pair.
-                        manager._request_counters.pop("frames", None)
+                        ids = itertools.count()
+                        monkeypatch.setattr(
+                            "pmcp.client.manager.randbelow",
+                            lambda _n, ids=ids: next(ids),
+                        )
                         mark = tap.start()
                         errors = await manager.connect_server(config)
                         answer = await asyncio.wait_for(_request(server, method), 20)

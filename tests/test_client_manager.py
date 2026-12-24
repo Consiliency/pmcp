@@ -1218,7 +1218,7 @@ class TestRemoteSendRequest:
         )
         await asyncio.sleep(0)
 
-        pending = managed.pending_requests[1]
+        (pending,) = managed.pending_requests.values()
         pending.future.set_result({"tools": []})
 
         result = await request_task
@@ -2583,7 +2583,9 @@ class TestParallelConnections:
         assert manager._background_tasks == set()
 
     @pytest.mark.asyncio
-    async def test_request_ids_are_monotonic_across_reconnects(self) -> None:
+    async def test_request_ids_are_not_reused_across_reconnects(self) -> None:
+        """So that a late cancel or answer for the old connection's request
+        cannot be taken for the new one's."""
         manager = ClientManager()
         config = ResolvedServerConfig(
             name="srv",
@@ -2609,7 +2611,7 @@ class TestParallelConnections:
                 name="srv", status=ServerStatusEnum.ONLINE, tool_count=0
             ),
         )
-        assert await send_and_leave_pending(first) == 1
+        earlier = await send_and_leave_pending(first)
 
         second = ManagedClient(
             config=config,
@@ -2619,7 +2621,7 @@ class TestParallelConnections:
                 name="srv", status=ServerStatusEnum.ONLINE, tool_count=0
             ),
         )
-        assert await send_and_leave_pending(second) == 2
+        assert await send_and_leave_pending(second) != earlier
 
     @pytest.mark.asyncio
     async def test_stale_cancel_does_not_cancel_replacement_request(self) -> None:
@@ -2647,7 +2649,6 @@ class TestParallelConnections:
             timeout_ms=30000,
             future=old_future,
         )
-        manager._request_counters["srv"] = 1
 
         new_future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         new = ManagedClient(
