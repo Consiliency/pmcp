@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redaction now withholds four credential shapes it missed, in raw and JSON-escaped text:
+  - single-quoted `Authorization` parameters (`Digest response='…'`, see Consiliency/pmcp#494);
+  - the signature or token of a signed URL (`X-Amz-Signature`, `X-Goog-Signature`, `x-oss-signature`, `q-signature`, `Signature`, `sig`, `hdnea`, `hdnts`, `hdntl`, see Consiliency/pmcp#411);
+  - URL query names that spell `token`, `api_key`, `password` or `secret` with other joiners (`api.key`, `api+key`, `token[0]`, `user[password]`, see Consiliency/pmcp#422);
+  - a secret with a literal `+` in a URL query value, which was left partly visible (see Consiliency/pmcp#421).
+
+  Some benign values are now withheld, such as `sig=1` or `secret.name=prod-database` in a URL. A structured result that holds one of these shapes beside a URL ending in an escaped quote can come back as a string (Consiliency/pmcp#483). Access key ids, `Key-Pair-Id`, `Policy` and weak names such as `x-key` stay visible. See `docs/redaction-401-narrow.md`.
 - Text resource reads return a truncation marker when redaction expands the text past the byte limit. If the marker cannot fit, the read fails so clients can distinguish it from an empty resource.
 - `gateway.invoke` and `gateway.tasks_result` now honor the effective `max_output_bytes` ceiling even when callers request more via `options.max_output_chars` (see Consiliency/pmcp#356). Larger requests may now return a truncated result. The marker counts toward the ceiling. PMCP withholds results that exceed it after redaction.
 - The code execution guide's Python example now stops on incomplete or ambiguous `gateway.invoke` replies, preserves task handles separately and checks source and passage before counting a citation.

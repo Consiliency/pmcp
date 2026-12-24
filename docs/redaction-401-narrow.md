@@ -216,5 +216,56 @@ the same shapes: under 60). CPU stays within the slow tier's ratio canary:
 6x the pre-Consiliency/pmcp#478 pipeline on the same input, at 256 KiB. A
 separate probe at 1 MiB measured about 0.9-2.6x on every shape it tried.
 
-Percent/`+` normalization and broader structured redaction are separate work
+Broader percent/`+` normalization and structured redaction are separate work
 (Consiliency/pmcp#407, Consiliency/pmcp#423).
+
+## Shapes the rules used to miss (Consiliency/pmcp#494, #411, #422, #421)
+
+These only add redaction, in the additive pass; the base pass is unchanged.
+They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
+`tests/test_redaction_missed_shapes.py`.
+
+- **Single-quoted auth-params (#494).** `Authorization: Digest
+  response='ab12cd34ef'` is withheld. A single-quoted parameter counts under
+  the same names and value test as a bare one, and not when its value holds a
+  space. Several single-quoted parameters are not a credential by their number
+  alone, so `authorization=none user='bob', retry='2'` is unchanged. Once one
+  parameter counts, the whole run is withheld.
+- **Signed URLs (#411).** The values of `X-Amz-Signature`, `X-Goog-Signature`,
+  `x-oss-signature`, `q-signature`, `Signature`, `sig`, `hdnea`, `hdnts` and
+  `hdntl` are withheld in a URL query, in any case, percent-encoded or after an
+  HTML `&amp;`. Whatever the value is, it is withheld: `sig=1` too.
+- **Query names with other joiners (#422, narrow).** A name holding `token`,
+  `api_key`, `password` or `secret` as a whole word is read as if `.`, `+`,
+  space, `-` and brackets were `_`, and an index (`[0]`, `[]`) were absent:
+  `api.key=` as `api_key=`, `user[password]=` as `user_password=`, and
+  `token.x=` as `token_x=`, whose value must look like a credential. So
+  `secret.name=prod-database` is withheld, as `secret_name=prod-database` is.
+- **`+` in a query value (#421).** The base pass prints a literal `+` as `%20`,
+  which split a secret into pieces too short to judge. The raw value is now
+  judged with its `+`, by shape and by the policy patterns, and withheld whole;
+  the other parameters keep the base pass's text. A run whose pieces all read
+  as search words (`q=iPhone+15+Pro+Max+256GB`) is kept. A piece reads as one
+  when it has four characters or fewer, or at most one number and two cased
+  words, so a query the shape rule takes is withheld when one word has more
+  (`q=DDR5+6000MHz+32GB+2x16GB`).
+
+Left visible on purpose:
+
+- `AWSAccessKeyId`, `GoogleAccessId`, `OSSAccessKeyId`, `Key-Pair-Id`,
+  `Policy` and `Expires`: they name a key, a policy or a time, and grant
+  nothing without the signature. A value that has a credential's own shape
+  (a real `AKIA…` id) is still withheld by the shape rules;
+- weak `key` names: `x-key`, `sort-key`, `key[0]`;
+- a signature in a relative URL (`GET /a?X-Amz-Signature=…`): the URL rules
+  read absolute URLs only;
+- a suffixed strong name whose value is a plain word (`token.x=quokka`);
+- a single-quoted value that is one single-case or Titlecase word
+  (`response='qzhunterwombat'`), as for a bare one;
+- a `+`-joined secret that the shape rule would not take outside a URL either
+  (fewer than 16 letters and digits, for example), and a short one whose
+  pieces all read as search words.
+
+A new redaction beside a restorable URL tail cancels the restore, so the
+dict-to-string trade above (Consiliency/pmcp#483) now also applies to results
+holding one of these shapes.
