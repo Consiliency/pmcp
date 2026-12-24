@@ -2016,20 +2016,26 @@ def _is_plus_joined_secret(value: str) -> bool:
         pieces = _SEGMENT_SPLIT_RE.split(run.rstrip("="))
         if not all(_reads_as_search_word(piece) for piece in pieces):
             return True
-    return _is_split_by_the_url_pass(value)
+    return False
 
 
-#: A word of a search (`red`, `Shoes`), not a piece of a random string.
-_SEARCH_WORD_RE = re.compile(r"[A-Za-z]?[a-z]{3,}")
+#: What the split rule reads: base64, and so ASCII, which `quote` can always
+#: encode. A decoded view can hold lone surrogates (an emoji is two JSON
+#: escapes), and `quote` raises on those.
+_BASE64_TEXT_RE = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
+#: A word of a search (`red`, `Shoes`) or a commit id (`g3f9ab12c`, as `git
+#: describe` writes it), not a piece of a random string.
+_SEARCH_WORD_RE = re.compile(r"[A-Za-z]?[a-z]{3,}|g?[0-9a-f]{7,}")
 
 
 def _is_split_by_the_url_pass(value: str) -> bool:
-    """Does the base pass's `%20` for each `+` of ``value`` make the shape rule
-    take one piece and leave the rest? In `tI+OIyy9DwcB`, printed as
+    """Does the base pass's `%20` for each `+` of the base64 ``value`` make the
+    shape rule take one piece and leave the rest? Only for a URL that pass
+    rewrites: anywhere else the `+` is printed as it was. In `tI+OIyy9DwcB`, printed as
     `tI%20OIyy9DwcB`, the rule reads `20OIyy9DwcB` as one opaque run, and `tI`
     stays visible. Then the value goes whole, unless a piece of it reads as a
     word (`order+A1b2C3d4`) or every piece reads as a search word."""
-    if "+" not in value:
+    if "+" not in value or _BASE64_TEXT_RE.fullmatch(value) is None:
         return False
     printed = quote(value.replace("+", " "))
     work(len(printed))
@@ -2048,13 +2054,16 @@ def _is_split_by_the_url_pass(value: str) -> bool:
 #: scheme.
 _URL_TEXT_RE = re.compile(r"[^\s\"'<>]+")
 _RELATIVE_QUERY_END_RE = re.compile(r"[#`]")
+#: Where the base pass starts to rewrite a URL: it reads lower-case schemes.
+_REWRITTEN_URL_RE = re.compile(r"https?://")
 
 
-def _queries(text: str) -> Iterator[tuple[int, str]]:
+def _queries(text: str) -> Iterator[tuple[int, str, int | None]]:
     """Each URL query in ``text``, with its offset, and without the
-    punctuation after the URL: of absolute `http(s)` URLs, of URLs with
-    another scheme (`wss://h/a?...`) or none (`/a?...`, `//h/a?...`), and a
-    query on its own (`?...`). Prose and regular expressions have a `?` too, so
+    punctuation after the URL; and the offset from which the base pass
+    rewrites it (the length of ``text`` if it does not), or None for a URL
+    without `http(s)://`: one with another scheme (`wss://h/a?...`) or none
+    (`/a?...`, `//h/a?...`), or a query on its own (`?...`). Prose and regular expressions have a `?` too, so
     without `http(s)://` a `?` opens a query only after a `/` or at the start of
     its run (not in `ready?sig=1`), and not after a bracket, a quantifier or a
     backslash (`/v1/(?:token)=`). There a backtick ends the query, as in
@@ -2062,7 +2071,12 @@ def _queries(text: str) -> Iterator[tuple[int, str]]:
     for match in _counted(URL_RE.finditer(text)):
         url = match.group().rstrip(").,;\\").partition("#")[0]
         head, _, query = url.partition("?")
-        yield match.start() + len(head) + 1, query
+        rewritten = _REWRITTEN_URL_RE.search(url)
+        yield (
+            match.start() + len(head) + 1,
+            query,
+            len(text) if rewritten is None else match.start() + rewritten.start(),
+        )
     for match in _counted(_URL_TEXT_RE.finditer(text)):
         run = match.group()
         if "?" not in run:
@@ -2074,7 +2088,7 @@ def _queries(text: str) -> Iterator[tuple[int, str]]:
         head = head.lstrip("`")
         if mark and (not head or ("/" in head and head[-1] not in "()[]{}*+|\\")):
             query = _RELATIVE_QUERY_END_RE.split(query, maxsplit=1)[0].rstrip(").,;\\")
-            yield match.start() + run.index("?") + 1, query
+            yield match.start() + run.index("?") + 1, query, None
 
 
 def _query_value_spans(
@@ -2084,7 +2098,9 @@ def _query_value_spans(
     view) that only this pass sees: the values `_names_a_secret` recognises,
     also in a URL held in the value (`to=https%3A%2F%2F...`), and the values
     and names with a `+` and a secret, by shape or by a policy pattern
-    (``covers``). A name can be the secret: `?BNVOQ9Al+x7Kp2QzR=` is one
+    (``covers``). A `+` is read in `http(s)` URLs only: the base pass leaves
+    any other as it is, so the shape rule sees it whole. A name can be the
+    secret: `?BNVOQ9Al+x7Kp2QzR=` is one
     base64 token, whose padding reads as the `=` of a pair.
 
     A named value ends where its URL does, or at a JSON escape (`\\n`, `\\"`,
@@ -2096,7 +2112,7 @@ def _query_value_spans(
     backslash."""
     work(2 * len(text))
     spans: list[tuple[int, int]] = []
-    for position, query in _queries(text):
+    for position, query, rewritten_from in _queries(text):
         in_a_string = position > string_start
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
@@ -2109,15 +2125,19 @@ def _query_value_spans(
                 _names_a_secret(key, named) or _holds_a_named_secret(named, 0)
             ):
                 spans.append((start, start + len(named)))
-            plus = value.partition("\\")[0]
-            if "+" in plus and _plus_value_is_secret(unquote(plus), covers):
-                spans.append((start, start + len(plus)))
-            # the base pass decodes a name before it prints it, so a `%2B` in
-            # one splits it as a `+` does
-            name = key.partition("\\")[0]
-            shown = unquote(name)
-            if "+" in shown and _plus_value_is_secret(shown, covers):
-                spans.append((position, position + len(name)))
+            if rewritten_from is not None:
+                rewritten = position > rewritten_from
+                plus = value.partition("\\")[0]
+                if "+" in plus and _plus_text_is_secret(
+                    unquote(plus), covers, rewritten
+                ):
+                    spans.append((start, start + len(plus)))
+                # a `%2B` in a name splits it as a `+` does: the shape rule
+                # does not decode names
+                name = key.partition("\\")[0]
+                shown = unquote(name)
+                if "+" in shown and _plus_text_is_secret(shown, covers, rewritten):
+                    spans.append((position, position + len(name)))
             position += len(pair) + 1
     return spans
 
@@ -2130,7 +2150,7 @@ def _holds_a_named_secret(value: str, depth: int) -> bool:
     decoded = unquote(value)
     if "?" not in decoded or depth >= _MAX_DECODE_DEPTH:
         return False
-    for _, query in _queries(decoded):
+    for _, query, _ in _queries(decoded):
         for pair in query.split("&"):
             key, _, inner = pair.partition("=")
             if inner and (
@@ -2140,8 +2160,15 @@ def _holds_a_named_secret(value: str, depth: int) -> bool:
     return False
 
 
-def _plus_value_is_secret(decoded: str, covers: Covers | None) -> bool:
-    return _is_plus_joined_secret(decoded) or (covers is not None and covers(decoded))
+def _plus_text_is_secret(decoded: str, covers: Covers | None, rewritten: bool) -> bool:
+    """Is a query value or name with a `+` a secret, by shape, by what the
+    base pass makes of it (when it is ``rewritten``), or by a policy
+    pattern?"""
+    return (
+        _is_plus_joined_secret(decoded)
+        or (rewritten and _is_split_by_the_url_pass(decoded))
+        or (covers is not None and covers(decoded))
+    )
 
 
 #: The length of the base pass's marker once it is quoted into a query.

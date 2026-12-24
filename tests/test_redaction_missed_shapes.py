@@ -616,26 +616,24 @@ def test_a_word_beside_a_split_piece_is_kept() -> None:
 
 
 def test_random_plus_joined_values_are_never_partly_visible() -> None:
-    """Random base64 with a `+`, of the lengths the shape rule takes only
-    sometimes: withheld whole, or (below its threshold, as outside a URL) not
-    at all. The exceptions hold a word or read as a search."""
+    """`<piece>+<piece>` that is no word or search by construction: the first
+    has no lower-case letter, the second has four numbers. Too short for the
+    shape rule outside a URL, so only what the URL pass makes of them can take
+    a part. Either all of it goes or none."""
     rng = random.Random(4211)
-    alphabet = string.ascii_letters + string.digits + "+/"
-    bad = []
-    for _ in range(600):
-        value = "".join(rng.choice(alphabet) for _ in range(rng.choice((12, 16))))
-        if "+" not in value:
-            continue
-        pieces = A._SEGMENT_SPLIT_RE.split(value)
-        if any(A._SEARCH_WORD_RE.fullmatch(piece) for piece in pieces) or all(
-            A._reads_as_search_word(piece) for piece in pieces
-        ):
-            continue
-        out = E(f"https://h.test/cb?page=2&state={value}&size=10")
+    classes = {"U": string.ascii_uppercase, "l": string.ascii_lowercase, "d": "23456789"}  # fmt: skip
+    partly = []
+    whole = 0
+    for _ in range(300):
+        head = "".join(rng.choice("GHJKLMNPQR") for _ in range(rng.randint(2, 4)))
+        tail = "".join(rng.choice(classes[c]) for c in "dUldlUdld")
+        out = E(f"https://h.test/cb?page=2&state={head}+{tail}&size=10")
         shown = out.partition("state=")[2].removesuffix("&size=10")
+        whole += shown == A.REDACTED
         if A.REDACTED in shown and shown != A.REDACTED:
-            bad.append((value, out))
-    assert bad == [], bad[:5]
+            partly.append((head, tail, shown))
+    assert partly == [], partly[:5]
+    assert whole > 250, whole
 
 
 @pytest.mark.parametrize("depth", DEPTHS)
@@ -659,6 +657,79 @@ def test_a_plus_joined_secret_that_is_a_query_name_is_withheld(
     for name, run in SURFACES.items():
         out = run(dumps(text, depth))
         assert "?page=2&[REDACTED]" in out and "&size=10 failed" in out, name
+
+
+#: `+` in ordinary versions, which only the base pass's `%20` can turn into
+#: something the shape rule takes.
+PLUS_VERSION = "1.2.3.dev4+g3f9ab12c"
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize("version", [PLUS_VERSION, "4+g3f9ab12c", "tI+OIyy9DwcB"])
+@pytest.mark.parametrize(
+    "url", ["GET /simple/pkg", "wss://h.test/pkg", "HTTPS://h.test/pkg", ""]
+)
+def test_a_url_the_base_pass_does_not_rewrite_is_not_repaired(
+    url: str, version: str, depth: int
+) -> None:
+    """Nothing there turns `+` into `%20`, so nothing is split."""
+    _assert_unchanged(f"{url}?version={version} 200", depth)
+
+
+@pytest.mark.parametrize("version", [PLUS_VERSION, "4+g3f9ab12c"])
+def test_a_version_in_an_absolute_url_loses_no_more_than_before(version: str) -> None:
+    """The shape rule took the commit id with its `%20`, and still does; the
+    version before it stays."""
+    out = E(f"GET https://h.test/simple/pkg?version={version} 200")
+    number = version.partition("+")[0]
+    assert out == f"GET https://h.test/simple/pkg?version={number}%[REDACTED] 200"
+
+
+#: Text `quote` cannot encode, or that is not UTF-8 once decoded. In JSON an
+#: emoji is two escapes, which a decoded view reads as two lone surrogates.
+UNENCODABLE = [
+    "\U0001f389",
+    "\\ud83c\\udf89",
+    "\\ud83c",
+    "\\udf89\\ud83c",
+    "\\ud83c\\udf8",
+    "%ED%A0%80",
+    "%FF",
+    "%C3",
+    "%4",
+]
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize("bad", UNENCODABLE)
+@pytest.mark.parametrize("url", ["https://h.test/s", "GET /s", "HTTPS://h.test/s"])
+def test_text_that_cannot_be_encoded_does_not_raise(
+    url: str, bad: str, depth: int
+) -> None:
+    """In a value and in a name, on every entry point. Beside it, a secret is
+    still withheld."""
+    for query in (f"q=happy+birthday+{bad}", f"q={bad}+a&page=2", f"happy+{bad}=1"):
+        _assert_url_kept(f"{url}?{query}", depth)
+    for query in (f"{bad}+x=1&sig={FAKE}", f"q=a+{bad}&api.key={FAKE}{bad}"):
+        assert _leaks(dumps(f"{url}?{query}", depth), FAKE) == [], query
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize("lone", ["\ud800", "\udc00", "\udf89\ud83c"])
+def test_a_raw_lone_surrogate_does_not_raise(lone: str, depth: int) -> None:
+    """Not in JSON: the character itself. Not in an `https://` URL at depth 0,
+    which the base pass refuses to encode, nor for a string result, whose size
+    is counted in UTF-8: both raise without these rules too."""
+    for query in (f"q=a+{lone}", f"{lone}+a=1", f"q={lone}+a&page=2"):
+        x = dumps(f"GET /s?{query}", depth)
+        for name in ("E", "P", "POd") if depth == 0 else BENIGN_SURFACES:
+            assert BENIGN_SURFACES[name](x) == BENIGN_ORACLES[name](x), name
+
+
+def test_a_structured_result_with_an_emoji_in_a_search() -> None:
+    payload = {"url": "https://h.test/s?q=happy+birthday+\U0001f389"}
+    out = PolicyManager().process_output(payload, redact=True)["result"]
+    assert out == {"url": "https://h.test/s?q=happy%20birthday%20%5Cud83c%5Cudf89"}
 
 
 def test_mutant_no_search_word_guard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -722,8 +793,9 @@ def test_requoted_offsets_are_the_base_pass_offsets() -> None:
             assert printed[offsets[begin] : offsets[end]] == expected, query
 
 
-def test_requoted_offsets_of_a_name() -> None:
-    """A name's ends map too: a secret can be the name (`?BNVOQ9Al+x7K...=`)."""
+def test_control_requoted_offsets_of_a_name() -> None:
+    """A control: `_requoted_offsets` mapped a name's ends before a secret
+    could be the name (`?BNVOQ9Al+x7K...=`), which now relies on it."""
     query = f"q=red+shoes&&{PLUS}&%2B{PLUS_PIECES[0]}=a+b&page=2"
     for name in (PLUS[:-1], f"%2B{PLUS_PIECES[0]}"):
         begin = query.index(name)
@@ -780,6 +852,10 @@ OVER_WITHHELD = [
     ("https://h.test/a?sig=1", "sig=1"),
     ("https://h.test/a?signature=v1", "signature=v1"),
     ("GET /a?sig=1 200", "sig=1"),
+    # a `,` or `|` can be part of a password or an Akamai token, so neither
+    # ends the value
+    ("path=/a?sig=1,status=500,error=timeout", "status=500"),
+    ("|/a?sig=1|200|ok|", "200"),
     ("https://h.test/a?access_key=public-read", "public-read"),
     ("https://h.test/a?session.id=keynote-2024", "keynote-2024"),
     ("https://h.test/a?secret.name=prod-database", "prod-database"),

@@ -246,7 +246,11 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   in a query without `http(s)://`: `/a?sig=...`, `//host/a?...`, `wss://...`
   and a query on its own (`?sig=...`). The `?` must follow a path with a `/` in
   it or start its word, so `ready?sig=1` is prose, and it must not follow a
-  bracket or quantifier, as in a regular expression (`/v1/(?:token)=`).
+  bracket or quantifier, as in a regular expression (`/v1/(?:token)=`). A
+  known limit: a value runs to the next `&`, `#`, space, quote or backtick, so
+  in `path=/a?sig=1,status=500` and `|/a?sig=1|200|` the text after the `,` or
+  `|` goes with it. Neither can end a value: a password or an Akamai token can
+  hold both, and the rest of it would show.
 - **Query names with other joiners (#422).** A name is percent-decoded up to
   three times (`token%252Ex`), an index (`[0]`, `[]`) is dropped, and any run
   of characters other than letters and digits is read as `_`. Then:
@@ -287,8 +291,10 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
     is judged like a value;
   - the digits of `%20` can make the shape rule take one piece of a secret it
     does not take whole (`tI+OIyy9DwcB` came out as `tI%[REDACTED]`). The value
-    then goes whole, unless a piece of it is a word of three letters or more
-    (`q=order+A1b2C3d4` keeps `order`).
+    then goes whole, unless it is not base64 (`version=1.2.3.dev4+g3f9ab12c`)
+    or a piece of it is a word of three letters or more (`q=order+A1b2C3d4`
+    keeps `order`) or a commit id. This applies only to the `http(s)://` URLs
+    the base pass rewrites: nothing splits a value in `GET /a?version=...`.
 
 Left visible on purpose:
 
