@@ -2415,11 +2415,17 @@ class ClientManager:
         errors: list[str] = []
         for config, result in zip(configs, results):
             if isinstance(result, Exception):
-                error_msg = (
-                    f"Failed to connect to {config.name}: {exception_text(result)}"
-                )
-                logger.error(error_msg)
-                errors.append(error_msg)
+                described = describe_exception(result)
+                logger.error(f"Failed to connect to {config.name}: {described}")
+                # `gateway.provision` reads sign-in data (a `WWW-Authenticate`
+                # challenge, URL elicitation JSON) back out of the returned
+                # string, so a plain error keeps its own text there: redacted
+                # or cut, it no longer parses. A group's own text names
+                # nothing, so its causes are returned as they are logged
+                # (Consiliency/pmcp#365).
+                grouped = next(_iter_leaf_exceptions(result)) is not result
+                returned = described if grouped else exception_text(result)
+                errors.append(f"Failed to connect to {config.name}: {returned}")
 
         self._revision_id = _generate_revision_id()
         self._last_refresh_ts = time.time()
@@ -6157,6 +6163,13 @@ class ClientManager:
         # `while True` writer is not a background-task sweep target on this path
         # (`_cleanup_client` deliberately does NOT call `_cancel_background_tasks`),
         # so without this it leaked one writer task per reconnect generation.
+        #
+        # An ONLINE client is marked OFFLINE before its reader is cancelled:
+        # the reader's `finally` takes ONLINE for an unexpected exit and
+        # schedules a reconnect, which would bring this client back if its
+        # replacement then failed or was cancelled (Consiliency/pmcp#336).
+        if managed.status.status == ServerStatusEnum.ONLINE:
+            managed.status.status = ServerStatusEnum.OFFLINE
         try:
             await self._cleanup_client_io(name, managed)
         except asyncio.CancelledError:

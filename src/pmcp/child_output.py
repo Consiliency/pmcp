@@ -160,6 +160,20 @@ def leader_reserved(process: Any) -> bool:
     return True
 
 
+def _exited(process: Any) -> bool:
+    """Whether a real child has exited, asked without reaping it. ``False``
+    where the kernel cannot be asked."""
+    if not _is_child(process) or not hasattr(os, "waitid"):
+        return False
+    try:
+        options = os.WEXITED | os.WNOHANG | os.WNOWAIT
+        return os.waitid(os.P_PID, process.pid, options) is not None
+    except ChildProcessError:
+        return True  # reaped already: the pid may be anyone's now
+    except OSError:
+        return False
+
+
 # --- trusted groups (round 8, claude N-A) ---------------------------------------
 #
 # A retained group id is signalled only while pmcp still trusts it: from the
@@ -248,10 +262,10 @@ def kill_process_tree_now(
 ) -> None:
     """Signal a child and its group, synchronously (no await, so nothing can
     cancel or skip it). On Windows: terminate its Job Object, or the child
-    alone if it has none. On POSIX: the leader only while
-    :func:`leader_reserved`; the group then directly (from ``group_pgid`` or
-    ``os.getpgid``), and once the leader is reaped through
-    :func:`signal_retained_group`. Never raises."""
+    alone if it has none. On POSIX, while :func:`leader_reserved`: the group
+    it leads (from ``group_pgid`` or ``os.getpgid``), or the child alone when
+    it leads none or the group signal failed. Once the leader is reaped: the
+    group, through :func:`signal_retained_group`. Never raises."""
     if _windows():
         if process is not None and not _terminate_job(process):
             with contextlib.suppress(Exception):
@@ -292,7 +306,14 @@ def kill_process_tree_now(
     if group_pgid is not None and hasattr(os, "killpg"):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(group_pgid, sig)
-    if isinstance(pid, int):
+            # The leader is in that group, so it has the signal. Signalling
+            # it again through `Popen` would poll first, and so could reap it
+            # before asyncio's watcher does, which then reports exit status
+            # 255 instead of the real one (Consiliency/pmcp#420).
+            return
+    # No group of its own, or the group could not be signalled: the child
+    # alone, unless it has exited already (the same poll would reap it).
+    if isinstance(pid, int) and not _exited(process):
         with contextlib.suppress(Exception):  # never raises, whatever `process` is
             if sig == _sigkill():
                 process.kill()
@@ -373,16 +394,31 @@ def termination_signals() -> list[int]:
 
 
 @contextlib.contextmanager
-def terminating_on_signal() -> Iterator[None]:
+def terminating_on_signal() -> Iterator[Callable[[], None]]:
     """While a CLI child runs: SIGTERM and SIGHUP raise :class:`Terminated`
     in the main thread (round 16, codex F001: a hangup during `pmcp upgrade`
     killed pmcp without its cleanup, and the detached installer no longer got
     the group's signal). A signal inherited as ignored -- SIGHUP under
     `nohup` -- stays ignored (round 15's rule). The previous dispositions are
-    restored after. A no-op outside the main thread."""
+    restored after. A no-op outside the main thread.
+
+    Only the first one raises: a second, during the child's bounded grace
+    period, would escape the cleanup the first one started, and pmcp would
+    exit with a traceback and status 1 (Consiliency/pmcp#391). Set in the
+    handler itself, so two signals that arrive together raise once. The
+    yielded function says the same of a stop that began another way
+    (Ctrl-C)."""
     previous: dict[int, Any] = {}
+    stopping = False
+
+    def stop_began() -> None:
+        nonlocal stopping
+        stopping = True
 
     def raise_terminated(signum: int, frame: Any) -> None:
+        if stopping:
+            return
+        stop_began()
         raise Terminated(signum)
 
     for sig in termination_signals():
@@ -393,7 +429,7 @@ def terminating_on_signal() -> Iterator[None]:
         except (ValueError, OSError):
             pass  # not the main thread
     try:
-        yield
+        yield stop_began
     finally:
         for sig, handler in previous.items():
             with contextlib.suppress(Exception):
@@ -1080,7 +1116,7 @@ def run_echoed(command: Sequence[str]) -> int:
     )
     # Owned from the moment it exists (round 10): a Ctrl-C landing before
     # the communicate is forwarded and the child killed with its group too.
-    with owned(process), terminating_on_signal():
+    with owned(process), terminating_on_signal() as stop_began:
         try:
             track(process)
             # Streamed, a chunk at a time, not `communicate()` (round 10):
@@ -1105,6 +1141,7 @@ def run_echoed(command: Sequence[str]) -> int:
                     _quiet_broken_stdout()
             process.wait()
         except KeyboardInterrupt:
+            stop_began()
             interrupt_tree(process)
             raise
         except Terminated as terminated:
