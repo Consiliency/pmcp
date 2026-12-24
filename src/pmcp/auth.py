@@ -7,7 +7,8 @@ import re
 import string
 import time
 import asyncio
-from collections.abc import Callable, Iterable, Iterator, Mapping
+import bisect
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -1687,7 +1688,7 @@ _JSON_ESCAPE = (
 )
 _JSON_ESCAPE_RE = re.compile(_JSON_ESCAPE)
 _QUERY_TOKEN_RE = re.compile(
-    rf"(?P<escape>{_JSON_ESCAPE})|\\+|(?P<percent>(?:%[0-9a-fA-F]{{2}})+)"
+    rf"(?P<escape>{_JSON_ESCAPE})|\\+|(?:%[0-9a-fA-F]{{2}})+"
     r"|[A-Za-z0-9_.~/-]+|.",
     re.DOTALL,
 )
@@ -1714,14 +1715,12 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
     * every escape in the query, and the `=` after an escaped `&`;
     * from the first escaped character that no URL holds (white space, `<`,
       `>`, `'`) on, and in the `).,;` run before it, everything else the pass
-      re-quoted, added or dropped in the query: that text is not the URL's.
+      printed differently, added or dropped: that text is not the URL's.
 
-    Never listed: text read as part of the host, which the pass lower-cases
-    and whose `:0` it drops (`https://a.test` and `\\nTitle:` right after it), a
-    value the pass replaced, userinfo, a fragment other than a
-    bare `#` run (a Markdown heading), a percent escape whose bytes the pass
-    lost, and a backslash that is still the URL's: the one that escapes the
-    quote right after a URL stays as the pass printed it
+    Listed is not put back: that takes `_spelled_out`, which a `+` printed as a
+    space, a lower-cased host or a dropped `#` never is. Not listed: a value
+    the pass replaced, and a backslash that is still the URL's: the one that
+    escapes the quote right after a URL stays as the pass printed it
     (Consiliency/pmcp#483).
 
     The walk below spells the whole of ``printed`` again, piece by piece; if
@@ -1729,7 +1728,7 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
     if _JSON_ESCAPE_RE.search(url) is None:
         return []
     work(len(url) + len(printed))
-    head, _, fragment = url.partition("#")
+    head = url.partition("#")[0]
     end_of_url = len(url) + 1
     for escape in _JSON_ESCAPE_RE.finditer(head):
         char = _escaped_char(escape)
@@ -1763,7 +1762,7 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
         at += len(shown)
 
     put(prefix[:host_at], prefix[:host_at], False)
-    put(host, netloc, False)
+    put(host, netloc, end_of_url < path_at)
     put(path, path, False)
 
     offset = len(prefix) + len(mark)
@@ -1780,8 +1779,6 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
             if token["escape"]:
                 back = True
                 after_ampersand = after_ampersand or _escaped_char(token) == "&"
-            elif token["percent"]:
-                back &= unquote_to_bytes(shown) == unquote_to_bytes(raw)
             elif raw == "=" and after_ampersand:
                 back, after_ampersand = True, False
             put(shown, raw, back)
@@ -1806,54 +1803,85 @@ def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
             put("=", equals, value_at >= end_of_url)
             put_query_text(value, value_at)
         offset += len(pair)
-    if fragment.strip("#") == "":
-        put("", url[len(head) :], len(head) >= end_of_url)
+    put("", url[len(head) :], len(head) >= end_of_url)
     return spans if "".join(pieces) == printed else []
 
 
-_READER_ESCAPE_RE = re.compile(rf'{_JSON_ESCAPE}|(?P<quote>(?<!\\)\\+")')
+def _spelled_out(span: _UrlTailSpan) -> bool:
+    """Does what the URL pass printed spell the whole original? Then putting
+    it back only decodes the pass's own percent escapes, and shows no character
+    that the pass had not printed. The policy puts nothing else back, whatever
+    its rules make of it."""
+    return unquote_to_bytes(span.canonical) == span.raw.encode()
 
 
-def _as_read(text: str, spans: list[_UrlTailSpan]) -> tuple[str, list[int]]:
-    """Serialized JSON ``text`` with ``spans`` put back and every escape
-    decoded, at any depth of nesting: what a reader sees. And the offset of
-    each of ``spans`` in it."""
-    work(len(text) + len(spans))
-    parts: list[str] = []
-    places: list[int] = []
-    cursor = at = 0
+class _JsonView(NamedTuple):
+    """A serialized document (``leaf`` False), or one string of it, decoded.
+    ``at`` holds the offset in the whole document of each character, and of the
+    end."""
 
-    def add(stretch: str) -> None:
-        nonlocal at
-        stretch = _READER_ESCAPE_RE.sub(
-            lambda m: '"' if m["quote"] else _escaped_char(m), stretch
-        )
-        parts.append(stretch)
-        at += len(stretch)
-
-    for start, end, _, raw in spans:
-        add(text[cursor:start])
-        places.append(at)
-        add(raw)
-        cursor = end
-    add(text[cursor:])
-    return "".join(parts), places
+    text: str
+    at: Sequence[int]
+    leaf: bool
 
 
-def _url_rule_edits(text: str) -> list[Edit]:
-    """The URLs in ``text`` of which `redact_auth_url` withholds something:
-    a query value, userinfo or a fragment."""
+_JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_JSON_CHARS_RE = re.compile(
+    r"[^\\]+|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|\\u[0-9a-fA-F]{4}|\\.",
+    re.DOTALL,
+)
 
-    def markers(url: str) -> int:
-        return url.count("[REDACTED]") + url.count(quote("[REDACTED]"))
 
-    edits = []
-    for match in re.finditer(r"https?://[^\s\"'<>]+", text):
-        url = match.group()
-        host = re.split(r"[/?#]", url.partition("://")[2], maxsplit=1)[0]
-        if "@" in host or "#" in url or markers(redact_auth_url(url)) > markers(url):
-            edits.append(Edit(match.start(), match.end(), 0, 0, 0, 0))
-    return edits
+def _json_views(text: str, wanted: list[int]) -> tuple[list[_JsonView], list[int]]:
+    """``text``, a JSON document, and each string in it that holds one of the
+    offsets ``wanted`` (ascending), decoded exactly once; and the same for a
+    string that is itself a document. A string that is not one is a leaf.
+
+    Then the offsets in ``text`` where a line starts, ascending: at each
+    string, and in a leaf at each line break. A line runs to the next start."""
+    views = [_JsonView(text, range(len(text) + 1), False)]
+    starts = {0}
+    for view in views:  # grows
+        if view.leaf:
+            for line_break in re.finditer(r"\r?\n", view.text):
+                starts.add(view.at[line_break.start()])
+            continue
+        work(len(view.text))
+        for literal in _JSON_STRING_RE.finditer(view.text):
+            start, end = view.at[literal.start()], view.at[literal.end()]
+            starts.add(start)
+            i = bisect.bisect_left(wanted, start)
+            if i == len(wanted) or wanted[i] >= end:
+                continue
+            parts: list[str] = []
+            at: list[int] = []
+            for token in _JSON_CHARS_RE.finditer(
+                view.text, literal.start() + 1, literal.end() - 1
+            ):
+                part = token.group()
+                if part[0] == "\\":
+                    # half of a surrogate pair cannot be encoded
+                    part = encodable(load_json(f'"{part}"', source="JSON escape"))
+                    at.append(view.at[token.start()])
+                else:
+                    at.extend(view.at[token.start() : token.end()])
+                parts.append(part)
+            at.append(view.at[literal.end() - 1])
+            string = "".join(parts)
+            views.append(_JsonView(string, at, not _is_json_document(string)))
+    return views, sorted(starts)
+
+
+def _is_json_document(text: str) -> bool:
+    """Is ``text`` a JSON document that can hold a string?"""
+    if text.lstrip()[:1] not in tuple('{["'):
+        return False
+    try:
+        load_json(text, source="redaction candidate")
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def _carry_respelled(
@@ -1877,19 +1905,22 @@ def _carry_respelled(
     return carried
 
 
-def _respell(text: str, spans: list[_UrlTailSpan]) -> str:
-    """Put the original spelling of each of ``spans`` back into ``text``, the
-    output of every redaction pass. Each one replaces exactly the characters
-    the URL pass wrote for it, and only where they are all still there, so
-    nothing a pass withheld can come back."""
+def _respell(text: str, spans: list[_UrlTailSpan]) -> tuple[str, list[int]]:
+    """``text``, the output of every redaction pass, with the original spelling
+    of each of ``spans`` (ascending), and where each one then starts. Each one
+    replaces exactly the characters a pass wrote for it, and only where they
+    are all still there."""
     parts: list[str] = []
-    cursor = 0
+    places: list[int] = []
+    cursor = shift = 0
     for start, end, shown, raw in spans:
+        places.append(start + shift)
         if start >= cursor and text[start:end] == shown:
             parts.extend((text[cursor:start], raw))
             cursor = end
+            shift += len(raw) - len(shown)
     parts.append(text[cursor:])
-    return "".join(parts)
+    return "".join(parts), places
 
 
 def _registered_then_encodable(text: str) -> str:

@@ -353,23 +353,37 @@ structured result only, the original spelling is put back for:
 - everything in the query from the first escaped white space, `<`, `>` or `'` on
   (it ends the URL), and a run of `).,;` just before it.
 
-A part is put back only if both hold:
+Each of these is one piece. Nothing else of the URL's own query is: the `+` in
+`?q=a+caf\u00e9` stays `%20`. Two checks decide, line by line, what goes back.
 
-- it is a respelling of exactly the characters the URL pass printed for it, and
-  no later pass changed any of them (the parts are carried through each pass's
-  recorded edits). A value, userinfo or fragment that a pass replaced or dropped
-  is not such a part, nor is a percent escape whose bytes the pass lost;
-- no rule would change anything on its line. The rules may not know a respelled
-  secret: an operator pattern for `PIN:QWE123` does not match `PIN%3AQWE123`. So
-  the text is read once more as its reader would see it, all parts put back and
-  every escape decoded, by the base rules, every default and operator pattern and
-  the additive rules. A line that any of them would change, line break included,
-  keeps the URL pass's spelling.
+**1. The URL pass must have spelled the piece out.** Its form of the piece,
+percent-decoded once, must be exactly the original serialized piece. `%5Cn`,
+`%3A` and `%5Cu00e9` qualify. A `+` printed as `%20`, a dropped `#`, a
+lower-cased host or a dropped port does not, and then the whole line keeps the
+form the pass printed. So the only thing this section does to the text is to
+decode the pass's own percent escapes: no character comes back that was not
+already in the output, whatever the rules below make of it. A value that a pass
+replaced is not a piece, and a piece that a later pass changed is dropped (the
+pieces are carried through each pass's recorded edits).
 
-This adds no redaction. What the passes print respelled or in clear stays as they
-print it: `?v=1\nghp_…` is still `?v=1%5Cnghp_…`, because the default pattern does
-not match a token right after an escaped line break, with or without a URL.
-Unlike the restore above, this one survives redactions on other lines.
+**2. No rule may match on the line.** A rule may not know a respelled secret: an
+operator pattern for `PIN:QWE123` does not match `PIN%3AQWE123`. So the output is
+read again with every piece put back, those that fail check 1 included, in two
+ways: as the serialized document, and as each string in it that holds a piece,
+decoded once for each document it is nested in. Each of these texts is read on
+its own by the base rules other than the URL rule, by every default and operator
+pattern, and by the additive rules. A line, line break included, that a match
+touches keeps the form the URL pass printed. What was withheld before is
+`[REDACTED]` in this reading too, so a pattern that needs a withheld word does
+not match.
+
+If the output is not a JSON document even with every piece put back, its strings
+cannot be read, and nothing is put back. The result is then a string, as before.
+
+Check 2 adds no redaction. What the passes print respelled or in clear stays as
+they print it: `?v=1\nghp_…` is still `?v=1%5Cnghp_…`, because the default
+pattern does not match a token right after an escaped line break, with or without
+a URL. Unlike the restore above, this one survives redactions on other lines.
 
 A URL is **not** ended at an escaped quote. The backslash before the quote that
 ends a URL stays `%5C` unless the restore above applies, so the dict-to-string
@@ -379,13 +393,17 @@ What is still lost, as before:
 
 - the spelling of a word right after a URL that has only a host. The URL pass
   reads `https://a.test\nTitle:` as one host, lower-cases it and drops the colon,
-  or a port `:0`. A rule can no longer know a token after that, so none of it is
-  put back;
-- the spelling of a line that a rule would change;
+  or a port `:0`;
+- the spelling of a line of which the URL pass lost anything else: a real `+`
+  (`C++`, `a+b`), a `#`, so a Markdown heading right after a URL too, an empty
+  parameter (`&&`), the case of a percent escape, or the `=` it adds to a
+  parameter without a value (`?debug\nTitle: x` is `?debug%5CnTitle%3A= x`);
+- the spelling of a line that a rule matches on;
+- everything, in a result that comes back as a string because a URL right before
+  a quote broke the document (Consiliency/pmcp#483);
 - the rest of the line's first word when a secret value, userinfo or a `#`
   directly touches the line break (`?code=abc\nTitle: x` is
-  `?code=%5BREDACTED%5D x`, and the `#482` in `?v=1\n#482` is dropped). A run of
-  `#` alone, a Markdown heading, is put back;
+  `?code=%5BREDACTED%5D x`, and the `#482` in `?v=1\n#482` is dropped);
 - a word that only looks random with the escape's letters before it
   (`?page=2\u0026per_page=5` in nested JSON);
 - half of a surrogate pair in a query, which stays `%5Cud83d`;
@@ -404,6 +422,10 @@ For an opening quote the whole run is put back, so a document inside the result
 stays a document too. After a value (`password=x"`) only one backslash is put
 back: the others can be the value's own. The result is then an object, but a
 document inside it that quoted the value does not parse.
+
+A key with no space between it and a URL before it is not covered
+(`?v=1\npassword="x"`): the URL pass takes the backslash with the line, and the
+result is a string, as before.
 
 Because the later rules still read the text without the backslash, they can
 withhold more beside such a value than in a result without one: a key that looks

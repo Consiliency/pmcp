@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -28,13 +28,14 @@ from pmcp.types import (
 from pmcp.auth import (
     _URL_TAIL_RECORD,
     _UrlTailSpan,
-    _as_read,
     _carry_respelled,
-    _url_rule_edits,
+    _is_json_document,
+    _json_views,
     _registered_then_encodable,
     _respell,
     _restore_url_tails,
     _sanitize_base,
+    _spelled_out,
     _url_tail_restore,
     _usable_edits,
 )
@@ -964,64 +965,102 @@ class PolicyManager:
             redacted = self._redact_secrets_main(output)
             if record.poisoned or not record.respelled:
                 return _restore_url_tails(redacted, record)
-            spans = self._harmless_respellings(redacted, record.respelled)
-            if record.snapshot == redacted:
-                # `_restore_url_tails`, under its own condition. No overlap: a
-                # URL with an escape in it has no restorable tail.
-                spans = sorted([*spans, *record.spans])
-            return _respell(redacted, spans)
+            # `_restore_url_tails`, under its own condition. No overlap: a URL
+            # with an escape in it has no restorable tail.
+            tails = record.spans if record.snapshot == redacted else []
+            pieces = [s for s in record.respelled if not s.raw.endswith('"')]
+            quotes = [s for s in record.respelled if s.raw.endswith('"')]
+            others = sorted([*quotes, *tails])
+            harmless = self._harmless_respellings(redacted, pieces, others)
+            return _respell(redacted, sorted([*harmless, *others]))[0]
 
     def _harmless_respellings(
-        self, text: str, spans: list[_UrlTailSpan]
+        self,
+        text: str,
+        pieces: list[_UrlTailSpan],
+        others: list[_UrlTailSpan],
     ) -> list[_UrlTailSpan]:
-        """Those of ``spans`` on a line where no rule would replace anything
-        once they are put back.
+        """Those of ``pieces`` to put back into ``text``.
 
-        The rules read `ACME%3AQWERTYUI` and may not know it, although they
-        withhold `ACME:QWERTYUI`. So the text is read once more as its reader
-        will see it, by the base rules, every default and operator pattern and
-        the additive rules. A line any of them would change keeps the URL
-        rule's spelling, line break included. The escape of a quote
-        (`_swallowed_quote_escape`) spells nothing and is not judged."""
-        judged = [span for span in spans if not span.raw.endswith('"')]
-        if not judged:
-            return spans
-        seen, places = _as_read(text, judged)
-        # Something before the text, or it could be taken for JSON, whose keys
-        # and numbers the additive rules skip.
-        seen = ".\n" + seen
-        starts = [0, *(match.start() for match in re.finditer("\n", seen))]
-        ends = [*starts[1:], len(seen)]
-        lines = [
-            _UrlTailSpan(start, end, "", str(start))
-            for start, end in zip(starts, ends, strict=True)
+        First, only a piece that the URL rule's own form spells out completely
+        (`_spelled_out`). So nothing comes back that the rule had not printed,
+        whatever the rest of this method makes of it.
+
+        Second, only a line that no rule would change, line break included. The
+        rules read `ACME%3AQWERTYUI` and may not know it, although they withhold
+        `ACME:QWERTYUI`. So they read the text again with all of ``pieces`` put
+        back: the serialized document, and each string in it decoded to exactly
+        its own depth (`_json_views`). A line that any of them would change, or
+        of which the URL rule lost a piece, keeps the rule's spelling. So does
+        the whole text if it is not a document even then.
+
+        ``others`` go back in any case: they only add the backslash that keeps
+        a quote escaped (`_swallowed_quote_escape`, `_restore_url_tails`)."""
+        if not any(map(_spelled_out, pieces)):
+            return []
+        spans = sorted([*pieces, *others])
+        whole, places = _respell(text, spans)
+        if not _is_json_document(whole):
+            return []
+        place_of = dict(zip(spans, places, strict=True))
+        views, starts = _json_views(whole, places)
+
+        def lines(start: int, end: int) -> range:
+            """The numbers of the lines that ``whole[start:end]`` is on."""
+            first = bisect.bisect_right(starts, start) - 1
+            return range(first, max(first + 1, bisect.bisect_left(starts, end)))
+
+        kept: set[int] = set()
+        for piece in pieces:
+            if not _spelled_out(piece):
+                place = place_of[piece]
+                kept.update(lines(place, place + len(piece.raw)))
+        for view in views:
+            probes = []
+            for number in lines(view.at[0], view.at[-1]):
+                start = bisect.bisect_left(view.at, starts[number])
+                following = starts[number + 1 : number + 2] or [len(whole)]
+                end = min(bisect.bisect_left(view.at, following[0]), len(view.text))
+                probes.append(_UrlTailSpan(start, end, "", str(number)))
+            for passes in self._rule_edits(view.text):
+                left = probes
+                for edits in passes:
+                    left = _carry_respelled(left, edits)
+                kept.update({int(p.raw) for p in probes} - {int(p.raw) for p in left})
+        return [
+            piece
+            for piece in pieces
+            if _spelled_out(piece)
+            and kept.isdisjoint(
+                lines(place_of[piece], place_of[piece] + len(piece.raw))
+            )
         ]
-        # Rules that read a URL see the text as it is ...
-        checks = [_url_rule_edits(seen)]
+
+    def _rule_edits(self, text: str) -> Iterator[list[list[Edit]]]:
+        """What each rule would change in ``text``, read on its own: for each
+        rule, the edits of its passes in order. A pattern's edit is its whole
+        match, the key included.
+
+        Not the URL rule: it reads a line break in serialized text as a part of
+        the URL, which is what is being undone. The query values and userinfo
+        it withholds are known to the additive rules too."""
         for regex in self._redaction_regexes:
-            work(len(seen))
-            checks.append(
+            work(len(text))
+            yield [
                 [
                     Edit(*match.span(), 0, 0, 0, 0)
-                    for match in regex.finditer(seen)
+                    for match in regex.finditer(text)
                     if _pattern_replacement(match.group()) != match.group()
                 ]
-            )
-        clean = {line.raw for line in lines}
-        for edits in checks:
-            clean &= {line.raw for line in _carry_respelled(lines, edits)}
-        # ... and all rules in their order see it without URLs, which the URL
-        # rule would respell again.
+            ]
+        spans = collect_redaction_spans(text, covers=self._pattern_matches)
+        spans += self._additive_spans(text)
+        merged = merge_redaction_spans(text, _clip_to_json_strings(text, spans))
+        yield [[Edit(a, b, len(new), 0, 0, 0) for a, b, new in merged]]
+        # The base rules, without the URLs that the first of them respells.
         with _url_tail_restore() as record:
-            record.respelled = lines
-            self._redact_secrets_main(seen.replace("://", ":\0\0"))
-            clean &= {line.raw for line in record.respelled}
-        harmless = {
-            span
-            for span, place in zip(judged, places, strict=True)
-            if str(starts[bisect.bisect_right(starts, place + 2) - 1]) in clean
-        }
-        return [s for s in spans if s in harmless or s.raw.endswith('"')]
+            _sanitize_base(text.replace("://", ":\0\0"))
+            yield (_usable_edits(record) or [])[1:]
 
     def redact_configured_patterns(self, output: str) -> str:
         """Redact what the policy's own `redaction.patterns` match, and

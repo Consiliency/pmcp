@@ -4,7 +4,10 @@ raises (Consiliency/pmcp#410, #290, #409, #502). Every value is invented."""
 from __future__ import annotations
 
 import json
+import random
+import re
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
@@ -139,9 +142,8 @@ UNCHANGED = [
     "https://a.test/w?v=1\r\nhttps://b.test/w?page=2&z=a:b\nhttps://c.test/\tdone",
     "https://a.test/?q=caf\u00e9&b=\U0001f600 menu",
     "https://a.test/?v=1\u00a0price: 9.99\u2028id=7",
-    "https://a.test/x\n## Heading",
-    "https://a.test/?v=1\n# Heading",
-    'https://a.test/?v=1\tC++ & 100% a=b&&c "q"',
+    "https://a.test/x\n- item\n## Heading",
+    'https://a.test/?v=1\t100% C++ & a=b&&c "q"',
     "https://a.test/?p=1\nC:\\Users\\bob x",
     "https://a.test/?v=1\nbob@example.test",
     "https://a.test/?v=1\n",
@@ -154,6 +156,40 @@ def test_text_after_a_url_comes_through(text: str, depth: int) -> None:
     out = _result({"t": _nested(text, depth), "code": 404})
     assert isinstance(out, dict)
     assert _unnested(out["t"], depth) == text
+
+
+def _as_main(output: Any, policy: PolicyManager | None = None) -> Any:
+    """``output`` as the rules print it, with nothing put back."""
+    text = json.dumps(output, indent=2)
+    return json.loads((policy or _policy()).redact_secrets(text))
+
+
+@pytest.mark.parametrize("depth", range(3))
+@pytest.mark.parametrize(
+    ("line", "shown"),
+    [
+        ("a:b+c x", "a%3Ab%20c x"),
+        ("a:b&c x", "a%3Ab&c= x"),
+        ("a:b&&c=1 x", "a%3Ab&c=1 x"),
+        ("a:%c3%a9 x", "a%3A%C3%A9 x"),
+        ("# Heading", " Heading"),
+    ],
+)
+def test_a_line_the_url_rule_lost_a_character_of_stays_as_it_printed_it(
+    line: str, shown: str, depth: int
+) -> None:
+    """A `+`, a `#`, an empty parameter, the case of an escape: what the rule
+    printed does not spell the line. The lines around it come back."""
+    text = f"https://a.test/?v=1\nhttps://b.test/w\n{line}\nEnd: x"
+    output = {"t": _nested(text, depth)}
+    broken = "%5C" * 2**depth + "n"
+    want = _nested(f"https://a.test/?v=1\nhttps://b.test/w@@{shown}\nEnd: x", depth)
+    assert _result(output) == {"t": want.replace("@@", broken)}
+
+
+def test_a_line_with_a_dropped_fragment_stays_as_the_url_rule_printed_it() -> None:
+    out = _result({"t": "https://a.test/?v=1\na:b\nsee:c#h x"})
+    assert out == {"t": "https://a.test/?v=1\na:b%5Cnsee%3Ac x"}
 
 
 def test_an_escaped_ampersand_in_a_nested_url_comes_through() -> None:
@@ -274,18 +310,143 @@ def test_text_read_as_part_of_a_host_stays_as_the_url_rule_left_it() -> None:
     }
 
 
-def test_a_url_before_an_escaped_quote_is_left_as_it_was() -> None:
+#: Text of which a rule knows the original only: read as serialized, or
+#: decoded too often, it is not matched. With and without a `+`, which the URL
+#: rule loses.
+_RAW_ONLY = [
+    (None, "CORP\\token={}"),
+    (None, "C:\\new\\token:{}"),
+    (None, "token={}"),
+    (r'"(?:hint|text)":.*PIN:\S{8}', "PIN:{} end"),
+    (r"(?m)^KEY-[A-Za-z0-9+:/]{8}$", "KEY-{}"),
+    (r"CORP\\\w+:\S+", "CORP\\alice:{}"),
+]
+
+
+@pytest.mark.parametrize("depth", range(3))
+@pytest.mark.parametrize("line_break", _BREAKS, ids=ascii)
+@pytest.mark.parametrize("value", ["Quo7+x/9", "Quo7:x/9"])
+@pytest.mark.parametrize(("pattern", "form"), _RAW_ONLY)
+def test_a_rule_reads_the_text_exactly_as_it_was(
+    pattern: str | None, form: str, value: str, line_break: str, depth: int
+) -> None:
+    """In a value, in a document inside one, and in a key: the line stays as
+    the rules printed it, its line break included."""
+    policy = _policy()
+    if pattern is not None:
+        policy._policy.redaction.patterns = [*DEFAULT_REDACTION_PATTERNS, pattern]
+        policy._compile_redaction_patterns()
+    if form.startswith("KEY-") and not line_break.endswith("\n"):
+        line_break += "x\n"  # `^` matches after a line feed only
+    text = _nested(f"https://a.test/w?v=1{line_break}{form.format(value)}", depth)
+    outputs: list[Any] = [{"hint": text}, {"t": _nested(text, 1)}]
+    if "hint" not in (pattern or ""):
+        outputs.append({text: 1})
+    for output in outputs:
+        source = json.dumps(output, indent=2)
+        printed = policy.redact_secrets(source)
+        shown = policy.redact_secrets(source, json_text=True)
+        assert value not in printed and "Quo7+" not in shown
+        if pattern and line_break == "\u00a0" and "[REDACTED]" in printed:
+            continue  # a shape rule took the word the pattern looks for
+        last_line = printed[max(0, printed.rfind("%5Cn")) :]
+        assert shown.endswith(last_line)
+
+
+@pytest.mark.parametrize(
+    "secret",
+    ["code:abc", "jwt:zz", "token\nzz"],
+    ids=["a base rule", "an additive rule", "a default pattern"],
+)
+def test_each_kind_of_rule_is_asked(secret: str) -> None:
+    """In a key, where one kind alone knows each of these."""
+    output = {f"https://a.test/w?v=1\n{secret}": 1}
+    assert _result(output) == _as_main(output)
+
+
+def _decodes_to(printed: str, shown: str) -> bool:
+    """Is ``shown`` ``printed`` with some of its percent escapes decoded once?
+    A quote may also have got the backslashes back that escape it
+    (Consiliency/pmcp#290)."""
+    places = {0}
+    for token in re.findall(r"%[0-9A-F]{2}|.", printed, re.DOTALL):
+        after = set()
+        for at in places:
+            for form in {token, unquote(token)}:
+                if shown.startswith(form, at):
+                    after.add(at + len(form))
+            if token == '"' and (escape := re.compile(r'\\+"').match(shown, at)):
+                after.add(escape.end())
+        places = after
+    return len(shown) in places
+
+
+def test_only_what_the_rules_printed_comes_back() -> None:
+    """Every character of a structured result that the rules did not print is
+    one of their own percent escapes, decoded."""
+    rng = random.Random(410)
+    pieces = [
+        *_WITHHELD_ALONE,
+        *("Quo7+x/9", "CORP\\token=Quo7+x/9", "C:\\new\\t:Q+z", "PIN:Quo7+x/9"),
+        *("Title: foo", "a:b", "C++", "caf\u00e9", "\U0001f600", "%41%2b", "&", "&&"),
+        *("=", "+", "#", "## H", "\\", '"', 'password="x9yzq"', "?q=", "'", ")."),
+        *("https://a.test", "https://A.test/x", "https://a.test/?v=1", " ", " ", ""),
+    ]
+    policy = _operator_policy()
+    decoded = 0
+    for _ in range(1500):
+        texts = []
+        for _ in range(2):
+            text = "https://a.test/w?v=1"
+            for _ in range(rng.randrange(1, 7)):
+                text += rng.choice([*_BREAKS, "", "&"]) + rng.choice(pieces)
+            texts.append(_nested(text, rng.randrange(3)))
+        output = rng.choice([{"hint": texts[0]}, {texts[0]: 1}, {"a": texts, "n": 7}])
+        source = json.dumps(output, indent=2)
+        printed = policy.redact_secrets(source)
+        shown = policy.redact_secrets(source, json_text=True)
+        assert _decodes_to(printed, shown), ascii(output)
+        decoded += printed != shown
+    assert decoded > 300
+
+
+@pytest.mark.parametrize(
+    ("before", "shown"),
+    [
+        ("Bearer hunter22", "Bearer [REDACTED]"),
+        ("password=hunter22", "password= [REDACTED]"),
+        ("ghp_aaaabbbbcccc", "[REDACTED]"),
+        ("qZ8vK2mN5pX7wR3tLd9", "[REDACTED]"),
+    ],
+)
+def test_a_redaction_before_the_url_moves_what_is_put_back(
+    before: str, shown: str
+) -> None:
+    out = _result({"t": f"{before} https://a.test/w?v=1\nTitle: foo\ta:b"})
+    assert out == {"t": f"{shown} https://a.test/w?v=1\nTitle: foo\ta:b"}
+
+
+def test_what_a_later_rule_replaced_is_not_put_back() -> None:
+    """The pattern knows the URL rule's spelling, and takes a piece with it."""
+    policy = _policy()
+    policy._policy.redaction.patterns = [r"%3AQuokka\d", r"id%3D\d+"]
+    policy._compile_redaction_patterns()
+    output = {"t": "https://a.test/w?v=1\nTitle:Quokka7;id=77;a:b x"}
+    out = policy.process_output(output, redact=True)["result"]
+    assert out == {"t": "https://a.test/w?v=1\nTitle[REDACTED];[REDACTED];a:b x"}
+
+
+def test_a_result_that_does_not_parse_is_left_as_it_was() -> None:
     """Consiliency/pmcp#483 is on hold: beside a redaction, the tail of a URL
-    that a quote ends is not restored, with or without a line break
-    elsewhere."""
-    out = _result(
-        {
-            "t": '<a href="https://a.test/w?v=1">x</a> https://b.test/?v=1\nTitle: foo',
-            "password": "hunter22",
-        }
-    )
-    assert isinstance(out, str)
-    assert "w?v=1%5C" in out and r"b.test/?v=1\nTitle: foo" in out
+    that a quote ends is not restored. The result is then no document, so no
+    rule can read its strings, and nothing else in it is put back either."""
+    output = {
+        "t": '<a href="https://a.test/w?v=1">x</a> https://b.test/?v=1\nTitle: foo',
+        "password": "hunter22",
+    }
+    out = _result(output)
+    assert out == _policy().redact_secrets(json.dumps(output, indent=2))
+    assert "w?v=1%5C" in out and "%5CnTitle%3A foo" in out
     assert "hunter22" not in out
 
 
@@ -316,14 +477,11 @@ def test_respelling_does_linear_work(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_run_of_backslashes_is_only_tried_from_its_start() -> None:
     """The work count does not see a regex retry at every backslash of a long
     run, which takes quadratic time."""
-    from pmcp.auth import _JSON_ESCAPE_RE, _READER_ESCAPE_RE
+    from pmcp.auth import _JSON_ESCAPE_RE
 
     for run in ("\\" * 5 + "n", "\\" * 5 + "u0041"):
         assert _JSON_ESCAPE_RE.fullmatch(run)
         assert not any(_JSON_ESCAPE_RE.match(run, at) for at in range(1, 5))
-    quote = "\\" * 5 + '"'
-    assert _READER_ESCAPE_RE.fullmatch(quote)
-    assert not any(_READER_ESCAPE_RE.match(quote, at) for at in range(1, 5))
 
 
 # ================================= a quoted value leaves its quote escaped = #
