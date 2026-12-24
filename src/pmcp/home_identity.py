@@ -557,7 +557,7 @@ def _refuse(reason: str, *, unknown: bool = False) -> NoReturn:
         _WARNED_HOME = True
         print(
             "pmcp: Ignoring the operator's files under the home directory: "
-            f"{HOME_UNKNOWN if unknown else reason}",
+            f"{HOME_UNKNOWN + '. No user policy applies.' if unknown else reason}",
             file=_sys.stderr,
         )
     raise HomeInsideCheckoutError(_errno.EPERM, reason)

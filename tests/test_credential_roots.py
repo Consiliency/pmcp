@@ -5087,3 +5087,101 @@ def test_a_home_that_is_set_is_read_as_before(
     assert found == (Path(home) if operators else None)
     err = capsys.readouterr().err
     assert err.count(home_identity.HOME_NOT_PLAIN) == (0 if operators else 1)
+
+
+def _registry_answer() -> Any:
+    from pmcp.manifest.registry import (
+        RegistryCache,
+        RegistryPackage,
+        RegistryServerEntry,
+    )
+
+    entry = RegistryServerEntry(
+        name="Orrery 382",
+        description="orrery382 integration",
+        packages=[RegistryPackage(identifier="@example/orrery382", transport="stdio")],
+    )
+    return RegistryCache(
+        schema_version="registry-cache.v1",
+        source_endpoint="https://registry.invalid",
+        fetched_at="2026-12-24T00:00:00Z",
+        servers=[entry],
+    )
+
+
+@pytest.fixture
+def registry_fetch(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The live registry, answered here; the endpoints it was asked for."""
+    from pmcp.tools import handlers
+
+    asked: list[str] = []
+
+    async def fetch(endpoint: str, **_options: Any) -> Any:
+        asked.append(endpoint)
+        return _registry_answer()
+
+    monkeypatch.setattr(handlers, "fetch_registry_servers", fetch)
+    return asked
+
+
+@pytest.mark.parametrize("xdg_cache_home", [None, "~/.cache"])
+async def test_the_registry_tools_answer_without_a_home_directory(
+    xdg_cache_home: str | None,
+    no_home: Path,
+    registry_fetch: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The registry cache lives under home: with none there is no cache, so a
+    search asks the registry instead of failing."""
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.tools.handlers import GatewayTools
+    from tests.test_tools import MockClientManager
+
+    if xdg_cache_home is not None:
+        monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home)
+    before = _tree(no_home)
+    tools = GatewayTools(
+        client_manager=MockClientManager(),  # type: ignore[arg-type]
+        policy_manager=PolicyManager(),
+    )
+    catalog = await tools.catalog_search({"query": "orrery382"})
+    assert "orrery382" in catalog.model_dump_json()
+    found = await tools.search_registry({"query": "orrery382"})
+    assert [result.package for result in found.results] == ["@example/orrery382"]
+    candidates = await tools._registry_candidates_for_query("orrery382")
+    assert len(candidates) == 1  # request_capability's registry tier
+    assert len(registry_fetch) == 3
+    assert _tree(no_home) == before
+
+
+@pytest.mark.parametrize("xdg_cache_home", [None, "~/.cache"])
+def test_the_registry_cache_without_a_home_directory_is_no_cache(
+    xdg_cache_home: str | None, no_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing read, nothing written, no other directory used -- and an
+    explicit path still works."""
+    from pmcp.manifest.registry import load_registry_cache, save_registry_cache
+
+    if xdg_cache_home is not None:
+        monkeypatch.setenv("XDG_CACHE_HOME", xdg_cache_home)
+    for base in (no_home, no_home / "~"):
+        planted = base / ".cache" / "pmcp" / "registry-cache.json"
+        save_registry_cache(_registry_answer(), planted)
+    before = _tree(no_home.parent)
+    assert load_registry_cache() is None
+    save_registry_cache(_registry_answer())
+    assert _tree(no_home.parent) == before
+    explicit = load_registry_cache(planted)
+    assert explicit is not None and len(explicit.servers) == 1
+
+
+def test_the_refusals_name_what_is_missing_without_a_home_directory(
+    no_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pmcp import home_identity, trust_store
+
+    with pytest.raises(trust_store.TrustStoreError) as refused:
+        trust_store.trust_store_path()
+    assert home_identity.HOME_UNKNOWN in str(refused.value)
+    assert home_identity.HOME_NOT_PLAIN not in str(refused.value)
+    assert "No user policy applies." in capsys.readouterr().err
