@@ -44,6 +44,7 @@ from pmcp.auth import (
     sanitize_url_elicitation_url,
 )
 
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.client.result_guard import (
     FILES_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -62,8 +63,11 @@ from pmcp.client.modern_adapter import (
 from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
+    StartRefusedError,
+    TaskCancelCounts,
     _kill_process_tree_now,
     _reserved_name,
+    _retrieve_outcome,
     _spawned_group_pgid,
     _terminate_process_tree,
     parse_request_id,
@@ -91,7 +95,12 @@ from pmcp.config.loader import (
 )
 from pmcp.credential_state import CONFIG_CHANGED, REASONS
 from pmcp.errors import ErrorCode, GatewayException, make_error
-from pmcp.home_identity import home_path
+from pmcp.home_identity import (
+    HOME_UNKNOWN,
+    HomeInsideCheckoutError,
+    home_is_unknown,
+    home_path,
+)
 from pmcp.env_store import (
     CredentialUnavailableError,
     bind_project_root,
@@ -388,7 +397,7 @@ _LAST_AUDIT: ContextVar[GatewayAuditEvent | None] = ContextVar(
 _GATING_TOOL_CALL: ContextVar[bool] = ContextVar("pmcp_gating_tool_call", default=False)
 
 
-class _LazyStartRefused(Exception):
+class _LazyStartRefused(StartRefusedError):
     """The server a tool call needs may not be started now; ``output`` says why.
 
     Its own text is only the state: ``output`` repeats the server name the
@@ -1463,8 +1472,10 @@ class GatewayTools:
 
     def _save_provisioned_registry(self) -> None:
         """Persist the provisioned-server registry to disk."""
-        path = self._provisioned_registry_path
         try:
+            # Inside the `try`: without a usable home there is no path, and a
+            # server that is connected stays provisioned all the same.
+            path = self._provisioned_registry_path
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "w") as f:
                 json.dump(self._provisioned_registry, f)
@@ -1524,8 +1535,18 @@ class GatewayTools:
                 raise _LazyStartRefused(failure)
             self._update_lazy_registration(config)
         logger.info(f"Triggering lazy-start for server: {server_name}")
-        connected = await self._client_manager.ensure_connected(server_name)
-        if starting and connected:
+        checked = False
+
+        async def check(name: str) -> None:
+            nonlocal checked
+            checked = True
+            await self._recheck_lazy_start(name)
+
+        connected = await self._client_manager.ensure_connected(
+            server_name, check=check
+        )
+        if starting and connected and not checked:
+            # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
         return connected
 
@@ -1566,8 +1587,8 @@ class GatewayTools:
 
         Policy and package approval are judged on what is registered. The
         credential is looked up under the keys the registration was resolved
-        with. ``running``: the server was just started with ``config``, so what
-        counts as missing is a credential it was given.
+        with. ``running``: the server was just started with ``config``, so a
+        credential it was given counts as missing too, required or not.
         """
         gating = _GATING_TOOL_CALL.set(True)
         try:
@@ -1646,10 +1667,11 @@ class GatewayTools:
         if reason is not None:
             return config, unavailable(reason)
         if lookup is not None and not found:
-            needed = (
-                config.credential_sources.keys() > current.credential_sources.keys()
-                if running
-                else lookup.required
+            # What the gate refuses to start is not left running either: a
+            # refresh during the start may have registered it without its key.
+            needed = lookup.required or (
+                running
+                and config.credential_sources.keys() > current.credential_sources.keys()
             )
             others = self._other_credential_options(name)
             if needed and not self._check_any_api_key_available(others):
@@ -1689,7 +1711,8 @@ class GatewayTools:
 
         Resolving an ``op://`` reference takes seconds, outside the lifecycle
         lock. A stop asked for in that time finds nothing to stop yet, and the
-        start then goes ahead with what the gate had read.
+        start then goes ahead with what the gate had read. The shared start
+        itself runs this, so no cancelled caller can skip it.
         """
         connected = getattr(self._client_manager, "get_connected_configs", None)
         running = connected().get(server_name) if callable(connected) else None
@@ -1697,6 +1720,7 @@ class GatewayTools:
             return
         _config, failure = self._check_registered(running, running=True)
         if failure is not None and failure.auth_state == "missing_auth":
+            logger.warning(f"Stopping {server_name}: {failure.auth_state}")
             raise _LazyStartRefused(
                 await self._stop_without_credential(server_name, failure, force=False)
             )
@@ -3759,12 +3783,11 @@ class GatewayTools:
         if failure is not None:
             return failure
 
-        active_tasks_before = len(self._client_manager.get_active_tasks(server_name))
+        tasks = TaskCancelCounts()
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
-            server_name, force=parsed.force
+            server_name, force=parsed.force, task_counts=tasks
         )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
-        cancelled_tasks = max(active_tasks_before - active_tasks_after, 0)
         if not disconnected:
             return self._lifecycle_output(
                 ok=False,
@@ -3773,7 +3796,8 @@ class GatewayTools:
                 prior_status=prior_status,
                 cancelled_request_count=cancelled,
                 active_task_count=active_tasks_after,
-                cancelled_task_count=cancelled_tasks,
+                cancelled_task_count=tasks.cancelled,
+                skipped_task_count=tasks.skipped,
                 message=error or f"Server '{server_name}' could not be disconnected.",
                 errors=[error] if error else None,
             )
@@ -3785,7 +3809,8 @@ class GatewayTools:
             prior_status=prior_status,
             cancelled_request_count=cancelled,
             active_task_count=active_tasks_after,
-            cancelled_task_count=cancelled_tasks,
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
             message=f"Server '{server_name}' disconnected.",
         )
 
@@ -3864,8 +3889,9 @@ class GatewayTools:
         # A server that a start queued ahead brings up is stopped as well, but
         # is not reported as an instance that was running.
         running = self._is_running(server_name)
+        tasks = TaskCancelCounts()
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
-            server_name, force=force
+            server_name, force=force, task_counts=tasks
         )
         if disconnected and running:
             # This server's registration only: pruning to "every other lazy
@@ -3889,6 +3915,8 @@ class GatewayTools:
                     f"gateway.restart_server(server_name='{server_name}', force=true)."
                 )
         failure.cancelled_request_count = cancelled
+        failure.cancelled_task_count = tasks.cancelled
+        failure.skipped_task_count = tasks.skipped
         failure.new_status = self._status_value(server_name)
         return failure
 
@@ -3920,9 +3948,9 @@ class GatewayTools:
         ``config``. This helper deliberately holds none of them, so calling it
         with an unresolved or unverified config would bypass all three.
         """
-        active_tasks_before = len(self._client_manager.get_active_tasks(server_name))
+        tasks = TaskCancelCounts()
         ok, cancelled, errors = await self._client_manager.restart_server(
-            config, force=force
+            config, force=force, task_counts=tasks
         )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
         return self._lifecycle_output(
@@ -3932,7 +3960,8 @@ class GatewayTools:
             prior_status=prior_status,
             cancelled_request_count=cancelled,
             active_task_count=active_tasks_after,
-            cancelled_task_count=max(active_tasks_before - active_tasks_after, 0),
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
             message=f"Server '{server_name}' restarted."
             if ok
             else f"Server '{server_name}' could not be restarted.",
@@ -4490,6 +4519,7 @@ class GatewayTools:
         cancelled_request_count: int = 0,
         active_task_count: int = 0,
         cancelled_task_count: int = 0,
+        skipped_task_count: int = 0,
         errors: list[str] | None = None,
         missing_env_vars: list[str] | None = None,
         auth_state: str = "none",
@@ -4521,6 +4551,7 @@ class GatewayTools:
             cancelled_request_count=cancelled_request_count,
             active_task_count=active_task_count,
             cancelled_task_count=cancelled_task_count,
+            skipped_task_count=skipped_task_count,
             message=message,
             errors=errors,
             missing_env_vars=missing_env_vars or [],
@@ -6574,13 +6605,16 @@ class GatewayTools:
             # A store that is not UTF-8 (a UnicodeDecodeError, a ValueError)
             # is reported without its bytes; other ValueErrors are input
             # validation messages and stay as they were.
-            message = (
-                # Named from the scope alone: re-resolving the path here could
-                # raise the very error being reported.
-                store_refusal(Path(scope_store_name(parsed.scope)), exc)
-                if isinstance(exc, (OSError, UnicodeDecodeError))
-                else exception_text(exc)
-            )
+            # Named from the scope alone: re-resolving the path here could
+            # raise the very error being reported.
+            store_name = scope_store_name(parsed.scope)
+            if isinstance(exc, HomeInsideCheckoutError) and home_is_unknown():
+                # Its errno only says "Operation not permitted".
+                message = f"refusing to write {store_name}: {HOME_UNKNOWN}"
+            elif isinstance(exc, (OSError, UnicodeDecodeError)):
+                message = store_refusal(Path(store_name), exc)
+            else:
+                message = exception_text(exc)
             self._audit(
                 method="gateway.auth_connect",
                 action="auth_connect",
@@ -7299,6 +7333,12 @@ class GatewayTools:
                 cancelled_request_count=(
                     refusal.cancelled_request_count if refusal is not None else 0
                 ),
+                cancelled_task_count=(
+                    refusal.cancelled_task_count if refusal is not None else 0
+                ),
+                skipped_task_count=(
+                    refusal.skipped_task_count if refusal is not None else 0
+                ),
                 message=(
                     f"Fetched the update for '{server_name}' "
                     f"({package_type}:{package_name}), but did not restart the "
@@ -7441,6 +7481,7 @@ class GatewayTools:
             latest_version=latest_version,
             cancelled_request_count=restart_result.cancelled_request_count,
             cancelled_task_count=restart_result.cancelled_task_count,
+            skipped_task_count=restart_result.skipped_task_count,
             message=message,
         )
 
@@ -8118,6 +8159,49 @@ class GatewayTools:
             total_pending=len(requests),
         )
 
+    async def _list_server_tasks(
+        self, server_name: str, parsed: TasksListInput
+    ) -> dict[str, Any] | None:
+        """One server's answer for `tasks_list`, or ``None`` when the server
+        went away while it was asked and the caller did not name it: it
+        disconnected, or its request was cancelled for it (a forced
+        disconnect). An error a connected server answers with is raised, and
+        so is an answer over the event size limit: pmcp closes the connection
+        for it, and only the error says which setting to raise.
+
+        The request runs in a task of its own. A forced disconnect cancels the
+        request, and in this task that would look like the cancellation of
+        this call; the wait below raises only the latter.
+        """
+        listing = asyncio.ensure_future(
+            self._client_manager.list_tasks(
+                server_name,
+                parsed.cursor,
+                requestor_context=parsed.requestor_context,
+            )
+        )
+        listing.add_done_callback(_retrieve_outcome)
+        try:
+            await asyncio.wait({listing})
+        finally:
+            listing.cancel()  # no effect unless this call was cancelled
+        if listing.cancelled():
+            if parsed.server_name:
+                raise ConnectionError(f"The request to {server_name} was cancelled")
+            return None
+        failure = listing.exception()
+        if failure is None:
+            return listing.result()
+        # A write to a server that just exited can fail before its status says
+        # so.
+        gone = isinstance(
+            failure,
+            (ConnectionError, anyio.ClosedResourceError, anyio.BrokenResourceError),
+        ) or not self._client_manager.can_list_tasks(server_name)
+        if parsed.server_name or not gone or isinstance(failure, SseEventLimitExceeded):
+            raise failure
+        return None
+
     async def tasks_list(self, input_data: dict[str, Any]) -> TasksListOutput:
         """gateway.tasks_list - List downstream MCP tasks."""
         audit_started_at = time.monotonic()
@@ -8137,7 +8221,7 @@ class GatewayTools:
             )
             return TasksListOutput(ok=False, errors=[message])
         try:
-            server_names: list[str | None]
+            server_names: list[str]
             if parsed.server_name:
                 server_names = [parsed.server_name]
             else:
@@ -8157,18 +8241,23 @@ class GatewayTools:
             tasks: list[McpTaskInfo] = []
             next_cursor = None
             for server_name in server_names:
-                result = await self._client_manager.list_tasks(
-                    server_name,
-                    parsed.cursor,
-                    requestor_context=parsed.requestor_context,
-                )
+                # Without a server_name, a server that is not connected or has
+                # no task support has no tasks to list; it does not fail the
+                # others (Consiliency/pmcp#354). A caller that names it is told.
+                if not parsed.server_name and not self._client_manager.can_list_tasks(
+                    server_name
+                ):
+                    continue
+                result = await self._list_server_tasks(server_name, parsed)
+                if result is None:
+                    continue
                 next_cursor = result.get("nextCursor") or next_cursor
                 for task in result.get("tasks", []):
                     if not isinstance(task, dict) or not isinstance(
                         task.get("task_id"), str
                     ):
                         continue
-                    task_server = task.get("server_name", server_name or "")
+                    task_server = task.get("server_name", server_name)
                     if not isinstance(task_server, str):
                         continue
                     if not self._policy_manager.is_server_allowed(task_server):

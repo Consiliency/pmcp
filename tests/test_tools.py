@@ -150,7 +150,7 @@ class MockClientManager(TaskReplyDouble):
     def set_server_online(self, name: str) -> None:
         self._online_servers.add(name)
 
-    async def ensure_connected(self, server_name: str) -> bool:
+    async def ensure_connected(self, server_name: str, *, check: Any = None) -> bool:
         self.ensure_connected_calls.append(server_name)
         if server_name in self._online_servers:
             return True
@@ -234,6 +234,9 @@ class MockClientManager(TaskReplyDouble):
         for task in active:
             task.status = "cancelled"
         return (len(active), [])
+
+    def can_list_tasks(self, server_name: str) -> bool:
+        return True
 
     async def list_tasks(
         self,
@@ -411,7 +414,7 @@ class MockClientManager(TaskReplyDouble):
         return []
 
     async def disconnect_server(
-        self, name: str, force: bool = False
+        self, name: str, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, str | None]:
         self.events.append(f"disconnect_server:{name}:{force}")
         pending = self.get_pending_requests(name)
@@ -435,7 +438,7 @@ class MockClientManager(TaskReplyDouble):
         return (True, cancelled, None)
 
     async def restart_server(
-        self, config: Any, force: bool = False
+        self, config: Any, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, list[str]]:
         self.events.append(f"restart_server:{config.name}:{force}")
         disconnected, cancelled, error = await self.disconnect_server(
@@ -2618,7 +2621,7 @@ class TestInvoke:
                 risk_hint=RiskHint.LOW,
             )
 
-        async def ensure_connected(server_name: str) -> bool:
+        async def ensure_connected(server_name: str, *, check: Any = None) -> bool:
             nonlocal connect_task
             async with connect_lock:
                 if client_manager.is_server_online(server_name):

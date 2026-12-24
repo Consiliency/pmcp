@@ -795,8 +795,13 @@ async def test_gateway_disconnect_server_survives_a_record_evicted_mid_teardown(
     )
     out = await tools.disconnect_server({"server_name": "tasks", "force": True})
     assert out.ok, out.errors
-    # the count is "active tasks no longer tracked" (before - after), as on main
-    assert out.cancelled_task_count == 2
+    # Consiliency/pmcp#349: only what the server confirmed counts as cancelled.
+    # With "foreign-task-id" it answers about other, unfinished tasks.
+    confirmed = 0 if trigger == "foreign-task-id" else 2
+    assert (out.cancelled_task_count, out.skipped_task_count) == (
+        confirmed,
+        2 - confirmed,
+    )
     assert _cancelled_ids(sent) == ["a", "b"]
     assert _b_cancel_carries_its_context(sent)
 
@@ -980,8 +985,6 @@ SNAPSHOT_SITES: dict[str, str] = {
     "client/manager.py:cancel_task": "record read before the await",
     # the handlers: counts, or a read with no await before its use
     "tools/handlers.py:refresh": "counts; cancels via cancel_active_tasks",
-    "tools/handlers.py:disconnect_server": "counts (before - after)",
-    "tools/handlers.py:_restart_resolved_server": "counts (before - after)",
     # rev 4, N2b: found through the sync helpers `_record_task` and
     # `_remove_server_indexes`; each writes, and holds no record across an await
     "client/manager.py:list_tasks": "records then dumps each at once",
@@ -1789,6 +1792,9 @@ BINDINGS: dict[tuple[str, str, str], str] = {
         "the snapshot entry's connection"
     ),
     ("_task_client_unavailable", "_task_client", "bound_to"): "its parameter",
+    ("_task_client_unavailable", "can_list_tasks", "None"): (
+        "a question before a listing, which uses no stored task state"
+    ),
     ("_task_client_unavailable", "_cancel_tracked_for_teardown", "snapped"): (
         "checked before anything else in the loop"
     ),
@@ -2162,8 +2168,8 @@ READ_AFTER_AWAIT: dict[str, str] = {
     ),
     # counts only: no record is used
     "tools/handlers.py:refresh": "counts the active tasks remaining",
-    "tools/handlers.py:disconnect_server": "counts (before - after)",
-    "tools/handlers.py:_restart_resolved_server": "counts (before - after)",
+    "tools/handlers.py:disconnect_server": "counts the active tasks remaining",
+    "tools/handlers.py:_restart_resolved_server": "counts the active tasks remaining",
 }
 
 

@@ -52,14 +52,14 @@ class MockClientManager:
         return []
 
     async def disconnect_server(
-        self, name: str, force: bool = False
+        self, name: str, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, str | None]:
         return (True, 0, None)
 
     def get_all_tools(self) -> list[Any]:
         return []
 
-    async def ensure_connected(self, name: str) -> bool:
+    async def ensure_connected(self, name: str, *, check: Any = None) -> bool:
         self._online.add(name)
         return True
 

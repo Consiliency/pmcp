@@ -62,7 +62,7 @@ class _MockClientManager:
         return []
 
     async def disconnect_server(
-        self, name: str, force: bool = False
+        self, name: str, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, str | None]:
         return (True, 0, None)
 
