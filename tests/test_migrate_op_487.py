@@ -220,6 +220,29 @@ def test_notes_advise_ids_and_flag_a_second_key(ready: Host) -> None:
     assert "notes" not in out["mappings"][0]
 
 
+def test_a_note_names_a_tenant_store_too_large_to_check(ready: Host) -> None:
+    """The size cap must not hide a second key: main named the tenant store."""
+    path = ready.root / ".pmcp" / "tenants" / "t1" / "pmcp.env"
+    path.parent.mkdir(parents=True)
+    line = f"{LEGACY}={PLAIN}\n"
+    path.write_text(line)
+    out = _migrate(ready, MAPS[:1], "check")
+    notes = " ".join(out["mappings"][0]["notes"])
+    assert f"second_key: {LEGACY}" in notes and "tenant store" in notes
+    assert "unchecked_store" not in notes
+    path.write_text(line + "#" * env_store.TENANT_SCAN_MAX_BYTES)
+    out = _migrate(ready, MAPS[:1], "check")
+    assert out["ok"] is True, out
+    (note,) = [
+        n for n in out["mappings"][0]["notes"] if n.startswith("unchecked_store")
+    ]
+    assert ".pmcp/tenants/t1/pmcp.env" in note and LEGACY in note
+    _value_free(json.dumps(out))
+    # A name with no second key says nothing about it.
+    out = _migrate(ready, MAPS[1:], "check")
+    assert "unchecked_store" not in json.dumps(out)
+
+
 # --- refusals: nothing is written, and nothing is resolved before them -------------
 
 

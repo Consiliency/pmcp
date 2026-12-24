@@ -469,7 +469,7 @@ def collect_credential_diagnostics(
             (
                 "credentials",
                 "warn",
-                f"{tenants.too_large} tenant store file(s) under .pmcp/tenants are "
+                f"{len(tenants.too_large)} tenant store file(s) under .pmcp/tenants are "
                 f"larger than {TENANT_SCAN_MAX_BYTES} bytes and were not read: the "
                 "duplicate-credential checks below cannot see them.",
             )

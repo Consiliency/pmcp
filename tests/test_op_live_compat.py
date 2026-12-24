@@ -39,13 +39,14 @@ def _check(
     host: Host,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
     help_entry: dict[str, Any],
+    version_exit: int = 0,
 ) -> int:
     """``main()`` without its rotation step (exit 2 = every other check passed)."""
     host.write_token()
     host.op.table(
         {
             "--help": help_entry,
-            "--version": {"stdout": "2.42.0"},
+            "--version": {"stdout": "2.42.0", "exit": version_exit},
             REF: {"stdout": VALUE},
         }
     )
@@ -82,6 +83,15 @@ def test_a_help_command_that_fails_is_not_evidence(
     out = capsys.readouterr().out
     assert "[FAIL] op documents pmcp's flags" in out
     assert "`op --help` exited 3" in out
+
+
+def test_a_version_command_that_fails_fails_the_check(
+    host: Host,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _check(host, monkeypatch, {"stdout": HELP}, version_exit=3) == 1
+    assert "[FAIL] op --version exits 0" in capsys.readouterr().out
 
 
 def test_a_flag_inside_a_longer_one_is_not_documented(

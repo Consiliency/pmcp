@@ -16,8 +16,8 @@ What it checks, with pmcp's own code paths (``pmcp.secret_refs``):
 2. the ``op`` pmcp would execute passes the trust check (plan 3.4), and that
    binary documents every flag pmcp passes: ``--no-newline`` (in
    ``op read --help``) and the global flags ``--no-color``, ``--cache`` and
-   ``--config`` (in ``op --help``, the only place ``op`` lists them); each
-   help command must exit 0;
+   ``--config`` (in ``op --help``, the only place ``op`` lists them);
+   ``op --version`` and each help command must exit 0;
 3. ``op read --no-newline --no-color --cache=false --config <dir> -- <ref>``
    resolves the given reference through pmcp's resolver (bounded, typed);
 4. ``--cache=false`` reads the CURRENT value after an item edit: the script
@@ -157,6 +157,7 @@ def main() -> int:
         env=env,
     )
     print(f"       op --version: {version.stdout.strip()[:40]}")
+    ok &= _result("op --version exits 0", version.returncode == 0)
     problems = _help_problems(executable, env)
     ok &= _result("op documents pmcp's flags", not problems, "; ".join(problems))
 

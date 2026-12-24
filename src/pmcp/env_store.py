@@ -1358,9 +1358,9 @@ class TenantStoreNames:
     """The names a project's tenant stores hold, from one read of each file."""
 
     names: frozenset[str] = frozenset()
-    #: Files larger than :data:`TENANT_SCAN_MAX_BYTES`: not read, so what they
-    #: hold is unknown.
-    too_large: int = 0
+    #: The tenants whose file is larger than :data:`TENANT_SCAN_MAX_BYTES`: not
+    #: read, so what it holds is unknown. A caller must say so.
+    too_large: tuple[str, ...] = ()
 
 
 def tenant_store_names(root: Path | None = None) -> TenantStoreNames:
@@ -1371,7 +1371,7 @@ def tenant_store_names(root: Path | None = None) -> TenantStoreNames:
     :data:`TENANT_SCAN_MAX_BYTES`.
     """
     names: set[str] = set()
-    too_large = 0
+    too_large: list[str] = []
     for tenant_id in _tenant_ids(root):
         located = _locate_or_warn(
             "tenant", root, tenant_id, None, strict=False, verb="read"
@@ -1390,11 +1390,12 @@ def tenant_store_names(root: Path | None = None) -> TenantStoreNames:
             )
         except (OSError, ValueError) as exc:
             _warn_store_refused(store_path, store_refusal(store_path, exc, verb="read"))
-            too_large += isinstance(exc, FileTooLargeError)
+            if isinstance(exc, FileTooLargeError):
+                too_large.append(tenant_id)
             continue
         if text is not None:
             names.update(_repository_values(text, store_path))
-    return TenantStoreNames(frozenset(names), too_large)
+    return TenantStoreNames(frozenset(names), tuple(too_large))
 
 
 def credential_layers(
