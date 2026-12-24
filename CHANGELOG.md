@@ -10,15 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Ordinary startup instructions now respect disabled and custom workflow guidance even when no tools are indexed. Generated workflow hints follow the gateway control policy.
-- **A tool call no longer starts a server that `gateway.connect_server` would refuse** (see Consiliency/pmcp#507 and Consiliency/pmcp#496). `gateway.invoke` and `gateway.describe` on a server that has not started yet now check it first, against the current configuration, credential stores and policy. Starts that used to go ahead and are now refused:
-  - a required credential is missing (`missing_auth`), for a server from pmcp's manifest, an overlay or `gateway.register_discovered_server`. The server used to start without it, or with a deleted value. A server in your MCP config (`.mcp.json`, the user config or `-c`) is refused only when it is the manifest's server of the same name: the same command and arguments apart from a version pin, or the same URL, with no `env` value or header of its own that could be a credential. One that differs, such as `linear` through `npx mcp-remote`, `postgres` with its URL in `args`, `notion` with `OPENAPI_MCP_HEADERS` or a remote `github` with its own token, starts as before. If the manifest's server works for you without the key, `next_step` says what to put in `~/.pmcp/manifest.yaml`; for a server in your MCP config that is `servers: {<name>: {requires_api_key: false}}`;
-  - a header of a remote server uses a variable that is not set (`missing_auth`, as before, now found before the start);
-  - the credential store cannot be read (`credential_unavailable`);
-  - the server is denied by policy, or its package is denied or not approved;
-  - the MCP config entry it was registered from is gone: the file cannot be read or parsed, a project's `.mcp.json` is not approved any more, or the entry was removed. pmcp does not start the manifest's server of that name instead. The same holds between two config files and between a manifest overlay and pmcp's own manifest: a definition that another file overrode starts in a tool call only when every file that could override it was read in full and no longer defines the name. A file that cannot be read or parsed, is not approved, or holds an entry for the name that pmcp cannot use stops the start. Error code `E102` or `E203`, and `next_step`, say what to do. A server whose name nothing else defines still starts as registered until the next `gateway.refresh`, unless it was registered with a credential from pmcp's stores.
-
-  `gateway.invoke` answers `ok: false` with `auth_state`, `missing_env_vars` and `next_step`. `gateway.describe` returns the cached description with the reason in `safety_notes`, or an error when nothing is cached. Servers whose key is optional, or set in their own `env`, start as before.
-- The first start of a lazy server, by a tool call or `gateway.provision`, uses the server's current configuration and credential rather than those of the last `gateway.refresh`.
+- **A tool call no longer starts a server without its required credential** (see Consiliency/pmcp#507 and Consiliency/pmcp#496). `gateway.invoke` and `gateway.describe` look the key up again before they start a lazy server:
+  - Missing key: nothing starts, and the answer is `missing_auth` with the variable names and the next step. pmcp used to start the server without the key, or with a deleted one.
+  - Changed key: the server starts with the new value.
+  - Unreadable credential store: nothing starts, and the answer is `credential_unavailable`.
+  - The manifest now names other keys for the server: nothing starts until you run `gateway.refresh`.
+  - A server or package that policy denies, or a package that is not approved, does not start either.
+- What starts is still the server as it was last loaded. Edits to a config file or manifest overlay need `gateway.refresh`, as before. A half-saved or unapproved file never makes a tool call start another server of the same name.
+- `gateway.provision` follows the same rules when it starts a server that is already registered. That includes one whose config entry is gone, where it used to install the manifest's server of that name instead.
+- A server in your MCP config that only shares its name with one of pmcp's, such as `linear` through `npx mcp-remote`, still starts by a tool call without the manifest's key. It has other arguments or another URL, or an `env` value or header of its own.
+- If the manifest's own server works for you without the key, put `servers: {<name>: {requires_api_key: false}}` in `~/.pmcp/manifest.yaml` and run `gateway.refresh`. `next_step` gives the exact text.
 - Discovery guidance now describes the startup index and argument summaries, explains when known tools can be called directly and distinguishes gateway estimates from measured host costs.
 
 ### Fixed

@@ -583,6 +583,25 @@ class StartupPolicyOutput(BaseModel):
     diagnostics: list[StartupPolicyDiagnostic] = Field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CredentialLookup:
+    """How pmcp looked up the credential of a resolved server: names only.
+
+    Recorded when the definition is resolved, so that a later start can look
+    the credential up again without reading a definition again.
+    """
+
+    #: The store keys, in the order they were tried. The last one is the
+    #: variable the server reads (``manifest.loader.credential_lookup_keys``).
+    keys: tuple[str, ...]
+    #: A tool call does not start the server without it.
+    required: bool = False
+    #: Registered by an agent: a reference is never resolved for it.
+    discovered: bool = False
+    #: The provider check for a credential this lookup finds.
+    auth_check: AuthCheck | None = None
+
+
 class ResolvedServerConfig(BaseModel):
     """A server config resolved from a config file."""
 
@@ -608,11 +627,9 @@ class ResolvedServerConfig(BaseModel):
     #: too. A key with no entry is never resolved (passed through verbatim);
     #: a reference whose source is not trusted is refused. Not serialized.
     credential_sources: dict[str, str] = Field(default_factory=dict, exclude=True)
-    #: Every place this definition was put together from: the config file's path
-    #: and, for what came from the manifest, its layers
-    #: (``config.loader.manifest_origin``). Empty when not recorded. Not
-    #: serialized.
-    origin: tuple[str, ...] = Field(default=(), exclude=True, repr=False)
+    #: The lookup behind the credential, also when it found nothing. ``None``
+    #: when pmcp looks up none for this server. Not serialized.
+    credential_lookup: CredentialLookup | None = Field(default=None, exclude=True)
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)

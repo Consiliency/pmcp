@@ -1652,9 +1652,9 @@ servers:
     requires_api_key: false
 ```
 
-An MCP config entry that runs something else than the manifest's server, or
-that carries a credential of its own in `args`, `env` or `headers`, needs no
-declaration for its first start by a tool call.
+Run `gateway.refresh` afterwards. An MCP config entry that runs something else
+than the manifest's server, or that carries a credential of its own in `args`,
+`env` or `headers`, needs no declaration for its first start by a tool call.
 
 Overlay loading is **fail-soft**: a missing file is skipped silently, and a
 malformed file logs a warning and is skipped; so does a single entry that pmcp
@@ -2187,7 +2187,9 @@ gateway itself need not restart. If a required key is missing, or the store
 cannot be read, a tool call to a lazy server starts nothing: `gateway.invoke`
 answers with the `auth_state`, `missing_env_vars` and `next_step` that
 `gateway.connect_server` gives, and `gateway.describe` names them in its error,
-or in `safety_notes` next to a cached description. The automatic reconnect after
+or in `safety_notes` next to a cached description. Only the credential is read
+again: what starts is the server as it was last loaded, so an edit to a config
+file or manifest overlay needs `gateway.refresh`. The automatic reconnect after
 a crash still reuses the credential the server was started with, and
 `gateway.connect_server` leaves an already-running server as it is (its
 `next_step` names `gateway.restart_server` when the server's credential or

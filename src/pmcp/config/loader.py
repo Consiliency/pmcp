@@ -27,6 +27,7 @@ from pmcp.parsing import load_json
 from pmcp.types import (
     ConfigSourceInfo,
     ConfigSourceName,
+    CredentialLookup,
     LocalMcpServerConfig,
     McpConfigFile,
     McpServerConfig,
@@ -1310,13 +1311,13 @@ def load_configs(
         name: str,
         config: McpServerConfig,
         source: Literal["project", "user", "custom"],
-        path: Path,
+        base_path: Path,
     ) -> ResolvedServerConfig | None:
         trusted_hints = source in ("user", "custom") and config.trust_tool_hints
         if isinstance(config, RemoteMcpServerConfig):
             resolved_config: McpServerConfig = config
         else:
-            normalized = normalize_server_config(config, path.parent)
+            normalized = normalize_server_config(config, base_path)
             # One manifest entry must never abort loading every other config
             # (Consiliency/pmcp#342 rev 4). If inheriting its defaults fails,
             # this configured entry loads without them, exactly as when the
@@ -1324,6 +1325,7 @@ def load_configs(
             # entry long before this point.
             unavailable: str | None = None
             merge_sources: dict[str, str] = {}
+            defaults_merged = True
             try:
                 local_merged = _merge_manifest_defaults(
                     name, normalized, manifest_servers, credentials, merge_sources
@@ -1347,6 +1349,7 @@ def load_configs(
                     f"Configured server '{name}': ignoring its manifest defaults "
                     f"({type(exc).__name__})"
                 )
+                defaults_merged = False
                 try:
                     local_merged = _merge_manifest_defaults(
                         name, normalized, None, credentials
@@ -1363,18 +1366,8 @@ def load_configs(
             credential_sources = _configured_credential_sources(
                 normalized, local_merged, merge_sources, source, opted_in
             )
-            # What it inherited belongs to its origin as much as its own file.
-            manifest_server = manifest_servers.get(name) if manifest_servers else None
-            inherited = {
-                kind
-                for key, kind in merge_sources.items()
-                if key.startswith("extra_env:")
-            }
-            if manifest_server is not None and not normalized.command:
-                inherited.update(manifest_origin(manifest_server))
             entry = ResolvedServerConfig(
                 name=name,
-                origin=(str(path), *sorted(inherited)),
                 source=cast(Literal["project", "user", "custom", "manifest"], source),
                 config=resolved_config,
                 credential_unavailable=unavailable,
@@ -1386,19 +1379,26 @@ def load_configs(
                 entry.credential_unavailable = _static_reference_failure(entry)
             entry.auth_check_refused = _refused_auth_check(name, config)
             entry.auth_check = _configured_auth_check(
-                manifest_server,
+                manifest_servers.get(name) if manifest_servers else None,
                 local_merged,
                 merge_sources,
             )
+            if defaults_merged and manifest_servers:
+                entry.credential_lookup = _configured_credential_lookup(
+                    manifest_servers.get(name), normalized, entry, merge_sources
+                )
             return entry
-        return ResolvedServerConfig(
+        entry = ResolvedServerConfig(
             name=name,
-            origin=(str(path),),
             source=cast(Literal["project", "user", "custom", "manifest"], source),
             config=resolved_config,
             auth_check_refused=_refused_auth_check(name, config),
             trust_tool_hints=trusted_hints,
         )
+        entry.credential_lookup = _configured_credential_lookup(
+            manifest_servers.get(name) if manifest_servers else None, config, entry
+        )
+        return entry
 
     # 1. Load project config (highest priority)
     # The served project, or the caller's (Consiliency/pmcp#372 round 12):
@@ -1425,7 +1425,7 @@ def load_configs(
                         name,
                         config,
                         "project",
-                        project_config_path,
+                        resolved_project_root,
                     )
                     if resolved:
                         configs.append(resolved)
@@ -1456,7 +1456,7 @@ def load_configs(
                         name,
                         config,
                         "user",
-                        user_path,
+                        user_path.parent,
                     )
                     if resolved:
                         _note_modern_claim(resolved, config)
@@ -1489,7 +1489,7 @@ def load_configs(
                         name,
                         config,
                         "custom",
-                        resolved_custom_path,
+                        resolved_custom_path.parent,
                     )
                     if resolved:
                         _note_modern_claim(resolved, config)
@@ -1770,33 +1770,35 @@ def _credential_value_for(root: Path | None) -> Callable[[str], str | None]:
     return lookup
 
 
-def manifest_origin(server: "ManifestServerConfig") -> tuple[str, ...]:
-    """The manifest layers a manifest entry was put together from.
-
-    The one that defines it, those that patched its ``extra_env``, and whether
-    a version pin (which only an overlay sets) applies.
-    """
-    layers = {
-        str(getattr(server, "entry_origin", "unknown")),
-        *(getattr(server, "extra_env_sources", None) or {}).values(),
-    }
-    if getattr(server, "version", None):
-        layers.add("version_pin")
-    return tuple(sorted(layers))
-
-
 def _manifest_server_to_config(
     server: "ManifestServerConfig",
     env_lookup: Callable[[str], str | None],
 ) -> ResolvedServerConfig:
+    lookup: CredentialLookup | None = None
+    if server.env_var:
+        from pmcp.manifest.loader import (
+            credential_lookup_keys,
+            is_usable_credential_value,
+            requires_credential,
+        )
+
+        # Not when the manifest itself (an overlay's ``server_env``) sets it.
+        own = (getattr(server, "extra_env", None) or {}).get(server.env_var)
+        lookup = CredentialLookup(
+            tuple(credential_lookup_keys(server)),
+            required=requires_credential(server)
+            and (bool(server.url) or not is_usable_credential_value(own)),
+            discovered=getattr(server, "entry_origin", None) == "discovered",
+            auth_check=None if server.url else manifest_auth_check(server),
+        )
     if server.url:
         remote_type = server.transport
         if remote_type == "local":
             remote_type = "streamable-http"
         return ResolvedServerConfig(
             name=server.name,
-            origin=manifest_origin(server),
             source="manifest",
+            credential_lookup=lookup if lookup and lookup.required else None,
             config=RemoteMcpServerConfig(
                 type=cast(
                     Literal["remote", "sse", "http", "streamable-http"],
@@ -1835,10 +1837,8 @@ def _manifest_server_to_config(
         extra_sources = getattr(server, "extra_env_sources", {}) or {}
         for key in env:
             credential_sources[key] = extra_sources.get(key, "unknown")
-    if server.env_var:
-        from pmcp.manifest.loader import credential_lookup_keys
-
-        for lookup_key in credential_lookup_keys(server):
+    if server.env_var and lookup is not None:
+        for lookup_key in lookup.keys:
             env_value = env_lookup(lookup_key)
             if env_value:
                 env[server.env_var] = str(env_value)
@@ -1850,7 +1850,6 @@ def _manifest_server_to_config(
 
     resolved = ResolvedServerConfig(
         name=server.name,
-        origin=manifest_origin(server),
         source="manifest",
         config=LocalMcpServerConfig(
             command=server.command,
@@ -1859,10 +1858,11 @@ def _manifest_server_to_config(
             env=env or None,
         ),
         credential_sources=credential_sources,
+        credential_lookup=lookup,
         resolve_secret_refs=opted_in,
     )
-    if looked_up:
-        resolved.auth_check = manifest_auth_check(server)
+    if looked_up and lookup is not None:
+        resolved.auth_check = lookup.auth_check
     # Static reference failures (grammar, source, token file) are known
     # without calling op, and are typed like an unreadable store
     # (Consiliency/pmcp#487 plan 3.5).
@@ -1924,6 +1924,175 @@ def _configured_auth_check(
     if package is None or _run_package(merged.args) != package:
         return None
     return manifest_auth_check(manifest_server)
+
+
+def _configured_credential_lookup(
+    manifest_server: "ManifestServerConfig | None",
+    own: McpServerConfig,
+    entry: ResolvedServerConfig,
+    merge_sources: Mapping[str, str] | None = None,
+) -> CredentialLookup | None:
+    """The credential lookup a configured entry gets from the manifest's
+    same-named server (:func:`_merge_manifest_defaults`), if it gets one.
+
+    ``own`` is the entry as its file has it, ``entry`` as it was resolved. The
+    key is required only if the entry is the manifest's server and has no key
+    of its own; one set for the variable the server reads is never looked up.
+    """
+    if manifest_server is None or not manifest_server.env_var:
+        return None
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        is_usable_credential_value,
+    )
+
+    env_var = manifest_server.env_var
+    keys = credential_lookup_keys(manifest_server)
+    own_env = (own.env if isinstance(own, LocalMcpServerConfig) else None) or {}
+    if is_usable_credential_value(own_env.get(env_var)) or f"extra_env:{env_var}" in (
+        merge_sources or {}
+    ):
+        return None
+    required = (
+        _eager_requires_credential(manifest_server, entry)
+        and not any(is_usable_credential_value(own_env.get(key)) for key in keys)
+        and _runs_the_manifests_server(manifest_server, entry)
+    )
+    if not isinstance(entry.config, LocalMcpServerConfig):
+        # Nothing is injected into a remote server: its key only gates it.
+        return CredentialLookup(tuple(keys), required=True) if required else None
+    return CredentialLookup(
+        tuple(keys),
+        required=required,
+        auth_check=_configured_auth_check(
+            manifest_server, entry.config, {env_var: "unknown"}
+        ),
+    )
+
+
+#: A version pin of a Python package, as ``uvx`` takes one. Anything else after
+#: the name (a URL, a range) may run something else.
+_UVX_PIN_RE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]*\])?)(?:==|@)[A-Za-z0-9.+!_-]+"
+)
+
+
+def _args_without_pin(command: str, args: Sequence[str]) -> list[str]:
+    """``args`` with the version cut off the package ``npx`` or ``uvx`` runs.
+
+    A package slot that names no plain package version is left as it is.
+    """
+    unpinned = list(args)
+    if command == "npx":
+        name = _run_package(unpinned)
+        for index, arg in enumerate(unpinned):
+            if name is not None and arg.startswith(f"{name}@"):
+                # Not an alias, a URL or a path: those run something else.
+                if not re.search(r"[:/]", arg[len(name) :]):
+                    unpinned[index] = name
+                break
+    elif command == "uvx" and unpinned:
+        index = 1 if unpinned[0] == "--from" and len(unpinned) > 1 else 0
+        pinned = _UVX_PIN_RE.fullmatch(unpinned[index])
+        if pinned is not None:
+            unpinned[index] = pinned.group(1)
+    return unpinned
+
+
+def _runs_the_manifests_server(
+    manifest_server: "ManifestServerConfig", configured: ResolvedServerConfig
+) -> bool:
+    """Is a configured entry the manifest's server, run the manifest's way?
+
+    Only then does the manifest know which credential the entry needs. True
+    when it has the same command and arguments, apart from a version pin, or
+    the same URL, and sets nothing itself that may be a credential: no header,
+    and no usable ``env`` value, that the manifest does not declare. Its name
+    alone says nothing: ``linear`` may be ``npx mcp-remote ...`` with OAuth.
+    Whatever cannot be told is "no".
+    """
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        is_usable_credential_value,
+    )
+
+    entry = configured.config
+    if isinstance(entry, RemoteMcpServerConfig):
+        declared = manifest_server.headers or {}
+        return entry.url == manifest_server.url and all(
+            declared.get(name) == value for name, value in (entry.headers or {}).items()
+        )
+    if manifest_server.url or entry.command != manifest_server.command:
+        return False
+    if _args_without_pin(entry.command, entry.args) != _args_without_pin(
+        manifest_server.command, manifest_server.args
+    ):
+        return False
+    # The manifest's own values are merged into the entry's env at load.
+    known = credential_lookup_keys(manifest_server)
+    return not any(
+        is_usable_credential_value(value)
+        for key, value in (entry.env or {}).items()
+        if key not in known and manifest_server.extra_env.get(key) != value
+    )
+
+
+#: ``credential_sources`` kinds of a value that is part of the definition, not
+#: one a lookup put there.
+_DEFINITION_KINDS = frozenset(
+    {
+        "user_config",
+        "custom_config",
+        "shipped_manifest",
+        "operator_overlay",
+        "project_overlay",
+        "env_overlay",
+    }
+)
+
+
+def with_current_credential(
+    config: ResolvedServerConfig, project_root: Path | None = None
+) -> tuple[ResolvedServerConfig, bool]:
+    """``config`` with the credential its own lookup finds now, and whether it
+    found one.
+
+    Nothing else about it changes, and no config file or manifest is read: the
+    same keys, in the same stores and order. A credential that is gone is taken
+    out. Raises :class:`CredentialUnavailableError` when a store cannot be read.
+    """
+    lookup = config.credential_lookup
+    value: str | None = None
+    if lookup is not None:
+        find = _credential_value_for(project_root)
+        value = next((found for key in lookup.keys if (found := find(key))), None)
+        if isinstance(config.config, LocalMcpServerConfig):
+            env_var = lookup.keys[-1]
+            env = {**(config.config.env or {})}
+            sources = {**config.credential_sources}
+            if sources.get(env_var, "shipped_manifest") not in _DEFINITION_KINDS:
+                del sources[env_var]
+                env.pop(env_var, None)
+            if value:
+                env[env_var] = str(value)
+                sources[env_var] = (
+                    "discovered"
+                    if lookup.discovered
+                    else getattr(value, "source", "unknown")
+                )
+            config = config.model_copy(
+                update={
+                    "config": config.config.model_copy(update={"env": env or None}),
+                    "credential_sources": sources,
+                    "auth_check": lookup.auth_check if value else None,
+                }
+            )
+    return (
+        config.model_copy(
+            update={"credential_unavailable": _static_reference_failure(config)}
+        ),
+        bool(value),
+    )
 
 
 def _run_package(args: Sequence[str]) -> str | None:

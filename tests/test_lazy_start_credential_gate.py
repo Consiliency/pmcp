@@ -2,8 +2,8 @@
 """A tool call never starts a server with a missing or stale required credential.
 
 Consiliency/pmcp#507, #496, #497 and #509 (N1). The lazy start behind
-``gateway.invoke`` and ``gateway.describe`` goes through the gate
-``gateway.connect_server`` uses, with the definition and credentials of now.
+``gateway.invoke``, ``gateway.describe`` and ``gateway.provision`` starts the
+definition that was registered, with the credential its own lookup finds now.
 
 Uses the fake ``npx`` and transport of ``tests/test_auth_check_487.py``: it
 records the credential of every process it starts. Nothing is contacted and no
@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from pmcp.client.manager import ClientManager
-from pmcp.config.loader import load_config_sources, load_configs
+from pmcp.config.loader import load_configs
 from pmcp.errors import GatewayException
 from pmcp.manifest import installer
 from pmcp.manifest.loader import load_manifest
@@ -1247,6 +1247,8 @@ def test_the_manifests_server_without_its_key_names_a_way_out_that_works(
         overlay = host.home / ".pmcp" / "manifest.yaml"
         overlay.parent.mkdir()
         overlay.write_text(declared.group(1) + "\n")
+        assert "gateway.refresh" in out.next_step
+        assert (await tools.refresh({"reason": "test"})).ok
         out = await _invoke(tools, f"{name}::search")
         assert out.ok, out
         assert _argv(npx) == [args]
@@ -1281,7 +1283,7 @@ def test_an_own_way_server_that_got_the_manifests_key_is_stopped_without_it(
 
 
 # --------------------------------------------------------------------------- #
-# A config entry that can no longer be read is not replaced by another one
+# What starts is what was registered, whatever the files say now
 # --------------------------------------------------------------------------- #
 
 
@@ -1294,118 +1296,245 @@ def _document(entry: dict[str, Any] | None) -> str:
     return json.dumps({"mcpServers": {"filesystem": entry} if entry else {}})
 
 
+def _overlay(**sections: Any) -> str:
+    return json.dumps(sections)  # JSON is YAML
+
+
+def _env(config: ResolvedServerConfig) -> dict[str, str]:
+    assert isinstance(config.config, LocalMcpServerConfig)
+    return config.config.env or {}
+
+
+_ONLY = _document(_filesystem("/srv/only"))
+_OVERLAY_ONLY = _overlay(servers={"filesystem": _filesystem("/srv/only")})
+_URL = {"FIRECRAWL_API_URL": "http://127.0.0.1:1"}
+
+
+@pytest.mark.parametrize("starter", ["invoke", "describe", "provision"])
 @pytest.mark.parametrize(
-    ("source", "change", "code", "says"),
+    ("path", "saved", "now"),
     [
-        # A half-saved project file has not been approved either.
-        ("project", "half", "E102", "not approved"),
-        ("project", "half-approved", "E102", "cannot be read"),
-        ("project", "edited", "E102", "not approved"),
-        ("project", "removed", "E203", "no longer in the configuration"),
-        ("custom", "half", "E102", "cannot be read"),
-        ("custom", "removed", "E203", "no longer in the configuration"),
-        ("user", "half", "E102", "cannot be read"),
+        # A project file, half-saved, edited but not approved, or without the
+        # entry; the user's own file, or the manifest, has a wider one.
+        ("project/.mcp.json", _ONLY, _ONLY[:40]),
+        ("project/.mcp.json", _ONLY, _document(_filesystem("/srv/other"))),
+        ("project/.mcp.json", _ONLY, _document(None)),
+        ("pmcp.json", _ONLY, _ONLY[:40]),
+        ("pmcp.json", _ONLY, _document(None)),
+        (".mcp.json", _ONLY, _ONLY[:40]),
+        (".mcp.json", _ONLY, _document({"command": 5})),
+        # An overlay over pmcp's own manifest, whose entry serves /.
+        (".pmcp/manifest.yaml", _OVERLAY_ONLY, _OVERLAY_ONLY[:40]),
+        (".pmcp/manifest.yaml", _OVERLAY_ONLY, _overlay(servers={"filesystem": 5})),
+        (".pmcp/manifest.yaml", _OVERLAY_ONLY, _overlay()),
+        (
+            "project/.pmcp/manifest.yaml",
+            _OVERLAY_ONLY,
+            _overlay(servers={"filesystem": _filesystem("/srv/other")}),
+        ),
+        # One that only patches the shipped entry, then with an invalid line.
+        (
+            ".pmcp/manifest.yaml",
+            _overlay(server_env={"firecrawl": _URL}),
+            _overlay(server_env={"firecrawl": {"FIRECRAWL_API_URL": [1]}}),
+        ),
+        (
+            ".pmcp/manifest.yaml",
+            _overlay(server_version={"filesystem": "1.2.3"}),
+            _overlay(server_version={"filesystem": [1]}),
+        ),
     ],
 )
-def test_a_tool_call_never_starts_the_manifests_server_in_a_config_entrys_place(
+@pytest.mark.parametrize("wider", ["manifest", "user"])
+def test_what_was_registered_starts_and_nothing_wider(
     host: Host,
     npx: Npx,
+    monkeypatch: pytest.MonkeyPatch,
     approve_project_file: Callable[[Path], None],
-    source: str,
-    change: str,
-    code: str,
-    says: str,
+    wider: str,
+    path: str,
+    saved: str,
+    now: str,
+    starter: str,
 ) -> None:
-    """The manifest's ``filesystem`` serves ``/``; the entry one directory."""
+    """``filesystem`` is restricted to one directory; what the name finds once
+    the file is unusable serves ``/srv``, or ``/`` in pmcp's own manifest."""
+    if wider == "user" and ("manifest" in path or path == "pmcp.json"):
+        pytest.skip("no config file is below this one")
+    for name in ("FIRECRAWL_API_KEY", "FIRECRAWL_API_URL"):
+        monkeypatch.delenv(name, raising=False)
     _start(host)
-    restricted = _filesystem("/srv/only")
+    of_project = path.startswith("project/")
+    file = host.root / path.removeprefix("project/") if of_project else host.home / path
+    name = "firecrawl" if "firecrawl" in saved else "filesystem"
 
     async def scenario() -> None:
         manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host)
-        path = {
-            "project": host.root / ".mcp.json",
-            "custom": host.home / "pmcp.json",
-            "user": host.home / ".mcp.json",
-        }[source]
-        saved = _document(restricted)
-
-        def save(text: str, *, approve: bool = True) -> None:
-            path.write_text(text)
-            if source == "project" and approve:
-                approve_project_file(path)
-
-        save(saved)
+        # `_tools` writes the custom config, which any other file overrides.
+        other = {"filesystem": _filesystem("/srv")} if wider == "user" else {}
+        tools = _tools(manager, host, other)
+        if wider == "user" and path == ".mcp.json":
+            second = host.home / ".claude" / ".mcp.json"
+            second.parent.mkdir()
+            second.write_text(_document(_filesystem("/srv")))
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(saved)
+        if of_project:
+            approve_project_file(file)
         assert (await tools.refresh({"reason": "test"})).ok
-        registered = manager.lazy_configs()["filesystem"]
-        assert registered.source == source
-        assert registered.config.args == restricted["args"]
+        registered = manager.lazy_configs()[name]
+        assert isinstance(registered.config, LocalMcpServerConfig)
+        if saved in (_ONLY, _OVERLAY_ONLY):
+            assert registered.config.args[-1] == "/srv/only"
+        if "1.2.3" in saved:
+            assert "@1.2.3" in " ".join(registered.config.args)
+        file.write_text(now)
+        if now == _document(None) and of_project:
+            approve_project_file(file)
 
-        if change == "removed":
-            save(_document(None))
-        elif change == "edited":
-            save(_document(_filesystem("/srv/other")), approve=False)
+        if starter == "invoke":
+            out = await _invoke(tools, f"{name}::search")
+            assert out.ok, out
+        elif starter == "describe":
+            await tools.describe({"tool_id": f"{name}::search"})
         else:
-            save(saved[: len(saved) // 2], approve=change == "half-approved")
+            provisioned = await tools.provision({"server_name": name})
+            assert provisioned.ok and provisioned.status == "complete", provisioned
 
-        out = await _invoke(tools, "filesystem::search")
-        assert not out.ok
-        error = json.loads((out.errors or [""])[0])
-        assert error["code"] == code
-        assert says in error["message"]
-        assert out.next_step
-        with pytest.raises(GatewayException) as caught:
-            await tools.describe({"tool_id": "filesystem::search"})
-        assert caught.value.to_error().code == code
-        assert _argv(npx) == []
-        assert manager.lazy_configs()["filesystem"] is registered
-        assert manager.published_configs()["filesystem"] is registered
-
-        save(saved)
-        out = await _invoke(tools, "filesystem::search")
-        assert out.ok, out
-        assert _argv(npx) == [restricted["args"]]
+        assert _argv(npx) == [registered.config.args]
+        running = manager.get_connected_configs()[name]
+        assert _env(running) == _env(registered)
+        if name == "firecrawl":
+            assert _URL.items() <= _env(running).items()
         await manager.disconnect_all()
 
     _run(scenario())
 
 
-@pytest.mark.parametrize("removed", [True, False])
-def test_another_configs_entry_stands_in_only_for_a_removed_one(
-    host: Host,
-    npx: Npx,
-    approve_project_file: Callable[[Path], None],
-    removed: bool,
+_PRIVATE = {
+    "command": "npx",
+    "args": ["-y", "@brightdata/mcp", "--read-only"],
+    "requires_api_key": True,
+    "env_var": LEGACY,
+    "secret_key": "BRIGHTDATA_READONLY_TOKEN",
+}
+
+
+@pytest.mark.parametrize("change", ["kept", "rotated", "deleted"])
+@pytest.mark.parametrize("origin", ["config", "overlay"])
+def test_a_registration_whose_entry_is_gone_has_its_key_checked_again(
+    host: Host, npx: Npx, origin: str, change: str
 ) -> None:
+    key = NAMESPACED if origin == "config" else str(_PRIVATE["secret_key"])
+    name = "brightdata" if origin == "config" else "private-server"
+    host.write_store(f"{key}={KEY}\n")
     _start(host)
-    wide = _filesystem("/srv")
+    _transport(200)
 
     async def scenario() -> None:
         manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host, {"filesystem": wide})
-        path = host.root / ".mcp.json"
-        path.write_text(_document(_filesystem("/srv/only")))
-        approve_project_file(path)
+        pinned = {**_BRIGHT, "args": ["-y", "@brightdata/mcp@1.2.3"]}
+        tools = _tools(manager, host, {name: pinned} if origin == "config" else {})
+        overlay = host.home / ".pmcp" / "manifest.yaml"
+        if origin == "overlay":
+            overlay.parent.mkdir()
+            overlay.write_text(_overlay(servers={name: _PRIVATE}))
         assert (await tools.refresh({"reason": "test"})).ok
-        registered = manager.lazy_configs()["filesystem"]
-        assert registered.source == "project"
-        path.write_text(_document(None))
-        if removed:
-            approve_project_file(path)
-        out = await _invoke(tools, "filesystem::search")
-        assert out.ok is removed
-        assert _argv(npx) == ([wide["args"]] if removed else [])
-        if not removed:
-            assert manager.lazy_configs()["filesystem"] is registered
+        registered = manager.lazy_configs()[name].config
+        assert isinstance(registered, LocalMcpServerConfig)
+        if origin == "config":
+            _config_file(host, {})
+        else:
+            overlay.unlink()
+        value = {"kept": KEY, "rotated": KEY2}.get(change)
+        host.write_store(f"{key}={value}\n" if value else "UNRELATED=x\n")
+
+        out = await _invoke(tools, f"{name}::search")
+        assert out.ok is (value is not None), out
+        assert npx.spawns() == ([value] if value else [])
+        assert _argv(npx) == ([registered.args] if value else [])
+        if value is None:
+            assert out.auth_state == "missing_auth"
+            assert key in out.missing_env_vars
+        assert KEY not in out.model_dump_json()
         await manager.disconnect_all()
 
     _run(scenario())
 
 
-def test_a_server_no_definition_names_does_not_start_with_a_stored_key(
+@pytest.mark.parametrize("starter", ["invoke", "provision"])
+@pytest.mark.parametrize("configured", [True, False])
+@pytest.mark.parametrize("broken", [True, False])
+def test_a_key_the_manifest_names_only_now_is_never_injected(
+    host: Host, npx: Npx, starter: str, configured: bool, broken: bool
+) -> None:
+    """The overlay names a narrower key; without it the shipped entry's, which
+    is stored too, would be found."""
+    narrow = str(_PRIVATE["secret_key"])
+    stored = {narrow: KEY, NAMESPACED: KEY2, "BRIGHTDATA_OTHER_TOKEN": KEY2}
+    host.write_store("".join(f"{key}={value}\n" for key, value in stored.items()))
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        own = {"command": "npx", "args": _PRIVATE["args"]}
+        tools = _tools(manager, host, {"brightdata": own} if configured else {})
+        overlay = host.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        saved = _overlay(servers={"brightdata": _PRIVATE})
+        overlay.write_text(saved)
+        assert (await tools.refresh({"reason": "test"})).ok
+        registered = manager.lazy_configs()["brightdata"]
+        assert _env(registered) == {LEGACY: KEY}
+        overlay.write_text(
+            saved[: len(saved) // 2]
+            if broken
+            else saved.replace(narrow, "BRIGHTDATA_OTHER_TOKEN")
+        )
+
+        out: Any = (
+            await _invoke(tools)
+            if starter == "invoke"
+            else await tools.provision({"server_name": "brightdata"})
+        )
+        assert not out.ok and out.auth_state == "credential_unavailable"
+        assert "gateway.refresh" in out.next_step
+        assert KEY2 not in out.model_dump_json()
+        assert npx.spawns() == []
+        assert manager.lazy_configs()["brightdata"] is registered
+
+        overlay.write_text(saved)
+        assert (await _invoke(tools)).ok
+        assert npx.spawns() == [KEY]
+        assert _argv(npx) == [_PRIVATE["args"]]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_an_edit_waits_for_a_refresh(host: Host, npx: Npx) -> None:
+    """A definition that is valid, and different, is not picked up either."""
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, {"filesystem": _filesystem("/srv/only")})
+        assert (await tools.refresh({"reason": "test"})).ok
+        _config_file(host, {"filesystem": _filesystem("/srv/other")})
+        assert (await _invoke(tools, "filesystem::search")).ok
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert (await _invoke(tools, "filesystem::search")).ok
+        assert [argv[-1] for argv in _argv(npx)] == ["/srv/only", "/srv/other"]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_registration_that_does_not_say_which_keys_does_not_start(
     host: Host, npx: Npx
 ) -> None:
-    """Whether that key still exists can no longer be looked up."""
+    """It carries a stored credential, and nothing tells where to check it."""
     _start(host)
 
     async def scenario() -> None:
@@ -1424,179 +1553,10 @@ def test_a_server_no_definition_names_does_not_start_with_a_stored_key(
             ]
         )
         out = await _invoke(tools, "removed::search")
-        assert not out.ok
-        assert json.loads((out.errors or [""])[0])["code"] == "E203"
+        assert not out.ok and out.auth_state == "credential_unavailable"
+        assert "gateway.refresh" in out.next_step
         assert KEY not in out.model_dump_json()
         assert npx.spawns() == []
-        await manager.disconnect_all()
-
-    _run(scenario())
-
-
-def _overlay(servers: dict[str, Any]) -> str:
-    return json.dumps({"servers": servers})  # JSON is YAML
-
-
-@pytest.mark.parametrize(
-    ("path", "saved", "broken", "says"),
-    [
-        # Both files are the user's own; the other one serves /srv.
-        (".mcp.json", _document(_filesystem("/srv/only")), None, "cannot be read"),
-        (
-            ".mcp.json",
-            _document(_filesystem("/srv/only")),
-            _document({"command": 5}),
-            "cannot use",
-        ),
-        # An overlay over pmcp's own manifest, whose entry serves /.
-        (
-            ".pmcp/manifest.yaml",
-            _overlay({"filesystem": _filesystem("/srv/only")}),
-            None,
-            "cannot be read",
-        ),
-        (
-            ".pmcp/manifest.yaml",
-            _overlay({"filesystem": _filesystem("/srv/only")}),
-            _overlay({"filesystem": {"command": "npx", "args": [5]}}),
-            "cannot use",
-        ),
-        (
-            "project/.pmcp/manifest.yaml",
-            _overlay({"filesystem": _filesystem("/srv/only")}),
-            _overlay({"filesystem": _filesystem("/srv/other")}),
-            "not approved",
-        ),
-        # It only patches the shipped entry.
-        (
-            ".pmcp/manifest.yaml",
-            json.dumps({"server_env": {"filesystem": {"FS_MODE": "read-only"}}}),
-            None,
-            "cannot be read",
-        ),
-    ],
-)
-def test_a_tool_call_never_starts_what_an_unusable_file_overrode(
-    host: Host,
-    npx: Npx,
-    approve_project_file: Callable[[Path], None],
-    path: str,
-    saved: str,
-    broken: str | None,
-    says: str,
-) -> None:
-    """By origin, not by its kind: the two definitions have the same source."""
-    _start(host)
-    of_project = path.startswith("project/")
-    file = host.root / path.removeprefix("project/") if of_project else host.home / path
-
-    async def scenario() -> None:
-        manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host)
-        if path == ".mcp.json":
-            other = host.home / ".claude" / ".mcp.json"
-            other.parent.mkdir()
-            other.write_text(_document(_filesystem("/srv")))
-
-        def save() -> None:
-            file.parent.mkdir(exist_ok=True)
-            file.write_text(saved)
-            if of_project:
-                approve_project_file(file)
-
-        save()
-        assert (await tools.refresh({"reason": "test"})).ok
-        registered = manager.lazy_configs()["filesystem"]
-        file.write_text(saved[: len(saved) // 2] if broken is None else broken)
-
-        out = await _invoke(tools, "filesystem::search")
-        assert not out.ok
-        error = json.loads((out.errors or [""])[0])
-        assert error["code"] == "E102"
-        assert says in error["message"]
-        assert _argv(npx) == []
-        assert manager.lazy_configs()["filesystem"] is registered
-        assert manager.published_configs()["filesystem"] is registered
-
-        save()
-        assert (await _invoke(tools, "filesystem::search")).ok
-        assert _argv(npx) == [registered.config.args]
-        await manager.disconnect_all()
-
-    _run(scenario())
-
-
-@pytest.mark.parametrize("path", [".mcp.json", ".pmcp/manifest.yaml"])
-def test_what_a_removed_entry_overrode_starts(host: Host, npx: Npx, path: str) -> None:
-    """The control: the file is read in full and no longer names the server."""
-    _start(host)
-    config = path == ".mcp.json"
-    restricted = _filesystem("/srv/only")
-
-    async def scenario() -> None:
-        manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host)
-        if config:
-            other = host.home / ".claude" / ".mcp.json"
-            other.parent.mkdir()
-            other.write_text(_document(_filesystem("/srv")))
-        file = host.home / path
-        file.parent.mkdir(exist_ok=True)
-        file.write_text(
-            _document(restricted) if config else _overlay({"filesystem": restricted})
-        )
-        assert (await tools.refresh({"reason": "test"})).ok
-        registered = manager.lazy_configs()["filesystem"].config
-        assert registered.args == restricted["args"]
-        file.write_text(_document(None) if config else _overlay({}))
-        assert (await _invoke(tools, "filesystem::search")).ok
-        shipped = load_manifest(project_root=host.root).get_server("filesystem")
-        assert shipped is not None
-        assert _argv(npx) == [_filesystem("/srv")["args"] if config else shipped.args]
-        await manager.disconnect_all()
-
-    _run(scenario())
-
-
-@pytest.mark.parametrize("path", [".mcp.json", ".pmcp/manifest.yaml"])
-def test_a_save_that_finishes_between_the_two_reads_is_not_a_removal(
-    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch, path: str
-) -> None:
-    """The lookup reads the half-saved file, the check after it the whole one."""
-    _start(host)
-    config = path == ".mcp.json"
-    restricted = _filesystem("/srv/only")
-    saved = _document(restricted) if config else _overlay({"filesystem": restricted})
-
-    async def scenario() -> None:
-        manager = ClientManager(project_root=host.root)
-        # The custom config is read last.
-        tools = _tools(manager, host, {"filesystem": _filesystem("/srv")})
-        if not config:
-            _config_file(host, {})
-        file = host.home / path
-        file.parent.mkdir(exist_ok=True)
-        file.write_text(saved)
-        assert (await tools.refresh({"reason": "test"})).ok
-        registered = manager.lazy_configs()["filesystem"]
-        assert isinstance(registered.config, LocalMcpServerConfig)
-        assert registered.config.args == restricted["args"]
-        file.write_text(saved[: len(saved) // 2])
-
-        def finish_the_save(**kwargs: Any) -> Any:
-            file.write_text(saved)
-            return load_config_sources(**kwargs)
-
-        with monkeypatch.context() as patched:
-            patched.setattr("pmcp.tools.handlers.load_config_sources", finish_the_save)
-            out = await _invoke(tools, "filesystem::search")
-        assert not out.ok
-        assert json.loads((out.errors or [""])[0])["code"] == "E102"
-        assert file.read_text() == saved
-        assert _argv(npx) == []
-        assert manager.lazy_configs()["filesystem"] is registered
-        assert (await _invoke(tools, "filesystem::search")).ok
-        assert _argv(npx) == [restricted["args"]]
         await manager.disconnect_all()
 
     _run(scenario())

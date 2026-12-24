@@ -76,8 +76,6 @@ from pmcp.config.loader import (
     StartupObservationSnapshot,
     StartupSkipReason,
     build_startup_observation_snapshot,
-    PROJECT_SOURCE_NOT_APPROVED,
-    config_source_unusable,
     config_sources_usable,
     get_startup_policy,
     is_legacy_manifest_auto_start_enabled,
@@ -89,8 +87,9 @@ from pmcp.config.loader import (
     resolve_startup_configs,
     set_startup_policy,
     summarize_startup_resolution,
+    with_current_credential,
 )
-from pmcp.credential_state import REASONS
+from pmcp.credential_state import CONFIG_CHANGED, REASONS
 from pmcp.errors import ErrorCode, GatewayException, make_error
 from pmcp.home_identity import home_path
 from pmcp.env_store import (
@@ -177,7 +176,6 @@ from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
     evaluate_provision,
-    npx_package_name,
     operator_safe,
 )
 from pmcp.remote_auth import (
@@ -390,15 +388,6 @@ _LAST_AUDIT: ContextVar[GatewayAuditEvent | None] = ContextVar(
 _GATING_TOOL_CALL: ContextVar[bool] = ContextVar("pmcp_gating_tool_call", default=False)
 
 
-#: Manifest overlays, highest precedence first: their ``entry_origin``, and what
-#: to call them in an answer.
-_OVERLAYS_BY_PRECEDENCE = (
-    ("env_overlay", "the manifest overlay in $PMCP_MANIFEST_PATH"),
-    ("project_overlay", "the project's .pmcp/manifest.yaml"),
-    ("operator_overlay", "~/.pmcp/manifest.yaml"),
-)
-
-
 class _LazyStartRefused(Exception):
     """The server a tool call needs may not be started now; ``output`` says why.
 
@@ -406,77 +395,32 @@ class _LazyStartRefused(Exception):
     caller sent, and an exception's text is logged where nothing handles it.
     """
 
-    def __init__(
-        self, output: LifecycleServerOutput, code: ErrorCode | None = None
-    ) -> None:
+    def __init__(self, output: LifecycleServerOutput) -> None:
         super().__init__(f"Lazy start refused: {output.auth_state}")
         self.output = output
-        self.code = code or (
+        self.code = (
             ErrorCode.E401_SERVER_DENIED
             if output.auth_state == "policy_denied"
             else ErrorCode.E201_SERVER_OFFLINE
         )
 
 
-#: A version pin of a Python package, as ``uvx`` takes one. Anything else after
-#: the name (a URL, a range) may run something else.
-_UVX_PIN_RE = re.compile(
-    r"([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]*\])?)(?:==|@)[A-Za-z0-9.+!_-]+"
-)
-
-
-def _args_without_pin(command: str, args: list[str]) -> list[str]:
-    """``args`` with the version cut off the package ``npx`` or ``uvx`` runs.
-
-    A package slot that names no plain package version is left as it is.
-    """
-    unpinned = list(args)
-    if command == "npx":
-        name = npx_package_name(unpinned)
-        for index, arg in enumerate(unpinned):
-            if name is not None and arg.startswith(f"{name}@"):
-                # Not an alias, a URL or a path: those run something else.
-                if not re.search(r"[:/]", arg[len(name) :]):
-                    unpinned[index] = name
-                break
-    elif command == "uvx" and unpinned:
-        index = 1 if unpinned[0] == "--from" and len(unpinned) > 1 else 0
-        pinned = _UVX_PIN_RE.fullmatch(unpinned[index])
-        if pinned is not None:
-            unpinned[index] = pinned.group(1)
-    return unpinned
-
-
-def _runs_the_manifests_server(
-    manifest_server: ServerConfig, configured: ResolvedServerConfig
-) -> bool:
-    """Is a configured entry the manifest's server, run the manifest's way?
-
-    Only then does the manifest know which credential the entry needs. True
-    when it has the same command and arguments, apart from a version pin, or
-    the same URL, and sets nothing itself that may be a credential: no header,
-    and no usable ``env`` value, that the manifest does not declare. Its name
-    alone says nothing: ``linear`` may be ``npx mcp-remote ...`` with OAuth.
-    Whatever cannot be told is "no".
-    """
-    entry = configured.config
-    if isinstance(entry, RemoteMcpServerConfig):
-        declared = manifest_server.headers or {}
-        return entry.url == manifest_server.url and all(
-            declared.get(name) == value for name, value in (entry.headers or {}).items()
-        )
-    if manifest_server.url or entry.command != manifest_server.command:
-        return False
-    if _args_without_pin(entry.command, entry.args) != _args_without_pin(
-        manifest_server.command, manifest_server.args
-    ):
-        return False
-    # The manifest's own values are merged into the entry's env at load.
-    known = credential_lookup_keys(manifest_server)
-    return not any(
-        is_usable_credential_value(value)
-        for key, value in (entry.env or {}).items()
-        if key not in known and manifest_server.extra_env.get(key) != value
+def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
+    """Would the manifest's ``entry`` start what ``config`` registered? Apart
+    from the credential's value."""
+    run = config.config
+    if isinstance(run, RemoteMcpServerConfig):
+        return entry.url == run.url and (entry.headers or {}) == (run.headers or {})
+    env, declared = dict(run.env or {}), dict(entry.extra_env)
+    if entry.env_var:
+        env.pop(entry.env_var, None)
+        declared.pop(entry.env_var, None)
+    keys = config.credential_lookup.keys if config.credential_lookup else ()
+    return (
+        not entry.url
+        and [entry.command, *entry.args] == [run.command, *run.args]
+        and env == declared
+        and tuple(credential_lookup_keys(entry) if entry.env_var else ()) == keys
     )
 
 
@@ -1556,236 +1500,206 @@ class GatewayTools:
 
         # Check if server needs lazy-start
         if self._client_manager.is_lazy_server(server_name):
-            starting = not self._client_manager.is_server_online(server_name)
-            if starting:
-                self._gate_lazy_start(server_name)
-            logger.info(f"Triggering lazy-start for server: {server_name}")
-            connected = await self._client_manager.ensure_connected(server_name)
-            if starting and connected:
-                await self._recheck_lazy_start(server_name)
-            return connected
+            return await self._start_registered(server_name)
 
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
 
-    def _gate_lazy_start(self, server_name: str) -> None:
-        """Hold a lazy start to the gate ``gateway.connect_server`` uses.
+    async def _start_registered(self, server_name: str) -> bool:
+        """Start a lazy server as it was registered, with its credential of now.
 
-        The registered config was resolved at the gateway's start or its last
-        refresh: its credential may have been deleted or replaced since, and a
-        lazy entry is registered even when a required one is missing. So the
-        definition is resolved again now (Consiliency/pmcp#507, #496): a
-        refusal raises :class:`_LazyStartRefused`, and otherwise the start
-        uses what was just resolved.
+        No config file, overlay or manifest is read for WHAT to start: one that
+        is half-saved, or edited and not approved, could put a wider definition
+        in the registered one's place. Edits take effect at ``gateway.refresh``.
 
-        Synchronous, and run before the start takes the lifecycle lock.
+        The gate is synchronous, and runs before the start takes the lifecycle
+        lock. Raises :class:`_LazyStartRefused`.
         """
-        config, failure, lookup = self._resolve_for_tool_call(
-            server_name, starting=True
-        )
-        lazy_configs = getattr(self._client_manager, "lazy_configs", None)
-        registered = lazy_configs().get(server_name) if callable(lazy_configs) else None
-        denied = failure is not None and failure.auth_state == "policy_denied"
-        if registered is not None and not denied:
-            self._refuse_replacement(registered, config, lookup)
-        if failure is not None:
-            if lookup is None and not denied:
-                # No definition has the name any more, so none says what it
-                # requires, and it was registered without a stored credential
-                # (checked above). The next refresh drops the registration.
-                return
-            logger.warning(
-                f"Not starting {server_name} for a tool call: {failure.auth_state}"
-            )
-            raise _LazyStartRefused(failure)
-        if config is not None:
+        starting = not self._client_manager.is_server_online(server_name)
+        registered = self._registered(server_name) if starting else None
+        if registered is not None:
+            config, failure = self._check_registered(registered)
+            if failure is not None:
+                logger.warning(f"Not starting {server_name}: {failure.auth_state}")
+                raise _LazyStartRefused(failure)
             self._update_lazy_registration(config)
+        logger.info(f"Triggering lazy-start for server: {server_name}")
+        connected = await self._client_manager.ensure_connected(server_name)
+        if starting and connected:
+            await self._recheck_lazy_start(server_name)
+        return connected
 
-    def _refuse_replacement(
-        self,
-        registered: ResolvedServerConfig,
-        found: ResolvedServerConfig | None,
-        lookup: _LifecycleLookup | None,
-    ) -> None:
-        """Never let a tool call start a definition only another one was hiding.
+    def _registered(self, server_name: str) -> ResolvedServerConfig | None:
+        """The config registered for the server's lazy start, if any."""
+        lazy_configs = getattr(self._client_manager, "lazy_configs", None)
+        config = lazy_configs().get(server_name) if callable(lazy_configs) else None
+        return config if isinstance(config, ResolvedServerConfig) else None
 
-        A file that is half-saved, or edited and not approved again, is read as
-        if it were not there, and the name then finds what that file overrode.
-        Starting that could widen what the operator restricted (the shipped
-        ``filesystem`` serves ``/``). The one rule: ``found`` may replace
-        ``registered`` when it has the same ``origin``, or when every file and
-        overlay that could override either of them was read in full and no
-        longer defines the name. Otherwise the call is refused and the
-        registration stays, unused.
+    def _starts_as_registered(self, server_name: str) -> bool:
+        """For a name no config file has now: would installing the manifest's
+        server start something else than what is registered?"""
+        config = self._registered(server_name)
+        if config is None:
+            return False
+        _entry, unchanged, _source = self._entry_of(config)
+        return config.source != "manifest" or not unchanged
 
-        Stricter for a config entry: the manifest or an agent's registration
-        never takes its place in a tool call, even when it was removed. A name
-        that nothing defines any more starts as registered, except with a
-        credential from pmcp's stores: whether that one still exists can no
-        longer be looked up.
+    def _entry_of(
+        self, config: ResolvedServerConfig
+    ) -> tuple[ServerConfig | None, bool, ProvisionSource]:
+        """What a registered server's name finds outside the config files now,
+        whether that is what ``config`` registered, and which lookup has it:
+        an agent's unless the manifest defines exactly ``config``, so that no
+        edit makes an agent's registration count as the manifest's."""
+        entry = self._read_manifest().get_server(config.name)
+        if entry is not None and _defines(entry, config):
+            return entry, True, "manifest"
+        discovered = self._discovered_server_configs.get(config.name)
+        if discovered is None:
+            return entry, False, "manifest"
+        return entry or discovered, _defines(discovered, config), "discovered"
+
+    def _check_registered(
+        self, config: ResolvedServerConfig, *, running: bool = False
+    ) -> tuple[ResolvedServerConfig, LifecycleServerOutput | None]:
+        """A registered config with its credential of now, or why not to start it.
+
+        Policy and package approval are judged on what is registered. The
+        credential is looked up under the keys the registration was resolved
+        with. ``running``: the server was just started with ``config``, so what
+        counts as missing is a credential it was given.
         """
-        gone = False
-        if lookup is None:
-            if not registered.credential_sources:
-                return
-            gone = True
-        elif lookup != "configured" and registered.source != "manifest":
-            gone = True
-        elif found is None or found.origin == registered.origin:
-            return  # Refused for a reason of its own, or the same definition.
+        gating = _GATING_TOOL_CALL.set(True)
+        try:
+            return self._check_registered_now(config, running)
+        finally:
+            _GATING_TOOL_CALL.reset(gating)
 
-        name = registered.name
-        code = ErrorCode.E102_CONFIG_INVALID
-        blocked = self._unusable_origin(registered, found)
-        if blocked is not None:
-            what, problem = blocked
-            reason = f"{what}, which may define it, {problem}"
-            next_step = (
-                f"Review {what}, approve it with `pmcp trust approve <path>`, "
-                "then retry."
-                if problem == "is not approved"
-                else f"Fix {what}, then retry."
-            )
-        elif gone:
-            code = ErrorCode.E203_SERVER_NOT_FOUND
-            reason = "its entry is no longer in the configuration"
-            next_step = (
-                "Restore the entry, then retry. gateway.refresh applies the current "
-                "configuration instead, which can make pmcp's own server of that "
-                "name available."
-            )
-        else:
-            # Everything was read just now, but maybe not when `found` was: a
-            # save that finished in between must not count as a removal.
-            again, _failure, _lookup = self._resolve_for_tool_call(name, starting=True)
-            if again is not None and found is not None and again.origin == found.origin:
-                return
-            reason = "its configuration changed while it was being read"
-            next_step = "Retry."
-        logger.warning(f"Not starting {name} for a tool call: {reason}")
-        message = (
-            f"Server '{name}' was not started: {reason}. pmcp does not start "
-            "another definition of the same name instead."
-        )
+    def _check_registered_now(
+        self, config: ResolvedServerConfig, running: bool
+    ) -> tuple[ResolvedServerConfig, LifecycleServerOutput | None]:
+        name = config.name
         status = self._status_value(name)
-        raise _LazyStartRefused(
-            LifecycleServerOutput(
+
+        def denied(message: str, auth_state: Any) -> LifecycleServerOutput:
+            return self._lifecycle_output(
                 ok=False,
                 server=name,
                 action="connect",
                 prior_status=status,
-                new_status=status,
                 message=message,
                 errors=[message],
-                next_step=next_step,
-            ),
-            code,
+                auth_state=auth_state,
+            )
+
+        def unavailable(reason: str) -> LifecycleServerOutput:
+            return self._credential_unavailable_lifecycle_output(
+                name, reason, action="connect", prior_status=status
+            )
+
+        if not self._policy_manager.is_server_allowed(name):
+            message = f"Server '{name}' is blocked by policy."
+            return config, denied(message, "policy_denied")
+        entry, unchanged, source = self._entry_of(config)
+        if config.source == "manifest":
+            judged = entry if unchanged else None
+            if judged is None:
+                run, command, args = config.config, "", list[str]()
+                if isinstance(run, LocalMcpServerConfig):
+                    command, args = run.command, run.args
+                judged = ServerConfig(name, "", [], {}, command, args)
+            decision = evaluate_provision(
+                judged,
+                self._discovered_server_identities.get(name)
+                if source == "discovered"
+                else None,
+                source=source,
+                policy=self._policy_manager,
+            )
+            if not decision.allowed:
+                return config, denied(*_package_refusal("connect", name, decision))
+
+        lookup = config.credential_lookup
+        changed = (
+            entry is not None
+            and entry.env_var is not None
+            and tuple(credential_lookup_keys(entry)) != lookup.keys
+            if lookup is not None
+            # Given a credential, but not under which keys it was looked up.
+            else bool(config.credential_sources) and not config.resolve_secret_refs
         )
-
-    def _unusable_origin(
-        self, registered: ResolvedServerConfig, found: ResolvedServerConfig | None
-    ) -> tuple[str, str] | None:
-        """The first origin that may define the name and cannot say: (what, why).
-
-        In precedence order, down to the lower of the two definitions' origins;
-        all of them when either is not recorded. An origin above ``found`` that
-        still has an entry for the name holds one pmcp could not use.
-        """
-        name = registered.name
-        used = found.origin if found is not None else ()
-        pending = {*(registered.origin or ("unknown",)), *(used or ("unknown",))}
-        above = True
+        if changed:
+            failure = unavailable(CONFIG_CHANGED)
+            failure.next_step = (
+                "The keys this server's credential is stored under have changed. "
+                "Run gateway.refresh, then retry."
+            )
+            return config, failure
         try:
-            for source in load_config_sources(
-                project_root=self._project_root,
-                custom_config_path=self._custom_config_path,
-            ):
-                what = {
-                    "project": "the project's .mcp.json",
-                    "user": "a user config file (see gateway.config_status)",
-                    "custom": "the custom config file (see gateway.config_status)",
-                }[source.source]
-                above = above and str(source.path) not in used
-                if source.error == PROJECT_SOURCE_NOT_APPROVED:
-                    return what, "is not approved"
-                if config_source_unusable(source):
-                    return what, "cannot be read"
-                if above and name in ((source.raw_data or {}).get("mcpServers") or ()):
-                    return what, "has an entry for it that pmcp cannot use"
-                pending.discard(str(source.path))
-                if not pending:
-                    return None
-            gaps = getattr(self._read_manifest(), "overlay_gaps", ())
-            for origin, what in _OVERLAYS_BY_PRECEDENCE:
-                above = above and origin not in used
-                for gap_origin, problem, server in gaps:
-                    if gap_origin != origin:
-                        continue
-                    if server is None:
-                        return what, (
-                            "is not approved"
-                            if problem == "not_approved"
-                            else "cannot be read"
-                        )
-                    if above and server == name:
-                        return what, "has an entry for it that pmcp cannot use"
-                pending.discard(origin)
-                if not pending:
-                    return None
-        except Exception:  # noqa: BLE001 - it cannot be read, whatever it raised
-            return "the configuration", "cannot be read"
-        return None
+            current, found = with_current_credential(config, self._project_root)
+        except CredentialUnavailableError as exc:
+            return config, unavailable(exc.reason)
+        reason = (
+            current.credential_unavailable
+            or self._unavailable_remote_header_reason(current)
+        )
+        if reason is not None:
+            return config, unavailable(reason)
+        if lookup is not None and not found:
+            needed = (
+                config.credential_sources.keys() > current.credential_sources.keys()
+                if running
+                else lookup.required
+            )
+            others = self._other_credential_options(name)
+            if needed and not self._check_any_api_key_available(others):
+                options = list(dict.fromkeys([*lookup.keys, *others]))
+                env_names = ", ".join(options)
+                return config, self._lifecycle_output(
+                    ok=False,
+                    server=name,
+                    action="connect",
+                    prior_status=status,
+                    message=(
+                        f"Server '{name}' requires authentication. "
+                        f"Set one of: {env_names}"
+                    ),
+                    errors=[
+                        f"Missing authentication environment variable for '{name}': {env_names}"
+                    ],
+                    missing_env_vars=options,
+                    auth_state="missing_auth",
+                    auth_event="missing_credential",
+                    auth_methods=self._auth_methods_for_server(name),
+                    auth_metadata=self._auth_metadata_for_server(entry),
+                    next_step=self._missing_key_next_step(config, entry),
+                )
+        missing = self._missing_remote_header_env_vars(current)
+        if missing:
+            return config, self._remote_header_missing_lifecycle_output(
+                current,
+                action="connect",
+                prior_status=status,
+                missing_env_vars=missing,
+            )
+        return current, None
 
     async def _recheck_lazy_start(self, server_name: str) -> None:
-        """Stop what a tool call just started if its key was deleted meanwhile.
+        """Stop what was just started if its key was deleted meanwhile.
 
         Resolving an ``op://`` reference takes seconds, outside the lifecycle
         lock. A stop asked for in that time finds nothing to stop yet, and the
         start then goes ahead with what the gate had read.
-
-        Only a server that was started with the missing credential: one that
-        authenticates in its own way may be up without the manifest's key.
         """
-        _config, failure, _lookup = self._resolve_for_tool_call(server_name)
-        if (
-            failure is not None
-            and failure.auth_state == "missing_auth"
-            and self._runs_with(server_name, failure.missing_env_vars)
-        ):
+        connected = getattr(self._client_manager, "get_connected_configs", None)
+        running = connected().get(server_name) if callable(connected) else None
+        if not isinstance(running, ResolvedServerConfig):
+            return
+        _config, failure = self._check_registered(running, running=True)
+        if failure is not None and failure.auth_state == "missing_auth":
             raise _LazyStartRefused(
                 await self._stop_without_credential(server_name, failure, force=False)
             )
-
-    def _runs_with(self, server_name: str, credentials: list[str]) -> bool:
-        """Did pmcp start the running server with one of these credentials?"""
-        connected = getattr(self._client_manager, "get_connected_configs", None)
-        running = connected().get(server_name) if callable(connected) else None
-        if running is None:
-            return False
-        used = {
-            *running.credential_sources,
-            *collect_remote_header_env_vars(getattr(running.config, "headers", None)),
-        }
-        return not used.isdisjoint(credentials)
-
-    def _resolve_for_tool_call(
-        self, server_name: str, *, starting: bool = False
-    ) -> tuple[
-        ResolvedServerConfig | None,
-        LifecycleServerOutput | None,
-        _LifecycleLookup | None,
-    ]:
-        """`_resolve_lifecycle_target` for a connect that a tool call needs."""
-        gating = _GATING_TOOL_CALL.set(True)
-        try:
-            return self._resolve_lifecycle_target(
-                server_name,
-                action="connect",
-                prior_status=self._status_value(server_name),
-                for_lazy_start=starting,
-            )
-        finally:
-            _GATING_TOOL_CALL.reset(gating)
 
     def _update_lazy_registration(self, config: ResolvedServerConfig) -> None:
         """Have the lazy start of ``config``'s server use ``config``.
@@ -1793,8 +1707,7 @@ class GatewayTools:
         Only for a name that is registered, with a different config. A server
         that is connecting keeps the registration that connect is using.
         """
-        lazy_configs = getattr(self._client_manager, "lazy_configs", None)
-        registered = lazy_configs().get(config.name) if callable(lazy_configs) else None
+        registered = self._registered(config.name)
         if registered is None or registered == config:
             return
         status = self._client_manager.get_server_status(config.name)
@@ -4153,12 +4066,18 @@ class GatewayTools:
                 options.append(key)
         if env_var and env_var not in options:
             options.append(env_var)
+        for key in self._other_credential_options(server_name):
+            if key not in options:
+                options.append(key)
+        return options
+
+    @staticmethod
+    def _other_credential_options(server_name: str) -> list[str]:
+        """Keys that do as well as the server's own, which pmcp does not inject."""
         # Browser Use supports either OpenAI or Anthropic provider credentials.
         if server_name == "browser-use":
-            for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]:
-                if key not in options:
-                    options.append(key)
-        return options
+            return ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+        return []
 
     def _auth_methods_for_server(self, server_name: str) -> list[str]:
         """Return supported auth methods for UX hints."""
@@ -4689,7 +4608,6 @@ class GatewayTools:
         *,
         action: Literal["connect", "disconnect", "restart"],
         prior_status: str,
-        for_lazy_start: bool = False,
     ) -> tuple[
         ResolvedServerConfig | None,
         LifecycleServerOutput | None,
@@ -4701,11 +4619,6 @@ class GatewayTools:
         the config cannot say: `manifest_server_to_config` stamps a discovered
         config ``source="manifest"`` too, and every other field on a discovered
         config was composed from agent input. ``None`` when nothing matched.
-
-        ``for_lazy_start``: a tool call needs the server. The manifest's key is
-        then not demanded of a configured entry that is not the manifest's
-        server (:func:`_runs_the_manifests_server`), and a refusal says how to
-        declare the key optional.
         """
         if _reserved_name(server_name):
             # A name reserved for first-party Skills (S0 switch on) is never
@@ -4800,10 +4713,6 @@ class GatewayTools:
                         ),
                         "configured",
                     )
-                if for_lazy_start and not _runs_the_manifests_server(
-                    manifest_server, configured
-                ):
-                    return (configured, None, "configured")
                 env_names = ", ".join(auth_env_options)
                 return (
                     None,
@@ -4824,9 +4733,7 @@ class GatewayTools:
                         auth_event="missing_credential",
                         auth_methods=self._auth_methods_for_server(server_name),
                         auth_metadata=self._auth_metadata_for_server(manifest_server),
-                        next_step=self._missing_key_next_step(
-                            manifest_server, "configured", optional=for_lazy_start
-                        ),
+                        next_step=f"gateway.auth_connect(server_name='{server_name}')",
                     ),
                     "configured",
                 )
@@ -4936,9 +4843,7 @@ class GatewayTools:
                             auth_event="missing_credential",
                             auth_methods=self._auth_methods_for_server(server_name),
                             auth_metadata=self._auth_metadata_for_server(server_config),
-                            next_step=self._missing_key_next_step(
-                                server_config, source, optional=for_lazy_start
-                            ),
+                            next_step=f"gateway.auth_connect(server_name='{server_name}')",
                         ),
                         source,
                     )
@@ -5036,39 +4941,39 @@ class GatewayTools:
 
     @staticmethod
     def _missing_key_next_step(
-        server: ServerConfig, lookup: _LifecycleLookup, *, optional: bool
+        config: ResolvedServerConfig, entry: ServerConfig | None
     ) -> str:
-        """Store the key, or (``optional``) declare that it is not needed.
+        """Store the key, or declare that it is not needed.
 
         A ``servers:`` entry of an overlay replaces the whole manifest entry,
         so what it must hold depends on who supplies the command: an entry in
         an MCP config usually has its own.
         """
-        name = server.name
+        name = config.name
         next_step = f"gateway.auth_connect(server_name='{name}')"
-        if not optional:
+        if config.credential_lookup is None or entry is None:
             return next_step
-        if lookup == "discovered":
+        if config.credential_lookup.discovered:
             return (
                 f"{next_step}. If the server works without the key, register it "
                 "again with gateway.register_discovered_server without env_vars."
             )
-        if server.api_key_optional_when and not server.url:
-            variable = server.api_key_optional_when[0]
-            entry = f"`server_env: {{{name}: {{{variable}: <value>}}}}`"
-        elif lookup == "configured":
-            entry = (
+        if entry.api_key_optional_when and not entry.url:
+            variable = entry.api_key_optional_when[0]
+            declaration = f"`server_env: {{{name}: {{{variable}: <value>}}}}`"
+        elif config.source != "manifest":
+            declaration = (
                 f"`servers: {{{name}: {{requires_api_key: false}}}}` (with command "
                 "and args too if your MCP config entry has no command)"
             )
         else:
-            entry = (
+            declaration = (
                 f"a `servers:` entry for {name} with `requires_api_key: false` and "
-                f"the server's {'url' if server.url else 'command and args'}"
+                f"the server's {'url' if entry.url else 'command and args'}"
             )
         return (
             f"{next_step}. If the server works without the key, declare that in "
-            f"~/.pmcp/manifest.yaml: {entry}."
+            f"~/.pmcp/manifest.yaml: {declaration}. Then run gateway.refresh."
         )
 
     def _keywords_for_config_server(self, config: ResolvedServerConfig) -> list[str]:
@@ -5958,12 +5863,27 @@ class GatewayTools:
                     next_step=f"gateway.auth_connect(server_name='{server_name}')",
                     feedback_hint=self._feedback_hint(),
                 )
-            # Start what was just checked, not an earlier lookup's credential.
-            self._update_lazy_registration(configured)
+
+        if server_name in configured_servers or self._starts_as_registered(server_name):
             try:
-                connected = await self._client_manager.ensure_connected(server_name)
+                connected = await self._start_registered(server_name)
             except ValueError:
                 connected = False
+            except _LazyStartRefused as refused:
+                refusal = refused.output
+                return ProvisionOutput(
+                    ok=False,
+                    server=server_name,
+                    status="failed",
+                    message=refusal.message,
+                    missing_env_vars=refusal.missing_env_vars,
+                    auth_methods=refusal.auth_methods,
+                    auth_state=refusal.auth_state,
+                    auth_metadata=refusal.auth_metadata,
+                    credential_reason=refusal.credential_reason,
+                    next_step=refusal.next_step,
+                    feedback_hint=self._feedback_hint(),
+                )
             except Exception as e:
                 url_elicitations = parse_url_elicitation_error(e)
                 if url_elicitations:
@@ -5992,7 +5912,11 @@ class GatewayTools:
                     ok=True,
                     server=server_name,
                     status="complete",
-                    message=f"Server '{server_name}' started from .mcp.json configuration with {len(tools)} tools.",
+                    message=(
+                        f"Server '{server_name}' started "
+                        f"{'from .mcp.json configuration' if server_name in configured_servers else 'as registered'}"
+                        f" with {len(tools)} tools."
+                    ),
                     new_tools=[self._provision_card(t) for t in tools[:10]],
                     feedback_hint=None,
                 )

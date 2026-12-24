@@ -23,7 +23,7 @@ on purpose since, each derived from its cause rather than recorded again:
   (Consiliency/pmcp#497);
 * a lazy start that fails names its real cause (``npx`` is missing, the
   credential's lookup failed), not ``config_changed``: it uses the current
-  definition, not the one registered before the key changed
+  credential, not the one registered before the key changed
   (Consiliency/pmcp#507, #496);
 * ``connect_server`` on a running server whose credential changed since it
   started says so (Consiliency/pmcp#496).

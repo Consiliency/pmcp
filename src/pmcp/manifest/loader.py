@@ -645,12 +645,6 @@ class Manifest:
     # operator declared there are missing: what those servers would use is
     # unknown (``secret_refs``'s remote header names, Consiliency/pmcp#487).
     incomplete: bool = field(default=False, compare=False, repr=False)
-    # What an overlay may have declared and this manifest lacks: (origin, as in
-    # ``ServerConfig.entry_origin``; "not_approved", "unreadable" or "invalid";
-    # the server's name, or None for the whole file).
-    overlay_gaps: list[tuple[str, str, str | None]] = field(
-        default_factory=list, compare=False, repr=False
-    )
 
     def get_auto_start_servers(self) -> list[ServerConfig]:
         """Get servers configured for auto-start."""
@@ -1762,10 +1756,7 @@ _OverlayDocument = tuple[
 
 
 def _parse_overlay_document(
-    path: Path,
-    content: bytes,
-    failures: list[str] | None = None,
-    skipped: list[str | None] | None = None,
+    path: Path, content: bytes, failures: list[str] | None = None
 ) -> _OverlayDocument:
     """Parse overlay bytes, fail-soft. ``path`` is for messages only.
 
@@ -1776,9 +1767,6 @@ def _parse_overlay_document(
 
     Takes bytes rather than a path so a gated caller can hand over the exact
     bytes its consent decision was made about.
-
-    ``skipped`` receives the name of every ``servers:`` entry that was skipped,
-    or ``None`` when all of them were.
 
     ``server_env`` patches ``extra_env`` on a server that already exists, so an
     operator can point a shipped server at a self-hosted endpoint without
@@ -1826,8 +1814,6 @@ def _parse_overlay_document(
                     f"Skipping invalid server entry ({_server_label(name)}) in "
                     f"overlay {path}: {_rejection_reason(exc)}"
                 )
-                if skipped is not None:
-                    skipped.append(str(name))
                 continue
             if declares_auth_check(server_data):
                 # The entry loads without it: it would choose where a
@@ -1841,8 +1827,6 @@ def _parse_overlay_document(
             servers[name] = server
     elif raw_servers:
         logger.warning(f"Skipping 'servers' in overlay {path}: not a mapping")
-        if skipped is not None:
-            skipped.append(None)
 
     cli_alternatives: dict[str, CLIAlternative] = {}
     raw_clis = data.get("cli_alternatives", {})
@@ -2228,16 +2212,12 @@ def _build_manifest(
     base_weights = keyword_weights(servers.values())
     base_categories = category_keyword_index(servers)
     overlay_cli_names: set[str] = set()
-    gaps: list[tuple[str, str, str | None]] = []
 
     # Merge private/custom overlays over the shipped manifest (default path only).
     if apply_overlays:
         for source in overlays:
             label, overlay_path = source.label, source.path
-            origin = _OVERLAY_ORIGINS.get(label, "unknown")
             if source.content is None:
-                refused = label == "project" and source.state != "unreadable"
-                gaps.append((origin, "not_approved" if refused else "unreadable", None))
                 if source.label == "project":
                     # One WARNING for one refusal: returning before the parser
                     # runs keeps an unreadable overlay from also logging
@@ -2252,7 +2232,6 @@ def _build_manifest(
                     cacheable = False
                 continue
             failures: list[str] = []
-            skipped: list[str | None] = []
             # Parse the bytes that were read (and, for the project overlay,
             # judged by the gate). Re-opening `overlay_path` here would apply
             # content nobody approved.
@@ -2261,11 +2240,9 @@ def _build_manifest(
                 overlay_clis,
                 overlay_server_env,
                 overlay_server_version,
-            ) = _parse_overlay_document(overlay_path, source.content, failures, skipped)
+            ) = _parse_overlay_document(overlay_path, source.content, failures)
             if failures:
                 cacheable = False
-                gaps.append((origin, "unreadable", None))
-            gaps.extend((origin, "invalid", name) for name in skipped)
             if (
                 overlay_servers
                 or overlay_clis
@@ -2285,6 +2262,7 @@ def _build_manifest(
                         f"Manifest overlay ({label}) from {overlay_path} overrides "
                         f"existing {_server_label(name)}"
                     )
+            origin = _OVERLAY_ORIGINS.get(label, "unknown")
             servers.update(
                 {
                     name: _with_origin(entry, origin)
@@ -2353,5 +2331,4 @@ def _build_manifest(
     )
 
     manifest.incomplete = not cacheable
-    manifest.overlay_gaps = gaps
     return manifest, cacheable
