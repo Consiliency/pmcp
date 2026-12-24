@@ -984,9 +984,9 @@ def test_doctor_reads_each_tenant_store_once(
         _tenant_store(host, "t1", f"{NAMESPACED}=from-t1\n"),
         _tenant_store(host, "t2", "BRAVE_API_KEY=from-t2\n"),
     ]
-    # A refused reference: the other collector that lists layers.
-    host.write_store("BRAVE_API_KEY=op://v/i\n")
-    _start(host)
+    # A reference in `~/.env`: `collect_credential_sources` lists its layers.
+    (host.home / ".env").write_text("BRAVE_API_KEY=op://v/i/f\n")
+    _start(host, home_dotenv=True)
     real = env_store.read_confined
     read: list[Path] = []
 
