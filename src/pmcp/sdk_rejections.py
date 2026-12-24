@@ -11,10 +11,12 @@ raised into its wire ``ErrorData``; the modern HTTP path's envelope ladder
 writes its own (``_write_rejection``). pmcp wraps both. An error raised by
 pmcp's own handlers passes unchanged: ``pmcp.server._described_errors`` marks
 every exception it lets escape (:data:`PMCP_HANDLER_MARK`), and has already
-applied pmcp's rule to it. (SDK 2.4 itself answers a handler's exception that
-is not an `MCPError` with `-32603 "Internal server error"`, where 2.2 and 2.3
-sent its text.) Every other error is the SDK's, and is rebuilt
-from what pmcp has reviewed:
+applied pmcp's rule to it. On a handshake-era connection SDK 2.4 answers a
+handler's exception that is not an `MCPError` with `-32603 "Internal server
+error"`, where 2.2 and 2.3 sent code 0 and its text; the wrapper names the
+exceptions whose text pmcp has reviewed (:data:`PMCP_REASON_ATTRIBUTE`), and
+those keep it on every SDK (:func:`_handler_reason`). Every other error is the
+SDK's, and is rebuilt from what pmcp has reviewed:
 
 - the code is kept, and so is the request id (the dispatcher writes it);
 - the message is kept when it is a string literal in the SDK's source, or
@@ -50,6 +52,7 @@ import ast
 import functools
 import logging
 import re
+import sys
 from pathlib import Path
 from collections.abc import Iterable, Iterator
 from typing import Any
@@ -57,6 +60,17 @@ from typing import Any
 #: Set on every exception ``pmcp.server._described_errors`` lets escape: an
 #: error pmcp's own handler raised, already rendered by pmcp's rule.
 PMCP_HANDLER_MARK = "pmcp_handler_error"
+
+#: Set by ``pmcp.server._described_errors`` on such an error when it is not an
+#: `MCPError` and its text is one pmcp reviewed for callers: that text. An
+#: exception without it is unexpected, and is answered as the SDK answers it.
+PMCP_REASON_ATTRIBUTE = "pmcp_reviewed_reason"
+
+#: The code a reviewed reason is sent with: the one SDK 2.2 and 2.3 give every
+#: handler exception that is not an `MCPError`, so a caller sees one code
+#: whichever SDK is installed. It is not a JSON-RPC code. ``-32603`` is what
+#: 2.4 sends with "Internal server error", and would call a refusal a fault.
+HANDLER_REASON_CODE = 0
 
 #: The constructions whose message reaches the wire, by name, and where their
 #: message argument sits: (keyword, positional index or ``None``).
@@ -484,10 +498,28 @@ def _is_pmcp_handler_error(exc: BaseException) -> bool:
     return bool(getattr(exc, PMCP_HANDLER_MARK, False))
 
 
-def _wrap_exception_mapping(original: Any) -> Any:
+def _handler_reason(exc: BaseException) -> Any:
+    """The wire error for a pmcp handler's exception that carries a reviewed
+    reason, or ``None``: the SDK then answers as it does for any exception
+    (2.2 and 2.3 with its text, 2.4 with "Internal server error")."""
+    reason = getattr(exc, PMCP_REASON_ATTRIBUTE, None)
+    if not isinstance(reason, str):
+        return None
+    from mcp_types import ErrorData
+
+    # The SDK logs an exception it maps itself; this one it does not see.
+    logging.getLogger("pmcp.sdk_rejections").info(
+        "request answered with an error: %s", type(exc).__name__
+    )
+    return ErrorData(code=HANDLER_REASON_CODE, message=reason)
+
+
+def _wrap_exception_mapping(original: Any, *, send_reasons: bool) -> Any:
     def mapping(exc: BaseException) -> Any:
         error = original(exc)
         if _is_pmcp_handler_error(exc):
+            if error is None and send_reasons:
+                return _handler_reason(exc)
             return error
         if error is not None:
             return value_free_error_data(error)
@@ -530,13 +562,17 @@ def install_value_free_sdk_errors() -> None:
     import mcp.server.runner as runner
     import mcp.shared.jsonrpc_dispatcher as dispatcher
 
-    for module in (dispatcher, runner):
+    # The dispatcher's mapping answers handshake-era requests (stdio, legacy
+    # HTTP). The runner's answers the modern era's, where every SDK sends
+    # "Internal server error" for an exception that is not an `MCPError`: that
+    # is left as it is, so no text is disclosed there that was not before.
+    for module, send_reasons in ((dispatcher, True), (runner, False)):
         current = getattr(module, "handler_exception_to_error_data")
         if not getattr(current, "pmcp_value_free", False):
             setattr(
                 module,
                 "handler_exception_to_error_data",
-                _wrap_exception_mapping(current),
+                _wrap_exception_mapping(current, send_reasons=send_reasons),
             )
     current = modern._write_rejection
     if not getattr(current, "pmcp_value_free", False):
@@ -638,20 +674,32 @@ def _message_pattern(node: ast.expr) -> LiteralTemplate | None:
 
 
 @functools.cache
-def _sdk_message_texts() -> tuple[frozenset[str], tuple[LiteralTemplate, ...]]:
-    """Every literal message the SDK raises or answers with, and a pattern
-    for every message it formats, from the installed package's source."""
+def _sdk_message_table() -> tuple[
+    frozenset[str], tuple[tuple[str, LiteralTemplate], ...]
+]:
+    """Every literal message the SDK raises or answers with, and (module,
+    pattern) for every message it formats, from the installed source."""
     literals: set[str] = set()
-    patterns: list[LiteralTemplate] = []
+    patterns: list[tuple[str, LiteralTemplate]] = []
+    root = _mcp_root()
     for path, tree in _mcp_trees():
+        module = path.relative_to(root.parent).with_suffix("").as_posix()
+        module = module.replace("/", ".").removesuffix(".__init__")
         for _name, argument in error_message_arguments(tree):
             if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
                 literals.add(argument.value)
                 continue
             pattern = _message_pattern(argument)
             if pattern is not None:
-                patterns.append(pattern)
+                patterns.append((module, pattern))
     return frozenset(literals), tuple(patterns)
+
+
+@functools.cache
+def _sdk_message_texts() -> tuple[frozenset[str], tuple[LiteralTemplate, ...]]:
+    """:func:`_sdk_message_table` without the modules."""
+    literals, patterns = _sdk_message_table()
+    return literals, tuple(pattern for _module, pattern in patterns)
 
 
 @functools.cache
@@ -718,6 +766,22 @@ def withheld_sdk_error(error: BaseException) -> bool:
 _MIN_TEMPLATE_LITERAL = 8
 
 
+#: SDK 2.4's optional packages. pmcp uses neither, and nothing in the SDK that
+#: pmcp uses imports them. Their templates are general enough to match a
+#: downstream's ordinary words (``f"Unknown {kind}: {uri}"`` and "Unknown
+#: project: acme", ``f"A request to {origin} failed"``), so each is matched
+#: only once its module is loaded (:func:`_can_build_text`).
+OPTIONAL_SDK_PACKAGES = ("mcp.extensions", "mcp.client.oauth")
+
+
+def _can_build_text(module: str) -> bool:
+    """Whether the SDK's ``module`` can have formatted a message in this
+    process. Code that never ran built nothing, so for the optional packages
+    this is whether the module is loaded, asked at each message: one loaded
+    later is matched from then on. Any other module always counts."""
+    return not _under(module, OPTIONAL_SDK_PACKAGES) or module in sys.modules
+
+
 def _literal_length(pattern: LiteralTemplate) -> int:
     return sum(len(part) for part in pattern.parts)
 
@@ -735,10 +799,12 @@ def sdk_built_message(message: Any, code: Any = None) -> bool:
         return True
     if _reviewed_message(message, code):
         return False
-    _literals, patterns = _sdk_message_texts()
+    _literals, patterns = _sdk_message_table()
     return any(
-        _literal_length(pattern) >= _MIN_TEMPLATE_LITERAL and pattern.fullmatch(message)
-        for pattern in patterns
+        _literal_length(pattern) >= _MIN_TEMPLATE_LITERAL
+        and pattern.fullmatch(message)
+        and _can_build_text(module)
+        for module, pattern in patterns
     )
 
 
