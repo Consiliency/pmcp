@@ -104,6 +104,7 @@ from pmcp.identity import (
 from pmcp.errors import ErrorCode, GatewayException
 from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import (
+    DEFAULT_CACHE_DIR,
     get_cache_path,
     load_descriptions_cache,
     refresh_all,
@@ -608,7 +609,7 @@ class GatewayServer:
         # (Consiliency/pmcp#372 round 16, board round 15 claude F001).
         self._project_root: Path = bind_project_root(project_root)
         self._custom_config_path = custom_config_path
-        self._cache_dir = cache_dir or Path(".mcp-gateway")
+        self._cache_dir = cache_dir or DEFAULT_CACHE_DIR
         self._descriptions_cache_path = get_cache_path(self._cache_dir)
         self._host = host
         self._port = port

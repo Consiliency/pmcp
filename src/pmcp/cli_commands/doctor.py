@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib.parse import urlparse
@@ -271,6 +272,65 @@ def collect_remote_header_diagnostics(
                     )
                 )
 
+    return checks
+
+
+def collect_project_consent_diagnostics(
+    project_root: Path | None = None,
+) -> list[tuple[str, str, str]]:
+    """Each project file pmcp ignores until the operator approves it.
+
+    The three files the gateway gates, found where it looks for them. The
+    consent gate reads and judges each one; its content is dropped here, never
+    parsed or shown, and nothing is approved (Consiliency/pmcp#365).
+    """
+    from pmcp.env_store import project_scope_root, resolve_project_root
+    from pmcp.manifest.loader import _find_project_manifest
+    from pmcp.policy.policy import PROJECT_POLICY_PATHS
+    from pmcp.project_consent import ProjectSourceKind, read_and_gate
+
+    candidates: list[tuple[Path, ProjectSourceKind]] = []
+    # None for the home directory: its .mcp.json is the operator's own.
+    config_root = project_scope_root(project_root)
+    if config_root is not None:
+        candidates.append((config_root / ".mcp.json", "project_mcp_json"))
+    try:
+        manifest = _find_project_manifest(project_root)
+    except OSError:  # .pmcp may not be searched: pmcp loads nothing from it
+        manifest = None
+    if manifest is not None:
+        candidates.append((manifest, "project_manifest"))
+    root = resolve_project_root(project_root)
+    # Only the first policy file present is ever used.
+    policies = [root / name for name in PROJECT_POLICY_PATHS]
+    policy = next((path for path in policies if os.path.exists(path)), None)
+    if policy is not None:
+        candidates.append((policy, "project_policy"))
+
+    checks: list[tuple[str, str, str]] = []
+    for path, kind in candidates:
+        # Regular files only: reading a fifo would wait for a writer.
+        if not os.path.isfile(path):
+            continue
+        _content, decision = read_and_gate(path, kind, project_root=root)
+        if decision.allowed:
+            continue
+        named = operator_safe(str(path))
+        if decision.reason == "unreadable":
+            message = f"{named} is ignored: pmcp could not read it."
+        else:
+            why = (
+                "it changed since you approved it"
+                if decision.reason == "content_changed"
+                else "it is not approved"
+            )
+            message = (
+                f"{named} is ignored: {why}. Review it, then run: "
+                f"{decision.remediation}"
+            )
+        checks.append(("trust", "warn", message))
+    if not checks:
+        checks.append(("trust", "ok", "No project file is waiting for approval."))
     return checks
 
 
