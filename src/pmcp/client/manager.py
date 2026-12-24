@@ -2416,7 +2416,7 @@ class ClientManager:
         for config, result in zip(configs, results):
             if isinstance(result, Exception):
                 error_msg = (
-                    f"Failed to connect to {config.name}: {exception_text(result)}"
+                    f"Failed to connect to {config.name}: {describe_exception(result)}"
                 )
                 logger.error(error_msg)
                 errors.append(error_msg)

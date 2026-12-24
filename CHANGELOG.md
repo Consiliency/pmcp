@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server that pmcp replaces no longer comes back by itself. When a newly installed server took over the name of one that was online, tearing the old one down was mistaken for a crash and scheduled a reconnect, so the old server could return about 5 seconds later if the new one failed to start or was cancelled. A server that really exits still reconnects (see Consiliency/pmcp#336).
 - A child process that pmcp kills now reports its real exit status (for example -9) instead of sometimes 255. pmcp signals a process group once, and signals the child directly only when it has no group of its own or the group cannot be signalled (see Consiliency/pmcp#420).
 - A second SIGTERM or SIGHUP while `pmcp upgrade` or a service command is stopping its child no longer ends pmcp with a traceback and status 1. pmcp finishes the bounded stop, kills what is left and exits with the first signal's status (see Consiliency/pmcp#391).
+- A failed connect now names what went wrong instead of `unhandled errors in a TaskGroup`, which `pmcp status` and `pmcp update` passed on. The text is redacted and shortened like the other connect errors (see Consiliency/pmcp#365).
 
 ## [4.0.1] - 2026-12-08
 

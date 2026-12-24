@@ -34,7 +34,12 @@ from pmcp.client.manager import (
     _iter_leaf_exceptions,
     describe_exception,
 )
-from pmcp.types import ServerStatus, ServerStatusEnum
+from pmcp.types import (
+    LocalMcpServerConfig,
+    ResolvedServerConfig,
+    ServerStatus,
+    ServerStatusEnum,
+)
 
 
 async def _raise(exc: BaseException) -> None:
@@ -203,6 +208,34 @@ class TestTheCallSitesAreWired:
         # not be the useless group string either.
         assert "ConnectionResetError" in error, error
         assert error != str(group)
+
+    async def test_a_failed_connect_names_the_cause(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The batch connect's error line (Consiliency/pmcp#365 item 6). Its
+        exception comes out of ``gather``, not an ``except``, so the guard
+        below never saw it. ``pmcp status`` and ``pmcp update`` print the
+        text. An error with no text of its own is named by its type."""
+        group = await _group_from_anyio(
+            ConnectionResetError("peer went away"), TimeoutError()
+        )
+        manager = ClientManager()
+
+        async def _fail(config: object) -> None:
+            raise group
+
+        manager._connect_server = _fail  # type: ignore[assignment,method-assign]
+        config = ResolvedServerConfig(
+            name="srv", source="project", config=LocalMcpServerConfig(command="x")
+        )
+        with caplog.at_level(logging.ERROR):
+            errors = await manager.connect_all([config], retry=False)
+
+        assert len(errors) == 1 and errors[0].startswith("Failed to connect to srv: ")
+        assert "ConnectionResetError: peer went away" in errors[0], errors
+        assert "TimeoutError" in errors[0], errors
+        assert "unhandled errors in a TaskGroup" not in errors[0], errors
+        assert errors[0] in [record.getMessage() for record in caplog.records]
 
     def test_no_caught_exception_in_manager_is_stringified_bare(self) -> None:
         """Structural guard: inside `except ... as e`, `e` may not become a
