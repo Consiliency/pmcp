@@ -4,8 +4,12 @@ name: SDK qualification
 # test.yml: it characterises two released mcp SDKs and gates nothing by
 # itself. It runs the wire baseline, the qualification matrix and the SSE
 # limit tests on Python 3.10 against the exact 2.2.0 floor and the exact
-# 2.3.0 candidate, one after the other. uv.lock is read, never written:
-# promoting the lock is a separate, evidence-backed change.
+# 2.3.0 candidate, one after the other. It then runs the SDK source
+# inventories and the error-text tests against the 2.3.0 candidate and the
+# exact 2.4.1 that a fresh install resolves to; the locked run in test.yml
+# covers 2.2.0. SDK 2.4 needs Python 3.11, so that leg uses it. uv.lock is
+# read, never written: promoting the lock is a separate, evidence-backed
+# change.
 on:
   pull_request:
     branches: [main]
@@ -27,6 +31,7 @@ jobs:
     env:
       FLOOR: "2.2.0"
       CANDIDATE: "2.3.0"
+      NEWEST: "2.4.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,13 +43,15 @@ jobs:
           version: "0.13.1"
           enable-cache: true
 
-      - name: Set up Python 3.10
-        run: uv python install 3.10
+      - name: Set up Python 3.10 and 3.11
+        run: uv python install 3.10 3.11
 
-      # Two isolated Python 3.10 environments that differ in the SDK alone:
-      # every other package is held at its uv.lock version, and only the
-      # `mcp` and `mcp-types` pins are replaced by the release under test.
+      # Isolated environments, one per SDK release: every other package is
+      # held at its uv.lock version, and only the `mcp` and `mcp-types` pins
+      # are replaced by the release under test. The floor and the candidate
+      # are on Python 3.10 and differ in the SDK alone.
       - name: Resolve one environment per SDK release
+        id: resolve
         run: |
           set -euo pipefail
           # RAW and SAFE for this and the later steps. The `runner` context
@@ -59,8 +66,10 @@ jobs:
             --format requirements-txt -o "$RUNNER_TEMP/locked.txt"
           test "$(grep -cE '^mcp(-types)?==' "$RUNNER_TEMP/locked.txt")" = 2
           grep -vE '^mcp(-types)?==' "$RUNNER_TEMP/locked.txt" > "$RUNNER_TEMP/constraints.txt"
-          for release in "$FLOOR" "$CANDIDATE"; do
-            uv venv --python 3.10 "$RUNNER_TEMP/sdk-$release"
+          for release in "$FLOOR" "$CANDIDATE" "$NEWEST"; do
+            python=3.10
+            if [ "$release" = "$NEWEST" ]; then python=3.11; fi
+            uv venv --python "$python" "$RUNNER_TEMP/sdk-$release"
             uv pip install --python "$RUNNER_TEMP/sdk-$release/bin/python" \
               --constraint "$RUNNER_TEMP/constraints.txt" \
               --editable ".[dev,http]" "mcp==$release"
@@ -194,3 +203,72 @@ jobs:
           path: ${{ runner.temp }}/sdk-qualification/safe/
           retention-days: 90
           if-no-files-found: error
+
+      # What pmcp shows of an SDK error rests on reviewed inventories of the
+      # SDK's source, which differ per minor. These tests hold the inventories
+      # to the installed release, and check which text a caller sees with it.
+      # After the receipt, which covers the two legs above only; it runs even
+      # if they failed. Serial, and both releases always run.
+      - name: Check the SDK inventories and error text
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: |
+          set +e
+          # As `qualify` above: called as a plain command, so that `-e` holds
+          # inside it.
+          inventory() (
+            set -euo pipefail
+            release=$1 python=$2
+            shift 2
+            py="$RUNNER_TEMP/sdk-$release/bin/python"
+            case_dir=$(mktemp -d)
+            mkdir -m 700 "$case_dir"/{home,config,cache,tmp}
+            isolated=(env -i PATH="$(dirname "$py"):/usr/bin:/bin"
+              HOME="$case_dir/home" XDG_CONFIG_HOME="$case_dir/config"
+              XDG_CACHE_HOME="$case_dir/cache" TMPDIR="$case_dir/tmp"
+              PYTHONNOUSERSITE=1 PYTEST_ADDOPTS=)
+            "${isolated[@]}" "$py" -c '
+          import sys
+          from importlib.metadata import version
+
+          actual = version("mcp"), "%d.%d" % sys.version_info[:2]
+          print(*actual, flush=True)
+          if actual != tuple(sys.argv[1:]):
+              sys.exit("unexpected SDK or Python version")
+          ' "$release" "$python"
+            "${isolated[@]}" "$py" scripts/pytest_temp.py -- "$@" -q -n 0 \
+              -p no:cacheprovider
+          )
+          http=tests/test_http_transport.py
+          tests=(
+            "$http::test_every_sdk_direct_message_plumbing_is_registered"
+            "$http::test_sdk_direct_plumbing_finds_unregistered_wrappers"
+            "$http::test_every_sdk_error_construction_is_classified"
+            "$http::test_every_sdk_exception_construction_is_withheld"
+            "$http::test_the_received_error_sites_are_the_sdks_relays"
+            "$http::test_the_sdk_relay_sites_raise_nothing_else_unreviewed"
+            "$http::test_every_sdk_mcp_error_subclass_is_reviewed"
+            "$http::test_an_sdk_relay_site_keeps_only_an_mcp_error"
+            "$http::test_the_sdk_dispatcher_relays_a_peers_words"
+            "$http::test_the_sdk_dispatcher_raises_a_transport_failure_withheld"
+            "$http::test_a_downstreams_ordinary_words_are_shown"
+            "$http::test_text_a_loaded_sdk_module_formats_stays_withheld"
+            "$http::test_pmcp_loads_no_optional_sdk_package"
+            "$http::test_sdk_extension_errors_are_rebuilt_on_the_wire"
+            "$http::test_sdk_malformed_request_replies_carry_no_request_text"
+            "$http::test_no_sdk_template_is_too_general_to_recognise"
+            "$http::test_every_sdk_logger_is_masked"
+            "$http::test_the_reviewed_templates_are_the_ones_the_sdk_builds"
+            "$http::test_a_pmcp_handler_error_passes_the_write_side_unchanged"
+            "$http::test_a_pmcp_handler_error_reaches_the_caller_as_pmcp_wrote_it"
+            "$http::test_every_reviewed_reason_reaches_a_handshake_era_caller"
+            "$http::test_an_unexpected_exception_gains_no_text"
+            "$http::test_the_managers_own_failures_keep_their_reason"
+            "$http::test_a_refusal_reaches_a_legacy_http_caller_on_every_sdk"
+            tests/test_parse_error_echo.py::test_an_sdk_raised_error_is_withheld_unless_reviewed
+          )
+          inventory "$CANDIDATE" 3.10 "${tests[@]}"
+          candidate=$?
+          inventory "$NEWEST" 3.11 "${tests[@]}"
+          newest=$?
+          echo "candidate exit status: $candidate; newest exit status: $newest"
+          [ "$candidate" -eq 0 ] && [ "$newest" -eq 0 ]
