@@ -196,7 +196,7 @@ def test_a_signed_url_inside_a_query_value_is_withheld(depth: int) -> None:
 #: Names left visible on purpose, and look-alikes of the names above.
 QUERY_BENIGN = [
     "https://h.test/a?AWSAccessKeyId=FAKEID12&Key-Pair-Id=FAKEPAIR1&Policy=fakepolicy1&Expires=1700000000",
-    "https://h.test/a?GoogleAccessId=fake1.test&OSSAccessKeyId=FAKEID34",
+    "https://h.test/a?OSSAccessKeyId=FAKEID34",
     "https://h.test/a?signed=true&design=v2abc123&signature_version=v4abc12&sigma=ab12cd34",
     "https://h.test/a?x-key=abc12345&sort-key=price-asc-v2&sort.key=price-asc-v2&key[0]=abc12345",
     "https://h.test/a?token.type=bearer&token.expires=3600&filter[token_type]=bearer",
@@ -209,6 +209,113 @@ QUERY_BENIGN = [
 @pytest.mark.parametrize("text", QUERY_BENIGN)
 def test_query_look_alikes_are_unchanged(text: str, depth: int) -> None:
     _assert_url_kept(text, depth)
+
+
+# ------------------------------------------ where a named value ends ---------- #
+
+
+def _signed_list(line: str) -> tuple[str, list[str]]:
+    secrets = [f"fakeSig{i}Zq" for i in range(3)]
+    names = ["one", "two", "three"]
+    return (
+        "\n".join(line.format(n=n, s=s) for n, s in zip(names, secrets)),
+        secrets,
+    )
+
+
+#: (text, the values withheld in it). A name is the last parameter of its URL
+#: and more text follows, after a line break or a tab that JSON escapes.
+TEXT_AFTER_A_NAMED_VALUE = [
+    ("https://h.test/a?sig=1\nERROR: disk full", ["=1"]),
+    (f"https://h.test/a?page=2&sig={FAKE}\r\nERROR: disk full", [FAKE]),
+    _signed_list("https://acct.blob.test/c/{n}.pdf?sv=2024&se=2026&sig={s}"),
+    _signed_list("https://acct.blob.test/c/{n}.pdf?sig={s}"),
+    _signed_list("https://d1.cdn.test/{n}.mp4?Expires=17&Key-Pair-Id=K1&Signature={s}"),
+    (
+        "row1\thttps://h.test/a?api.key=fakeSig0Zq\tactive\n"
+        "row2\thttps://h.test/b?token[0]=fakeSig1Zq\tidle",
+        ["fakeSig0Zq", "fakeSig1Zq"],
+    ),
+    ("https://h.test/a?tokens[]=ETH\nBTC price", ["=ETH"]),
+    # the name is in the second URL, which the base pass reads as the value of
+    # the first one's last parameter
+    (f"https://h.test/a?page=1\nhttps://h.test/two.pdf?sig={FAKE}\nnext", [FAKE]),
+    (f'<img src="https://h.test/a?x=1&Signature={FAKE}">\n<b>next</b>', [FAKE]),
+]
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize(("text", "values"), TEXT_AFTER_A_NAMED_VALUE)
+def test_a_named_value_takes_no_text_after_its_url(
+    text: str, values: list[str], depth: int
+) -> None:
+    """Exactly the value goes: the output is the frozen redactor's with the
+    value replaced, so all it kept of the following text is still there."""
+    x = dumps(text, depth)
+    for name, run in BENIGN_SURFACES.items():
+        out, expected = run(x), BENIGN_ORACLES[name](x)
+        rendered = expected if isinstance(expected, str) else json.dumps(expected)
+        for value in values:
+            assert value in rendered, name
+            shown = "=[REDACTED]" if value.startswith("=") else "[REDACTED]"
+            # `%3D`: a second URL inside the re-quoted value of the first
+            rendered = rendered.replace(value, shown)
+        printed = out if isinstance(out, str) else json.dumps(out)
+        # the shape rule, on main too, reads `3DfakeSig1Zq` as one token
+        assert printed.replace("%[REDACTED]", "%3D[REDACTED]") == rendered, name
+        assert all(value not in str(out) for value in values), name
+
+
+#: Values with a literal backslash, before a character that JSON escapes too
+#: (`\\t`, `\\n`, `\\\\`, `\\u0041`) and before one it does not (`\\Q`).
+BACKSLASH_VALUES = [
+    "fake\\Quokka9",
+    "fake\\tail9zz",
+    "fake\\nail9zz",
+    "fake\\\\cd9zz",
+    "fake\\u0041bc9",
+]
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize("name", ["sig", "api.key", "token[0]"])
+@pytest.mark.parametrize("value", BACKSLASH_VALUES)
+def test_a_value_with_a_literal_backslash_is_withheld_whole(
+    value: str, name: str, depth: int
+) -> None:
+    for tail in ("&size=10 ok", " ok"):
+        text = f"GET https://h.test/a?page=2&{name}={value}{tail}"
+        for surface, run in SURFACES.items():
+            out = run(dumps(text, depth))
+            assert f"=[REDACTED]{tail}" in out, surface
+            for piece in ("fake", "Quokka", "ail9", "cd9", "bc9", "u0041"):
+                assert piece not in out, (surface, piece)
+            assert "page=2&" in out, surface
+
+
+def test_mutant_an_escape_always_ends_a_named_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the open-string test, a literal `\\t` leaves its tail."""
+    text = "GET https://h.test/a?sig=fake\\tail9zz ok"
+    assert "ail9zz" not in E(text)
+    real = A._query_value_spans
+    monkeypatch.setattr(
+        A,
+        "_query_value_spans",
+        lambda text, covers, string_start: real(text, covers, -1),
+    )
+    assert "ail9zz" in E(text)
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_a_url_in_a_value_is_read_for_names(depth: int) -> None:
+    for inner in (f"https%3A%2F%2Fb.test%2F%3Fsig%3D{FAKE}", f"https://b.test/?sig={FAKE}"):  # fmt: skip
+        text = f"https://h.test/go?page=2&to={inner}&size=10\nnext"
+        for name, run in SURFACES.items():
+            out = run(dumps(text, depth))
+            assert FAKE not in out, name
+            assert "page=2&to=[REDACTED]&size=10" in out and "next" in out, name
 
 
 # ================================================= `+` in a query value (#421) #
@@ -416,12 +523,16 @@ KEPT = [
     (f"GET /a?X-Amz-Signature={FAKE} 200", FAKE),
     # a suffixed strong name whose value is a plain word
     ("https://h.test/a?token.x=quokka", "quokka"),
+    # a literal `\\t` in a URL that a double quote opens before: read as the
+    # escape it is in JSON text, it ends the value
+    ('<a href="https://h.test/a?sig=fake\\tail9zz">', "ail9zz"),
     # one single-case word, as for a bare value
     ("Authorization: Digest response='qzhunterwombat'", "qzhunterwombat"),
 ]
 #: Withheld although benign.
 OVER_WITHHELD = [
     ("https://h.test/a?sig=1", "sig=1"),
+    ("https://h.test/a?signature=v1", "signature=v1"),
     ("https://h.test/a?secret.name=prod-database", "prod-database"),
     # a search word with two numbers, in a query the shape rule takes
     ("https://h.test/s?q=DDR5+6000MHz+32GB+2x16GB", "DDR5"),

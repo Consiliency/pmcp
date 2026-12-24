@@ -93,8 +93,9 @@ QUERY_SECRET_KEYS = {
 #: COS and Akamai (`hdnea`, `hdnts`, `hdntl`). Kept apart from
 #: `QUERY_SECRET_KEYS`, which mirrors the base pass. Not listed, because each
 #: names a key or a policy and grants nothing without the signature:
-#: `AWSAccessKeyId`, `GoogleAccessId`, `OSSAccessKeyId`, `Key-Pair-Id`,
-#: `Policy`, `Expires`.
+#: `AWSAccessKeyId`, `OSSAccessKeyId`, `Key-Pair-Id`, `Policy`, `Expires`.
+#: (`GoogleAccessId` is one too, but the base pass withholds it: it holds
+#: `sid`.)
 SIGNED_URL_QUERY_KEYS = frozenset(
     {
         "hdnea",
@@ -987,10 +988,11 @@ def _names_a_secret(key: str, value: str) -> bool:
     `QUERY_SECRET_KEYS` and the keyword passes do not see it: a signed URL's
     signature, or a strong family spelled with other joiners?
 
-    The joined name is read as its `_` spelling and answers as that does:
-    `api.key=x` as `api_key=x`, and `token.x=...` as `token_x=...`, a
-    suffixed key whose value must look like a credential (`token.type=bearer`
-    is kept). A leading `amp;` is an HTML-escaped `&`."""
+    The joined name is read with `_` for its joiners. `api.key` is then
+    `api_key`, whose value is withheld whatever it is. A name with a suffix
+    (`token.x`) counts only when its value looks like a credential:
+    `token.x=quokka` and `token.type=bearer` are kept, although the base pass
+    withholds `token_x=quokka`. A leading `amp;` is an HTML-escaped `&`."""
     decoded = unquote(key)
     name = decoded.removeprefix("amp;")
     if name.lower() in SIGNED_URL_QUERY_KEYS:
@@ -1005,12 +1007,14 @@ def _names_a_secret(key: str, value: str) -> bool:
 
 
 def _url_component_spans(
-    base: int, raw_url: str, depth: int, covers: Covers | None, names: bool = True
+    base: int, raw_url: str, depth: int, covers: Covers | None
 ) -> list[Span]:
     """The parts of one URL `redact_auth_url` would strip or redact, as spans
     over the text the URL sits in: the userinfo (dropped), each value under an
-    `QUERY_SECRET_KEYS` key (`[REDACTED]`), and the fragment (dropped); and
-    with ``names``, each value whose name `_names_a_secret` recognises.
+    `QUERY_SECRET_KEYS` key (`[REDACTED]`), and the fragment (dropped). The
+    names `_names_a_secret` recognises are not read here: in the base pass's
+    output an escaped line break after a URL is part of its last value
+    (`sig=1%5CnERROR`), so `_query_value_spans` reads them in the raw text.
 
     Spans, not a rewrite: a rewritten URL would be one span containing the
     query, and every keyed or shape span inside that query (`?pwd=hunter2`,
@@ -1041,14 +1045,7 @@ def _url_component_spans(
         for pair in raw_url[query_start + 1 : query_end].split("&"):
             key, equals, value = pair.partition("=")
             value_start = position + len(key) + 1
-            if (
-                equals
-                and value
-                and (
-                    unquote(key).lower() in QUERY_SECRET_KEYS
-                    or (names and _names_a_secret(key, value))
-                )
-            ):
+            if equals and value and unquote(key).lower() in QUERY_SECRET_KEYS:
                 spans.append(
                     (base + value_start, base + value_start + len(value), REDACTED)
                 )
@@ -1094,9 +1091,7 @@ def _covers_anything(text: str, depth: int, covers: Covers | None) -> bool:
     return covers is not None and covers(text)
 
 
-def _url_spans(
-    text: str, depth: int, covers: Covers | None, names: bool = True
-) -> list[Span]:
+def _url_spans(text: str, depth: int, covers: Covers | None) -> list[Span]:
     spans: list[Span] = []
     for match in _counted(URL_RE.finditer(text)):
         raw_url = match.group(0)
@@ -1104,7 +1099,7 @@ def _url_spans(
         # backslash: in a serialised leaf it escapes the closing quote
         # (`…?sid=x\\"`), and a query-value span that ate it broke the JSON.
         raw_url = raw_url.rstrip(").,;\\")  # in one pass, as main does
-        spans.extend(_url_component_spans(match.start(), raw_url, depth, covers, names))
+        spans.extend(_url_component_spans(match.start(), raw_url, depth, covers))
     return spans
 
 
@@ -1687,8 +1682,8 @@ def _authorization_credential_spans(text: str) -> list[Span]:
     param counts on its own (`_param_counts`: a quoted known-name param,
     or a bare or single-quoted `response=`, `Signature=`, ... value that is
     credential-shaped; Consiliency/pmcp#485, #494). Single-quoted params are
-    not a list by their number alone (`_run_counts`). A run stops at the first space-joined
-    param with another name (`realm="r" status=200`).
+    not a list by their number alone (`_run_counts`). A run stops at the
+    first space-joined param with another name (`realm="r" status=200`).
 
     Every attempt starts on a literal `authorization`; the params scan is
     bounded by its line and the token68 scan by its run, and a span moves
@@ -1707,9 +1702,7 @@ def _authorization_credential_spans(text: str) -> list[Span]:
         if params is not None:
             work(params.end() - start)
             end = params.end()
-            counts = bool(params.group("more")) or _param_counts(text, params)
-            if params.group("value").startswith("'"):
-                counts = _run_counts(text, params)
+            counts = _run_counts(text, params)
             if _is_known_auth_param(params.group("name").lower()):
                 # the known-name params space-joined after it, on its line
                 while (joined := _SPACE_JOINED_NAME_RE.match(text, end)) is not None:
@@ -1806,6 +1799,13 @@ class _EscapeLayer:
         i = bisect.bisect_left(self.positions, position)
         return position + (self.deltas[i - 1] if i else 0)
 
+    def first_decoded(self, view: str, char: str) -> int:
+        """Where ``view`` first holds a ``char`` that this layer decoded, or
+        its length. A quote decoded here opens a string of the document the
+        view holds; one that was already bare belongs to an outer layer."""
+        work(len(self.positions))
+        return next((p for p in self.positions if view[p] == char), len(view))
+
 
 def _unescape_layer(text: str) -> tuple[str, _EscapeLayer] | None:
     """``text`` with one layer of JSON string escapes decoded, left to right
@@ -1891,8 +1891,7 @@ def _authorization_view_spans(text: str) -> list[Span]:
 def _context_spans(text: str, covers: Covers | None, view: bool = False) -> list[Span]:
     """The additive rules that need context (a key, a scheme or a URL), not
     the context-free shapes (`_shape_spans` reads the base output in
-    `redact_additive`). In a ``view``, the names `_names_a_secret` recognises
-    are left to `_query_value_spans`, which are carried exactly."""
+    `redact_additive`)."""
     keyed = _may_hold_a_key(text)
     return [
         *(_keyword_sep_spans(text) if keyed else ()),
@@ -1900,7 +1899,7 @@ def _context_spans(text: str, covers: Covers | None, view: bool = False) -> list
         *(_authorization_view_spans(text) if view else _authorization_spans(text)),
         *_bearer_spans(text),
         *(_keyword_ws_spans(text) if keyed else ()),
-        *_url_spans(text, 0, covers, names=not view),
+        *_url_spans(text, 0, covers),
     ]
 
 
@@ -1941,8 +1940,8 @@ def _swallowed_key_spans(
 # The base pass reads a query as a form: a literal `+` becomes a space and is
 # printed as `%20`, so `state=BNVOQ9Al+x7Kp2QzR=` reaches the shape rules as
 # two pieces too short to judge. The value is judged in the raw input instead,
-# and withheld whole. The values `_names_a_secret` finds in a decoded view
-# travel the same way.
+# and withheld whole. The values `_names_a_secret` finds are read there too:
+# the base pass prints the escape after a URL as part of its last value.
 
 _NAME_PART_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 
@@ -1975,13 +1974,21 @@ def _is_plus_joined_secret(value: str) -> bool:
 
 
 def _query_value_spans(
-    text: str, covers: Covers | None, view: bool = False
+    text: str, covers: Covers | None, string_start: int
 ) -> list[tuple[int, int]]:
-    """The query values in ``text`` that hold a literal `+` and a secret, by
-    shape or by a policy pattern (``covers``); and, in a decoded ``view``,
-    those whose name `_names_a_secret` recognises (in the raw text,
-    `redact_additive` finds them itself). A value ends at a backslash: in
-    escaped text that is the next escape, not the value."""
+    """The secret query values of the URLs in ``text`` (the raw text or a
+    decoded view) that only this pass sees: those `_names_a_secret`
+    recognises, also in a URL held in the value (`to=https%3A%2F%2F...`),
+    and those with a literal `+` and a secret, by shape or by a policy
+    pattern (``covers``).
+
+    A named value ends where its URL does, or at a JSON escape (`\\n`, `\\"`,
+    `\\\\`): the next view reads on from there, so `sig=1\\nERROR` gives up
+    `1` alone. But an escape means something only inside a JSON string, so it
+    ends a value only after ``string_start``, where this layer's first string
+    opens. Anywhere else, and before a character no JSON escape has, a
+    backslash is part of the value (`sig=ab\\cd`). A `+` value ends at any
+    backslash."""
     work(len(text))
     spans: list[tuple[int, int]] = []
     for match in _counted(URL_RE.finditer(text)):
@@ -1990,15 +1997,38 @@ def _query_value_spans(
         position = match.start() + len(head) + 1
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
-            value = value.partition("\\")[0]
-            if value and (
-                (view and _names_a_secret(key, value))
-                or ("+" in value and _plus_value_is_secret(unquote(value), covers))
-            ):
-                start = position + len(key) + 1
-                spans.append((start, start + len(value)))
+            start = position + len(key) + 1
             position += len(pair) + 1
+            named = value
+            if match.start() > string_start:
+                escape = _JSON_DECODABLE_ESCAPE_RE.search(value)
+                named = value[: escape.start()] if escape else value
+            if named and (
+                _names_a_secret(key, named) or _holds_a_named_secret(named, 0)
+            ):
+                spans.append((start, start + len(named)))
+            plus = value.partition("\\")[0]
+            if "+" in plus and _plus_value_is_secret(unquote(plus), covers):
+                spans.append((start, start + len(plus)))
     return spans
+
+
+def _holds_a_named_secret(value: str, depth: int) -> bool:
+    """Does the query value ``value``, percent-decoded, hold a URL with a
+    value `_names_a_secret` recognises? Past `_MAX_DECODE_DEPTH` the
+    `_covers_anything` of the other URL rule already withholds it."""
+    work(len(value))
+    decoded = unquote(value)
+    if "://" not in decoded or depth >= _MAX_DECODE_DEPTH:
+        return False
+    for match in _counted(URL_RE.finditer(decoded)):
+        for pair in match.group().partition("?")[2].split("&"):
+            key, _, inner = pair.partition("=")
+            if inner and (
+                _names_a_secret(key, inner) or _holds_a_named_secret(inner, depth + 1)
+            ):
+                return True
+    return False
 
 
 def _plus_value_is_secret(decoded: str, covers: Covers | None) -> bool:
@@ -2138,7 +2168,12 @@ def escape_view_spans(
     work(len(raw))
     out: list[Span] = []
     if query_values is not None:
-        query_values.extend(_query_value_spans(raw, covers))
+        string_start = raw.find('"')
+        query_values.extend(
+            _query_value_spans(
+                raw, covers, string_start if string_start >= 0 else len(raw)
+            )
+        )
     if _AUTH_WORD_RE.search(raw) is not None:
         out.extend(_authorization_credential_spans(raw))
     if "\\" not in raw:
@@ -2163,7 +2198,8 @@ def escape_view_spans(
                     start, end = outer.to_outer(start), outer.to_outer(end)
                 out.append((start, end, replacement))
             if query_values is not None:
-                for start, end in _query_value_spans(current, covers, view=True):
+                string_start = layer.first_decoded(current, '"')
+                for start, end in _query_value_spans(current, covers, string_start):
                     work(len(layers))
                     for outer in reversed(layers):
                         start, end = outer.to_outer(start), outer.to_outer(end)

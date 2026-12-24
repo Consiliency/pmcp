@@ -323,6 +323,7 @@ MAIN_LIMITATION = {
 }
 RESTORED_WHERE_MAIN_PRINTS_THE_CORE = {
     "empty_pairs": "https://example.com/p?a=&b=",
+    "weak_x_dash_key": "https://example.com/p?x-key=abc",
 }
 MAIN_CHANGED_SNAPSHOT = {
     "bearer_after": (
@@ -451,8 +452,8 @@ def test_limitation_keeps_main_exactly(name: str) -> None:
 
 @pytest.mark.parametrize("name", sorted(RESTORED_WHERE_MAIN_PRINTS_THE_CORE))
 def test_restored_where_main_already_prints_the_core(name: str) -> None:
-    """Main prints these URLs' cores in clear (`a=&b=` is kept), so only the
-    trailing run comes back."""
+    """Main prints these URLs' cores in clear (`a=&b=` is kept, `x-key` is
+    not a secret key), so only the trailing run comes back."""
     url = RESTORED_WHERE_MAIN_PRINTS_THE_CORE[name]
     text = url + '\\" end'
     assert _diag(text) == text
@@ -463,9 +464,9 @@ def test_api_dot_key_is_withheld_since_422() -> None:
     """`api.key` is `api_key` spelled with another joiner, so its value is
     withheld whatever it is (Consiliency/pmcp#422); main printed it, and this
     file pinned it as restored. A redaction after the URL pass cancels the
-    restore, as for the `my_token` row above."""
+    restore, so main's encoded `%5C` stays."""
     text = 'https://example.com/p?api.key=abc\\" end'
-    expected = 'https://example.com/p?api.key=[REDACTED]" end'
+    expected = 'https://example.com/p?api.key=[REDACTED]%5C" end'
     assert _diag(text) == expected
     assert _policy(text) == expected
 
