@@ -5363,18 +5363,41 @@ def _defaults(
     ]
 
 
+def _header_nodes(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[ast.AST]:
+    """The nodes of ``function``'s decorators, defaults and annotations. They
+    run in the enclosing scope, so ``function``'s own names mean nothing there."""
+    roots = [
+        *function.decorator_list,
+        *function.args.defaults,
+        *(default for default in function.args.kw_defaults if default),
+        *(
+            node.annotation
+            for node in ast.iter_child_nodes(function.args)
+            if isinstance(node, ast.arg) and node.annotation
+        ),
+        *([function.returns] if function.returns else []),
+    ]
+    return {node for root in roots for node in ast.walk(root)}
+
+
 def _foreign_names(
     function: ast.FunctionDef | ast.AsyncFunctionDef, nodes: list[ast.AST]
 ) -> set[str]:
     """The names in ``function`` whose object outlives it or is shared with
     other code: parameters, imports, `global`/`nonlocal` names, names it never
     assigns (a module's or an enclosing function's), and local views of any of
-    them. A comprehension target is its comprehension's, not the function's."""
-    in_comprehension = {
+    them. A comprehension target is its comprehension's, not the function's, a
+    `:=` in a lambda is the lambda's, and one in the function's header is the
+    enclosing scope's. A lambda's parameter is its caller's object."""
+    not_its_own = _header_nodes(function) | {
         name
         for node in nodes
-        if isinstance(node, ast.comprehension)
-        for name in ast.walk(node.target)
+        if isinstance(node, (ast.comprehension, ast.Lambda))
+        for name in ast.walk(
+            node.target if isinstance(node, ast.comprehension) else node.body
+        )
     }
     used = {node.id for node in nodes if isinstance(node, ast.Name)}
     assigned = {
@@ -5382,13 +5405,9 @@ def _foreign_names(
         for node in nodes
         if isinstance(node, ast.Name)
         and isinstance(node.ctx, ast.Store)
-        and node not in in_comprehension
+        and node not in not_its_own
     }
-    parameters = {
-        node.arg
-        for node in ast.iter_child_nodes(function.args)
-        if isinstance(node, ast.arg)
-    }
+    parameters = {node.arg for node in nodes if isinstance(node, ast.arg)}
     # An import counts even when the function also assigns the name, as in
     # `try: from m import SEEN` / `except ImportError: SEEN = []`.
     imported = {
@@ -5425,7 +5444,9 @@ def _stored_into(node: ast.AST, bound: set[str]) -> ast.expr | None:
     """The container a `name.append(...)`-like call puts its arguments into:
     `name`, or the first argument of a builtin's unbound method, as in
     `dict.update(container, ...)`. A builtin's name counts as one only where
-    the module binds it nowhere (``bound``)."""
+    the module binds it nowhere (``bound``). A call with more arguments than
+    the method takes may be an unbound one on another type's name: the call
+    itself is returned, which no function owns."""
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -5435,6 +5456,11 @@ def _stored_into(node: ast.AST, bound: set[str]) -> ast.expr | None:
         return None
     if node.args and node.func.value.id in {"dict", "list", "set"} - bound:
         return node.args[0]
+    takes = 2 if node.func.attr in {"insert", "setdefault"} else 1
+    if node.func.value.id in {"dict", "list", "set"}:
+        takes = 1 - bool(node.keywords)
+    if len(node.args) > takes:
+        return node
     return node.func.value
 
 
@@ -5538,6 +5564,7 @@ def _request_metadata_sinks(
                     visit(node, names, request_names)
             return
         foreign = _foreign_names(function, nodes)
+        header = _header_nodes(function)
         declared = _outer_declarations(nodes)
         for node in nodes:
             if isinstance(node, ast.Call):
@@ -5565,7 +5592,11 @@ def _request_metadata_sinks(
                     continue
                 container = _stored_into(node, bound_names)
                 if container is not None:
-                    if not isinstance(container, ast.Name) or container.id in foreign:
+                    if (
+                        not isinstance(container, ast.Name)
+                        or container.id in foreign
+                        or node in header
+                    ):
                         found.append(node.lineno)
                     continue  # only the function's own container may hold it
                 if isinstance(node.func, ast.Attribute) and _tainted(
@@ -6385,6 +6416,31 @@ _SHADOWED_NAMES: dict[str, tuple[str, int]] = {
         "def g(request: Request):\n    current['x'] = request.headers['x']\n",
         5,
     ),
+    "name bound in a lambda": (
+        "def f(seen):\n    def g(request: Request):\n        k = lambda: (seen := [])\n"
+        "        seen.append(request.headers['x'])\n",
+        4,
+    ),
+    "lambda parameter called like an owned list": (
+        "def f(request: Request):\n    seen = []\n"
+        "    return lambda seen: seen.append(request.headers['x'])\n",
+        3,
+    ),
+    "type called dict": (
+        "def f(request: Request, out):\n    dict = type({})\n"
+        "    dict.update(out, request.headers['x'])\n",
+        3,
+    ),
+    "type called dict, stored by keyword": (
+        "def f(request: Request, out):\n    dict = type({})\n"
+        "    dict.update(out, x=request.headers['x'])\n",
+        3,
+    ),
+    "type under another name": (
+        "def f(request: Request, out):\n    kind = type([])\n"
+        "    kind.append(out, request.headers['x'])\n",
+        3,
+    ),
     "nested parameter called like an enclosing alias": (
         "def outer():\n    current = _HTTP_REQUEST\n"
         "    def g(request: Request, current):\n"
@@ -6427,6 +6483,36 @@ _ENCLOSING_SCOPE_SINKS: dict[str, tuple[str, int]] = {
         4,
     ),
     "lambda default": (_V + "    return lambda w=v: logger.info(w)\n", 3),
+    "store in a default": (
+        "def f(request: Request, seen):\n"
+        "    def g(x=seen.append(request.headers['x'])):\n        seen = []\n",
+        2,
+    ),
+    "store in a keyword-only default": (
+        "def f(request: Request, seen):\n"
+        "    def g(*, x=seen.append(request.headers['x'])):\n        seen = []\n",
+        2,
+    ),
+    "store in a decorator": (
+        "def f(request: Request, seen):\n"
+        "    @seen.append(request.headers['x'])\n    def g():\n        seen = []\n",
+        2,
+    ),
+    "store in an annotation": (
+        "def f(request: Request, seen):\n"
+        "    def g(x: seen.append(request.headers['x'])):\n        seen = []\n",
+        2,
+    ),
+    "store in a return annotation": (
+        "def f(request: Request, seen):\n"
+        "    def g() -> seen.append(request.headers['x']):\n        seen = []\n",
+        2,
+    ),
+    "name bound in a default": (
+        "def f(request: Request):\n    def g(x=(seen := [])):\n"
+        "        seen.append(request.headers['x'])\n",
+        3,
+    ),
 }
 
 
@@ -6475,6 +6561,11 @@ _UNEXCUSED_STORES: dict[str, tuple[str, list[int]]] = {
         "    dict.update(own, x=request.headers['x'])\n"
         "    own['k'] = request.headers['x']\n",
         [4],
+    ),
+    "container that is not a plain name": (
+        "def f(request: Request, out):\n"
+        "    dict.update(out.rows, x=request.headers['x'])\n",
+        [2],
     ),
     "module list stored into, then logged": (
         "SEEN = []\ndef f(request: Request):\n    SEEN.append(request.headers['x'])\n"
