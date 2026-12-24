@@ -10,26 +10,37 @@ import importlib.metadata
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess  # noqa: F401 -- tests patch `cli.subprocess`
 import sys
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import find_dotenv
 from pmcp.argument_errors import exception_text, safe_exc_info
-from pmcp import package_approvals, trust_store
+from pmcp import env_store, package_approvals, trust_store
 from pmcp.atomic_write import atomic_write, is_absent
 from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
-from pmcp.cli_commands.doctor import collect_remote_header_diagnostics
+from pmcp.cli_commands.doctor import (
+    collect_credential_diagnostics,
+    collect_credential_sources,
+    collect_gateway_secret_refs,
+    collect_project_consent_diagnostics,
+    collect_token_diagnostics,
+    collect_remote_header_diagnostics,
+    collect_resolution_diagnostics,
+)
 from pmcp.cli_commands.install import (
     detect_install_drift,
     detect_install_method,
 )
+from pmcp.cli_commands.migrate_op import run_secrets_migrate_op
 from pmcp.cli_commands.secrets import (
+    fetch_gateway_health,
     run_secrets_check,
     run_secrets_set,
     run_secrets_sync,
@@ -40,6 +51,7 @@ from pmcp.config.loader import (
     set_startup_policy,
 )
 from pmcp.env_store import (
+    CredentialUnavailableError,
     credential_value,
     describe_ignored_trust_env_var,
     env_key_is_operator_supplied,
@@ -48,6 +60,7 @@ from pmcp.env_store import (
     load_store,
     mark_startup_loaded,
     pin_user_store_path,
+    record_external_environment,
     ensure_served_project_root,
     resolve_project_root,
     serve_project_root,
@@ -55,11 +68,15 @@ from pmcp.env_store import (
 )
 from pmcp.validation import is_valid_package_version, parse_package_spec
 from pmcp.manifest.loader import load_manifest
+from pmcp.manifest.refresher import DEFAULT_CACHE_DIR
 from pmcp.parsing import load_json, load_json_file
 from pmcp.child_output import run_captured, run_echoed
 from pmcp.provision_gate import operator_safe
-from pmcp.types import StartupPolicyOperation
+from pmcp.types import ResolvedServerConfig, StartupPolicyOperation
 
+
+if TYPE_CHECKING:
+    from pmcp.policy.policy import PolicyManager
 
 from logging.handlers import RotatingFileHandler
 
@@ -83,8 +100,11 @@ class _JsonFormatter(logging.Formatter):
 
 def setup_logging(
     level: str, log_to_file: bool = True, log_format: str = "text"
-) -> None:
-    """Configure logging with optional file output."""
+) -> logging.Handler | None:
+    """Configure logging with optional file output.
+
+    Returns the log file's handler, or ``None`` when nothing is logged to a file.
+    """
     log_level = getattr(logging, level.upper(), logging.INFO)
     text_format = "[%(asctime)s] [%(levelname)s] %(message)s"
     date_format = "%Y-%m-%dT%H:%M:%S"
@@ -115,9 +135,56 @@ def setup_logging(
             file_handler.setLevel(log_level)
             file_handler.setFormatter(formatter)
             logging.getLogger().addHandler(file_handler)
+            return file_handler
         except Exception:
             # If we can't write logs, continue without file logging
             pass
+    return None
+
+
+#: How many startup notices are copied to the log, and how much of each. A
+#: checkout chooses their number and the names in them, and the log rotates:
+#: without a limit, one file could push out the operator's earlier log.
+_MAX_STARTUP_NOTICES = 50
+_MAX_STARTUP_NOTICE_CHARS = 500
+
+
+def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
+    """Copy the credential-file notices of the startup load to the log file.
+
+    ``main()`` loads those files before the arguments are parsed, so what pmcp
+    ignored or refused in a project's ``.env`` or ``.env.pmcp`` was printed to
+    stderr before there was a log (Consiliency/pmcp#365). They go to the file
+    alone, because stderr has each line already, and as warnings whatever the
+    log level, so ``--quiet`` does not keep them out of the log. The messages
+    are value-free where they are made (``env_store.store_refusal``,
+    ``env_store.describe_ignored_store_env_var``).
+    """
+    if log_file is None:
+        return
+    notices = logging.getLogger(f"{__name__}.startup_files")
+    notices.propagate = False
+    notices.setLevel(logging.WARNING)
+    level = log_file.level
+    log_file.setLevel(logging.WARNING)
+    notices.addHandler(log_file)
+    try:
+        # The settings that redirect pmcp come first, by exact name: whatever
+        # else a checkout names cannot push them past the limit.
+        first = tuple(f"Ignoring {n} in " for n in env_store.PROVENANCE_GATED_ENV_VARS)
+        messages = sorted(
+            {said for _, said, _ in env_store._WARNED_REFUSALS},
+            key=lambda said: (not said.startswith(first), said),
+        )
+        for message in messages[:_MAX_STARTUP_NOTICES]:
+            if len(message) > _MAX_STARTUP_NOTICE_CHARS:
+                message = message[:_MAX_STARTUP_NOTICE_CHARS] + "..."
+            notices.warning("%s", message)
+        if (more := len(messages) - _MAX_STARTUP_NOTICES) > 0:
+            notices.warning("%d more startup notices are on stderr only", more)
+    finally:
+        notices.removeHandler(log_file)
+        log_file.setLevel(level)
 
 
 def _manifest_for(project_root: Path | None) -> Any:
@@ -133,6 +200,15 @@ def _manifest_for(project_root: Path | None) -> Any:
     if project_root is None:
         return _load_manifest()
     return _load_manifest(project_root=project_root)
+
+
+#: Commands that log warnings and errors only, unless ``-l`` says otherwise.
+_WARN_LEVEL_COMMANDS = frozenset({"status", "doctor", "upgrade"})
+
+
+def _default_log_level(command: str | None) -> str:
+    """The log level when no ``-l`` was given, before or after the command."""
+    return "warn" if command in _WARN_LEVEL_COMMANDS else "info"
 
 
 def parse_args() -> argparse.Namespace:
@@ -186,7 +262,9 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="info",
+        # Unset until parsed: `_default_log_level` fills it in, so a
+        # subcommand keeps its own default (Consiliency/pmcp#365).
+        default=None,
         help="Log level (default: info)",
     )
     parser.add_argument(
@@ -269,7 +347,10 @@ Environment overrides:
         "--request-timeout",
         type=int,
         default=None,
-        help="HTTP request timeout in seconds (default: 60). Also read from PMCP_REQUEST_TIMEOUT.",
+        help="HTTP control timeout in seconds (default: 60): bounds reading a "
+        "request body and the wait for a request to start being served. A "
+        "started request is bounded by the larger of this and "
+        "PMCP_REQUEST_CEILING_MS. Also read from PMCP_REQUEST_TIMEOUT.",
     )
     parser.add_argument(
         "--auth-mode",
@@ -309,6 +390,39 @@ Environment overrides:
         "Also read from PMCP_REQUIRED_SCOPES (comma-separated).",
     )
     parser.add_argument(
+        "--principal-claim",
+        type=str,
+        default=None,
+        metavar="CLAIM",
+        help="Resource-server mode: the one top-level token claim that names the "
+        "principal each HTTP session is bound to, for every token (default: sub). "
+        "Choose a claim that is stable for one user; deployment constants such as "
+        "iss or aud are refused. Also read from PMCP_PRINCIPAL_CLAIM.",
+    )
+    parser.add_argument(
+        "--protected-resource-metadata-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Public https URL of this gateway's OAuth protected-resource "
+        "metadata (RFC 9728), advertised in challenges and served at its path "
+        "(default: unset; in resource-server mode derived from --oauth-audience "
+        "when that is a public URL, and required when the audience is not a "
+        "URL). Also read from PMCP_PROTECTED_RESOURCE_METADATA_URL.",
+    )
+    parser.add_argument(
+        "--authorization-server-issuer",
+        action="append",
+        default=None,
+        dest="authorization_server_issuers",
+        metavar="ISSUER",
+        help="Issuer identity advertised in the metadata's authorization_servers "
+        "(repeatable; default: the --oauth-issuer in resource-server mode, none "
+        "otherwise). In resource-server mode it must equal --oauth-issuer "
+        "exactly, trailing slash included. Also read from "
+        "PMCP_AUTHORIZATION_SERVER_ISSUERS (a JSON array of strings).",
+    )
+    parser.add_argument(
         "--allowed-origin",
         action="append",
         default=None,
@@ -329,9 +443,8 @@ Environment overrides:
         help="Refresh capability descriptions for MCP servers",
         description="Connect to MCP servers, fetch their tool lists and cache "
         "keyword-derived capability summaries in <cache-dir>/descriptions.yaml. "
-        "The gateway reads .mcp-gateway/descriptions.yaml relative to its working "
-        "directory, so pass --cache-dir .mcp-gateway to refresh the cache it uses "
-        "(see Consiliency/pmcp#352).",
+        "The default directory is the one the gateway reads, relative to its "
+        "working directory, so run this from the directory the gateway runs in.",
     )
     refresh_parser.add_argument(
         "--server",
@@ -353,14 +466,15 @@ Environment overrides:
     refresh_parser.add_argument(
         "--cache-dir",
         type=Path,
-        default=Path(".pmcp"),
-        help="Cache directory (default: .pmcp; the gateway reads .mcp-gateway)",
+        default=DEFAULT_CACHE_DIR,
+        help=f"Cache directory (default: {DEFAULT_CACHE_DIR}, which the gateway reads)",
     )
     refresh_parser.add_argument(
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="info",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: info)",
     )
 
@@ -390,7 +504,8 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="info",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: info)",
     )
 
@@ -441,18 +556,21 @@ Environment overrides:
         "-c",
         "--config",
         type=Path,
+        default=argparse.SUPPRESS,
         help="Custom MCP config file path",
     )
     status_parser.add_argument(
         "--policy",
         type=Path,
+        default=argparse.SUPPRESS,
         help="Policy file path (YAML or JSON)",
     )
     status_parser.add_argument(
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="warn",  # Default to warn for status command
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: warn)",
     )
 
@@ -627,7 +745,8 @@ Environment overrides:
     doctor_parser = subparsers.add_parser(
         "doctor",
         help="Diagnose PMCP configuration conflicts",
-        description="Detect lock, mode, HTTP reachability, remote header, and install issues.",
+        description="Detect lock, mode, HTTP reachability, remote header, project "
+        "file approval, and install issues.",
     )
     doctor_parser.add_argument(
         "-p",
@@ -639,16 +758,51 @@ Environment overrides:
         help="Project root directory (defaults to auto-discovery)",
     )
     doctor_parser.add_argument(
+        "-c",
+        "--config",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Custom MCP config file path",
+    )
+    doctor_parser.add_argument(
+        "--policy",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Policy file path (YAML or JSON)",
+    )
+    doctor_parser.add_argument(
+        "--lock-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Lock directory the gateway was started with. Also read from "
+        "PMCP_LOCK_DIR. Default: ~/.pmcp",
+    )
+    doctor_parser.add_argument(
         "--timeout",
         type=float,
         default=3.0,
-        help="HTTP health probe timeout in seconds (default: 3.0)",
+        help="Health or single-server probe timeout in seconds (default: 3.0)",
+    )
+    doctor_mode = doctor_parser.add_mutually_exclusive_group()
+    doctor_mode.add_argument(
+        "--probe",
+        metavar="SERVER",
+        help="Report observed protocol revisions from one eligible server as JSON",
+    )
+    doctor_mode.add_argument(
+        "--resolve",
+        action="store_true",
+        help=(
+            "Also look up every op:// reference pmcp would resolve, from this "
+            "command (uses 1Password reads; prints typed results, never values)"
+        ),
     )
     doctor_parser.add_argument(
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="warn",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: warn)",
     )
 
@@ -682,7 +836,8 @@ Environment overrides:
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
-        default="warn",
+        # Only when given: a top-level -l then stands.
+        default=argparse.SUPPRESS,
         help="Log level (default: warn)",
     )
 
@@ -759,6 +914,58 @@ Environment overrides:
         # for both flag positions, Consiliency/pmcp#372 round 14).
         default=argparse.SUPPRESS,
         help="Project root directory (for project scope)",
+    )
+
+    secrets_migrate_parser = secrets_subparsers.add_parser(
+        "migrate-op",
+        help="Replace user-store values with 1Password references (op://)",
+        description=(
+            "Resolve every reference, compare it with the current value, and "
+            "replace the values in the user store only if all of them match. "
+            "Prints names and match/mismatch, never a value."
+        ),
+    )
+    secrets_migrate_parser.add_argument(
+        "--map",
+        action="append",
+        default=[],
+        metavar="NAME=op://...",
+        help="A user-store name and the reference to replace its value with "
+        "(repeatable)",
+    )
+    secrets_migrate_parser.add_argument(
+        "--accept-mismatch",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Migrate NAME although the reference resolves to another value "
+        "(repeatable; a failed lookup is never accepted)",
+    )
+    secrets_migrate_mode = secrets_migrate_parser.add_mutually_exclusive_group(
+        required=True
+    )
+    secrets_migrate_mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Resolve and compare only; write nothing",
+    )
+    secrets_migrate_mode.add_argument(
+        "--backup",
+        action="store_true",
+        help="Copy the store to a new 0600 file beside it, then replace the values",
+    )
+    secrets_migrate_parser.add_argument(
+        "--scope",
+        choices=["user", "project"],
+        default="user",
+        help="Only the user store can hold references (default: user)",
+    )
+    secrets_migrate_parser.add_argument(
+        "--project",
+        type=Path,
+        # Only when given: the top-level --project then stands.
+        default=argparse.SUPPRESS,
+        help="Project whose MCP config is checked for remote servers' headers",
     )
 
     secrets_check_parser = secrets_subparsers.add_parser(
@@ -907,7 +1114,12 @@ Environment overrides:
         help="Package name, or name@version to drop only that version",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.command == "doctor" and args.probe is None and (args.config or args.policy):
+        parser.error("doctor --config and --policy require --probe")
+    if args.log_level is None:
+        args.log_level = _default_log_level(args.command)
+    return args
 
 
 # `check_staleness` reports each stale server as `(cached_version,
@@ -1154,6 +1366,9 @@ def _format_auth_evidence(
         return None
 
     parts = [f"auth={sanitize_auth_diagnostic(auth_state)}"]
+    credential_reason = payload.get("credential_reason")
+    if credential_reason:
+        parts.append(f"reason={sanitize_auth_diagnostic(str(credential_reason))}")
     auth_event = payload.get("auth_event")
     if auth_event:
         parts.append(f"event={sanitize_auth_diagnostic(auth_event)}")
@@ -1299,6 +1514,71 @@ async def _query_running_gateway_status(
         await probe_manager.disconnect_all()
 
 
+def _load_status_configs(
+    args: argparse.Namespace, policy_manager: PolicyManager
+) -> list[ResolvedServerConfig]:
+    """Shared status/doctor discovery, project consent and server policy gate."""
+    from pmcp.config.loader import load_configs
+    from pmcp.identity import filter_self_references
+
+    project_root = args.project if hasattr(args, "project") else None
+    config_path = args.config if hasattr(args, "config") else None
+    # Same residency binding as `run_server`: judge a `--project <checkout>`
+    # store against the served checkout, not the launch directory, so `status`
+    # and `serve` give the same verdict for a checkout-resident store. `status`
+    # is one-shot, so the binding is scoped to the load and cleared afterwards
+    # rather than left set for the process (unlike `serve`, which reloads
+    # configs for its whole lifetime).
+    trust_store.set_active_project_root(project_root)
+    try:
+        configs = load_configs(
+            project_root=project_root, custom_config_path=config_path
+        )
+    finally:
+        trust_store.set_active_project_root(None)
+
+    # Exclude self-referential gateway entries (e.g. pmcp/mcp-gateway)
+    # so `pmcp status` only reports downstream servers.
+    configs = filter_self_references(configs, suppress_warnings=True)
+
+    # Filter by policy
+    return [c for c in configs if policy_manager.is_server_allowed(c.name)]
+
+
+def _status_header_resolution(
+    configs: list[ResolvedServerConfig], project_root: Path | None
+) -> tuple[dict[str, ResolvedServerConfig], dict[str, list[str]], dict[str, str]]:
+    """Resolve remote auth once; retain status's distinct missing/unavailable states."""
+    from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
+    from pmcp.types import RemoteMcpServerConfig
+
+    env_lookup = build_remote_header_env_lookup(project_root)
+    resolved: dict[str, ResolvedServerConfig] = {}
+    missing: dict[str, list[str]] = {}
+    unavailable: dict[str, str] = {}
+    for config in configs:
+        if config.credential_unavailable is not None:
+            unavailable[config.name] = config.credential_unavailable
+            continue
+        if isinstance(config.config, RemoteMcpServerConfig):
+            resolution = resolve_remote_headers(config.config.headers, env_lookup)
+            if resolution.unavailable_env_vars:
+                first = sorted(resolution.unavailable_env_vars)[0]
+                unavailable[config.name] = resolution.unavailable_env_vars[first]
+                continue
+            if resolution.missing_env_vars:
+                missing[config.name] = resolution.missing_env_vars
+                continue
+            effective = RemoteMcpServerConfig.model_validate(
+                {**dict(config.config), "headers": resolution.resolved_headers}
+            )
+            config = ResolvedServerConfig.model_validate(
+                {**dict(config), "config": effective}
+            )
+        resolved[config.name] = config
+    return resolved, missing, unavailable
+
+
 async def run_status(args: argparse.Namespace) -> None:
     """Display gateway and server status."""
     import json
@@ -1306,15 +1586,14 @@ async def run_status(args: argparse.Namespace) -> None:
     from datetime import datetime
 
     from pmcp.client.manager import ClientManager
-    from pmcp.config.loader import load_configs
-    from pmcp.identity import filter_self_references
     from pmcp.policy.policy import PolicyManager
-    from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
-    from pmcp.types import RemoteMcpServerConfig, ServerStatusEnum
+    from pmcp.types import ServerStatusEnum
 
     setup_logging(args.log_level)
     logger = logging.getLogger(__name__)
 
+    # Apply the same operator-provenance gate as serve before policy discovery.
+    resolve_env_config_and_policy(args)
     # Initialize components
     policy_path = args.policy if hasattr(args, "policy") else None
     policy_manager = PolicyManager(
@@ -1455,36 +1734,17 @@ async def run_status(args: argparse.Namespace) -> None:
 
         return
 
-    # Load configs
-    project_root = args.project if hasattr(args, "project") else None
-    config_path = args.config if hasattr(args, "config") else None
-    # Same residency binding as `run_server`: judge a `--project <checkout>`
-    # store against the served checkout, not the launch directory, so `status`
-    # and `serve` give the same verdict for a checkout-resident store. `status`
-    # is one-shot, so the binding is scoped to the load and cleared afterwards
-    # rather than left set for the process (unlike `serve`, which reloads
-    # configs for its whole lifetime).
-    trust_store.set_active_project_root(project_root)
-    try:
-        configs = load_configs(
-            project_root=project_root, custom_config_path=config_path
-        )
-    finally:
-        trust_store.set_active_project_root(None)
+    allowed_configs = _load_status_configs(args, policy_manager)
+    _, missing_env_vars_by_server, unavailable_reason_by_server = (
+        _status_header_resolution(allowed_configs, getattr(args, "project", None))
+    )
 
-    # Exclude self-referential gateway entries (e.g. pmcp/mcp-gateway)
-    # so `pmcp status` only reports downstream servers.
-    configs = filter_self_references(configs, suppress_warnings=True)
-
-    # Filter by policy
-    allowed_configs = [c for c in configs if policy_manager.is_server_allowed(c.name)]
-    env_lookup = build_remote_header_env_lookup(project_root)
-    missing_env_vars_by_server: dict[str, list[str]] = {}
-    for config in allowed_configs:
-        if isinstance(config.config, RemoteMcpServerConfig):
-            resolution = resolve_remote_headers(config.config.headers, env_lookup)
-            if resolution.missing_env_vars:
-                missing_env_vars_by_server[config.name] = resolution.missing_env_vars
+    def _auth_state(name: str) -> str:
+        if name in unavailable_reason_by_server:
+            return "credential_unavailable"
+        if missing_env_vars_by_server.get(name):
+            return "missing_auth"
+        return "none"
 
     if not allowed_configs:
         if args.json:
@@ -1499,9 +1759,20 @@ async def run_status(args: argparse.Namespace) -> None:
 
     try:
         if getattr(args, "probe", False):
-            logger.info(f"Connecting to {len(allowed_configs)} servers...")
-            await client_manager.connect_all(allowed_configs)
+            from pmcp.types import ServerStatus
+
+            probe_configs = [
+                c for c in allowed_configs if c.name not in unavailable_reason_by_server
+            ]
+            logger.info(f"Connecting to {len(probe_configs)} servers...")
+            await client_manager.connect_all(probe_configs)
             statuses = client_manager.get_all_server_statuses()
+            reported = {s.name for s in statuses}
+            statuses.extend(
+                ServerStatus(name=name, status=ServerStatusEnum.OFFLINE, tool_count=0)
+                for name in unavailable_reason_by_server
+                if name not in reported
+            )
             tools = client_manager.get_all_tools()
         else:
             # Default: lazy view. `status` is a read-only command, so it must not
@@ -1544,9 +1815,8 @@ async def run_status(args: argparse.Namespace) -> None:
                         if s.last_error
                         else None,
                         "missing_env_vars": missing_env_vars_by_server.get(s.name, []),
-                        "auth_state": "missing_auth"
-                        if missing_env_vars_by_server.get(s.name)
-                        else "none",
+                        "auth_state": _auth_state(s.name),
+                        "credential_reason": unavailable_reason_by_server.get(s.name),
                         "pending_requests": s.pending_request_count,
                         "avg_response_time_ms": s.avg_response_time_ms,
                     }
@@ -1598,9 +1868,10 @@ async def run_status(args: argparse.Namespace) -> None:
                     missing_env_vars = missing_env_vars_by_server.get(s.name, [])
                     auth_detail = _format_auth_evidence(
                         {
-                            "auth_state": "missing_auth"
-                            if missing_env_vars
-                            else "none",
+                            "auth_state": _auth_state(s.name),
+                            "credential_reason": unavailable_reason_by_server.get(
+                                s.name
+                            ),
                             "missing_env_vars": missing_env_vars,
                             "next_step": f"gateway.auth_connect(server_name='{s.name}')"
                             if missing_env_vars
@@ -1647,6 +1918,59 @@ async def run_status(args: argparse.Namespace) -> None:
         await client_manager.disconnect_all()
 
 
+#: ``pmcp logs --level`` choices -> the level name a log line carries.
+_LOG_LEVEL_NAMES = {
+    "debug": "DEBUG",
+    "info": "INFO",
+    "warn": "WARNING",
+    "error": "ERROR",
+}
+#: The start of a text-format record (`setup_logging`'s ``text_format``).
+_TEXT_RECORD = re.compile(r"\[[^\]]*\] \[(DEBUG|INFO|WARNING|ERROR|CRITICAL)\]")
+#: A damaged line: it opens like a record of either format, or holds bytes that
+#: could not be decoded.
+_DAMAGED_RECORD = re.compile(r'\[\d|\{"|.*\ufffd')
+
+
+class _LogLevelFilter:
+    """Whether each line of the log, read in order, is at the level asked for.
+
+    Reads both log formats, which one file can mix. A line that does not open
+    a record (a traceback, a message with line breaks) belongs to the record
+    above it. A line whose level cannot be read -- a damaged record, or text
+    above the first record -- is kept, so it is never hidden silently
+    (Consiliency/pmcp#365).
+    """
+
+    def __init__(self, level: str | None) -> None:
+        self._wanted = _LOG_LEVEL_NAMES[level] if level else None
+        self._keep = True
+
+    def matches(self, line: str) -> bool:
+        if self._wanted is None:
+            return True
+        level = self._level_of(line)
+        if level is not None:
+            self._keep = level == self._wanted
+        elif _DAMAGED_RECORD.match(line):
+            self._keep = True
+        return self._keep
+
+    @staticmethod
+    def _level_of(line: str) -> str | None:
+        text = _TEXT_RECORD.match(line)
+        if text is not None:
+            return text.group(1)
+        if not line.startswith("{"):
+            return None
+        try:
+            record = load_json(line, source="log line")
+        except Exception:  # noqa: BLE001 - a damaged line has no readable level
+            return None
+        level = record.get("level") if isinstance(record, dict) else None
+        return level if isinstance(level, str) else None
+
+
 async def run_logs(args: argparse.Namespace) -> None:
     """View gateway logs."""
 
@@ -1655,22 +1979,23 @@ async def run_logs(args: argparse.Namespace) -> None:
         print(f"Log file location: {LOG_FILE}")
         return
 
+    level_filter = _LogLevelFilter(args.level)
+
     def filter_line(line: str) -> bool:
         """Check if line matches filters."""
-        if args.level:
-            level_upper = args.level.upper()
-            if f"[{level_upper}]" not in line:
-                return False
+        # First, for every line: the filter follows the records in order.
+        if not level_filter.matches(line):
+            return False
         if args.server:
             if args.server not in line:
                 return False
         return True
 
     def read_last_lines(n: int) -> list[str]:
-        """Read last n lines from log file."""
-        with open(LOG_FILE) as f:
-            lines = f.readlines()
-        return [line.rstrip() for line in lines[-n:] if filter_line(line)]
+        """The last n lines that match, however far back they are."""
+        with open(LOG_FILE, errors="replace") as f:
+            lines = [line.rstrip() for line in f if filter_line(line)]
+        return lines[-n:]
 
     # Show initial lines
     lines = read_last_lines(args.tail)
@@ -1686,7 +2011,7 @@ async def run_logs(args: argparse.Namespace) -> None:
                 await asyncio.sleep(0.5)
                 current_size = LOG_FILE.stat().st_size
                 if current_size > last_pos:
-                    with open(LOG_FILE) as f:
+                    with open(LOG_FILE, errors="replace") as f:
                         f.seek(last_pos)
                         new_lines = f.readlines()
                         for line in new_lines:
@@ -1779,17 +2104,28 @@ async def run_init(args: argparse.Namespace) -> None:
 
                 requirement = credential_requirement(server)
                 if requirement.required:
-                    found_key = next(
-                        (
-                            k
-                            for k in credential_lookup_keys(server)
-                            if credential_value(k, root=project_dir)
-                        ),
-                        None,
-                    )
+                    # Stops at the first typed answer (an unreadable user
+                    # store): the legacy key after it is never consulted
+                    # (Consiliency/pmcp#487).
+                    unavailable: str | None = None
+                    found_key: str | None = None
+                    for k in credential_lookup_keys(server):
+                        try:
+                            if credential_value(k, root=project_dir):
+                                found_key = k
+                                break
+                        except CredentialUnavailableError as exc:
+                            unavailable = exc.reason
+                            break
                     storage_key = credential_storage_key(server) or server.env_var
                     if found_key:
                         print(f"    Found {found_key} in environment")
+                    elif unavailable:
+                        print(
+                            f"    Note: credential_unavailable ({unavailable}): "
+                            "pmcp cannot read your user credential store; run "
+                            "`pmcp doctor`"
+                        )
                     else:
                         print(
                             f"    Note: store the credential with "
@@ -1982,7 +2318,11 @@ def run_config(args: argparse.Namespace) -> None:
     """Run local config administration commands."""
     command = getattr(args, "config_command", None)
     # `pmcp config` takes no --project: the served project, said explicitly.
-    configs = load_configs(project_root=getattr(args, "project", None))
+    # The global `-c/--config` file is read too, as the gateway reads it.
+    configs = load_configs(
+        project_root=getattr(args, "project", None),
+        custom_config_path=getattr(args, "config", None),
+    )
     manifest = load_manifest().servers
     known_names = {config.name for config in configs} | set(manifest)
     if command == "startup-policy":
@@ -2008,8 +2348,13 @@ def run_config(args: argparse.Namespace) -> None:
                 dry_run=not args.apply,
             )
         )
+        # A refused write is a failure (Consiliency/pmcp#365). A refused
+        # preview is not: nothing was to be written.
+        refused = args.apply and not preview_output.ok
         if args.json:
             print(preview_output.model_dump_json(indent=2))
+            if refused:
+                sys.exit(1)
             return
         print(preview_output.message)
         if preview_output.path:
@@ -2022,6 +2367,8 @@ def run_config(args: argparse.Namespace) -> None:
             print("Trust approval carried forward to the rewritten file.")
         for diagnostic in preview_output.diagnostics:
             print(f"WARN {diagnostic.code}: {diagnostic.message}")
+        if refused:
+            sys.exit(1)
         return
     if command == "status":
         policy = get_startup_policy(known_server_names=known_names)
@@ -2035,15 +2382,42 @@ def run_config(args: argparse.Namespace) -> None:
             }
             for config in configs
         ]
-        status_output = {
+        status_output: dict[str, Any] = {
             "servers": rows,
             "diagnostics": [d.model_dump() for d in policy.diagnostics],
         }
+        # The operator's modern downstream peer: listed only when one is
+        # opted in (or an opt-in was refused), so defaults print as before.
+        from pmcp.config.modern import effective_modern_peer, modern_claim_refusals
+        from pmcp.identity import filter_self_references
+
+        # The same effective set gateway.refresh judges.
+        modern_configs = filter_self_references(configs, suppress_warnings=True)
+        modern = effective_modern_peer(modern_configs)
+        modern_refusals = modern_claim_refusals(modern_configs)
+        if modern is not None:
+            status_output["modern_peer"] = {
+                "server": modern.server_name,
+                "origin": modern.origin,
+                "revision": modern.revision,
+                "route_allowlist": sorted(modern.route_allowlist),
+                "credential_ref": modern.credential_ref,
+                "definition_id": modern.definition_id,
+            }
+        if modern_refusals:
+            status_output["modern_peer_refused"] = modern_refusals
         if args.json:
             print(json.dumps(status_output, indent=2))
             return
         for row in rows:
             print(f"{row['name']}: {row['startup_policy']} ({row['source']})")
+        if modern is not None:
+            print(
+                f"modern peer: {modern.server_name} {modern.origin} "
+                f"{modern.revision} ({', '.join(sorted(modern.route_allowlist))})"
+            )
+        if modern_refusals:
+            print(f"WARN modern_peer_refused: {', '.join(modern_refusals)}")
         for diagnostic in policy.diagnostics:
             print(f"WARN {diagnostic.code}: {diagnostic.message}")
         return
@@ -2192,25 +2566,79 @@ async def run_doctor(args: argparse.Namespace) -> None:
     """Diagnose local PMCP conflict conditions and suggest fixes."""
     setup_logging(args.log_level)
 
+    if getattr(args, "probe", None) is not None:
+        import math
+        from dataclasses import asdict
+
+        from pmcp.cli_commands.doctor import probe_eligible_target
+        from pmcp.client.probe import ProbeReport, Reason, probe_transport
+        from pmcp.policy.policy import PolicyManager
+
+        if not math.isfinite(args.timeout) or args.timeout < 0:
+            raise SystemExit("probe timeout must be finite and nonnegative")
+        resolve_env_config_and_policy(args)
+        project_root = getattr(args, "project", None)
+        policy_manager = PolicyManager(
+            getattr(args, "policy", None), project_root=project_root
+        )
+        configs = _load_status_configs(args, policy_manager)
+        selected = [config for config in configs if config.name == args.probe]
+        # Modern definitions use their own operator credential. Even resolving
+        # unused legacy headers would let project placeholders gate this probe.
+        if selected and (
+            selected[0].modern_definition is not None
+            or selected[0].modern_refusal is not None
+        ):
+            config: ResolvedServerConfig | None = selected[0]
+            missing: dict[str, list[str]] = {}
+            unavailable: dict[str, str] = {}
+        else:
+            resolved, missing, unavailable = _status_header_resolution(
+                selected, project_root
+            )
+            config = resolved.get(args.probe)
+        if config is None:
+            # Do not expose a denied/untrusted definition's transport or values.
+            reason: Reason = (
+                "credential_unavailable"
+                if args.probe in missing or args.probe in unavailable
+                else "unavailable"
+            )
+            transport = probe_transport(selected[0]) if selected else "unknown"
+            report = ProbeReport(args.probe, transport, reason=reason)
+        else:
+            report = await probe_eligible_target(
+                config, timeout=args.timeout, project_root=project_root
+            )
+        print(json.dumps(asdict(report), indent=2))
+        return
+
     checks: list[tuple[str, str, str]] = []
 
     from pmcp.home_identity import optional_home_path
     from pmcp.identity import singleton_lock_held
 
     # The lock file persists between runs (Consiliency/pmcp#372 round 32): what
-    # matters is whether a gateway HOLDS it, not whether it exists.
-    lock_dir = optional_home_path(".pmcp")
-    state = (
-        singleton_lock_held(lock_dir, home_scoped=True)
-        if lock_dir is not None
-        else "absent"
-    )
+    # matters is whether a gateway HOLDS it, not whether it exists. The same
+    # directory `run_server` locks, so a custom one is not reported as free.
+    custom_lock_dir = _resolve_lock_dir(args)
+    if custom_lock_dir is not None:
+        lock_name = operator_safe(str(custom_lock_dir / "gateway.lock"))
+        state = singleton_lock_held(custom_lock_dir)
+    else:
+        lock_name = "~/.pmcp/gateway.lock"
+        lock_dir = optional_home_path(".pmcp")
+        state = (
+            singleton_lock_held(lock_dir, home_scoped=True)
+            if lock_dir is not None
+            else "absent"
+        )
     if state == "held":
         checks.append(
             (
                 "lock",
                 "warn",
-                "A gateway holds the singleton lock (~/.pmcp/gateway.lock): another "
+                f"A gateway holds the singleton lock ({lock_name}): another "
                 "local launch will not start. Use the running gateway, or stop it first.",
             )
         )
@@ -2219,9 +2647,9 @@ async def run_doctor(args: argparse.Namespace) -> None:
             (
                 "lock",
                 "warn",
-                "~/.pmcp/gateway.lock is not a plain regular file (a link, a fifo, a "
+                f"{lock_name} is not a plain regular file (a link, a fifo, a "
                 "directory or a file with other names); a gateway refuses it. Remove "
-                "it: rm ~/.pmcp/gateway.lock",
+                f"it: rm {lock_name}",
             )
         )
     elif state == "free":
@@ -2292,6 +2720,12 @@ async def run_doctor(args: argparse.Namespace) -> None:
             )
         )
 
+    checks.extend(
+        collect_project_consent_diagnostics(
+            args.project if hasattr(args, "project") else None
+        )
+    )
+
     remote_checks = collect_remote_header_diagnostics(
         config_data, args.project if hasattr(args, "project") else None
     )
@@ -2299,6 +2733,41 @@ async def run_doctor(args: argparse.Namespace) -> None:
         checks.extend(remote_checks)
     else:
         checks.append(("remote", "ok", "No remote downstream header issues detected."))
+
+    credential_checks = collect_credential_diagnostics(
+        args.project if hasattr(args, "project") else None
+    )
+    if credential_checks:
+        checks.extend(credential_checks)
+    else:
+        checks.append(
+            (
+                "credentials",
+                "ok",
+                "No credential-layer issues detected (user store, inherited "
+                "runtime variables, op:// values, duplicate keys).",
+            )
+        )
+
+    # The 1Password service-account token (Consiliency/pmcp#487 plan 3.1).
+    checks.extend(collect_token_diagnostics())
+
+    # What each server's credential is and where it comes from, what the
+    # serving gateway reports, and -- only when asked -- whether each
+    # reference resolves (plan 3.10). Without --resolve no `op` is started.
+    doctor_project = args.project if hasattr(args, "project") else None
+    checks.extend(collect_credential_sources(doctor_project))
+    checks.extend(
+        collect_gateway_secret_refs(
+            await fetch_gateway_health(args.timeout) if http_ok else None
+        )
+    )
+    if getattr(args, "resolve", False):
+        checks.extend(
+            await collect_resolution_diagnostics(
+                doctor_project, getattr(args, "config", None)
+            )
+        )
 
     drift = detect_install_drift()
     if drift.has_drift:
@@ -2416,6 +2885,33 @@ async def run_upgrade(args: argparse.Namespace) -> None:
         _restart_local_pmcp_service()
 
 
+def _resolve_lock_dir(args: argparse.Namespace) -> Path | None:
+    """The lock directory the operator chose: ``--lock-dir``, then
+    ``PMCP_LOCK_DIR``; ``None`` for the default, ``~/.pmcp``."""
+    lock_dir = getattr(args, "lock_dir", None)
+    if not lock_dir and os.environ.get("PMCP_LOCK_DIR"):
+        lock_dir = Path(os.environ["PMCP_LOCK_DIR"])
+    return lock_dir or None
+
+
+def _drop_ignored_trust_env_var(variable: str) -> None:
+    """Report that ``variable`` is ignored, then unset it.
+
+    An error, because the gateway then runs without the policy or config the
+    file asked for: ``--quiet`` and ``--log-level error`` must not hide that.
+
+    Unset, so it is ignored everywhere and told once: the config loader checks
+    ``PMCP_CONFIG`` again on every load, and would repeat the line. The value
+    came from a file, so the line is redacted before it is logged.
+    """
+    value = os.environ.pop(variable)
+    logging.getLogger(__name__).error(
+        sanitize_auth_diagnostic(
+            describe_ignored_trust_env_var(variable, value), max_length=None
+        )
+    )
+
+
 def resolve_env_config_and_policy(args: argparse.Namespace) -> None:
     """Adopt ``$PMCP_CONFIG`` / ``$PMCP_POLICY`` into ``args`` -- only if exported.
 
@@ -2429,48 +2925,102 @@ def resolve_env_config_and_policy(args: argparse.Namespace) -> None:
     ``--config``/``--policy`` on the command line already takes precedence here --
     and the refusal is logged operator-safe, naming the variable and path.
     """
-    logger = logging.getLogger(__name__)
     if not args.config and os.environ.get("PMCP_CONFIG"):
         if env_key_is_operator_supplied("PMCP_CONFIG"):
             args.config = Path(os.environ["PMCP_CONFIG"])
         else:
-            logger.warning(
-                describe_ignored_trust_env_var("PMCP_CONFIG", os.environ["PMCP_CONFIG"])
-            )
+            _drop_ignored_trust_env_var("PMCP_CONFIG")
     if not args.policy and os.environ.get("PMCP_POLICY"):
         if env_key_is_operator_supplied("PMCP_POLICY"):
             args.policy = Path(os.environ["PMCP_POLICY"])
         else:
-            logger.warning(
-                describe_ignored_trust_env_var("PMCP_POLICY", os.environ["PMCP_POLICY"])
-            )
+            _drop_ignored_trust_env_var("PMCP_POLICY")
 
 
 def _check_auth_args(args: argparse.Namespace) -> None:
     """Exit with the registry's message if the resolved auth arguments fail
     `check_auth_config` (Consiliency/pmcp#326)."""
     from pmcp.auth import check_auth_config
+    from pmcp.transport.principal import validate_principal_claim
 
-    # Only where the values are used: the HTTP transport in resource-server
-    # mode. A stray PMCP_REQUIRED_SCOPES under stdio, or a JWKS URL under auth
-    # mode `none`, is never read, and starts as it does on main (round 8).
-    if getattr(args, "transport", None) != "http" or (
-        getattr(args, "auth_mode", None) != "resource-server"
-    ):
+    from pmcp.auth import (
+        resolve_authorization_server_issuers,
+        resolve_protected_resource_metadata_url,
+    )
+
+    # Only where the values are used: the HTTP transport, and for most of them
+    # resource-server mode. A stray PMCP_REQUIRED_SCOPES under stdio, or a
+    # JWKS URL under auth mode `none`, is never read, and starts as it does on
+    # main (round 8).
+    if getattr(args, "transport", None) != "http":
         return
-    jwks_url = getattr(args, "oauth_jwks_url", None)
+    resource_server = getattr(args, "auth_mode", None) == "resource-server"
     try:
+        # Authorization discovery (v14 C4), the checks `create_http_app`
+        # repeats: an explicit metadata URL in any auth mode, an opaque
+        # audience without one, the advertised issuers.
+        audience = getattr(args, "oauth_audience", None)
+        metadata = resolve_protected_resource_metadata_url(
+            getattr(args, "protected_resource_metadata_url", None),
+            resource_server=resource_server and bool(audience),
+            audience=audience,
+        )
+        issuer = getattr(args, "oauth_issuer", None)
+        resolve_authorization_server_issuers(
+            getattr(args, "authorization_server_issuers", None),
+            resource_server=resource_server and bool(issuer),
+            validating_issuer=issuer,
+            metadata_published=metadata.url is not None,
+        )
+        if not resource_server:
+            return
+        jwks_url = getattr(args, "oauth_jwks_url", None)
         if jwks_url:
             check_auth_config(jwks_url=jwks_url)
         check_auth_config(required_scopes=getattr(args, "required_scopes", None))
+        validate_principal_claim(getattr(args, "principal_claim", "sub"))
     except ValueError as exc:
         print(f"error: {exception_text(exc)}", file=sys.stderr)
         sys.exit(1)
 
 
+def _authorization_server_issuers_from_env(raw: str) -> list[str]:
+    """`PMCP_AUTHORIZATION_SERVER_ISSUERS`: a JSON array of strings, kept
+    exactly. Anything else refuses to start with a fixed, value-free message."""
+    from pmcp.parsing import JSONParseError, load_json
+
+    try:
+        value = load_json(raw, source="PMCP_AUTHORIZATION_SERVER_ISSUERS")
+    except JSONParseError:
+        value = None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        print(
+            "error: PMCP_AUTHORIZATION_SERVER_ISSUERS must be a JSON array of "
+            "issuer URL strings.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return list(value)
+
+
 async def run_server(args: argparse.Namespace) -> None:
     """Run the MCP gateway server."""
     from pmcp.server import GatewayServer
+
+    # Logging first: everything below can warn, and a warning logged before it
+    # reaches stderr only, never gateway.log (Consiliency/pmcp#365).
+    if os.environ.get("PMCP_LOG_LEVEL"):
+        args.log_level = os.environ["PMCP_LOG_LEVEL"]
+    if args.debug:
+        log_level = "debug"
+    elif args.quiet:
+        log_level = "error"
+    else:
+        log_level = args.log_level
+
+    log_file = setup_logging(log_level, log_format=getattr(args, "log_format", "text"))
+    _log_startup_store_notices(log_file)
+    logger = logging.getLogger(__name__)
 
     # Check environment variables. PMCP_CONFIG/PMCP_POLICY are trust-bearing and
     # are honoured only when the operator exported them (S-11); see
@@ -2478,8 +3028,6 @@ async def run_server(args: argparse.Namespace) -> None:
     resolve_env_config_and_policy(args)
     if not getattr(args, "audit_jsonl", None) and os.environ.get("PMCP_AUDIT_JSONL"):
         args.audit_jsonl = Path(os.environ["PMCP_AUDIT_JSONL"])
-    if os.environ.get("PMCP_LOG_LEVEL"):
-        args.log_level = os.environ["PMCP_LOG_LEVEL"]
 
     # Transport environment overrides
     if os.environ.get("PMCP_TRANSPORT"):
@@ -2509,6 +3057,7 @@ async def run_server(args: argparse.Namespace) -> None:
     elif not args.auth_token and os.environ.get("PMCP_AUTH_TOKEN"):
         args.auth_token = os.environ["PMCP_AUTH_TOKEN"]
         auth_token_from_cli = False
+    _refuse_reference_auth_token(args)
 
     # Resolve tunables with a clear precedence: an explicitly-passed CLI flag
     # (default=None sentinel) wins, then the environment variable, then the
@@ -2546,6 +3095,29 @@ async def run_server(args: argparse.Namespace) -> None:
             for s in os.environ["PMCP_REQUIRED_SCOPES"].split(",")
             if s.strip()
         ]
+    # The principal claim (v14 C5): an explicit flag wins, then the operator's
+    # environment, then `sub`. A set-but-empty variable is a value, so it is
+    # refused at startup rather than silently replaced by the default.
+    if getattr(args, "principal_claim", None) is None:
+        env_claim = os.environ.get("PMCP_PRINCIPAL_CLAIM")
+        args.principal_claim = env_claim if env_claim is not None else "sub"
+    # Authorization discovery (v14 C4): a flag wins, then the operator's
+    # environment; unset means derived/defaulted by `create_http_app`. A
+    # set-but-empty value is a value, refused at startup (v14 C4 r1). Read
+    # only for the HTTP transport, the one that uses them (v14 C4 r1): a stray
+    # malformed issuer list does not stop a stdio gateway.
+    if getattr(args, "protected_resource_metadata_url", None) is None:
+        args.protected_resource_metadata_url = os.environ.get(
+            "PMCP_PROTECTED_RESOURCE_METADATA_URL"
+        )
+    if (
+        getattr(args, "transport", None) == "http"
+        and getattr(args, "authorization_server_issuers", None) is None
+    ):
+        env_issuers = os.environ.get("PMCP_AUTHORIZATION_SERVER_ISSUERS")
+        args.authorization_server_issuers = (
+            _authorization_server_issuers_from_env(env_issuers) if env_issuers else None
+        )
     # Refuse, before anything starts, a JWKS URL or required scope a
     # rejection could not carry (Consiliency/pmcp#326): the same validators
     # `create_http_app` and the renderer use, for the CLI and env paths alike.
@@ -2559,21 +3131,8 @@ async def run_server(args: argparse.Namespace) -> None:
             if o.strip()
         ]
 
-    # Lock directory - CLI flag takes precedence over env var
-    lock_dir = getattr(args, "lock_dir", None)
-    if not lock_dir and os.environ.get("PMCP_LOCK_DIR"):
-        lock_dir = Path(os.environ["PMCP_LOCK_DIR"])
-
-    # Determine log level
-    if args.debug:
-        log_level = "debug"
-    elif args.quiet:
-        log_level = "error"
-    else:
-        log_level = args.log_level
-
-    setup_logging(log_level, log_format=getattr(args, "log_format", "text"))
-    logger = logging.getLogger(__name__)
+    # Lock directory: --lock-dir, then PMCP_LOCK_DIR
+    lock_dir = _resolve_lock_dir(args)
 
     if auth_token_from_cli:
         logger.warning(
@@ -2585,10 +3144,10 @@ async def run_server(args: argparse.Namespace) -> None:
 
     # Bind the trust store's checkout-residency guard to the project we are
     # about to SERVE, before any config is loaded. Without this the guard keys
-    # on the launch directory's checkout, so `pmcp serve --project <checkout>`
+    # on the launch directory's checkout, so `pmcp --project <checkout>`
     # run from elsewhere fails to refuse a store planted inside that checkout
     # and loads its self-approved `.mcp.json` (EC-TRUST-5, see
-    # Consiliency/pmcp#251, #230). `None` (bare `pmcp serve`) restores the
+    # Consiliency/pmcp#251, #230). `None` (bare `pmcp`) restores the
     # cwd-derived behaviour.
     trust_store.set_active_project_root(args.project)
 
@@ -2610,6 +3169,13 @@ async def run_server(args: argparse.Namespace) -> None:
         resource_server_audience=getattr(args, "oauth_audience", None),
         required_scopes=getattr(args, "required_scopes", None),
         allowed_origins=getattr(args, "allowed_origins", None),
+        principal_claim=getattr(args, "principal_claim", "sub"),
+        protected_resource_metadata_url=getattr(
+            args, "protected_resource_metadata_url", None
+        ),
+        authorization_server_issuers=getattr(
+            args, "authorization_server_issuers", None
+        ),
     )
 
     # Handle graceful shutdown
@@ -3180,6 +3746,8 @@ async def _dispatch(args: argparse.Namespace) -> None:
             output = await run_secrets_sync(args)
         elif args.secrets_command == "check":
             output = await run_secrets_check(args)
+        elif args.secrets_command == "migrate-op":
+            output = await run_secrets_migrate_op(args)
         else:
             output = {
                 "ok": False,
@@ -3187,6 +3755,8 @@ async def _dispatch(args: argparse.Namespace) -> None:
                 "error": f"Unknown secrets subcommand: {args.secrets_command}",
             }
         print(json.dumps(output, indent=2))
+        if args.secrets_command == "migrate-op" and not output["ok"]:
+            sys.exit(1)
     elif args.command == "auth":
         if args.auth_command == "connect":
             await run_auth_connect(args)
@@ -3263,7 +3833,7 @@ def load_startup_env(
     that ``uv run``, ``pip install -e`` or ``pip install -r`` created there -- so
     the ``.env`` it reaches can be the repository's. Only a file in the home
     directory or an ancestor of it is the operator's (``~/.env`` for a ``uv
-    tool`` or ``pip --user`` install, which MIGRATING.md documents as loaded) and
+    tool`` or ``pip --user`` install, which docs/migrating-2.x-to-3.0.md documents as loaded) and
     loads as before; any other is read confined, and its values go to the
     credential map, never into the process environment.
 
@@ -3273,8 +3843,20 @@ def load_startup_env(
     so none can set ``HOME``, a proxy, ``LD_PRELOAD`` or any other variable pmcp,
     its libraries or its children read (Consiliency/pmcp#372 rounds 1-3).
     """
+    # Before ANY file is read (Consiliency/pmcp#487 plan 3.1): capture
+    # CREDENTIALS_DIRECTORY (systemd's credential copy) once, then drop it and
+    # the other 1Password control names from this process's environment, so
+    # no child inherits them and no file can set them afterwards.
+    from pmcp.secret_refs import capture_startup_environment
+
+    capture_startup_environment()
     pin_user_store_path()
     mark_startup_loaded()
+    # Before any file is read: every name already here is the operator's
+    # environment (``external``), which outranks both stores until the next
+    # start; what the loads below insert is recorded with its own class
+    # (``home_dotenv``, ``user_store``; Consiliency/pmcp#487).
+    record_external_environment()
     # An unqualified credential lookup answers for the project this process
     # serves. Loading the environment never CHOOSES it: a root already served
     # (`serve_project_root(B)` in library use, before a lazy load) is kept;
@@ -3300,6 +3882,79 @@ def load_startup_env(
     load_store("user")
     _load_project_store_at_startup(served / ".env.pmcp")
     record_pmcp_introduced_keys(set(os.environ) - before)
+    _refuse_reference_shaped_pmcp_variables()
+
+
+#: Set by the startup load when ``PMCP_AUTH_TOKEN`` was a reference (it is
+#: then removed from the environment): the HTTP gateway refuses to start.
+_AUTH_TOKEN_WAS_REFERENCE = False
+
+
+def _refuse_reference_shaped_pmcp_variables() -> None:
+    """pmcp's own variables are never secret references (plan 3.2.5).
+
+    A reference-shaped value of a variable pmcp reads itself
+    (``is_pmcp_environment_name``) -- exported, or one a file would have set
+    -- is removed from this process's environment with a value-free line on
+    stderr. ``PMCP_AUTH_TOKEN`` is checked again when the HTTP gateway
+    starts, which then refuses to start (:func:`_refuse_reference_auth_token`).
+    """
+    from pmcp.env_store import is_pmcp_environment_name, skipped_references
+    from pmcp.secret_refs import is_reference_shaped
+
+    global _AUTH_TOKEN_WAS_REFERENCE
+    for name in sorted(os.environ):
+        if is_pmcp_environment_name(name) and is_reference_shaped(os.environ[name]):
+            if name.upper() == "PMCP_AUTH_TOKEN":
+                # Remembered for the HTTP gateway's refusal to start, and
+                # removed for every transport: no child inherits the
+                # reference string (#499 r1 G2).
+                _AUTH_TOKEN_WAS_REFERENCE = True
+            os.environ.pop(name, None)
+            print(
+                f"pmcp: refusing {operator_safe(name)}: pmcp's own variables are "
+                "never secret references (op://...)",
+                file=sys.stderr,
+            )
+    for name in sorted(skipped_references()):
+        if is_pmcp_environment_name(name):
+            print(
+                f"pmcp: refusing {operator_safe(name)} from a file: pmcp's own "
+                "variables are never secret references (op://...)",
+                file=sys.stderr,
+            )
+
+
+def _refuse_reference_auth_token(args: argparse.Namespace) -> None:
+    """Exit non-zero, before binding, when the HTTP gateway's token is a reference.
+
+    The token may come from ``--auth-token``, ``--auth-token-file`` or
+    ``PMCP_AUTH_TOKEN``; a store or ``~/.env`` entry that held a reference was
+    skipped at load, which would otherwise start the gateway WITHOUT the token
+    the operator meant to set (Consiliency/pmcp#487 plan 3.2.5).
+    """
+    from pmcp.env_store import skipped_references
+    from pmcp.secret_refs import is_reference_shaped
+
+    if getattr(args, "transport", None) != "http":
+        return
+    token = getattr(args, "auth_token", None)
+    if (
+        (token and is_reference_shaped(token))
+        or (_AUTH_TOKEN_WAS_REFERENCE and not token)
+        or (
+            "PMCP_AUTH_TOKEN" in skipped_references()
+            and "PMCP_AUTH_TOKEN" not in os.environ
+            and not token
+        )
+    ):
+        print(
+            "error: PMCP_AUTH_TOKEN (or --auth-token/--auth-token-file) is a "
+            "secret reference (op://...); pmcp's own token is never resolved. "
+            "Refusing to start.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def _load_project_store_at_startup(path: Path) -> None:
@@ -3348,6 +4003,8 @@ def human_output(args: argparse.Namespace) -> bool:
     command = getattr(args, "command", None)
     if command is None or command in _JSON_ONLY_COMMANDS:
         return False
+    if command == "doctor" and getattr(args, "probe", None) is not None:
+        return False
     return not getattr(args, "json", False)
 
 
@@ -3379,6 +4036,12 @@ def main() -> None:
     # Every line pmcp writes to stderr is for a person or a log file, never
     # a protocol: escaped from the first line on (Consiliency/pmcp#388 round 3).
     restore = _install_display_streams(stdout=False)
+    # Exact-value redaction of resolved secrets on every log record
+    # (Consiliency/pmcp#487 plan 3.7), before anything is logged.
+    from pmcp.secret_registry import install_log_redaction
+
+    install_log_redaction()
+    args: argparse.Namespace | None = None
     try:
         # Load .env from the current directory or project root, plus the PMCP
         # credential stores -- recording which keys the plain .env introduced
@@ -3402,7 +4065,11 @@ def main() -> None:
 
         asyncio.run(async_main(args))
     except KeyboardInterrupt:
-        pass
+        if args is not None and (
+            (args.command == "doctor" and getattr(args, "probe", None) is not None)
+            or (args.command == "status" and getattr(args, "probe", False))
+        ):
+            raise SystemExit(130) from None
     except Exception as e:
         # Anything that escapes -- startup loading, argument handling, the
         # project choice, `secrets set`'s value, the command itself -- is

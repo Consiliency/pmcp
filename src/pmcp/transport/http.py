@@ -22,10 +22,11 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
@@ -40,14 +41,31 @@ from pmcp.auth import (
     AuthText,
     ResourceServerAuthError,
     ResourceServerJWKSUnavailable,
+    advertised_scopes,
     check_auth_config,
     normalize_auth_metadata,
     render_auth_message,
+    resolve_authorization_server_issuers,
+    resolve_protected_resource_metadata_url,
     sanitize_public_auth_url,
     validate_resource_server_token,
 )
 from pmcp.argument_errors import exception_text
 from pmcp.parsing import load_json
+from pmcp.secret_refs import apply_health_capability
+from pmcp.transport.lifetimes import (
+    RequestLifetime,
+    RequestNeverStarted,
+    http_request_cap_s,
+    serve_within_lifetime,
+)
+from pmcp.transport.principal import (
+    AUTH_MODE_SCOPE_KEY,
+    DEFAULT_PRINCIPAL_CLAIM,
+    attach_principal,
+    principal_from_claims,
+    validate_principal_claim,
+)
 from pmcp.types import GatewayDiagnosticsInfo
 from pmcp.waits import bounded_wait
 
@@ -330,6 +348,17 @@ def _envelope_problem(request_body: bytes) -> str:
     return "the request is not a JSON-RPC message"
 
 
+def _request_body_method(body: Any) -> str | None:
+    method = body.get("method") if isinstance(body, dict) else None
+    return method if isinstance(method, str) else None
+
+
+def _validated_jsonrpc_id(body: Any) -> int | str | None:
+    """Only a parsed JSON-RPC body's scalar id can be echoed."""
+    value = body.get("id") if isinstance(body, dict) else None
+    return value if type(value) in (int, str) else None
+
+
 def value_free_rejection(body: bytes, request_body: bytes | None) -> bytes:
     """`body`, when it is a JSON-RPC error with `id: null` (one the SDK wrote
     outside any exchange), rebuilt value-free: a parse or envelope rejection
@@ -437,6 +466,61 @@ def _header_names(request: Any) -> set[str]:
     }
 
 
+#: `_literal_route` builds its route on this constant, never on the operator's
+#: path: `Route` would compile ``{...}`` in it as a path parameter (and crash
+#: on ``{a:b}`` or ``{x}/{x}``).
+_LITERAL_ROUTE_PLACEHOLDER = "/"
+
+
+def _literal_route(path: str, *, endpoint: Any, name: str) -> Route:
+    """A GET route for exactly ``path`` (v14 C4): the configured URL's path,
+    literally. The operator's path never reaches Starlette's `compile_path`
+    -- ``{...}`` is not a parameter, ``{a:b}`` is not a convertor -- and is
+    never decoded: the whole decoded request path must equal it
+    (`metadata_url_servable` refuses a ``%`` in it, so the two agree)."""
+    route = Route(
+        _LITERAL_ROUTE_PLACEHOLDER, endpoint=endpoint, methods=["GET"], name=name
+    )
+    route.path = path
+    route.path_format = path
+    route.path_regex = re.compile(re.escape(path) + r"\Z")
+    route.param_convertors = {}
+    return route
+
+
+#: The one raw ``MCP-Protocol-Version`` value that selects the modern
+#: pre-authentication size refusal (compared byte for byte).
+_MODERN_MARKER = b"2026-07-28"
+
+
+def _modern_marker(raw_headers: Any) -> bool:
+    """Exactly one ``MCP-Protocol-Version`` field (name compared as ASCII,
+    case-insensitively) whose raw value is the modern revision's bytes."""
+    values = [
+        value
+        for name, value in raw_headers
+        if isinstance(name, bytes) and name.lower() == b"mcp-protocol-version"
+    ]
+    return len(values) == 1 and values[0] == _MODERN_MARKER
+
+
+def _declared_over_cap(content_length: str | None, chunked: bool) -> bool:
+    """A declared ``Content-Length`` over the body cap. Only plain decimal
+    digits count, leading zeros stripped before a bounded comparison (no
+    big-number parse), and only when no ``Transfer-Encoding`` is present:
+    then the length is not the framing, so authentication comes first. An
+    unparseable value leaves the ordinary order too."""
+    if chunked or not content_length:
+        return False
+    if not content_length.isascii() or not content_length.isdigit():
+        return False
+    digits = content_length.lstrip("0") or "0"
+    cap = str(_MAX_BODY_BYTES)
+    if len(digits) != len(cap):
+        return len(digits) > len(cap)
+    return digits > cap
+
+
 def create_http_app(
     mcp_server: Server,
     auth_token: str | None = None,
@@ -455,6 +539,9 @@ def create_http_app(
     resource_server_allowed_algorithms: tuple[str, ...] = ("RS256", "ES256"),
     required_scopes: list[str] | None = None,
     allowed_origins: list[str] | None = None,
+    remote_header_names: Callable[[], list[str] | None] | None = None,
+    principal_claim: str = DEFAULT_PRINCIPAL_CLAIM,
+    authorization_server_issuers: list[str] | None = None,
 ) -> Starlette:
     """Create Starlette ASGI app with streamable-HTTP transport for MCP server.
 
@@ -462,6 +549,23 @@ def create_http_app(
         mcp_server: The MCP Server instance to run.
         auth_token: If set, require ``Authorization: Bearer <token>`` on every /mcp request.
         rate_limit_rpm: If > 0, limit each client IP to this many requests per minute on /mcp.
+        remote_header_names: The variables (names only) the gateway's remote
+            servers use in headers now, for the ``secret_refs`` report;
+            ``None`` when it cannot say.
+        principal_claim: Resource-server mode only: the one token claim that
+            names the principal each session is bound to (default ``sub``),
+            validated here at startup (``pmcp.transport.principal``).
+        protected_resource_metadata_url: The protected-resource metadata URL
+            to advertise and serve. Unset in resource-server mode, it is
+            derived from ``resource_server_audience`` (RFC 9728 section 3.1)
+            when the public-URL rule accepts the result; an opaque audience
+            requires it. An explicit invalid URL refuses to start.
+        authorization_server_metadata_url: Deprecated metadata-document hint;
+            it no longer populates ``authorization_servers``.
+        authorization_server_issuers: Issuer identities for
+            ``authorization_servers``. Default: the validating issuer in
+            resource-server mode, nothing otherwise. In resource-server mode
+            the set must equal the validating issuer exactly.
 
     Returns:
         Starlette application with /mcp, /health, and /metrics endpoints.
@@ -470,14 +574,6 @@ def create_http_app(
         app=mcp_server,
         json_response=False,  # Use SSE stream for responses (standard)
         stateless=False,  # Maintain session state across requests
-    )
-    auth_metadata = normalize_auth_metadata(
-        protected_resource_metadata_url=protected_resource_metadata_url,
-        authorization_server_metadata_url=authorization_server_metadata_url,
-        oidc_issuer_url=oidc_issuer_url,
-        oidc_discovery_url=oidc_discovery_url,
-        client_id_metadata_document_url=client_id_metadata_document_url,
-        declared_scopes=declared_scopes,
     )
     effective_auth_mode = auth_mode
     if effective_auth_mode is None:
@@ -496,8 +592,18 @@ def create_http_app(
             raise ValueError(
                 render_auth_message(AuthMessage.RESOURCE_SERVER_NEEDS_CONFIG)
             )
+        # One exact string (v14 C5): pyjwt accepts any member of a list or
+        # other sequence as the issuer, and the verified issuer is half of a
+        # session owner, so anything else refuses to start.
+        if not isinstance(resource_server_issuer, str):
+            raise ValueError(
+                render_auth_message(AuthMessage.RESOURCE_SERVER_ISSUER_NOT_STRING)
+            )
         sanitize_public_auth_url(resource_server_jwks_url)
         resource_jwks = AsyncJWKS(resource_server_jwks_url)
+        # Once, at startup (v14 C5): a reserved or unusable claim name refuses
+        # to start rather than binding every session to a shared value.
+        validate_principal_claim(principal_claim)
     # Every value a rejection may carry in a registry field must have that
     # field's shape, checked here at startup by the renderer's own validators
     # (Consiliency/pmcp#326): a request can then never fail to build its
@@ -505,11 +611,53 @@ def create_http_app(
     # normalised: normalisation turns a relative or non-http(s) URL into None
     # and the route would be silently omitted (codex round 7).
     check_auth_config(
-        metadata_url=protected_resource_metadata_url or None,
+        metadata_url=protected_resource_metadata_url,
         # read only in resource-server mode, so checked only there (round 8)
         required_scopes=(
             required_scopes if effective_auth_mode == "resource-server" else None
         ),
+    )
+    resource_server = effective_auth_mode == "resource-server"
+    # Authorization discovery (v14 C4), from operator configuration only --
+    # never Host, Forwarded or anything else of a request.
+    metadata_choice = resolve_protected_resource_metadata_url(
+        protected_resource_metadata_url,
+        resource_server=resource_server,
+        audience=resource_server_audience,
+    )
+    if metadata_choice.derived_rejected:
+        logger.warning(
+            "Protected-resource metadata is not advertised: the URL derived from "
+            "the resource-server audience is not accepted by the public auth URL "
+            "rule. Set --protected-resource-metadata-url to publish metadata."
+        )
+    advertised_issuers = resolve_authorization_server_issuers(
+        authorization_server_issuers,
+        resource_server=resource_server,
+        validating_issuer=resource_server_issuer,
+        metadata_published=metadata_choice.url is not None,
+    )
+    if authorization_server_metadata_url:
+        logger.warning(
+            "authorization_server_metadata_url is deprecated: it no longer "
+            "populates authorization_servers, which now lists issuer identities "
+            "(authorization_server_issuers, or the validating issuer in "
+            "resource-server mode)."
+        )
+    # The scopes a client is told to request: in a 401/403 challenge and in
+    # `scopes_supported`, never `offline_access` (still enforced if required).
+    challenge_scope = (
+        " ".join(advertised_scopes(required_scopes)) if resource_server else ""
+    )
+    if declared_scopes is None and resource_server:
+        declared_scopes = required_scopes
+    auth_metadata = normalize_auth_metadata(
+        protected_resource_metadata_url=metadata_choice.url,
+        authorization_server_metadata_url=authorization_server_metadata_url,
+        oidc_issuer_url=oidc_issuer_url,
+        oidc_discovery_url=oidc_discovery_url,
+        client_id_metadata_document_url=client_id_metadata_document_url,
+        declared_scopes=advertised_scopes(declared_scopes),
     )
     diagnostics = GatewayDiagnosticsInfo(
         transport="http",
@@ -537,7 +685,7 @@ def create_http_app(
             parsed = _origin_host_port(_origin)
             if parsed is not None:
                 _allowed_host_names.add(parsed[0])
-        for _url in (resource_server_audience, protected_resource_metadata_url):
+        for _url in (resource_server_audience, metadata_choice.url):
             if _url:
                 parsed_url = urlparse(_url)
                 if parsed_url.hostname:
@@ -655,12 +803,20 @@ def create_http_app(
 
     async def handle_health(request: Request) -> Response:
         """Unauthenticated health check — safe for load-balancers and container probes."""
+        # The secret_refs capability is evaluated per request
+        # (Consiliency/pmcp#487 plan 3.10); names are listed only while HTTP
+        # auth is off -- this endpoint is unauthenticated.
+        current = apply_health_capability(
+            diagnostics,
+            include_names=effective_auth_mode == "none",
+            remote_header_names=remote_header_names,
+        )
         return JSONResponse(
             {
                 "ok": True,
                 "version": __version__,
                 "transport": "http",
-                "gateway_diagnostics": diagnostics.model_dump(exclude_none=True),
+                "gateway_diagnostics": current.model_dump(exclude_none=True),
             }
         )
 
@@ -687,10 +843,9 @@ def create_http_app(
         payload: dict[str, object] = {
             "resource": _canonical_resource(),
         }
-        if auth_metadata.authorization_server_metadata_url:
-            payload["authorization_servers"] = [
-                auth_metadata.authorization_server_metadata_url
-            ]
+        # Issuer identities (v14 C4), never a metadata-document URL.
+        if advertised_issuers:
+            payload["authorization_servers"] = list(advertised_issuers)
         if auth_metadata.oidc_issuer_url:
             payload["issuer"] = auth_metadata.oidc_issuer_url
         if auth_metadata.client_id_metadata_document_url:
@@ -737,6 +892,30 @@ def create_http_app(
             logger.debug("handle_mcp [%s]: 403 invalid host", request_id)
             return _reject(403, AuthMessage.FORBIDDEN)
 
+        # The modern raw-ingress cap (v14 MODERN M1b): a POST that carries
+        # exactly one MCP-Protocol-Version field whose bytes are the modern
+        # revision, and declares a body over the cap, gets the value-free 413
+        # before authentication. The marker selects only this early size
+        # refusal and grants nothing; no body byte is read to select it.
+        # Anything else -- no marker, a duplicate, another value -- keeps the
+        # ordinary order (authentication first).
+        if (
+            request.method == "POST"
+            and _modern_marker(request.scope.get("headers", ()))
+            and _declared_over_cap(
+                request.headers.get("content-length"),
+                "transfer-encoding" in request.headers,
+            )
+        ):
+            # Not one body byte is read, and the connection is closed: the
+            # declared body is never drained into the server.
+            logger.debug("handle_mcp [%s]: 413 modern raw ingress", request_id)
+            return Response(
+                "Payload Too Large",
+                status_code=413,
+                headers={"Connection": "close"},
+            )
+
         if effective_auth_mode == "shared-secret":
             incoming = request.headers.get("authorization", "")
             # Compare BYTES: `hmac.compare_digest` raises TypeError on `str`
@@ -761,7 +940,7 @@ def create_http_app(
                 return _reject(
                     401,
                     AuthMessage.UNAUTHORIZED,
-                    headers=_auth_headers(for_request=True),
+                    headers=_auth_headers(for_request=True, scope=challenge_scope),
                 )
             try:
                 if resource_jwks is None:
@@ -777,10 +956,20 @@ def create_http_app(
                     required_scopes=required_scopes,
                     allowed_algorithms=resource_server_allowed_algorithms,
                 )
+                # Every request, a session's included: the token and its
+                # scopes were validated just above, and the principal it
+                # names is what the SDK compares with the session's owner. A
+                # session id never authorizes by itself (v14 C5).
+                attach_principal(
+                    request.scope,
+                    principal_from_claims(claims, claim_name=principal_claim),
+                )
+                # Value-safe diagnostics: configuration and the validated
+                # scopes, never the principal's value or the bearer.
                 request.scope["pmcp.auth"] = {
                     "issuer": claims.issuer,
-                    "subject": claims.subject,
-                    "audience": claims.audience,
+                    "principal_claim": principal_claim,
+                    "audience": _resource_audience(),
                     "scopes": claims.scopes,
                 }
             except ResourceServerJWKSUnavailable as exc:
@@ -792,13 +981,12 @@ def create_http_app(
                 )
             except ResourceServerAuthError as exc:
                 if exc.error == "insufficient_scope":
-                    scope = " ".join(required_scopes or [])
                     logger.debug("handle_mcp [%s]: 403 insufficient scope", request_id)
                     return _reject(
                         403,
                         AuthMessage.FORBIDDEN,
                         headers=_auth_headers(
-                            for_request=True, error=exc.error, scope=scope
+                            for_request=True, error=exc.error, scope=challenge_scope
                         ),
                     )
                 logger.debug("handle_mcp [%s]: 401 invalid token", request_id)
@@ -817,6 +1005,10 @@ def create_http_app(
                 # `X-Forwarded-For` (rev 29).
                 logger.debug("handle_mcp [%s]: 429 rate limited", request_id)
                 return Response("Too Many Requests", status_code=429)
+
+        # Admitted: the gateway's own per-caller modern partitions read which
+        # authentication this request passed (a fixed word, no credential).
+        request.scope[AUTH_MODE_SCOPE_KEY] = effective_auth_mode
 
         # Input size guard — fast-path reject when the advertised Content-Length
         # already exceeds the cap. This is only a hint: a chunked or mislabeled
@@ -839,9 +1031,10 @@ def create_http_app(
         # for two independent purposes: the rmcp-compat notifications/initialized
         # workaround (session-less only), and — the reason it lives at this
         # scope rather than nested inside that check — deciding whether this
-        # request is exempt from the request_timeout wrap further down.
+        # request is exempt from the request lifetime further down.
         # Stays None for DELETE and for any POST whose body doesn't parse.
         body_method: str | None = None
+        body_payload: Any = None
 
         # Read the POST body up front, counting bytes against _MAX_BODY_BYTES so
         # a chunked / mislabeled request cannot bypass the header-only cap above.
@@ -870,7 +1063,8 @@ def create_http_app(
                 return Response("Payload Too Large", status_code=413)
 
             try:
-                body_method = load_json(body_bytes, source="request body").get("method")
+                body_payload = load_json(body_bytes, source="request body")
+                body_method = _request_body_method(body_payload)
             except Exception:
                 pass
 
@@ -915,11 +1109,32 @@ def create_http_app(
         request_body = body_bytes if request.method == "POST" else None
         held_start: MutableMapping[str, Any] | None = None
         held_body: list[bytes] = []
+        # This request's lifetime, timed from here: the body is in (its read
+        # was bounded above) and the SDK takes over. `subscriptions/listen`
+        # has none: it is exempt from every timer below.
+        lifetime: RequestLifetime | None = None
+        if body_method != "subscriptions/listen":
+            lifetime = RequestLifetime(
+                http_request_cap_s(request_timeout),
+                request_id,
+                # Without a session id the SDK may start a session's server
+                # task inside this request (see `RequestLifetime`). An empty
+                # header counts as none, as it always has. Written as a
+                # comparison: only the decision leaves the request, never
+                # the header's value.
+                may_open_session=request.headers.get("mcp-session-id", "") == "",
+            )
 
         async def tracking_send(message: MutableMapping[str, Any]) -> None:
             # A JSON response the SDK sends with an error status is held until
             # complete and passed through `value_free_rejection` (rev 19).
             nonlocal response_started, held_start
+            if lifetime is not None and lifetime.closed:
+                # The request is over: it was answered, cut, or abandoned by
+                # its caller, and whatever is still running for it was left
+                # behind. Nothing it sends now may reach the connection -- no
+                # second response, no bytes after a cut.
+                return
             kind = message.get("type")
             if kind == "http.response.start":
                 headers = dict(message.get("headers") or [])
@@ -929,6 +1144,8 @@ def create_http_app(
                     held_start = message
                     return
                 response_started = True
+                if lifetime is not None:
+                    lifetime.mark_started()
             elif kind == "http.response.body" and held_start is not None:
                 held_body.append(message.get("body", b""))
                 if message.get("more_body", False):
@@ -942,6 +1159,8 @@ def create_http_app(
                 ] + [(b"content-length", str(len(body)).encode())]
                 held_start = None
                 response_started = True
+                if lifetime is not None:
+                    lifetime.mark_started()
                 await original_send(start)
                 await original_send(
                     {"type": "http.response.body", "body": body, "more_body": False}
@@ -960,27 +1179,94 @@ def create_http_app(
         # IF-0-P3B-3). ListenHandler's own concurrency and per-stream backlog
         # caps bound the exposure instead; the absolute-lifetime cap this
         # exemption removes is deliberately not replaced (CHANGELOG.md).
-        if body_method == "subscriptions/listen":
+        if lifetime is None:
             await session_manager.handle_request(
                 request.scope, request.receive, tracking_send
             )
         else:
-            try:
-                # A cancelled request (in practice, server shutdown) does not
-                # wait for `handle_request` to unwind -- `wait_for` did; a
-                # cancelled caller waits on nothing (Consiliency/pmcp#324).
-                await bounded_wait(
-                    session_manager.handle_request(
-                        request.scope, request.receive, tracking_send
+
+            async def serve() -> None:
+                modern_http_preflight = getattr(
+                    mcp_server, "_pmcp_modern_http_scope", None
+                )
+                # Match the SDK manager's header-only era selector exactly.
+                # A body claiming modern metadata cannot hijack a legacy
+                # session or turn a missing-version session error into a fetch.
+                from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+                from mcp.server.streamable_http import check_accept_headers
+                from mcp.server.transport_security import TransportSecurityMiddleware
+
+                version = next(
+                    (
+                        value.decode("latin-1")
+                        for key, value in request.scope.get("headers", [])
+                        if key == b"mcp-protocol-version"
                     ),
-                    timeout=request_timeout,
+                    None,
                 )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "handle_mcp [%s]: request timed out after %ss",
-                    request_id,
-                    request_timeout,
+                has_json, has_sse = check_accept_headers(request)
+                eligible = (
+                    callable(modern_http_preflight)
+                    and request.method == "POST"
+                    and version is not None
+                    and version not in HANDSHAKE_PROTOCOL_VERSIONS
+                    and has_json
+                    and (session_manager.json_response or has_sse)
                 )
+                if eligible:
+                    security = TransportSecurityMiddleware(
+                        session_manager.security_settings
+                    )
+                    eligible = (
+                        await security.validate_request(request, is_post=True) is None
+                    )
+                scope = (
+                    modern_http_preflight(request, body_payload)
+                    if eligible and callable(modern_http_preflight)
+                    else contextlib.nullcontext(None)
+                )
+                async with scope as error:
+                    if error is not None:
+                        modern_refusal_response = JSONResponse(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": _validated_jsonrpc_id(body_payload),
+                                "error": error,
+                            },
+                            status_code=400 if error["code"] == -32020 else 200,
+                        )
+                        await modern_refusal_response(
+                            request.scope, request.receive, tracking_send
+                        )
+                    else:
+                        await session_manager.handle_request(
+                            request.scope, request.receive, tracking_send
+                        )
+
+            try:
+                # Every other request (Consiliency/pmcp#491): request_timeout
+                # bounds only the wait for it to start; once started it runs
+                # to its lifetime's deadline, where its handler is cancelled
+                # and answers with a JSON-RPC error on the open stream (see
+                # `pmcp.transport.lifetimes`). A cancelled request (in
+                # practice, server shutdown) does not wait for
+                # `handle_request` to unwind (Consiliency/pmcp#324).
+                await serve_within_lifetime(serve, lifetime, request_timeout)
+            except asyncio.TimeoutError as expired:
+                # The transport ended the request at one of its two waits;
+                # which one was decided once, in `serve_within_lifetime`. It
+                # logged a started request it cut at its ceiling; a request
+                # that never started is logged here.
+                if isinstance(expired, RequestNeverStarted):
+                    logger.warning(
+                        "handle_mcp [%s]: request timed out after %ss",
+                        request_id,
+                        request_timeout,
+                    )
+                # From here `tracking_send` drops whatever the request's work
+                # still sends, so this is the only answer: nothing more once
+                # a response has started (the connection closes on a short
+                # body), otherwise one 504.
                 if response_started:
                     return _NullResponse()
                 return Response("Gateway Timeout", status_code=504)
@@ -994,13 +1280,18 @@ def create_http_app(
             yield
         logger.info("Streamable-HTTP session manager stopped")
 
+    # The fixed routes come first: Starlette serves the first match, so even a
+    # metadata path that slipped past `metadata_url_servable` could never
+    # shadow one (v14 C4 r1). Their paths are `GATEWAY_ROUTE_PATHS`.
     routes = [
         Route("/mcp", endpoint=handle_mcp, methods=["POST", "DELETE"], name="mcp"),
         Route("/health", endpoint=handle_health, methods=["GET"]),
         Route("/metrics", endpoint=handle_metrics, methods=["GET"]),
     ]
     if auth_metadata.protected_resource_metadata_url:
-        metadata_path = urlparse(auth_metadata.protected_resource_metadata_url).path
+        # `urlsplit`: a `;params` suffix is part of the path, so the route is
+        # exactly the advertised URL's path (v14 C4 r1).
+        metadata_path = urlsplit(auth_metadata.protected_resource_metadata_url).path
         if metadata_path:
             # RFC 9728 makes `resource` REQUIRED, so never serve the route with
             # an empty one. Unreachable today -- a normalized metadata URL is
@@ -1011,10 +1302,9 @@ def create_http_app(
                     render_auth_message(AuthMessage.METADATA_NEEDS_RESOURCE)
                 )
             routes.append(
-                Route(
+                _literal_route(
                     metadata_path,
                     endpoint=handle_protected_resource_metadata,
-                    methods=["GET"],
                     name="protected-resource-metadata",
                 )
             )

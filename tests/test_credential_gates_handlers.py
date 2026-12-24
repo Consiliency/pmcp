@@ -51,10 +51,15 @@ class MockClientManager:
         self.connected_configs.append(config)
         return []
 
+    async def disconnect_server(
+        self, name: str, force: bool = False, *, task_counts: Any = None
+    ) -> tuple[bool, int, str | None]:
+        return (True, 0, None)
+
     def get_all_tools(self) -> list[Any]:
         return []
 
-    async def ensure_connected(self, name: str) -> bool:
+    async def ensure_connected(self, name: str, *, check: Any = None) -> bool:
         self._online.add(name)
         return True
 
@@ -110,7 +115,7 @@ def _gateway_tools_with_configured(
     monkeypatch.setattr(
         "pmcp.tools.handlers.load_configs", lambda **_: configured_configs
     )
-    monkeypatch.setattr("pmcp.tools.handlers.load_store", lambda *a, **kw: None)
+    monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
     return tools
 
 

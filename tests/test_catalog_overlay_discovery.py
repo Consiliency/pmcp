@@ -34,6 +34,7 @@ import contextlib
 import functools
 import dataclasses
 import re
+import shutil
 import sys
 import itertools
 import json
@@ -98,11 +99,22 @@ def _no_env_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # Each fresh GatewayTools probes every shipped CLI once (`gcloud --version`,
 # `az --version`, ... take up to a second each), and these tests build many.
-# A CLI's probe result depends only on its name, its exact check_command and
-# PATH, so the real `check_cli` runs once per distinct (name, command, PATH)
-# for the module, and the result is reused. `probe_clis` itself, its guard and
-# its log lines run for real every time; an exception is never cached.
+# A CLI's probe result depends on its name, its exact check_command and the
+# binary PATH resolves it to, so the real `check_cli` runs once per distinct
+# (name, command, binary) for the module, and the result is reused. A binary
+# that is removed or replaced on an unchanged PATH is probed again
+# (Consiliency/pmcp#380). `probe_clis` itself, its guard and its log lines run
+# for real every time; an exception is never cached.
 _CHECK_CLI_RESULTS: dict[tuple[Any, ...], Any] = {}
+
+
+def _resolved_binary(command: str) -> tuple[Any, ...] | None:
+    """Which file ``command`` runs now: its path, device, inode and mtime."""
+    path = shutil.which(command)
+    if path is None:
+        return None
+    found = os.stat(path)
+    return (path, found.st_dev, found.st_ino, found.st_mtime_ns)
 
 
 @pytest.fixture(autouse=True)
@@ -112,12 +124,45 @@ def _probe_each_cli_once(monkeypatch: pytest.MonkeyPatch) -> None:
     real = environment.check_cli
 
     async def check_cli(name: str, check_command: list[str]) -> Any:
-        key = (name, tuple(check_command), os.environ.get("PATH", ""))
+        key = (name, tuple(check_command), _resolved_binary(check_command[0]))
         if key not in _CHECK_CLI_RESULTS:
             _CHECK_CLI_RESULTS[key] = await real(name, check_command)
         return _CHECK_CLI_RESULTS[key]
 
     monkeypatch.setattr(environment, "check_cli", check_cli)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stub is a shell script")
+def test_a_cli_replaced_on_an_unchanged_path_is_probed_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cached probe above follows the binary, not the PATH string."""
+    from pmcp.manifest import environment
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runs = tmp_path / "runs"
+    stub = bin_dir / "zz-stub"
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]))
+
+    def install(version: str) -> None:
+        # Written beside the old stub, then moved over it: another inode.
+        new = tmp_path / f"stub-{version}"
+        new.write_text(f"#!/bin/sh\necho run >> '{runs}'\necho {version}\n")
+        new.chmod(0o755)
+        os.replace(new, stub)
+
+    def probe() -> str | None:
+        info = asyncio.run(environment.check_cli("zz", ["zz-stub", "--version"]))
+        return None if info is None else info.version
+
+    install("1.0")
+    assert [probe(), probe()] == ["1.0", "1.0"]
+    assert runs.read_text().count("run") == 1  # the second one was cached
+    install("2.0")
+    assert probe() == "2.0"
+    stub.unlink()
+    assert probe() is None
 
 
 @pytest.fixture(autouse=True)
@@ -1483,6 +1528,182 @@ def test_guard_configured_default_inheritance_contains_one_entry(
     assert "remote-bad" not in resolved
 
 
+# --- Consiliency/pmcp#487 P1: a TYPED credential failure is contained too ------
+
+
+def _fleet_config(tmp_path: Path) -> Path:
+    """The fleet's ``-c ~/.pmcp.json`` shape: brightdata configured with no env,
+    beside a healthy server."""
+    return _write(
+        tmp_path / "pmcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "brightdata": {"command": "npx", "args": ["-y", "@brightdata/mcp"]},
+                    "healthy": {"command": "healthy-command"},
+                }
+            }
+        ),
+    )
+
+
+def _unreadable_user_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("API_TOKEN", "BRIGHTDATA_API_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    store = Path.home() / ".config" / "pmcp" / "pmcp.env"
+    store.mkdir(parents=True)  # exists, and no uid can read it as a store
+
+
+def test_guard_a_typed_credential_failure_contains_one_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#342's guard, for a typed failure: an unreadable user store fails ONLY
+    brightdata, with ``store_unreadable``; the healthy server loads and starts."""
+    from pmcp.config.loader import StartupSkipReason
+    from pmcp.env_store import credential_value
+
+    _unreadable_user_store(monkeypatch)
+    config = _fleet_config(tmp_path)
+    resolved = {c.name: c for c in load_configs(custom_config_path=config)}
+    assert resolved["healthy"].credential_unavailable is None
+    # Kept with its typed state, never started without its credential (it
+    # used to be started without it, 1221-1223 before #487).
+    assert resolved["brightdata"].credential_unavailable == "store_unreadable"
+    resolution = resolve_startup_configs(
+        list(resolved.values()),
+        manifest_servers=load_manifest().servers,
+        enabled_auto_start={"brightdata", "healthy"},
+        is_auth_available=lambda key: bool(credential_value(key)),
+    )
+    assert [c.name for c in resolution.eager_configs] == ["healthy"]
+    started = {c.name for c in resolution.eager_configs + resolution.lazy_configs}
+    assert "brightdata" not in started
+    (skip,) = [s for s in resolution.skipped if s.name == "brightdata"]
+    assert skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE
+    assert skip.credential_reason == "store_unreadable"
+
+
+def test_guard_a_manifest_only_entry_with_a_typed_failure_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The manifest loop (config/loader.py:1783) keeps the entry, typed, rather
+    than dropping it, so a manifest-only Bright Data reports it."""
+    from pmcp.config.loader import StartupSkipReason
+
+    _unreadable_user_store(monkeypatch)
+    resolution = resolve_startup_configs([], manifest_servers=load_manifest().servers)
+    (skip,) = [s for s in resolution.skipped if s.name == "brightdata"]
+    assert skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE
+    assert skip.credential_reason == "store_unreadable"
+    # Servers with no credential lookup are untouched.
+    assert "playwright" in {c.name for c in resolution.lazy_configs}
+
+
+def test_guard_initialize_refresh_and_restart_survive_a_typed_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """initialize, refresh and restart of the healthy server succeed; brightdata
+    reports ``credential_unavailable`` through connect_server and health."""
+    from unittest.mock import AsyncMock
+
+    from pmcp.server import GatewayServer
+
+    _unreadable_user_store(monkeypatch)
+    config = _fleet_config(tmp_path)
+
+    # initialize
+    monkeypatch.setattr(
+        "pmcp.server.load_enabled_auto_start", lambda **_: {"healthy", "brightdata"}
+    )
+    monkeypatch.setattr("pmcp.server.load_disabled_auto_start", lambda **_: set())
+    gateway = GatewayServer(custom_config_path=config, cache_dir=tmp_path / "cache")
+    manager = gateway._client_manager
+    with (
+        patch.object(manager, "register_lazy_configs") as register,
+        patch.object(
+            manager, "connect_all", new_callable=AsyncMock, return_value=[]
+        ) as connect_all,
+        patch.object(manager, "start_health_monitor"),
+        patch.object(manager, "get_all_server_statuses", return_value=[]),
+        patch.object(manager, "get_all_tools", return_value=[]),
+        patch(
+            "pmcp.server.generate_capability_summary",
+            new_callable=AsyncMock,
+            return_value="",
+        ),
+    ):
+        asyncio.run(gateway.initialize())
+    eager = [c.name for c in connect_all.call_args[0][0]]
+    lazy = {c.name for c in register.call_args[0][0]}
+    assert "healthy" in eager and "brightdata" not in eager
+    assert "brightdata" not in lazy
+    observation = gateway._gateway_tools._startup_observations["brightdata"]
+    assert observation.startup_skip_reason == "credential_unavailable"
+    assert observation.credential_reason == "store_unreadable"
+
+    # refresh, restart and connect through the gateway tools
+    tools = GatewayTools(
+        client_manager=RefreshClientManager(),  # type: ignore[arg-type]
+        policy_manager=PolicyManager(),
+        custom_config_path=config,
+    )
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_enabled_auto_start",
+        lambda **_: {"healthy", "brightdata"},
+    )
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_disabled_auto_start", lambda **_: set()
+    )
+    monkeypatch.setattr(tools, "_load_provisioned_registry", lambda: {})
+    assert asyncio.run(tools.refresh({"reason": "test"})).ok is True
+    restarted = asyncio.run(tools.restart_server({"server_name": "healthy"}))
+    assert restarted.ok is True, restarted
+    refused = asyncio.run(tools.connect_server({"server_name": "brightdata"}))
+    assert refused.ok is False
+    assert refused.auth_state == "credential_unavailable"
+    assert refused.credential_reason == "store_unreadable"
+    health = {s.name: s for s in asyncio.run(tools.health()).servers}
+    assert health["brightdata"].auth_state == "credential_unavailable"
+    assert health["brightdata"].credential_reason == "store_unreadable"
+
+
+def test_guard_refresh_leaves_a_running_server_whose_store_became_unreadable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A store that becomes unreadable while brightdata runs: refresh neither
+    tears it down nor respawns it; restart refuses, leaving it running."""
+    from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
+
+    config = _fleet_config(tmp_path)
+    manager = RefreshClientManager()
+    manager.add_connected_server(
+        ResolvedServerConfig(
+            name="brightdata",
+            source="custom",
+            config=LocalMcpServerConfig(command="npx", args=["-y", "@brightdata/mcp"]),
+        )
+    )
+    tools = GatewayTools(
+        client_manager=manager,  # type: ignore[arg-type]
+        policy_manager=PolicyManager(),
+        custom_config_path=config,
+    )
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_enabled_auto_start", lambda **_: {"brightdata"}
+    )
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_disabled_auto_start", lambda **_: set()
+    )
+    monkeypatch.setattr(tools, "_load_provisioned_registry", lambda: {})
+    _unreadable_user_store(monkeypatch)
+    assert asyncio.run(tools.refresh({"reason": "test"})).ok is True
+    assert manager.is_server_online("brightdata")
+    assert not any(e.startswith("disconnect_server:brightdata") for e in manager.events)
+    refused = asyncio.run(tools.restart_server({"server_name": "brightdata"}))
+    assert refused.auth_state == "credential_unavailable"
+    assert manager.is_server_online("brightdata")
+
+
 def test_guard_secrets_contains_one_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Claude F1: one bad entry dropped every later server's auth metadata."""
     bad = _bad_server(name="aaa-bad", headers=5)
@@ -2820,6 +3041,10 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("transport/http.py", "handle_mcp"): _NOT_A_FIELD,
     ("manifest/loader.py", "_build_manifest"): _NOT_A_FIELD,
     ("server.py", "initialize"): _NOT_A_FIELD,
+    # v14 C4: the operator's `protected_resource_metadata_url` gateway setting
+    # shares a downstream metadata field's name; stored on `self`, it taints
+    # `self`, and `__init__`'s one log line prints only the guidance level.
+    ("server.py", "__init__"): _NOT_A_FIELD,
     ("tools/handlers.py", "provision_status"): _NOT_A_FIELD,
     ("manifest/version_checker.py", "get_npm_version"): _NOT_A_FIELD,
     ("manifest/version_checker.py", "get_pypi_version"): _NOT_A_FIELD,
@@ -2828,10 +3053,12 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     # Consiliency/pmcp#376 (merged from main) moved `call_tool`'s
     # connection-status line here.
     ("client/manager.py", "call_tool_with_task"): _NOT_A_FIELD,
-    ("client/manager.py", "read_resource"): _NOT_A_FIELD,
     ("client/manager.py", "get_prompt"): _NOT_A_FIELD,
     ("client/manager.py", "_remote_headers"): _LIFECYCLE,
     ("client/manager.py", "_connect_stdio"): _LIFECYCLE,
+    # The probe logs the same EC-PKGID-4 spawn line before its own disposable
+    # stdio start (P3b); it is a start attempt, like _connect_stdio.
+    ("client/probe.py", "_connection"): _LIFECYCLE,
     ("cli.py", "run_status"): _NOT_A_FIELD,
     ("manifest/installer.py", "start_install"): _PROVISION,
     ("manifest/installer.py", "install_server"): _PROVISION,
@@ -2849,6 +3076,13 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("parsing.py", "load_yaml"): _PARSE_SOURCE,
     ("parsing.py", "load_json"): _PARSE_SOURCE,
     ("parsing.py", "parse_timestamp"): _PARSE_SOURCE,
+    # Consiliency/pmcp#487 P2: a static secret-reference failure raises with a
+    # reason constant only (CredentialUnavailableError maps anything outside
+    # credential_state.REASONS to output_invalid), never a config field's text.
+    ("config/loader.py", "_manifest_server_to_config"): (
+        "raises CredentialUnavailableError with a credential_state reason constant"
+    ),
+    ("manifest/installer.py", "_install_spawn_config"): _PROVISION,
 }
 
 
@@ -2927,7 +3161,8 @@ def test_the_field_diagnostic_names_a_field_never_a_value() -> None:
 # --- the docs' field claims, generated and held to the code -----------------------
 # (Consiliency/pmcp#375 board rounds 1 and 2: the docs drifted from the code
 # twice.) DOC_CLAIMS is the only statement of what README, CHANGELOG and
-# MIGRATING.md say about which overlay fields are skipped or accepted. Each
+# the archived 2.x -> 3.0 guide (docs/migrating-2.x-to-3.0.md, formerly
+# MIGRATING.md) say about which overlay fields are skipped or accepted. Each
 # claim quotes the doc text it supports and lists the rows that prove it:
 # (kind, field, YAML value, base) with base `local` (no url), `url` or `cli`.
 # `branch` is the expected outcome here; `main` is the expected outcome on
@@ -2960,7 +3195,10 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "such as `keywords: [1]`"),
             ("CHANGELOG.md", "(`keywords: [1]`, an `args` list"),
-            ("MIGRATING.md", "`keywords: [1]`, a number in `args` or `command`"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "`keywords: [1]`, a number in `args` or `command`",
+            ),
         ],
         "mentions": ["keywords"],
         "rows": [("server", "keywords", "[1]", b) for b in ("local", "url")]
@@ -2973,7 +3211,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "an `args` list holding a number"),
             ("CHANGELOG.md", "an `args` list holding a\n  number"),
-            ("MIGRATING.md", "a number in `args` or `command`"),
+            ("docs/migrating-2.x-to-3.0.md", "a number in `args` or `command`"),
         ],
         "mentions": ["args"],
         "rows": [
@@ -2989,7 +3227,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "a `command` or `transport` that is not a\nstring"),
             ("CHANGELOG.md", "a `command` or `transport` that is not a string"),
-            ("MIGRATING.md", "a number in `args` or `command`"),
+            ("docs/migrating-2.x-to-3.0.md", "a number in `args` or `command`"),
         ],
         "mentions": ["command"],
         "rows": [
@@ -3003,7 +3241,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
         "docs": [
             ("README.md", "a `command` or `transport` that is not a\nstring"),
             ("CHANGELOG.md", "a `command` or `transport` that is not a string"),
-            ("MIGRATING.md", "a `transport` that is not a\nstring"),
+            ("docs/migrating-2.x-to-3.0.md", "a `transport` that is not a\nstring"),
         ],
         "mentions": ["transport"],
         "rows": [
@@ -3023,7 +3261,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
                 "a `cli_alternatives`\n  entry with an empty `check_command`",
             ),
             (
-                "MIGRATING.md",
+                "docs/migrating-2.x-to-3.0.md",
                 "a `cli_alternatives` entry with an empty `check_command`",
             ),
         ],
@@ -3102,7 +3340,7 @@ DOC_CLAIMS: list[dict[str, Any]] = [
                 'A blank field\n(`description:` with nothing after it) means "not set".',
             ),
             (
-                "MIGRATING.md",
+                "docs/migrating-2.x-to-3.0.md",
                 'A blank field (`description:` with nothing\nafter it) means "not set" and takes its default.',
             ),
         ],
@@ -3123,7 +3361,10 @@ DOC_CLAIMS += [
             ("README.md", "The warning names the field, not\nits value"),
             ("CHANGELOG.md", "with a WARNING naming the field but not its value"),
             ("CHANGELOG.md", "The warning names the field, never its value"),
-            ("MIGRATING.md", "WARNING that names the field but not its value"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "WARNING that names the field but not its value",
+            ),
         ],
         "mentions": [],
         "rows": [
@@ -3168,7 +3409,10 @@ DOC_CLAIMS += [
         "id": "warning-shows-only-a-shipped-name",
         "docs": [
             ("README.md", "does not show the entry's name unless pmcp ships it"),
-            ("MIGRATING.md", "and not the entry's name\nunless pmcp ships it"),
+            (
+                "docs/migrating-2.x-to-3.0.md",
+                "and not the entry's name\nunless pmcp ships it",
+            ),
             (
                 "CHANGELOG.md",
                 "shows an overlay entry's\n  name only when pmcp ships that name",
@@ -3248,7 +3492,7 @@ DOC_PASSAGES = [
         "(https://github.com/Consiliency/pmcp/issues/342).",
     ),
     (
-        "MIGRATING.md",
+        "docs/migrating-2.x-to-3.0.md",
         "### An overlay entry pmcp cannot use is skipped",
         "**What to do.**",
     ),
@@ -3521,6 +3765,45 @@ def test_attribution_passes_do_not_silence_another_context() -> None:
     finally:
         base.removeHandler(handler)
     assert seen == ["outside the pass", "after the pass"]
+
+
+def test_a_task_started_inside_an_attribution_pass_stays_silent() -> None:
+    """The limit the module docstring states (Consiliency/pmcp#379): a task
+    copies its creator's context, so one started inside a pass logs nothing,
+    even after the pass. One that was already running logs throughout."""
+    from pmcp.manifest.attribution import attribution_pass, quiet_during_attribution
+
+    seen: list[str] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append(record.getMessage())
+
+    handler = _Keep(level=logging.WARNING)
+    base = logging.getLogger("pmcp.manifest.loader")
+    base.addHandler(handler)
+    log = quiet_during_attribution("pmcp.manifest.loader")
+
+    async def run() -> None:
+        ended = asyncio.Event()
+
+        async def record(message: str) -> None:
+            log.warning(f"{message} during")
+            await ended.wait()
+            log.warning(f"{message} after")
+
+        already_running = asyncio.create_task(record("already running"))
+        with attribution_pass():
+            started_inside = asyncio.create_task(record("started inside"))
+            await asyncio.sleep(0)  # both log, up to their wait
+        ended.set()
+        await asyncio.gather(already_running, started_inside)
+
+    try:
+        asyncio.run(run())
+    finally:
+        base.removeHandler(handler)
+    assert seen == ["already running during", "already running after"]
 
 
 def test_no_logger_emits_during_an_attribution_pass(

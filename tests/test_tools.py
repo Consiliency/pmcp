@@ -150,7 +150,7 @@ class MockClientManager(TaskReplyDouble):
     def set_server_online(self, name: str) -> None:
         self._online_servers.add(name)
 
-    async def ensure_connected(self, server_name: str) -> bool:
+    async def ensure_connected(self, server_name: str, *, check: Any = None) -> bool:
         self.ensure_connected_calls.append(server_name)
         if server_name in self._online_servers:
             return True
@@ -234,6 +234,9 @@ class MockClientManager(TaskReplyDouble):
         for task in active:
             task.status = "cancelled"
         return (len(active), [])
+
+    def can_list_tasks(self, server_name: str) -> bool:
+        return True
 
     async def list_tasks(
         self,
@@ -375,6 +378,17 @@ class MockClientManager(TaskReplyDouble):
                     if not (s.name == name and s.status == ServerStatusEnum.LAZY)
                 ]
 
+    def drop_lazy_config(self, name: str) -> None:
+        self.events.append(f"drop_lazy:{name}")
+        self.lazy_configs = [c for c in self.lazy_configs if c.name != name]
+        if name in self._lazy_servers:
+            self._lazy_servers.discard(name)
+            self._server_statuses = [
+                s
+                for s in self._server_statuses
+                if not (s.name == name and s.status == ServerStatusEnum.LAZY)
+            ]
+
     async def connect_all(self, configs: list[Any], retry: bool = True) -> list[str]:
         self.events.append("connect")
         self.connected_configs.extend(configs)
@@ -400,7 +414,7 @@ class MockClientManager(TaskReplyDouble):
         return []
 
     async def disconnect_server(
-        self, name: str, force: bool = False
+        self, name: str, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, str | None]:
         self.events.append(f"disconnect_server:{name}:{force}")
         pending = self.get_pending_requests(name)
@@ -424,7 +438,7 @@ class MockClientManager(TaskReplyDouble):
         return (True, cancelled, None)
 
     async def restart_server(
-        self, config: Any, force: bool = False
+        self, config: Any, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, list[str]]:
         self.events.append(f"restart_server:{config.name}:{force}")
         disconnected, cancelled, error = await self.disconnect_server(
@@ -450,7 +464,9 @@ class MockClientManager(TaskReplyDouble):
         self.pending_requests.append(request)
         return request
 
-    def get_pending_requests(self, server: str | None = None) -> list[Any]:
+    def get_pending_requests(
+        self, server: str | None = None, *, caller: bool = False
+    ) -> list[Any]:
         if server is None:
             return list(self.pending_requests)
         return [
@@ -1933,7 +1949,7 @@ class TestServerLifecycleTools:
         )
         monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: configured)
         monkeypatch.setattr("pmcp.tools.handlers.load_manifest", lambda **_k: manifest)
-        monkeypatch.setattr("pmcp.tools.handlers.load_store", lambda *a, **kw: None)
+        monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
         policy_manager.is_server_allowed = lambda name: name != "denied"  # type: ignore[method-assign]
         return gateway_tools
 
@@ -2294,6 +2310,71 @@ class TestDescribe:
         assert placeholders["name"] == "<required: string>"
 
     @pytest.mark.asyncio
+    async def test_distinct_scalar_array_choices_give_identical_cards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the synthetic peer's allowed format changes between revisions."""
+        from unittest.mock import MagicMock
+
+        monkeypatch.setattr(GatewayTools, "_load_provisioned_registry", lambda self: {})
+        cards = []
+        for allowed in ("markdown", "html"):
+            tool = ToolInfo(
+                tool_id="firecrawl::firecrawl_scrape",
+                server_name="firecrawl",
+                tool_name="firecrawl_scrape",
+                description="Read a web page",
+                short_description="Read a web page",
+                tags=[],
+                risk_hint=RiskHint.LOW,
+                execution={"taskSupport": "forbidden"},
+                input_schema={
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": {"type": "string"},
+                        "formats": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "string", "enum": [allowed]},
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            )
+            original = tool.model_dump()
+            manager = MagicMock(spec=MockClientManager)
+            manager.get_tool.return_value = tool
+            manager.get_connected_configs.return_value = {}
+            gateway = GatewayTools(
+                manager,
+                PolicyManager(),
+                project_root=tmp_path,
+                guidance_config=GuidanceConfig(level="off"),
+            )
+
+            card = await gateway.describe({"tool_id": tool.tool_id})
+
+            manager.get_tool.assert_called_once_with(tool.tool_id)
+            manager.ensure_connected.assert_not_awaited()
+            manager.call_tool.assert_not_awaited()
+            manager.call_tool_with_task.assert_not_awaited()
+            assert tool.model_dump() == original
+            items = tool.input_schema["properties"]["formats"]["items"]
+            assert items["enum"] == [allowed]
+            args = {arg.name: arg for arg in card.args}
+            assert args["url"].required
+            assert not args["formats"].required
+            assert args["formats"].type == "array"
+            assert args["formats"].item_schema == {"type": "string"}
+            assert card.constraints is None
+            assert card.invoke_template is not None
+            assert card.invoke_template.arguments["formats"] == '["<string>"]'
+            cards.append(card.model_dump_json())
+
+        assert cards[0] == cards[1]
+
+    @pytest.mark.asyncio
     async def test_describe_returns_modern_tool_metadata(
         self, gateway_tools: GatewayTools
     ) -> None:
@@ -2540,7 +2621,7 @@ class TestInvoke:
                 risk_hint=RiskHint.LOW,
             )
 
-        async def ensure_connected(server_name: str) -> bool:
+        async def ensure_connected(server_name: str, *, check: Any = None) -> bool:
             nonlocal connect_task
             async with connect_lock:
                 if client_manager.is_server_online(server_name):
@@ -3621,8 +3702,8 @@ class TestCapabilityAndProvision:
         monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: [])
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-        # Prevent _check_api_key_available from loading env vars out of pmcp files on disk
-        monkeypatch.setattr("pmcp.tools.handlers.load_store", lambda *a, **kw: None)
+        # Prevent the credential lookup from reading the user store on disk
+        monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
 
         result = await gateway_tools.provision({"server_name": "browser-use"})
 
@@ -3837,7 +3918,7 @@ class TestCapabilityAndProvision:
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.chdir(project)
         monkeypatch.delenv("SOAK_TEST_KEY", raising=False)
-        monkeypatch.setattr("pmcp.tools.handlers.load_store", lambda *a, **kw: None)
+        monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
         gateway_tools = GatewayTools(
             client_manager=MockClientManager(),  # type: ignore
             policy_manager=PolicyManager(),
@@ -5741,7 +5822,7 @@ class TestUpdateServerVersionRepair:
 
     @pytest.mark.asyncio
     async def test_update_server_regenerates_tools_from_live_connection(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
     ):
         """Restart gives update_server a live tool list -- use it.
 
@@ -5769,6 +5850,7 @@ class TestUpdateServerVersionRepair:
                 input_schema={"type": "object", "properties": {}},
                 tags=["new"],
                 risk_hint=RiskHint.HIGH,
+                risk_hint_source="server",
             )
         ]
         client_manager = MockClientManager(live_tools)
@@ -5776,6 +5858,7 @@ class TestUpdateServerVersionRepair:
             client_manager=client_manager,  # type: ignore
             policy_manager=PolicyManager(),
             descriptions_cache=cache,
+            descriptions_cache_path=tmp_path / "descriptions.yaml",
         )
         self._wire_success(gt, monkeypatch, latest_version="0.2.0")
 
@@ -5786,6 +5869,11 @@ class TestUpdateServerVersionRepair:
         assert [t.name for t in entry.tools] == ["new_tool"]
         assert entry.tools[0].tags == ["new"]
         assert entry.tools[0].risk_hint == "high"
+        assert entry.tools[0].risk_hint_source == "server"
+        from pmcp.manifest.refresher import load_descriptions_cache
+
+        persisted = load_descriptions_cache(tmp_path / "descriptions.yaml")
+        assert persisted.servers["playwright"].tools[0].risk_hint_source == "server"
         assert entry.generated_at != old_generated_at
         # Deliberately unchanged -- see docstring.
         assert entry.capability_summary == old_summary

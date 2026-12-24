@@ -4,8 +4,9 @@
 
 | Version | Supported |
 |---------|-----------|
-| 3.0.x   | ✅ Active  |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 3.0.x |
+| 4.0.x   | ✅ Active  |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 4.0.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 4.0.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 
@@ -20,8 +21,15 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 2.x to 3.0, follow [MIGRATING.md](MIGRATING.md): it covers each
-breaking change, how to verify the fix, and how to roll back to 2.7.3.
+To upgrade from 3.x to 4.0, follow [MIGRATING.md](MIGRATING.md): it covers each
+breaking change, how to verify the fix, and how to roll back to 3.1.0. 4.0.0
+binds each resource-server HTTP session to one verified principal and refuses
+tokens without the selected principal claim (`--principal-claim`, default
+`sub`).
+
+To upgrade from 2.x to 3.0, follow the archived
+[2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md): it covers each breaking
+change, how to verify the fix, and how to roll back to 2.7.3.
 
 ## Threat Model
 
@@ -37,6 +45,34 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 
 ### What PMCP protects against (when correctly configured)
 
+- Resource origin confusion: a resource URI resolves to exactly one downstream
+  server. A URI several servers list is read only through its qualified
+  `pmcp://resource/<server>/<uri>` form and never by first match; a downstream
+  URI in the gateway's own `pmcp:` scheme is listed and read only wrapped as
+  the listing server's URI, so a server cannot redirect a read to another
+  server or to the gateway's guidance resource; returned content is stamped
+  with the server that served it. Both the `servers` and the `resources`
+  policy are checked on the resolved origin before any read is dispatched,
+  and a read never starts or reconnects a server. `resources/list` omits
+  every resource of a server the `servers` policy denies. A URI that exactly
+  one server lists, outside the `pmcp:` scheme, is listed and returned on its
+  content unchanged, so clients that hold such a URI keep working.
+- Registered secrets in binary resources: a blob is forwarded byte-identical
+  or the whole response is refused with a fixed reason code, after a bounded
+  scan that runs off the event loop. The limits are constants: 64 content
+  items, 8 MiB of base64 text, 6 MiB of decoded bytes, 64 MiB of scan work,
+  4096 registered secret forms and 1 MiB of them. The largest response the
+  size limits admit costs 15 MiB of scan work, so the work limit is a
+  backstop. A transport limit applies before these: a remote server's
+  response over `PMCP_MAX_SSE_EVENT_SIZE_BYTES` (1 MiB by default), or a
+  stdio response line over `PMCP_STDIO_READ_LIMIT` (10 MiB by default), fails
+  as a transport error. The `Resource read refused: <reason>` text carries no
+  URI, content or secret value.
+- File-transfer metadata on resources: the
+  `_meta["io.modelcontextprotocol/files"]` entry is removed from listed
+  resources, read results and content items before redaction, logging or
+  forwarding. Any other `_meta` entry is forwarded as given or withheld
+  whole, never rewritten.
 - Unauthenticated tool invocations via Bearer token guard on `/mcp`
 - AS-issued access tokens in `resource-server` mode via JWKS signature,
   issuer, expiry, not-before, and audience validation. The audience is bound to
@@ -59,15 +95,42 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   window, so an unauthenticated caller cannot drive outbound JWKS fetches. The
   protected-resource metadata `resource` is likewise operator-configured
   (`resource_server_audience`, else the configured metadata URL's origin) and
-  never derived from the request Host header.
+  never derived from the request Host header. The metadata URL itself, when
+  derived in resource-server mode, comes from the configured audience only and
+  must pass the public auth URL rule; the issuers it advertises must equal the
+  validating issuer exactly (v14 C4).
 - Timing oracle attacks on token comparison (`hmac.compare_digest`)
 - Request floods via per-source-IP sliding-window rate limiting (`--rate-limit`
   / `PMCP_RATE_LIMIT`) on `/mcp`
 - Oversized payloads causing OOM (`Content-Length > 10 MB → 413`)
-- Hanging downstream tools consuming connections indefinitely (60 s request
-  timeout, `--request-timeout` / `PMCP_REQUEST_TIMEOUT`) — applies to every
-  `/mcp` POST **except** `subscriptions/listen`, which is a long-lived stream
-  by design; see "Known limitations" below for what bounds it instead.
+- Hanging downstream tools consuming connections indefinitely. Every `/mcp`
+  POST **except** `subscriptions/listen` is bounded by two timers, and they are
+  different numbers:
+  - The **control timeout** (`--request-timeout` / `PMCP_REQUEST_TIMEOUT`,
+    default 60 s) bounds reading the request body and then, timed from the end
+    of that read, the wait for the request to start being served. A request
+    that has not started by then gets `504`. It does **not** end a request that
+    has started.
+  - The **absolute cap** bounds a request that has started: the larger of
+    `PMCP_REQUEST_CEILING_MS` (default 600 s) and the control timeout, timed
+    from the end of the body read. 5 s after the cap the request's handler is
+    cancelled and the request is answered with a JSON-RPC error; 5 s after
+    that the gateway closes the connection if the request is still open; and
+    it waits at most 5 s more for work that ignores its cancellation before
+    it stops waiting for it.
+
+  With the defaults one request therefore holds its connection for at most
+  60 s of body read plus 600 + 5 + 5 + 5 = 615 s, where it used to be 60 s
+  plus 60 s. Two cases are held for that longer time and used to end at 60 s:
+  a request whose answer never reaches it (for example a handshake-era request
+  whose JSON-RPC id a later request on the same session reuses while it is in
+  flight) and a client that stops reading its response. A handshake-era
+  request answered over SSE counts as started at once, because its response
+  headers are sent before it is dispatched, so the control timeout never ends
+  one. An operator who needs a tight bound on how long a request can hold a
+  connection lowers `PMCP_REQUEST_CEILING_MS`; the cap is never lower than
+  `--request-timeout`. `subscriptions/listen` is a long-lived stream by
+  design; see "Known limitations" below for what bounds it instead.
 - Unbounded long-lived streams on `/mcp` (`PMCP_MAX_LISTEN_STREAMS`, default
   64, bounds concurrent `subscriptions/listen` subscriptions; retired GET's
   pre-session keep-alive concurrency cap is this guard's one-for-one
@@ -95,6 +158,91 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   ([#217](https://github.com/Consiliency/pmcp/issues/217)).
 
 ### Known limitations
+
+- **Binary resource contents**: a `resources/read` blob is scanned for the
+  registered secret values (the service-account token and every value an
+  `op://` reference resolved to) in two representations, its base64 text and
+  its decoded bytes, against the UTF-8 encoding of each value and of its
+  JSON-escaped forms. A value in any other encoding (base64 of the value
+  inside the blob, a different escaping, compressed or encrypted content, a
+  value split across items) is **not** detected. Pattern-based redaction is
+  not applied to blobs at all. Binary data returned by a *tool call* (image
+  and other content inside `gateway.invoke` output) is not scanned in decoded
+  form; it keeps the string redaction and truncation of tool output.
+- **Unlisted resources can be read**: a server-qualified URI is authorized by
+  policy, not by `resources/list`. With the default policy (empty `servers`
+  and `resources` lists) it can name any URI at any known server that is
+  online, listed or not, so a resource missing from the listing is not
+  protected from being read. Deny the server, or allowlist exact
+  `server::uri` IDs, to restrict reads.
+- **Resource policy matches URI text**: `resources` allow and deny patterns
+  are globs over the `server::uri` text as the read spells it. URIs are not
+  normalized, so denying one spelling does not deny another spelling the
+  server treats as the same resource (`file:///./x`, `file:////x`,
+  `file://localhost/x`, a percent-encoded character), and a `*` in an
+  allowlist entry also matches `..` segments. Such a spelling can be read
+  through a qualified URI. Denying the server, or allowlisting exact IDs
+  without a wildcard, are the reliable controls.
+- **Resource text** gets exact-value redaction of registered secrets, the
+  output size cap and the patterns the policy's `redaction.patterns` lists.
+  The built-in redaction rules of tool output (the default patterns and the
+  fixed credential rules) are not applied to it: with no pattern configured,
+  a secret that is not a registered value passes through a text resource
+  unchanged. Text is not delivered byte-exact, and resource directory methods
+  are not provided.
+- **`Unknown resource: <uri>`** repeats the URI the caller sent. It is the one
+  resource failure that carries a URI: the caller's own, never one a server
+  supplied.
+- **Resource metadata** (`_meta`, `icons`, `annotations`, `size`) is forwarded
+  as the server declared it, apart from the removed Files entry and `_meta`
+  entries withheld whole (a registered value occurs in one, it holds the
+  Files key at any level, it is nested too deep to check, or it is not plain
+  JSON data). The gateway does not validate what a host does with it (for
+  example a UI resource's content-security metadata).
+
+- **1Password secret references** (Consiliency/pmcp#487): the service-account
+  token is read from a file with descriptor, owner and mode checks and is
+  given only to pmcp's own `op` process; resolved values reach only the child
+  they were resolved for, and that server's own provider when pmcp's shipped
+  manifest declares an `auth_check` for it (next item). This protects against secrets being inherited,
+  logged or returned, and against repository or agent inputs choosing vault
+  items. It is **not** a sandbox against a hostile process running as the
+  same user, which can read the token file directly. Exact-value redaction
+  covers raw and JSON-escaped forms only; a value a downstream server
+  transforms (base64, split across messages) is not redacted. Windows is
+  unsupported (`platform_unsupported`). A reference in a remote header is
+  refused, not resolved. An agent-registered (discovered) server never
+  receives a resolved reference, whatever store holds it; it receives plain
+  values as any other server does. Whether it may start at all is decided by
+  the policy's `servers` and `packages` rules and by the controls that C-01,
+  C-02 and C-05 below describe.
+  `pmcp secrets migrate-op` and `pmcp secrets set NAME op://...` ask the gateway
+  URL's `/health` whether the gateway resolves references, and do not
+  authenticate the answer: another process on that port can answer it
+  (Consiliency/pmcp#501). A wrong answer can make a name unusable until it is
+  restored; it does not disclose a value. While HTTP auth is off, `/health` also
+  lists the variable names (never values) remote servers use in headers. `migrate-op --backup` leaves a 0600
+  copy of the plain values for you to delete. The user store's writer lock
+  excludes pmcp's own writers only: an editor or another program that does not
+  take it is not covered, and a process of the same user can hold it (writers
+  then refuse with `store_locked`).
+
+- **Provider credential checks** (Consiliency/pmcp#487): for a server whose
+  shipped manifest entry declares an `auth_check` (Bright Data), pmcp sends the
+  credential that server was started with to the pinned HTTPS host and path, in
+  a header, after the spawn. Only pmcp's shipped manifest can declare one: an
+  overlay, a config file, an agent registration and a tool argument are refused
+  (`auth_check_not_allowed_here`). The request is a direct connection with the
+  certificate and host name verified against `certifi`'s roots; redirects are
+  not followed, and proxy, CA and key-log environment variables are not read.
+  Only the response's status is used, and no credential, header or response
+  body is logged or reported. A plain checked value is not registered for
+  exact-value redaction (only resolved references and the token are), so a
+  value from a repository file cannot rewrite another server's output. At most
+  four preparation threads (name lookups) exist at once. Name resolution is
+  the host's own: a resolver that lies gets a connection, and TLS verification
+  stops it there. An operator who edits the installed package's own files is
+  outside this boundary.
 
 - **The auth-URL host check filters IP literals only**: a public auth metadata
   or JWKS URL is rejected when its host is a non-public IP literal — private,
@@ -128,6 +276,13 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   not protect these endpoints. Do not expose them on a public interface without
   separate network-layer control (firewall rule, IP allowlist, or reverse-proxy
   policy).
+- **Principal-bound sessions are session binding, not tenant isolation**:
+  Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. `--principal-claim` (default `sub`) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
+  A different principal's token sees a session exactly as an unknown one. Each
+  user of a deployment is distinguished only by the claim the operator selects,
+  so a claim the Authorization Server reuses across users, or lets users
+  choose, joins those users in one principal. Shared-secret mode has one
+  identity for every holder of the secret and `none` mode binds nothing.
 - **Resource Server, not Authorization Server**: PMCP can validate
   Authorization Server issued access tokens in `resource-server` mode, but it
   does not provide an Authorization Server, DCR, SSO, RBAC, billing, or a
@@ -207,11 +362,14 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   operations, `server/discover`, and `subscriptions/listen` remain out of
   scope until PMCP explicitly claims them.
 - **`subscriptions/listen` has no absolute-lifetime cap, deliberately**: it is
-  exempt from the `request_timeout` wrapper that bounds every other `/mcp`
-  POST, because that wrapper silently truncated every subscription stream at
-  `request_timeout` seconds (60s by default) with no graceful close frame —
-  the defect this exemption fixes, not a property worth preserving for a
-  connection that is long-lived by design. What bounds exposure instead:
+  exempt from both timers that bound every other `/mcp` POST once its body is
+  read (the control timeout and the absolute cap described under "Hanging
+  downstream tools" above; its body read is still bounded by
+  `--request-timeout`). When one `request_timeout` wrapper covered every POST
+  it silently truncated every subscription stream at `request_timeout` seconds
+  (60s by default) with no graceful close frame — the defect this exemption
+  fixes, not a property worth preserving for a connection that is long-lived
+  by design. What bounds exposure instead:
   `PMCP_MAX_LISTEN_STREAMS` caps concurrent subscriptions (default 64, same
   as the retired pre-session keep-alive's concurrency cap), the SDK's own
   per-stream event-backlog cap bounds a single subscription's memory, and
@@ -252,6 +410,10 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - A fresh operator with no approval store and no project files provisions, connects and restarts a manifest-backed server unchanged, consults no consent gate, and sees no new startup warning [C-19].
 - Every refusal across the consent, provision and feedback gates carries a non-empty remedy that is runnable as printed, names only `pmcp` verbs the CLI dispatches, and renders a path holding a space or shell metacharacters inert [C-20].
 - Setting the startup policy carries an operator's prior content-keyed approval of the project `.mcp.json` forward onto the exact bytes the edit writes, keyed on the opened descriptor's verified identity — the resolved key is accepted only when it names the same file (`st_dev`, `st_ino`) the descriptor holds open — and never records an approval for a file that was not already approved [C-28].
+
+- Risk hints describe discovery, not authorization [C-39]. Inferred LOW is unverified by default, whether inferred from server annotations or prose [C-39]. Strict mode defaults off [C-39]. Export `PMCP_STRICT_TOOL_HINTS=1` to floor untrusted LOW to MEDIUM for search and describe; export `0` or unset it to restore default filtering [C-39]. These settings do not change tool authorization or grant permissions [C-39].
+- PMCP honors only an operator-exported process value for `PMCP_STRICT_TOOL_HINTS`, accepting exactly `0` or `1`; PMCP-loaded stores and dotenv files cannot set it [C-40]. Invalid operator values fail with a value-free setting error [C-40].
+- An operator may set `trust_tool_hints=true` on a user/custom server definition; project overrides do not inherit that trust [C-41]. A manifest-only server can regain LOW under strict mode only through an operator definition [C-41]. Trust is derived from the effective definition, not a server-name allowlist, and is refreshed with the configuration [C-41]. Cached provenance and server-supplied “operator” labels confer no authority [C-41]. Destructive annotations still escalate to HIGH [C-41].
 
 #### Outbound actions
 
@@ -317,6 +479,9 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 | C-36 | limitation | characterizes: `tests/test_trust_store_residency_root.py::test_trust_approve_verb_inside_a_checkout_uses_cwd`, `tests/test_trust_store_residency_root.py::test_trust_approve_verb_still_refuses_a_checkout_resident_store`, `tests/test_trust_store_residency_root.py::test_trust_approve_from_outside_refuses_a_store_in_the_approved_paths_checkout`, `tests/test_trust_store_residency_root.py::test_trust_approve_from_outside_with_a_store_outside_still_approves` |
 | C-37 | limitation | — |
 | C-38 | limitation | characterizes: `tests/test_startup_policy_reapproval.py::test_a_post_write_symlink_swap_does_not_transfer_and_a_symlink_is_refused`, `tests/test_startup_policy_reapproval.py::test_a_capture_vs_resolve_swap_does_not_transfer_approval`, `tests/test_startup_policy_reapproval.py::test_an_unlink_after_open_is_refused_not_resurrected` |
+| C-39 | guarantee | `tests/test_mcp_annotation_trust.py::test_default_filtering_preserved_low_unverified`, `tests/test_mcp_annotation_trust.py::test_strict_floors_live_and_cached_low`, `tests/test_mcp_annotation_trust.py::test_search_describe_agree`, `tests/test_mcp_annotation_trust.py::test_trust_never_overrides_policy_denial` |
+| C-40 | guarantee | `tests/test_mcp_annotation_trust.py::test_strict_env_rejects_nonoperator_sources`, `tests/test_mcp_annotation_trust.py::test_strict_env_invalid_operator_input_is_value_free`, `tests/test_mcp_annotation_trust.py::test_strict_env_loaded_files_are_not_operator_exports` |
+| C-41 | guarantee | `tests/test_mcp_annotation_trust.py::test_operator_trust_restores_low_only_for_effective_definition`, `tests/test_mcp_annotation_trust.py::test_project_shadow_cannot_inherit_operator_trust`, `tests/test_mcp_annotation_trust.py::test_manifest_and_provisioning_cannot_supply_trust`, `tests/test_mcp_annotation_trust.py::test_cached_operator_spoof_is_not_authority`, `tests/test_mcp_annotation_trust.py::test_destructive_wins` |
 <!-- CLAIM-LEDGER: END -->
 <!-- TRUST-MODEL-CLAIMS: END -->
 

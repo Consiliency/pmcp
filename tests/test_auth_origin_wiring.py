@@ -170,6 +170,7 @@ class TestGatewayServerWiring:
             resource_server_audience=AUDIENCE,
             required_scopes=["pmcp.invoke"],
             allowed_origins=["https://app.example"],
+            principal_claim="email",
         )
         server._server = MagicMock()
 
@@ -193,6 +194,12 @@ class TestGatewayServerWiring:
         assert kwargs["resource_server_audience"] == AUDIENCE
         assert kwargs["required_scopes"] == ["pmcp.invoke"]
         assert kwargs["allowed_origins"] == ["https://app.example"]
+        assert kwargs["principal_claim"] == "email"
+
+    def test_principal_claim_defaults_to_sub(self) -> None:
+        from pmcp.server import GatewayServer
+
+        assert GatewayServer()._principal_claim == "sub"
 
 
 class TestCliWiresAuthParams:

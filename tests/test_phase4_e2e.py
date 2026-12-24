@@ -213,6 +213,7 @@ async def test_phase4_task_gateway_smoke() -> None:
             status=ServerStatusEnum.ONLINE,
             tool_count=1,
             server_capabilities={"tasks": {}},
+            protocol_version="2025-11-25",
         ),
     )
     manager._send_request = AsyncMock(
@@ -411,7 +412,7 @@ async def test_auth_soak_local_api_key_provision_connect_retry_smoke(
     monkeypatch.setattr("pmcp.tools.handlers.load_manifest", lambda **_k: manifest)
     monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: [])
     monkeypatch.setattr("pmcp.tools.handlers.get_job_manager", lambda: FakeJobManager())
-    monkeypatch.setattr("pmcp.tools.handlers.load_store", lambda *a, **kw: None)
+    monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
     gateway = GatewayTools(
         client_manager=ClientManager(),
         policy_manager=PolicyManager(),

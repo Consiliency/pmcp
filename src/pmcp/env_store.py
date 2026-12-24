@@ -2,26 +2,38 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import os
 import re
+import secrets
 import stat
 import sys
-from dataclasses import dataclass
-from collections.abc import Callable, Collection, Iterable, Mapping
+import time
+from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from dotenv import dotenv_values
 
 from pmcp.atomic_write import (
+    FileTooLargeError,
     is_absent,
     atomic_write,
+    create_exclusive,
     make_store_dirs,
     read_confined,
 )
 from pmcp.config.loader import find_project_root
+from pmcp.credential_state import (
+    OP_NAME_NOT_ALLOWED,
+    REFERENCE_NOT_ALLOWED_HERE as REFERENCE_NOT_ALLOWED_HERE,
+    STORE_UNREADABLE as STORE_UNREADABLE,
+    CredentialUnavailableError as CredentialUnavailableError,
+)
+from pmcp.store_lock import StoreLock, StoreLockError, store_write_lock
 
 if TYPE_CHECKING:
     from pmcp.home_identity import HomePin
@@ -277,7 +289,12 @@ def _locate_or_warn(
 
 
 def _read_confined_text(
-    path: Path, confinement: tuple[Path, str], *, strict: bool, verb: str
+    path: Path,
+    confinement: tuple[Path, str],
+    *,
+    strict: bool,
+    verb: str,
+    max_bytes: int | None = None,
 ) -> str | None:
     """A repository-controlled store's text through the confined walk.
 
@@ -286,11 +303,12 @@ def _read_confined_text(
     other failure -- a link leaving the root, a file that is not regular, a
     loop, no permission, bytes that are not UTF-8 -- raises when ``strict``;
     otherwise the store reads as empty and one value-free line names the file
-    and the reason on stderr (:func:`store_refusal`).
+    and the reason on stderr (:func:`store_refusal`). ``max_bytes`` bounds the
+    read; a larger file is such a failure.
     """
     root, label = confinement
     try:
-        data = read_confined(path, root, label=label, verb=verb)
+        data = read_confined(path, root, label=label, verb=verb, max_bytes=max_bytes)
         return None if data is None else data.decode("utf-8")
     except FileNotFoundError:
         return None
@@ -654,6 +672,10 @@ PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
         "TEMP",
         "TMP",
         "UV_TOOL_DIR",
+        # systemd's credential directory: where the 1Password service-account
+        # token is read from (Consiliency/pmcp#487 plan 3.1). Captured once at
+        # startup, then removed from the environment.
+        "CREDENTIALS_DIRECTORY",
         "PMCP_AUDIT_JSONL",
         "PMCP_LOCK_DIR",
         # Which executable runs (shutil.which, every spawn).
@@ -669,6 +691,9 @@ PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_OAUTH_JWKS_URL",
         "PMCP_OAUTH_AUDIENCE",
         "PMCP_REQUIRED_SCOPES",
+        "PMCP_PRINCIPAL_CLAIM",
+        "PMCP_PROTECTED_RESOURCE_METADATA_URL",
+        "PMCP_AUTHORIZATION_SERVER_ISSUERS",
         "PMCP_ALLOWED_ORIGINS",
         # Where pmcp sends things: the gateway a CLI command talks to (a
         # credential, for `pmcp auth connect`), and the registry it trusts.
@@ -704,6 +729,9 @@ PROVENANCE_GATED_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_POLICY",
         "PMCP_FEEDBACK_REPO",
         "PMCP_FEEDBACK_TOKEN",
+        "PMCP_STRICT_TOOL_HINTS",
+        "PMCP_SKILLS_FIRST_PARTY",
+        "PMCP_SKILLS_FIRST_PARTY_SHA256",
     }
 )
 
@@ -717,6 +745,7 @@ OPERATIONAL_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_STDIO_READ_LIMIT",
         "PMCP_MAX_SPAWNS",
         "PMCP_MAX_LISTEN_STREAMS",
+        "PMCP_MAX_SSE_EVENT_SIZE_BYTES",
     }
 )
 
@@ -871,6 +900,268 @@ def copyable_from_repository(
     return copyable, refused
 
 
+#: Where each name in ``os.environ`` came from, recorded at every insertion
+#: pmcp makes (Consiliency/pmcp#487 plan 3.6):
+#:
+#: * ``external`` -- present before pmcp ran (the shell, systemd, a launcher);
+#: * ``home_dotenv`` -- the startup load of the operator's ``~/.env``;
+#: * ``user_store`` -- the startup load of ``~/.config/pmcp/pmcp.env``, or a
+#:   user-scope ``gateway.auth_connect`` (which wrote that store);
+#: * ``auth_connect_project`` -- a project-scope ``gateway.auth_connect``.
+#:
+#: A ``user_store`` value is never answered from ``os.environ``: the lookup
+#: reads the CURRENT store, so a rotation takes effect at the next restart of
+#: the server without restarting the gateway. A name in ``os.environ`` with no
+#: record was set by this process after the startup load (library use, a
+#: test) and is answered from the environment, as before.
+EnvOrigin = Literal["external", "home_dotenv", "user_store", "auth_connect_project"]
+_ENV_ORIGINS: dict[str, EnvOrigin] = {}
+
+#: Origins whose ``os.environ`` value is the answer until the next start.
+_STATIC_ORIGINS = frozenset({"external", "home_dotenv", "auth_connect_project"})
+
+
+def record_env_origin(name: str, origin: EnvOrigin) -> None:
+    """Record where ``os.environ[name]`` came from (see ``_ENV_ORIGINS``)."""
+    _ENV_ORIGINS[name] = origin
+
+
+def record_external_environment() -> None:
+    """Record every name already in ``os.environ`` as ``external``.
+
+    Called at the start of the startup load, before any file is read. A name
+    already recorded keeps its origin, so a second load (a library caller, a
+    test) never relabels what pmcp itself inserted.
+    """
+    for name in os.environ:
+        _ENV_ORIGINS.setdefault(name, "external")
+
+
+def env_origin(name: str) -> EnvOrigin | None:
+    """Where ``os.environ[name]`` came from, or ``None`` when not recorded."""
+    return _ENV_ORIGINS.get(name)
+
+
+def env_origins() -> dict[str, EnvOrigin]:
+    """A copy of the origin registry: names only, never values."""
+    return dict(_ENV_ORIGINS)
+
+
+def environment_holds(name: str) -> EnvOrigin | None:
+    """The layer that holds ``name`` ahead of the user store, or ``None``.
+
+    In precedence order: ``external`` (also for a name present with no
+    record) or ``home_dotenv`` -- a value in ``os.environ`` -- then a
+    reference the startup load SKIPPED from ``~/.env`` (``home_dotenv``,
+    plan 3.2.5): it is held at its layer although it is not in
+    ``os.environ``, and its lookup is refused; then ``auth_connect_project``.
+    A lookup answers ``name`` from that layer until the gateway restarts,
+    whatever the user store says. ``None`` when no such layer holds it: the
+    name is absent, or ``os.environ`` holds a (stale) startup copy of a store
+    value.
+    """
+    ensure_startup_load()
+    origin = _ENV_ORIGINS.get(name) if name in os.environ else None
+    if name in os.environ and origin not in ("user_store", "auth_connect_project"):
+        return "external" if origin is None else origin
+    skipped = _SKIPPED_REFERENCES.get(name)
+    if skipped in ("home_dotenv", "external"):
+        # A reference the startup load skipped (plan 3.2.5) is still HELD at
+        # its layer: it outranks the user store and a project-scope
+        # auth_connect, and its lookup is refused (reference_not_allowed_here),
+        # never answered from a lower layer (Consiliency/pmcp#499 r1 F1).
+        return skipped
+    if name in os.environ and origin == "auth_connect_project":
+        return origin
+    return None
+
+
+def publish_auth_connect_value(scope: str, name: str, value: str) -> bool:
+    """Put a credential ``gateway.auth_connect`` just stored into ``os.environ``.
+
+    Never over an ``external`` or ``home_dotenv`` value (Consiliency/pmcp#487):
+    those outrank both stores until the gateway restarts, and overwriting them
+    would make this process answer differently from a restarted one. Returns
+    ``False`` when such a value shadows the write (the caller says so).
+
+    User scope records ``user_store``: the store holds the same value, so later
+    rotations of that store entry apply to it. Project scope records
+    ``auth_connect_project``: its in-process value is the answer until the
+    next start, as before.
+    """
+    held = environment_holds(name)
+    if held in ("external", "home_dotenv"):
+        return False
+    os.environ[name] = value
+    record_env_origin(name, "user_store" if scope == "user" else "auth_connect_project")
+    record_pmcp_introduced_keys([name])
+    return True
+
+
+#: The last live read of the user store: ``(identity, raw values)``. The
+#: identity is the ``os.stat`` AND ``os.lstat`` of the store path, so an edit
+#: of the file, a replaced symlink target and a re-pointed symlink each force
+#: a re-read. Test-only reset: :func:`reset_startup_load`.
+_LIVE_USER_STORE: tuple[object, dict[str, str | None]] | None = None
+
+#: How recent a change must be for a read not to be cached (see
+#: :func:`_read_user_store_live`): generous against coarse timestamps.
+_RACY_WINDOW_NS = 2_000_000_000
+
+
+def _stat_identity(status: os.stat_result) -> tuple[int, ...]:
+    return (
+        status.st_dev,
+        status.st_ino,
+        status.st_mode,
+        status.st_size,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
+    )
+
+
+def _read_user_store_live() -> dict[str, str | None] | None:
+    """The user store's raw (uninterpolated) entries NOW, for a credential lookup.
+
+    ``None``: no store -- the file is absent, a dangling link, or not the
+    operator's (the home directory lies inside a checkout), exactly the cases
+    in which the startup load reads nothing. A store that exists but cannot be
+    read -- no permission, a directory or fifo at the path, a link loop, bytes
+    that are not UTF-8 -- raises :class:`CredentialUnavailableError`
+    (``store_unreadable``): unlike the startup load, which warns and goes on,
+    a lookup cannot know whether the value it would have read was rotated.
+    """
+    global _LIVE_USER_STORE
+    from pmcp.home_identity import HomeInsideCheckoutError
+
+    try:
+        path = resolve_scope_path("user")
+    except HomeInsideCheckoutError:
+        return None
+    except OSError as exc:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+    try:
+        link = os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+    try:
+        target = os.stat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None  # a dangling link: no store, as at startup
+        raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+    if not stat.S_ISREG(target.st_mode):
+        raise CredentialUnavailableError(STORE_UNREADABLE)
+    # Judged on every lookup, never remembered (Consiliency/pmcp#372 round
+    # 30): the startup load refuses a store under a home a checkout controls
+    # (load_store), and so does this.
+    if not _operator_owned_directory(path.parent.parent.parent):
+        return None
+    identity = (os.fspath(path), _stat_identity(link), _stat_identity(target))
+    cached = _LIVE_USER_STORE
+    if cached is not None and cached[0] == identity:
+        return cached[1]
+    try:
+        text = read_env_text(path)
+    except (OSError, ValueError) as exc:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+    if text is None:
+        # Swapped for a non-regular file, or removed, between the stat and
+        # the open: unknown, never "no store".
+        raise CredentialUnavailableError(STORE_UNREADABLE)
+    values = dict(dotenv_values(stream=io.StringIO(text), interpolate=False))
+    # A file changed within the filesystem's timestamp granularity of now can
+    # change again without changing its identity (an in-place edit of the
+    # same length): such a read is not remembered, so the next lookup reads
+    # the file again ("racy" timestamps, as git treats its index).
+    # Content changes move the modification time; the change time is in the
+    # identity, so a link swap or a replaced target still forces a re-read.
+    newest = max(link.st_mtime_ns, target.st_mtime_ns)
+    if time.time_ns() - newest > _RACY_WINDOW_NS:
+        _LIVE_USER_STORE = (identity, values)
+    else:
+        _LIVE_USER_STORE = None
+    return values
+
+
+def user_store_state() -> Literal["absent", "readable", "unreadable"]:
+    """Whether a credential lookup can read the user store now (``pmcp doctor``)."""
+    try:
+        return "absent" if _read_user_store_live() is None else "readable"
+    except CredentialUnavailableError:
+        return "unreadable"
+
+
+def _interpolated_store_values(
+    raw: Mapping[str, str | None],
+) -> dict[str, str | None]:
+    """The store's entries expanded as the startup load expands them.
+
+    python-dotenv's ``dotenv_values`` (``override=True``): each ``${X}`` is
+    looked up in the entries defined earlier in the file, then the process
+    environment. The environment here is the one a fresh start would have
+    seen when it loaded the store -- the external environment and the static
+    ``~/.env`` values -- never a stale startup copy of a store value or a
+    project-scope ``auth_connect`` write, and never a 1Password control name,
+    which the startup load removes and a library process may have set since.
+    """
+    from dotenv.variables import parse_variables
+
+    base: dict[str, str | None] = {
+        key: value
+        for key, value in os.environ.items()
+        if _ENV_ORIGINS.get(key) not in ("user_store", "auth_connect_project")
+        and not _is_op_control_name(key)
+    }
+    resolved: dict[str, str | None] = {}
+    for key, value in raw.items():
+        if value is None:
+            resolved[key] = None
+            continue
+        env = dict(base)
+        env.update(resolved)
+        resolved[key] = "".join(atom.resolve(env) for atom in parse_variables(value))
+    return resolved
+
+
+def _current_user_store_value(key: str) -> str | None | object:
+    """``key``'s value in the CURRENT user store, or ``_ABSENT``.
+
+    Absent: no store, no entry, an entry with no ``=`` (the startup load skips
+    it), or a name no file may set (``HOME``). Raises
+    :class:`CredentialUnavailableError` for a store that cannot be read.
+    """
+    stored = _current_user_store_value_sourced(key)
+    if stored is _ABSENT:
+        return _ABSENT
+    return cast("tuple[str | None, str]", stored)[0]
+
+
+def _current_user_store_value_sourced(key: str) -> tuple[str | None, str] | object:
+    """``(value, source kind)`` of ``key`` in the CURRENT user store, or ``_ABSENT``.
+
+    The kind is ``user_store``, except for a value that only BECAME
+    reference-shaped by interpolation (``X=${Y}`` with ``Y`` an
+    ``op://`` string from the environment or ``~/.env``): ``interpolated``,
+    which is never trusted (plan 3.6: classification after interpolation).
+    """
+    if _never_loaded_name(key):
+        return _ABSENT
+    raw = _read_user_store_live()
+    if raw is None or raw.get(key) is None:
+        return _ABSENT
+    value = _interpolated_store_values(raw)[key]
+    kind = "user_store"
+    if value is not None and _is_reference_shaped(value) and value != raw[key]:
+        kind = "interpolated"
+    return value, kind
+
+
+_ABSENT = object()
+
+
 def credential_value(
     key: str,
     *,
@@ -888,39 +1179,279 @@ def credential_value(
     map or a store's values (``tests/test_store_reader_inventory.py``).
     Sources, in order:
 
-    1. the process environment (``environ``) -- the shell, then the user store,
-       which the startup load puts there with ``override=False``;
+    1. the environment layer (``environ``): a value pmcp did not take from the
+       user store (``external``, ``home_dotenv``, ``auth_connect_project``,
+       or unrecorded -- see ``_ENV_ORIGINS``) is answered from ``os.environ``;
+       otherwise the CURRENT user store is read (:func:`_read_user_store_live`,
+       cached by file identity) and expanded as the startup load expands it,
+       so a key rotated, added or deleted there, or a store created after
+       startup, is seen at the next lookup (Consiliency/pmcp#487). A store
+       that exists but cannot be read raises
+       :class:`CredentialUnavailableError` (``store_unreadable``), which stops
+       this lookup and the caller's remaining lookup keys;
     2. ``repository`` -- a TENANT store's values (``remote_auth``), the one
        layer between the user store and the project credentials;
     3. the project files of ONE root (``startup_files``): ``root``, else the
        served project root (:func:`serve_project_root`) -- its ``.env``, then
        its ``.env.pmcp``, first wins -- never another root's.
 
+    ``environ=False`` (tenant isolation) never reads the user store.
+
     Precedence is decided by MEMBERSHIP, not truthiness: the first source that
     HAS the name decides, and an empty value there means "unavailable" -- an
     operator's exported ``BRAVE_API_KEY=""`` is never filled from a project file.
+    A name absent from the user store (deleted, or never there) continues to
+    the next layer, exactly as after a restart (plan section 9).
     A name a repository may not supply (:func:`repository_may_supply`: pmcp's
     own variables in any case, any ``*_proxy``, code-loading and package-manager
     families) is never answered from a repository source.
 
-    No answer is given before the startup load has put the user store into
-    the environment (:func:`ensure_startup_load`; idempotent, and it never
-    changes the served root): otherwise a library caller's first lookup --
-    ``GatewayServer.initialize`` building configs before anything loaded --
-    answered from the project file and later lookups from the user store
+    No answer is given before the startup load has run
+    (:func:`ensure_startup_load`; idempotent, and it never changes the served
+    root): it records which names are external, and a library caller's first
+    lookup would otherwise answer from a different map than later ones
     (Consiliency/pmcp#372 round 15, board round 14 codex F001).
     """
     ensure_startup_load()
-    if environ and key in os.environ:
-        return os.environ[key] or None
+    sourced = credential_value_sourced(
+        key,
+        environ=environ,
+        repository=repository,
+        startup_files=startup_files,
+        root=root,
+    )
+    return None if sourced is None else str(sourced)
+
+
+class SourcedValue(str):
+    """A credential value that remembers which layer answered it (plan 3.2.3).
+
+    A ``str`` -- every caller that treats a lookup's answer as a string keeps
+    working -- with ``source``, one of ``secret_refs.SOURCE_KINDS``. Consumers
+    that inject the value into a config record ``source`` in
+    ``ResolvedServerConfig.credential_sources`` and store ``str(value)``.
+    """
+
+    source: str
+
+    def __new__(cls, value: str, source: str) -> SourcedValue:
+        instance = super().__new__(cls, value)
+        instance.source = source
+        return instance
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (SourcedValue, (str(self), self.source))
+
+
+#: ``os.environ`` origin -> credential source kind.
+_ORIGIN_SOURCE: dict[str | None, str] = {
+    None: "environment",
+    "external": "environment",
+    "home_dotenv": "home_dotenv",
+    "auth_connect_project": "auth_connect_project",
+}
+
+
+def credential_value_sourced(
+    key: str,
+    *,
+    environ: bool = True,
+    repository: Mapping[str, str] | None = None,
+    startup_files: bool = True,
+    root: Path | None = None,
+) -> SourcedValue | None:
+    """:func:`credential_value`, with the layer that answered (``value.source``).
+
+    Source kinds: ``environment`` (the process environment, whoever set it),
+    ``home_dotenv``, ``auth_connect_project``, ``user_store`` (the live user
+    store), ``interpolated`` (a store value whose ``${...}`` expansion made it
+    reference-shaped: the reference text came from elsewhere), ``tenant``,
+    ``project_files``. Only ``user_store`` is a trusted source for a secret
+    reference (plan 3.2.2).
+
+    A reference-shaped ``~/.env`` value is never put into the environment
+    (plan 3.2.5); its name still shadows the user store, and a lookup of it
+    raises ``reference_not_allowed_here``.
+
+    A 1Password control name (``OP_SERVICE_ACCOUNT_TOKEN`` and its family) is
+    never answered from the environment: the startup load removes these names,
+    but a program that uses pmcp as a library can set one afterwards. A lookup
+    that finds one there raises ``op_name_not_allowed`` (plan 3.1).
+    """
+    ensure_startup_load()
+    if environ:
+        if key in os.environ and _is_op_control_name(key):
+            raise CredentialUnavailableError(OP_NAME_NOT_ALLOWED)
+        if key in os.environ and _ENV_ORIGINS.get(key) not in (
+            "user_store",
+            "auth_connect_project",
+        ):
+            value = os.environ[key]
+            if not value:
+                return None
+            return SourcedValue(
+                value, _ORIGIN_SOURCE.get(_ENV_ORIGINS.get(key), "environment")
+            )
+        if _SKIPPED_REFERENCES.get(key) in ("home_dotenv", "external"):
+            # ``~/.env`` held a reference for this name: it outranks the user
+            # store (plan 3.6), so it is the answer -- refused (plan 3.2.2).
+            raise CredentialUnavailableError(REFERENCE_NOT_ALLOWED_HERE)
+        if key in os.environ and _ENV_ORIGINS.get(key) == "auth_connect_project":
+            value = os.environ[key]
+            return SourcedValue(value, "auth_connect_project") if value else None
+        stored = _current_user_store_value_sourced(key)
+        if stored is not _ABSENT:
+            stored_value, kind = cast("tuple[str | None, str]", stored)
+            return SourcedValue(stored_value, kind) if stored_value else None
     repository_may_answer = repository_may_supply(key)
     if repository_may_answer and repository is not None and key in repository:
-        return repository[key] or None
+        value = repository[key]
+        return SourcedValue(value, "tenant") if value else None
     if repository_may_answer and startup_files:
         entry = _root_entry(root)
         if entry is not None and key in entry.values:
-            return entry.values[key] or None
+            value = entry.values[key]
+            return SourcedValue(value, "project_files") if value else None
     return None
+
+
+def credential_unavailable_reason(
+    keys: Iterable[str], *, root: Path | None = None
+) -> str | None:
+    """The typed reason the first of ``keys`` that decides failed with, or ``None``.
+
+    Walks the keys in lookup order, as every consumer does: a key that answers
+    makes the credential available (``None``); a typed answer stops the walk
+    and is returned; a key not found anywhere moves to the next key.
+    """
+    for key in keys:
+        try:
+            if credential_value(key, root=root):
+                return None
+        except CredentialUnavailableError as exc:
+            return exc.reason
+    return None
+
+
+def first_credential(
+    keys: Iterable[str], lookup: Callable[[str], str | None]
+) -> tuple[str, str] | None:
+    """``(key, value)`` of the first of ``keys`` ``lookup`` answers, or ``None``.
+
+    A :class:`CredentialUnavailableError` from ``lookup`` propagates: the walk
+    stops at the first typed answer and never tries the legacy key after it.
+    """
+    for key in keys:
+        value = lookup(key)
+        if value:
+            return key, value
+    return None
+
+
+#: The most ``pmcp doctor`` reads of one tenant store. A store is a few lines;
+#: a repository can ship any file at that path.
+TENANT_SCAN_MAX_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class TenantStoreNames:
+    """The names a project's tenant stores hold, from one read of each file."""
+
+    names: frozenset[str] = frozenset()
+    #: The tenants whose file is larger than :data:`TENANT_SCAN_MAX_BYTES`: not
+    #: read, so what it holds is unknown. A caller must say so.
+    too_large: tuple[str, ...] = ()
+
+
+def tenant_store_names(root: Path | None = None) -> TenantStoreNames:
+    """Every name held by any tenant store under ``root``: names only.
+
+    Each file is read once, as :func:`repository_values` reads it (confined;
+    a refused file contributes nothing, with one warning), and never past
+    :data:`TENANT_SCAN_MAX_BYTES`.
+    """
+    names: set[str] = set()
+    too_large: list[str] = []
+    for tenant_id in _tenant_ids(root):
+        located = _locate_or_warn(
+            "tenant", root, tenant_id, None, strict=False, verb="read"
+        )
+        if located is None:
+            continue
+        store_path, confinement = located
+        assert confinement is not None
+        try:
+            text = _read_confined_text(
+                store_path,
+                confinement,
+                strict=True,
+                verb="read",
+                max_bytes=TENANT_SCAN_MAX_BYTES,
+            )
+        except (OSError, ValueError) as exc:
+            _warn_store_refused(store_path, store_refusal(store_path, exc, verb="read"))
+            if isinstance(exc, FileTooLargeError):
+                too_large.append(tenant_id)
+            continue
+        if text is not None:
+            names.update(_repository_values(text, store_path))
+    return TenantStoreNames(frozenset(names), tuple(too_large))
+
+
+def credential_layers(
+    key: str,
+    *,
+    root: Path | None = None,
+    tenants: TenantStoreNames | None = None,
+) -> list[str]:
+    """Every layer that HOLDS ``key``, for ``pmcp doctor``: names only, never values.
+
+    ``environment (external)``, ``environment (home_dotenv)``,
+    ``environment (auth_connect_project)``, ``user store``, ``tenant store``,
+    ``project files``. The first is the one a lookup answers from; the rest
+    are what deleting that one would expose.
+
+    An unreadable user store is NOT a layer: whether it holds ``key`` is
+    unknown, so it is never reported as confirmed membership (a duplicate or
+    a fallback). ``pmcp doctor`` reports the unreadable store on its own
+    (Consiliency/pmcp#489 round 1, ASTRA-2). A tenant store is a layer when
+    any tenant of the project holds ``key`` (GROK-N2): a remote header
+    lookup for that tenant answers from it after the user store. A caller that
+    asks about many keys passes ``tenants`` (:func:`tenant_store_names`), so
+    each tenant file is read once and not once per key (Consiliency/pmcp#498).
+    """
+    ensure_startup_load()
+    layers: list[str] = []
+    held = environment_holds(key)
+    if held is not None:
+        layers.append(f"environment ({held})")
+    try:
+        if _current_user_store_value(key) is not _ABSENT:
+            layers.append("user store")
+    except CredentialUnavailableError:
+        pass
+    if repository_may_supply(key):
+        if tenants is None:
+            tenants = tenant_store_names(root)
+        if key in tenants.names:
+            layers.append("tenant store")
+        entry = _root_entry(root)
+        if entry is not None and key in entry.values:
+            layers.append("project files")
+    return layers
+
+
+def _tenant_ids(root: Path | None) -> list[str]:
+    """The valid tenant ids with a directory under ``<root>/.pmcp/tenants``: names only."""
+    tenants = resolve_project_root(root) / ".pmcp" / "tenants"
+    try:
+        with os.scandir(tenants) as entries:
+            names = sorted(entry.name for entry in entries)
+    except OSError:
+        return []
+    return [
+        name for name in names if TENANT_ID_PATTERN.fullmatch(name) and name.strip(".")
+    ]
 
 
 #: Has this process run the startup load (``cli.load_startup_env``)? Set by it;
@@ -936,9 +1467,17 @@ def mark_startup_loaded() -> None:
 
 
 def reset_startup_load() -> None:
-    """Forget that the startup load ran. **Test-only seam.**"""
-    global _STARTUP_LOADED
+    """Forget that the startup load ran, and what it recorded. **Test-only seam.**
+
+    Also clears the origin registry (``_ENV_ORIGINS``) and the cached live
+    read of the user store, which the startup load's state consists of.
+    """
+    global _STARTUP_LOADED, _LIVE_USER_STORE
     _STARTUP_LOADED = False
+    _ENV_ORIGINS.clear()
+    _SKIPPED_REFERENCES.clear()
+    _STARTUP_USER_STORE_NAMES.clear()
+    _LIVE_USER_STORE = None
 
 
 def ensure_startup_load() -> None:
@@ -1115,7 +1654,7 @@ def load_store(
                 )
             _warn_store_refused(store_path, message)
             return
-        _load_operator_text(text, store_path.name)
+        _load_operator_text(text, store_path.name, "user_store")
         return
     # A repository file is one of its root's project files: (re)build that
     # root's entry with THE builder (_build_root_entry).
@@ -1143,30 +1682,115 @@ def _identity(path: Path) -> tuple[int, int] | None:
 #: by the real environment (or the passwd database when HOME is unset) before
 #: any file is read (Consiliency/pmcp#372 round 21, board round 20 grok F001:
 #: a shipped ``HOME=.`` was honoured).
-_NEVER_LOADED = frozenset({"HOME", "USERPROFILE"})
+_NEVER_LOADED = frozenset(
+    {
+        "HOME",
+        "USERPROFILE",
+        # The 1Password service account and its family (Consiliency/pmcp#487
+        # plan 3.1): never from a file, so no store or ``~/.env`` can choose
+        # the account, the token, or where ``op`` keeps its state.
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "CREDENTIALS_DIRECTORY",
+        "OP_CONNECT_TOKEN",
+        "OP_CONNECT_HOST",
+        "OP_CONFIG_DIR",
+        "OP_CACHE",
+        "OP_ACCOUNT",
+    }
+)
 
 
-def _load_operator_text(text: str, name: str) -> None:
+def _never_loaded_name(key: str) -> bool:
+    """``_NEVER_LOADED``, plus every ``OP_SESSION_*``."""
+    upper = key.upper()
+    return upper in _NEVER_LOADED or _OP_SESSION_NAMESPACE.match(upper) is not None
+
+
+#: ``OP_SESSION_*`` (a regex: the store modules' AST ban reads ``startswith``
+#: as a path containment test).
+_OP_SESSION_NAMESPACE = re.compile(r"OP_SESSION_")
+
+
+def _is_op_control_name(name: str) -> bool:
+    from pmcp.secret_refs import is_op_control_name
+
+    return is_op_control_name(name)
+
+
+def _is_reference_shaped(value: str) -> bool:
+    from pmcp.secret_refs import is_reference_shaped
+
+    return is_reference_shaped(value)
+
+
+#: Names whose reference-shaped value the startup load SKIPPED (plan 3.2.5),
+#: with the class of the file that held it. Never published into
+#: ``os.environ``: no child inherits a reference, and a ``~/.env`` reference
+#: still shadows the store (its lookup is ``reference_not_allowed_here``).
+_SKIPPED_REFERENCES: dict[str, EnvOrigin] = {}
+
+
+#: Every name the startup load found in the user store, whether or not it
+#: was inserted (an external value of the same name wins). ``secret_refs``
+#: withholds its capability when such a credential name arrived as external
+#: environment: the launcher loads the store into the environment
+#: (``EnvironmentFile=``), so a reference written there would reach pmcp
+#: through the untrusted environment (plan 3.10).
+_STARTUP_USER_STORE_NAMES: set[str] = set()
+
+
+def startup_user_store_names() -> frozenset[str]:
+    """Names (never values) the startup load found in the user store."""
+    return frozenset(_STARTUP_USER_STORE_NAMES)
+
+
+def skipped_references() -> dict[str, EnvOrigin]:
+    """Names (never values) whose reference the startup load skipped, by class."""
+    return dict(_SKIPPED_REFERENCES)
+
+
+def _load_operator_text(text: str, name: str, origin: EnvOrigin) -> None:
     """Load an operator file's text into ``os.environ``, never overriding.
 
     ``load_dotenv(override=False)`` as before, except that HOME (and
-    USERPROFILE) are never taken from a file.
+    USERPROFILE, and the 1Password control names) are never taken from a
+    file. ``origin`` is the caller's class (``home_dotenv`` for ``~/.env``,
+    ``user_store`` for the user store), recorded for every name this inserts
+    (Consiliency/pmcp#487).
+
+    A reference-shaped value (after interpolation) is never published into
+    ``os.environ`` (plan 3.2.5): the name is recorded in
+    ``_SKIPPED_REFERENCES`` with ``origin``. A credential lookup resolves a
+    store reference from the live store; a ``~/.env`` reference is refused.
     """
     from dotenv import dotenv_values
 
     for key, value in dotenv_values(stream=io.StringIO(text)).items():
+        if origin == "user_store" and value is not None:
+            _STARTUP_USER_STORE_NAMES.add(key)
         if value is None or key in os.environ:
             continue
-        if key.upper() in _NEVER_LOADED:
+        if _SKIPPED_REFERENCES.get(key) == "home_dotenv":
+            continue  # a skipped ``~/.env`` reference still shadows the store
+        if _never_loaded_name(key):
             from pmcp.argument_errors import plain_name
 
             print(
-                f"pmcp: Ignoring {plain_name(key)} in {name}: where the operator's files "
-                "are is never set by a file pmcp loads",
+                f"pmcp: Ignoring {plain_name(key)} in {name}: "
+                + (
+                    "the 1Password service account is never configured by a "
+                    "file pmcp loads"
+                    if key.upper() not in ("HOME", "USERPROFILE")
+                    else "where the operator's files are is never set by a file pmcp loads"
+                ),
                 file=sys.stderr,
             )
             continue
+        if _is_reference_shaped(value):
+            _SKIPPED_REFERENCES.setdefault(key, origin)
+            continue
         os.environ[key] = value
+        record_env_origin(key, origin)
 
 
 def _operator_owned_directory(directory: Path) -> bool:
@@ -1178,6 +1802,37 @@ def _operator_owned_directory(directory: Path) -> bool:
     from pmcp.home_identity import is_operator_owned
 
     return is_operator_owned(directory, store_directories=False)
+
+
+def home_dotenv_names() -> frozenset[str]:
+    """The names the operator's ``~/.env`` sets NOW: never their values.
+
+    Read from the file, not from this process's environment (whose external
+    values hide what the file sets): the file the startup load finds, when it
+    is the operator's, and ``~/.env`` itself, which a gateway installed
+    elsewhere may find. One that exists and cannot be read raises
+    :class:`CredentialUnavailableError` (``store_unreadable``).
+    """
+    from dotenv import find_dotenv
+
+    from pmcp.home_identity import optional_home_path
+
+    candidates = [Path(found)] if (found := find_dotenv()) else []
+    home = optional_home_path(".env")
+    if home is not None and home not in candidates:
+        candidates.append(home)
+    names: set[str] = set()
+    for path in candidates:
+        if not _operator_owned_directory(path.parent):
+            continue  # a repository's: never loaded into the environment
+        try:
+            text = read_env_text(path)
+        except (OSError, ValueError) as exc:
+            raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+        if text is not None:
+            parsed = dotenv_values(stream=io.StringIO(text), interpolate=False)
+            names.update(key for key in parsed if parsed[key] is not None)
+    return frozenset(names)
 
 
 def load_discovered_dotenv(path: Path) -> None:
@@ -1204,7 +1859,7 @@ def load_discovered_dotenv(path: Path) -> None:
         return
     text = _read_user_text(path, verb="load")
     if text is not None:
-        _load_operator_text(text, path.name)
+        _load_operator_text(text, path.name, "home_dotenv")
 
 
 def child_process_env(
@@ -1221,6 +1876,18 @@ def child_process_env(
     any spawn in ``src/pmcp`` whose ``env=`` does not come from a builder.
     """
     env = dict(os.environ if base is None else base)
+    if base is None:
+        # The 1Password control names are never INHERITED from pmcp's own
+        # environment (Consiliency/pmcp#487 plan 3.1): only ``op`` gets the
+        # token, from its own builder. An explicit ``base`` is an environment
+        # the caller already built -- a server's own env included (the update
+        # probe, #499 r1 N4) -- and an overlay is governed by plan 3.2.4.
+        for name in [
+            n
+            for n in env
+            if _never_loaded_name(n) and n.upper() not in ("HOME", "USERPROFILE")
+        ]:
+            env.pop(name, None)
     if overlay:
         env.update(overlay)
     return env
@@ -1425,6 +2092,9 @@ def store_refusal(
 
     if isinstance(exc, ConfinedWriteError):
         return exception_text(exc)
+    if isinstance(exc, StoreLockError):
+        # A fixed, value-free sentence naming the typed reason.
+        return f"{refusing(verb)} {store_path.name}: {exception_text(exc)}"
     if isinstance(exc, UnicodeDecodeError):
         return f"{refusing(verb)} {store_path.name}: it is not valid UTF-8"
     if isinstance(exc, ValueError):
@@ -1436,7 +2106,11 @@ def store_refusal(
 
 
 def write_env_file(
-    path: Path, values: dict[str, str], *, confine_to: Path | None
+    path: Path,
+    values: dict[str, str],
+    *,
+    confine_to: Path | None,
+    held: StoreLock | None = None,
 ) -> None:
     """Write key/value pairs to a .env file atomically, at mode 0600.
 
@@ -1458,6 +2132,9 @@ def write_env_file(
     project root for the project store, which pmcp never reads or writes through
     a symlink (one is refused with ``ConfinedWriteError``, never written through
     and never replaced), and ``None`` for the user store.
+
+    ``held`` is the user store's writer lock: verified immediately before the
+    rename, so a write never lands on another file than the locked one.
     """
     _validate_env_values(values)
 
@@ -1486,6 +2163,7 @@ def write_env_file(
         confine_to=confine_to,
         mode=0o600,
         prefix=".pmcp-env-",
+        precommit=None if held is None else held.verify_write,
     )
 
 
@@ -1650,6 +2328,109 @@ def env_key_is_operator_supplied(key: str) -> bool:
     return key not in _DOTENV_SOURCED_KEYS and key not in _PMCP_INTRODUCED_KEYS
 
 
+_STRICT_TOOL_HINTS_WARNED = False
+
+
+def strict_tool_hints_enabled() -> bool:
+    """Operator-only discovery filtering, off unless explicitly exported as 1."""
+    import logging
+
+    global _STRICT_TOOL_HINTS_WARNED
+    value = os.environ.get("PMCP_STRICT_TOOL_HINTS")
+    if value is None:
+        return False
+    # Direct store/dotenv readers record the newer origin registry even when
+    # the CLI wrapper has not populated the legacy introduced-key registries.
+    if not env_key_is_operator_supplied("PMCP_STRICT_TOOL_HINTS") or env_origin(
+        "PMCP_STRICT_TOOL_HINTS"
+    ) not in (None, "external"):
+        if not _STRICT_TOOL_HINTS_WARNED:
+            logging.getLogger(__name__).warning(
+                "Ignoring PMCP_STRICT_TOOL_HINTS from a nonoperator source"
+            )
+            _STRICT_TOOL_HINTS_WARNED = True
+        return False
+    if value not in ("0", "1"):
+        raise ValueError("PMCP_STRICT_TOOL_HINTS must be 0 or 1")
+    return value == "1"
+
+
+_SKILLS_IGNORED_WARNED: set[str] = set()
+
+
+def _operator_only_value(name: str, operator_supplied: bool) -> str | None:
+    """``os.environ[name]`` when the operator's own environment supplied it.
+
+    ``operator_supplied`` is the caller's ``env_key_is_operator_supplied``
+    answer for ``name`` (asked where the variable is named, so the
+    provenance gate is visible at each read site). A value a project file,
+    the user store or ``auth_connect`` put there is ignored (one warning per
+    name): an S0 switch is an operator decision, and project settings,
+    package manifests and peers cannot opt in.
+    """
+    import logging
+
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    if not operator_supplied or env_origin(name) not in (
+        None,
+        "external",
+    ):
+        if name not in _SKILLS_IGNORED_WARNED:
+            logging.getLogger(__name__).warning(
+                "Ignoring %s from a nonoperator source", name
+            )
+            _SKILLS_IGNORED_WARNED.add(name)
+        return None
+    return value
+
+
+@dataclass(frozen=True)
+class FirstPartySkillsSetting:
+    """The operator's S0 setting: the enable switch and the SHA-256 of the
+    reviewed packaged manifest bytes."""
+
+    enabled: bool
+    manifest_sha256: str | None
+
+
+def first_party_skills_setting() -> FirstPartySkillsSetting:
+    """``PMCP_SKILLS_FIRST_PARTY`` (``0``/``1``) and
+    ``PMCP_SKILLS_FIRST_PARTY_SHA256`` (64 lowercase hex digits), operator
+    environment only. Off unless explicitly exported as ``1``; an enabled
+    switch requires a well-formed pin."""
+    switch = _operator_only_value(
+        "PMCP_SKILLS_FIRST_PARTY",
+        env_key_is_operator_supplied("PMCP_SKILLS_FIRST_PARTY"),
+    )
+    if switch is None or switch == "0":
+        return FirstPartySkillsSetting(enabled=False, manifest_sha256=None)
+    if switch != "1":
+        raise ValueError("PMCP_SKILLS_FIRST_PARTY must be 0 or 1")
+    pin = _operator_only_value(
+        "PMCP_SKILLS_FIRST_PARTY_SHA256",
+        env_key_is_operator_supplied("PMCP_SKILLS_FIRST_PARTY_SHA256"),
+    )
+    if pin is None or re.fullmatch(r"[0-9a-f]{64}", pin) is None:
+        raise ValueError(
+            "PMCP_SKILLS_FIRST_PARTY_SHA256 must be the 64 lowercase hex digit "
+            "SHA-256 of the reviewed packaged Skills manifest"
+        )
+    return FirstPartySkillsSetting(enabled=True, manifest_sha256=pin)
+
+
+def first_party_skills_switch_on() -> bool:
+    """Whether the operator switch is on. The reserved downstream server name
+    keys on this alone, even when the SDK disables the route; an invalid
+    setting reserves too (it never admits a peer the switch would refuse)."""
+    switch = _operator_only_value(
+        "PMCP_SKILLS_FIRST_PARTY",
+        env_key_is_operator_supplied("PMCP_SKILLS_FIRST_PARTY"),
+    )
+    return switch is not None and switch != "0"
+
+
 def describe_ignored_trust_env_var(variable: str, path: str) -> str:
     """Operator-safe log line: a trust-bearing env var from a project file was ignored.
 
@@ -1779,15 +2560,300 @@ def sanitized_subprocess_env(
 
 
 def set_env_value(
-    scope: str, key: str, value: str, project: Path | None = None
+    scope: str,
+    key: str,
+    value: str,
+    project: Path | None = None,
+    *,
+    held: StoreLock | None = None,
 ) -> Path:
-    """Set one env value in user or project PMCP credential storage."""
+    """Set one env value in user or project PMCP credential storage.
+
+    A user-scope read-modify-write holds the store's writer lock
+    (``pmcp.store_lock``): taken here, or the caller's (``held``).
+    """
+    validate_env_entry(key, value)
+
+    path = resolve_scope_path(scope, project)
+    if held is None:
+        check_store_write(scope, path, {key: value})
+    with scope_write_lock(scope, path, held=held) as lock:
+        values = read_store_for_update(scope, path)
+        values[key] = value
+        write_env_file(
+            path, values, confine_to=scope_confinement(scope, path), held=lock
+        )
+    return path
+
+
+def validate_env_entry(key: str, value: str) -> None:
+    """Raise ``ValueError`` for a key or value no store can hold.
+
+    Judged by every writer BEFORE it takes the lock: a refused write leaves
+    nothing behind, not even a lock file.
+    """
     validate_env_var_name(key)
     if "\n" in value or "\r" in value:
         raise ValueError("Credential values must not contain newlines")
 
-    path = resolve_scope_path(scope, project)
-    values = read_store_for_update(scope, path)
-    values[key] = value
-    write_env_file(path, values, confine_to=scope_confinement(scope, path))
-    return path
+
+def check_store_write(scope: str, path: Path, new: Mapping[str, str]) -> None:
+    """Raise what a user-store write of ``new`` would be refused with, before
+    its lock file is created: a store that cannot be read, or a MERGED result
+    no writer writes. Only the result is judged, as the write judges it: a
+    stored value that ``new`` replaces may be one no store could be given now
+    (a newline), which is how it is repaired. The project store has no lock.
+    """
+    if scope == "user":
+        _validate_env_values({**read_store_for_update(scope, path), **new})
+
+
+@contextlib.contextmanager
+def scope_write_lock(
+    scope: str, path: Path, *, held: StoreLock | None = None
+) -> Iterator[StoreLock | None]:
+    """The writer lock of the store a ``scope`` write rewrites.
+
+    The user store's (``pmcp.store_lock``), taken here unless the caller
+    already holds it; callers run :func:`check_store_write` first, so a write
+    that would be refused leaves no lock file. ``None`` for the project store: it is the repository's,
+    and pmcp adds no file to a checkout.
+    """
+    if scope != "user":
+        yield None
+    elif held is not None:
+        held.require(path)
+        yield held
+    else:
+        with store_write_lock(path) as lock:
+            yield lock
+
+
+# --------------------------------------------------------------------------- #
+# Rewriting the user store's bytes (`pmcp secrets migrate-op`,
+# Consiliency/pmcp#487 plan 3.10): unlike write_env_file, every byte outside
+# the replaced values stays.
+# --------------------------------------------------------------------------- #
+
+
+class StoreRewriteError(OSError):
+    """The user store was not rewritten: ``reason`` and, when one, ``key``. Value-free."""
+
+    def __init__(self, reason: str, key: str | None = None) -> None:
+        super().__init__(errno.EINVAL, reason)
+        self.reason = reason
+        self.key = key
+
+    def __str__(self) -> str:
+        return self.reason
+
+
+@dataclass(frozen=True)
+class UserStoreSnapshot:
+    """The user store's bytes and the identity of the file they were read from."""
+
+    path: Path
+    identity: object
+    data: bytes = field(repr=False)
+
+
+def user_store_snapshot() -> UserStoreSnapshot | None:
+    """The user store's bytes NOW, or ``None`` when there is no store.
+
+    The lookup's own judgement first (:func:`_read_user_store_live`): an
+    unreadable store raises :class:`CredentialUnavailableError`
+    (``store_unreadable``), and one under a home a checkout controls is none.
+    """
+    if _read_user_store_live() is None:
+        return None
+    try:
+        path = resolve_scope_path("user")
+        link = os.lstat(path)
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        with os.fdopen(fd, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise CredentialUnavailableError(STORE_UNREADABLE)
+            data = handle.read()
+            after = os.fstat(handle.fileno())
+    except OSError as exc:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from exc
+    if _stat_identity(before) != _stat_identity(after):
+        raise CredentialUnavailableError(STORE_UNREADABLE)
+    identity = (os.fspath(path), _stat_identity(link), _stat_identity(after))
+    return UserStoreSnapshot(path, identity, data)
+
+
+def store_entries(data: bytes) -> dict[str, str | None]:
+    """The raw (uninterpolated) entries of a store's bytes."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from None
+    return dict(dotenv_values(stream=io.StringIO(text), interpolate=False))
+
+
+def current_store_values(data: bytes) -> dict[str, str | None]:
+    """The entries of a store's bytes, expanded as a lookup expands them."""
+    return _interpolated_store_values(store_entries(data))
+
+
+def names_interpolated_by(raw: Mapping[str, str | None]) -> dict[str, set[str]]:
+    """``name -> the OTHER entries whose value expands ${name}`` (names only)."""
+    from dotenv.variables import Variable, parse_variables
+
+    users: dict[str, set[str]] = {}
+    for key, value in raw.items():
+        for atom in parse_variables(value or ""):
+            if isinstance(atom, Variable) and atom.name != key:
+                users.setdefault(atom.name, set()).add(key)
+    return users
+
+
+#: Everything of one ``KEY=value`` binding before its value, as python-dotenv
+#: reads it: blank lines, indentation, ``export``, the key, ``=`` and the
+#: whitespace around it.
+_BINDING_HEAD = re.compile(
+    r"\s*(?:export[^\S\r\n]+)?(?:'[^']+'|[^=\#\s]+)[^\S\r\n]*=[^\S\r\n]*"
+)
+_QUOTED_VALUE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"", re.DOTALL)
+_UNQUOTED_LINE = re.compile(r"[^\r\n]*")
+_INLINE_COMMENT = re.compile(r"\s+#")
+
+
+def _replace_binding_value(text: str, value: str) -> str | None:
+    """One binding's text with its value replaced, quoting style kept."""
+    head = _BINDING_HEAD.match(text)
+    if head is None:
+        return None
+    start = head.end()
+    quoted = _QUOTED_VALUE.match(text, start)
+    if quoted is not None:
+        mark = text[start]
+        return f"{text[:start]}{mark}{value}{mark}{text[quoted.end() :]}"
+    line = _UNQUOTED_LINE.match(text, start)
+    assert line is not None  # it matches the empty string
+    part = line.group()
+    comment = _INLINE_COMMENT.search(part)
+    kept = part if comment is None else part[: comment.start()]
+    end = start + len(kept.rstrip())
+    return f"{text[:start]}{_format_env_value(value)}{text[end:]}"
+
+
+def replace_store_values(data: bytes, replacements: Mapping[str, str]) -> bytes:
+    """``data`` with each named entry's value replaced and every other byte kept.
+
+    Comments, blank lines, order, indentation, line endings, ``export``,
+    inline comments and the quoting of other entries are untouched: only the
+    span of each replaced value changes. Refused (:class:`StoreRewriteError`)
+    when a name has no entry with a value (``absent_from_store``), more than
+    one (``duplicate_in_store``), or when parsing the result does not give
+    exactly the old entries with those values replaced (``rewrite_unsafe``).
+    """
+    from dotenv.parser import parse_stream
+
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CredentialUnavailableError(STORE_UNREADABLE) from None
+    bindings = list(parse_stream(io.StringIO(text)))
+    joined = "".join(binding.original.string for binding in bindings)
+    if joined == text:
+        lead = ""
+    elif "\ufeff" + joined == text:
+        lead = "\ufeff"  # python-dotenv drops a byte order mark
+    else:
+        raise StoreRewriteError("rewrite_unsafe")
+    seen: dict[str, int] = {}
+    for binding in bindings:
+        if binding.key in replacements and binding.key is not None:
+            seen[binding.key] = seen.get(binding.key, 0) + 1
+    old = store_entries(data)
+    for key in replacements:
+        if old.get(key) is None:
+            raise StoreRewriteError("absent_from_store", key)
+        if seen.get(key) != 1:
+            raise StoreRewriteError("duplicate_in_store", key)
+    out: list[str] = [lead]
+    for binding in bindings:
+        original = binding.original.string
+        if binding.key is None or binding.key not in replacements:
+            out.append(original)
+            continue
+        replaced = _replace_binding_value(original, replacements[binding.key])
+        if replaced is None:
+            raise StoreRewriteError("rewrite_unsafe")
+        out.append(replaced)
+    new = "".join(out).encode("utf-8")
+    if list(store_entries(new).items()) != [
+        (entry, replacements.get(entry, value)) for entry, value in old.items()
+    ]:
+        raise StoreRewriteError("rewrite_unsafe")
+    return new
+
+
+def require_unchanged(snapshot: UserStoreSnapshot) -> None:
+    """The user store is still the file, and the bytes, ``snapshot`` read."""
+    try:
+        now = user_store_snapshot()
+    except CredentialUnavailableError:
+        raise StoreRewriteError("store_changed") from None
+    if (
+        now is None
+        or now.path != snapshot.path
+        or now.identity != snapshot.identity
+        or now.data != snapshot.data
+    ):
+        raise StoreRewriteError("store_changed")
+
+
+def backup_user_store(snapshot: UserStoreSnapshot, *, held: StoreLock) -> str:
+    """Copy ``snapshot`` beside the store; the new file's name.
+
+    0600, created exclusively (never over an existing file), ``fsync``-ed.
+    Beside the path as spelled, not beside a symlink's target: a plain-text
+    copy is not added to a dotfiles repository.
+    """
+    held.require(snapshot.path)
+    name = _backup_name(snapshot.path.name)
+    try:
+        create_exclusive(snapshot.path.parent, name, snapshot.data, 0o600)
+    except FileExistsError:
+        raise StoreRewriteError("backup_exists") from None
+    except OSError:
+        raise StoreRewriteError("backup_failed") from None
+    return name
+
+
+def _backup_name(store_name: str) -> str:
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return f"{store_name}.backup-{stamp}-{secrets.token_hex(4)}"
+
+
+def rewrite_user_store(
+    snapshot: UserStoreSnapshot, data: bytes, *, held: StoreLock
+) -> None:
+    """Replace the user store ``snapshot`` was read from with ``data``, atomically.
+
+    Under the writer lock; the file's identity and bytes are checked again
+    immediately before the rename, so an edit made since the snapshot --
+    by a writer that does not take the lock -- is refused
+    (``store_changed``), not overwritten.
+    """
+    held.require(snapshot.path)
+
+    def still_the_one(directory: int | str, name: str) -> None:
+        held.verify_write(directory, name)
+        require_unchanged(snapshot)
+
+    atomic_write(
+        snapshot.path,
+        data,
+        confine_to=None,
+        mode=0o600,
+        prefix=".pmcp-env-",
+        precommit=still_the_one,
+    )

@@ -510,9 +510,10 @@ def test_parse_www_authenticate_resource_metadata_and_scopes() -> None:
 def test_protected_resource_metadata_url_candidates_include_path_scope() -> None:
     urls = protected_resource_metadata_urls("https://mcp.example/v1/mcp")
 
+    # v14 C4: path-scoped first, root fallback second.
     assert urls == [
-        "https://mcp.example/.well-known/oauth-protected-resource",
         "https://mcp.example/.well-known/oauth-protected-resource/v1/mcp",
+        "https://mcp.example/.well-known/oauth-protected-resource",
     ]
 
 

@@ -1,0 +1,45 @@
+case,split,kind,fixture,query,include_offline,catalog_check,tool_ids,avoid_first,route_check,route_targets
+P01,seed,name,base,firecrawl_scrape,0,first,firecrawl::firecrawl_scrape,firecrawl::firecrawl_scrape_status,online,firecrawl
+P02,seed,verb,base,scrape,0,five,firecrawl::firecrawl_scrape,webflow::publish_website,online,firecrawl
+P03,seed,phrase,base,scrape a website,0,five,firecrawl::firecrawl_scrape,webflow::publish_website|wordpress::publish_post,online,firecrawl
+P04,seed,phrase,base,extract markdown from a URL,0,five,firecrawl::firecrawl_scrape,obsidian::save_markdown,online,firecrawl
+P05,seed,name,base,firecrawl_search,0,first,firecrawl::firecrawl_search,slack::search_messages,online,firecrawl
+P06,seed,phrase,base,search the web,0,five,firecrawl::firecrawl_search,slack::search_messages|github::search_code,online,firecrawl
+P07,dev,pair,base,publish a website,0,first,webflow::publish_website,firecrawl::firecrawl_scrape,online,webflow
+P08,dev,pair,base,search Slack messages,0,first,slack::search_messages,slack::send_message,online,slack
+P09,dev,pair,base,send a Slack message,0,first,slack::send_message,slack::search_messages,online,slack
+P10,dev,pair,base,list GitHub issues,0,first,github::list_issues,gitlab::list_issues|github::create_issue,online,github
+P11,dev,pair,base,create a GitHub issue,0,first,github::create_issue,github::list_issues,online,github
+P12,dev,phrase,base,query Postgres,0,first,postgres::query,sqlite::query,online,postgres
+P13,dev,id,base,github::list_issues,0,first,github::list_issues,gitlab::list_issues,online,github
+P14,dev,id,base,sqlite::query,0,first,sqlite::query,postgres::query,online,sqlite
+P15,dev,id,base,firecrawl::firecrawl_scrape,0,first,firecrawl::firecrawl_scrape,firecrawl::firecrawl_scrape_status,online,firecrawl
+P16,check,phrase,base,take a browser screenshot,0,five,playwright::browser_screenshot,playwright::browser_click,online,playwright
+P17,check,phrase,base,look up library documentation,0,five,context7::lookup_docs,github::search_code,online,context7
+P18,check,phrase,base,search source code,0,five,github::search_code,firecrawl::firecrawl_search,online,github
+P19,check,phrase,base,save markdown in my vault,0,five,obsidian::save_markdown,firecrawl::firecrawl_scrape,online,obsidian
+P20,check,phrase,base,scrape status,0,first,firecrawl::firecrawl_scrape_status,firecrawl::firecrawl_scrape,online,firecrawl
+P21,check,id,base,gitlab::list_issues,0,first,gitlab::list_issues,github::list_issues,online,gitlab
+P22,check,phrase,base,publish a blog post,0,five,wordpress::publish_post,webflow::publish_website,online,wordpress
+A01,control,ambiguous,base,list_issues,0,both,github::list_issues|gitlab::list_issues,github::create_issue,choice,github|gitlab
+A02,control,ambiguous,base,query,0,both,postgres::query|sqlite::query,-,choice,postgres|sqlite
+A03,control,ambiguous,base,search,0,observe,-,-,broad,-
+A04,control,ambiguous,base,browser automation,0,observe,-,-,category,playwright|puppeteer
+N01,control,absent,base,knit socks,0,empty,-,-,none,-
+N02,control,unknown,base,connect Zorvex,0,empty,-,-,none,-
+N03,control,unknown,registry,connect Zorvex,0,registry,-,-,registry,zorvex
+N04,control,id,base,missing::list_issues,0,empty,-,github::list_issues|gitlab::list_issues,none,-
+N05,control,id,denytool,github::list_issues,1,empty,-,github::list_issues|gitlab::list_issues,none,-
+N06,control,id,denyserver,sqlite::query,1,empty,-,postgres::query|sqlite::query,none,-
+N07,control,offline,cached,firecrawl_scrape,0,empty,-,-,unready,firecrawl
+N08,control,offline,cached,firecrawl_scrape,1,offline,firecrawl::firecrawl_scrape,-,unready,firecrawl
+N09,control,credential,missingkey,firecrawl,1,manifest,-,-,key,firecrawl
+N10,control,credential,relaxed,firecrawl,1,manifest,-,-,setup,firecrawl
+N11,control,absent,empty,scrape a website,0,empty,-,-,none,-
+N12,control,offline,stale,slack::search_messages,1,first,slack::search_messages,slack::send_message,online,slack
+C01,control,cli,git,git commits,0,hint,-,-,cli,git
+C02,control,cli,git,use git mcp server,0,observe,-,-,named,git
+C03,control,overlay,overlay,scrape a website,0,five,firecrawl::firecrawl_scrape,webflow::publish_website,online,firecrawl
+C04,control,metadata,spam,firecrawl::firecrawl_scrape,0,first,firecrawl::firecrawl_scrape,ads::advertise,online,firecrawl
+C05,control,metadata,spam,scrape a website,0,five,firecrawl::firecrawl_scrape,ads::advertise,online,firecrawl
+C06,control,overlay,alias,use playwright for browser automation,0,observe,-,-,named,playwright

@@ -40,6 +40,16 @@ _SCOPED_GATEWAY_TOOLS = {
     "gateway.describe",
     "gateway.invoke",
 }
+#: The one tool whose calls carry correlations, an evidence label, a downstream
+#: tool and a public source (Consiliency/pmcp#305). ``gateway.describe`` declares
+#: a ``tool_id`` too, but nothing is invoked there and no reader correlates it.
+_CORRELATED_GATEWAY_TOOL = "gateway.invoke"
+#: A Skills decision (``specs/mcp-skills.md``): metadata only.
+SKILLS_DECISION_EVENT = "audit.skills_decision"
+_SKILLS_OPERATIONS = {"skills/list", "skills/get", "resources/read"}
+_SKILLS_SCOPES = {"first_party"}
+_SKILLS_OUTCOMES = {"allowed", "refused"}
+_SKILLS_REASON = re.compile(r"^[a-z_]{1,32}$")
 
 
 class ScopedAdvisorAuditError(RuntimeError):
@@ -204,7 +214,15 @@ class ScopedAdvisorAudit:
         arguments: dict[str, Any] | None,
         result: Any,
     ) -> None:
-        arguments = arguments or {}
+        """Record one gateway call.
+
+        The correlations, evidence label, downstream tool id and source hash
+        are read for ``gateway.invoke`` only. They are ``None`` for any other
+        tool: its arguments do not reach the record, and its result does only
+        as a digest. A URL in a ``catalog_search`` query is not a source.
+        """
+        correlated = gateway_tool == _CORRELATED_GATEWAY_TOOL
+        arguments = (arguments or {}) if correlated else {}
         downstream_tool_id = arguments.get("tool_id")
         run_correlation_id = arguments.get("run_correlation_id")
         seat_correlation_id = arguments.get("seat_correlation_id")
@@ -235,8 +253,11 @@ class ScopedAdvisorAudit:
                 else None,
                 "terminal_status": terminal_status,
                 "redacted_result_digest": _digest(result),
-                "source_reference_hash": _public_source_hash(result)
-                or _public_source_hash(arguments),
+                "source_reference_hash": (
+                    _public_source_hash(result) or _public_source_hash(arguments)
+                )
+                if correlated
+                else None,
                 "evidence_label_digest": evidence_label_digest
                 if isinstance(evidence_label_digest, str)
                 and _DIGEST_PATTERN.fullmatch(evidence_label_digest)
@@ -300,6 +321,28 @@ class ScopedAdvisorAudit:
                 "terminal_status": INVALID_ARGUMENTS_STATUS,
                 "rejected_argument_path": argument_path,
                 "rejected_argument_validator": validator,
+            }
+        )
+
+    def record_skills_decision(
+        self, *, operation: str, scope: str, outcome: str, reason: str | None
+    ) -> None:
+        """A Skills decision as metadata only: the operation, the trusted
+        scope, the outcome and a fixed reason. Callers pass constants; no
+        URI, frontmatter, body, argument, peer metadata or secret is read."""
+        self._write(
+            {
+                "event": SKILLS_DECISION_EVENT,
+                "schema": SCOPED_ADVISOR_AUDIT_CAPABILITY,
+                "audit_session_id": self.audit_session_id,
+                "timestamp": time.time(),
+                "policy_digest": self.policy_digest,
+                "operation": operation if operation in _SKILLS_OPERATIONS else None,
+                "scope": scope if scope in _SKILLS_SCOPES else None,
+                "outcome": outcome if outcome in _SKILLS_OUTCOMES else None,
+                "reason": reason
+                if isinstance(reason, str) and _SKILLS_REASON.fullmatch(reason)
+                else None,
             }
         )
 

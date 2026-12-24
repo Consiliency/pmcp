@@ -642,6 +642,14 @@ servers:
     # PMCP persists/looks up the credential under a namespaced storage key.
     secret_key: "BRIGHTDATA_API_TOKEN"
     env_instructions: "Set API_TOKEN to your Bright Data API key (optional: WEB_UNLOCKER_ZONE, BROWSER_ZONE, PRO_MODE, GROUPS, TOOLS)"
+    # One GET with the key in a header; 401 is Bright Data's documented answer
+    # for a key that is not valid (observed 2026-11-08, Consiliency/pmcp#487).
+    auth_check:
+      host: api.brightdata.com
+      path: /zone/get_active_zones
+      header: Authorization
+      scheme: Bearer
+      rejected_status: 401
 
   # === AI & LLM ===
 
@@ -674,7 +682,7 @@ servers:
     args: ["pangram-mcp"]
     requires_api_key: true
     env_var: "PANGRAM_API_KEY"
-    env_instructions: "Get an API key from https://pangram.com and set PANGRAM_API_KEY (e.g. `pmcp secrets set PANGRAM_API_KEY <key>`, or an op:// descriptor in the operator overlay)"
+    env_instructions: "Get an API key from https://pangram.com and set PANGRAM_API_KEY (e.g. `pmcp secrets set PANGRAM_API_KEY --scope user`, which prompts for the key, or an op:// descriptor in the operator overlay)"
 
   # === Finance & Data ===
 

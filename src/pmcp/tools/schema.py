@@ -36,6 +36,7 @@ from typing import Any
 import jsonschema
 from jsonschema.exceptions import best_match
 from pydantic import BaseModel
+from referencing import Registry
 
 #: Advertised for gateway tools that take no arguments at all.
 NO_ARGUMENTS_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
@@ -63,6 +64,20 @@ GATE_VALIDATOR = jsonschema.validators.extend(
         "number", _is_json_number
     ),
 )
+#: An empty registry: the gate never retrieves a schema it was not given.
+_OFFLINE_REGISTRY: Registry = Registry()
+#: Keywords that name or resolve schema resources. Gateway argument schemas
+#: are flat local projections, so any of these is refused, never resolved.
+_RESOURCE_KEYWORDS = frozenset(
+    {
+        "$id",
+        "$anchor",
+        "$dynamicRef",
+        "$dynamicAnchor",
+        "$recursiveRef",
+        "$recursiveAnchor",
+    }
+)
 _NULL_SCHEMA: dict[str, Any] = {"type": "null"}
 
 
@@ -82,14 +97,27 @@ def input_schema_for(model: type[BaseModel] | None) -> dict[str, Any]:
 
 
 def _normalize(node: Any, defs: dict[str, Any]) -> Any:
-    """Inline ``$ref``s, drop ``title``s, and canonicalise nullable ``anyOf``s."""
+    """Inline local ``$defs`` refs, drop titles, and canonicalise nullable unions.
+
+    Reject every other reference locally; gateway schema derivation never
+    fetches references. Downstream schemas are data and do not enter this path.
+    """
     if isinstance(node, list):
         return [_normalize(item, defs) for item in node]
     if not isinstance(node, dict):
         return node
+    resource_keys = _RESOURCE_KEYWORDS.intersection(node)
+    if resource_keys:
+        raise ValueError(
+            f"unsupported keyword in gateway tool schema: {sorted(resource_keys)[0]}"
+        )
     if "$ref" in node:
         ref = node["$ref"]
-        if not ref.startswith(_REF_PREFIX):
+        if (
+            not isinstance(ref, str)
+            or not ref.startswith(_REF_PREFIX)
+            or ref[len(_REF_PREFIX) :] not in defs
+        ):
             raise ValueError(f"unsupported $ref in gateway tool schema: {ref}")
         target = _normalize(deepcopy(defs[ref[len(_REF_PREFIX) :]]), defs)
         siblings = _normalize({k: v for k, v in node.items() if k != "$ref"}, defs)
@@ -200,7 +228,9 @@ def gate_error_for(
     raw error: a refused value always yields an error, so a refusal is never
     lost (nor left out of the audit).
     """
-    errors = list(GATE_VALIDATOR(schema).iter_errors(instance))
+    errors = list(
+        GATE_VALIDATOR(schema, registry=_OFFLINE_REGISTRY).iter_errors(instance)
+    )
     if not errors:
         return None
     chosen: jsonschema.ValidationError | None

@@ -7,23 +7,43 @@ import re
 import string
 import time
 import asyncio
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+import bisect
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from itertools import product
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from urllib.error import HTTPError
-from urllib.parse import ParseResult, parse_qsl, quote, urlparse, urlunparse
+from urllib.parse import (
+    ParseResult,
+    parse_qsl,
+    quote,
+    urlparse,
+    unquote,
+    unquote_to_bytes,
+    urlsplit,
+    urlunparse,
+    urlunsplit,
+)
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import aiohttp
 import jwt
 from jwt import PyJWKSet
 
+from pmcp.secret_registry import redact_registered
 from pmcp.argument_errors import exception_text, safe_exc_info
 from pmcp.keyword_matcher import key_start_pattern, redact_keyword_values
-from pmcp.parsing import load_json
-from pmcp.redaction_additive import redact_additive
+from pmcp.parsing import encodable, load_json
+from pmcp.redaction_additive import (
+    Edit,
+    carried_view_spans,
+    make_edit,
+    redact_additive,
+    work,
+)
 from pmcp.types import AuthChallengeInfo, AuthMetadataInfo, UrlElicitationInfo
 
 
@@ -105,6 +125,16 @@ class AuthMessage:
     INVALID_TOKEN = AuthText("Invalid token.")
     MISSING_SCOPES = AuthText("Missing required scope(s): {scopes}")
     RS_JWKS_NOT_CONFIGURED = AuthText("Resource Server JWKS is not configured.")
+    # -- principal binding (v14 C5, 401 `invalid_token`): the selected claim
+    # of a verified token cannot name a session owner. Value-free: the claim's
+    # value never appears, and its name is the operator's configuration.
+    PRINCIPAL_CLAIM_MISSING = AuthText("The token's principal claim is missing.")
+    PRINCIPAL_CLAIM_NOT_STRING = AuthText(
+        "The token's principal claim is not a string."
+    )
+    PRINCIPAL_CLAIM_BLANK = AuthText(
+        "The token's principal claim is empty or only whitespace."
+    )
     # -- JWKS availability (503 `temporarily_unavailable`) --
     JWKS_BACKING_OFF = AuthText("JWKS refresh recently failed for {url}; backing off.")
     JWKS_FETCH_FAILED = AuthText("JWKS fetch failed for {url}.")
@@ -164,6 +194,9 @@ class AuthMessage:
     RESOURCE_SERVER_NEEDS_CONFIG = AuthText(
         "resource-server auth mode requires issuer, JWKS URL, and audience."
     )
+    RESOURCE_SERVER_ISSUER_NOT_STRING = AuthText(
+        "resource-server auth mode requires the issuer to be a single string."
+    )
     JWKS_URL_NOT_USABLE = AuthText(
         "The JWKS URL must be an absolute http(s) URL without whitespace."
     )
@@ -179,6 +212,35 @@ class AuthMessage:
         "Protected-resource metadata needs a canonical resource: set "
         "resource_server_audience (--oauth-audience) or an absolute "
         "protected_resource_metadata_url."
+    )
+    # -- authorization discovery (v14 C4) --
+    METADATA_URL_REQUIRED = AuthText(
+        "resource-server auth mode with an audience that is not an absolute "
+        "http(s) URL requires an explicit protected_resource_metadata_url "
+        "(--protected-resource-metadata-url)."
+    )
+    METADATA_URL_NOT_SERVABLE = AuthText(
+        "The protected-resource metadata URL must be printable ASCII with no "
+        "quote, backslash or whitespace, and its path must be non-empty, "
+        "without a percent sign or dot segment, and not a gateway route "
+        "(/mcp, /health, /metrics)."
+    )
+    AUTHORIZATION_SERVER_ISSUER_INVALID = AuthText(
+        "Each authorization server issuer must be an absolute http(s) URL with "
+        "no whitespace, user information, query or fragment."
+    )
+    AUTHORIZATION_SERVER_ISSUERS_MISMATCH = AuthText(
+        "In resource-server auth mode the advertised authorization server "
+        "issuers must equal the validating issuer exactly."
+    )
+    PRINCIPAL_CLAIM_INVALID = AuthText(
+        "The principal claim must be one nonblank top-level claim name, with no "
+        "non-printable characters or surrounding whitespace."
+    )
+    PRINCIPAL_CLAIM_RESERVED = AuthText(
+        "The principal claim cannot name a claim that is the same for every "
+        "user of a deployment (iss, aud, azp, client_id, scope, scp, iat, nbf, "
+        "exp, jti or typ)."
     )
     # -- HTTP 401/403/503 response bodies (`_auth_response`) --
     UNAUTHORIZED = AuthText("Unauthorized")
@@ -286,6 +348,259 @@ def check_auth_config(
     for scope in required_scopes or ():
         if not _scopes_field(scope) or " " in scope:
             raise ValueError(render_auth_message(AuthMessage.REQUIRED_SCOPE_INVALID))
+
+
+#: RFC 9728 section 3: the well-known suffix of protected-resource metadata.
+PROTECTED_RESOURCE_WELL_KNOWN = "/.well-known/oauth-protected-resource"
+
+#: Never advertised in a challenge `scope` or in `scopes_supported` (v14 C4):
+#: a refresh-token grant is the client's business, not this resource's.
+UNADVERTISED_SCOPES = frozenset({"offline_access"})
+
+
+def advertised_scopes(scopes: Iterable[str] | None) -> list[str]:
+    """`scopes` in order, without duplicates or `UNADVERTISED_SCOPES`."""
+    return [
+        scope
+        for scope in dict.fromkeys(scopes or ())
+        if scope not in UNADVERTISED_SCOPES
+    ]
+
+
+def _is_url_audience(audience: object) -> bool:
+    """An audience PMCP can derive metadata from: an http(s) scheme and an
+    authority. Anything else (``api://x``, ``urn:...``, a bare name) is opaque."""
+    if not isinstance(audience, str):
+        return False
+    try:
+        parts = urlsplit(audience)
+    except ValueError:
+        return False
+    return parts.scheme in {"http", "https"} and bool(parts.netloc)
+
+
+def _has_control_or_space(value: str) -> bool:
+    """True if `value` has a whitespace or other non-printable character."""
+    return any(not char.isprintable() or char.isspace() for char in value)
+
+
+def _is_url_audience_with_control_or_space(audience: str) -> bool:
+    """A URL audience once its whitespace and other non-printable characters
+    are removed, that had one: it names no one URL (v14 C4 r2)."""
+    visible = "".join(
+        char for char in audience if char.isprintable() and not char.isspace()
+    )
+    return _has_control_or_space(audience) and _is_url_audience(visible)
+
+
+def derive_protected_resource_metadata_url(audience: str) -> str | None:
+    """RFC 9728 section 3.1, from the operator's audience only.
+
+    ``scheme://authority/.well-known/oauth-protected-resource<path>``: the
+    path as configured (an empty or ``/`` path gives the root well-known URL),
+    query and fragment dropped. ``None`` for an opaque audience. The result is
+    a candidate, not a validated URL: the caller checks it with
+    `check_auth_config` before it is advertised or routed. Nothing of a
+    request (Host, Forwarded, the URL it came to) is an input.
+
+    An audience with a whitespace or other non-printable character (a tab,
+    CR, LF, NUL, DEL, C1...) gives ``None`` too, checked before `urlsplit`,
+    which drops a tab, CR or LF anywhere and strips a leading C0 control or
+    space: what it would derive from is not the audience tokens are checked
+    against (v14 C4 r2)."""
+    if _has_control_or_space(audience) or not _is_url_audience(audience):
+        return None
+    parts = urlsplit(audience)
+    path = "" if parts.path in {"", "/"} else parts.path
+    return urlunsplit(
+        (parts.scheme, parts.netloc, PROTECTED_RESOURCE_WELL_KNOWN + path, "", "")
+    )
+
+
+#: The gateway's own fixed routes (`pmcp.transport.http.create_http_app`): a
+#: metadata URL whose path is one of them would be shadowed by, or shadow,
+#: that route, so it is refused (v14 C4 r1).
+GATEWAY_ROUTE_PATHS = ("/mcp", "/health", "/metrics")
+
+#: What a challenge's quoted `resource_metadata="..."` and an HTTP header can
+#: carry as is: printable ASCII except the quote and backslash (RFC 9110
+#: quoted-string), and no space.
+_SERVABLE_URL_CHARACTERS = re.compile(r"[!#-\[\]-~]+")
+
+
+#: Separators a client or proxy may map or decode before it resolves dot
+#: segments: a backslash and an encoded slash or backslash split segments, an
+#: encoded semicolon starts ``;params`` (v14 C4 r2).
+_DISGUISED_SEPARATORS = re.compile(r"\\|%2f|%5c|(%3b)", re.IGNORECASE)
+
+
+def has_dot_segment(path: str) -> bool:
+    """True if a segment of `path` is ``.`` or ``..``, percent-encoded
+    (``%2e``, any case) or not, ignoring a ``;params`` suffix (``..;x``):
+    a client or proxy may resolve it to another path (RFC 3986 section
+    5.2.4), so the URL it is in does not name one route. Before the split, a
+    backslash, ``%2f`` or ``%5c`` (any case) counts as ``/`` and ``%3b`` as
+    ``;`` (`_DISGUISED_SEPARATORS`)."""
+    path = _DISGUISED_SEPARATORS.sub(lambda match: ";" if match.group(1) else "/", path)
+    for segment in path.split("/"):
+        bare = segment.split(";", 1)[0].lower().replace("%2e", ".")
+        if bare in {".", ".."}:
+            return True
+    return False
+
+
+def metadata_url_servable(url: str) -> bool:
+    """True if `url` -- as stored, after `sanitize_public_auth_url` -- can be
+    advertised in a challenge and served at its path, literally (v14 C4 r1).
+
+    Every character printable ASCII, no quote, backslash or whitespace (a
+    challenge carries it quoted; a header cannot carry non-ASCII). Its path
+    (`urlsplit`, so a ``;params`` suffix is part of it, exactly the path the
+    route serves) non-empty, without ``%`` -- the route matches the decoded
+    request path, so an encoded configured path would never be reached, and
+    is never decoded either -- a dot segment or an empty segment (``//``: a
+    client or proxy that collapses it reaches another path, ``//mcp`` is
+    ``/mcp``), and not one of `GATEWAY_ROUTE_PATHS`, with or without a
+    trailing slash."""
+    if not _SERVABLE_URL_CHARACTERS.fullmatch(url):
+        return False
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    return (
+        bool(path)
+        and "%" not in path
+        and not has_dot_segment(path)
+        and "//" not in path
+        and path not in GATEWAY_ROUTE_PATHS
+        and path.rstrip("/") not in GATEWAY_ROUTE_PATHS
+    )
+
+
+@dataclass(frozen=True)
+class ProtectedResourceMetadataURL:
+    """What `resolve_protected_resource_metadata_url` decided."""
+
+    #: The URL to advertise and route, or None for no metadata.
+    url: str | None
+    #: True when a derived URL was refused by the public-URL rule: the caller
+    #: warns once and keeps today's startup without metadata.
+    derived_rejected: bool = False
+
+
+def resolve_protected_resource_metadata_url(
+    explicit: str | None,
+    *,
+    resource_server: bool,
+    audience: str | None,
+) -> ProtectedResourceMetadataURL:
+    """The protected-resource metadata URL from operator configuration.
+
+    An explicit URL (an empty string included) is checked by
+    `check_auth_config` (the public-URL rule) and `metadata_url_servable`,
+    and refuses to start when invalid, in every auth mode. Unset in
+    resource-server mode, a URL audience derives one
+    (`derive_protected_resource_metadata_url`); a derived URL either check
+    refuses is reported as ``derived_rejected`` -- no metadata, startup unchanged --
+    and the rule is not relaxed for loopback or private audiences. An opaque
+    audience refuses to start without an explicit URL. Outside resource-server
+    mode nothing is derived. The URL returned is the one checked: as stored,
+    after `sanitize_public_auth_url` (v14 C4 r2)."""
+    if explicit is not None:
+        # Set but empty is a value, refused like whitespace (v14 C4 r1).
+        check_auth_config(metadata_url=explicit)
+        stored = sanitize_public_auth_url(explicit)
+        if not metadata_url_servable(stored):
+            raise ValueError(render_auth_message(AuthMessage.METADATA_URL_NOT_SERVABLE))
+        return ProtectedResourceMetadataURL(stored)
+    if not resource_server or not audience:
+        return ProtectedResourceMetadataURL(None)
+    if _is_url_audience_with_control_or_space(audience):
+        # A URL audience, not an opaque one, that names no one URL: warned
+        # and skipped like any derived URL that is refused (v14 C4 r2).
+        return ProtectedResourceMetadataURL(None, derived_rejected=True)
+    derived = derive_protected_resource_metadata_url(audience)
+    if derived is None:
+        raise ValueError(render_auth_message(AuthMessage.METADATA_URL_REQUIRED))
+    try:
+        check_auth_config(metadata_url=derived)
+        stored = sanitize_public_auth_url(derived)
+    except ValueError:
+        return ProtectedResourceMetadataURL(None, derived_rejected=True)
+    if not metadata_url_servable(stored):
+        return ProtectedResourceMetadataURL(None, derived_rejected=True)
+    return ProtectedResourceMetadataURL(stored)
+
+
+def _is_issuer_identity(value: object) -> bool:
+    """URL syntax of an issuer identifier (RFC 8414 section 2): an absolute
+    http(s) URL with a host and no whitespace or other non-printable
+    character, backslash, user information, query or fragment. Syntax only:
+    the string is never rewritten, and no host rule beyond syntax applies --
+    the issuer is the one the operator validates tokens against."""
+    if not isinstance(value, str) or not value.isprintable() or " " in value:
+        return False
+    if "\\" in value:
+        return False
+    try:
+        parts = urlsplit(value)
+        hostname = parts.hostname
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in {"http", "https"}
+        and bool(hostname)
+        and "@" not in parts.netloc
+        and not parts.query
+        and not parts.fragment
+        and "?" not in value
+        and "#" not in value
+    )
+
+
+def resolve_authorization_server_issuers(
+    explicit: Iterable[str] | None,
+    *,
+    resource_server: bool,
+    validating_issuer: str | None,
+    metadata_published: bool,
+) -> list[str]:
+    """The issuer identities advertised in `authorization_servers` (v14 C4).
+
+    Only when protected-resource metadata is published: without it nothing
+    is advertised, nothing here is checked and startup is as before the
+    setting existed (v14 C4 r1).
+
+    Explicit issuers, else -- in resource-server mode only -- the validating
+    issuer; outside that mode an unset list advertises nothing. Every
+    advertised string must have issuer URL syntax and is kept exactly as
+    configured (a trailing slash included), duplicates dropped. In
+    resource-server mode the advertised set must equal the validating issuer
+    set exactly -- today one issuer -- or startup is refused; the number of
+    entries is not the test. There is no multi-issuer validator: each
+    advertised issuer must be one PMCP validates."""
+    if not metadata_published:
+        return []
+    if explicit is None:
+        listed: list[object] = [validating_issuer] if resource_server else []
+    else:
+        listed = list(explicit)
+    checked = [*listed, validating_issuer] if resource_server else listed
+    # A bare string would iterate as characters: a list is required.
+    if isinstance(explicit, str) or not all(
+        _is_issuer_identity(issuer) for issuer in checked
+    ):
+        raise ValueError(
+            render_auth_message(AuthMessage.AUTHORIZATION_SERVER_ISSUER_INVALID)
+        )
+    advertised = [str(issuer) for issuer in dict.fromkeys(listed)]
+    if resource_server and set(advertised) != {validating_issuer}:
+        raise ValueError(
+            render_auth_message(AuthMessage.AUTHORIZATION_SERVER_ISSUERS_MISMATCH)
+        )
+    return advertised
 
 
 def _check_registry_fields() -> None:
@@ -425,6 +740,7 @@ _JWT_RE = re.compile(
 
 def redact_auth_url(url: str) -> str:
     """Strip URL userinfo and redact auth-bearing query values."""
+    url = encodable(url)  # `quote` raises on a lone surrogate
     try:
         parsed = urlparse(url)
         port = parsed.port
@@ -658,6 +974,20 @@ def _legacy_numeric_addresses(hostname: str) -> set[IPv4Address]:
     return addresses
 
 
+#: Names that hosts files and resolvers send to loopback, besides `localhost`.
+_LOOPBACK_NAMES = frozenset({"localhost", "localhost6", "ip6-localhost"})
+
+
+def _is_loopback_name(hostname: str) -> bool:
+    """`localhost`, a name under it (RFC 6761), `localhost6` or
+    `ip6-localhost`: names no public auth URL may have (Consiliency/pmcp#350).
+
+    Only a reason to refuse. `_is_loopback_host`, which allows an operator's
+    plain ``http://`` URL, does not accept these names."""
+    name = hostname.lower()
+    return name in _LOOPBACK_NAMES or name.endswith(".localhost")
+
+
 def _is_public_auth_host(hostname: str) -> bool:
     """Report whether an auth URL's host is a public IP literal or a DNS name.
 
@@ -670,7 +1000,7 @@ def _is_public_auth_host(hostname: str) -> bool:
     Legacy numeric forms are *not* names: anything readable as a number is
     canonicalised and classified as the literal it is.
     """
-    if hostname.lower() == "localhost":
+    if _is_loopback_name(hostname):
         return False
     # Only the parse is guarded: a ValueError escaping the classifier would
     # otherwise be misread as "not a literal" and fail open.
@@ -700,7 +1030,7 @@ def _is_verified_public_auth_host(hostname: str) -> bool:
     defence without connection-time IP pinning -- so it does not know where one
     points and must not imply that it does.
     """
-    if hostname.lower() == "localhost":
+    if _is_loopback_name(hostname):
         return False
     address: IPv4Address | IPv6Address | None
     try:
@@ -758,7 +1088,7 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     anywhere -- a C0 or C1 control, DEL, a format character (bidi, zero-width,
     tag), a line or paragraph separator, a space other than the ASCII one
     (`PUBLIC_URL_CONTROL_CHARACTER`); a backslash anywhere
-    (`PUBLIC_URL_BACKSLASH`); an unparseable port or host
+    (`PUBLIC_URL_BACKSLASH`); an unparseable port or host, or port 0
     (`PUBLIC_URL_INVALID`); no http(s) scheme or no host
     (`PUBLIC_URL_NOT_ABSOLUTE`); a host that is not
     a DNS name of dot-separated labels of 1 to 63 ASCII letters, digits and
@@ -767,8 +1097,8 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     a dotted-quad IPv4 address with no leading zeros;
     or a bracketed IPv6 address with no zone id
     (`PUBLIC_URL_HOST_NOT_CANONICAL`); plain ``http://`` the caller does
-    not allow (`PUBLIC_URL_PLAIN_HTTP_REFUSED`); and ``localhost`` or a
-    non-public IP address, an IPv6 address also on every IPv4 address it
+    not allow (`PUBLIC_URL_PLAIN_HTTP_REFUSED`); and ``localhost``, a
+    name under it, ``localhost6``, ``ip6-localhost`` or a non-public IP address, an IPv6 address also on every IPv4 address it
     embeds (`PUBLIC_URL_NOT_PUBLIC`). A DNS name is not resolved. With
     ``allow_loopback_http`` (only the operator's URL-mode elicitation path),
     ``http://`` to ``localhost`` (any case), ``127.0.0.0/8``, ``::1`` or
@@ -789,11 +1119,15 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         # `from None`: urllib's text quotes the rejected port, and a chained
         # cause reaches any traceback (Consiliency/pmcp#297).
         raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_INVALID)) from None
+    if port == 0:
+        # Nothing listens on port 0, and `redact_auth_url` would drop it: the
+        # URL stored would not be the one given (Consiliency/pmcp#350).
+        raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_INVALID))
 
     if not _is_absolute_http(parsed) or not hostname:
         raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_NOT_ABSOLUTE))
@@ -1175,7 +1509,10 @@ def validate_resource_server_token(
     raw_audience = claims.get("aud")
     audiences = raw_audience if isinstance(raw_audience, list) else [raw_audience]
     return ResourceServerTokenClaims(
-        issuer=str(claims.get("iss", "")),
+        # The configured issuer pyjwt just matched the token's `iss` against
+        # (exact string equality), never the token's own text: the verified
+        # issuer half of a session owner (v14 C5).
+        issuer=issuer,
         subject=claims.get("sub") if isinstance(claims.get("sub"), str) else None,
         audience=[str(value) for value in audiences if value],
         scopes=scopes,
@@ -1220,6 +1557,381 @@ def sanitize_url_elicitation_url(
         ) from exc
 
 
+class _UrlTailSpan(NamedTuple):
+    """One URL the URL pass rewrote only by encoding its trailing run.
+
+    ``start``/``end`` are offsets into the URL pass's output (the snapshot),
+    ``canonical`` is exactly what the URL pass emitted there and ``raw`` is
+    the original matched text it replaced."""
+
+    start: int
+    end: int
+    canonical: str
+    raw: str
+
+
+@dataclass
+class _UrlTailRecord:
+    """Per-call side record for restoring escaped URL tails
+    (Consiliency/pmcp#401).
+
+    ``_sanitize_base`` fills it while it runs and reads only ``claimed``; its
+    output is byte-for-byte the unrestored redactor output. ``claimed`` marks that one
+    ``_sanitize_base`` call has already used the record; a second call under
+    the same record sets ``poisoned`` and the restore then returns its input
+    unchanged (fail closed).
+
+    ``base_edits`` holds each base pass's edits (URL, Authorization, Bearer,
+    keyword, JWT), in that pass's input offsets, so spans found in the raw
+    input can be carried to the base pass's output (Consiliency/pmcp#478).
+    Recording them does not change the output either.
+
+    With ``json_text`` the text is one serialized JSON document, and
+    ``respelled`` holds what the pass only spelled differently after a JSON
+    escape (`_respelled_url_parts`), in the URL pass's output offsets. The
+    policy carries those spans through every later pass and puts the original
+    spelling back (Consiliency/pmcp#410)."""
+
+    snapshot: str | None = None
+    spans: list[_UrlTailSpan] = field(default_factory=list)
+    claimed: bool = False
+    poisoned: bool = False
+    base_edits: list[list[Edit]] | None = None
+    json_text: bool = False
+    respelled: list[_UrlTailSpan] = field(default_factory=list)
+
+
+# Set only by the two public entry points, each with a fresh record, and reset
+# in a ``finally``. A direct ``_sanitize_base`` caller sees ``None``: it records
+# nothing and nothing is restored.
+_URL_TAIL_RECORD: ContextVar[_UrlTailRecord | None] = ContextVar(
+    "_URL_TAIL_RECORD", default=None
+)
+
+# The full-match grammar a URL's core must have before its trailing run may be
+# restored: ASCII scheme and host, an unreserved path and an unreserved query.
+# A conservative proof boundary, not a URL grammar: no ``%``, ``+``, userinfo,
+# port or fragment can reach restoration (Consiliency/pmcp#401).
+_RESTORABLE_URL_CORE_RE = re.compile(
+    r"https?://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~/-]*)?(?:\?[A-Za-z0-9._~=&-]*)?"
+)
+
+# What `_sanitize_base` strips off a URL match before restoration. Main's own
+# suffix set is `).,;`; the backslash is added here deliberately. A URL in JSON
+# text runs into the `\"` that escapes its closing quote, the URL pass encodes
+# that backslash as `%5C`, and the restore puts the backslash back so the JSON
+# stays parseable (Consiliency/pmcp#401).
+_RESTORABLE_URL_TAIL = ").,;\\"
+
+
+@contextmanager
+def _url_tail_restore(*, json_text: bool = False) -> Iterator[_UrlTailRecord]:
+    """Record URL tails for the duration of one public redaction call."""
+    record = _UrlTailRecord(json_text=json_text)
+    token = _URL_TAIL_RECORD.set(record)
+    try:
+        yield record
+    finally:
+        _URL_TAIL_RECORD.reset(token)
+
+
+def _restore_url_tails(
+    text: str, record: _UrlTailRecord, max_length: int | None = None
+) -> str:
+    """Put back the raw trailing run of each recorded URL in ``text``.
+
+    ``text`` is the final output of every redaction pass. Restoration happens
+    only when that output is byte-for-byte the URL pass's snapshot: no later
+    pass (Authorization, Bearer, keyword, JWT, operator patterns, additive)
+    changed anything, so every recorded offset is exact. Any change by a later
+    pass, anywhere in the text, restores nothing. Redactions made by the URL
+    pass itself are inside the snapshot and do not cancel restoration.
+
+    Each span must still hold exactly its canonical bytes; it is replaced by
+    the raw match, which is the canonical core plus its original trailing
+    run. Rebuilt by slicing, never by searching, so a literal canonical URL
+    elsewhere is never touched. The later passes include the redactions added
+    for Consiliency/pmcp#478 (escaped views and the Authorization credential):
+    they cancel the restore like any other change.
+
+    With a nonnegative ``max_length``, only spans wholly inside main's
+    ``text[:max_length]`` are restored and nothing past that cut is emitted;
+    a span cut by the limit keeps main's partial canonical bytes. A negative
+    ``max_length`` returns ``text`` unchanged for the caller's own slice.
+    """
+    if (
+        record.poisoned
+        or record.snapshot != text
+        or (max_length is not None and max_length < 0)
+    ):
+        return text
+    limit = len(text) if max_length is None else len(text[:max_length])
+    parts: list[str] = []
+    cursor = 0
+    for start, end, canonical, raw in record.spans:
+        if end <= limit and text[start:end] == canonical:
+            parts.extend((text[cursor:start], raw))
+            cursor = end
+    parts.append(text[cursor:limit])
+    return "".join(parts)
+
+
+# One JSON escape in serialized text, at any depth of nesting: each document
+# inside another doubles the backslashes before the letter. A surrogate pair is
+# one escape; half of one is none, so it is never put back.
+# A run of backslashes is tried from its start only, or a long one takes
+# quadratic time.
+_JSON_ESCAPE = (
+    r"(?<!\\)(?P<slashes>\\+)(?:(?P<letter>[bfnrt])"
+    r"|u(?P<pair>[dD][89abAB][0-9a-fA-F]{2}(?P=slashes)u[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|u(?P<code>(?![dD][89a-fA-F])[0-9a-fA-F]{4}))"
+)
+_JSON_ESCAPE_RE = re.compile(_JSON_ESCAPE)
+_QUERY_TOKEN_RE = re.compile(
+    rf"(?P<escape>{_JSON_ESCAPE})|\\+|(?:%[0-9a-fA-F]{{2}})+"
+    r"|[A-Za-z0-9_.~/-]+|.",
+    re.DOTALL,
+)
+
+
+def _escaped_char(escape: re.Match[str]) -> str:
+    """The character a `_JSON_ESCAPE` match spells."""
+    if escape["letter"]:
+        return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}[escape["letter"]]
+    if escape["code"]:
+        return chr(int(escape["code"], 16))
+    high, low = int(escape["pair"][:4], 16), int(escape["pair"][-4:], 16)
+    return chr(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+
+
+def _respelled_url_parts(url: str, printed: str) -> list[_UrlTailSpan]:
+    """What `redact_auth_url` only spelled differently in ``url``, a URL match
+    in serialized JSON, and ``printed`` as ``printed`` (offsets into it).
+
+    The match runs over JSON escapes: over the line break after a URL into the
+    next line (`?v=1\\nTitle:` is printed `?v=1%5CnTitle%3A`), and over the
+    `\\u00e9` of a query (`%5Cu00e9`). Listed are
+
+    * every escape in the query, and the `=` after an escaped `&`;
+    * from the first escaped character that no URL holds (white space, `<`,
+      `>`, `'`) on, and in the `).,;` run before it, everything else the pass
+      printed differently, added or dropped: that text is not the URL's.
+
+    Listed is not put back: that takes `_spelled_out`, which a `+` printed as a
+    space, a lower-cased host or a dropped `#` never is. Not listed: a value
+    the pass replaced, and a backslash that is still the URL's: the one that
+    escapes the quote right after a URL stays as the pass printed it
+    (Consiliency/pmcp#483).
+
+    The walk below spells the whole of ``printed`` again, piece by piece; if
+    the result is not ``printed``, nothing is listed."""
+    if _JSON_ESCAPE_RE.search(url) is None:
+        return []
+    work(len(url) + len(printed))
+    head = url.partition("#")[0]
+    end_of_url = len(url) + 1
+    for escape in _JSON_ESCAPE_RE.finditer(head):
+        char = _escaped_char(escape)
+        if char.isspace() or char in "<>'":
+            end_of_url = escape.start()
+            break
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return []  # printed as it was
+    prefix, mark, query = head.partition("?")
+    host_at = len(parsed.scheme) + len("://")
+    path_at = host_at + len(parsed.netloc)
+    netloc, path = prefix[host_at:path_at], prefix[path_at:]
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if port:
+        host = f"{host}:{port}"
+
+    spans: list[_UrlTailSpan] = []
+    pieces: list[str] = []
+    at = 0
+
+    def put(shown: str, raw: str, back: bool) -> None:
+        nonlocal at
+        if back and shown != raw:
+            spans.append(_UrlTailSpan(at, at + len(shown), shown, raw))
+        pieces.append(shown)
+        at += len(shown)
+
+    put(prefix[:host_at], prefix[:host_at], False)
+    put(host, netloc, end_of_url < path_at)
+    put(path, path, False)
+
+    offset = len(prefix) + len(mark)
+    while end_of_url > offset and url[end_of_url - 1 : end_of_url] in tuple(").,;"):
+        end_of_url -= 1
+    after_ampersand = False
+
+    def put_query_text(text: str, offset: int) -> None:
+        nonlocal after_ampersand
+        for token in _QUERY_TOKEN_RE.finditer(text):
+            raw = token.group()
+            shown = quote(unquote(raw.replace("+", " ")))
+            back = offset + token.start() >= end_of_url
+            if token["escape"]:
+                back = True
+                after_ampersand = after_ampersand or _escaped_char(token) == "&"
+            elif raw == "=" and after_ampersand:
+                back, after_ampersand = True, False
+            put(shown, raw, back)
+
+    any_shown = False
+    for number, pair in enumerate(query.split("&") if query else []):
+        if number:
+            put("&" if pair and any_shown else "", "&", offset >= end_of_url)
+            offset += 1
+        if not pair:
+            continue  # the pass drops an empty pair
+        if not any_shown:
+            pieces.append("?")
+            at += 1
+            any_shown = True
+        key, equals, value = pair.partition("=")
+        put_query_text(key, offset)
+        value_at = offset + len(key) + len(equals)
+        if unquote(key.replace("+", " ")).lower() in AUTH_SECRET_QUERY_KEYS:
+            put("=" + quote("[REDACTED]"), "", False)
+        else:
+            put("=", equals, value_at >= end_of_url)
+            put_query_text(value, value_at)
+        offset += len(pair)
+    put("", url[len(head) :], len(head) >= end_of_url)
+    return spans if "".join(pieces) == printed else []
+
+
+def _spelled_out(span: _UrlTailSpan) -> bool:
+    """Does what the URL pass printed spell the whole original? Then putting
+    it back only decodes the pass's own percent escapes, and shows no character
+    that the pass had not printed. The policy puts nothing else back, whatever
+    its rules make of it."""
+    return unquote_to_bytes(span.canonical) == span.raw.encode()
+
+
+class _JsonView(NamedTuple):
+    """A serialized document (``leaf`` False), or one string of it, decoded.
+    ``at`` holds the offset in the whole document of each character, and of the
+    end."""
+
+    text: str
+    at: Sequence[int]
+    leaf: bool
+
+
+_JSON_STRING_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_JSON_CHARS_RE = re.compile(
+    r"[^\\]+|\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|\\u[0-9a-fA-F]{4}|\\.",
+    re.DOTALL,
+)
+
+
+def _json_views(text: str, wanted: list[int]) -> tuple[list[_JsonView], list[int]]:
+    """``text``, a JSON document, and each string in it that holds one of the
+    offsets ``wanted`` (ascending), decoded exactly once; and the same for a
+    string that is itself a document. A string that is not one is a leaf.
+
+    Then the offsets in ``text`` where a line starts, ascending: at each
+    string, and in a leaf at each line break. A line runs to the next start."""
+    views = [_JsonView(text, range(len(text) + 1), False)]
+    starts = {0}
+    for view in views:  # grows
+        if view.leaf:
+            for line_break in re.finditer(r"\r?\n", view.text):
+                starts.add(view.at[line_break.start()])
+            continue
+        work(len(view.text))
+        for literal in _JSON_STRING_RE.finditer(view.text):
+            start, end = view.at[literal.start()], view.at[literal.end()]
+            starts.add(start)
+            i = bisect.bisect_left(wanted, start)
+            if i == len(wanted) or wanted[i] >= end:
+                continue
+            parts: list[str] = []
+            at: list[int] = []
+            for token in _JSON_CHARS_RE.finditer(
+                view.text, literal.start() + 1, literal.end() - 1
+            ):
+                part = token.group()
+                if part[0] == "\\":
+                    # half of a surrogate pair cannot be encoded
+                    part = encodable(load_json(f'"{part}"', source="JSON escape"))
+                    at.append(view.at[token.start()])
+                else:
+                    at.extend(view.at[token.start() : token.end()])
+                parts.append(part)
+            at.append(view.at[literal.end() - 1])
+            string = "".join(parts)
+            views.append(_JsonView(string, at, not _is_json_document(string)))
+    return views, sorted(starts)
+
+
+def _is_json_document(text: str) -> bool:
+    """Is ``text`` a JSON document that can hold a string?"""
+    if text.lstrip()[:1] not in tuple('{["'):
+        return False
+    try:
+        load_json(text, source="redaction candidate")
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _carry_respelled(
+    spans: list[_UrlTailSpan], edits: list[Edit]
+) -> list[_UrlTailSpan]:
+    """``spans`` (ascending) in the output of the pass that made ``edits``. A
+    span the pass changed any part of is dropped."""
+    if not spans or not edits:
+        return spans
+    work(len(spans) + len(edits))
+    carried: list[_UrlTailSpan] = []
+    shift = i = 0
+    for span in spans:
+        while i < len(edits) and edits[i].end - edits[i].kept_suffix <= span.start:
+            shift += edits[i].new_len - (edits[i].end - edits[i].start)
+            i += 1
+        if i == len(edits) or edits[i].start + edits[i].kept_prefix >= span.end:
+            carried.append(
+                span._replace(start=span.start + shift, end=span.end + shift)
+            )
+    return carried
+
+
+def _respell(text: str, spans: list[_UrlTailSpan]) -> tuple[str, list[int]]:
+    """``text``, the output of every redaction pass, with the original spelling
+    of each of ``spans`` (ascending), and where each one then starts. Each one
+    replaces exactly the characters a pass wrote for it, and only where they
+    are all still there."""
+    parts: list[str] = []
+    places: list[int] = []
+    cursor = shift = 0
+    for start, end, shown, raw in spans:
+        places.append(start + shift)
+        if start >= cursor and text[start:end] == shown:
+            parts.extend((text[cursor:start], raw))
+            cursor = end
+            shift += len(raw) - len(shown)
+    parts.append(text[cursor:])
+    return "".join(parts), places
+
+
+def _registered_then_encodable(text: str) -> str:
+    """``text`` without registered values and with a UTF-8 encoding. The
+    values go first, as they were registered; and again when the text changed,
+    because joining a surrogate pair can spell one."""
+    text = redact_registered(text)
+    readable = encodable(text)
+    return text if readable == text else redact_registered(readable)
+
+
 def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> str:
     """Return a display-safe diagnostic string for auth failures.
 
@@ -1227,33 +1939,152 @@ def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> 
     additive rules (`pmcp.redaction_additive`) then run over that output and
     can only replace more of it with the marker (Consiliency/pmcp#234). The
     cut is taken last, as before.
+
+    The spans of `escape_view_spans`, found in the raw input, are carried
+    through the base pass's recorded edits and applied with the additive
+    rules (Consiliency/pmcp#478).
     """
     # An exception goes through `exception_text`: a validation error's own
     # text carries the rejected value (Consiliency/pmcp#297).
     raw = exception_text(value) if isinstance(value, BaseException) else str(value)
-    text = redact_additive(_sanitize_base(raw))
+    # Exact-value redaction of resolved secrets and the service-account token
+    # first, before every other pass and the cut (Consiliency/pmcp#487 plan
+    # 3.7): unconditional, raw and JSON-escaped forms.
+    raw = _registered_then_encodable(raw)
+    with _url_tail_restore() as record:
+        base = _sanitize_base(raw)
+        carried = carried_view_spans(raw, base, _usable_edits(record))
+        # Not merely redundant: with nothing carried (the common case) the
+        # call stays today's one-argument `redact_additive(base)`, which
+        # `test_context_reset_on_exception` replaces with a one-argument stub.
+        text = (
+            redact_additive(base, extra=carried) if carried else redact_additive(base)
+        )
+        # Last, after every redaction pass and before the cut
+        # (Consiliency/pmcp#401).
+        text = _restore_url_tails(text, record, max_length)
     return text if max_length is None else text[:max_length]
 
 
 def _sanitize_base(text: str) -> str:
     """The redactor's own rules, in order: URLs, Authorization, Bearer, the
-    keyword rule, JWTs."""
+    keyword rule, JWTs.
+
+    Under a public entry point's record (`_url_tail_restore`) it also records
+    which URL matches only had their trailing run encoded, and the exact
+    text after the URL pass (Consiliency/pmcp#401), and each pass's edits
+    (Consiliency/pmcp#478). The returned text is unchanged by recording."""
+    record = _URL_TAIL_RECORD.get()
+    if record is not None:
+        if record.claimed:
+            # A second call under one record: its offsets would not line up
+            # with the first. Fail closed (main's output, nothing restored).
+            record.poisoned = True
+            record = None
+        else:
+            record.claimed = True
+    # Cumulative length change of the URL pass so far: translates a match's
+    # input offset into its offset in the URL pass's output.
+    shift = 0
+    # Each pass's edits (Consiliency/pmcp#478); appended to only under a record.
+    url_edits: list[Edit] = []
+    auth_edits: list[Edit] = []
+    bearer_edits: list[Edit] = []
+    keyword_values: list[tuple[int, int]] = []
+    jwt_edits: list[Edit] = []
 
     def redact_url_match(match: re.Match[str]) -> str:
+        nonlocal shift
         whole = match.group(0)
         raw_url = whole.rstrip(").,;")  # trailing sentence punctuation, in one pass
-        return redact_auth_url(raw_url) + whole[len(raw_url) :]
+        out = redact_auth_url(raw_url) + whole[len(raw_url) :]
+        core = whole.rstrip(_RESTORABLE_URL_TAIL)
+        if (
+            record is not None
+            and core != whole
+            and out != whole
+            and _RESTORABLE_URL_CORE_RE.fullmatch(core)
+            # The core is unchanged by URL redaction and normalization, and
+            # is what the URL pass printed: the only difference a restore can
+            # make is the original trailing run.
+            and redact_auth_url(core) == core
+            and out.startswith(core)
+        ):
+            start = match.start() + shift
+            record.spans.append(_UrlTailSpan(start, start + len(out), out, whole))
+        elif record is not None and record.json_text and out != whole:
+            start = match.start() + shift
+            record.respelled += [
+                span._replace(start=start + span.start, end=start + span.end)
+                for span in _respelled_url_parts(
+                    raw_url, out[: len(out) - len(whole) + len(raw_url)]
+                )
+            ]
+        shift += len(out) - len(whole)
+        if record is not None and out != whole:
+            url_edits.append(make_edit(match.start(), match.end(), whole, out))
+        return out
 
     text = re.sub(r"https?://[^\s\"'<>]+", redact_url_match, text)
+    if record is not None:
+        record.snapshot = text
+    recording = record is not None
+    # These two patterns are mirrored, with the value stopping at a quote or
+    # a backslash, by `pmcp.redaction_additive._BASE_AUTHORIZATION_RE` and
+    # `_BASE_BEARER_RE`; `test_base_rules_in_views_are_the_base_pass_rules`
+    # pins them to this source text, so change both together.
     text = re.sub(
         r"(?i)(authorization\s*[:=]\s*)(bearer\s+)?[^\s,;]+",
-        r"\1[REDACTED]",
+        _recording(r"\1[REDACTED]", auth_edits if recording else None),
         text,
     )
-    text = re.sub(r"(?i)(\bbearer\s+)[^\s,;]+", r"\1[REDACTED]", text)
-    text = redact_keyword_values(text, _KEYWORD_KEY_START)
-    text = _JWT_RE.sub("[REDACTED]", text)
+    text = re.sub(
+        r"(?i)(\bbearer\s+)[^\s,;]+",
+        _recording(r"\1[REDACTED]", bearer_edits if recording else None),
+        text,
+    )
+    before_keywords = text
+    text = redact_keyword_values(
+        text, _KEYWORD_KEY_START, edits=keyword_values if recording else None
+    )
+    text = _JWT_RE.sub(_recording("[REDACTED]", jwt_edits if recording else None), text)
+    if record is not None:
+        record.base_edits = [
+            url_edits,
+            auth_edits,
+            bearer_edits,
+            [
+                make_edit(start, end, before_keywords[start:end], "[REDACTED]")
+                for start, end in keyword_values
+            ],
+            jwt_edits,
+        ]
     return text
+
+
+def _recording(
+    template: str, sink: list[Edit] | None
+) -> Callable[[re.Match[str]], str]:
+    """A replacement function that returns exactly what ``re.sub`` returns for
+    the string ``template`` (`Match.expand`), and appends the edit to
+    ``sink`` when one is given (Consiliency/pmcp#478)."""
+
+    def replace(match: re.Match[str]) -> str:
+        out = match.expand(template)
+        if sink is not None and out != match.group(0):
+            sink.append(make_edit(match.start(), match.end(), match.group(0), out))
+        return out
+
+    return replace
+
+
+def _usable_edits(record: _UrlTailRecord | None) -> list[list[Edit]] | None:
+    """The record's base-pass edits, or None when there is no record or a
+    second base pass poisoned it (callers then fall back to reading the base
+    output)."""
+    if record is None or record.poisoned or record.base_edits is None:
+        return None
+    return record.base_edits
 
 
 def _parse_www_auth_params(raw: str) -> dict[str, str]:
@@ -1343,20 +2174,27 @@ def parse_www_authenticate(header: str) -> AuthChallengeInfo | None:
 
 
 def protected_resource_metadata_urls(endpoint_url: str) -> list[str]:
-    """Return candidate OAuth protected-resource metadata URLs for an endpoint."""
+    """Candidate OAuth protected-resource metadata URLs for a downstream
+    endpoint, in the order to try them: path-scoped, then root."""
     try:
-        parsed = urlparse(endpoint_url)
+        # `urlsplit`, not `urlparse`: a `;params` suffix is part of the path
+        # (v14 C4 r1), as on the gateway side.
+        parsed = urlsplit(endpoint_url)
     except ValueError:
         # Caught at the parse site: urllib's text quotes the URL
         # (Consiliency/pmcp#388 round 2). An unparseable URL has no candidates.
         return []
     if not parsed.scheme or not parsed.netloc:
         return []
-    root = urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
-    candidates = [f"{root}/.well-known/oauth-protected-resource"]
+    root = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+    candidates: list[str] = []
     path = parsed.path.rstrip("/")
-    if path:
-        candidates.append(f"{root}/.well-known/oauth-protected-resource{path}")
+    # Path-scoped first, root fallback second (RFC 9728 section 3.1; v14 C4):
+    # a server that hosts several resources answers the path-scoped URL. A
+    # path with a dot segment names no one resource: root only (v14 C4 r1).
+    if path and not has_dot_segment(path):
+        candidates.append(f"{root}{PROTECTED_RESOURCE_WELL_KNOWN}{path}")
+    candidates.append(f"{root}{PROTECTED_RESOURCE_WELL_KNOWN}")
     return candidates
 
 

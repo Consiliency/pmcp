@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import ipaddress
 import json
 import logging
+import math
 import os
+import re
+import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from pathlib import Path
+from collections.abc import Awaitable, AsyncIterator
 from typing import Any, Literal
 
 import jsonschema
+from starlette.requests import Request
 import pydantic
 from mcp.server import Server
 from mcp.server.context import ServerRequestContext
@@ -42,9 +51,40 @@ from pmcp.argument_errors import (
     exception_text,
     install_log_scrubber,
     safe_exc_info,
+    safe_traceback_text,
 )
-from pmcp.env_store import bind_project_root, credential_value
-from pmcp.client.manager import ClientManager
+from pmcp.env_store import (
+    bind_project_root,
+    credential_value,
+    first_party_skills_setting,
+)
+from pmcp.secret_registry import (
+    install_log_redaction,
+    redact_registered,
+    redact_registered_in,
+)
+from mcp.shared.exceptions import MCPError
+from pmcp.client.manager import ClientManager, DownstreamError
+from pmcp.client.modern_partitions import (
+    OWNER,
+    RequestLocal,
+    Unauthenticated,
+    bound_principal,
+    bound_http_request,
+    new_request_local,
+    principal_of,
+    request_scope,
+)
+from pmcp.client.modern_adapter import (
+    ADAPTER_ERROR_CODE,
+    ADAPTER_MESSAGE,
+    DOWNSTREAM_PEER_ERROR_MESSAGE,
+    AdapterRefused,
+    ModernInternalError,
+    ModernPeerError,
+)
+from pmcp.client.result_guard import UnsupportedResult
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.config.guidance import GuidanceConfig, load_guidance_config
 from pmcp.config.loader import (
     startup_skip_message,
@@ -64,29 +104,52 @@ from pmcp.identity import (
 from pmcp.errors import ErrorCode, GatewayException
 from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import (
+    DEFAULT_CACHE_DIR,
     get_cache_path,
     load_descriptions_cache,
     refresh_all,
 )
 from pmcp.policy.policy import PolicyManager
+from pmcp.resource_routing import (
+    GUIDANCE_RESOURCE_ID,
+    GUIDANCE_RESOURCE_URI,
+    QUALIFIED_RESOURCE_PREFIX,
+    ResourceReadRefused,
+    UnknownResource,
+    content_resource_uri,
+    decode_qualified_resource_uri,
+    has_utf8_encoding,
+    is_reserved_resource_uri,
+    listed_resource_uris,
+    redact_resource_result,
+    resolve_resource_uri,
+)
 from pmcp.scoped_advisor_audit import (
     SCOPED_ADVISOR_AUDIT_CAPABILITY,
     ScopedAdvisorAudit,
     ScopedAdvisorAuditError,
 )
+from pmcp.skills.upstream import FirstPartyRoute, SkillsStatus
 from pmcp.subscriptions import BusCatalogEventSink
 from pmcp.summary import generate_capability_summary
-from pmcp.sdk_rejections import PMCP_HANDLER_MARK
+from pmcp.sdk_rejections import (
+    PMCP_HANDLER_MARK,
+    PMCP_LOG_LEVEL_ATTRIBUTE,
+    PMCP_REASON_ATTRIBUTE,
+    PMCP_TRACEBACK_ATTRIBUTE,
+)
 from pmcp.tools.handlers import (
     GATEWAY_TOOL_INPUT_MODELS,
     GatewayTools,
     get_gateway_tool_definitions,
 )
-from pmcp.tools.schema import validate_at_gate
+from pmcp.tools.schema import gate_error_for, validate_at_gate
 from pmcp.types import (
     DescriptionsCache,
     GatewayDiagnosticsInfo,
     InvokeInput,
+    ResourceInfo,
+    ServerStatusEnum,
 )
 from pmcp.waits import bounded_wait
 
@@ -110,6 +173,25 @@ def _env_int(name: str, default: int, *, minimum: int) -> int:
         return default
 
 
+def _literal_loopback_bind(host: str) -> bool:
+    """Is ``host`` a literal loopback address (127.0.0.0/8 or ``::1``)?
+
+    The HTTP gateway serves unauthenticated requests the modern peer only
+    when bound to such an address. Names -- ``localhost``, ``*.localhost`` --
+    are never trusted (they are loopback only if the resolver agrees), and an
+    IPv4-mapped IPv6 address is refused rather than classified per Python
+    version: both fail closed."""
+    try:
+        address = ipaddress.ip_address(host.strip().removeprefix("[").removesuffix("]"))
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and (
+        address.ipv4_mapped is not None or address.scope_id
+    ):
+        return False
+    return address.is_loopback
+
+
 def _manifest_for(project_root: Path | None) -> Any:
     """``load_manifest`` for ``project_root``; ``None`` is the served project.
 
@@ -122,6 +204,175 @@ def _manifest_for(project_root: Path | None) -> Any:
     return load_manifest(project_root=project_root)
 
 
+def _listed_resource(resource: ResourceInfo, listed_uri: str) -> Resource:
+    """One `resources/list` entry: the catalog entry under its listed URI.
+
+    Title, declared size, MIME type and the safe `_meta` entries are carried
+    as the server gave them (nothing is invented when absent). Icons and
+    annotations are downstream data of a fixed shape: one the protocol model
+    rejects is left out rather than failing the whole listing.
+    """
+    raw_meta = (resource.raw_metadata or {}).get("_meta")
+    fields: dict[str, Any] = {
+        "uri": listed_uri,
+        "name": resource.name or resource.uri,
+        "title": resource.title,
+        "description": resource.description,
+        "mime_type": resource.mime_type,
+        "size": resource.size,
+        "_meta": raw_meta if isinstance(raw_meta, dict) and raw_meta else None,
+    }
+    for optional in (
+        {"icons": resource.icons, "annotations": resource.annotations},
+        {"icons": resource.icons},
+        {"annotations": resource.annotations},
+    ):
+        try:
+            return Resource(**fields, **optional)
+        except pydantic.ValidationError:
+            continue
+    return Resource(**fields)
+
+
+def _spell_non_finite(value: Any) -> Any:
+    """A copy of ``value`` with every non-finite number spelled as a string.
+    One frame per level, no more than ``json`` itself uses to write it."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        members = {}
+        for key, item in value.items():
+            members[_spell_non_finite(key)] = _spell_non_finite(item)
+        return members
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            items.append(_spell_non_finite(item))
+        return items
+    return value
+
+
+def _with_json_numbers(value: Any) -> Any:
+    """``value``, holding only numbers JSON can write (Consiliency/pmcp#335).
+
+    JSON has no NaN and no infinity, but Python's parser reads them (and
+    ``1e400``, as an infinity) off a downstream's wire, and its encoder writes
+    them back as bare words a strict client cannot parse. Each becomes the
+    string ``"NaN"``, ``"Infinity"`` or ``"-Infinity"``, the spelling ProtoJSON
+    uses. A ``null`` would lose which of the three it was and read as a value
+    the downstream left empty; refusing would lose the whole result.
+
+    Anything ``json`` can already write is returned as the same object, so a
+    valid result is never copied or changed. A value it cannot write for
+    another reason is returned too, for the caller's own dump to refuse.
+    """
+    try:
+        json.dumps(value, allow_nan=False)
+    except ValueError:
+        pass
+    except (TypeError, RecursionError):
+        return value
+    else:
+        return value
+    return _spell_non_finite(value)
+
+
+class _RequestRefused(ValueError):
+    """A resource read or prompt get this module refuses. Its text is
+    pmcp's, written for the caller; it may name the URI or prompt the caller
+    asked for."""
+
+
+class _GatewayFault(ValueError):
+    """A request pmcp should have served and could not. Fixed text."""
+
+
+#: The exceptions whose own text pmcp has reviewed for callers: fixed text or
+#: a fixed reason, and `DownstreamError`, whose text is the downstream's own
+#: message once `pmcp.client.manager._downstream_error` has withheld the SDK's.
+#: Matched by exact class: a subclass's text is not one pmcp reviewed.
+_REVIEWED_REASONS: tuple[type[Exception], ...] = (
+    _RequestRefused,
+    _GatewayFault,
+    DownstreamError,
+    ResourceReadRefused,
+    ScopedAdvisorAuditError,
+    SseEventLimitExceeded,
+    UnknownResource,
+    UnsupportedResult,
+)
+
+#: Those of them that are failures, not refusals, and the level each is logged
+#: at (`PMCP_LOG_LEVEL_ATTRIBUTE`): pmcp's own, and a downstream's.
+_FAILURE_LEVELS: dict[type[Exception], int] = {
+    _GatewayFault: logging.ERROR,
+    ScopedAdvisorAuditError: logging.ERROR,
+    SseEventLimitExceeded: logging.WARNING,
+}
+
+#: `ClientManager._fail_oversized_line`'s text.
+_OVERSIZED_LINE = re.compile(
+    r"Downstream response exceeded the [0-9]+-byte stdout line limit and was "
+    r"dropped; the server stays connected\. Raise PMCP_STDIO_READ_LIMIT or "
+    r"reduce the tool's output size\."
+)
+
+
+def _is_manager_failure(
+    kind: type[Exception],
+    text: str,
+    server_name: str,
+    method: str,
+    prompt_id: str | None,
+) -> bool:
+    """Whether an exception of class ``kind`` and text ``text`` is one of the
+    failures `ClientManager` reports as a builtin exception for a request to
+    ``server_name``: the exact class and the whole text, whose only parts are
+    the server's name, the method, a status word, a byte count and the prompt
+    the caller named. A builtin exception raised by anything else (an
+    `OSError` naming a path, say) is not one."""
+    if kind is ValueError:
+        return prompt_id is not None and text == f"Unknown prompt: {prompt_id}"
+    if kind is Exception:
+        return _OVERSIZED_LINE.fullmatch(text) is not None
+    if kind is ConnectionError:
+        return text == f"Server {server_name} disconnected"
+    if kind is TimeoutError:
+        return text == f"Request {method} timed out"
+    if kind is RuntimeError:
+        return text in {
+            "Process not running",
+            "Remote stream not connected",
+            f"Server {server_name} is not connected",
+            *(f"Server {server_name} is {status.value}" for status in ServerStatusEnum),
+        }
+    return False
+
+
+async def _proxied(
+    work: Awaitable[Any], server_name: str, method: str, prompt_id: str | None = None
+) -> Any:
+    """Await a request to a downstream server. The manager's own failures are
+    marked with their text, for `_described_errors`; every exception keeps its
+    class and is raised as it is."""
+    try:
+        return await work
+    except Exception as error:
+        # Matched as the manager wrote it, sent as `exception_text` renders it:
+        # a name with a control character or a registered secret in it is
+        # rewritten there, and would no longer match.
+        if safe_exc_info(error) is not None:
+            if _is_manager_failure(
+                type(error), str(error), server_name, method, prompt_id
+            ):
+                setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
+                if type(error) is not ValueError:  # not the unknown prompt
+                    setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, logging.WARNING)
+        raise
+
+
 def _described_errors(handler: Any) -> Any:
     """Wrap a request handler so an exception it lets escape never carries a
     validation or parse error's text to the caller (Consiliency/pmcp#297,
@@ -131,19 +382,34 @@ def _described_errors(handler: Any) -> Any:
     (`mcp/shared/jsonrpc_dispatcher.py` `handler_exception_to_error_data`):
     an `MCPError` carries its own `ErrorData`; a bare pydantic
     `ValidationError` becomes `-32602 "Invalid request parameters"` with no
-    text; anything else becomes `code=0, message=str(e)`, which is where a
-    wrapper such as `ValueError(f"... {e}") from e` sends the value. When
-    the chain holds a validation or parse error, the replacement keeps that
-    mapping's code and changes only the text:
+    text. Anything else depends on the SDK and the protocol era. On a
+    handshake-era connection SDK 2.2 and 2.3 send `code=0, message=str(e)`,
+    which is where a wrapper such as `ValueError(f"... {e}") from e` sends
+    the value, and SDK 2.4 sends `-32603 "Internal server error"`. On the
+    modern era every SDK sends the latter.
+
+    So that a caller on SDK 2.4 still learns why pmcp refused, an exception
+    whose text pmcp has reviewed (`_REVIEWED_REASONS`, `_proxied`, and the
+    description below) carries it in `PMCP_REASON_ATTRIBUTE`. The mapping
+    pmcp installs (`pmcp.sdk_rejections`) sends it on a handshake-era
+    connection with code 0, on every SDK: what SDK 2.2 and 2.3 send anyway,
+    but rendered by `exception_text` (registered secrets redacted, terminal
+    control characters escaped).
+    An exception that is not marked is unexpected, and is left to the SDK.
+    The SDK logs an exception only when it maps it itself, so that mapping
+    logs a marked one, at the level set here. A replacement is logged as an
+    error, with the traceback of the exception it replaced.
+
+    When the chain holds a validation or parse error, the replacement keeps
+    the mapping's code and changes only the text:
     - an `MCPError` keeps its code, with the structural description as its
       message and no `data` (rev 23);
     - a bare `ValidationError` keeps `-32602`, now with the structural
       description;
-    - anything else is a `ValueError` of its description (the SDK's
-      `code=0`).
+    - anything else is a `ValueError` of its description (code 0).
 
     The replacement is raised outside the `except`, so it chains nothing.
-    Every other exception passes unchanged.
+    Every other exception passes with its class and text unchanged.
     """
     import functools
     import inspect
@@ -152,19 +418,53 @@ def _described_errors(handler: Any) -> Any:
     from mcp.types import INVALID_PARAMS
     from pydantic import ValidationError
 
+    from pmcp.transport.lifetimes import within_request_lifetime
+
     if inspect.isasyncgenfunction(handler):
         return handler
 
     @functools.wraps(handler)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # The verified caller of this request selects its own partition of
+        # the modern peer's catalog (v14 MODERN M1c-1b); a request with no
+        # verified caller gets one of its own, dropped when it ends.
+        owner = getattr(handler, "__self__", None)
+        manager = getattr(owner, "_client_manager", None)
+        loopback = getattr(manager, "modern_loopback_unauthenticated", None)
+        loopback_none = callable(loopback) and loopback() is True
+        principal = (
+            principal_of(args[0], loopback_none=loopback_none) if args else OWNER
+        )
+        if principal == OWNER and getattr(manager, "_modern_binding", None) != (
+            "local_stdio"
+        ):
+            # The process owner exists only on the stdio binding; elsewhere a
+            # request without a transport context has no standing at all.
+            principal = Unauthenticated()
+        try:
+            with bound_principal(principal), request_scope():
+                return await _described(*args, **kwargs)
+        finally:
+            drop = getattr(manager, "drop_modern_partition", None)
+            if isinstance(principal, RequestLocal) and callable(drop):
+                drop(principal)
+
+    async def _described(*args: Any, **kwargs: Any) -> Any:
         replacement: Exception | None = None
         try:
-            return await handler(*args, **kwargs)
+            # Over HTTP the handler joins its request's lifetime: it marks
+            # the request started and is cancelled at the request's absolute
+            # cap (Consiliency/pmcp#491). On stdio this is a plain await.
+            return await within_request_lifetime(handler(*args, **kwargs))
         except Exception as error:
             # pmcp's handler's own error: the SDK-side rewrite
             # (`pmcp.sdk_rejections`) passes it unchanged (rev 20).
             setattr(error, PMCP_HANDLER_MARK, True)
             if safe_exc_info(error) is not None:
+                if type(error) in _REVIEWED_REASONS:
+                    setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
+                    level = _FAILURE_LEVELS.get(type(error), logging.INFO)
+                    setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, level)
                 raise
             described = exception_text(error)
             if isinstance(error, MCPError):
@@ -179,10 +479,92 @@ def _described_errors(handler: Any) -> Any:
                 replacement = MCPError(INVALID_PARAMS, described)
             else:
                 replacement = ValueError(described)
+                setattr(replacement, PMCP_REASON_ATTRIBUTE, described)
+                setattr(replacement, PMCP_LOG_LEVEL_ATTRIBUTE, logging.ERROR)
+                frames = safe_traceback_text(error)
+                setattr(replacement, PMCP_TRACEBACK_ATTRIBUTE, frames)
         setattr(replacement, PMCP_HANDLER_MARK, True)
         raise replacement
 
     return wrapper
+
+
+#: The value-free internal error of the modern route.
+INTERNAL_ERROR = -32603
+INTERNAL_ERROR_MESSAGE = "Internal error"
+
+
+class _ModernWireError(MCPError):
+    """A modern-peer refusal or peer error answered as a JSON-RPC error by
+    the modern gateway routes. Built only from fixed text, a fixed
+    reason or the peer's integer code."""
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(code, message, data)
+        # A PMCP-owned, value-free audit field. The audit never inspects the
+        # SDK error envelope or retains its message/data.
+        self.audit_denied = code == ADAPTER_ERROR_CODE and data == {
+            "reason": "access_denied"
+        }
+
+
+async def _modern_wire(work: Awaitable[Any]) -> Any:
+    """Await a resource read or prompt get, answering a modern-peer refusal
+    as -31004 (header mismatch: -32020) with data.reason, and a relayable
+    peer error under its own code, each with a fixed message (v14 MODERN
+    M1b). Anything else is raised unchanged."""
+    try:
+        return await work
+    except AdapterRefused as refused:
+        reason = refused.reason
+        code = refused.code
+    except ModernPeerError as peer_error:
+        code = peer_error.code
+        raise _ModernWireError(code, DOWNSTREAM_PEER_ERROR_MESSAGE) from None
+    except ModernInternalError:
+        raise _ModernWireError(INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE) from None
+    raise _ModernWireError(code, ADAPTER_MESSAGE, {"reason": reason})
+
+
+async def _ensure_modern(manager: Any, method: str) -> None:
+    """Fetch (or refresh, when stale) the calling principal's partition of
+    the modern catalog before a shared surface reads it -- only when the
+    route, binding and server policy allow ``method``: a request those
+    refuse sends nothing to the peer."""
+    ensure = getattr(manager, "ensure_modern_partition", None)
+    if callable(ensure):
+        pending = ensure(method)
+        # A stand-in manager answers something that is not awaitable.
+        if inspect.isawaitable(pending):
+            await pending
+
+
+def _is_modern_target(manager: Any, target_id: str) -> bool:
+    """Does ``target_id`` (``server::name``) belong to the opted-in entry?
+    A manager without the modern adapter (or a stand-in) answers no."""
+    is_modern = getattr(manager, "is_modern_tool", None)
+    return callable(is_modern) and is_modern(target_id) is True
+
+
+def _modern_stage(
+    manager: ClientManager,
+    target_id: str,
+    *,
+    allowed: bool,
+    method: str,
+    before_fetch: bool = False,
+) -> None:
+    """The modern stage-2 refusal of a resource read or prompt get whose
+    target is the opted-in entry's: -31004 with data.reason, in the same
+    order as gateway.invoke (route, policy, installed peer). A legacy target
+    is left to its own checks."""
+    if not _is_modern_target(manager, target_id):
+        return
+    reason = manager.modern_route_refusal(
+        target_id, tool_allowed=allowed, method=method, before_fetch=before_fetch
+    )
+    if reason is not None:
+        raise _ModernWireError(ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": reason})
 
 
 class GatewayServer:
@@ -209,7 +591,13 @@ class GatewayServer:
         resource_server_audience: str | None = None,
         required_scopes: list[str] | None = None,
         allowed_origins: list[str] | None = None,
+        principal_claim: str = "sub",
+        protected_resource_metadata_url: str | None = None,
+        authorization_server_issuers: list[str] | None = None,
     ) -> None:
+        # Exact-value redaction of resolved secrets on every log record
+        # (Consiliency/pmcp#487 plan 3.7); idempotent.
+        install_log_redaction()
         # Idempotent; again here in case a record factory was replaced since
         # import (Consiliency/pmcp#297).
         install_log_scrubber()
@@ -221,7 +609,7 @@ class GatewayServer:
         # (Consiliency/pmcp#372 round 16, board round 15 claude F001).
         self._project_root: Path = bind_project_root(project_root)
         self._custom_config_path = custom_config_path
-        self._cache_dir = cache_dir or Path(".mcp-gateway")
+        self._cache_dir = cache_dir or DEFAULT_CACHE_DIR
         self._descriptions_cache_path = get_cache_path(self._cache_dir)
         self._host = host
         self._port = port
@@ -235,6 +623,15 @@ class GatewayServer:
         self._resource_server_audience = resource_server_audience
         self._required_scopes = required_scopes
         self._allowed_origins = allowed_origins
+        # Resource-server mode: the claim each HTTP session is bound to,
+        # validated by `create_http_app` at startup (v14 C5).
+        self._principal_claim = principal_claim
+        # Authorization discovery (v14 C4): an explicit metadata URL (else
+        # derived from the audience in resource-server mode) and the issuer
+        # identities to advertise (else the validating issuer), both checked
+        # by `create_http_app` at startup.
+        self._protected_resource_metadata_url = protected_resource_metadata_url
+        self._authorization_server_issuers = authorization_server_issuers
         # Lock directory - None means use global default (~/.pmcp)
         self._lock_dir: Path | None = Path(lock_dir) if lock_dir else None
 
@@ -276,6 +673,16 @@ class GatewayServer:
             project_root=self._project_root,
             catalog_events=self._catalog_events,
         )
+        # The modern downstream peer honours the server-level policy at
+        # install and at every dispatch, like a legacy server.
+        self._client_manager.set_modern_server_policy(
+            self._policy_manager.is_server_allowed
+        )
+        # A partition of the modern catalog built under another policy is
+        # stale (v14 MODERN M1c-1b).
+        self._client_manager.set_modern_policy_generation(
+            lambda: self._policy_manager.policy_digest
+        )
 
         # Initialize gateway tools handler
         self._gateway_tools = GatewayTools(
@@ -285,6 +692,9 @@ class GatewayServer:
             custom_config_path=custom_config_path,
             guidance_config=self._guidance_config,
             descriptions_cache_path=self._descriptions_cache_path,
+        )
+        self._client_manager.set_result_guard_sink(
+            self._gateway_tools.record_result_guard
         )
         if self._audit_jsonl is not None:
             self._scoped_advisor_audit = ScopedAdvisorAudit(
@@ -307,6 +717,19 @@ class GatewayServer:
             )
         )
 
+        # S0 first-party Skills (specs/mcp-skills.md): nothing at all unless
+        # the operator's own environment enables it. The manifest pin and the
+        # installed distribution/version are checked here, at startup.
+        self._skills: FirstPartyRoute | None = None
+        skills_setting = first_party_skills_setting()
+        if skills_setting.enabled:
+            self._skills = FirstPartyRoute(
+                pin=skills_setting.manifest_sha256,
+                is_resource_allowed=self._policy_manager.is_resource_allowed,
+                require_audit=self._require_scoped_audit,
+                record=self._record_skills_decision,
+            )
+
         # Server will be created after initialization with capability summary
         self._server: Server | None = None
         self._capability_summary: str = ""
@@ -328,6 +751,24 @@ class GatewayServer:
             # A `ListenHandler` object the SDK drives as a stream, not a
             # coroutine; it renders its own failures (Consiliency/pmcp#287).
             on_subscriptions_listen=self._listen_handler,
+        )
+        self._server._pmcp_modern_http_scope = self._modern_http_scope  # type: ignore[attr-defined]
+        if self._skills is not None:
+            # Handlers, reservation and declaration together, or none of
+            # them when the SDK lacks a required facility.
+            self._skills.install(self._server, wrap=_described_errors)
+
+    def skills_status(self) -> SkillsStatus | None:
+        """Typed S0 status; ``None`` when the operator switch is off."""
+        return self._skills.status() if self._skills is not None else None
+
+    def _record_skills_decision(
+        self, operation: str, outcome: str, reason: str | None
+    ) -> None:
+        if self._scoped_advisor_audit is None:
+            return
+        self._scoped_advisor_audit.record_skills_decision(
+            operation=operation, scope="first_party", outcome=outcome, reason=reason
         )
 
     def _record_scoped_invocation(
@@ -495,7 +936,62 @@ class GatewayServer:
                 elif name == "gateway.describe":
                     result = await self._gateway_tools.describe(arguments)
                 elif name == "gateway.invoke":
-                    result = await self._gateway_tools.invoke(arguments)
+                    try:
+                        result = await self._gateway_tools.invoke(arguments)
+                    except AdapterRefused as refused:
+                        # The modern downstream adapter's closed refusal:
+                        # Its closed code, fixed message and only data.reason. A
+                        # policy refusal is recorded "denied". If the record
+                        # cannot be written, the answer is withheld: the
+                        # refusal is "unavailable", whatever the real reason.
+                        reason = refused.reason
+                        code = refused.code
+                        audited = self._record_modern_failure(
+                            audited_name,
+                            audited_arguments,
+                            "AdapterRefused",
+                            "denied" if reason == "access_denied" else "failure",
+                        )
+                        raise _ModernWireError(
+                            code if audited else ADAPTER_ERROR_CODE,
+                            ADAPTER_MESSAGE,
+                            {"reason": reason if audited else "unavailable"},
+                        ) from None
+                    except ModernInternalError:
+                        # A fault on the modern route: the value-free
+                        # internal error, once its record is written.
+                        if not self._record_modern_failure(
+                            audited_name,
+                            audited_arguments,
+                            "ModernInternalError",
+                            "failure",
+                        ):
+                            raise _ModernWireError(
+                                ADAPTER_ERROR_CODE,
+                                ADAPTER_MESSAGE,
+                                {"reason": "unavailable"},
+                            ) from None
+                        raise _ModernWireError(
+                            INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE
+                        ) from None
+                    except ModernPeerError as peer_error:
+                        # A relayable downstream error keeps its code, under
+                        # a fixed message -- once its record is written.
+                        code = peer_error.code
+                        if not self._record_modern_failure(
+                            audited_name,
+                            audited_arguments,
+                            "ModernPeerError",
+                            "failure",
+                        ):
+                            raise _ModernWireError(
+                                ADAPTER_ERROR_CODE,
+                                ADAPTER_MESSAGE,
+                                {"reason": "unavailable"},
+                            ) from None
+                        raise _ModernWireError(
+                            code, DOWNSTREAM_PEER_ERROR_MESSAGE
+                        ) from None
                 elif name == "gateway.refresh":
                     result = await self._gateway_tools.refresh(arguments)
                 elif name == "gateway.connect_server":
@@ -550,6 +1046,38 @@ class GatewayServer:
                 # Convert Pydantic model to dict if needed
                 if hasattr(result, "model_dump"):
                     result = result.model_dump()
+                # Safety net (Consiliency/pmcp#487 plan 3.7, #499 r1 A1): every
+                # gateway tool response is exact-value redacted of resolved
+                # secrets, keys and values recursively, before it is audited
+                # or serialized -- whatever path built it.
+                before_redaction = result
+                result = redact_registered_in(result)
+                # The one exit every gateway tool's result takes, so strict
+                # JSON is settled here: before the size check, which a longer
+                # spelling can fail, and before the audit's result digest.
+                result = _with_json_numbers(result)
+                # Recursive replacement can grow even an exact fit (#356).
+                # Only these two handlers return a policy-budgeted payload.
+                if (
+                    name in ("gateway.invoke", "gateway.tasks_result")
+                    and result is not before_redaction
+                    and isinstance(result, dict)
+                    and result.get("result") is not None
+                ):
+                    chars = (arguments.get("options") or {}).get("max_output_chars")
+                    max_bytes = chars * 4 if chars is not None else None
+                    if not self._policy_manager.output_fits(
+                        result["result"], max_bytes
+                    ):
+                        result.update(result="", summary=None)
+                        # The safety pass may have redacted this key too.
+                        result[redact_registered("truncated")] = True
+                    elif (
+                        result.get("summary")
+                        and result["result"] != before_redaction["result"]
+                    ):
+                        # The old excerpt may end midway through a new match.
+                        result["summary"] = None
 
                 terminal_status = "success"
                 if isinstance(result, dict) and result.get("ok") is False:
@@ -565,10 +1093,21 @@ class GatewayServer:
                     result=result,
                 )
 
-                return [TextContent(type="text", text=json.dumps(result, indent=2))]
+                return [
+                    TextContent(
+                        type="text",
+                        text=json.dumps(result, indent=2, allow_nan=False),
+                    )
+                ]
 
             except ScopedAdvisorAuditError:
                 logger.error("Scoped advisor audit channel failed")
+                if name == "gateway.invoke" and self._targets_modern_peer(arguments):
+                    # Required audit unavailable on the modern route: the
+                    # fixed refusal, and nothing is dispatched or revealed.
+                    raise _ModernWireError(
+                        ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+                    ) from None
                 return [
                     TextContent(
                         type="text",
@@ -580,6 +1119,10 @@ class GatewayServer:
                         ),
                     )
                 ]
+            except _ModernWireError:
+                # Built (and audited) in the gateway.invoke branch below:
+                # passes to the SDK as is.
+                raise
             except Exception as e:
                 # A `ValidationError`'s text renders the rejected value
                 # (pydantic's `input_value=...`, a validator's own message,
@@ -614,7 +1157,9 @@ class GatewayServer:
                     described = exception_text(e)
                     logger.error("Tool execution error: unknown gateway tool")
                 else:
-                    described = exception_text(e)
+                    # Exact-value redaction before the log line, the audit and
+                    # the cut below (#499 r2 R2-2).
+                    described = redact_registered(exception_text(e))
                     logger.error(f"Tool execution error: {described}")
                 try:
                     failure_status = (
@@ -660,7 +1205,8 @@ class GatewayServer:
                         text=json.dumps(
                             {
                                 "error": True,
-                                "message": described[:400],
+                                # Redacted BEFORE the truncation (plan 3.7).
+                                "message": redact_registered(described)[:400],
                             }
                         ),
                     )
@@ -669,47 +1215,340 @@ class GatewayServer:
         content = await call_tool(name, arguments)
         return CallToolResult(content=content)
 
+    @asynccontextmanager
+    async def _modern_http_scope(
+        self, request: Request, body: Any
+    ) -> AsyncIterator[dict[str, Any] | None]:
+        """Apply adapter refusal order after SDK transport/era admission.
+
+        Handle gateway.invoke and prompt gets targeting the opted-in entry,
+        and modern downstream resource reads (including unresolved bare URIs).
+        First-party Skills and guidance reads keep their own handling.
+        """
+        from mcp.shared.inbound import InboundModernRoute, classify_inbound_request
+        from pmcp.client.modern_adapter import validate_incoming_mirrors
+
+        params = body.get("params") if isinstance(body, dict) else None
+        if (
+            not isinstance(body, dict)
+            or body.get("jsonrpc") != "2.0"
+            or type(body.get("id")) not in (int, str)
+            or not isinstance(params, dict)
+        ):
+            yield None
+            return
+        route = classify_inbound_request(body)
+        if not isinstance(route, InboundModernRoute):
+            yield None
+            return
+        method = body.get("method")
+        principal = principal_of(
+            SimpleNamespace(request=request),
+            loopback_none=self._client_manager.modern_loopback_unauthenticated(),
+        )
+        error: dict[str, Any] | None = None
+        try:
+            with bound_http_request(request.scope, principal):
+                # Resolve only from this caller's view, never an owner's or
+                # another caller's cache. Qualified resource URIs name their
+                # origin directly and need no catalog fetch for admission.
+                audit_name = "gateway.invoke"
+                audited_arguments: dict[str, Any] | None = None
+                parsed: InvokeInput | None = None
+                target: str | None = None
+                name = params.get("name")
+                allowed = True
+                if (
+                    method == "tools/call"
+                    and name == "gateway.invoke"
+                    and self._targets_modern_peer(params.get("arguments"))
+                ):
+                    arguments = params["arguments"]
+                    parsed = InvokeInput.model_validate(arguments)
+                    target = parsed.tool_id
+                    audited_arguments = {
+                        key: value
+                        for key, value in arguments.items()
+                        if key != "arguments" and key in InvokeInput.model_fields
+                    }
+                elif method == "prompts/get":
+                    try:
+                        prompt = GetPromptRequestParams.model_validate(params)
+                    except pydantic.ValidationError:
+                        yield None
+                        return
+                    if _is_modern_target(self._client_manager, prompt.name):
+                        audit_name = "prompts/get"
+                        target = name = prompt.name
+                        allowed = self._policy_manager.is_prompt_allowed(target)
+                elif method == "resources/read":
+                    try:
+                        resource = ReadResourceRequestParams.model_validate(params)
+                    except pydantic.ValidationError:
+                        yield None
+                        return
+                    name = resource.uri
+                    audit_name = "resources/read"
+                    claimed = (
+                        self._skills is not None
+                        and self._skills.claim(name) is not None
+                    )
+                    # First-party ownership precedes downstream routing.
+                    # Their handlers retain their own audit/refusal contract.
+                    if claimed or name == GUIDANCE_RESOURCE_URI:
+                        yield None
+                        return
+                    if self._resource_targets_modern(name):
+                        resolved = resolve_resource_uri(
+                            name,
+                            self._client_manager.get_all_resources(),
+                            known_server_names=self._client_manager.known_server_names(),
+                        )
+                        audit_name = "resources/read"
+                        target = resolved.resource_id
+                        allowed = self._policy_manager.is_resource_allowed(target)
+                if (
+                    (target is None and method != "resources/read")
+                    or not isinstance(name, str)
+                    or not isinstance(method, str)
+                ):
+                    yield None
+                    return
+                # Even a cold caller partition must refuse resource mirrors
+                # before fetching. Apply the same resource envelope check to
+                # unresolved/legacy/hidden URIs, without discovering their
+                # origin or distinguishing a hidden URI from a missing one.
+                try:
+                    try:
+                        self._require_scoped_audit()
+                    except Exception:
+                        # Availability checks can fail outside the audit's
+                        # typed exception; never expose that as internal error.
+                        raise AdapterRefused("unavailable") from None
+                    if parsed is not None:
+                        await self._gateway_tools.admit_modern_invoke(
+                            parsed,
+                            time.monotonic(),
+                            self._gateway_tools._extract_trace_context(arguments),
+                        )
+                    elif target is not None:
+                        # Resources/prompts have no tool-schema exclusion to
+                        # fetch. Bound mirrors before the handler's catalog
+                        # refresh so a refusal makes no peer contact.
+                        reason = self._client_manager.modern_route_refusal(
+                            target,
+                            tool_allowed=allowed,
+                            method=method,
+                            before_fetch=True,
+                        )
+                        if reason is not None:
+                            raise AdapterRefused(reason)
+                    validate_incoming_mirrors(
+                        request.scope.get("headers", []),
+                        self._client_manager._modern_limits,
+                        method=method,
+                        name=name,
+                        version=route.protocol_version,
+                    )
+                except AdapterRefused as refused:
+                    reason, code = refused.reason, refused.code
+                    if not self._record_modern_failure(
+                        audit_name,
+                        audited_arguments,
+                        "AdapterRefused",
+                        "denied" if reason == "access_denied" else "failure",
+                    ):
+                        reason, code = "unavailable", ADAPTER_ERROR_CODE
+                    error = {
+                        "code": code,
+                        "message": ADAPTER_MESSAGE,
+                        "data": {"reason": reason},
+                    }
+                except ScopedAdvisorAuditError:
+                    error = {
+                        "code": ADAPTER_ERROR_CODE,
+                        "message": ADAPTER_MESSAGE,
+                        "data": {"reason": "unavailable"},
+                    }
+                except Exception:
+                    audited = self._record_modern_failure(
+                        audit_name, None, "ModernInternalError", "failure"
+                    )
+                    error = (
+                        {
+                            "code": INTERNAL_ERROR,
+                            "message": "Modern downstream adapter internal error",
+                        }
+                        if audited
+                        else {
+                            "code": ADAPTER_ERROR_CODE,
+                            "message": ADAPTER_MESSAGE,
+                            "data": {"reason": "unavailable"},
+                        }
+                    )
+                yield error
+        finally:
+            if isinstance(principal, RequestLocal):
+                self._client_manager.drop_modern_partition(principal)
+
+    def _targets_modern_peer(self, arguments: Any) -> bool:
+        """Is this gateway.invoke call one the allowed path would dispatch to
+        the opted-in entry? Only a call that passes exactly the checks the
+        allowed path requires before dispatch -- gateway.invoke allowed by
+        the gateway_tools policy, the transport gate, the invoke model
+        and, under the scoped-advisor audit, the correlation check -- and
+        names a tool of the opted-in entry answers yes. Anything else is
+        answered as a legacy call would be, so the answer discloses neither
+        the gateway_tools policy nor which entry is modern."""
+        if not self._policy_manager.is_gateway_tool_allowed("gateway.invoke"):
+            return False
+        tool = self._find_gateway_tool("gateway.invoke")
+        if tool is None:
+            return False
+        try:
+            if gate_error_for(arguments, tool.input_schema) is not None:
+                return False
+            # The gate above already refuses every shape a lax model would
+            # coerce (a string for a number, an integer for a boolean), so
+            # the model here admits exactly what the allowed path admits --
+            # an integral float such as 5000.0 included.
+            parsed = InvokeInput.model_validate(arguments)
+        except Exception:
+            return False
+        if self._scoped_advisor_audit is not None and parsed.run_correlation_id is None:
+            return False
+        return _is_modern_target(self._client_manager, parsed.tool_id)
+
+    def _resource_targets_modern(self, uri: str) -> bool:
+        """Does a resource URI resolve to the opted-in entry's origin?"""
+        try:
+            resolved = resolve_resource_uri(
+                uri,
+                self._client_manager.get_all_resources(),
+                known_server_names=self._client_manager.known_server_names(),
+            )
+        except Exception:
+            return False
+        if not _is_modern_target(self._client_manager, resolved.resource_id):
+            return False
+        if decode_qualified_resource_uri(uri) is None:
+            # A bare URI names no origin: one the policy hides must be
+            # answered as a nonexistent URI is, also while the audit is
+            # unavailable, so it is not a modern target here.
+            policy = self._policy_manager
+            if not (
+                policy.is_server_allowed(resolved.server_name)
+                and policy.is_resource_allowed(resolved.resource_id)
+            ):
+                return False
+        return True
+
+    def _record_modern_failure(
+        self,
+        gateway_tool: str | None,
+        arguments: Any,
+        error_type: str,
+        terminal_status: Literal["denied", "failure"],
+    ) -> bool:
+        """The scoped audit record of a modern refusal: its class and
+        terminal status only. ``False`` when the record could not be
+        written."""
+        try:
+            self._record_scoped_invocation(
+                gateway_tool=gateway_tool,
+                terminal_status=terminal_status,
+                arguments=arguments,
+                result={"error_type": error_type},
+            )
+        except Exception:
+            logger.error("Scoped advisor audit channel failed")
+            return False
+        return True
+
+    async def _audited_modern_wire(self, method: str, work: Awaitable[Any]) -> Any:
+        """Record resource/prompt modern failures before exposing their wire error.
+
+        Use the existing invocation audit format, retaining only the operation
+        digest, error class and terminal status. No URI, prompt name, arguments
+        or peer error data enter the audit. Legacy errors pass through unchanged.
+        """
+        try:
+            return await _modern_wire(work)
+        except _ModernWireError as error:
+            error_type = (
+                "AdapterRefused"
+                if error.code in (ADAPTER_ERROR_CODE, -32020)
+                else "ModernInternalError"
+                if error.code == INTERNAL_ERROR
+                else "ModernPeerError"
+            )
+            if self._record_modern_failure(
+                method,
+                None,
+                error_type,
+                "denied" if error.audit_denied else "failure",
+            ):
+                raise
+        # As for gateway.invoke, a failed audit write withholds the original
+        # outcome. Raise outside the handler to retain no exception context.
+        raise _ModernWireError(
+            ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+        )
+
     async def _handle_list_resources(
         self,
         ctx: ServerRequestContext[Any, Any],
         params: PaginatedRequestParams | None,
     ) -> ListResourcesResult:
         """Adapter for `resources/list`: proxies downstream servers + L3 guidance."""
+        skills = self._skills
 
         async def list_resources() -> list[Resource]:
             self._require_scoped_audit()
+            # The audit first: a request it refuses sends nothing to the peer.
+            await _ensure_modern(self._client_manager, "resources/read")
+            # The complete catalog decides which URIs collide, before policy
+            # removes anything: what a caller may see must not change the URI
+            # another entry is listed under.
             resources = self._client_manager.get_all_resources()
-            # Filter by policy
-            allowed_resources = [
-                r
-                for r in resources
-                if self._policy_manager.is_resource_allowed(r.resource_id)
-            ]
-            resource_list = [
-                Resource(
-                    uri=r.uri,
-                    name=r.name or r.uri,
-                    description=r.description,
-                    mime_type=r.mime_type,
-                )
-                for r in allowed_resources
-            ]
+            listed_uris = listed_resource_uris(resources)
+            resource_list: list[Resource] = []
+            for r in resources:
+                # A downstream row imitating the reserved first-party Skills
+                # authority, bare or wrapped, is never listed.
+                if skills is not None and skills.suppresses_downstream(r.uri):
+                    continue
+                # An origin the server policy denies is omitted whole, even
+                # when the resource policy alone would allow the entry.
+                if not self._policy_manager.is_server_allowed(r.server_name):
+                    continue
+                if not self._policy_manager.is_resource_allowed(r.resource_id):
+                    continue
+                listed_uri = listed_uris.get((r.server_name, r.uri))
+                if listed_uri is None:
+                    continue
+                resource_list.append(_listed_resource(r, listed_uri))
 
-            # Add L3 guidance resource if enabled
+            # The gateway-owned guidance resource: its own resource-policy
+            # check, not a server allow/deny list, decides whether it is
+            # listed.
             if (
                 self._guidance_config.include_methodology_resource
-                and self._policy_manager.is_resource_allowed(
-                    "pmcp::pmcp://guidance/code-execution"
-                )
+                and self._policy_manager.is_resource_allowed(GUIDANCE_RESOURCE_ID)
             ):
                 resource_list.append(
                     Resource(
-                        uri="pmcp://guidance/code-execution",
+                        uri=GUIDANCE_RESOURCE_URI,
                         name="Code Execution Guide",
                         description="Comprehensive guide for using PMCP with code execution patterns",
                         mime_type="text/markdown",
                     )
                 )
+
+            # First-party Skills files: on the qualified route only.
+            if skills is not None:
+                for row in await skills.inventory(ctx):
+                    resource_list.append(Resource(**row))
 
             return sorted(resource_list, key=lambda resource: str(resource.uri))
 
@@ -721,31 +1560,59 @@ class GatewayServer:
         params: ReadResourceRequestParams,
     ) -> ReadResourceResult:
         """Adapter for `resources/read`."""
+        # The Skills reservation classifies the raw spelling before any
+        # resource, origin or peer lookup. A claimed read is answered by the
+        # Skills route alone -- verified bytes or a refusal -- and is never
+        # retried through ordinary resource routing.
+        skills = self._skills
+        claim = skills.claim(params.uri) if skills is not None else None
+        if skills is not None and claim is not None:
+            verified = await skills.read(ctx, params.uri, claim)
+            item: TextResourceContents | BlobResourceContents
+            if verified.text is not None:
+                item = TextResourceContents(
+                    uri=verified.uri, mime_type=verified.mime_type, text=verified.text
+                )
+            else:
+                item = BlobResourceContents(
+                    uri=verified.uri,
+                    mime_type=verified.mime_type,
+                    blob=verified.blob or "",
+                )
+            return ReadResourceResult(contents=[item], ttl_ms=0, cache_scope="private")
 
         async def read_resource(
             uri: str,
         ) -> list[TextResourceContents | BlobResourceContents]:
-            self._require_scoped_audit()
-            # Find resource by URI
             uri_str = str(uri)
+            try:
+                self._require_scoped_audit()
+            except ScopedAdvisorAuditError:
+                # Audit first on the modern route too: -31004 unavailable.
+                if self._resource_targets_modern(uri_str):
+                    raise _ModernWireError(
+                        ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+                    ) from None
+                raise
 
-            # Check if it's our L3 guidance resource
-            if uri_str == "pmcp://guidance/code-execution":
-                if not self._policy_manager.is_resource_allowed(
-                    "pmcp::pmcp://guidance/code-execution"
-                ):
-                    raise ValueError(f"Resource blocked by policy: {uri_str}")
+            # The exact gateway-owned guidance URI is served locally. A
+            # downstream copy of it is reachable only in qualified form.
+            if uri_str == GUIDANCE_RESOURCE_URI:
+                if not self._policy_manager.is_resource_allowed(GUIDANCE_RESOURCE_ID):
+                    raise _RequestRefused("Resource blocked by policy")
                 if not self._guidance_config.include_methodology_resource:
-                    raise ValueError("Code execution guidance resource is disabled")
+                    raise _RequestRefused(
+                        "Code execution guidance resource is disabled"
+                    )
 
                 # Read the guidance markdown file
                 guidance_path = (
                     Path(__file__).parent / "resources" / "code_execution_guide.md"
                 )
                 if not guidance_path.exists():
-                    raise ValueError("Code execution guide not found")
+                    raise _GatewayFault("Code execution guide not found")
 
-                with open(guidance_path) as f:
+                with open(guidance_path, encoding="utf-8") as f:
                     content = f.read()
 
                 return [
@@ -756,32 +1623,178 @@ class GatewayServer:
                     )
                 ]
 
-            # Otherwise, proxy to downstream servers
-            resources = self._client_manager.get_all_resources()
-            resource_info = next((r for r in resources if r.uri == uri_str), None)
+            # The modern peer is contacted only for a URI that may be its own,
+            # and only after route and policy allow it: a qualified URI of the
+            # modern origin once its checks pass, a bare URI (which can only be
+            # resolved against the caller's partition) once route, binding and
+            # server policy allow it. The guidance URI above and a qualified
+            # URI of any other origin send nothing to the peer (M1c-1b).
+            # Qualified only in the exact canonical spelling resolution
+            # accepts: an uppercase or otherwise non-canonical prefix is
+            # refused invalid_uri below, before anything reaches the peer.
+            qualified = (
+                decode_qualified_resource_uri(uri_str)
+                if uri_str.startswith(QUALIFIED_RESOURCE_PREFIX)
+                else None
+            )
+            if qualified is not None:
+                origin, downstream = qualified
+                target = f"{origin}::{downstream}"
+                if _is_modern_target(self._client_manager, target):
+                    _modern_stage(
+                        self._client_manager,
+                        target,
+                        allowed=self._policy_manager.is_server_allowed(origin)
+                        and self._policy_manager.is_resource_allowed(target),
+                        method="resources/read",
+                        before_fetch=True,
+                    )
+                    await _ensure_modern(self._client_manager, "resources/read")
+            elif is_reserved_resource_uri(uri_str) or not has_utf8_encoding(uri_str):
+                # A malformed or non-canonical reserved URI is refused exactly
+                # as resolution would refuse it, before anything reaches the
+                # peer (#545).
+                raise ResourceReadRefused("invalid_uri")
+            else:
+                await _ensure_modern(self._client_manager, "resources/read")
 
-            if not resource_info:
-                raise ValueError(f"Unknown resource: {uri_str}")
+            # Otherwise, proxy to exactly one downstream origin. Resolution
+            # reads the complete catalog (ambiguity does not depend on policy)
+            # and raises a fixed refusal for a malformed, reserved or
+            # ambiguous URI; it never picks the first match.
+            try:
+                resolved = resolve_resource_uri(
+                    uri_str,
+                    self._client_manager.get_all_resources(),
+                    known_server_names=self._client_manager.known_server_names(),
+                )
+            except UnknownResource:
+                raise _RequestRefused(f"Unknown resource: {uri_str}") from None
+            except ResourceReadRefused as refused:
+                # Two origins list this bare URI. If the policy hides every
+                # one of them, the answer is what a nonexistent URI gets: an
+                # all-hidden collision is not distinguishable (#545).
+                hidden = refused.reason == "ambiguous_uri" and not any(
+                    self._policy_manager.is_server_allowed(entry.server_name)
+                    and self._policy_manager.is_resource_allowed(entry.resource_id)
+                    for entry in self._client_manager.get_all_resources()
+                    if entry.uri == uri_str
+                )
+                if hidden:
+                    raise _RequestRefused(f"Unknown resource: {uri_str}") from None
+                raise
 
-            # Check policy
-            if not self._policy_manager.is_resource_allowed(resource_info.resource_id):
-                raise ValueError(f"Resource blocked by policy: {uri_str}")
+            # A bare (unqualified) URI resolves from the whole catalog, so a
+            # modern resource the policy hides answers exactly what a
+            # nonexistent one does; only its qualified form, which names the
+            # origin itself, gets the adapter's access_denied.
+            resource_allowed = self._policy_manager.is_server_allowed(
+                resolved.server_name
+            ) and self._policy_manager.is_resource_allowed(resolved.resource_id)
+            if (
+                not resource_allowed
+                and decode_qualified_resource_uri(uri_str) is None
+                and _is_modern_target(self._client_manager, resolved.resource_id)
+            ):
+                raise _RequestRefused(f"Unknown resource: {uri_str}")
+            # The modern origin's stage-2 order first: route, then policy
+            # (server and resource), then an installed peer -- -31004 with
+            # data.reason (v14 MODERN M1b part 2).
+            _modern_stage(
+                self._client_manager,
+                resolved.resource_id,
+                allowed=self._policy_manager.is_server_allowed(resolved.server_name)
+                and self._policy_manager.is_resource_allowed(resolved.resource_id),
+                method="resources/read",
+            )
+            # Both policies, on the RESOLVED origin and ID, for a listed, a
+            # legacy and an unlisted qualified read alike. Being listed is not
+            # authorization, and a denied server is refused even when the
+            # resource policy alone allows the ID.
+            if not (
+                self._policy_manager.is_server_allowed(resolved.server_name)
+                and self._policy_manager.is_resource_allowed(resolved.resource_id)
+            ):
+                raise _RequestRefused("Resource blocked by policy")
 
-            result = await self._client_manager.read_resource(resource_info.resource_id)
+            # The origin must already be online. A resource read never
+            # connects, lazy-starts, provisions or reconnects a server.
+            if not self._client_manager.is_resource_origin_online(resolved.server_name):
+                raise ResourceReadRefused("not_connected")
+
+            result = await _modern_wire(
+                _proxied(
+                    self._client_manager.read_resource(resolved),
+                    resolved.server_name,
+                    "resources/read",
+                )
+            )
+            # Exact-value redaction of resolved secrets (Consiliency/pmcp#487
+            # plan 3.7), unconditional -- of everything but the blobs the
+            # manager admitted, which are forwarded byte-identical.
+            result = redact_resource_result(result)
             contents = result.get("contents", [])
 
-            # Convert to TextResourceContents
-            return [
-                TextResourceContents(
-                    uri=c.get("uri", uri_str),
-                    mime_type=c.get("mimeType"),
-                    text=c.get("text", ""),
+            # Each returned item is stamped with the connection that served
+            # it, in the form `resources/list` gives that pair now. Whatever
+            # origin the item's own URI claims is opaque downstream data.
+            listed_uris = listed_resource_uris(self._client_manager.get_all_resources())
+            converted: list[TextResourceContents | BlobResourceContents] = []
+            for c in contents:
+                if not isinstance(c, dict):
+                    continue
+                claimed = c.get("uri")
+                item_uri = content_resource_uri(
+                    resolved.server_name,
+                    claimed if isinstance(claimed, str) and claimed else resolved.uri,
+                    listed_uris,
                 )
-                for c in contents
-                if "text" in c  # Only text contents for now
-            ]
+                mime_type = c.get("mimeType")
+                if not isinstance(mime_type, str):
+                    mime_type = None
+                # Host-only metadata stays structured metadata; it is never
+                # written into the text a model reads.
+                meta = c.get("_meta") if isinstance(c.get("_meta"), dict) else None
+                if "blob" in c:
+                    converted.append(
+                        BlobResourceContents(
+                            uri=item_uri,
+                            mime_type=mime_type,
+                            blob=c["blob"],
+                            _meta=meta or None,
+                        )
+                    )
+                elif "text" in c:
+                    # Text follows the output policy: exact-value redaction
+                    # of registered secrets (unconditional), the policy size
+                    # cap, and the redaction patterns a policy file
+                    # configures. The built-in rules of the optional
+                    # tool-output redaction -- the default patterns and the
+                    # redactor's fixed credential rules -- are not applied:
+                    # they rewrite ordinary prose, and a resource read has no
+                    # option to turn them off.
+                    processed = self._policy_manager.process_output(
+                        c["text"], redact=True, configured_patterns_only=True
+                    )
+                    if processed["truncated"] and not processed["result"]:
+                        # Even the marker could not fit. An empty resource
+                        # would be indistinguishable from a valid empty file.
+                        raise _RequestRefused("Resource text exceeds output limit")
+                    converted.append(
+                        TextResourceContents(
+                            uri=item_uri,
+                            mime_type=mime_type,
+                            text=processed["result"],
+                            _meta=meta or None,
+                        )
+                    )
+            return converted
 
-        return ReadResourceResult(contents=await read_resource(params.uri))
+        return ReadResourceResult(
+            contents=await self._audited_modern_wire(
+                "resources/read", read_resource(params.uri)
+            )
+        )
 
     async def _handle_list_prompts(
         self,
@@ -792,12 +1805,17 @@ class GatewayServer:
 
         async def list_prompts() -> list[Prompt]:
             self._require_scoped_audit()
+            # The audit first: a request it refuses sends nothing to the peer.
+            await _ensure_modern(self._client_manager, "prompts/get")
             prompts = self._client_manager.get_all_prompts()
             # Filter by policy
             allowed_prompts = [
                 p
                 for p in prompts
                 if self._policy_manager.is_prompt_allowed(p.prompt_id)
+                # The server-level policy too, as resources/list applies it:
+                # a denied server's prompts are not listed.
+                and self._policy_manager.is_server_allowed(p.server_name)
             ]
             prompts_list = [
                 Prompt(
@@ -831,13 +1849,60 @@ class GatewayServer:
         async def get_prompt(
             name: str, arguments: dict[str, str] | None = None
         ) -> GetPromptResult:
-            self._require_scoped_audit()
+            try:
+                self._require_scoped_audit()
+            except ScopedAdvisorAuditError:
+                # Audit first on the modern route too: -31004 unavailable.
+                if _is_modern_target(self._client_manager, name):
+                    raise _ModernWireError(
+                        ADAPTER_ERROR_CODE, ADAPTER_MESSAGE, {"reason": "unavailable"}
+                    ) from None
+                raise
+            # Route and policy before anything reaches the peer; the caller's
+            # partition is fetched only after (v14 MODERN M1c-1b).
+            _modern_stage(
+                self._client_manager,
+                name,
+                allowed=self._policy_manager.is_prompt_allowed(name),
+                method="prompts/get",
+                before_fetch=True,
+            )
+            if _is_modern_target(self._client_manager, name):
+                # Only a prompt of the modern entry, its checks passed,
+                # reaches the peer.
+                await _ensure_modern(self._client_manager, "prompts/get")
             # name is the prompt_id (server::name format)
+            # A modern-peer prompt: the stage-2 order, -31004 with data.reason.
+            _modern_stage(
+                self._client_manager,
+                name,
+                allowed=self._policy_manager.is_prompt_allowed(name),
+                method="prompts/get",
+            )
             # Check policy
-            if not self._policy_manager.is_prompt_allowed(name):
-                raise ValueError(f"Prompt blocked by policy: {name}")
+            prompt_info = self._client_manager.get_prompt_info(name)
+            prompt_server = (
+                prompt_info.server_name
+                if prompt_info is not None
+                else name.partition("::")[0]
+            )
+            # The server-level policy too, as resources/read applies it
+            # (#545): a denied server's prompt is refused.
+            if not (
+                self._policy_manager.is_prompt_allowed(name)
+                and self._policy_manager.is_server_allowed(prompt_server)
+            ):
+                raise _RequestRefused(f"Prompt blocked by policy: {name}")
 
-            result = await self._client_manager.get_prompt(name, arguments)
+            result = await _modern_wire(
+                _proxied(
+                    self._client_manager.get_prompt(name, arguments),
+                    prompt_server,
+                    "prompts/get",
+                    prompt_id=name,
+                )
+            )
+            result = redact_registered_in(result)
 
             # Convert result to GetPromptResult
             messages = result.get("messages", [])
@@ -854,7 +1919,9 @@ class GatewayServer:
                 ],
             )
 
-        return await get_prompt(params.name, params.arguments)
+        return await self._audited_modern_wire(
+            "prompts/get", get_prompt(params.name, params.arguments)
+        )
 
     async def initialize(self) -> None:
         """Initialize connections to downstream servers and generate capability summary."""
@@ -884,6 +1951,7 @@ class GatewayServer:
             logger.info("No pre-built descriptions cache found")
 
         # Load configs from .mcp.json files
+        self._gateway_tools.begin_config_generation()
         configs = load_configs(
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
@@ -897,11 +1965,22 @@ class GatewayServer:
         try:
             manifest = _manifest_for(self._project_root)
             manifest_servers = manifest.servers
+            self._gateway_tools.note_manifest(manifest)
         except Exception as e:
+            self._gateway_tools.note_load_failed("manifest")
             # Class only: an error's text can quote overlay input (Consiliency/pmcp#342).
             logger.warning(
                 f"Failed to load manifest startup configs: {type(e).__name__}"
             )
+
+        self._gateway_tools.note_configs(configs)
+        # The startup modern-peer definition is the first delivered value
+        # (IF-M2), before any legacy registration: its entry never takes the
+        # legacy route while opted in.
+        if await self._gateway_tools.seed_modern_config(configs):
+            # Fixed text; the gateway still serves. The opted-in entry stays
+            # off the legacy route, and the next accepted refresh retries.
+            logger.warning("Modern downstream peer not enabled at startup")
 
         enabled_auto_start = load_enabled_auto_start(
             project_root=self._project_root,
@@ -918,6 +1997,8 @@ class GatewayServer:
             enabled_auto_start=enabled_auto_start,
             disabled_auto_start=disabled_auto_start,
             is_server_allowed=self._policy_manager.is_server_allowed,
+            # May raise a typed CredentialUnavailableError, which the resolver
+            # contains to the entry that asked (Consiliency/pmcp#342, #487).
             is_auth_available=lambda env_var: bool(
                 credential_value(env_var, root=self._project_root)
             ),
@@ -934,6 +2015,7 @@ class GatewayServer:
             f"eager={counts['eager']}, lazy={counts['lazy']}, "
             f"skipped={counts['skipped']}, policy_denied={counts['policy_denied']}, "
             f"missing_auth={counts['missing_auth']}, "
+            f"credential_unavailable={counts['credential_unavailable']}, "
             f"unknown_auto_start={counts['unknown_auto_start']}"
         )
         for skipped in resolution.skipped:
@@ -956,9 +2038,14 @@ class GatewayServer:
 
         statuses = self._client_manager.get_all_server_statuses()
         online = sum(1 for s in statuses if s.status.value == "online")
+        # The shared catalog only: the capability summary becomes the
+        # initialize instructions every caller receives, so no caller's
+        # modern partition (the owner's included) may contribute to it.
+        with bound_principal(new_request_local()):
+            shared_tools = self._client_manager.get_all_tools()
         tools = [
             tool
-            for tool in self._client_manager.get_all_tools()
+            for tool in shared_tools
             if self._policy_manager.is_server_allowed(tool.server_name)
             and self._policy_manager.is_tool_allowed(tool.tool_id)
         ]
@@ -968,7 +2055,7 @@ class GatewayServer:
         )
 
         # Generate capability summary for MCP instructions
-        # Try pre-built cache first, then LLM, then template
+        # Use cached descriptions when available, otherwise the startup index.
         logger.info("Generating capability summary...")
         if self._policy_manager.scoped_advisor_active:
             self._capability_summary = (
@@ -982,6 +2069,7 @@ class GatewayServer:
                 cache=self._descriptions_cache,
                 include_code_guidance=self._guidance_config.include_mcp_instructions,
                 custom_instructions=self._guidance_config.custom_instructions,
+                is_gateway_tool_allowed=self._policy_manager.is_gateway_tool_allowed,
                 provisionable_categories=manifest.get_category_summary()
                 if manifest
                 else None,
@@ -1040,6 +2128,9 @@ class GatewayServer:
             raise RuntimeError("Another gateway instance is already running")
 
         try:
+            # One local owner over stdio: the only upstream binding the modern
+            # downstream adapter is qualified for in this slice.
+            self._client_manager.set_modern_upstream_binding("local_stdio")
             await self.initialize()
 
             if self._server is None:
@@ -1073,6 +2164,13 @@ class GatewayServer:
             raise RuntimeError("Another gateway instance is already running")
 
         try:
+            # An HTTP-serving gateway serves the modern peer per caller (v14
+            # MODERN M1c-2a); unauthenticated requests are served
+            # request-local only when the gateway is bound to a literal
+            # loopback address.
+            self._client_manager.set_modern_upstream_binding(
+                "http", loopback=_literal_loopback_bind(self._host)
+            )
             await self.initialize()
 
             if self._server is None:
@@ -1089,6 +2187,10 @@ class GatewayServer:
                 resource_server_audience=self._resource_server_audience,
                 required_scopes=self._required_scopes,
                 allowed_origins=self._allowed_origins,
+                remote_header_names=self._gateway_tools.remote_header_names,
+                principal_claim=self._principal_claim,
+                protected_resource_metadata_url=self._protected_resource_metadata_url,
+                authorization_server_issuers=self._authorization_server_issuers,
             )
             logger.info(
                 f"MCP Gateway server started (http://{self._host}:{self._port})"

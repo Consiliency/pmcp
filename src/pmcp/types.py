@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime
 from enum import Enum
 import math
@@ -9,6 +10,7 @@ import re
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -18,14 +20,31 @@ from pydantic import (
 )
 
 from pmcp.argument_errors import (
+    AUTH_CHECK_ARGUMENT,
     CORRELATION_ID_CHARSET,
     PACKAGE_NAME_INVALID,
     SCOPED_CORRELATION_INCOMPLETE,
     PACKAGE_PATTERN_VERSIONED,
     argument_error,
 )
+from pmcp.auth_check import DECLARATION_KEYS, AuthCheck, declares_auth_check
 from pmcp.parsing import parse_timestamp
 from pmcp.validation import is_valid_package_name, version_separator_index
+
+GuardReason = Literal[
+    "interaction_required",
+    "unknown_result_type",
+    "unsupported_task",
+    "unsupported_protocol",
+]
+
+#: The protocol-metadata key of the disabled Files extension (file-transfer
+#: targets). Its whole entry is removed from every downstream result and
+#: listing. Defined here, below both `pmcp.client.result_guard` (which owns the
+#: sanitizer) and `pmcp.resource_routing` (which must not import `pmcp.client`).
+FILES_META_KEY: Literal["io.modelcontextprotocol/files"] = (
+    "io.modelcontextprotocol/files"
+)
 
 # === Transport Types ===
 
@@ -34,14 +53,40 @@ GatewayTransport = Literal["stdio", "http"]
 AuthState = Literal[
     "none",
     "missing_auth",
+    "credential_unavailable",
+    "credential_rejected",
     "insufficient_scope",
     "elicitation_required",
     "policy_denied",
     "unknown",
 ]
 
+#: Highest first (Consiliency/pmcp#487 plan 3.8): when several states hold for
+#: one server, the first of these is the one reported.
+AUTH_STATE_PRECEDENCE: tuple[AuthState, ...] = (
+    "policy_denied",
+    "credential_unavailable",
+    "credential_rejected",
+    "missing_auth",
+    "elicitation_required",
+    "insufficient_scope",
+    "unknown",
+    "none",
+)
+
+
+def highest_auth_state(*states: str | None) -> AuthState:
+    """The state to report when all of ``states`` hold (``None``: no state)."""
+    for state in AUTH_STATE_PRECEDENCE:
+        if state in states:
+            return state
+    return "none"
+
+
 AuthEventKind = Literal[
     "missing_credential",
+    "credential_unavailable",
+    "credential_rejected",
     "credential_stored",
     "remote_auth_challenge",
     "insufficient_scope",
@@ -69,6 +114,32 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
         meaning="A required credential or credential-backed header is unavailable.",
         primary_next_action="Provide the missing credential with gateway.auth_connect or configure the named environment variable.",
         evidence_fields=["missing_env_vars", "auth_methods", "auth_metadata"],
+    ),
+    "credential_unavailable": AuthStateSemanticsInfo(
+        meaning=(
+            "PMCP could not determine the server's credential (for example its "
+            "user store exists but cannot be read), so it refuses to start the "
+            "server rather than start it without the credential or with a "
+            "fallback value."
+        ),
+        primary_next_action=(
+            "Fix the condition named by credential_reason (for store_unreadable: "
+            "make ~/.config/pmcp/pmcp.env a readable regular file), then retry "
+            "connect_server or restart_server."
+        ),
+        evidence_fields=["credential_reason", "errors", "next_step"],
+    ),
+    "credential_rejected": AuthStateSemanticsInfo(
+        meaning=(
+            "The provider answered its documented authentication failure for "
+            "the credential the server was last started with: it is revoked, "
+            "expired or wrong."
+        ),
+        primary_next_action=(
+            "Replace the credential where it is kept (the user store, or the "
+            "1Password item it references), then gateway.restart_server."
+        ),
+        evidence_fields=["next_step"],
     ),
     "insufficient_scope": AuthStateSemanticsInfo(
         meaning="A credential was present but lacks one or more required scopes.",
@@ -116,6 +187,14 @@ class GatewayArguments(BaseModel):
     must NOT use this base.
     """
 
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_auth_check(cls, data: Any) -> Any:
+        """No tool argument declares a provider check (Consiliency/pmcp#487)."""
+        if declares_auth_check(data):
+            raise argument_error(AUTH_CHECK_ARGUMENT)
+        return data
+
 
 class TraceContextInfo(GatewayArguments):
     """OpenTelemetry-style trace context accepted by PMCP-owned surfaces."""
@@ -147,6 +226,9 @@ class GatewayAuditEvent(BaseModel):
     auth_event: AuthEventKind | None = None
     error: str | None = None
     trace_present: bool = False
+    dropped_meta_key: Literal["io.modelcontextprotocol/files"] | None = None
+    dropped_meta_count: int | None = Field(default=None, ge=0)
+    result_guard_reason: GuardReason | None = None
 
 
 class GatewayDiagnosticsInfo(BaseModel):
@@ -177,6 +259,12 @@ class GatewayDiagnosticsInfo(BaseModel):
     # That is announced by exactly one WARNING, which is easy to miss in a
     # gateway that runs for days, so it is answerable here on demand.
     npm_identity: str | None = None
+    # 1Password secret references (Consiliency/pmcp#487 plan 3.10): token
+    # state and source (enums), and -- unless HTTP auth is on -- the names
+    # (never values) whose origin keeps a reference write from taking
+    # effect. ``capabilities`` lists ``secret_refs`` only when this process
+    # can actually resolve. Evaluated per request.
+    secret_refs: dict[str, Any] | None = None
 
 
 class AuthMetadataInfo(BaseModel):
@@ -263,22 +351,65 @@ class _DictLikeModel(BaseModel):
         return getattr(self, key, default)
 
 
-class LocalMcpServerConfig(_DictLikeModel):
+class _RefusesAuthCheck(_DictLikeModel):
+    """A config-file entry, where an ``auth_check`` is always refused.
+
+    Only whether one was declared is kept (Consiliency/pmcp#487 plan 3.8),
+    under either spelling; the declaration itself never is.
+    """
+
+    auth_check_declared: bool = Field(
+        default=False, exclude=True, validation_alias=DECLARATION_KEYS[0]
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _note_auth_check(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        kept = {
+            key: value for key, value in data.items() if key not in DECLARATION_KEYS
+        }
+        if declares_auth_check(data):
+            kept[DECLARATION_KEYS[0]] = True
+        return kept
+
+    #: The raw ``modern`` block of this entry: an operator's opt-in to the
+    #: modern downstream adapter (``pmcp.config.modern``). Any shape is kept
+    #: so a malformed block refuses only the opt-in, never the whole file;
+    #: the loader honours it only from an operator source. Not serialized.
+    modern: Any = Field(default=None, exclude=True, repr=False)
+
+
+class LocalMcpServerConfig(_RefusesAuthCheck):
     """Local process-backed MCP server configuration."""
 
     model_config = ConfigDict(extra="ignore")
+
+    trust_tool_hints: bool = Field(default=False, strict=True)
 
     type: Literal["local"] = "local"
     command: str = ""
     args: list[str] = Field(default_factory=list)
     cwd: str | None = None
     env: dict[str, str] | None = None
+    #: Opt in to pmcp resolving this server's own ``op://`` env values
+    #: (Consiliency/pmcp#487 plan 3.2.4). Honoured only from an operator
+    #: source (user-scope config, ``-c``); a project ``.mcp.json`` setting it
+    #: is ignored. Not serialized.
+    resolve_secret_refs: bool = Field(
+        default=False,
+        exclude=True,
+        validation_alias=AliasChoices("resolve_secret_refs", "resolveSecretRefs"),
+    )
 
 
-class RemoteMcpServerConfig(_DictLikeModel):
+class RemoteMcpServerConfig(_RefusesAuthCheck):
     """Remote MCP server configuration."""
 
     model_config = ConfigDict(extra="ignore")
+
+    trust_tool_hints: bool = Field(default=False, strict=True)
 
     type: Literal["remote", "sse", "http", "streamable-http"] = "remote"
     url: str
@@ -306,9 +437,40 @@ class McpConfigFile(BaseModel):
     mcpServers: dict[str, McpServerConfig] = Field(default_factory=dict)
     autoStart: list[str] = Field(default_factory=list)
     disableAutoStart: list[str] = Field(default_factory=list)
+    #: The ``op`` executable for secret references (Consiliency/pmcp#487 plan
+    #: 3.4). Honoured only from a user-scope or ``-c`` config.
+    op_path: str | None = Field(
+        default=None,
+        exclude=True,
+        validation_alias=AliasChoices("op_path", "opPath"),
+    )
 
 
 ConfigSourceName = Literal["project", "user", "custom"]
+
+
+@dataclass(frozen=True)
+class ModernPeerConfig:
+    """The effective operator definition of the one modern downstream peer.
+
+    Immutable. Built only by ``pmcp.config.modern`` from an operator source
+    (user-scope config or ``-c``), never from a project file, manifest, peer
+    or incoming request. The first five fields are the IF-M2 freeze;
+    ``server_name`` and ``endpoint`` bind it to its configured entry.
+    ``credential_ref`` names the operator environment variable holding the
+    downstream credential, never the value. ``definition_id`` is a digest of
+    every other field, so any change to the definition changes it.
+    """
+
+    origin: str
+    revision: str
+    route_allowlist: frozenset[str]
+    credential_ref: str | None
+    definition_id: str
+    server_name: str
+    #: The configured ``url``. Left out of ``repr``: a query string can carry
+    #: a token.
+    endpoint: str = dataclass_field(repr=False)
 
 
 class ConfigSourceInfo(BaseModel):
@@ -335,6 +497,7 @@ class EffectiveConfigEntry(BaseModel):
     startup_env_var: str | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
+    credential_reason: str | None = None
     configured: bool = False
     manifest: bool = False
     provisioned: bool = False
@@ -420,12 +583,65 @@ class StartupPolicyOutput(BaseModel):
     diagnostics: list[StartupPolicyDiagnostic] = Field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CredentialLookup:
+    """How pmcp looked up the credential of a resolved server: names only.
+
+    Recorded when the definition is resolved, so that a later start can look
+    the credential up again without reading a definition again.
+    """
+
+    #: The store keys, in the order they were tried. The last one is the
+    #: variable the server reads (``manifest.loader.credential_lookup_keys``).
+    keys: tuple[str, ...]
+    #: A tool call does not start the server without it.
+    required: bool = False
+    #: Registered by an agent: a reference is never resolved for it.
+    discovered: bool = False
+    #: The provider check for a credential this lookup finds.
+    auth_check: AuthCheck | None = None
+
+
 class ResolvedServerConfig(BaseModel):
     """A server config resolved from a config file."""
 
     name: str
     source: Literal["project", "user", "custom", "manifest"]
     config: McpServerConfig
+    #: Set when the server's credential lookup gave a typed failure
+    #: (``credential_unavailable``; the value is the reason, e.g.
+    #: ``store_unreadable``). Such an entry is kept so status, health and
+    #: ``connect_server`` can report it, and is never started
+    #: (Consiliency/pmcp#487, #342). Not serialized.
+    credential_unavailable: str | None = Field(default=None, exclude=True)
+    #: The provider check for the credential pmcp's own lookup gave this
+    #: server (Consiliency/pmcp#487 plan 3.8): from pmcp's shipped manifest
+    #: only, never from a config file. Not serialized.
+    auth_check: AuthCheck | None = Field(default=None, exclude=True)
+    #: Why an ``auth_check`` in this entry's config file was refused (always
+    #: ``auth_check_not_allowed_here``). Not serialized.
+    auth_check_refused: str | None = Field(default=None, exclude=True)
+    #: Where each env value pmcp may resolve came from (plan 3.2.3):
+    #: ``env key -> source kind`` (``secret_refs.SOURCE_KINDS``). A credential
+    #: lookup's key always has an entry; an opted-in server's own-env keys do
+    #: too. A key with no entry is never resolved (passed through verbatim);
+    #: a reference whose source is not trusted is refused. Not serialized.
+    credential_sources: dict[str, str] = Field(default_factory=dict, exclude=True)
+    #: The lookup behind the credential, also when it found nothing. ``None``
+    #: when pmcp looks up none for this server. Not serialized.
+    credential_lookup: CredentialLookup | None = Field(default=None, exclude=True)
+    #: The server opted in to own-env resolution from an operator source
+    #: (plan 3.2.4). Not serialized.
+    resolve_secret_refs: bool = Field(default=False, exclude=True)
+    # Loader-derived authority bound to this effective operator definition.
+    trust_tool_hints: bool = Field(default=False, exclude=True, strict=True)
+    #: This entry's modern-peer opt-in, parsed by the loader from an operator
+    #: source only (``pmcp.config.modern``). Not serialized.
+    modern_definition: ModernPeerConfig | None = Field(default=None, exclude=True)
+    #: The fixed reason an operator source's ``modern`` block on this entry
+    #: was refused. A refused block still counts as an opt-in claim, so it
+    #: can never leave a sibling definition enabled. Not serialized.
+    modern_refusal: str | None = Field(default=None, exclude=True)
 
 
 # === Registry Types ===
@@ -488,7 +704,10 @@ class ToolInfo(BaseModel):
     schema_dialect: str = "https://json-schema.org/draft/2020-12/schema"
     raw_metadata: dict[str, Any] | None = None
     tags: list[str]
-    risk_hint: RiskHint
+    risk_hint: RiskHint  # Raw inference; flooring happens only at discovery.
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+    risk_hint_trusted: bool = False
+    risk_hint_basis: Literal["server", "heuristic", "operator"] = "heuristic"
 
 
 class ResourceInfo(BaseModel):
@@ -501,6 +720,9 @@ class ResourceInfo(BaseModel):
     title: str | None = None
     description: str | None = None
     mime_type: str | None = None
+    # The size in bytes the server declared, when it declared a usable one
+    # (a nonnegative integer). Never computed or defaulted here.
+    size: int | None = None
     icons: list[dict[str, Any]] | None = None
     annotations: dict[str, Any] | None = None
     raw_metadata: dict[str, Any] | None = None
@@ -959,6 +1181,9 @@ class CapabilityCard(BaseModel):
     tags: list[str]
     availability: Literal["online", "offline"]
     risk_hint: str
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+    risk_hint_trusted: bool = False
+    risk_hint_basis: Literal["server", "heuristic", "operator"] = "heuristic"
     icons: list[dict[str, Any]] | None = None
     execution: dict[str, Any] | None = None
     schema_dialect: str | None = None
@@ -1029,6 +1254,11 @@ class InvokeTemplate(BaseModel):
 class SchemaCard(BaseModel):
     """Detailed tool information for describe output."""
 
+    risk_hint: str = "unknown"
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+    risk_hint_trusted: bool = False
+    risk_hint_basis: Literal["server", "heuristic", "operator"] = "heuristic"
+
     server: str
     tool_name: str
     title: str | None = None
@@ -1060,8 +1290,8 @@ class InvokeOptions(GatewayArguments):
         ge=100,
         le=100000,
         description=(
-            "Output size budget for this call: output is truncated at 4x "
-            "this many UTF-8 bytes"
+            "Limit the result to 4 times this many UTF-8 bytes. "
+            "The policy's max_output_bytes ceiling still applies."
         ),
     )
     redact_secrets: bool = Field(
@@ -1238,11 +1468,16 @@ class LifecycleServerOutput(BaseModel):
     new_status: str
     cancelled_request_count: int = 0
     active_task_count: int = 0
+    # Active MCP tasks the server confirmed cancelled, and those pmcp let go
+    # without that (Consiliency/pmcp#349). An empty answer to the cancel, or one
+    # without a readable task, confirms nothing: the task counts as skipped.
     cancelled_task_count: int = 0
+    skipped_task_count: int = 0
     message: str
     errors: list[str] | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
+    credential_reason: str | None = None
     next_step: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
@@ -1265,6 +1500,7 @@ class ServerHealthInfo(BaseModel):
     startup_env_var: str | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
+    credential_reason: str | None = None
     next_step: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
@@ -1681,6 +1917,7 @@ class ProvisionOutput(BaseModel):
     alternative_env_vars: list[str] | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
+    credential_reason: str | None = None
     next_step: str | None = None
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
@@ -1766,6 +2003,7 @@ class UpdateServerOutput(BaseModel):
     latest_version: str | None = None
     cancelled_request_count: int = 0
     cancelled_task_count: int = 0
+    skipped_task_count: int = 0
     message: str
     # Set only when the server's manifest entry carries a version pin that
     # pmcp itself materialised into the argv that runs (Consiliency/pmcp#294
@@ -1883,7 +2121,15 @@ class PrebuiltToolInfo(BaseModel):
     description: str
     short_description: str
     tags: list[str]
-    risk_hint: str  # "low", "medium", "high"
+    risk_hint: str  # Raw "low", "medium", "high"; never persist a strict floor.
+    risk_hint_source: Literal["server", "heuristic", "unknown"] = "unknown"
+
+    @field_validator("risk_hint_source", mode="before")
+    @classmethod
+    def _inference_source_only(cls, value: Any) -> str:
+        # Cache files cannot manufacture operator authority. Old/forged sources
+        # remain usable as unverified inference instead of dropping the cache.
+        return value if value in ("server", "heuristic") else "unknown"
 
 
 class GeneratedServerDescriptions(BaseModel):

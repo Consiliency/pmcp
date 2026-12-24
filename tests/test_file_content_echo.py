@@ -536,6 +536,11 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     ("config/loader.py", "registry_allow_private_from_config", "logger.warning"): (
         _UNPACKED_ERROR
     ),
+    ("client/modern_adapter.py", "_read_response", "admit_envelope(message)"): (
+        "a modern peer's bounded response (network bytes, not a file): an "
+        "envelope failure is the fixed `malformed_peer`, a peer error keeps "
+        "only its integer code"
+    ),
     ("manifest/loader.py", "_parse_overlay_document", "_checked_entry(kept)"): (
         "`_EntryRejected` names the entry's culprit fields, which are keys of "
         "the schema (`_schema_fields`), never a value or an unknown key"
@@ -677,7 +682,7 @@ def test_an_operator_file_names_a_plain_home_key(
     from pmcp import env_store
 
     monkeypatch.delenv("Home", raising=False)
-    env_store._load_operator_text("Home=/elsewhere\n", "pmcp.env")
+    env_store._load_operator_text("Home=/elsewhere\n", "pmcp.env", "user_store")
     assert "Ignoring Home in pmcp.env" in capsys.readouterr().err
 
 

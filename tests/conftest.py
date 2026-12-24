@@ -309,6 +309,21 @@ def isolate_trust_store(
 
 
 @pytest.fixture(autouse=True)
+def no_live_auth_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test contacts a provider (Consiliency/pmcp#487 P3). **Autouse.**
+
+    Every provider check answers "nothing" unless a test points it at its own
+    local endpoint or transport.
+    """
+    from pmcp import auth_check
+
+    async def nothing(_credential: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_check, "_test_overrides", {"transport": nothing})
+
+
+@pytest.fixture(autouse=True)
 def isolate_cwd(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
@@ -488,6 +503,28 @@ def _no_live_npm_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]
 
 
 @pytest.fixture(autouse=True)
+def _restore_process_environment() -> Iterator[None]:
+    """Put ``os.environ`` back as it was before the test. **Autouse.**
+
+    ``monkeypatch`` restores only what it touched, and
+    ``monkeypatch.delenv(KEY, raising=False)`` of an ABSENT key records
+    nothing, so a production write the test then drives -- the startup load,
+    ``gateway.auth_connect`` -- leaked into every later test. Since
+    Consiliency/pmcp#487 that leak changes answers: the next test's startup
+    load records the leaked name as ``external`` (present before pmcp ran),
+    which outranks the user store and which ``auth_connect`` never
+    overwrites.
+    """
+    before = dict(os.environ)
+    yield
+    for key in set(os.environ) - set(before):
+        os.environ.pop(key, None)
+    for key, value in before.items():
+        if os.environ.get(key) != value:
+            os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
 def _reset_process_global_state() -> Iterator[None]:
     """Reset process-global module state around every test. **Autouse.**
 
@@ -537,6 +574,16 @@ def _reset_process_global_state() -> Iterator[None]:
         transport_http.reset_request_metrics()
         npm_resolver.reset_resolver_for_tests()
         manifest_loader.clear_manifest_cache()
+        # Consiliency/pmcp#487 P2: the captured CREDENTIALS_DIRECTORY, the
+        # token cache, the op resolvers and test seams, and the redaction
+        # registry (a registered value would redact a later test's output).
+        from pmcp import secret_refs, secret_registry
+
+        secret_refs.reset_for_tests()
+        secret_registry.reset_registered_secrets()
+        import pmcp.cli as pmcp_cli
+
+        pmcp_cli._AUTH_TOKEN_WAS_REFERENCE = False
 
     _reset()
     yield

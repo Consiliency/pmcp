@@ -1,25 +1,33 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 import time
 import traceback
 import zlib
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import jsonschema
 import pytest
+
+from pmcp.client.modern_adapter import (
+    AdapterRefused,
+    ModernInternalError,
+    ModernPeerError,
+)
 from mcp.server.connection import Connection
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
-from mcp.types import CallToolRequestParams, PaginatedRequestParams
+from mcp.types import REQUEST_TIMEOUT, CallToolRequestParams, PaginatedRequestParams
 from pydantic import ValidationError
 
 from pmcp.auth import AuthMessage
@@ -32,7 +40,7 @@ from pmcp.scoped_advisor_audit import (
     validate_scoped_advisor_audit,
 )
 from pmcp.server import GatewayServer
-from pmcp.types import InvokeInput
+from pmcp.types import AuthMetadataInfo, InvokeInput, LifecycleServerOutput
 from tests.conftest import MockClientManager, create_tool_info
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -1085,9 +1093,10 @@ async def test_a_gated_call_records_only_the_keys_its_schema_declares(
     first, second = [r for r in records if r["event"] == "audit.invocation"]
     assert _stable(first) == _stable(second)
     assert first["terminal_status"] == "success"
-    # A declared, gate-checked field still reaches the record.
-    assert first["downstream_tool_id"] == "firecrawl::web_search"
+    # Not even the declared `tool_id`: only `gateway.invoke` calls a downstream
+    # tool, so only its records name one (Consiliency/pmcp#305).
     for field in (
+        "downstream_tool_id",
         "run_correlation_id",
         "seat_correlation_id",
         "evidence_label_digest",
@@ -1289,8 +1298,8 @@ async def test_an_allowed_call_that_raises_records_only_declared_keys(
     first, second = [r for r in records if r["event"] == "audit.invocation"]
     assert first["terminal_status"] == "failure"
     assert _stable(first) == _stable(second)
-    assert first["downstream_tool_id"] == "firecrawl::web_search"
     for field in (
+        "downstream_tool_id",
         "run_correlation_id",
         "seat_correlation_id",
         "evidence_label_digest",
@@ -1300,6 +1309,82 @@ async def test_an_allowed_call_that_raises_records_only_declared_keys(
     raw_audit = audit_path.read_text()
     for forbidden in ("caller_chosen", "caller-chosen", "0" * 64):
         assert forbidden not in raw_audit, forbidden
+
+
+#: What a record says about a downstream call, and so only of `gateway.invoke`.
+_INVOKE_ONLY_FIELDS = (
+    "run_correlation_id",
+    "seat_correlation_id",
+    "evidence_label_digest",
+    "downstream_tool_id",
+    "source_reference_hash",
+)
+
+
+@pytest.mark.parametrize("terminal_status", ["success", "failure"])
+@pytest.mark.parametrize(
+    "gateway_tool",
+    ["gateway.health", "gateway.catalog_search", "gateway.describe", "gateway.invoke"],
+)
+def test_only_an_invoke_record_reads_correlations_tool_id_and_sources(
+    tmp_path: Path, gateway_tool: str, terminal_status: str
+) -> None:
+    """Consiliency/pmcp#305, at the writer: whatever its caller passes, every
+    field that describes a downstream call is null for any other tool, from
+    the arguments and from the result alike."""
+    path = tmp_path / "audit.jsonl"
+    audit = ScopedAdvisorAudit(path, policy_digest="f" * 64)
+    result = {"link": "https://result.example/page"}
+    for arguments in (
+        {"tool_id": "firecrawl::web_search", **_correlations()},
+        {"query": "https://argument.example/page"},
+    ):
+        audit.record_invocation(
+            gateway_tool=gateway_tool,
+            terminal_status=terminal_status,
+            arguments=arguments,
+            result=result,
+        )
+    audit.complete()
+    _, named, queried, _ = validate_scoped_advisor_audit(path)
+    if gateway_tool == "gateway.invoke":
+        assert {field: named[field] for field in _INVOKE_ONLY_FIELDS} == {
+            **_correlations(),
+            "downstream_tool_id": "firecrawl::web_search",
+            "source_reference_hash": hashlib.sha256(
+                b"https://result.example/page"
+            ).hexdigest(),
+        }
+    else:
+        for record in (named, queried):
+            assert {record[field] for field in _INVOKE_ONLY_FIELDS} == {None}
+    # What every record keeps: the call happened, how it ended, and a digest.
+    for record in (named, queried):
+        assert record["gateway_tool"] == gateway_tool
+        assert record["terminal_status"] == terminal_status
+        assert record["redacted_result_digest"]
+
+
+@pytest.mark.asyncio
+async def test_a_url_in_a_search_query_is_not_recorded_as_a_source(
+    tmp_path: Path,
+) -> None:
+    """The example of Consiliency/pmcp#305, through the real handlers: two
+    searches that differ only in the URL searched for."""
+    server, audit_path = _scoped_server(tmp_path)
+    queries = [f"https://{host}.example/caller" for host in ("one", "two")]
+    for query in queries:
+        await _call(server, "gateway.catalog_search", {"query": query})
+    await server.shutdown()
+    records = [
+        r
+        for r in validate_scoped_advisor_audit(audit_path)
+        if r["event"] == "audit.invocation"
+    ]
+    assert [r["terminal_status"] for r in records] == ["success", "success"]
+    assert [r["source_reference_hash"] for r in records] == [None, None]
+    for query in queries:
+        assert hashlib.sha256(query.encode()).hexdigest() not in audit_path.read_text()
 
 
 # --- rev 4/5: a generated sweep of caller values over every tool and path --
@@ -1320,7 +1405,8 @@ async def test_an_allowed_call_that_raises_records_only_declared_keys(
 #   ungated paths;
 # - the two calls' size: the tags differ in length and the second call
 #   carries more keys, so a length or a key count of the input is not
-#   invariant across the pair (rev 5);
+#   invariant across the pair (rev 5); nor is the size of a generated dict or
+#   list, at either level of its nesting (Consiliency/pmcp#308);
 # - exception type on the `except` arm: every exception class raised anywhere
 #   in `src/pmcp`, found by AST, and `GatewayException` with every
 #   `ErrorCode` (rev 5);
@@ -1331,10 +1417,11 @@ async def test_an_allowed_call_that_raises_records_only_declared_keys(
 # allowed tool that record must equal the one for the declared arguments
 # alone. On top, no generated marker, URL, or hash of either appears in the
 # audit, and no marker appears in any log record as pmcp's own text and JSON
-# formatters render it, traceback included (rev 5).
+# formatters render it, traceback included (rev 5), or in an attribute of the
+# record those formatters do not print (Consiliency/pmcp#308).
 #
 # One documented exception (F1, *Non-goals*): a URL nested under a declared
-# object key on an allowed path still reaches `source_reference_hash` through
+# object key of an allowed `gateway.invoke` still reaches `source_reference_hash` through
 # the recursive URL scan, as on main, until piece B of Consiliency/pmcp#236
 # forbids the undeclared nested key. That one field is exempt only there.
 
@@ -1411,10 +1498,16 @@ def _generated_value(shape: str, tag: str, index: int) -> Any:
         return hashlib.sha256(f"caller_marker_{tag}{index}".encode()).hexdigest()
     if shape == "url":
         return url
+    # The second tag's containers are larger at both levels, so a logged or
+    # recorded size of one differs across the pair (Consiliency/pmcp#308).
+    larger = tag == _TAGS[1]
     if shape == "dict":
-        return {"caller_marker_inner": {"deep": url}}
+        inner = {"deep": url, "wide": url} if larger else {"deep": url}
+        keys = ["caller_marker_inner", "caller_marker_second"][: 1 + larger]
+        return {key: inner for key in keys}
     if shape == "list":
-        return [f"caller_marker_{tag}{index}", [url]]
+        marker = f"caller_marker_{tag}{index}"
+        return [marker, [url, url], marker] if larger else [marker, [url]]
     assert shape == "number"
     return _NUMBERS[tag] + index
 
@@ -1509,9 +1602,44 @@ def test_open_containers_see_every_nullable_object_argument() -> None:
     }
 
 
+def _refused_lazy_start() -> LifecycleServerOutput:
+    """The refusal of a tool call's lazy start, as `_check_registered`
+    builds one, with generated values wherever it can hold text the caller
+    sent: the server name is cut out of the call's `tool_id` and repeated in
+    the message, the errors and the next step, and the variable names and
+    URLs of a server the agent registered reach the rest."""
+
+    def sent(shape: str, index: int) -> str:
+        return " ".join(_generated_value(shape, tag, index) for tag in _TAGS)
+
+    server = sent("tool_id", 0)
+    return LifecycleServerOutput(
+        ok=False,
+        server=server,
+        action="connect",
+        prior_status="lazy",
+        new_status="lazy",
+        message=f"Server '{server}' requires authentication. "
+        f"Set one of: {sent('correlation', 1)}",
+        errors=[f"Missing authentication environment variable for '{server}'"],
+        missing_env_vars=[sent("correlation", 1), sent("digest", 2)],
+        auth_state="missing_auth",
+        auth_methods=["api_key"],
+        auth_metadata=AuthMetadataInfo(
+            oidc_issuer_url=sent("url", 3),
+            diagnostics=[f"Not verified: {sent('url', 3)}"],
+        ),
+        next_step=f"gateway.auth_connect(server_name='{server}')",
+    )
+
+
 #: Constructor arguments for raised exception classes whose `__init__` needs
 #: more than a message. A new such class fails `_raised_exceptions` loudly.
 _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
+    # v14 MODERN M1b: gateway.invoke's wire answer for a modern refusal.
+    "_ModernWireError": (-31004, "Adapter request refused", {"reason": "unavailable"}),
+    "UnsupportedProtocolVersion": (),
+    "UnsupportedResult": ("interaction_required",),
     "HTTPError": ("https://example.invalid/", 500, "stub handler failed", None, None),
     # The auth errors take only `AuthMessage` members (Consiliency/pmcp#326).
     "ResourceServerAuthError": ("invalid_token", AuthMessage.INVALID_TOKEN),
@@ -1522,12 +1650,22 @@ _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
     "YAMLParseError": ("YAML", "stub handler failed"),
     "JSONParseError": ("JSON", "stub handler failed"),
     "TimestampParseError": ("timestamp", "stub handler failed"),
+    # The SDK's JSON-RPC error (Consiliency/pmcp#491): (code, message).
+    "MCPError": (REQUEST_TIMEOUT, "stub handler failed"),
+    # `pmcp.client.sse_limits` (roadmap v14, C2): no argument; (limit_bytes).
+    "SseLimitSettingError": (),
+    "SseEventLimitExceeded": (1048576,),
+    # A resource read refusal takes only a fixed reason code (v14 REPAIR R8).
+    "ResourceReadRefused": ("ambiguous_uri",),
+    # A refused lazy start (Consiliency/pmcp#507) holds the whole refusal.
+    "_LazyStartRefused": (_refused_lazy_start(),),
 }
 
 
-def _raised_exceptions() -> list[BaseException]:
-    """One instance of every exception class `src/pmcp` raises (by AST), and
-    a `GatewayException` for every `ErrorCode`.
+def _raised_exceptions() -> list[functools.partial[Exception]]:
+    """A constructor call for every exception class `src/pmcp` raises (by
+    AST), and for `GatewayException` with every `ErrorCode`. Calls, not
+    instances: an instance raised twice keeps the first raise's traceback.
 
     `ScopedAdvisorAuditError` is left out: from a handler it takes E8, which
     writes no record by design and has its own tests.
@@ -1568,29 +1706,30 @@ def _raised_exceptions() -> list[BaseException]:
     assert GatewayException in classes and KeyError in classes, sorted(
         map(str, classes)
     )
-    instances: list[BaseException] = []
+    errors: list[functools.partial[Exception]] = []
     for cls in classes:
         if cls is ScopedAdvisorAuditError:
             continue
         if cls is GatewayException:
-            instances.extend(GatewayException(code) for code in ErrorCode)
+            errors.extend(functools.partial(cls, code) for code in ErrorCode)
             continue
-        instances.append(
-            cls(*_EXCEPTION_ARGS.get(cls.__name__, ("stub handler failed",)))
-        )
-    return instances
+        arguments = _EXCEPTION_ARGS.get(cls.__name__, ("stub handler failed",))
+        errors.append(functools.partial(cls, *arguments))
+    return errors
 
 
 class _StubGatewayTools:
-    """Stands in for `GatewayTools`: every handler returns, or raises `error`."""
+    """Stands in for `GatewayTools`: every handler returns, or raises what
+    `error` builds. It is built again for every call: one object raised by all
+    of them would carry a longer traceback each time (Consiliency/pmcp#308)."""
 
-    def __init__(self, error: BaseException | None = None) -> None:
+    def __init__(self, error: Callable[[], Exception] | None = None) -> None:
         self.error = error
 
     def __getattr__(self, name: str) -> Any:
         async def handler(*args: Any, **kwargs: Any) -> dict:
             if self.error is not None:
-                raise self.error
+                raise self.error()
             return {"ok": True}
 
         return handler
@@ -1662,7 +1801,7 @@ def _log_text(
     caplog: pytest.LogCaptureFixture, calls: _LoggedCalls | None = None
 ) -> str:
     """Every log record as pmcp's formatters render it -- message, and any
-    `exc_info` traceback. Nothing is excluded: the two pre-existing echoes
+    `exc_info` traceback -- and its extra attributes. Nothing is excluded: the two pre-existing echoes
     the sweep used to skip (a non-dict `meta`, an unknown tool's name) are
     fixed by Consiliency/pmcp#297."""
     # The capture is live (DEBUG, root), so an empty result is not vacuous
@@ -1670,26 +1809,43 @@ def _log_text(
     assert caplog.records, "nothing was logged, so the log oracle proves nothing"
     del calls  # every call's log is in `caplog`
     return "\n".join(
-        formatter.format(record)
+        formatter.format(record) + _extra_attributes(record)
         for record in caplog.records
         for formatter in _pmcp_formatters()
     )
 
 
-#: A default object repr, the one volatile part a message can carry besides
-#: the time (none measured in the sweep's logs; kept exact, never a bare hex).
-_OBJECT_REPR = re.compile(r"(<[A-Za-z_][\w.]* object) at 0x[0-9a-f]+>")
+#: What every log record has, `message` and `asctime` being set by formatting.
+_STANDARD_ATTRIBUTES = frozenset(logging.makeLogRecord({}).__dict__) | {
+    "message",
+    "asctime",
+}
+
+
+def _extra_attributes(record: logging.LogRecord) -> str:
+    """What `extra=` or a filter put on `record`. pmcp's formatters print none
+    of it, but another handler's could (Consiliency/pmcp#308)."""
+    return "".join(
+        f" {name}={value!r}"
+        for name, value in sorted(record.__dict__.items())
+        if name not in _STANDARD_ATTRIBUTES
+    )
 
 
 def _normalized(record: logging.LogRecord, formatter: logging.Formatter) -> str:
     """`record` as `formatter` renders it at a fixed time, so the timestamp
     both pmcp formatters print (`asctime` / `ts`, from `record.created`) is
-    the same for every call -- no pattern over the rendered text."""
+    the same for every call -- no pattern over the rendered text.
+
+    An object's address is kept too. Nothing pmcp logs here prints one, and
+    `<X object at 0x2e>` cannot be told from a count or a value written in that
+    form (Consiliency/pmcp#308): a log line that starts printing a default repr
+    should print something else."""
     fixed = logging.makeLogRecord(record.__dict__)
     fixed.created, fixed.msecs, fixed.relativeCreated = 0.0, 0.0, 0.0
     if fixed.exc_info:
         fixed.exc_text = None  # re-rendered from exc_info
-    return _OBJECT_REPR.sub(r"\1 at ADDRESS>", formatter.format(fixed))
+    return formatter.format(fixed) + _extra_attributes(record)
 
 
 def _normalized_log(records: list[logging.LogRecord]) -> str:
@@ -1783,7 +1939,11 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
             cases.append(
                 (
                     f"inside {container} {shape}",
-                    exempt | {"source_reference_hash"},  # F1
+                    (
+                        exempt | {"source_reference_hash"}  # F1
+                        if tool_name == "gateway.invoke"
+                        else exempt
+                    ),
                     {
                         tag: {
                             **baseline,
@@ -1798,7 +1958,23 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
             )
 
     records_per_case = []
-    for error in [None, *_raised_exceptions()]:
+    raised_errors = _raised_exceptions()
+    # gateway.invoke answers a modern-peer refusal or peer error as a
+    # JSON-RPC error, not as tool content (v14 MODERN M1b): that wire error
+    # passes through every handler unchanged, and the invoke refusals take
+    # their own exit -- both in `test_modern_refusals_answer_as_wire_errors`.
+    raised_errors = [
+        error
+        for error in raised_errors
+        if error.func.__name__ != "_ModernWireError"
+        and not (
+            tool_name == "gateway.invoke"
+            and isinstance(
+                error(), (AdapterRefused, ModernPeerError, ModernInternalError)
+            )
+        )
+    ]
+    for error in [None, *raised_errors]:
         stub.error = error
         reference = await _call(server, tool_name, baseline)
         del reference
@@ -1807,7 +1983,7 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
                 await calls.pair(label, [(tool_name, payloads[tag]) for tag in _TAGS])
         else:
             await calls.pair(
-                f"raises {error!r}",
+                f"raises {error()!r}",
                 [
                     (
                         tool_name,
@@ -1834,15 +2010,115 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
     for error, (reference, first, second) in zip(
         errors, zip(raised[::3], raised[1::3], raised[2::3])
     ):
-        label = f"raises {error!r}"
+        label = f"raises {error()!r}"
         _assert_pair(tool_name, label, first, second, frozenset())
         _assert_against(tool_name, label, first, reference, exempt)
     _assert_nothing_generated_leaked(
         audit_path.read_text(),
         _log_text(caplog, calls),
         len(_generated_keys(declared, _TAGS[1])),
-        url_hash=not containers,
+        url_hash=tool_name != "gateway.invoke" or not containers,
     )
+
+
+@pytest.mark.asyncio
+async def test_modern_refusals_answer_as_wire_errors(tmp_path: Path) -> None:
+    """v14 MODERN M1b: a modern-peer refusal from gateway.invoke answers
+    -31004 with only data.reason, a peer error its own code; each writes one
+    record carrying the exception class only, and no caller value."""
+    from mcp.shared.exceptions import MCPError
+
+    tool = _gateway_tools_by_name()["gateway.invoke"]
+    baseline = _declared_baseline(tool, correlated=True)
+    server, audit_path = _scoped_server(tmp_path)
+
+    async def refusing(arguments: dict) -> dict:
+        raise errors.pop(0)
+
+    errors: list[Exception] = [
+        AdapterRefused("schema_unsupported"),
+        ModernPeerError(-32050),
+        AdapterRefused("access_denied"),
+        ModernInternalError(),
+    ]
+    server._gateway_tools.invoke = refusing  # type: ignore[method-assign]
+    with pytest.raises(MCPError) as refused:
+        await _call(server, "gateway.invoke", baseline)
+    assert (refused.value.error.code, refused.value.error.message) == (
+        -31004,
+        "Adapter request refused",
+    )
+    assert refused.value.error.data == {"reason": "schema_unsupported"}
+    with pytest.raises(MCPError) as peer:
+        await _call(server, "gateway.invoke", baseline)
+    assert (peer.value.error.code, peer.value.error.message) == (
+        -32050,
+        "Downstream request failed",
+    )
+    with pytest.raises(MCPError) as denied:
+        await _call(server, "gateway.invoke", baseline)
+    assert denied.value.error.data == {"reason": "access_denied"}
+    with pytest.raises(MCPError) as internal:
+        await _call(server, "gateway.invoke", baseline)
+    assert (internal.value.error.code, internal.value.error.message) == (
+        -32603,
+        "Internal error",
+    )
+    assert internal.value.error.data is None
+    await server.shutdown()
+    from pmcp.scoped_advisor_audit import _digest
+
+    records = _call_records(audit_path)[-4:]
+    # The stored fields themselves: the tool, the terminal status (a policy
+    # refusal is "denied"), and a result digest of the exception class alone.
+    assert [(r["event"], r["gateway_tool"], r["terminal_status"]) for r in records] == [
+        ("audit.invocation", "gateway.invoke", "failure"),
+        ("audit.invocation", "gateway.invoke", "failure"),
+        ("audit.invocation", "gateway.invoke", "denied"),
+        ("audit.invocation", "gateway.invoke", "failure"),
+    ]
+    assert [r["redacted_result_digest"] for r in records] == [
+        _digest({"error_type": "AdapterRefused"}),
+        _digest({"error_type": "ModernPeerError"}),
+        _digest({"error_type": "AdapterRefused"}),
+        _digest({"error_type": "ModernInternalError"}),
+    ]
+    text = audit_path.read_text()
+    assert "schema_unsupported" not in text and "-32050" not in text
+
+
+@pytest.mark.asyncio
+async def test_modern_refusal_withheld_when_audit_fails(tmp_path: Path) -> None:
+    """v14 MODERN M1b r1: if the refusal's record cannot be written, the
+    answer is withheld -- -31004 unavailable, never the real reason."""
+    from mcp.shared.exceptions import MCPError
+
+    from pmcp.scoped_advisor_audit import ScopedAdvisorAuditError
+
+    tool = _gateway_tools_by_name()["gateway.invoke"]
+    baseline = _declared_baseline(tool, correlated=True)
+    server, _audit_path = _scoped_server(tmp_path)
+
+    async def refusing(arguments: dict) -> dict:
+        raise errors.pop(0)
+
+    def failing_record(**_fields: Any) -> None:
+        raise ScopedAdvisorAuditError("audit sink failed")
+
+    errors: list[Exception] = [
+        AdapterRefused("schema_unsupported"),
+        ModernPeerError(-32050),
+    ]
+    server._gateway_tools.invoke = refusing  # type: ignore[method-assign]
+    server._record_scoped_invocation = failing_record  # type: ignore[method-assign]
+    for _ in range(2):
+        with pytest.raises(MCPError) as withheld:
+            await _call(server, "gateway.invoke", baseline)
+        assert (withheld.value.error.code, withheld.value.error.data) == (
+            -31004,
+            {"reason": "unavailable"},
+        )
+    await server.shutdown()
 
 
 @pytest.mark.asyncio
@@ -2057,18 +2333,19 @@ async def test_generated_caller_values_on_the_real_scoped_handlers(
     )
 
 
-def _log_record(message: str, created: float) -> logging.LogRecord:
+def _log_record(message: str, created: float, **extra: Any) -> logging.LogRecord:
     record = logging.LogRecord(
         "pmcp.server", logging.DEBUG, __file__, 1, message, None, None
     )
     record.created = created
+    record.__dict__.update(extra)
     return record
 
 
 def test_the_log_normalisation_keeps_a_hex_count_and_drops_only_the_time() -> None:
     """Regression (PR 306 board): a caller-derived count logged in hex must
-    survive normalisation; only the time and a default object repr's address
-    are volatile."""
+    survive normalisation; only the time is volatile. An object repr's address
+    was too, until Consiliency/pmcp#308: it hid whatever was written there."""
     count_a = _normalized_log([_log_record("argument_count=0x28", 1.0)])
     count_b = _normalized_log([_log_record("argument_count=0x2e", 2.0)])
     assert count_a != count_b
@@ -2078,11 +2355,93 @@ def test_the_log_normalisation_keeps_a_hex_count_and_drops_only_the_time() -> No
     assert same_a == same_b
     repr_a = _normalized_log([_log_record("<a.B object at 0x7f00aa>", 1.0)])
     repr_b = _normalized_log([_log_record("<a.B object at 0x7f00bb>", 1.0)])
-    assert repr_a == repr_b
+    assert repr_a != repr_b
     # A hex span that is not an object repr's address is kept.
     assert _normalized_log([_log_record("fp 0x7f00aa>", 1.0)]) != _normalized_log(
         [_log_record("fp 0x7f00bb>", 1.0)]
     )
+
+
+def _echoed_meta_error(tag: str) -> str:
+    """The line `call_tool` logged for a non-dict `meta` before
+    Consiliency/pmcp#297: pydantic's whole message, value included."""
+    with pytest.raises(ValidationError) as raised:
+        InvokeInput.model_validate(
+            {"tool_id": "firecrawl::search", "meta": _generated_value("list", tag, 0)}
+        )
+    assert "input_value=" in str(raised.value)
+    return f"Tool execution error: {raised.value}"
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [
+        lambda tag: _log_record(_echoed_meta_error(tag), 1.0),
+        lambda tag: _log_record(f"<a.B object at 0x{len(tag):x}>", 1.0),
+        lambda tag: _log_record(
+            "called", 1.0, argument=_generated_value("url", tag, 0)
+        ),
+        lambda tag: _log_record("called", 1.0, argument_count=len(tag)),
+        lambda tag: _log_record(f"items={len(_generated_value('dict', tag, 0))}", 1.0),
+        lambda tag: _log_record(f"items={len(_generated_value('list', tag, 0))}", 1.0),
+    ],
+    ids=[
+        "invoke-input-message",
+        "value-in-an-address",
+        "value-in-an-extra-attribute",
+        "count-in-an-extra-attribute",
+        "dict-size",
+        "list-size",
+    ],
+)
+def test_the_log_oracle_rejects_a_forged_line(
+    forged: Callable[[str], logging.LogRecord],
+) -> None:
+    """Consiliency/pmcp#308: what the pair differential used to accept, or
+    could, had the real code ever logged it."""
+    first, second = (_normalized_log([forged(tag)]) for tag in _TAGS)
+    assert first != second
+
+
+def test_the_marker_scan_reads_messages_and_extra_attributes() -> None:
+    """The other half of the log oracle, which looks for the values themselves."""
+    tag = _TAGS[0]
+    for record in (
+        _log_record(_echoed_meta_error(tag), 1.0),
+        _log_record("called", 1.0, argument=_generated_value("correlation", tag, 0)),
+    ):
+        captured: Any = SimpleNamespace(records=[record])
+        with pytest.raises(AssertionError):
+            _assert_nothing_generated_leaked("", _log_text(captured), 0)
+
+
+@pytest.mark.parametrize("shape", ["dict", "list"])
+def test_a_generated_container_differs_in_size_between_the_calls(shape: str) -> None:
+    first, second = (_generated_value(shape, tag, 0) for tag in _TAGS)
+    assert len(first) != len(second)
+    nested = [
+        [len(item) for item in items if isinstance(item, (dict, list))]
+        for items in (
+            list(value.values()) if shape == "dict" else value
+            for value in (first, second)
+        )
+    ]
+    assert nested[0][0] != nested[1][0]
+
+
+@pytest.mark.asyncio
+async def test_the_handler_stub_raises_a_new_error_on_every_call() -> None:
+    """A reused `HTTPError` logged a longer traceback on every call."""
+    (http_error,) = [e for e in _raised_exceptions() if e.func.__name__ == "HTTPError"]
+    stub = _StubGatewayTools(http_error)
+    raised = []
+    for _ in range(2):
+        with pytest.raises(http_error.func) as caught:
+            await stub.describe({})
+        raised.append(caught.value)
+    assert raised[0] is not raised[1]
+    depths = [len(traceback.extract_tb(error.__traceback__)) for error in raised]
+    assert depths[0] == depths[1]
 
 
 @pytest.mark.asyncio

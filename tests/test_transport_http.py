@@ -111,16 +111,30 @@ class TestHealthEndpoint:
     def test_health_returns_200(self) -> None:
         client = _make_app()
         r = client.get("/health")
-        assert r.status_code == 200
-        data = r.json()
-        assert data["ok"] is True
-        assert data["version"] == __version__
-        assert data["transport"] == "http"
-        assert (
-            data["gateway_diagnostics"]["header_compatibility"]["MCP-Protocol-Version"]
-            == "accepted"
-        )
-        assert data["gateway_diagnostics"]["trace_context_supported"] is True
+        problems = [] if r.status_code == 200 else [f"status {r.status_code}"]
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+            problems.append("body is not JSON")
+        diagnostics = data.get("gateway_diagnostics") or {}
+        # Collected, so a bad status does not hide a stale version.
+        for name, ok in [
+            ("ok", data.get("ok") is True),
+            ("version", data.get("version") == __version__),
+            ("transport", data.get("transport") == "http"),
+            (
+                "header_compatibility",
+                (diagnostics.get("header_compatibility") or {}).get(
+                    "MCP-Protocol-Version"
+                )
+                == "accepted",
+            ),
+            ("trace_context", diagnostics.get("trace_context_supported") is True),
+        ]:
+            if not ok:
+                problems.append(name)
+        assert not problems, problems
 
     def test_health_unauthenticated_even_when_auth_configured(self) -> None:
         """Health endpoint must not require auth — load balancers won't have tokens."""
@@ -138,10 +152,14 @@ class TestMetricsEndpoint:
     def test_metrics_returns_200(self) -> None:
         client = _make_app()
         r = client.get("/metrics")
-        assert r.status_code == 200
-        # prometheus_client is installed in dev: generate_latest() includes our registered counters
-        assert "# TYPE" in r.text
-        assert "pmcp_requests_total" in r.text
+        # prometheus_client is installed in dev: generate_latest() includes our
+        # registered counters. Collected, so a bad status hides no other check.
+        problems = [] if r.status_code == 200 else [f"status {r.status_code}"]
+        if "# TYPE" not in r.text:
+            problems.append("no Prometheus # TYPE line")
+        if "pmcp_requests_total" not in r.text:
+            problems.append("pmcp_requests_total missing")
+        assert not problems, problems
 
     def test_request_metrics_reset_keeps_every_key(
         self, monkeypatch: pytest.MonkeyPatch
@@ -187,11 +205,6 @@ class TestMetricsEndpoint:
         client = _make_app(auth_token="secret")
         r = client.get("/metrics")
         assert r.status_code == 200
-
-    def test_metrics_prometheus_text_format(self) -> None:
-        client = _make_app()
-        r = client.get("/metrics")
-        assert "# TYPE" in r.text
 
 
 # ---------------------------------------------------------------------------
@@ -467,10 +480,159 @@ class TestPayloadSizeLimit:
         # auth_token configured; no Authorization header sent
         client = _make_app(auth_token="secret")
         r = client.post("/mcp", content=b"x" * 20)
-        # Auth check runs first (after rate-limit, before size) — but size check is
-        # placed after auth in handle_mcp, so 401 takes priority.
-        # This test documents the ordering: 401 before 413.
-        assert r.status_code in (401, 413)
+        # Without the exact modern marker the ordinary order holds: 401 before
+        # 413 (v14 MODERN M1b pinned this; it used to allow either).
+        assert r.status_code == 401
+
+
+class TestModernRawIngress:
+    """v14 MODERN M1b: one raw ``MCP-Protocol-Version: 2026-07-28`` field
+    selects a value-free 413 before authentication for an over-cap declared
+    body. The marker selects only that refusal and grants nothing."""
+
+    @staticmethod
+    def _client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+        import pmcp.transport.http as http_mod
+
+        monkeypatch.setattr(http_mod, "_MAX_BODY_BYTES", 10)
+        return _make_app(auth_token="secret-token-7d2e")
+
+    @pytest.mark.parametrize(
+        ("headers", "size", "status"),
+        [
+            ([("MCP-Protocol-Version", "2026-07-28")], 11, 413),
+            ([("mcp-protocol-version", "2026-07-28")], 11, 413),
+            ([("MCP-PROTOCOL-VERSION", "2026-07-28")], 11, 413),
+            # At the cap the marker grants nothing: authentication first.
+            ([("MCP-Protocol-Version", "2026-07-28")], 10, 401),
+            # No marker, a duplicate, another value: the ordinary order.
+            ([], 11, 401),
+            (
+                [
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                    ("MCP-Protocol-Version", "2026-07-28"),
+                ],
+                11,
+                401,
+            ),
+            ([("MCP-Protocol-Version", "2025-11-25")], 11, 401),
+            ([("MCP-Protocol-Version", "2026-07-29")], 11, 401),
+            ([("MCP-Protocol-Version", "2026-07-28,2026-07-28")], 11, 401),
+        ],
+        ids=[
+            "exact",
+            "lower_name",
+            "upper_name",
+            "at_cap",
+            "absent",
+            "duplicate",
+            "legacy_value",
+            "other_value",
+            "joined_value",
+        ],
+    )
+    def test_modern_raw_ingress_order(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        headers: list[tuple[str, str]],
+        size: int,
+        status: int,
+    ) -> None:
+        client = self._client(monkeypatch)
+        r = client.post("/mcp", content=b"x" * size, headers=headers)
+        assert r.status_code == status
+        assert "secret-token-7d2e" not in r.text
+        if status == 413:
+            assert r.text == "Payload Too Large"
+
+    @pytest.mark.parametrize(
+        ("content_length", "extra", "status"),
+        [
+            # Leading zeros are stripped before the bounded comparison.
+            ("000000000000000000011", [], 413),
+            ("000000000000000000010", [], 401),
+            ("000000000000000000000", [], 401),
+            ("1" + "0" * 40, [], 413),
+            # Transfer-Encoding present: the length is not the framing, so
+            # authentication comes first.
+            ("11", [(b"transfer-encoding", b"chunked")], 401),
+            # Not plain decimal: the ordinary order.
+            ("+11", [], 401),
+            ("1_1", [], 401),
+        ],
+        ids=[
+            "zero_padded_over",
+            "zero_padded_at_cap",
+            "zero_padded_zero",
+            "huge",
+            "transfer_encoding",
+            "signed",
+            "underscore",
+        ],
+    )
+    async def test_modern_raw_ingress_reads_no_body(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        content_length: str,
+        extra: list[tuple[bytes, bytes]],
+        status: int,
+    ) -> None:
+        """At the endpoint itself: the decision reads not one body byte, and
+        the 413 closes the connection so the declared body is never drained."""
+        from starlette.requests import Request
+
+        client = self._client(monkeypatch)
+        endpoint = next(
+            route.endpoint for route in client.app.routes if route.path == "/mcp"
+        )
+        reads = 0
+
+        async def receive() -> dict:
+            nonlocal reads
+            reads += 1
+            raise AssertionError("body read")
+
+        headers = [
+            (b"mcp-protocol-version", b"2026-07-28"),
+            (b"content-length", content_length.encode()),
+            *extra,
+        ]
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp",
+                "root_path": "",
+                "scheme": "http",
+                "query_string": b"",
+                "http_version": "1.1",
+                "headers": headers,
+                "server": ("localhost", 80),
+                "client": ("127.0.0.1", 1234),
+            },
+            receive,
+        )
+        reply = await endpoint(request)
+        assert reply.status_code == status
+        assert reads == 0
+        if status == 413:
+            assert reply.headers["connection"] == "close"
+            assert reply.body == b"Payload Too Large"
+
+    def test_authenticated_over_cap_still_413(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = self._client(monkeypatch)
+        for headers in (
+            [("MCP-Protocol-Version", "2026-07-28")],
+            [],
+        ):
+            r = client.post(
+                "/mcp",
+                content=b"x" * 11,
+                headers=[("Authorization", "Bearer secret-token-7d2e"), *headers],
+            )
+            assert r.status_code == 413
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +641,10 @@ class TestPayloadSizeLimit:
 
 
 class TestRequestTimeout:
-    """session_manager.handle_request must be cancelled after request_timeout seconds."""
+    """request_timeout bounds a request until it starts being served; a
+    started one runs to its absolute cap (Consiliency/pmcp#491, see
+    tests/test_mcp_lifetimes.py). Either expiry cancels
+    session_manager.handle_request, and neither sends a second response."""
 
     def _make_slow_app(
         self, request_timeout: float, handler_delay: float
@@ -514,8 +679,25 @@ class TestRequestTimeout:
         )
         assert r.status_code == 504
 
-    def test_timeout_after_response_start_does_not_double_send(self) -> None:
-        """A timeout after response start should not trigger a second Starlette response."""
+    def test_timeout_after_response_start_does_not_double_send(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A timeout after response start should not trigger a second Starlette response.
+
+        Changed for Consiliency/pmcp#491: a started response is no longer cut
+        at request_timeout (0.05 s here) but at the absolute cap, the larger
+        of PMCP_REQUEST_CEILING_MS and request_timeout, plus its margin and
+        grace -- shrunk below so the cut still happens well inside the
+        handler's 10 s sleep. The guarantee is the one this test always held:
+        the cut writes nothing after the response started, so the status the
+        handler sent stands and no 504 follows it.
+        """
+        from pmcp.transport import lifetimes
+
+        monkeypatch.setenv("PMCP_REQUEST_CEILING_MS", "50")
+        monkeypatch.setattr(lifetimes, "HTTP_CAP_MARGIN_S", 0.05)
+        monkeypatch.setattr(lifetimes, "HTTP_CUT_GRACE_S", 0.05)
+        cut: list[str] = []
         mcp_server = MagicMock()
         mcp_server.list_tools = AsyncMock(return_value=[])
 
@@ -537,7 +719,11 @@ class TestRequestTimeout:
                         "headers": [],
                     }
                 )
-                await asyncio.sleep(10.0)
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    cut.append("cancelled")
+                    raise
 
             instance.handle_request = started_then_slow_handler
 
@@ -549,6 +735,8 @@ class TestRequestTimeout:
             content=b'{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}',
         )
         assert r.status_code == 202
+        # The handler was cut, not left to finish its sleep.
+        assert cut == ["cancelled"]
 
     def test_fast_request_does_not_timeout(self) -> None:
         """Request that completes before timeout → not 504."""
@@ -556,12 +744,6 @@ class TestRequestTimeout:
         client = _make_app(request_timeout=60)
         r = client.post("/mcp", content=b"{}")
         assert r.status_code != 504
-
-    def test_timeout_zero_not_used_in_normal_path(self) -> None:
-        """Default 60s timeout doesn't affect fast handlers."""
-        client = _make_app()  # default request_timeout=60
-        r = client.get("/health")
-        assert r.status_code == 200  # health is not subject to handle_mcp timeout
 
 
 # ---------------------------------------------------------------------------
@@ -576,12 +758,6 @@ class TestVersionConsistency:
         from pmcp import __version__ as v
 
         assert re.match(r"^\d+\.\d+\.\d+$", v), f"Version {v!r} is not semver"
-
-    def test_health_reports_correct_version(self) -> None:
-        """GET /health returns the package version, not a stale value."""
-        client = _make_app()
-        data = client.get("/health").json()
-        assert data["version"] == __version__
 
 
 # ---------------------------------------------------------------------------

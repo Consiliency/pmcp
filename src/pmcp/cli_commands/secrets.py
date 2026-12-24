@@ -9,6 +9,8 @@ from typing import Any
 
 from pmcp.config.loader import load_configs
 from pmcp.env_store import (
+    CredentialUnavailableError,
+    check_store_write,
     copyable_from_repository,
     resolve_project_root,
     credential_lookup,
@@ -17,8 +19,10 @@ from pmcp.env_store import (
     resolve_scope_path,
     scope_confinement,
     scope_store_name,
+    scope_write_lock,
     store_refusal,
     set_env_value,
+    validate_env_entry,
     validate_env_var_name,
     write_env_file,
 )
@@ -213,10 +217,138 @@ def _extract_required_keys(
     )
 
 
+async def fetch_gateway_health(timeout_s: float = 5.0) -> dict[str, Any] | None:
+    """The serving gateway's ``/health`` JSON, or ``None`` when unreachable.
+
+    A seam: tests replace it. Never sends a credential.
+    """
+    import httpx
+
+    from pmcp.cli import _get_gateway_health_url
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout=timeout_s), follow_redirects=False
+        ) as client:
+            response = await client.get(_get_gateway_health_url())
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - unreachable or not JSON: no report
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+async def _reference_write_refusal(scope: str, key: str, value: str) -> str | None:
+    """Why ``pmcp secrets set KEY op://...`` must not write, or ``None``.
+
+    Consiliency/pmcp#487 plan 3.2.5: user scope only; a supported reference
+    (plan 3.3); a credential name (``copy_allowed``); and the SERVING gateway
+    -- never this CLI's own version -- reports ``secret_refs`` and does not
+    report KEY as coming from its environment or ``~/.env`` (a reference
+    written under such a name would never be the answer, or would arrive
+    through an untrusted source). Value-free.
+    """
+    from pmcp.env_store import copy_allowed, declared_credential_names
+    from pmcp.secret_refs import parse_reference
+
+    if scope != "user":
+        return (
+            "a secret reference (op://...) is written only to the user store "
+            "(--scope user)"
+        )
+    if parse_reference(value) is None:
+        return (
+            "the secret reference is not in the supported form "
+            "op://<vault>/<item>/[<section>/]<field> (reference_unsupported)"
+        )
+    try:
+        declared = declared_credential_names()
+    except Exception:  # noqa: BLE001
+        declared = frozenset()
+    if not copy_allowed(key, declared):
+        return f"{key} is not a credential name a reference may be written under"
+    refusal = gateway_reference_refusal(await fetch_gateway_health(), key)
+    return None if refusal is None else refusal[1]
+
+
+def gateway_reference_refusal(
+    health: dict[str, Any] | None, key: str
+) -> tuple[str, str] | None:
+    """``(reason, message)``: why the SERVING gateway's report does not let a
+    reference be written under ``key``, or ``None``. The one gate of ``pmcp
+    secrets set NAME op://...`` and ``pmcp secrets migrate-op``. Value-free.
+
+    The limit of the gate (Consiliency/pmcp#501): the report is whatever
+    answers ``/health`` at the gateway URL; pmcp does not authenticate it.
+    """
+    from pmcp.secret_refs import SECRET_REFS_CAPABILITY
+
+    diagnostics = (health or {}).get("gateway_diagnostics")
+    if not isinstance(diagnostics, dict):
+        diagnostics = {}
+    capabilities = diagnostics.get("capabilities")
+    if not isinstance(capabilities, list):
+        capabilities = []
+    report = diagnostics.get("secret_refs")
+    if not isinstance(report, dict):
+        report = {}
+    if SECRET_REFS_CAPABILITY not in capabilities or not report.get("capable"):
+        return (
+            "gateway_not_capable",
+            "the serving gateway does not report the secret_refs capability "
+            "(it must run a pmcp that resolves references, have its "
+            "service-account token, and not load pmcp.env into its "
+            "environment); nothing was written",
+        )
+    shadowed = report.get("shadowed_names")
+    from_environment = report.get("store_names_from_environment_names")
+    if not isinstance(shadowed, list) or not isinstance(from_environment, list):
+        return (
+            "gateway_names_hidden",
+            "the serving gateway does not list name origins (its /health hides "
+            "them while HTTP auth is on), so it cannot confirm that "
+            f"{key} is not shadowed; nothing was written",
+        )
+    if key in shadowed or key in from_environment:
+        return (
+            "name_shadowed",
+            f"the serving gateway answers {key} from its environment or "
+            "~/.env, which outranks the user store; remove it there first",
+        )
+    return None
+
+
 async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
     """Set one secret in user or project PMCP env file."""
+    from pmcp.env_store import is_pmcp_environment_name
+    from pmcp.secret_refs import is_op_control_name, is_reference_shaped
+
     project = getattr(args, "project", None)
     path = Path(scope_store_name(args.scope))
+    if is_op_control_name(args.key):
+        return {
+            "ok": False,
+            "command": "secrets.set",
+            "scope": args.scope,
+            "error": (
+                f"{args.key} not written: the 1Password service account is "
+                "configured by its credential file, never through pmcp's stores"
+            ),
+        }
+    if is_reference_shaped(args.value or ""):
+        refusal = (
+            f"{args.key} is pmcp's own variable, which is never a secret reference"
+            if is_pmcp_environment_name(args.key)
+            else await _reference_write_refusal(args.scope, args.key, args.value)
+        )
+        if refusal is not None:
+            return {
+                "ok": False,
+                "command": "secrets.set",
+                "scope": args.scope,
+                "error": f"refusing to write a secret reference: {refusal}",
+            }
     # The read sits inside the same boundary as the write, and for the project
     # store it goes through the write's confined walk: a link the write would
     # refuse is refused before anything is read (read_store_for_update).
@@ -225,10 +357,13 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
     try:
         # Resolving the project root can itself be refused (`missing/../x`).
         path = resolve_scope_path(args.scope, project)
-        values = read_store_for_update(args.scope, path)
-        existing_value = values.get(args.key)
-        changed = existing_value != args.value
-        path = set_env_value(args.scope, args.key, args.value, project)
+        validate_env_entry(args.key, args.value)
+        check_store_write(args.scope, path, {args.key: args.value})
+        with scope_write_lock(args.scope, path) as lock:
+            values = read_store_for_update(args.scope, path)
+            existing_value = values.get(args.key)
+            changed = existing_value != args.value
+            path = set_env_value(args.scope, args.key, args.value, project, held=lock)
     except (OSError, ValueError) as exc:
         return {
             "ok": False,
@@ -295,49 +430,72 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
             "to_scope": to_scope,
             "error": store_refusal(source_path, exc, verb="read"),
         }
-    try:
-        target_values = read_store_for_update(to_scope, target_path)
-        for key in target_values:
-            validate_env_var_name(key)
-    except (OSError, ValueError) as exc:
-        return {
-            "ok": False,
-            "command": "secrets.sync",
-            "from_scope": from_scope,
-            "to_scope": to_scope,
-            "error": store_refusal(target_path, exc),
-        }
+    # Secret references and the 1Password control names never move between
+    # stores (Consiliency/pmcp#487 plan 3.1, 3.2.5): a reference is written
+    # only by `pmcp secrets set --scope user`, behind the gateway's gate.
+    from pmcp.secret_refs import is_op_control_name, is_reference_shaped
 
-    # A project store is the repository's; what it may hand to another store --
-    # the user store, which loads into pmcp's environment at every start -- is
-    # decided by the same rule a lookup uses (env_store.copyable_from_repository,
-    # Consiliency/pmcp#372 round 5). Refused names are reported, never copied.
-    refused: list[str] = []
-    if from_scope == "project":
-        source_values, refused = copyable_from_repository(
-            source_values, source_path.name
-        )
+    reference_refused = sorted(
+        key
+        for key, value in source_values.items()
+        if is_op_control_name(key) or is_reference_shaped(value)
+    )
+    for key in reference_refused:
+        source_values.pop(key, None)
 
     added: list[str] = []
     updated: list[str] = []
     skipped: list[str] = []
+    refused: list[str] = []
 
-    for key, value in source_values.items():
-        if key not in target_values:
-            target_values[key] = value
-            added.append(key)
-        elif target_values[key] != value and args.overwrite:
-            target_values[key] = value
-            updated.append(key)
-        else:
-            skipped.append(key)
+    def read_target() -> dict[str, str]:
+        values = read_store_for_update(to_scope, target_path)
+        for key in values:
+            validate_env_var_name(key)
+        return values
+
+    def changes(values: dict[str, str]) -> dict[str, str]:
+        """The entries of the source this sync writes over ``values``."""
+        return {
+            key: value
+            for key, value in source_values.items()
+            if key not in values or (values[key] != value and args.overwrite)
+        }
 
     try:
-        write_env_file(
-            target_path,
-            target_values,
-            confine_to=scope_confinement(to_scope, target_path),
-        )
+        target_values = read_target()
+
+        # A project store is the repository's; what it may hand to another
+        # store -- the user store, which loads into pmcp's environment at every
+        # start -- is decided by the same rule a lookup uses
+        # (env_store.copyable_from_repository, Consiliency/pmcp#372 round 5).
+        # Refused names are reported, never copied.
+        if from_scope == "project":
+            source_values, refused = copyable_from_repository(
+                source_values, source_path.name
+            )
+
+        # The target's read-modify-write holds the user store's writer lock
+        # (Consiliency/pmcp#487 plan 3.10): what another writer stored in
+        # between is never overwritten from an older read.
+        check_store_write(to_scope, target_path, changes(target_values))
+        with scope_write_lock(to_scope, target_path) as lock:
+            target_values = read_target()
+            written = changes(target_values)
+            for key in source_values:
+                if key not in written:
+                    skipped.append(key)
+                elif key in target_values:
+                    updated.append(key)
+                else:
+                    added.append(key)
+            target_values.update(written)
+            write_env_file(
+                target_path,
+                target_values,
+                confine_to=scope_confinement(to_scope, target_path),
+                held=lock,
+            )
     except (OSError, ValueError) as exc:
         return {
             "ok": False,
@@ -358,7 +516,7 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
         "added": sorted(added),
         "updated": sorted(updated),
         "skipped": sorted(skipped),
-        "refused": sorted(refused),
+        "refused": sorted({*refused, *reference_refused}),
         "target_key_count": len(target_values),
     }
 
@@ -380,9 +538,16 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
     # The root the runtime answers for: the --project given, else the startup
     # load's directory -- not a re-derived project root.
     lookup = credential_lookup(getattr(args, "project", None))
+    # Typed answers (an unreadable user store), by key: reported as such,
+    # never as "missing" and never as a traceback (Consiliency/pmcp#487).
+    unavailable: dict[str, str] = {}
 
     def _available(key: str) -> bool:
-        return bool(lookup(key))
+        try:
+            return bool(lookup(key))
+        except CredentialUnavailableError as exc:
+            unavailable[key] = exc.reason
+            return False
 
     (
         required_keys,
@@ -394,13 +559,22 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
     def _satisfied(key: str) -> bool:
         if _available(key):
             return True
+        if key in unavailable:
+            # The lookup stops at the first typed answer: the legacy key is
+            # never consulted after it.
+            return False
         fallback = credential_fallbacks.get(key)
         return bool(fallback and _available(fallback))
 
-    missing_keys = sorted(key for key in required_keys if not _satisfied(key))
+    missing_keys = sorted(
+        key for key in required_keys if not _satisfied(key) and key not in unavailable
+    )
+    unavailable_required = {
+        key: unavailable[key] for key in required_keys if key in unavailable
+    }
 
     return {
-        "ok": len(missing_keys) == 0,
+        "ok": len(missing_keys) == 0 and not unavailable_required,
         "command": "secrets.check",
         "project_root": str(project_root),
         "user_scope": {
@@ -424,4 +598,6 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             if _available(k)
         ),
         "missing_keys": missing_keys,
+        # ``credential_unavailable`` keys and their reason (``store_unreadable``).
+        "unavailable_keys": dict(sorted(unavailable_required.items())),
     }

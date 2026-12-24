@@ -946,7 +946,12 @@ def _stdio_manager() -> tuple[Any, Any]:
     return ClientManager(), ManagedClient(
         config=MagicMock(),
         process=MagicMock(),
-        status=ServerStatus(name="srv", status=ServerStatusEnum.ONLINE, tool_count=0),
+        status=ServerStatus(
+            name="srv",
+            status=ServerStatusEnum.ONLINE,
+            tool_count=0,
+            protocol_version="2025-11-25",
+        ),
     )
 
 

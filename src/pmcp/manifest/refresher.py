@@ -191,6 +191,7 @@ def save_descriptions_cache(
                         "short_description": tool.short_description,
                         "tags": list(tool.tags),
                         "risk_hint": tool.risk_hint,
+                        "risk_hint_source": tool.risk_hint_source,
                     }
                     for tool in desc.tools
                 ],
@@ -466,6 +467,14 @@ async def refresh_server(
                                     if len(description) > 100
                                     else description
                                 )
+                                destructive = (
+                                    getattr(
+                                        getattr(tool, "annotations", None),
+                                        "destructiveHint",
+                                        None,
+                                    )
+                                    is True
+                                )
 
                                 prebuilt_tools.append(
                                     PrebuiltToolInfo(
@@ -473,7 +482,12 @@ async def refresh_server(
                                         description=description,
                                         short_description=short_desc,
                                         tags=_extract_tags(name, description),
-                                        risk_hint=_infer_risk(name, description),
+                                        risk_hint="high"
+                                        if destructive
+                                        else _infer_risk(name, description),
+                                        risk_hint_source="server"
+                                        if destructive
+                                        else "heuristic",
                                     )
                                 )
 

@@ -768,7 +768,9 @@ async def test_restart_survives_a_record_evicted_mid_teardown(
     config = manager._clients["tasks"].config
     connected: list[str] = []
 
-    async def connect(cfg: Any) -> list[str]:
+    async def connect(cfg: Any, *, prepared: Any = None) -> list[str]:
+        # A restart always hands its resolution to the connect
+        # (Consiliency/pmcp#499 r2 A4).
         connected.append(cfg.name)
         return []
 
@@ -793,8 +795,13 @@ async def test_gateway_disconnect_server_survives_a_record_evicted_mid_teardown(
     )
     out = await tools.disconnect_server({"server_name": "tasks", "force": True})
     assert out.ok, out.errors
-    # the count is "active tasks no longer tracked" (before - after), as on main
-    assert out.cancelled_task_count == 2
+    # Consiliency/pmcp#349: only what the server confirmed counts as cancelled.
+    # With "foreign-task-id" it answers about other, unfinished tasks.
+    confirmed = 0 if trigger == "foreign-task-id" else 2
+    assert (out.cancelled_task_count, out.skipped_task_count) == (
+        confirmed,
+        2 - confirmed,
+    )
     assert _cancelled_ids(sent) == ["a", "b"]
     assert _b_cancel_carries_its_context(sent)
 
@@ -965,12 +972,19 @@ SNAPSHOT_SITES: dict[str, str] = {
     "client/manager.py:_cancel_tracked_for_teardown": "re-reads each; gone = cancel from custody",
     # the user-facing calls: read before the await, record the reply after
     "client/manager.py:get_task": "context read before the await",
+    # v14 MODERN M1: the modern peer's catalog is withdrawn before any await
+    # (task custody kept, drop_tasks=False); after it, only a legacy client of
+    # the same entry is disconnected, through disconnect_server's own teardown
+    "client/manager.py:on_modern_config_changed": (
+        "catalog withdrawn synchronously (custody kept) before the drain"
+    ),
+    # v14 MODERN M1: shutdown retires the modern peer synchronously first
+    # (catalog withdrawn, custody kept), then drains its cancelled calls
+    "client/manager.py:disconnect_all": "modern peer retired before the await",
     "client/manager.py:get_task_result_with_task": "context read once, before any await",
     "client/manager.py:cancel_task": "record read before the await",
     # the handlers: counts, or a read with no await before its use
     "tools/handlers.py:refresh": "counts; cancels via cancel_active_tasks",
-    "tools/handlers.py:disconnect_server": "counts (before - after)",
-    "tools/handlers.py:_restart_resolved_server": "counts (before - after)",
     # rev 4, N2b: found through the sync helpers `_record_task` and
     # `_remove_server_indexes`; each writes, and holds no record across an await
     "client/manager.py:list_tasks": "records then dumps each at once",
@@ -1100,6 +1114,9 @@ def test_the_inline_readers_in_src_are_the_expected_six() -> None:
         # Consiliency/pmcp#388 round 12: the one registration site drops the
         # name's records the instant before it registers
         "_register_or_kill",
+        # v14 MODERN M1: withdraws the modern peer's catalog through
+        # `_remove_server_indexes(..., drop_tasks=False)`
+        "_retire_modern_now",
     }
 
 
@@ -1167,7 +1184,9 @@ def test_every_tasks_cancel_goes_through_the_one_sender() -> None:
         return None
 
     assert _owned(names_the_method) == {
-        ("client/manager.py", "_send_task_cancel", "tasks/cancel")
+        ("client/manager.py", "_send_task_cancel", "tasks/cancel"),
+        # The value-free audit method enum names it without dispatching it.
+        ("client/result_guard.py", "<module>", "tasks/cancel"),
     }
 
 
@@ -1773,6 +1792,9 @@ BINDINGS: dict[tuple[str, str, str], str] = {
         "the snapshot entry's connection"
     ),
     ("_task_client_unavailable", "_task_client", "bound_to"): "its parameter",
+    ("_task_client_unavailable", "can_list_tasks", "None"): (
+        "a question before a listing, which uses no stored task state"
+    ),
     ("_task_client_unavailable", "_cancel_tracked_for_teardown", "snapped"): (
         "checked before anything else in the loop"
     ),
@@ -2113,6 +2135,9 @@ READ_AFTER_AWAIT: dict[str, str] = {
     "client/manager.py:_send_task_cancel": "records this reply",
     # drops or clears records (writes)
     "client/manager.py:disconnect_server": "drops the server's records",
+    # v14 MODERN M1: withdraws the modern peer's catalog (custody kept) when
+    # a build fails or the swap retires the previous peer
+    "client/manager.py:on_modern_config_changed": "withdraws the modern catalog",
     "client/manager.py:_reconcile_once": "drops records of re-listed kinds",
     "client/manager.py:_connect_stdio": "drops the name's records",
     "client/manager.py:_connect_remote_stream": "drops the name's records",
@@ -2121,6 +2146,21 @@ READ_AFTER_AWAIT: dict[str, str] = {
     # Consiliency/pmcp#324's split of disconnect_server and adopt_process
     "client/manager.py:_disconnect_server_locked": "drops the server's records",
     "client/manager.py:_adopt_process_locked": "drops the name's records",
+    # Consiliency/pmcp#491 (PR 515 round 5 I1): a lazy start whose
+    # registration was withdrawn while it connected. Same kind as the
+    # entries above: a drop (`_forget_client`), never a lookup. It cannot
+    # be taken before the await, because what it drops is what the awaited
+    # connect registered.
+    "client/manager.py:_connect_with_lifecycle_lock": (
+        "drops the name's records, and only after `_forget_withdrawn_start` "
+        "found, by identity, that the name's client is the one this start "
+        "registered: so the records under the name are that connection's "
+        "(a registration drops the name's records first, and only the "
+        "name's current connection stores any). Synchronous, with the "
+        "lifecycle lock held since before the connect; no record is read, "
+        "kept or used (tests/test_lazy_start.py: "
+        "TestAWithdrawnStartLeavesNothingBehind)"
+    ),
     # re-reads by key, after checking the connection is still the snapshot's
     "client/manager.py:_cancel_tracked_for_teardown": (
         "each entry's binding is checked first, so the record under the key is "
@@ -2128,8 +2168,8 @@ READ_AFTER_AWAIT: dict[str, str] = {
     ),
     # counts only: no record is used
     "tools/handlers.py:refresh": "counts the active tasks remaining",
-    "tools/handlers.py:disconnect_server": "counts (before - after)",
-    "tools/handlers.py:_restart_resolved_server": "counts (before - after)",
+    "tools/handlers.py:disconnect_server": "counts the active tasks remaining",
+    "tools/handlers.py:_restart_resolved_server": "counts the active tasks remaining",
 }
 
 
@@ -2189,6 +2229,7 @@ def test_the_after_await_scan_sees_a_handler_lookup() -> None:
 #: (rev 6): a method passed as a variable or keyword would appear here, and
 #: every `tasks/*` method must be one of TASK_SENDS.
 SEND_METHODS = {
+    ("observe", "'server/discover'"),  # isolated probe; no task custody
     ("call_tool_with_task", "'tools/call'"),
     ("_fetch_task", "'tasks/get'"),
     ("get_task_result_with_task", "'tasks/result'"),
@@ -2228,8 +2269,11 @@ def test_every_downstream_request_method_is_classified() -> None:
                 ):
                     tasks_constants.add((func.name, n.value))
     assert sends == SEND_METHODS
-    # every `tasks/*` string in src/pmcp is the method of a bound send
-    assert tasks_constants == {(func, method) for func, method in TASK_SENDS}
+    # Task literals identify bound sends, plus the decoded-payload guard's
+    # fixed audit observation. SEND_METHODS still permits no additional send.
+    assert tasks_constants == {(func, method) for func, method in TASK_SENDS} | {
+        ("tasks_result", "tasks/result"),
+    }
 
 
 @pytest.mark.asyncio

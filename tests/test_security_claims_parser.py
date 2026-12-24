@@ -100,7 +100,8 @@ UNPROVEN = (
     "tests/test_trust_store.py::test_a_denied_record_is_not_approved",
 )
 
-# `.github/workflows/test.yml:54`, the invocation R9 mirrors and R22 guards.
+# The "Run tests with coverage" step of `.github/workflows/test.yml`, the invocation
+# R9 mirrors and R22 guards.
 CI_INVOCATION = (
     "uv run --locked python -m pytest tests/ -v --tb=short -n auto --dist loadfile --cov --cov-report=xml "
     "--cov-report=term-missing -p tests.ci_diagnostics --junitxml=.ci-reports/raw/junit.xml --durations=50"

@@ -78,7 +78,7 @@ class TestResourceHandlers:
 
         # Mock resources in client manager
         server._client_manager._resources = {
-            "test::file:///readme.md": ResourceInfo(
+            ("test", "file:///readme.md"): ResourceInfo(
                 resource_id="test::file:///readme.md",
                 server_name="test",
                 uri="file:///readme.md",
@@ -86,7 +86,7 @@ class TestResourceHandlers:
                 description="Project readme",
                 mime_type="text/markdown",
             ),
-            "test::file:///secret.env": ResourceInfo(
+            ("test", "file:///secret.env"): ResourceInfo(
                 resource_id="test::file:///secret.env",
                 server_name="test",
                 uri="file:///secret.env",

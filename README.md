@@ -5,30 +5,32 @@
 [![PyPI version](https://badge.fury.io/py/pmcp.svg)](https://pypi.org/project/pmcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**A gateway that lets your AI coding assistant use dozens of external tools without loading them all up front.**
+**One MCP gateway for assistants that share tools, server configuration and operator policy.**
 
-PMCP sits between your assistant (Claude Code, Codex, and others) and the services it can plug into — GitHub, Jira, databases, 90+ more. Instead of loading every tool's full schema before you've asked a question, it offers a short menu first and fetches the detailed schema only when a tool is actually used.
+PMCP connects clients such as Claude Code and Codex to downstream services.
+Clients can search compact tool cards, ask for an argument summary and invoke
+an operation by ID. Downstream servers can start on demand.
 
 ## Why it exists
 
-Assistants reach external services through **MCP** (Model Context Protocol) — a common interface for an AI to talk to other software. When an assistant connects to a dozen MCP servers directly, it loads *all* of their tool definitions into context at once.
-
-Context is limited and metered: every tool definition costs tokens and crowds out room for the actual work. Loading 50+ tools you may never call is slow and expensive, and adding a new service usually means restarting the assistant. Anthropic has [highlighted context bloat](https://www.anthropic.com/news) as a key challenge with MCP tooling.
-
-PMCP is the single connection point that keeps this compact and on-demand.
+The Model Context Protocol (MCP) gives assistants a common way to call tools.
+How much of a tool catalog reaches the model depends on the host. A host that
+already defers tool definitions can use that feature with PMCP.
 
 ## Who it's for
 
-Developers and teams running AI coding assistants with many connected tools — especially anyone hitting "too many tools" or context-full limits.
+Use PMCP when several clients need a shared set of integrations, startup rules
+or output limits. For a single client with a few integrations, a direct MCP
+connection may be simpler.
 
 ## What you get
 
-- **Lower token cost** — the assistant sees a compact capability card, not 50+ full schemas, before doing real work.
-- **Load tools only when needed** — downstream servers stay dormant until first use ("lazy by default"), and eager-start only when listed in `autoStart`.
-- **Add tools without restarting** — provision a new server on demand from a manifest of 90+.
-- **One stable connection** — your assistant sees ~26 steady meta-tools instead of a shifting set of many.
-- **Guardrails built in** — output size caps and optional secret redaction.
-- **Works out of the box** — core capability matching needs no API key.
+- **Discovery on demand** through a searchable catalog and argument summaries.
+- **Shared server management** with lazy startup by default and `autoStart` for servers you want ready immediately.
+- **Explicit provisioning** for approved servers from the manifest.
+- **A stable client interface** as downstream tools change.
+- **Operator controls** for tool access, output limits and redaction.
+- **Local capability matching** without an API key.
 
 ## Quick Start
 
@@ -46,14 +48,26 @@ pip install pmcp
 
 ```
 
+### Upgrading from 3.x
+
+4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
+in resource-server mode: an audience that is not a URL now needs
+`--protected-resource-metadata-url`, and tokens without a `sub` claim need
+`--principal-claim`. Downstream servers must negotiate a supported protocol
+version, a resource URI two servers list must be read in qualified form, and
+`--request-timeout` no longer ends a started HTTP request.
+[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
+breaking change and how to roll back to 3.1.0. To stay on 3.x for now, pin
+`pmcp<4`.
+
 ### Upgrading from 2.x
 
 3.0.0 refuses several things 2.7.3 accepted. Most importantly, a repository's
 `.mcp.json`, `.pmcp/manifest.yaml` and `.mcp-gateway-policy.yaml` are ignored
 until you approve them with `pmcp trust approve <absolute path>`.
-[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
-breaking change (with a check, the fix and how to verify it), and how to roll
-back. To stay on 2.x for now, pin `pmcp<3`.
+The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md) has an upgrade
+checklist, a section for each breaking change (with a check, the fix and how
+to verify it), and how to roll back. To stay on 2.x for now, pin `pmcp<3`.
 
 > **Capability matching is built-in** — no API key needed. `gateway.request_capability`
 > uses a pure-Python matcher that can return direct CLI guidance for installed
@@ -194,12 +208,13 @@ only when nothing in front of PMCP rewrites the path. Behind a reverse proxy
 that strips a path prefix (for example nginx
 `location /pmcp/ { proxy_pass http://127.0.0.1:3344/; }`), MCP's public URL
 is `https://<host>/pmcp/mcp`; set `--oauth-audience` to that URL so the token
-audience names it. That is all a `pmcp` CLI deployment needs: the CLI does
-not publish protected-resource metadata, so it serves no metadata route.
+audience names it. Resource-server mode then publishes protected-resource
+metadata derived from that audience (see *Authorization discovery* below).
 
-The metadata URL is a `create_http_app` parameter
-(`protected_resource_metadata_url`) for applications that embed PMCP. There,
-set `resource_server_audience` to the public MCP URL as well, so the published
+The metadata URL can also be set explicitly: `--protected-resource-metadata-url`
+/ `PMCP_PROTECTED_RESOURCE_METADATA_URL`, or `protected_resource_metadata_url`
+for applications that embed PMCP with `create_http_app`. Set
+`resource_server_audience` to the public MCP URL as well, so the published
 `resource` names it, and pick a metadata URL whose path reaches PMCP
 unchanged: PMCP serves the metadata at the URL's literal path, so
 `https://<host>/pmcp/.well-known/oauth-protected-resource` behind that proxy
@@ -219,10 +234,11 @@ HTTP, PMCP refuses to start, with a one-line error, if the JWKS URL
 not an accepted auth URL, or if a required scope is not a single RFC 6749
 scope (printable ASCII with no space, quote or backslash; `--required-scope`
 and `PMCP_REQUIRED_SCOPES` alike), so every `401`/`403`/`503` it later sends
-can be built. The CLI takes no metadata URL. An application that embeds
-PMCP and passes `protected_resource_metadata_url` to `create_http_app` gets
-the same refusal for that URL, in any auth mode; such a URL used to be
-dropped, with the metadata route silently omitted.
+can be built. An explicit protected-resource metadata URL
+(`--protected-resource-metadata-url`, `PMCP_PROTECTED_RESOURCE_METADATA_URL` or
+`protected_resource_metadata_url`) that is not an accepted auth URL gets the
+same refusal, in any auth mode; such a URL used to be dropped, with the
+metadata route silently omitted.
 
 An auth URL is accepted only if it is an absolute `https://` URL whose port,
 if it has one, is a number no greater than 65535, and whose host is in
@@ -251,11 +267,11 @@ character (U+0000 to U+001F, or DEL) left after that strip is refused, a
 backslash is refused anywhere in the URL, and, for a JWKS or metadata URL,
 so is any whitespace character (anything Python's `str.isspace` matches,
 so a trailing space, a no-break space or U+2028 too). A DNS name is not
-resolved (see below), and only the exact name `localhost` is treated as
-loopback: `*.localhost` is a name like any other and passes unresolved.
+resolved (see below); the names treated as loopback are `localhost`,
+`*.localhost`, `localhost6` and `ip6-localhost`. Port 0 is refused.
 Userinfo such as `user:pass@` is accepted and dropped. Everything else is
 refused, including plain `http://` to any host, loopback hosts too, and
-`https://` to `localhost` or a loopback address. (Plain `http://` to
+`https://` to a loopback name or address. (Plain `http://` to
 `localhost`, `127.0.0.0/8`, `[::1]` or `[::ffff:127.x.y.z]` is accepted in
 one place only: a URL the operator types into `gateway.auth_connect`.) For
 example, as a JWKS URL or a metadata URL:
@@ -271,11 +287,13 @@ example, as a JWKS URL or a metadata URL:
 | `http://127.0.0.1:8080/jwks.json` | refused: plain http |
 | `http://localhost/jwks.json` | refused: plain http |
 | `https://localhost/jwks.json` | refused: non-public host |
+| `https://app.localhost/jwks.json` | refused: non-public host |
 | `https://127.0.0.1/jwks.json` | refused: non-public host |
 | `https://10.0.0.5/jwks.json` | refused: non-public host |
 | `/.well-known/oauth-protected-resource` | refused: not an absolute http(s) URL |
 | `ftp://auth.example.com/jwks.json` | refused: not an absolute http(s) URL |
 | `https://auth.example.com:abc/jwks.json` | refused: invalid URL |
+| `https://auth.example.com:0/jwks.json` | refused: invalid URL |
 | `https://auth.example.com/key set.json` | refused: whitespace |
 | `https://xn--bcher-kva.example/jwks.json` | accepted |
 | `https://１２７.0.0.1/jwks.json` | refused: host not in canonical form |
@@ -317,7 +335,87 @@ is unset):
 | `--oauth-jwks-url` | `PMCP_OAUTH_JWKS_URL` | Public `https` JWKS URL (resource-server mode). |
 | `--oauth-audience` | `PMCP_OAUTH_AUDIENCE` | Canonical resource audience, RFC 8707 (resource-server mode). |
 | `--required-scope` (repeatable) | `PMCP_REQUIRED_SCOPES` (comma-separated) | Scopes every token must present. |
+| `--principal-claim` | `PMCP_PRINCIPAL_CLAIM` | The one token claim that names the principal each session is bound to (resource-server mode; default `sub`). |
+| `--protected-resource-metadata-url` | `PMCP_PROTECTED_RESOURCE_METADATA_URL` | Public `https` protected-resource metadata URL, advertised in challenges and served at its literal path (default unset: derived from the audience in resource-server mode; required for a non-URL audience). |
+| `--authorization-server-issuer` (repeatable) | `PMCP_AUTHORIZATION_SERVER_ISSUERS` (JSON array of strings) | Issuer identities advertised in `authorization_servers` (default unset: the `--oauth-issuer` in resource-server mode, nothing otherwise). |
 | `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Browser Origins permitted on `/mcp`; also enables Host-header validation. |
+
+**Authorization discovery (resource-server mode).** Normal resource-server startup publishes protected-resource metadata when explicitly configured or derivable under the public-URL rule. Non-public derived URLs keep startup behavior with one warning and no metadata advertisement; explicit invalid URLs fail startup. `authorization_servers` now contains the validating issuer identity, not its metadata-document URL. The deprecated `authorization_server_metadata_url` parameter remains a document hint. Advertisement and validation issuer sets must agree exactly at startup, including trailing slash.
+With `--protected-resource-metadata-url` unset (the default) and an audience
+that is an absolute http(s) URL, PMCP derives
+`scheme://authority/.well-known/oauth-protected-resource<audience path>` (RFC
+9728 section 3.1; the root well-known URL for an empty or `/` path; query and
+fragment dropped) from the configured audience only, never from the request's
+`Host`, `Forwarded` or `X-Forwarded-*` headers. `--oauth-audience
+https://pmcp.example/mcp` therefore publishes
+`https://pmcp.example/.well-known/oauth-protected-resource/mcp`. The URL goes
+through the same public auth URL rule as every other auth URL: if the derived
+URL is refused (a loopback or private IP literal, `localhost`, plain `http://`),
+PMCP logs one fixed warning, advertises no metadata and serves no metadata
+route, and its challenges name the audience (`resource="..."`) as before; the
+rule is not relaxed for such audiences. An explicitly configured URL that is
+refused stops startup instead. An audience that is not an absolute http(s) URL
+(for example `api://pmcp` or a bare name) cannot be derived from: PMCP refuses
+to start in resource-server mode unless `--protected-resource-metadata-url` is
+set. The metadata route is served at the URL's literal path, path-scoped forms
+and a `;params` suffix included (`{` and `}` are literal characters, not route
+parameters), matched against the whole request path. A metadata URL must be
+printable ASCII with no quote, backslash or whitespace, and its path must be
+non-empty, without `%`, an empty segment (`//`) or a `.`/`..` segment, and not
+a gateway route (`/mcp`, `/health`, `/metrics`): an explicit one (an empty value
+included) that breaks this stops startup, a derived one gets the same warning
+and no advertisement as a non-public one, as does a URL audience with a
+whitespace or other non-printable character (a tab, CR or LF included). The URL
+advertised is the one checked, as stored (a trailing newline or leading space
+removed).
+`authorization_servers` lists issuer identities: `--authorization-server-issuer`
+(repeatable) / `PMCP_AUTHORIZATION_SERVER_ISSUERS` (a JSON array of strings) /
+`authorization_server_issuers`, defaulting in resource-server mode to the
+validating issuer (`--oauth-issuer` / `PMCP_OAUTH_ISSUER`); outside
+resource-server mode it is published only when that list is set. The issuer
+URL syntax and agreement checks below apply only when metadata is published:
+without it they are skipped and startup is as before. The variable is read only
+for the HTTP transport, where, when set, it must still be a JSON array of
+strings whether or not metadata is published.
+Each issuer must be an absolute http(s) URL with no whitespace, user information, query or
+fragment, and is advertised exactly as written. In resource-server mode the
+advertised set must equal the validating issuer exactly -- compared as strings,
+so `https://issuer.example` and `https://issuer.example/` differ -- or PMCP
+refuses to start when metadata is published; a list that repeats the issuer is accepted, a list that adds
+another issuer is not, because PMCP validates tokens from one issuer. The
+`create_http_app` parameter `authorization_server_metadata_url` is deprecated:
+it is still accepted as a metadata-document hint, logs a fixed deprecation
+warning, and no longer populates `authorization_servers` (it used to be
+published there); PMCP neither strips suffixes from it to guess an issuer nor
+fetches it. Both the `401` for a missing token and the `403` for insufficient
+scope carry `resource_metadata` and the configured required scopes in `scope`,
+and `scopes_supported` in the metadata lists the same scopes (or
+`declared_scopes` when an embedding application sets it); `offline_access` is
+never advertised in either, although a token still needs it when it is
+required. Shared-secret and `none` modes derive nothing and publish no issuer
+by default. When PMCP is the client of a downstream server, it now tries that
+server's path-scoped metadata URL first and the root URL second (the root
+only, once, for an endpoint with no path or with a dot segment in it, where a
+backslash, `%2f` or `%5c` counts as `/` and `%3b` as `;`, any case).
+
+**Principal-bound sessions (resource-server mode).** Resource-server sessions are bound to the verified issuer and selected principal claim. Tokens without a usable selected claim are refused. `--principal-claim` (default `sub`) selects one claim for all tokens. Rotation preserving identity works; authorization is checked on every request. This is session binding, not tenant isolation or shared-service deployment policy.
+A session opened with one principal's token answers another principal's
+token exactly as an unknown session does (`404 Session not found`), and a new
+token for the same issuer and principal value keeps working on the session.
+"Without a usable selected claim" means the claim is absent, is not a string,
+or is empty or only whitespace; such a token gets `401` with
+`error="invalid_token"`, and a token with no `sub` that used to be accepted is
+now refused unless `--principal-claim` names a claim it carries. The selected
+claim's value is used exactly as the token carries it (surrounding spaces and
+Unicode are significant), and the claim name is one top-level claim, read
+literally: a dot is part of the name, never a path, and no other claim is
+tried when it is missing. Choose a claim that stays the same for one user and
+differs between users. PMCP refuses to start if the name is blank, has
+surrounding whitespace or a non-printable character, or is one of `iss`, `aud`,
+`azp`, `client_id`, `scope`, `scp`, `iat`, `nbf`, `exp`, `jti` or `typ`.
+`PMCP_PRINCIPAL_CLAIM` is read only from the gateway's own environment, never
+from a project file. Shared-secret mode keeps one identity for every holder of
+the secret, and `none` mode binds nothing.
 
 **Origin and Host posture (DNS-rebinding defense).** The `Origin` check runs by
 default in every auth mode, even when no `--allowed-origin` is configured: a
@@ -476,8 +574,8 @@ Returns: Screenshot of google.com
                              ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                          PMCP                               │
-│  • 26 meta-tools (catalog, invoke, tasks, config, etc.)     │
-│  • Progressive disclosure (compact cards → full schemas)    │
+│  • 26 meta-tools by default (catalog, invoke, tasks, etc.)  │
+│  • Compact cards and on-demand argument summaries           │
 │  • Policy enforcement (allow/deny lists)                    │
 └────────────────────────────┬────────────────────────────────┘
                              │
@@ -485,8 +583,8 @@ Returns: Screenshot of google.com
         ▼                    ▼                    ▼
 ┌───────────────┐  ┌─────────────────┐  ┌─────────────────┐
 │  Explicit     │  │    Manifest     │  │  Custom Servers │
-│  autoStart    │  │   (90+ servers  │  │  (your own MCP  │
-│  servers      │  │   on-demand)    │  │  servers)       │
+│  autoStart    │  │   servers on    │  │  (your own MCP  │
+│  servers      │  │     demand      │  │  servers)       │
 └───────────────┘  └─────────────────┘  └─────────────────┘
 ```
 
@@ -495,14 +593,14 @@ The gateway discovers and manages all other servers.
 
 ### Why Single-Gateway?
 
-1. **No context bloat** - Claude sees 26 tools, not 50+
+1. **Compact discovery** - Search downstream tools through one catalog
 2. **No restarts** - Provision new servers without restarting Claude Code
-3. **Consistent interface** - All tools accessed via `gateway.invoke`
+3. **Consistent interface** - Call downstream tools through `gateway.invoke`
 4. **Policy control** - Centralized allow/deny rules
 
 ## Gateway Tools
 
-The gateway exposes **26 meta-tools** organized into four categories:
+The default interface defines **26 meta-tools**. Operator policy can narrow the set available to a client.
 
 Tool annotations are preserved as untrusted hints only; policy and safety notes
 continue to use PMCP's own risk model. When a tool schema omits `$schema`, PMCP
@@ -514,14 +612,22 @@ compliance matrix and next-revision tracking checklist.
 
 | Tool | Purpose |
 |------|---------|
-| `gateway.catalog_search` | Search available tools, returns compact capability cards with small metadata such as title, icons, execution hints, and schema dialect, plus additive compact CLI hints, registry candidates, and (with `include_offline=true`) manifest provision candidates (`manifest_candidates`) carrying `provisionable`/`provision_tool`/`requires_api_key`/`api_key_available`/`env_var` so an agent can provision the exact server |
-| `gateway.describe` | Get detailed schema and richer metadata for a specific tool, including output schema, annotations, execution/task support, icons, and schema dialect |
-| `gateway.invoke` | Call a downstream tool with argument validation, including task-augmented execution for task-capable tools |
+| `gateway.catalog_search` | Search online tools for compact cards with availability, execution hints and schema dialect. A query may also return CLI hints and registry candidates. Set `include_offline=true` to include cached offline cards and, with a query, possible `manifest_candidates` |
+| `gateway.describe` | Get an argument summary and available metadata such as output schema, annotations, task support, icons and schema dialect |
+| `gateway.invoke` | Call a downstream tool with required argument key checking, including task-augmented execution for task-capable tools |
 | `gateway.refresh` | Reload backend configs and reconnect; refuses while requests or active MCP tasks are pending unless `force=true` |
 | `gateway.health` | Get gateway and server health status |
 | `gateway.config_status` | Read effective config and startup/auth status with source attribution |
 | `gateway.get_startup_policy` | Read persisted `autoStart` and legacy `disableAutoStart` entries by source |
 | `gateway.set_startup_policy` | Preview or explicitly apply `autoStart` add/remove/set operations against one selected source |
+
+PMCP checks that required downstream argument keys are present; it does not
+fully validate downstream argument or output schemas. Type mismatches are
+forwarded to the downstream tool. Gateway-owned arguments (such as `tool_id`
+and `options`) still pass the gateway's schema validation. Gateway schema
+derivation only inlines local `#/$defs/` references and rejects other `$ref`
+values locally. Downstream schemas containing external references remain data;
+PMCP does not fetch them.
 
 ### Lifecycle Tools
 
@@ -583,7 +689,8 @@ local transports cannot provide cross-user authorization isolation.
 
 PMCP reports downstream authorization as structured, non-secret state. Gateway
 outputs and health rows may include `auth_state` values of `none`,
-`missing_auth`, `insufficient_scope`, `elicitation_required`, `policy_denied`, or
+`missing_auth`, `credential_unavailable`, `credential_rejected`,
+`insufficient_scope`, `elicitation_required`, `policy_denied`, or
 `unknown`, plus optional `next_step`, `auth_methods`, scope names, sanitized
 metadata URLs, and URL-mode elicitation summaries.
 
@@ -694,7 +801,11 @@ and hands back a *search* URL, because the issue may already exist.
 
 ## Progressive Disclosure Workflow
 
-PMCP follows a progressive disclosure pattern - start with natural language, get recommendations, drill down as needed.
+If you know the permitted tool ID and its current arguments, you can go
+straight to `gateway.invoke`. Check any task collection and audit requirements
+before calling. Otherwise, use `gateway.catalog_search` to find an operation
+or `gateway.request_capability` for CLI or server suggestions. The steps below
+illustrate one possible route.
 
 ### Step 1: Request a Capability
 
@@ -704,8 +815,8 @@ You: "I need to look up library documentation"
 gateway.request_capability({ query: "library documentation" })
 ```
 
-For local work where an installed native CLI is the right surface, PMCP returns
-compact CLI guidance and does not execute the command:
+PMCP can check for local CLIs and suggest servers without starting those
+servers. For example, it can suggest a Git command without executing it.
 
 ```
 gateway.request_capability({ query: "git commits", available_clis: ["git"] })
@@ -728,27 +839,34 @@ Returns:
 }
 ```
 
-After `status: "use_cli"`, use Bash/direct CLI. PMCP stops at guidance here:
-it does not execute the command and does not fetch full native help output for
-the normal compact path. If PMCP returns server candidates instead, continue
-with MCP provisioning, `gateway.describe`, and `gateway.invoke`.
+A `use_cli` response is a suggestion. Check that the command is available
+and permitted before running it. For a server candidate, check whether you can use
+an existing connection. Provisioning is a separate decision.
 
-Returns:
-```json
-{
-  "status": "candidates",
-  "candidates": [{
-    "name": "context7",
-    "candidate_type": "server",
-    "relevance_score": 0.95,
-    "is_running": true,
-    "reasoning": "Context7 provides up-to-date documentation for any package"
-  }],
-  "recommendation": "Use context7 - already running"
-}
-```
+For example, a `candidates` response may list `context7` for library
+documentation. Even when `is_running` is true, confirm that the server
+offers the operation you need.
 
 ### Step 2: Search Available Tools
+
+Risk hints describe discovery, not authorization. Inferred LOW is unverified by
+default. Export `PMCP_STRICT_TOOL_HINTS=1` to floor untrusted LOW to MEDIUM in
+`gateway.catalog_search` (including `filters.risk_max`) and `gateway.describe`.
+Strict mode defaults off; unset it or export `PMCP_STRICT_TOOL_HINTS=0` to restore
+the default filtering. Only the operator's process export is honored, with
+exactly `0` or `1`; values loaded by PMCP from stores or dotenv files are ignored.
+
+An operator may set `"trust_tool_hints": true` on a user/custom server definition;
+project overrides do not inherit that trust. A manifest-only server can regain
+LOW under strict mode only through an operator definition. Apply definition
+changes with `gateway.refresh`. Destructive annotations still produce HIGH.
+Search and describe expose `risk_hint_source` (`server`, `heuristic`, or `unknown`),
+`risk_hint_trusted`, and `risk_hint_basis` (`server`, `heuristic`, or `operator`).
+Operator trust changes the basis without erasing the inference source. Old
+caches have unknown, unverified provenance; caches store raw inference, never
+operator authority or a strict-mode floor. Describe can use offline cached
+summaries when no live tool is available; cached summaries have no argument schema.
+
 
 ```
 gateway.catalog_search({ query: "documentation" })
@@ -770,7 +888,10 @@ Returns:
     "short_description": "List issues in a repository",
     "tags": ["github", "git", "search"],
     "availability": "online",
-    "risk_hint": "low"
+    "risk_hint": "low",
+    "risk_hint_source": "server",
+    "risk_hint_trusted": false,
+    "risk_hint_basis": "server"
   }],
   "total_available": 3,
   "truncated": false,
@@ -786,12 +907,9 @@ Returns:
 }
 ```
 
-Use `cli_hints` as recommendations for Bash/direct CLI commands. They are not
-MCP tools, do not appear in `results`, and cannot be passed to
-`gateway.describe` or `gateway.invoke`. Start with either
-`gateway.request_capability` or `gateway.catalog_search`; when PMCP returns
-`use_cli` or matching `cli_hints`, that is enough context to switch to
-Bash/direct CLI. Otherwise stay on the MCP path.
+Treat `cli_hints` as suggestions for a local command. They cannot be passed to
+`gateway.describe` or `gateway.invoke`. Verify the operation and permissions
+before choosing a CLI or MCP tool.
 
 Registry-backed matches can appear as `registry_candidates` in
 `gateway.catalog_search` or as `status="candidates"` from
@@ -804,13 +922,23 @@ the latest published version. PMCP does not install, connect, or pass
 credentials for a registry result until you explicitly register and provision
 the selected server.
 
-### Step 3: Get Tool Details
+### Step 3: Check the Argument Summary if Needed
 
 ```
 gateway.describe({ tool_id: "context7::query-docs" })
 ```
 
+Calling `gateway.describe` may connect the server. It summarizes argument
+names, types and required flags. Nested constraints and allowed values can
+be missing. For example, an array of strings can require a specific format
+even if the card shows only the item type. Replace template placeholders
+with actual values. If a required choice is unclear, check the current
+downstream contract before calling.
+
 ### Step 4: Invoke the Tool
+
+The shipped `context7` and `playwright` entries leave the package version
+unpinned. Confirm the tool ID and arguments against the version you use.
 
 ```
 gateway.invoke({
@@ -819,16 +947,12 @@ gateway.invoke({
 })
 ```
 
-Downstream tool names and arguments come from the downstream server, not from
-PMCP; the shipped `context7` and `playwright` entries run the latest published
-package, so use `gateway.describe` for the current schema.
-
 ### Offline Tool Discovery
 
-When using `gateway.catalog_search`, you can discover tools from servers that haven't started yet:
+`gateway.catalog_search` returns online tool cards by default. Set
+`include_offline` to include cached cards for offline servers when available.
 
 ```
-// Search all tools including offline/lazy servers
 gateway.catalog_search({
   "query": "browser",
   "include_offline": true
@@ -836,15 +960,19 @@ gateway.catalog_search({
 ```
 
 This uses pre-cached tool descriptions from `.mcp-gateway/descriptions.yaml`,
-relative to the gateway's working directory. `pmcp refresh` writes to `.pmcp/`
-by default, so point it at the directory the gateway reads (see
-[Consiliency/pmcp#352](https://github.com/Consiliency/pmcp/issues/352)):
+relative to the gateway's working directory. `pmcp refresh` writes the same file
+by default, so run it from the directory the gateway runs in:
 
 ```bash
-pmcp refresh --cache-dir .mcp-gateway
+pmcp refresh
 ```
 
-**Note**: Cached tools show metadata only. Full schemas are available after the server starts (use `gateway.describe` to trigger lazy start).
+A cached `gateway.describe` summary lacks the argument schema. An empty
+argument list alone cannot tell you whether the tool accepts `{}`.
+
+A query with `include_offline=true` may also return `manifest_candidates`
+separately from tool cards. Check `provisionable`, `provision_tool`,
+`requires_api_key`, `api_key_available` and `env_var` when evaluating setup.
 
 The MCP Registry cache is stored separately, at
 `$XDG_CACHE_HOME/pmcp/registry-cache.json` (`~/.cache/pmcp/registry-cache.json`
@@ -877,7 +1005,7 @@ production discovery**; with the flag off, behavior is unchanged.
 
 ## Dynamic Server Provisioning
 
-PMCP can install and start MCP servers on-demand from a curated manifest of 90+ servers.
+PMCP can install and start MCP servers on-demand from a curated manifest.
 
 ### Example: Adding GitHub Support
 
@@ -911,11 +1039,18 @@ the underlying entry still has `requires_api_key: true`. See
 
 ### Provisioning
 
-```bash
-# 1. Set API key (if required)
-export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
+If the operation needs a new server and you have approval to install and
+start it, use `gateway.provision` as a separate step.
 
-# 2. Provision via gateway
+Set the key if required in the shell that starts PMCP.
+
+```bash
+export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
+```
+
+Then call the gateway tool from your MCP client.
+
+```
 gateway.provision({ server_name: "github" })
 ```
 
@@ -951,7 +1086,7 @@ Startup policy decisions are visible through `gateway.health` and live
 | `startup_source` | Resolver source such as `project`, `user`, `manifest`, `configured`, or `auto_start` |
 | `startup_skip_reason` | Machine-readable skip reason such as `policy_denied`, `missing_auth`, or `unknown_auto_start` |
 | `startup_env_var` | Required environment variable name for missing-auth skips |
-| `auth_state` | Machine-readable downstream auth state such as `missing_auth`, `insufficient_scope`, `elicitation_required`, or `policy_denied` |
+| `auth_state` | Machine-readable downstream auth state such as `missing_auth`, `credential_rejected`, `insufficient_scope`, `elicitation_required`, or `policy_denied` |
 | `next_step` | Non-secret suggested next action when an auth state needs operator action |
 
 For persistent administration, use the config tools:
@@ -974,13 +1109,29 @@ instead of silently reconnecting servers. Diagnostics report stale `autoStart`,
 legacy `disableAutoStart` conflicts, policy-denied rows, and missing-auth rows
 without printing secret values.
 
-PMCP negotiates the current MCP protocol version with downstream servers and
-continues to connect to older supported servers. The local conformance matrix
-covers negotiated status handling for `2024-11-05`, `2025-03-26`,
-`2025-06-18`, and `2025-11-25`, with `2025-11-25` preferred for new
-initialization attempts. `gateway.health` and `pmcp status --json` can include
-the negotiated `protocol_version` and declared server capabilities when a
-connected server reports them.
+PMCP advertises its installed package identity (`pmcp` and `pmcp.__version__`)
+and accepts downstream selections of `2025-11-25`, `2025-06-18`, `2025-03-26`
+and `2024-11-05`. Every other selected string now fails with
+`UnsupportedProtocolVersion`, before initialized or capability listing;
+previously any string was accepted. Missing/non-string selections retain the
+requested-version fallback. Structured modern version errors (`-32022`) are
+terminal. A legacy `-32602` error that carries a usable supported-version list
+retries once at a supported intersection, and is refused when there is none.
+When that list is missing or unusable, PMCP retries once at `2024-11-05` only
+if the error message reads as a protocol-version error; any other `-32602` is
+raised as it is, without a retry. An unstructured legacy version exception
+retains that single fallback. New initialization attempts prefer
+`2025-11-25`. `gateway.health` and `pmcp status --json` can include the
+negotiated `protocol_version` and declared server capabilities.
+
+Tools, resource reads and prompt results fail with `UnsupportedResult` for
+unsupported interactive, upload, state-only or tagged task results. Unsupported
+operations are not replayed. Disabled `_meta["io.modelcontextprotocol/files"]`
+metadata is removed as a whole key, including nested metadata in complete and
+legacy task results; unrelated metadata and content are preserved. This does
+not enable uploads or file transfers. Guard audit events contain only method,
+negotiated version, fixed refusal reason and dropped-key/count markers; clean
+results emit no guard event. Supported legacy task tools remain available.
 
 Modern MCP task support is conservative. PMCP forwards task-augmented tool calls
 only when a tool advertises `execution.taskSupport` and the downstream server
@@ -1076,9 +1227,225 @@ Example missing-auth health row:
 }
 ```
 
+## Resources
+
+`resources/list` and `resources/read` proxy the resources of the connected
+downstream servers, plus the gateway's own guidance resource
+(`pmcp://guidance/code-execution`).
+
+**Which URI a resource is listed under.** A URI that exactly one server lists
+is listed, and read, unchanged. Two cases are listed in *qualified* form
+instead:
+
+- a URI that more than one server lists, and
+- any downstream URI in the gateway's own `pmcp:` scheme (in any letter case).
+
+The qualified form is `pmcp://resource/<server>/<uri>`: each segment is the
+unpadded base64url encoding of the UTF-8 text, so no character in a server
+name or a URI can be mistaken for the separator. Whether a URI collides is
+decided over every connected server's resources, before policy hides any of
+them.
+
+`resources/list` omits every resource of a server the `servers` policy denies,
+even when the `resources` policy alone would allow it, and every resource the
+`resources` policy denies.
+
+**Reading.**
+
+- An unqualified URI is read from the one server that lists it. If two or
+  more servers list it the read is refused (`ambiguous_uri`); the gateway
+  never picks one. Use the qualified URI from `resources/list`.
+- A qualified URI is read from the server it names. That server does not have
+  to list the resource: being listed is not what authorizes a read. The
+  server must be one the gateway knows and must already be online.
+- Every downstream read, unqualified or qualified, listed or not, needs both
+  policies to allow it: the `servers` policy for the server the URI resolves
+  to, and the `resources` policy for the usual `server::uri` ID. A server the
+  `servers` policy denies is not read from, even when the `resources` policy
+  alone would allow the resource.
+- A resource read never starts, provisions or reconnects a server. If the
+  server is not online the read is refused (`not_connected`).
+- Each returned content item carries the URI `resources/list` gives for the
+  server that actually served it. Whatever origin a server claims in the URIs
+  it returns is treated as that server's own data.
+
+**What authorizes a read is policy, not the listing.** With the default policy
+(empty `servers` and `resources` allow and deny lists) a qualified URI can name
+*any* URI at any server the gateway knows that is online, whether or not that
+server lists it. A resource being absent from `resources/list` does not stop
+it being read; the server decides what it returns for the URI. To restrict
+resource reads, deny the server in `servers`, or give `resources` an allowlist
+of exact `server::uri` IDs.
+
+Resource allow and deny patterns are globs matched against the `server::uri`
+text exactly as the read spells the URI. The gateway does not normalize a URI
+before matching it. So:
+
+- a denylist entry for one spelling does not cover another spelling the
+  server treats as the same resource. With `A::file:///secret.txt` denied,
+  `file:///./secret.txt`, `file:////secret.txt`, `file://localhost/secret.txt`
+  and `file:///%73ecret.txt` can still be read from `A` through a qualified
+  URI;
+- a `*` in an allowlist entry also matches `..` segments:
+  `A::file:///public/*` admits `file:///public/../private.txt`.
+
+Denying the server, or allowlisting exact IDs without a wildcard, are the
+reliable controls.
+
+**What is preserved.** A listed resource keeps its `title`, `mimeType`,
+declared `size`, `icons`, `annotations` and `_meta`; a returned content item
+keeps its `mimeType` and `_meta`. Metadata stays structured metadata and is
+never written into the text. The `_meta["io.modelcontextprotocol/files"]`
+entry is always removed. A `_meta` entry is forwarded exactly as the server
+gave it or withheld whole, never rewritten: it is withheld when a registered
+secret value occurs in it, when it holds the Files key at any level, when it
+is nested too deep to check (more than 64 levels of nested objects or arrays,
+the entry's own value being the first), or when it is not plain JSON data (a
+`NaN` or an infinity included). The 64-level bound is specific to resource
+`_meta`. Every downstream result and resource listing first passes the general
+Files-metadata check, which stops at 200 levels counted from the top of the
+result or listing; an entry of a resource `_meta` always reaches the 64-level
+bound first, so that bound decides whether it is forwarded.
+
+**What is not provided.** The gateway proxies `resources/list` and
+`resources/read`. Carrying these fields does not mean it implements any
+further resource method: resource directory methods are not provided. Nor is
+text delivered byte-exact, as Skills files need: text follows the rules
+below, so only a blob is guaranteed to arrive byte-identical.
+
+**Text.** Registered secret values are redacted, and the text is capped at
+the policy's `limits.max_output_bytes` with the same truncation marker as tool
+output. If redaction expands the text past the limit, only the marker is
+returned. If the marker itself cannot fit, the resource read fails.
+The patterns listed under the policy's `redaction.patterns` (in the
+user policy or an approved project policy) are applied to it, each match
+replaced as it is in tool output. The built-in rules of tool-output redaction
+are not applied to resource text: neither the default patterns that stand in
+for an empty `redaction.patterns`, nor the redactor's fixed credential rules.
+Those rewrite ordinary prose, and a resource read has no option to turn them
+off. With no pattern configured, only registered secret values are redacted.
+
+**Binary (`blob`) contents.** A blob is forwarded byte-identical or the whole
+response is refused; it is never truncated or rewritten. Before it is
+forwarded, its base64 text and its decoded bytes are both scanned for the
+registered secret values (see `SECURITY.md` for what that does and does not
+detect). The limits are fixed constants, not settings:
+
+| Limit | Value |
+|---|---|
+| Content items in one response | 64 |
+| Base64 text, per blob and in total | 8 MiB |
+| Decoded bytes, per blob and in total | 6 MiB |
+| Scan work for one response | 64 MiB |
+| Registered secret forms | 4096 |
+| UTF-8 bytes of registered secret forms | 1 MiB |
+
+A *form* is one spelling of a registered secret value: the value itself and
+its JSON-escaped spellings. Scan work is charged before it is done: the UTF-8
+bytes of the registered forms once, then each blob's base64 text and its
+decoded bytes once each. The largest response the size limits admit therefore
+costs 15 MiB (1 MiB of forms, 8 MiB of base64 text, 6 MiB of decoded bytes),
+so the 64 MiB work limit is a backstop the other limits reach first. When
+more forms, or more bytes of them, are registered than the limits allow,
+every read that returns a blob is refused (`scan_limit`); text-only reads are
+not affected.
+
+A transport limit applies before any of these (see
+[Downstream call tunables](#downstream-call-tunables)):
+
+- A remote (HTTP) server returns a read as one SSE event, bounded by
+  `PMCP_MAX_SSE_EVENT_SIZE_BYTES`: 1 MiB by default, far below the 8 MiB blob
+  limit. Where that limit is enforced, a larger response fails with the
+  limit's own error and the connection to that server is closed. Raise the
+  setting to read larger blobs from a remote server.
+- A stdio server's response line longer than `PMCP_STDIO_READ_LIMIT` (10 MiB
+  by default) is dropped and the read fails with a transport error.
+
+Neither is a `Resource read refused` reason.
+
+**Refusals.** A refused read fails with the message
+`Resource read refused: <reason>`. That message never contains the URI, the
+content or a secret value.
+
+| Reason | Meaning |
+|---|---|
+| `ambiguous_uri` | More than one server lists the unqualified URI. |
+| `invalid_uri` | A `pmcp:` URI that is neither the guidance URI nor a canonical qualified URI; or a URI (the one read, or one a server returned on a content item) that is not valid Unicode text and so has no UTF-8 encoding. |
+| `not_connected` | The server is not online. |
+| `invalid_blob` | A blob is not canonical padded standard base64, an item has both `text` and `blob`, or the result is malformed. |
+| `blob_limit` | The response exceeds one of the limits above. |
+| `secret_match` | A registered secret value occurs in a blob. |
+| `scan_limit` | The scan would exceed its work bound, or more than 4096 secret forms or 1 MiB of them are registered. |
+| `scan_incomplete` | The scan could not be completed. |
+
+One refused blob refuses the whole response, including its text items.
+
+Two failures are not `Resource read refused` reasons. A URI no server lists,
+or a qualified URI naming a server the gateway does not know, fails with
+`Unknown resource: <uri>`: that message repeats the URI the caller sent, and
+nothing else. A read that either policy denies fails with the fixed text
+`Resource blocked by policy`.
+
+## First-party Skills (opt-in)
+
+PMCP can serve one packaged, digest-pinned skill over the
+[MCP Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
+(`io.modelcontextprotocol/skills`): `gateway-health`, static instructions that
+tell the host to call the existing `gateway.health` tool. Publishing a skill
+creates no tool, prompt or permission: the host still asks for each tool call
+under its usual rules. The contract is [`specs/mcp-skills.md`](specs/mcp-skills.md).
+
+It is **off by default** and adds nothing unless the operator enables it in
+the gateway's own environment. Project `.env` / `.env.pmcp` files, the user
+store, package manifests and downstream servers cannot turn it on.
+
+1. Review the packaged content under `pmcp/skills/builtin/` of the installed
+   package, then compute the pin of the reviewed manifest:
+   `python -m pmcp.skills.upstream` (the SHA-256 of
+   `pmcp/skills/builtin/manifest.json`).
+2. Export both, then start the gateway with `--transport http`:
+
+   ```bash
+   export PMCP_SKILLS_FIRST_PARTY=1
+   export PMCP_SKILLS_FIRST_PARTY_SHA256=<the 64 hex digit pin>
+   ```
+
+What changes when it is on:
+
+- Only modern streamable HTTP at protocol revision `2026-07-28` is a
+  qualified route. There `server/discover` declares
+  `extensions["io.modelcontextprotocol/skills"] = {}`, `skills/list` returns
+  one complete page (`ttlMs: 0`, `cacheScope: "private"`, never a cursor),
+  `skills/get` takes the `SKILL.md` URI, and `resources/read` of
+  `skill://pmcp/...` returns the verified bytes of one approved file. A legacy
+  HTTP session, stdio, or any other revision gets `-31001`
+  `{"reason": "unqualified_route"}` for the Skills methods and for every
+  `skill://pmcp/...` read, and no declaration or Skills inventory.
+- Every read is reauthorized against the resource policy ID
+  `pmcp::<published URI>` and checked byte-for-byte against the pinned
+  manifest (size, `sha256:` digest, MIME type, frontmatter). A changed file is
+  refused (`digest_mismatch`, `size_mismatch`, ...) and the whole skill then
+  answers `approval_changed` until the gateway restarts with a matching pin.
+- A pin or installed-version mismatch (for example after an upgrade) keeps
+  the route published, lists no skills and answers `approval_changed`; review
+  the new content and update the pin.
+- The `skill://pmcp` authority is reserved: downstream resources imitating it,
+  in any spelling, are not listed or read. A downstream server named `pmcp`
+  (in any letter case) is refused at load and at connection while the switch
+  is on.
+- Refusals are JSON-RPC errors whose `data` is exactly `{"reason": "..."}`:
+  `-32602` (`Invalid params`) for `not_a_skill`, `unlisted_file` and
+  `invalid_cursor`, `-31001` (`Skills request refused`) otherwise.
+  `resources/directory/read` is not offered (`-32601`).
+- If the installed MCP SDK lacks a facility the route needs, the route is
+  disabled whole (no declaration, no reservation, `-32601` for the methods)
+  and the gateway logs a warning; ordinary gateway calls are unaffected.
+
+Host support for MCP skills varies and is not qualified by this release.
+
 ## Available Servers
 
-The manifest includes 90+ servers that can be provisioned on-demand:
+These examples illustrate the servers available through the manifest.
 
 ### No API Key Required
 
@@ -1114,27 +1481,21 @@ The manifest includes 90+ servers that can be provisioned on-demand:
 | `airtable` | Spreadsheet database | `AIRTABLE_API_KEY` |
 | `hubspot` | CRM and marketing | `HUBSPOT_ACCESS_TOKEN` |
 | `twilio` | SMS and voice | `TWILIO_ACCOUNT_SID` |
-| `...and 70+ more` | Use `gateway.catalog_search` to explore | — |
 
 See `.env.example` for all supported environment variables.
 
 ## Code Execution Guidance
 
-PMCP includes built-in guidance to encourage models to use code execution patterns, reducing context bloat and improving workflow efficiency.
+If your host can call MCP tools from code, you can filter a large result
+locally and send just the relevant records to the model. The host supplies
+the runtime and determines which intermediate results enter model context.
 
 ### Guidance Layers
 
-**L0 (MCP Instructions)**: Brief philosophy in server instructions (~60-90 tokens)
-- "Write code to orchestrate tools - use loops, filters, conditionals"
-
-**L1 (Code Hints)**: Ultra-terse hints in search results (~8-12 tokens/card)
-- Single-word hints: "loop", "filter", "try", "poll" (cut to `max_hint_length`, default 8 characters)
-
-**L2 (Code Snippets)**: Minimal examples in describe output (~40-80 tokens, opt-in)
-- 3-4 line code examples showing practical usage
-
-**L3 (Methodology Resource)**: Full guide (lazy-loaded, 0 tokens)
-- Accessible via `pmcp://guidance/code-execution` resource
+- **L0** carries workflow guidance in MCP server instructions.
+- **L1** adds short code hints to matching search results.
+- **L2** adds examples to selected `gateway.describe` results.
+- **L3** provides the guide on demand at `pmcp://guidance/code-execution`.
 
 ### Guidance Configuration
 
@@ -1144,7 +1505,7 @@ Create `~/.claude/gateway-guidance.yaml`:
 guidance:
   level: "minimal"  # Options: "off", "minimal", "standard"
 
-  layers:
+  layers:                    # set by `level`; values here have no effect
     mcp_instructions: true   # L0 philosophy
     code_hints: true         # L1 hints
     code_snippets: false     # L2 examples (default: off)
@@ -1155,10 +1516,16 @@ guidance:
   # custom_instructions: "..."     # optional: replaces the default L0 workflow text
 ```
 
-**Levels**:
-- `minimal` (default): L0 + L1 (~230 tokens overhead)
-- `standard`: L0 + L1 + L2 (~290 tokens overhead)
-- `off`: No guidance
+The default `minimal` preset enables L0, L1 and L3. The `standard` preset adds L2.
+The `off` preset clears all four layer flags. In ordinary profiles the
+startup snapshot remains visible, even for an empty index. Default workflow
+hints mention only controls permitted by gateway policy.
+
+With L0 enabled, `custom_instructions` replaces the default workflow even
+when the index is empty. An empty string suppresses those hints. PMCP keeps
+operator text verbatim, so check that it names controls available to your
+clients. Mentioning a control never grants access. The scoped advisor uses
+its own fixed instructions.
 
 `level` is a preset that sets all four `layers` flags, and it is applied after
 the file is read, so it overrides whatever `layers:` says: `level: minimal`
@@ -1174,15 +1541,18 @@ pmcp guidance --telemetry on|off           # Feedback telemetry
 pmcp guidance --feedback-submission on|off # Let PMCP post feedback (default: off)
 ```
 
-`pmcp guidance` prints both switches, and each `--` form above persists the
-decision to `~/.claude/gateway-guidance.yaml` before printing the new state. See
+`pmcp guidance` prints both switches. The `--telemetry` and
+`--feedback-submission` options save your settings in
+`~/.claude/gateway-guidance.yaml` before printing the new state. See
 [Feedback Telemetry](#feedback-telemetry) for what submission requires.
 
 ### Token Budget
 
-- **Minimal mode**: ~230 tokens typical workflow (L0 + a 15-card search)
-- **Standard mode**: ~290 tokens (L0 + search + 1 describe)
-- **80% reduction** vs loading all tool schemas upfront!
+`pmcp guidance --show-budget` prints estimates. To measure the effect for
+your workload, compare PMCP and direct MCP connections on the same tasks
+with the same host, model, tools and permissions. Record which definitions
+the host defers, how much intermediate output the model sees, and the cost
+per correct answer including failed attempts.
 
 ## Configuration
 
@@ -1270,6 +1640,22 @@ operator supplies it — so no overlay can unilaterally relax a credential the
 entry never declared relaxable. A server naming its own credential as its own
 relaxer is ignored, and an unset, empty, or unexpanded `${VAR}` value fails
 closed: the credential stays required.
+
+A server listed in your MCP config with its own `command` (or `url`) that is
+the manifest's server, but works without the key the manifest requires, needs
+only this (it replaces the manifest entry, so pmcp then knows no key, keywords
+or install command for that name; without a `command` in your MCP config, add
+`command` and `args` here too):
+
+```yaml
+servers:
+  brightdata:
+    requires_api_key: false
+```
+
+Run `gateway.refresh` afterwards. An MCP config entry that runs something else
+than the manifest's server, or that carries a credential of its own in `args`,
+`env` or `headers`, needs no declaration for its first start by a tool call.
 
 Overlay loading is **fail-soft**: a missing file is skipped silently, and a
 malformed file logs a warning and is skipped; so does a single entry that pmcp
@@ -1529,6 +1915,164 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 **Important**: Don't add `pmcp` itself to this file. PMCP is configured
 in your MCP client config, not in the downstream server list.
 
+#### Modern downstream peer (operator opt-in)
+
+PMCP has an adapter for one downstream streamable HTTP server at the
+`2026-07-28` protocol revision ([adapter contract](specs/mcp-downstream-adapter.md)).
+It is not yet qualified against a real peer or host. Default configuration
+selects no modern peer, declares nothing new and writes no state.
+
+The adapter serves a gateway running over stdio (one local owner) and a
+gateway serving HTTP. Over HTTP the peer's catalog is kept per caller: a
+caller verified by a resource-server token has its own partition; a
+shared-secret request, and an unauthenticated request to a gateway bound to
+a literal loopback address (`127.0.0.0/8` or `::1` -- not a name such as
+`localhost`, and not a wildcard such as `0.0.0.0`), each get a partition of
+their own that is never kept or reused. Any other request is unauthenticated
+for the peer and never reaches it: `gateway.invoke` and `prompts/get` answer
+`unqualified_route`, `resources/read` answers as for an unknown resource, and
+its `gateway.refresh` does not apply a pending modern-peer definition.
+`gateway.list_pending` shows each caller only its own modern-peer requests.
+Matching progress from a modern tool extends that call's inactivity timeout,
+up to `PMCP_REQUEST_CEILING_MS`; unrelated progress extends nothing. Discovery
+and listing calls keep their fixed control deadline. Cancellation closes only
+that operation's response, with no retry or SSE resume. A cancelled operation
+returns `request_cancelled` when its upstream writer is still available.
+Pending admission remains held while transport cleanup finishes, and a reply
+that arrives after the deadline is discarded.
+
+To select the peer, add a `modern` block to one `type: "http"` (or
+`"streamable-http"`) entry in your own config: a user-scope `.mcp.json` or
+the `-c`/`PMCP_CONFIG` file.
+
+```json
+{
+  "mcpServers": {
+    "peer": {
+      "type": "http",
+      "url": "https://peer.example/mcp",
+      "modern": {
+        "origin": "https://peer.example",
+        "revision": "2026-07-28",
+        "route_allowlist": ["tools/call"],
+        "credential_ref": "PEER_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
+
+- `origin` must be exactly `scheme://host[:port]` of `url`: lowercase, no
+  path, no trailing slash and no default port. It must use `https`; `http` is
+  allowed only for `localhost`, `127.0.0.0/8` or `[::1]`. Both `origin` and
+  `url` must be spelled canonically: hostname labels of letters, digits and
+  hyphens, a dotted-quad IPv4 address, or a compressed lowercase IPv6
+  address. A port must be plain decimal from 1 to 65535. A backslash,
+  fragment, userinfo or zone ID is refused.
+- `revision` must be `2026-07-28`.
+- `route_allowlist` is a non-empty list without duplicates. Each entry must be
+  `tools/call`, `resources/read` or `prompts/get`.
+- `credential_ref` is optional. It is the name of the environment variable
+  that holds the downstream credential, not the credential itself.
+- Only one entry may opt in. Any `modern` key in an operator file is an
+  opt-in claim, including `"modern": null` and a key on an entry that does
+  not load. A second claim from any operator source refuses both, even when
+  one of them is invalid or its entry is dropped, shadowed or filtered out.
+  An invalid block refuses only the opt-in, and a valid server entry still
+  loads as a legacy peer.
+- Fail closed: while any operator config file exists but cannot be read, is
+  not valid JSON, repeats an object key at any depth, or fails validation, no
+  modern peer is enabled.
+- A project `.mcp.json` cannot opt in. A project entry with the same name
+  shadows your entry and removes the opt-in. Manifests, peers and gateway
+  tool arguments cannot opt in either.
+- `gateway.refresh` applies a change. If downstream requests are pending, it
+  needs `force=true`. Removing or shadowing the definition disables the peer.
+  `pmcp config status` (with the same `-c` file as the gateway) shows the
+  effective definition (`modern_peer`) or the fixed refusal reasons
+  (`modern_peer_refused`).
+- `credential_ref` may not name `PMCP_AUTH_TOKEN`, the gateway's own inbound
+  credential. The named variable is read only from the gateway's own
+  environment and your user store, never from a project's `.env` files; if it
+  is unset or empty the definition is not applied (the peer is never called
+  without its credential). The value is redacted from what callers see.
+- A definition that is not applied (refused credential, failed discovery or
+  listing, an over-limit catalog) also disables the previous peer, and
+  `gateway.refresh` reports a fixed "not applied" error; the next accepted
+  refresh tries again, even with an unchanged config.
+
+When the definition takes effect (at startup or on an accepted refresh) the
+gateway sends one `server/discover` with the full per-request metadata
+(`2026-07-28`, `pmcp` and its installed version, no client capabilities),
+then the listings of the allowed routes, and publishes the peer's tools,
+resources and prompts as `peer::name` entries, all at once. A failed or
+invalid discovery or listing publishes nothing; there is no fallback to
+`initialize` and no retry. Startup and each `gateway.refresh` wait for this
+at most 30 seconds in all; on failure the gateway starts (or the refresh
+returns) without the peer. While the peer is down, every accepted refresh
+returns `ok: false` with the fixed "not applied" error and contacts the peer
+again. That entry never takes
+the legacy route while it is opted in, also when its definition could not
+be applied.
+
+The peer's catalog is kept per caller, never shared: each verified caller
+(over stdio, the one process owner) sees only its own partition, fetched on
+first access and refetched on access when a new definition, a policy change,
+a disconnect or the peer's own `ttlMs` makes it stale. Nothing polls the peer.
+
+Every modern request uses a fresh HTTP client: no redirects (a 3xx is
+refused), no cookies, no MCP session, no resume and no retry, no proxy or
+`.netrc` from the environment, and no compressed responses. An `http`
+origin named `localhost` must connect to a loopback address. Responses are
+bounded (1 MiB per JSON body or SSE event, 4 MiB per response, depth 64,
+65,536 JSON nodes, 32 requests in flight), tool input schemas are checked
+offline (2020-12 or draft-07, same-document references only, at most
+256 KiB), and catalogs are bounded (256 entries, 32 pages, 4 MiB). A result
+must be `resultType: "complete"`; anything else is refused before success.
+A refusal answers `gateway.invoke` with the JSON-RPC error `-31004`, the
+fixed message `Adapter request refused` and only `data.reason` (one of
+`unqualified_route`, `access_denied`, `unavailable`, `schema_unsupported`,
+`budget_exceeded`, `redirect_refused`, `malformed_peer`,
+`unsupported_result`, `request_timeout`, `request_cancelled`,
+`outcome_uncertain`). A `header_mismatch` refusal instead answers `-32020`
+over stdio and HTTP 400 / `-32020` over HTTP, with the same fixed message
+and reason-only data; a valid downstream JSON-RPC error answers with its own
+code and the fixed message `Downstream request failed`. Neither carries peer
+text; a downstream code PMCP or the protocol reserves, or one outside signed
+32 bits, answers `malformed_peer` instead. Before dispatch the checks run in
+one order -- route, then policy (the `servers` lists and the tool's own),
+then an installed peer, then schema exclusion -- so a later check never
+reveals what an earlier one hides. A server the `servers` policy denies is
+never installed or called. Resource reads and prompt gets of the peer take
+the same order and answer the same way; a method outside the definition's
+`route_allowlist` is `unqualified_route` before any policy check, and a
+tool's schema exclusion never affects a resource or prompt. The scoped-advisor
+audit comes first on all three routes: if it is unavailable or cannot record a
+refusal, the answer is `unavailable`. An
+unexpected fault answers the JSON-RPC internal error (`-32603`) with no
+detail. Tools declaring `x-mcp-header` on properties-only paths to string,
+boolean or integer leaves are admitted and mirror their arguments into
+`Mcp-Param-*`. Referenced, array, composition, conditional and unvisited
+`$defs` annotations, invalid suffixes and case-folded collisions are excluded.
+Null or absent values omit the header; wrong types and unsafe integers refuse
+with `header_mismatch`. Unsafe text uses UTF-8/base64 sentinel encoding.
+For SDK-selected modern requests with admissible HTTP headers, preflight
+covers `gateway.invoke` and `prompts/get` targeting the opted-in peer, and
+all ordinary `resources/read` requests. First-party Skills reads and the
+gateway guidance resource keep their existing routing and refusal handling.
+These incoming routes declare no parameter
+mirrors. Resource reads validate mirrors even when a bare URI's origin is
+unknown in the caller's cold partition, without fetching or distinguishing
+hidden resources from nonexistent ones. Known modern targets retain audit,
+route/policy and tool-schema admission before mirror checks. All ordinary resource
+reads check audit availability, raw-header budgets and routing mirrors
+before SDK dispatch. Extraneous `Mcp-Param-*` fields and malformed or
+non-canonical base64 are refused and audited; routing mirrors match the
+incoming body exactly. Resource/prompt mirror refusals make no peer contact.
+Other gateway tools and legacy tool/prompt targets retain their handling.
+Disabling the peer withdraws its entries, cancels its pending calls and refuses
+new ones without replaying anything.
+
 #### Tenant Code-Mode Server Registration
 
 PMCP can broker a separate tenant code-mode MCP server as a normal downstream
@@ -1635,6 +2179,238 @@ prints, as JSON, the keys your configured servers require and which are present.
 Use scope-appropriate values such as `API_TOKEN` and keep the values in the generated `.env` files; PMCP and downstream MCP servers read from these files according to your active mode.
 
 For service users, `~/.config/pmcp/pmcp.env` is ideal for shared tokens used by all sessions.
+
+A credential lookup reads the current user store, so a key you add, rotate or
+delete there is used the next time pmcp starts the server that needs it
+(`gateway.restart_server`, `gateway.connect_server`, `gateway.provision`,
+`gateway.refresh`, or the first tool call to a lazy server); the
+gateway itself need not restart. If a required key is missing, or the store
+cannot be read, a tool call to a lazy server starts nothing: `gateway.invoke`
+answers with the `auth_state`, `missing_env_vars` and `next_step` that
+`gateway.connect_server` gives, and `gateway.describe` names them in its error,
+or in `safety_notes` next to a cached description. Only the credential is read
+again: what starts is the server as it was last loaded, so an edit to a config
+file or manifest overlay needs `gateway.refresh`. The automatic reconnect after
+a crash still reuses the credential the server was started with, and
+`gateway.connect_server` leaves an already-running server as it is (its
+`next_step` names `gateway.restart_server` when the server's credential or
+configuration has changed), so run `gateway.refresh` or
+`gateway.restart_server` after a rotation. A variable in the gateway's own environment
+(your shell, systemd `EnvironmentFile=`, a launcher that sources a file) or in
+`~/.env` still wins and stays fixed until the gateway restarts. Deleting one
+store entry is not revocation if a lower layer (the project `.env.pmcp`) or a
+legacy key (`API_TOKEN` for Bright Data) holds the same credential:
+`pmcp doctor` lists such duplicates by name. A store that exists but cannot be
+read makes the servers that depend on it report `credential_unavailable`
+(`store_unreadable`) instead of starting without their credential.
+
+#### 1Password secret references (`op://`)
+
+A credential in your user store may be a 1Password secret reference instead
+of a value (Consiliency/pmcp#487):
+
+```bash
+pmcp secrets set BRIGHTDATA_API_TOKEN 'op://PMCP Gateway/BrightData/credential' --scope user
+```
+
+pmcp resolves it each time it starts the server that uses it (start, restart,
+reconnect, refresh, install and verify), with its own `op` process, and gives
+the value only to that server (and, for a server with a shipped `auth_check`,
+to its own provider: see "Rejected credentials" below). Nothing resolved is written to a config, a
+store or pmcp's environment, and every resolved value (and the token) is
+redacted from tool output, errors and logs. A rotated 1Password item is used
+at the next restart of the server, without restarting the gateway.
+
+- **Authentication**: a 1Password *service account* scoped read-only to one
+  gateway-only vault. Its token is read from a file, never from the
+  environment: `$CREDENTIALS_DIRECTORY/op-service-account-token` (systemd
+  `LoadCredential=op-service-account-token`; rotating it needs a unit
+  restart), then `~/.config/credstore/op-service-account-token`, then
+  `~/.config/pmcp/op-service-account-token`. The file must be yours, mode
+  `0600` or `0400`, a regular file (no symlink), starting `ops_`.
+- **`op`**: `/usr/bin/op`, `/usr/local/bin/op`, `/opt/homebrew/bin/op`, then
+  `~/.local/bin/op`; or `"op_path": "/path/to/op"` at the top level of your
+  user `.mcp.json` or `-c` config. The binary and every directory above it
+  must be owned by root or you and not group- or world-writable. Never a
+  `PATH` search. If a config that may set `op_path` cannot be read or parsed,
+  every reference is refused (`op_path_unknown`) until you fix the file and run
+  `gateway.refresh`. `pmcp doctor` names the file if it is your user config or
+  `PMCP_CONFIG`, and then exits 1 even when you use no reference; for a `-c`
+  file, see the gateway log.
+- **Where references are resolved**: the credential a server looks up (its
+  `secret_key`/`env_var`) when it comes from your user store, and the own
+  `env` of a server whose entry in YOUR config (user scope or `-c`, or your
+  `~/.pmcp/manifest.yaml` overlay) sets `"resolve_secret_refs": true`. A
+  reference from the process environment (including systemd
+  `EnvironmentFile=`), `~/.env`, a project `.env`/`.env.pmcp`, a tenant store,
+  a project config or overlay, or `gateway.auth_connect` is refused with
+  `credential_unavailable` (`reference_not_allowed_here`). Without
+  `resolve_secret_refs`, `op://` values in a server's own `env` (and its own
+  `OP_SERVICE_ACCOUNT_TOKEN`) are passed to it exactly as before.
+- **Supported form**: `op://<vault>/<item>/<field>` or
+  `op://<vault>/<item>/<section>/<field>`, each part 1-64 of
+  `[A-Za-z0-9 _.-]`; no query (`?attribute=`), `%`, `@`, `:` or `$`. Prefer
+  item IDs (fewer 1Password reads).
+- **Failures** are typed and fail closed: the server reports `auth_state`
+  `credential_unavailable` with a `credential_reason` (`op_not_configured`,
+  `token_invalid`, `op_missing`, `op_untrusted`, `auth_failed`, `not_found`,
+  `rate_limited`, `network`, `timeout`, `output_invalid`,
+  `reference_unsupported`, `reference_not_allowed_here`,
+  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`), is not started, and a running instance
+  is left running by a failed restart or refresh. Never a stale value, an
+  empty one, or the literal reference.
+- **Remote servers**: a reference in a remote header is refused in this
+  release.
+- **Agent-registered servers** (`gateway.register_discovered_server`) never
+  receive a resolved reference: their credential lookup refuses it
+  (`reference_not_allowed_here`). Plain values behave as before.
+- **Values**: a resolved value must be at least 8 characters, a single line
+  (no newline or NUL) and not itself a reference; anything else is
+  `output_invalid`. Multi-line secrets (PEM keys, JSON documents) cannot be
+  passed through a reference in this release.
+- `pmcp doctor` lists the token paths it searched, the one it uses (an
+  invalid file stops the search), and whether the systemd credential copy
+  differs from the credstore file (restart the unit after editing it; the
+  systemd copy is visible only to a process inside the unit, and `pmcp
+  doctor` says so when it is run from a shell) --
+  never the token or a digest -- and reports each `op://` credential and
+  each refused one by name, layer and reason.
+- `pmcp secrets set NAME op://...` writes only to the user store, and only
+  once the serving HTTP gateway's `/health` reports the `secret_refs`
+  capability (a token is usable and the gateway does not load `pmcp.env`
+  into its environment) and does not answer `NAME` from its environment or
+  `~/.env`. `gateway.health` and `/health` report the token's state and
+  source, never its value.
+- `pmcp doctor` also lists, per server, the layer its credential comes from and
+  what it is (a plain value, an id-based or name-based reference, a refusal),
+  and the serving gateway's `secret_refs` capability and token state. It starts
+  no `op`; `pmcp doctor --resolve` looks up each reference pmcp would resolve,
+  once, at most two at a time, and prints `resolved` or the typed reason.
+
+**Migrating values you already have.** `pmcp secrets migrate-op` replaces plain
+values in the user store with references, all of them or none:
+
+```bash
+# Resolve and compare only; writes nothing
+pmcp secrets migrate-op --check \
+  --map 'BRIGHTDATA_API_TOKEN=op://PMCP Gateway/BrightData/credential'
+
+# The same checks, then a 0600 backup beside the store, then the replacement
+pmcp secrets migrate-op --backup \
+  --map 'BRIGHTDATA_API_TOKEN=op://PMCP Gateway/BrightData/credential'
+```
+
+- Every reference is resolved and compared with the value the store holds now
+  before anything is written. A failed lookup refuses the whole run; so does a
+  mismatch, unless `--accept-mismatch NAME` names it. The JSON output holds
+  names, short reference ids, `match`/`mismatch` and typed reasons, never a value
+  or a reference, and the command exits 1 when it refused.
+- It uses the gate of `pmcp secrets set NAME op://...`, asked first and again
+  immediately before the write: the running HTTP gateway must report
+  `secret_refs`, list its name origins and list the names its remote servers use
+  in headers, within 5 seconds (`gateway_unreachable`), and this command must find
+  the token file. A gateway whose config or manifest overlay could not be loaded
+  lists no such names, and one that dropped a remote server lists its names until
+  it restarts; `migrate-op` refuses in both cases. `/health` lists names
+  only while HTTP auth is off. The gate believes whatever answers `/health` at
+  the gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
+  authenticate that answer (Consiliency/pmcp#501).
+- Refused: a name the gateway answers from its environment or `~/.env`, or that
+  `~/.env` sets now; a name a remote server's headers use, by the gateway's own
+  report and by the configs and manifest this command reads (also pass the
+  `--project` and `pmcp -c FILE` your gateway uses; a config that is missing or
+  cannot be read refuses the run); a name another
+  store entry expands as `${NAME}`; `OP_*` and other names pmcp never loads, and
+  names that are not credentials; an unsupported reference; a name given twice;
+  a name that is not in the store, is there twice, or already holds a reference;
+  project scope; and Windows (`platform_unsupported`). Use `pmcp secrets set` to
+  add a reference for a name the store does not have.
+- Only the replaced values change: comments, order, quoting, line endings and
+  every other line keep their bytes, and the file is replaced atomically at mode
+  0600. The backup, `pmcp.env.backup-<time>-<id>`, is created beside the store,
+  never over an existing file, and holds the plain values: delete it once you
+  have verified the migration. It stays in `~/.config/pmcp` also when `pmcp.env`
+  links elsewhere, so plain values never land in a dotfiles repository; if that
+  directory is read-only, `--backup` refuses (`backup_failed`). After a crash the store is the old or the new
+  one, complete.
+- Afterwards restart the servers that use the names, and the gateway to drop
+  the plain values it loaded at startup.
+
+**Writer lock.** `pmcp secrets set`, `pmcp secrets sync`, `gateway.auth_connect`
+and `pmcp secrets migrate-op` hold one lock while they read and rewrite the user
+store, so none overwrites another's change: `flock` on an empty, private
+`pmcp.env.lock` beside the file that is rewritten. If `~/.config/pmcp/pmcp.env` is a
+link, that is the link's target, and the lock file is named after it
+(`real.env.lock` for a target `real.env`), so it can appear in a dotfiles
+repository (add it to that repository's ignore file). They wait at most 10 seconds,
+then refuse with `store_locked` and write nothing. Leave the lock file in place. A
+lock file that is a link, has a second name (a hard link), belongs to another user
+(as one created by `sudo pmcp` does) or cannot be opened is refused
+(`store_lock_refused`), and so are a filesystem without `flock`
+(`store_lock_unsupported`) and a `pmcp.env` link that is pointed elsewhere while
+pmcp waits or writes (`store_retargeted`; run the command again). Editors and scripts do
+not take the lock: `migrate-op` refuses (`store_changed`) when the file changed
+while it worked, but do not edit the store during another pmcp write. The
+project `.env.pmcp` is not locked. On Windows there is no lock.
+
+#### Rejected credentials (`credential_rejected`)
+
+A revoked or wrong key is often noticed only when a tool call fails. For a
+server whose entry in pmcp's shipped manifest has an `auth_check` (today: Bright
+Data), pmcp asks the provider itself (Consiliency/pmcp#487): after the server is
+spawned it makes one HTTPS `GET` to the pinned host and path, in the
+background, with exactly the key that process was given -- a plain value or one
+resolved from `op://` -- in a header.
+
+- The provider's documented authentication failure (Bright Data: 401) sets
+  `auth_state` `credential_rejected`; a 200 clears it. A timeout, a network or
+  TLS failure, 403, 429, 5xx or any other answer changes nothing. Text a server
+  prints never sets it.
+- `gateway.health`, `gateway.config_status`, `gateway.connect_server`,
+  `gateway.restart_server`, `gateway.provision` and a failed `gateway.invoke`
+  report it. The server is not stopped for it. Replace the key where it is kept, then
+  `gateway.restart_server`: a new value clears the state, and the same value
+  keeps it until the provider accepts it, also when the server's command or
+  package changed: the evidence is about the value. A key re-enabled at the
+  provider with the same value is cleared by the next check that is answered
+  200 (`gateway.restart_server` makes one, if the key is still one pmcp checks:
+  see below) or by a gateway restart.
+- It also ends when the server is started without the key, and when the key is
+  gone from every layer and no instance runs, which `gateway.connect_server`,
+  `gateway.restart_server`, `gateway.provision`, `gateway.refresh` and a
+  `gateway.invoke` that would start the server notice (all but `gateway.refresh`
+  then answer `missing_auth`, as without a rejection). While an
+  instance still runs with the rejected key, it stays. A remote server connected
+  under the name, and a config entry removed at `gateway.refresh` whose server no
+  longer runs, reset it.
+- The answer arrives shortly after the connect, so the `gateway.connect_server`
+  call that starts the server usually cannot report it yet; `gateway.health`
+  does. A call to one of the server's tools never clears it.
+- The request has no redirect, no proxy and no environment-supplied CA, is
+  limited to 5 seconds and 4 KiB, and neither delays nor fails the connect. On
+  a network that requires a proxy or intercepts TLS it gets no answer, which
+  changes nothing.
+- The check is made only for a credential pmcp looked up (your stores or
+  environment), and only when the entry runs the shipped package with the
+  shipped command. A value your own config puts in the server's `env` is not
+  checked. Nothing the check does prints the value. It is not added to the
+  exact-value redaction that resolved `op://` values get: a plain key may be
+  any text, and that redaction applies to every server's output.
+- `API_TOKEN` is a generic name. One set in the gateway's own environment is
+  used as Bright Data's key when no `BRIGHTDATA_API_TOKEN` is set, as before,
+  so it is given to that server and checked with Bright Data.
+- Only pmcp's shipped manifest may declare an `auth_check`: it decides where a
+  credential is sent. One in a manifest overlay or a config file is refused --
+  the entry loads without it, and `gateway.config_status` lists
+  `auth_check_not_allowed_here` -- and a tool call that carries one is
+  rejected.
+
+While a rejection is recorded, each answer reports the first of these that it
+found itself, with the rejection counted in: `policy_denied`,
+`credential_unavailable`, `credential_rejected`, `missing_auth`,
+`elicitation_required`, `insufficient_scope`, `unknown`. A server that is down
+because its credential lookup failed is reported as without a rejection. With no
+rejection recorded, nothing about these answers changes.
 
 ### Policy File
 
@@ -1852,7 +2628,7 @@ project storage and reference only placeholders from config:
 `${TENANT_CODE_MODE_MCP_TOKEN}` and `${TENANT_CODE_MODE_TENANT_ID}`. Use
 `pmcp secrets set ... --scope project` or `gateway.auth_connect` to populate
 env-store values (a key also in your user store wins over the project's; see
-[MIGRATING.md](MIGRATING.md#a-project-file-supplies-credentials-only)); the
+[the 2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md#a-project-file-supplies-credentials-only)); the
 gateway does not select a per-tenant env file itself
 (see [Auth And Elicitation](#auth-and-elicitation)). PMCP diagnostics report missing
 field or env-var names such as
@@ -1890,12 +2666,13 @@ pmcp status --probe             # Actively connect to each configured server
 # View logs (reads .pmcp/logs/gateway.log in the current directory)
 pmcp logs
 pmcp logs --follow              # Live tail
-pmcp logs --tail 100            # Last 100 lines (default 50)
-pmcp logs --level error         # Filter by level
+pmcp logs --tail 100            # Last 100 matching lines (default 50)
+pmcp logs --level warn          # Only that level: debug, info, warn or error
+                                # (a line whose level cannot be read is kept)
 pmcp logs --server github       # Filter by server name
 
-# Regenerate cached tool descriptions (default cache dir: .pmcp; the gateway
-# reads .mcp-gateway, so pass --cache-dir .mcp-gateway for offline discovery)
+# Regenerate the cached tool descriptions the gateway uses for offline discovery
+# (default cache dir: .mcp-gateway, relative to the current directory)
 pmcp refresh
 pmcp refresh --server github    # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
@@ -1926,6 +2703,7 @@ pmcp setup --client opencode --mode http --write
 pmcp doctor
 pmcp doctor --project /path/to/project
 pmcp doctor --timeout 10        # HTTP health probe timeout (default 3s)
+pmcp doctor --probe github     # Isolated protocol report for one eligible server
 
 # Manage project/user secrets
 pmcp secrets set API_TOKEN --scope user   # prompts for the value
@@ -1966,7 +2744,7 @@ Options for the gateway itself (`pmcp` with no subcommand):
 | `--auth-token-file` | — | — | Read the token from a file (whitespace stripped); cannot be combined with `--auth-token`. |
 | `--max-concurrent-spawns` | `PMCP_MAX_SPAWNS` | `8` | Child MCP server processes spawned at once. |
 | `--rate-limit` | `PMCP_RATE_LIMIT` | `0` (unlimited) | Requests per minute per client IP on `/mcp`. |
-| `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP request timeout, in seconds. |
+| `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP control timeout, in seconds: bounds reading a request body and then the wait for the request to start being served. It does not cut a request that has started; that is bounded by the cap under [Downstream call tunables](#downstream-call-tunables), which is 600 seconds by default. |
 
 The auth and OAuth flags are listed under [Security](#security). Precedence is
 not uniform: `PMCP_TRANSPORT`, `PMCP_HOST`, `PMCP_PORT` and `PMCP_LOG_LEVEL`
@@ -1981,8 +2759,10 @@ Other environment variables:
 | --- | --- |
 | `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
+| `PMCP_SKILLS_FIRST_PARTY`, `PMCP_SKILLS_FIRST_PARTY_SHA256` | Operator-exported switch (`0` default, `1`) and manifest pin for [First-party Skills](#first-party-skills-opt-in). |
+| `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
-| `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS` | [Downstream call tunables](#downstream-call-tunables). |
+| `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
 | `PMCP_REGISTRY_ALLOW_PRIVATE`, `PMCP_REGISTRY_PRIVATE_ENDPOINT` | [Private registry](#private-registry-debugging-opt-in). |
 | `PMCP_FEEDBACK_TOKEN`, `PMCP_FEEDBACK_REPO` | [Feedback Telemetry](#feedback-telemetry). |
 | `PMCP_LEGACY_MANIFEST_AUTOSTART` | Legacy manifest `auto_start` entries (see [Adding Custom Servers](#adding-custom-servers)). |
@@ -1991,9 +2771,10 @@ Other environment variables:
 
 Use `pmcp doctor` to diagnose common PMCP startup and connectivity issues. It checks:
 
-- `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it)
+- `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it). If the gateway runs with `--lock-dir` or `PMCP_LOCK_DIR`, give doctor the same one: `pmcp doctor --lock-dir /custom/path`
 - `mode`: detects local command-mode MCP config conflicts when a shared PMCP system service is running
 - `http`: probes the unauthenticated `/health` endpoint derived from `PMCP_GATEWAY_URL` or `http://127.0.0.1:3344/mcp`
+- `trust`: names each project file pmcp is ignoring because you have not approved its current content (`.mcp.json`, `.pmcp/manifest.yaml`, `.mcp-gateway-policy.yaml` or `.json`), with the `pmcp trust approve` command to run once you have read it
 - `remote`: detects unresolved remote downstream header environment references
 - `install`: detects conflicting `uv tool` and `pip --user` installs
 
@@ -2004,6 +2785,76 @@ pmcp doctor
 ```
 
 If any checks fail, follow the command in the output and rerun `pmcp doctor`.
+
+To observe one downstream server's protocol support, run:
+
+```bash
+pmcp doctor --probe github
+pmcp --project /path/to/project --config /path/to/servers.json --policy /path/to/policy.yaml doctor --probe github --timeout 10
+```
+
+`--probe SERVER` selects an alias from the same configuration, project trust and
+server policy checks as `status --probe`. `--project`, `--config` and `--policy`
+can appear before or after either subcommand. Both commands honor operator-exported
+`PMCP_CONFIG` and `PMCP_POLICY` when the corresponding flag is absent; checkout
+dotenv values cannot select these files. A missing or unreadable explicit policy
+fails closed with exit 1. Unknown, denied, self-referential
+and untrusted targets produce `reason: unavailable` without a downstream
+connection. Missing or unavailable credentials produce
+`reason: credential_unavailable`, retaining the eligible target's transport.
+Local targets matching a manifest entry must satisfy its credential requirement,
+including any declared optional-credential conditions. Only the selected eligible target's remote
+headers or local secret references are resolved, and resolution failure prevents
+the probe. Local references follow the existing source/opt-in rules.
+
+The command prints one JSON report with exactly these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `server` | Selected alias |
+| `transport` | `streamable-http`, `sse`, `stdio`, or `unknown` when eligibility prevented selection |
+| `modern_versions`, `legacy_versions` | Revisions observed on successful wire exchanges; empty if unobserved |
+| `modern_status`, `legacy_status` | `observed` or `unknown` |
+| `reason` | `none`, `unavailable`, `credential_unavailable`, `timeout`, `cancelled`, `malformed`, or `unsupported` |
+
+For an effective operator-opted-in modern HTTP peer, doctor uses the modern
+adapter for one bounded `server/discover` request. It sends installed `pmcp`
+identity and the definition’s own credential, with no legacy initialization,
+redirect following, cookie/session reuse or session DELETE. Discovery alone
+does not qualify an ordinary operation or the external pilot. The legacy fields
+remain empty/unknown. Missing operator credentials fail closed; arbitrary
+configured headers are neither resolved nor forwarded by this route. Both the
+modern gateway and doctor refuse reference-shaped credential values (including
+`op://`); the binding accepts a literal operator credential, not a secret
+reference to resolve. The timeout and caller
+cancellation leave bounded transport cleanup owned until it finishes; a process
+with 32 unfinished modern probes refuses another as `unavailable`.
+
+A rejected modern opt-in, including a modern stdio definition, reports
+`reason: unavailable` with `transport: unknown` and unobserved versions. Doctor
+does not resolve legacy headers or credentials, start a child, contact the peer
+or fall back to the legacy probe for that entry. Remove the rejected opt-in
+explicitly to use the ordinary legacy probe.
+
+A refused modern opt-in makes no modern contact, and the gateway keeps serving that entry on its legacy route (for example, a modern-stdio entry starts as an ordinary legacy stdio child); `doctor --probe` reports the refusal rather than probing the legacy route.
+
+For other eligible entries, discovery and legacy initialization use separate
+disposable connections within one `--timeout` budget (default 3 seconds; finite and nonnegative), including any
+local credential resolution. Cleanup may finish after the deadline. Successful
+observations survive a later failed attempt; `reason` records the first failure
+in attempt order. Both exchanges must succeed to report both eras. The report
+contains no URLs, headers, credential values or peer messages. A refusal or
+inconclusive report is still a completed diagnostic (exit 0); inspect the fields
+rather than treating the exit code as proof of protocol support.
+
+Probe mode performs only this diagnostic, does not alter running gateway
+connections or caches, and cannot be combined with `--resolve`. Plain
+`pmcp doctor` retains the health checks above and does not probe downstream
+servers; `--config` and `--policy` require `--probe` for doctor. Ctrl-C during
+`doctor --probe` or `status --probe` stops the command with exit 130 and no
+completed report. Modern cleanup remains owned until completion or process
+shutdown; other probe connections are disposed before return. Package-runner spawns emit the same
+redacted WARNING argv line as ordinary server connections.
 
 ### Singleton Lock
 
@@ -2038,11 +2889,109 @@ export PMCP_STDIO_READ_LIMIT=$((20 * 1024 * 1024))
 # `timeout_ms` is an INACTIVITY timeout — a call survives as long as the server
 # keeps producing output; this ceiling caps total wall-clock time for tool calls
 # so a chatty-but-never-completing call cannot hang forever.
+# On the HTTP transport it also sets the absolute cap for every other request
+# that has started (see below).
 export PMCP_REQUEST_CEILING_MS=600000
+
+# Largest single SSE event accepted from a remote (HTTP) downstream server,
+# in bytes (default 1048576). See "Remote SSE event limit" below.
+export PMCP_MAX_SSE_EVENT_SIZE_BYTES=$((4 * 1024 * 1024))
 ```
 
 The per-call inactivity timeout is `gateway.invoke`'s `options.timeout_ms`
 (default `30000`, range `1000`–`300000`).
+
+**HTTP request lifetimes.** On `--transport http` three limits apply to one
+request, and none overrides another:
+
+| Limit | Setting | Applies to |
+| --- | --- | --- |
+| Control timeout | `--request-timeout` / `PMCP_REQUEST_TIMEOUT`, seconds (default `60`) | Reading the request body, and then, timed from the end of that read, the wait for the request to start being served. A request that has not started by then gets `504`. |
+| Inactivity timeout | `options.timeout_ms` on `gateway.invoke` | A downstream tool call that produces no output. |
+| Absolute cap | The larger of `PMCP_REQUEST_CEILING_MS` (milliseconds, default `600000`) and `--request-timeout` (seconds) | Every request that has started, except `subscriptions/listen`: downstream tool calls, gateway-local tools such as `gateway.provision`, and non-tool requests such as `tools/list` and `resources/read`. |
+
+A request has started once a gateway handler is running for it or the first
+response byte has been sent. A request at 2025-11-25 or earlier that is
+answered over SSE has started as soon as its body is read, because its
+response headers are sent before it is dispatched. `--request-timeout` used to
+cut every request at its value, started or not, so a healthy tool call over
+HTTP ended at 60 seconds with a truncated stream; it no longer does. Raising
+`--request-timeout` above the ceiling still raises the cap, so a request that
+completes today is never shortened.
+
+A downstream tool call that reaches `PMCP_REQUEST_CEILING_MS` is answered by
+the gateway's own tool timeout (`E303`, as a tool result). The HTTP cap is
+timed from the end of the body read and waits 5 seconds longer than the
+configured value, so that answer is delivered first for a call that began
+within a few seconds of its request.
+When the HTTP cap itself fires — a gateway-local tool or another request ran
+too long, or a downstream call started late in its request (after a slow lazy
+server start, for example) — the gateway
+cancels the work, tells the downstream server to stop any call in flight, and
+answers once with JSON-RPC error `-32001`, which states the limit that applied
+(the ceiling plus the 5 seconds) and names both settings. The HTTP status of
+that answer is the one the response already had (`200`). A request that is
+still open 5 seconds later has its connection closed, and the gateway waits at
+most 5 more seconds for work that ignores its cancellation.
+`subscriptions/listen` streams have no absolute cap.
+
+With the defaults, then, one request can hold its connection for up to 60
+seconds while its body is read and 615 seconds (600 + 5 + 5 + 5) after that.
+This is longer than before for two cases that `--request-timeout` used to end
+at 60 seconds: a request whose answer never reaches it (for example one whose
+JSON-RPC id a later request on the same session reuses while it is in flight)
+and a client that stops reading its response. If you need a tight bound on how
+long a request can hold a connection, lower `PMCP_REQUEST_CEILING_MS`; the cap
+is never lower than `--request-timeout`.
+
+One request reaching its cap does not disturb another: a lazy server start
+that several requests are waiting for keeps running for the others, and
+finishes even if every request waiting for it has ended.
+
+**Remote SSE event limit.** `PMCP_MAX_SSE_EVENT_SIZE_BYTES` defaults to 1048576
+bytes. Enforcement is caller-configurable only when the SDK streamable HTTP
+signature supports it; legacy HTTP+SSE and SDK 2.2 report unsupported
+enforcement. Oversized events fail, including blobs; increase this finite
+setting for larger valid events. Failed operations are not replayed.
+
+In more detail:
+
+- The value is a positive decimal integer of bytes. There is no unlimited
+  setting: an empty value, `0`, a negative number, `none`, `unlimited` or
+  anything else that is not plain digits makes every remote server fail to
+  connect, with a message that names the setting and never shows the value.
+  Unset it to use the default. It is read from the gateway's own environment
+  once for each connection to a remote server; a project file cannot set it.
+  A connect that an unusable value stops is not retried.
+- Each connection to a remote server logs one line, for example
+  `SSE event limit: transport=streamable-http mcp_sdk=2.3.0 limit_bytes=1048576 enforcement=supported`.
+  `supported` means the installed MCP SDK's streamable HTTP client accepts the
+  limit (`max_sse_event_size`, SDK 2.3.0 and later) and pmcp passed it.
+  `unsupported` means pmcp could not pass it: the streamable HTTP client of SDK
+  2.2, and the legacy HTTP+SSE client with every SDK version (the one in SDK
+  2.4 accepts a limit, but pmcp does not pass it yet). `unsupported`
+  makes no claim either way; the SDK or httpx2 may apply its own limit. An
+  event over that limit then ends as an ordinary downstream error or
+  disconnect, as before, and raising `PMCP_MAX_SSE_EVENT_SIZE_BYTES` does not
+  change it.
+- The bytes counted are those of one event's lines (field names included), so
+  the limit applies to one whole response, for example one tool result with
+  its base64 image.
+- Where enforcement is supported, an event over the limit fails every request
+  that is waiting on that server with an error naming the limit and the
+  setting. The result is never returned shortened. The connection is closed
+  and no automatic reconnect is scheduled; the next request for the server
+  opens a new connection, whatever the server's config source. The failed
+  requests are not sent again: the server may already have carried them out.
+  An oversized event during connect fails the connect, and that connect is
+  not retried.
+- pmcp recognises an overflow by the error the SDK reports it with, as the
+  answer to a request that is waiting. A server, or a proxy in front of it,
+  that answers a waiting request with exactly that error is treated the same
+  way; the effect is limited to that server's own connection.
+- The SDK reads a server's notification stream (the standalone `GET` stream)
+  itself and retries it itself; an oversized event there is not reported to
+  pmcp.
 
 
 ## Deprecations
@@ -2117,7 +3066,7 @@ pmcp/
 │   │   └── http.py           # Streamable HTTP transport
 │   ├── auth.py               # HTTP auth modes (shared-secret, resource-server)
 │   └── manifest/
-│       ├── manifest.yaml     # Server manifest (90+ servers)
+│       ├── manifest.yaml     # Server manifest
 │       ├── loader.py         # Manifest loading and overlays
 │       ├── installer.py      # Server provisioning
 │       └── environment.py    # Platform/CLI detection

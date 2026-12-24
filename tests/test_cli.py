@@ -1352,6 +1352,14 @@ class TestRunInit:
 class TestRunDoctor:
     """Tests for run_doctor function."""
 
+    @pytest.fixture(autouse=True)
+    def _no_real_gateway(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A reachable (patched) probe is followed by a /health read: never a
+        gateway that happens to run on this host."""
+        monkeypatch.setattr(
+            "pmcp.cli.fetch_gateway_health", AsyncMock(return_value=None)
+        )
+
     @pytest.mark.asyncio
     async def test_doctor_mode_conflict_exits(
         self, capsys: pytest.CaptureFixture[str], tmp_path: Path

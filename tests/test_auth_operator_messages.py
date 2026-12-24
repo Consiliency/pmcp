@@ -75,6 +75,7 @@ from pmcp.auth import (
 )
 from pmcp.redaction_additive import redact_additive
 from pmcp.transport import http as http_mod
+from pmcp.transport import principal as principal_mod
 from pmcp.transport.http import _auth_response, create_http_app
 
 _SAMPLE_FIELDS = {
@@ -82,7 +83,12 @@ _SAMPLE_FIELDS = {
     "scopes": "mcp:read mcp:write",
 }
 _MESSAGES = auth_messages()
-_MODULES = {"auth.py": auth_mod, "transport/http.py": http_mod}
+_MODULES = {
+    "auth.py": auth_mod,
+    "transport/http.py": http_mod,
+    # v14 C5: the principal bridge raises auth rejections and startup refusals.
+    "transport/principal.py": principal_mod,
+}
 
 
 def _layers(text: str) -> dict[str, str]:
@@ -113,7 +119,9 @@ def _rendered(member: AuthText) -> str:
 def test_the_registry_is_complete_and_typed() -> None:
     """The registry is the list now (no derivation to shrink): 29 members on
     the round-4 spike, each an `AuthText`, no two with the same text."""
-    assert len(_MESSAGES) == 35, sorted(_MESSAGES)  # +2 #341 rev 2, +1 rev 3
+    # +2 #341 rev 2, +1 rev 3, +6 v14 C5 (principal binding), +4 v14 C4
+    # (authorization discovery, +1 in round 1)
+    assert len(_MESSAGES) == 45, sorted(_MESSAGES)
     assert len(set(_MESSAGES.values())) == len(_MESSAGES)
     assert all(type(v) is AuthText for v in _MESSAGES.values())
     assert _MESSAGES["KEY_CANNOT_VERIFY_TOKEN"] == (
@@ -850,9 +858,10 @@ def test_the_site_check_sees_every_site() -> None:
                 counts["raise"] += 1
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_reject":
                 counts["_reject"] += 1
-    assert counts == {"raise": 43, "_reject": 7}, (
+    assert counts == {"raise": 55, "_reject": 7}, (
         counts
-    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard)
+    )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +7 v14 C5,
+    # +4 v14 C4 (authorization discovery, +1 in round 1), +1 #350 (port 0)
 
 
 _STATIC_SHAPES = {
@@ -1014,7 +1023,10 @@ _LOG_TEMPLATES = _log_templates()
 
 def test_the_log_templates_are_collected() -> None:
     assert _NON_CONSTANT_LOGS == [], f"non-constant log templates: {_NON_CONSTANT_LOGS}"
-    assert len(_LOG_TEMPLATES) == 16, _LOG_TEMPLATES
+    # +2 v14 C4: the derived-metadata and deprecated-parameter warnings
+    # +1 v14 MODERN M1b: the pre-authentication modern 413 (a constant)
+    assert len(_LOG_TEMPLATES) == 19, _LOG_TEMPLATES
+    assert "handle_mcp [%s]: 413 modern raw ingress" in _LOG_TEMPLATES
     assert "Streamable-HTTP session manager started" in _LOG_TEMPLATES
 
 
@@ -1082,9 +1094,15 @@ def test_no_redacting_log_hook_in_the_source() -> None:
     # test above shows every auth message passes through it intact. Its
     # `logging.Filterer.filter` wrap (round 1 N-2 of Consiliency/pmcp#388)
     # scrubs again, the same way, after a filter passes a record.
+    # Consiliency/pmcp#487 plan 3.7: the root-logger filter of
+    # `secret_registry` rewrites only a record whose formatted message holds
+    # a REGISTERED value (the 1Password token or a resolved secret, exact
+    # match); an auth message never is one, so every one passes intact.
     assert hits == [
         "argument_errors.py: logging.Filter",
         "argument_errors.py: setLogRecordFactory(",
+        "secret_registry.py: addFilter(",
+        "secret_registry.py: logging.Filter",
     ]
 
 
@@ -1651,6 +1669,7 @@ def _spy_renderer(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, str]]:
 
     monkeypatch.setattr(auth_mod, "render_auth_message", spy)
     monkeypatch.setattr(http_mod, "render_auth_message", spy)
+    monkeypatch.setattr(principal_mod, "render_auth_message", spy)
     return calls
 
 
@@ -1734,6 +1753,44 @@ _STARTUP_REFUSALS: dict[str, tuple[Callable[[], Any], str, type[Exception]]] = {
         ValueError,
     ),
     "REDIRECTS_NOT_ALLOWED": (_redirect, "REDIRECTS_NOT_ALLOWED", Exception),
+    "PRINCIPAL_CLAIM_INVALID": (
+        lambda: _client(principal_claim=" sub"),
+        "PRINCIPAL_CLAIM_INVALID",
+        ValueError,
+    ),
+    "PRINCIPAL_CLAIM_RESERVED": (
+        lambda: _client(principal_claim="aud"),
+        "PRINCIPAL_CLAIM_RESERVED",
+        ValueError,
+    ),
+    "RESOURCE_SERVER_ISSUER_NOT_STRING": (
+        lambda: _client(resource_server_issuer=[_ISSUER]),
+        "RESOURCE_SERVER_ISSUER_NOT_STRING",
+        ValueError,
+    ),
+    # v14 C4: authorization discovery
+    "METADATA_URL_REQUIRED": (
+        lambda: _client(resource_server_audience="pmcp-gateway"),
+        "METADATA_URL_REQUIRED",
+        ValueError,
+    ),
+    "METADATA_URL_NOT_SERVABLE": (
+        lambda: _client(
+            protected_resource_metadata_url="https://pmcp.example/mcp",
+        ),
+        "METADATA_URL_NOT_SERVABLE",
+        ValueError,
+    ),
+    "AUTHORIZATION_SERVER_ISSUER_INVALID": (
+        lambda: _client(authorization_server_issuers=["issuer.example"]),
+        "AUTHORIZATION_SERVER_ISSUER_INVALID",
+        ValueError,
+    ),
+    "AUTHORIZATION_SERVER_ISSUERS_MISMATCH": (
+        lambda: _client(authorization_server_issuers=["https://other.example"]),
+        "AUTHORIZATION_SERVER_ISSUERS_MISMATCH",
+        ValueError,
+    ),
 }
 
 

@@ -81,7 +81,6 @@ CLASSES: list[tuple[str, str, str | None, str | None]] = [
     ("https public IPv4", "https://8.8.8.8/jwks.json", None, None),
     ("https public IPv6", "https://[2606:4700:4700::1111]/jwks.json", None, None),
     ("https port 8443", "https://auth.example.com:8443/jwks.json", None, None),
-    ("https port 0", "https://auth.example.com:0/jwks.json", None, None),
     ("https empty port", "https://auth.example.com:/jwks.json", None, None),
     ("https userinfo", "https://user:pass@auth.example.com/jwks.json", None, None),
     ("https query+fragment", "https://auth.example.com/j?token=s#f", None, None),
@@ -90,10 +89,21 @@ CLASSES: list[tuple[str, str, str | None, str | None]] = [
     ("leading space", " https://auth.example.com/jwks.json", None, None),
     ("trailing newline", "https://auth.example.com/jwks.json\n", None, None),
     ("trailing CRLF", "https://auth.example.com/jwks.json\r\n", None, None),
-    # Names are not resolved (Consiliency/pmcp#211): only the exact name
-    # `localhost` counts as a loopback name. Pinned as it is today; see the
-    # plan's follow-up.
-    ("https *.localhost", "https://app.localhost/jwks.json", None, None),
+    # Names are not resolved (Consiliency/pmcp#211): any other name passes.
+    ("https name like localhost", "https://localhost.example.com/x", None, None),
+    ("https name ending so", "https://notlocalhost/x", None, None),
+    # -- port 0 and loopback names (Consiliency/pmcp#350) -----------------------
+    ("https port 0", "https://auth.example.com:0/jwks.json", INVALID, INVALID),
+    ("https port 00", "https://auth.example.com:00/jwks.json", INVALID, INVALID),
+    ("https IPv4 port 0", "https://8.8.8.8:0/jwks.json", INVALID, INVALID),
+    ("https IPv6 port 0", "https://[2606:4700:4700::1111]:0/x", INVALID, INVALID),
+    ("http localhost port 0", "http://localhost:0/x", INVALID, INVALID),
+    ("https *.localhost", "https://app.localhost/x", NOT_PUBLIC, NOT_PUBLIC),
+    ("https *.*.localhost", "https://a.b.LocalHost/x", NOT_PUBLIC, NOT_PUBLIC),
+    ("https localhost6", "https://localhost6/x", NOT_PUBLIC, NOT_PUBLIC),
+    ("https ip6-localhost", "https://ip6-localhost:8443/x", NOT_PUBLIC, NOT_PUBLIC),
+    ("http localhost6", "http://localhost6/x", PLAIN_HTTP, PLAIN_HTTP),
+    ("http ip6-localhost", "http://ip6-localhost/x", PLAIN_HTTP, PLAIN_HTTP),
     # -- https, non-public host -----------------------------------------------
     ("https loopback IPv4", "https://127.0.0.1/jwks.json", NOT_PUBLIC, NOT_PUBLIC),
     ("https loopback 127/8", "https://127.1.2.3/jwks.json", NOT_PUBLIC, NOT_PUBLIC),
@@ -437,13 +447,13 @@ def _matches_a_described_form(text: str, url: str) -> bool:
     return any(_HOST_FORM_CLAIMS[clause](host) for clause in _host_form_clauses(text))
 
 
-def _parse_raises(url: str) -> bool:
+def _parse_raises_or_port_0(url: str) -> bool:
     try:
         parts = urlsplit(_stripped(url))
-        _ = parts.hostname, parts.port
+        _ = parts.hostname
+        return parts.port == 0  # no URL names port 0 (Consiliency/pmcp#350)
     except ValueError:
         return True
-    return False
 
 
 def _host(url: str) -> str:
@@ -453,8 +463,8 @@ def _host(url: str) -> str:
 def _claim_non_public(url: str) -> bool:
     # "Public auth URL host is a non-public IP literal or loopback name."
     host = _host(url)
-    if host.lower() == "localhost":
-        return True
+    if host.lower().split(".")[-1] in {"localhost", "localhost6", "ip6-localhost"}:
+        return "." not in host or host.lower().endswith(".localhost")
     address = _literal(host)
     return address is not None and not _is_public_literal(address)
 
@@ -474,7 +484,7 @@ _TEXT_CLAIMS: dict[str, Callable[[str], bool]] = {
         not _stripped(url).isprintable()
     ),
     "Public auth URL contains a backslash.": lambda url: "\\" in url,
-    "Invalid public auth URL.": _parse_raises,
+    "Invalid public auth URL.": _parse_raises_or_port_0,
     "Public auth URL must be an absolute HTTP(S) URL.": lambda url: (
         urlsplit(_stripped(url)).scheme not in {"http", "https"} or not _host(url)
     ),

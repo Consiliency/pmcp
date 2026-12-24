@@ -1,0 +1,451 @@
+# Escaped URL tails after redaction (Consiliency/pmcp#401)
+
+## The problem
+
+The redactor's URL pass (`pmcp.auth._sanitize_base`) matches
+`https?://[^\s"'<>]+`, strips a trailing `).,;` run and rewrites the rest with
+`redact_auth_url`. Inside JSON text a URL runs into the `\"` that escapes its
+closing quote. The URL pass then encodes that backslash as `%5C` (and `)`, `,`,
+`;` before it as `%29`, `%2C`, `%3B`). The result is no longer valid JSON, so
+`process_output` falls back to a string and a benign search result such as
+
+```text
+<Card href="https://www.youtube.com/watch?v=kQmXtrmQ5Zg">
+```
+
+comes back damaged.
+
+## What changed
+
+Restoration runs **after** every redaction pass, in the two public entry points
+only: `sanitize_auth_diagnostic` and `PolicyManager.redact_secrets`. Each call
+uses a fresh per-call record held in a `ContextVar` that is reset in a
+`finally`. `_sanitize_base` returns exactly main's text. While it runs, it
+records two things:
+
+- the exact text after the URL pass (the snapshot);
+- for each eligible URL match, its span in that snapshot, the bytes the URL pass
+  emitted there, and the original matched text.
+
+A direct caller of `_sanitize_base` without a record gets main's output and
+nothing is restored. If `_sanitize_base` runs twice under one record, the
+record is poisoned and nothing is restored.
+
+### Eligibility
+
+A URL match `whole` is recorded only when all of these hold:
+
+- `core = whole.rstrip(").,;\\")` differs from `whole`. Main strips only
+  `).,;`; the backslash is added deliberately, because it is the JSON escape of
+  the closing quote.
+- The URL pass changed the match.
+- `core` fully matches this ASCII grammar:
+
+  ```text
+  https?://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~/-]*)?(?:\?[A-Za-z0-9._~=&-]*)?
+  ```
+
+  This is a conservative proof boundary, not a URL grammar. No `%`, `+`,
+  userinfo, port or fragment reaches restoration.
+- `redact_auth_url(core) == core`: the core is unchanged by URL redaction and
+  normalization. This rejects secret query keys, dropped pairs and altered
+  hosts.
+- The URL pass's output starts with `core`.
+
+The only difference a restore can make is therefore the original trailing
+`).,;\` run. No query value or other core byte is recovered.
+
+### The survival certificate
+
+Restoration happens only if the final text, after the Authorization, Bearer,
+keyword, JWT, operator-pattern and additive passes, equals the snapshot
+byte-for-byte. Then no later pass changed anything and every recorded offset is
+exact. At each recorded span the canonical bytes must still be present; the raw
+match replaces them through an ordered slice/join. There is no `str.replace`
+and no search, so a literal canonical `%5C` URL elsewhere in the text is never
+touched.
+
+This includes the redactions added for Consiliency/pmcp#478 (escaped views,
+carried through the base pass's recorded edits, and the Authorization
+credential): they are applied by the additive pass, after the snapshot, so
+they cancel the restore; they never re-expose anything. Recording the base
+pass's edits does not change its output.
+
+Any change made by a **post-URL pass**, anywhere in the text, restores nothing:
+the whole text stays main's output. Redactions made by the URL pass itself
+(a secret query value, userinfo, a fragment) are part of the snapshot. They do
+not cancel restoration of other, eligible URLs in the same text; the redacted
+URL itself is ineligible.
+
+### Truncation
+
+`sanitize_auth_diagnostic` checks the certificate against the full, uncut text.
+With a nonnegative `max_length` it then rebuilds only main's
+`text[:max_length]` and restores only spans wholly inside it. A span the cut
+reaches into keeps main's partial canonical bytes (for example `…abc%` or
+`…abc%5`), so a cut diagnostic is not always a prefix of the uncut one. Nothing
+past main's cut is ever pulled into view. A negative `max_length` returns
+main's text for the caller's own slice.
+
+## Why secrecy cannot decrease
+
+Every redaction pass sees exactly main's intermediate text and produces exactly
+main's output; restoration is the last step. The certificate allows no recovery
+if any later pass changed anything. An eligible core is unchanged by URL
+redaction and is already printed in clear by main. A restore can only put back
+the punctuation/backslash run main itself encoded at the end of that core. It
+never recovers a removed value, a marker, surrounding text, a literal URL
+elsewhere or anything beyond main's cut. Operator patterns run before the
+certificate and cancel it when they change anything.
+
+This patch preserves main's secrecy decisions. It does not claim that main
+identifies every possible secret: an input on which main already leaks is a
+baseline defect, not something this change fixes.
+
+## Known limitations
+
+- Values with `%XX` escapes or `+` keep main's output (for example
+  `q=a+b` becomes `q=a%20b%5C`). So do secret keys, userinfo, ports, fragments
+  and encoded delimiters.
+- A text with any change by a post-URL pass keeps main's output in full, even
+  where a benign URL elsewhere survived unchanged. Restoring through a changed
+  snapshot would need separate, reviewed provenance tracking.
+- Such texts can still fall back from JSON to a string in `process_output`.
+- **The dict-to-string trade (Consiliency/pmcp#478, accepted; follow-up
+  Consiliency/pmcp#483).** When a `process_output(dict)` result holds both an
+  eligible URL tail and a value that Consiliency/pmcp#478 now redacts, the restore is
+  cancelled, main's `%5C"` stays, the document no longer parses and the result
+  is main's pre-Consiliency/pmcp#401 *string*, with the secret withheld.
+  Measured on 324 structured cells (12 forms, 9 keys, depths 0-2): main
+  returns a dict in 279 and Consiliency/pmcp#478 in 252; all 27 changes are
+  the form
+  `{"<key>": "https://example.test/a?v=1\\", "b": "c"}`, where the URL is the
+  secret-keyed value main left in clear. No result went from string to dict.
+  Main already returns a string for the same reason whenever a depth-0 secret
+  sits beside an eligible URL, so callers must handle `str`. The trade is
+  pinned by tests (`tests/test_redaction_478_escaped.py`, which also show
+  main's dict when the Consiliency/pmcp#478 spans are removed), so a
+  provenance-tracked restore has to flip them on purpose.
+
+## Escaped text and Authorization credentials (Consiliency/pmcp#478)
+
+The additive context rules (keyword, keyword list, Authorization, Bearer, URL
+query) also read up to four decoded layers of JSON string escapes of the
+**raw** input, so `\"token\": \"…\"` is read as `"token": "…"`. They read the
+raw input, not the base pass's output, because the URL pass runs over escapes
+in escaped text and re-encodes or drops the next line's key
+(`?q=1\ntoken:` becomes `%5Cntoken%3A`). Each span maps back over whole
+escapes and is carried to the final text through the edits every earlier pass
+recorded (the base pass's, then each policy pattern's). An
+Authorization-credential rule reads the raw text and every view.
+
+The credential rule takes a token68 credential after the scheme word, or an
+auth-param list: two or more comma-joined `name=value` parameters, or a run
+of parameters with known Digest, OAuth, AWS4 or HTTP Signatures names in
+which one parameter counts on its own. A parameter counts when its value is
+quoted, or when it is bare under a credential name (`response`,
+`Credential`, `Signature`, `oauth_signature`, `oauth_token`) and its value
+is credential-shaped: not a number, date or time, not a run without a letter
+or digit, not a URL, and not a single-case or Titlecase all-letter word
+(`signature=mismatch` is a log's status). The run may be joined by commas
+or, as hand-written logs and some clients do (not RFC 7616), by spaces on
+the same line; it stops at the first space-joined parameter with another
+name (Consiliency/pmcp#485). A bare value may hold `;` (AWS4's
+`SignedHeaders=host;x-amz-date`), and a comma may have one obs-fold on
+either side (RFC 7616 lays out one parameter per line).
+
+This partly addresses Consiliency/pmcp#417: its repro (a secret-named query
+key in a URL spelled with `\/` inside a JSON string) is withheld at every
+depth, and the document stays a document. Other spellings in that issue are
+not covered here.
+
+What stays out, by design:
+
+- the context-free shapes (`_shape_spans`), which read the base output;
+- the default and operator policy patterns: they are not matched against the
+  decoded views (owner decision; Consiliency/pmcp#482). As at depth 0, the
+  URL query rule still asks them about a percent-decoded query value of a
+  URL found in a view, which can only add redaction;
+- escape depth 5 and more, counted from the raw input of a public entry
+  point, and non-JSON escape dialects (`\'`, `\xNN`, `\U0001F600`, `\u{…}`).
+
+Residuals. Each item is pinned by a test in
+`tests/test_redaction_478_escaped.py` on every entry point at depths 0-2
+(`test_disclosed_residuals`, `test_disclosed_over_redactions`), except where
+noted, so a fix has to flip it on purpose. Main keeps every kept value too:
+
+- an all-letter, single-case or Titlecase credential of 8 or more letters
+  followed by another word on its line
+  (`Authorization: Basic qzhunterwombat was rejected`), and one of 7 letters
+  or fewer (`Authorization: Basic qzhuntr`) (owner decision: the narrow
+  prose guard);
+- a credential that is a number, a date or a time (`Authorization: Pin
+  12345678`, `2026-11-07`, `10:30:15`);
+- a malformed token68 split by a comma (`Basic Zm9v,OmJhcg`: `OmJhcg` reads
+  as the next list item);
+- a single bare auth-param under a credential name whose value is one
+  single-case all-letter word (`Authorization: Digest
+  response=qzhunterwombat`), so that `signature=mismatch` stays a status;
+- space-joined auth-params after a parameter with another name
+  (`username="bob" x-trace=…`: the run stops there), and space-joined
+  parameters on the next line after an obs-fold without a comma;
+- over-redaction: a token68-shaped word after the scheme is redacted even in
+  prose (`Authorization: denied user_id`), and so are two or more
+  comma-joined `name=value` fields after it
+  (`authorization=none user=bob, retry=2`), one quoted field with a known
+  auth-param name (`authorization=none realm="internal"`), one bare
+  credential-named field with a credential-shaped value
+  (`authorization=ok signature=ab12cd34ef`), and the known-name fields
+  space-joined after a field that counts
+  (`authorization=denied username=bob response=ab12cd34ef` withholds `bob`);
+- inside the depth cap, two contrived shapes are withheld at depth 0 but not
+  at depth 1, as on main (`test_disclosed_escaped_residuals`): a second
+  `Authorization` key read as the first one's quoted value
+  (`Authorization: Basic "Authorization": Basic keyid:…, x`), and a Bearer
+  value that opens with `\\"`, where the view rules stop;
+- a URL as a credential: a token68 run holding `://` is not taken;
+- applying a redactor twice is idempotent on the tested corpora
+  (`test_idempotent_on_the_named_corpora`), but not in general: a second pass
+  can merge `[REDACTED][REDACTED]` or re-encode a marker inside a URL.
+  Nothing is re-exposed.
+
+Cost: work and memory are linear, counted (the work counter) and measured
+(`tracemalloc` peaks) to 256 KiB. Peak memory per character is flat with
+size; on the adversarial shapes measured for Consiliency/pmcp#478 it stayed
+under 90 bytes (main, on the same shapes: under 60). Long auth-param lists use
+more: about 140-215 bytes per character at 256 KiB, for single-quoted,
+double-quoted and bare lists (174 for a double-quoted one before
+Consiliency/pmcp#494 as well). CPU stays within the slow tier's ratio canary:
+6x the pre-Consiliency/pmcp#478 pipeline on the same input, at 256 KiB. A
+separate probe at 1 MiB measured about 0.9-2.6x on every shape it tried.
+
+Broader percent/`+` normalization and structured redaction are separate work
+(Consiliency/pmcp#407, Consiliency/pmcp#423).
+
+## Shapes the rules used to miss (Consiliency/pmcp#494, #411, #422, #421)
+
+These only add redaction, in the additive pass; the base pass is unchanged.
+They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
+`tests/test_redaction_missed_shapes.py`.
+
+- **Single-quoted auth-params (#494).** `Authorization: Digest
+  response='ab12cd34ef'` is withheld. A single-quoted parameter counts under
+  the same names and value test as a bare one, and not when its value holds a
+  space. Several single-quoted parameters are not a credential by their number
+  alone, so `authorization=none user='bob', retry='2'` is unchanged. Once one
+  parameter counts, the whole run is withheld.
+- **Signed URLs (#411).** The values of `Signature`, `X-Signature`,
+  `X-<vendor>-Signature` (AWS, Google Cloud Storage, Alibaba OSS, Volcengine
+  TOS), `q-signature`, `sig`, `hdnea`, `hdnts`, `hdntl` and `__gda__` are
+  withheld in a URL query, in any case, percent-encoded, after an HTML `&amp;`,
+  with other joiners (`X_Amz_Signature`, `__hdnea__`) or an index (`sig[]`).
+  Whatever the value is, it is withheld: `sig=1` too. A name ending in `hmac`
+  or `sign`, or in `signature` after any other word, counts only over a hex
+  digest (32 digits or more), so `hmac=sha256` and `sign=leo` are kept.
+- **Relative URLs (#411).** All of these names, and those below, are also read
+  in a query without `http(s)://`: `/a?sig=...`, `//host/a?...`, `wss://...`
+  and a query on its own (`?sig=...`). The `?` must follow a path with a `/` in
+  it or start its word, so `ready?sig=1` is prose, and it must not follow a
+  bracket or quantifier, as in a regular expression (`/v1/(?:token)=`). A
+  known limit: a value runs to the next `&`, `#`, space, quote or backtick, so
+  in `path=/a?sig=1,status=500` and `|/a?sig=1|200|` the text after the `,` or
+  `|` goes with it. Neither can end a value: a password or an Akamai token can
+  hold both, and the rest of it would show.
+- **Query names with other joiners (#422).** A name is percent-decoded up to
+  three times (`token%252Ex`), an index (`[0]`, `[]`) is dropped, and any run
+  of characters other than letters and digits is read as `_`. Then:
+  - `token`, `api_key`, `password`, `passwd` and `secret` as a whole word:
+    `api.key=` is read as `api_key=` and `user[password]=` as
+    `user_password=`, whose values are withheld whatever they are. A name with
+    a suffix (`token.x=`, `secret.name=`) counts only when its value looks like
+    a credential: `secret.name=prod-database` is withheld and `token.x=quokka`
+    is kept. That is narrower than the `_` spelling, which the base pass always
+    withholds (`token_x=quokka`);
+  - `pwd`, `jwt` and `private_key` as the last word: any value.
+    `private.key.path=` and `jwt.issuer=` are kept;
+  - `access_key`, `session_id` and `credential` as the last word: a value that
+    looks like a credential. `access_key=readonly`, `session[id]=12` and
+    `credentials[]=include` are kept. No rule read `access_key` before, so it
+    counts in its plain spellings (`access_key`, `accessKey`) too.
+- **Where a named value ends (#411, #422).** At the end of its URL or
+  parameter, or at a JSON escape (`\n`, `\t`, `\"`, `\\`) when a double quote
+  has opened a string before the URL in that layer of the text. That string
+  can be a sibling field's. So this rule leaves the text after a URL alone:
+  `...?sig=1\nERROR: disk full` in a JSON result loses `1` alone. The older
+  shape rule does not stop there. For a value that looks random to it, such as
+  a base64 signature, it reads on past the escaped line break to the next
+  space, as before: of several Azure or CloudFront URLs, one per line, only the
+  first survives. Hex signatures (AWS, GCS) are not affected. Where no
+  string is open, or before a character that no JSON escape has (`\Q`), a
+  backslash is part of the value and is withheld with it.
+- **`+` in a query value (#421).** The base pass prints a literal `+` as `%20`,
+  which split a secret into pieces too short to judge. The raw value is now
+  judged with its `+`, by shape and by the policy patterns, and withheld whole;
+  the other parameters keep the base pass's text. A run whose pieces all read
+  as search words (`q=iPhone+15+Pro+Max+256GB`) is kept. A piece reads as one
+  when it has four characters or fewer, or at most one number and two cased
+  words, so a query the shape rule takes is withheld when one word has more
+  (`q=DDR5+6000MHz+32GB+2x16GB`). Two cases beside that one:
+  - a secret can be the query's name: `?BNVOQ9Al+x7Kp2QzR=` is one base64
+    token whose padding reads as the `=` of a pair. A name with a `+` or `%2B`
+    is judged like a value;
+  - the digits of `%20` can make the shape rule take one piece of a secret it
+    does not take whole (`tI+OIyy9DwcB` came out as `tI%[REDACTED]`). The value
+    then goes whole, unless it is not base64 (`version=1.2.3.dev4+g3f9ab12c`)
+    or a piece of it is a word of three letters or more (`q=order+A1b2C3d4`
+    keeps `order`) or a commit id. This applies only to the `http(s)://` URLs
+    the base pass rewrites. A `+` does not split a value in
+    `GET /a?version=...`, but an encoded one can: `/a?state=BNVOQ9Al%2Bx7Kp2QzR%3D`
+    still shows `BNVOQ9Al`.
+
+Left visible on purpose:
+
+- `AWSAccessKeyId`, `OSSAccessKeyId`, `Key-Pair-Id`, `Policy` and `Expires`:
+  they name a key, a policy or a time, and grant nothing without the
+  signature. A value that has a credential's own shape (a real `AKIA…` id) is
+  still withheld by the shape rules. `GoogleAccessId` is of the same kind, but
+  the base pass withholds it (it reads the `sid` in the name), as before;
+- weak names with other joiners or an index: `x-key`, `sort-key`, `key[0]`,
+  `code[0]`, `session[0]`, `ticket[0]`, `sid[0]`, `auth[0]`, `tenant.id`. They
+  often hold ordinary data (`code[]=SKU-12345`, `ticket[0]=OPS-12345`);
+- generic names that a CDN or server can be set up to sign with: `md5`,
+  `hash`, `verify`, `st`. A checksum has the same shape;
+- a query after a word with no `/` (`index.php?sig=…`) without `http(s)://`, and
+  a relative URL inside such a query (`index.php?u=/a?sig=…`);
+- a suffixed strong name whose value is a plain word (`token.x=quokka`);
+- a single-quoted value that is one single-case or Titlecase word
+  (`response='qzhunterwombat'`), as for a bare one;
+- the end of a named value that holds a literal `\t`, `\n` or another JSON
+  escape in a URL after a double quote (`href="…?sig=fake\tail9"`): it reads
+  as JSON text. A valid URL holds no bare backslash; a `%5C` is part of the
+  value;
+- a `+`-joined secret that the shape rule would not take outside a URL either
+  (fewer than 16 letters and digits, for example), and a short one whose
+  pieces all read as search words.
+
+These spans are mapped through the base pass's re-quoting one value at a time,
+so these rules keep the name, the other parameters and the text after the URL
+at every depth (the shape rule above can still take that text). Text after a URL that sits in no double-quoted string but still spells
+its line breaks as `\n` (a Python `repr`, for example) is withheld up to the
+next space. The older Consiliency/pmcp#478 spans are not: in escaped text, a
+`token=` value, userinfo or a fragment in a URL the base pass rewrote in
+several places can still take its other parameters with it. That over-redaction
+is unchanged.
+
+A new redaction cancels the restore of an escaped URL tail, so the
+dict-to-string trade above (Consiliency/pmcp#483) now also applies to results
+holding one of these shapes. No second URL is needed: a signed URL in an
+attribute (`<img src="…&Signature=…">`) is enough on its own, because its own
+closing `\"` is the tail that is not restored.
+
+## Text after a URL in a structured result (Consiliency/pmcp#410)
+
+`process_output` redacts a structured result as serialized JSON. There a URL
+match runs over JSON escapes: over the `\n` after a URL into the next line, and
+over the `\u00e9` of a query. The URL pass printed `?v=1\nTitle: foo` as
+`?v=1%5CnTitle%3A foo` and `?q=caf\u00e9` as `?q=caf%5Cu00e9`.
+
+Every pass still reads and replaces exactly what it did. Afterwards, for a
+structured result only, the original spelling is put back for:
+
+- each JSON escape in a URL's query, and the `=` after an escaped `&`
+  (`\u0026`, as Go writes it);
+- everything in the query from the first escaped white space, `<`, `>` or `'` on
+  (it ends the URL), and a run of `).,;` just before it.
+
+Each of these is one piece. Nothing else of the URL's own query is: the `+` in
+`?q=a+caf\u00e9` stays `%20`. Two checks decide, line by line, what goes back.
+
+**1. The URL pass must have spelled the piece out.** Its form of the piece,
+percent-decoded once, must be exactly the original serialized piece. `%5Cn`,
+`%3A` and `%5Cu00e9` qualify. A `+` printed as `%20`, a dropped `#`, a
+lower-cased host or a dropped port does not, and then the whole line keeps the
+form the pass printed. So the only thing this section does to the text is to
+decode the pass's own percent escapes: no character comes back that was not
+already in the output, whatever the rules below make of it. A value that a pass
+replaced is not a piece, and a piece that a later pass changed is dropped (the
+pieces are carried through each pass's recorded edits).
+
+**2. No rule may want anything of the line.** A rule may not know a respelled secret: an
+operator pattern for `PIN:QWE123` does not match `PIN%3AQWE123`. So the output is
+read again with every piece put back, those that fail check 1 included, in two
+ways: as the serialized document, and as each string in it that holds a piece,
+decoded once for each document it is nested in. Each of these texts is read on
+its own by each base rule other than the URL rule, by every default and operator
+pattern, and by the additive rules. Each line of a string that holds no document
+is also read by all rules in their order, the URL rule first, because the
+additive rules know some values only as that rule prints them. A line, line break
+included, that a pattern's match touches, or of which another rule would withhold
+something, keeps the form the URL pass printed. What was
+withheld before is `[REDACTED]` in these readings too, so a pattern that needs a
+withheld word does not match.
+
+If the output is not a JSON document even with every piece put back, its strings
+cannot be read, and nothing is put back. The result is then a string, as before.
+
+Check 2 adds no redaction. What the passes print respelled or in clear stays as
+they print it. Unlike the restore above, this one survives redactions on other
+lines.
+
+A URL is **not** ended at an escaped quote. The backslash before the quote that
+ends a URL stays `%5C` unless the restore above applies, so the dict-to-string
+trade (Consiliency/pmcp#483) is unchanged.
+
+What is still lost, as before:
+
+- the spelling of a word right after a URL that has only a host. The URL pass
+  reads `https://a.test\nTitle:` as one host, lower-cases it and drops the colon,
+  or a port `:0`;
+- the spelling of a line of which the URL pass lost anything else: a real `+`
+  (`C++`, `a+b`), a `#`, so a Markdown heading right after a URL too, an empty
+  parameter (`&&`), the case of a percent escape, or the `=` it adds to a
+  parameter without a value (`?debug\nTitle: x` is `?debug%5CnTitle%3A= x`);
+- the spelling of a line that check 2 holds back;
+- everything, in a result that comes back as a string because a URL right before
+  a quote broke the document (Consiliency/pmcp#483);
+- the rest of the line's first word when a secret value, userinfo or a `#`
+  directly touches the line break (`?code=abc\nTitle: x` is
+  `?code=%5BREDACTED%5D x`, and the `#482` in `?v=1\n#482` is dropped);
+- a word that only looks random with the escape's letters before it
+  (`?page=2\u0026per_page=5` in nested JSON);
+- half of a surrogate pair in a query, which stays `%5Cud83d`;
+- string results and `redact_secrets` on JSON text, which are unchanged.
+
+## Quoted values in a structured result (Consiliency/pmcp#290)
+
+The default pattern for `password="x"` matches up to the backslash that escapes
+the opening quote in serialized JSON. Replacing it left a bare quote, so the
+result no longer parsed and came back as a string.
+
+The patterns still replace what they did. Afterwards, for a structured result
+only, that backslash is put back when the quote after it survived every later
+pass. An odd run of backslashes before a quote always escapes it in valid JSON.
+For an opening quote the whole run is put back, so a document inside the result
+stays a document too. After a value (`password=x"`) only one backslash is put
+back: the others can be the value's own. The result is then an object, but a
+document inside it that quoted the value does not parse.
+
+A key with no space between it and a URL before it is not covered
+(`?v=1\npassword="x"`): the URL pass takes the backslash with the line, and the
+result is a string, as before. The result is also still a string when something
+else in it breaks the document, such as a URL with a query right before a quote
+(Consiliency/pmcp#483), wherever that stands.
+
+Because the later rules still read the text without the backslash, they can
+withhold more beside such a value than in a result without one: a key that looks
+random, for example. Not covered: a bare number or a nested object under a
+secret key (`{"password": 12345678}`, `{"password": {"nested": "x"}}`), which are
+left visible, and `Authorization: Bearer x` at the end of a string, where the
+base pass takes the closing quote.
+
+## Keys that redaction makes equal (Consiliency/pmcp#409, #502)
+
+A key can be withheld whole or in part. When two keys of one object end up
+equal, the later ones are numbered: `[REDACTED]`, `[REDACTED] (2)`. The number
+counts equal keys in the order they stand and skips names the object already
+has, so it says nothing about the value. The exact redaction of resolved
+secrets knows which keys it changed: a key it did not change always keeps its
+name. A structured result is parsed again from redacted text, where that is not
+known, so there a real key that is literally `[REDACTED]` gets the number when it
+stands after a withheld one. Text results are not parsed and keep both keys as
+they are.

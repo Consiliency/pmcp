@@ -91,6 +91,10 @@ _COMMANDS: dict[tuple[str, ...], tuple[list[str], str]] = {
     ("secrets", "set"): (["K", "v"], "run_secrets_set"),
     ("secrets", "sync"): ([], "run_secrets_sync"),
     ("secrets", "check"): ([], "run_secrets_check"),
+    ("secrets", "migrate-op"): (
+        ["--map", "K=op://v/i/f", "--check"],
+        "run_secrets_migrate_op",
+    ),
     ("auth", "connect"): (["x"], "run_auth_connect"),
     ("auth", "acknowledge"): (["x", "--elicitation-id", "e"], "run_auth_acknowledge"),
     ("trust", "approve"): (["p"], "run_trust"),

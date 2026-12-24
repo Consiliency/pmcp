@@ -10,6 +10,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Literal
 
 from pmcp.child_output import (
@@ -23,12 +24,25 @@ from pmcp.child_output import (
 from pmcp.argument_errors import exception_text, safe_exc_info
 from pmcp.env_store import (
     credential_value,
+    credential_value_sourced,
     resolve_scope_path,
     sanitized_subprocess_env,
 )
+from pmcp.auth_check import SpawnEvidence, spawn_credential
+from pmcp.config.loader import consumer_source_kind, manifest_auth_check
+from pmcp.credential_state import CredentialUnavailableError
 from pmcp.manifest.environment import Platform
+from pmcp.secret_refs import (
+    SpawnSecrets,
+    require_resolved,
+    resolve_spawn_env,
+    static_failure,
+)
+from pmcp.secret_registry import redact_registered
+from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from pmcp.manifest.loader import (
     ServerConfig,
+    auth_check_env_vars,
     credential_lookup_keys,
     requires_credential,
 )
@@ -42,6 +56,16 @@ HEARTBEAT_TIMEOUT = 120  # seconds
 
 # Time to wait before assuming uvx server is ready (they don't output startup messages)
 UVX_STARTUP_SECONDS = 3
+
+# How often the monitor looks at the process and its timers while the output is
+# quiet. An exit is not always announced: on Python 3.11 `Process.wait()` also
+# waits for the pipes to close, which a grandchild can hold open.
+MONITOR_POLL_SECONDS = 1.0
+
+# How long, after the installer exited, the monitor may take to read what it
+# left in its pipes. A grandchild that keeps a pipe open delays the result by
+# this much at most.
+EXIT_DRAIN_SECONDS = 2.0
 
 # How long a `server_ready` job's running server waits to be adopted by
 # `gateway.provision_status` before it is killed with its group (round 9,
@@ -165,6 +189,9 @@ class InstallJob:
     process: asyncio.subprocess.Process | None = None
     error: str | None = None
     command: str = ""  # The command used (e.g., "uvx", "npx")
+    # What the spawned server was really started with, for the provider check,
+    # kept until the handoff (Consiliency/pmcp#487 plan 3.8).
+    spawn_evidence: SpawnEvidence | None = field(default=None, repr=False)
     _monitor_task: asyncio.Task | None = field(default=None, repr=False)
     _handoff_deadline: asyncio.Task | None = field(default=None, repr=False)
 
@@ -239,18 +266,26 @@ class JobManager:
             # Start subprocess with stdin/stdout/stderr pipes
             # stdin is needed for JSON-RPC communication after server starts
             # stderr is separate so ClientManager can read it independently
+            # References resolved first, outside any lock, failing closed
+            # before the spawn (Consiliency/pmcp#487 plan 3.5).
+            secrets = await resolve_install_secrets(server_config, project_root)
+            captured: list[SpawnEvidence] = []
+            child_env = build_install_child_env(
+                server_config, project_root, secrets=secrets, captured=captured
+            )
             process = await spawn_owned(
                 lambda: asyncio.create_subprocess_exec(
                     *install_cmd,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    env=build_install_child_env(server_config, project_root),
+                    env=child_env,
                     # No controlling terminal (Consiliency/pmcp#388 round 5).
                     **detached(),
                 )
             )
             job.process = process
+            job.spawn_evidence = captured[0] if captured else None
             job.status = "installing"
             job.last_heartbeat = time.time()
 
@@ -278,6 +313,8 @@ class JobManager:
 
     def _handle_task_exception(self, task: asyncio.Task, job: InstallJob) -> None:
         """Handle exceptions from monitor task without crashing gateway."""
+        if job.status not in ("server_ready", "adopting"):
+            job.spawn_evidence = None  # nothing will be adopted
         try:
             exc = task.exception()
             if exc:
@@ -324,7 +361,9 @@ class JobManager:
 
         # Detect uvx-based servers (they don't output startup messages)
         is_uvx = "uvx" in job.command.lower()
-        start_time = time.time()
+        # Durations are monotonic: after a suspend or a clock change, wall time
+        # would make a healthy installer look stalled.
+        start_time = last_output = time.monotonic()
 
         # Create tasks to read from both streams
         async def read_line(
@@ -338,46 +377,75 @@ class JobManager:
                 logger.debug(f"stream reader error: {exception_text(e)}")
                 return (name, None)
 
+        # The pipes still open, and the one pending read of each. A pipe at its
+        # end is dropped: reading it again returns at once, forever.
+        streams = {
+            name: stream
+            for name, stream in (("stdout", process.stdout), ("stderr", process.stderr))
+            if stream is not None
+        }
+        reads: dict[str, asyncio.Task[tuple[str, bytes | None]]] = {}
+        last_stderr: str | None = None
+
+        def start_reads() -> None:
+            for name, stream in streams.items():
+                if name not in reads:
+                    reads[name] = asyncio.create_task(read_line(stream, name))
+
+        def take_line(name: str) -> str | None:
+            """Keep the line a finished read returned, redacted; return it."""
+            nonlocal last_stderr, last_output
+            line = reads.pop(name).result()[1]
+            if not line:
+                broken = streams[name].exception()
+                if line is not None or broken is not None:
+                    del streams[name]  # at its end, or broken for good
+                else:  # a line over the reader's limit is output all the same
+                    last_output = time.monotonic()
+                return None
+            # Got output - update heartbeat
+            job.last_heartbeat = time.time()
+            last_output = time.monotonic()
+            try:
+                decoded = line.decode().strip()
+            except Exception:
+                decoded = str(line)
+            # Exact-value redaction of resolved secrets before
+            # the line is kept, logged or shown (plan 3.7).
+            decoded = redact_registered(decoded)
+            if not decoded:
+                return None
+            job.output_lines.append(f"[{name}] {decoded}")
+            # Keep last 20 lines
+            job.output_lines = job.output_lines[-20:]
+            if name == "stderr":
+                last_stderr = job.output_lines[-1]
+            # Try to parse progress from npm output
+            try:
+                job.progress = self._parse_progress(decoded, job.progress)
+            except Exception:
+                pass
+            logger.debug(f"Install {job.id} [{name}]: {decoded}")
+            return decoded
+
+        exited = asyncio.create_task(process.wait())
         try:
-            # Track active read tasks
-            stdout_task: asyncio.Task | None = None
-            stderr_task: asyncio.Task | None = None
+            try:
+                while process.returncode is None and not exited.done():
+                    start_reads()
 
-            while True:
-                # Check if process has exited
-                if process.returncode is not None:
-                    break
-
-                # Create read tasks if not already pending
-                if stdout_task is None and process.stdout:
-                    stdout_task = asyncio.create_task(
-                        read_line(process.stdout, "stdout")
-                    )
-                if stderr_task is None and process.stderr:
-                    stderr_task = asyncio.create_task(
-                        read_line(process.stderr, "stderr")
-                    )
-
-                # Wait for either stream to have output (or timeout)
-                pending_tasks = [t for t in [stdout_task, stderr_task] if t is not None]
-                if not pending_tasks:
-                    await asyncio.sleep(0.1)
-                    continue
-
-                try:
-                    # Use shorter timeout for uvx to check readiness more frequently
-                    poll_timeout = 1.0 if is_uvx else HEARTBEAT_TIMEOUT
-
-                    done, pending = await asyncio.wait(
-                        pending_tasks,
-                        timeout=poll_timeout,
+                    # Wait for output, the exit, or the next look at the timers
+                    quiet_limit = UVX_STARTUP_SECONDS if is_uvx else HEARTBEAT_TIMEOUT
+                    done, _ = await asyncio.wait(
+                        {exited, *reads.values()},
+                        timeout=min(MONITOR_POLL_SECONDS, quiet_limit),
                         return_when=asyncio.FIRST_COMPLETED,
                     )
 
                     if not done:
                         # Timeout - no output from either stream
-                        elapsed_since_heartbeat = time.time() - job.last_heartbeat
-                        elapsed_since_start = time.time() - start_time
+                        elapsed_since_heartbeat = time.monotonic() - last_output
+                        elapsed_since_start = time.monotonic() - start_time
 
                         # For uvx servers: ready after process runs stable for UVX_STARTUP_SECONDS
                         if is_uvx and elapsed_since_start >= UVX_STARTUP_SECONDS:
@@ -387,9 +455,6 @@ class JobManager:
                                 )
                                 job.status = "server_ready"
                                 job.progress = 100
-                                # Cancel pending tasks
-                                for task in pending:
-                                    task.cancel()
                                 return
                             # Process exited - will be handled below
 
@@ -398,13 +463,13 @@ class JobManager:
                             continue
 
                         # Regular heartbeat timeout check
-                        if elapsed_since_heartbeat >= HEARTBEAT_TIMEOUT:
+                        if (
+                            process.returncode is None
+                            and elapsed_since_heartbeat >= HEARTBEAT_TIMEOUT
+                        ):
                             logger.warning(
                                 f"Install job {job.id} stalled (no output for {elapsed_since_heartbeat:.0f}s), killing"
                             )
-                            # Cancel pending tasks
-                            for task in pending:
-                                task.cancel()
                             await self._safe_terminate_process(
                                 process, job.id, force=True
                             )
@@ -412,65 +477,45 @@ class JobManager:
                             job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
                             return
 
-                    # Process completed tasks
-                    for task in done:
-                        stream_name, line = task.result()
+                    # Process completed reads
+                    for name in [n for n, read in reads.items() if read in done]:
+                        decoded = take_line(name)
+                        # Check both stdout AND stderr for server started
+                        # (some servers like memory-mcp write startup to stderr)
+                        if decoded and self._is_server_started(decoded):
+                            logger.info(
+                                f"Install {job.id}: Server started on {name}, ready for handoff"
+                            )
+                            job.status = "server_ready"
+                            job.progress = 100
+                            # DON'T terminate - process stays running for ClientManager
+                            return
 
-                        # Clear the task so we create a new one next iteration
-                        if stream_name == "stdout":
-                            stdout_task = None
-                        else:
-                            stderr_task = None
+                # Exited. What it wrote last -- for a fast failure, all it
+                # wrote -- may still be unread: read on to the end of both
+                # pipes. An unfinished line in a pipe still held open at the
+                # bound is not shown: cut there, it could hold part of a
+                # secret, which the exact-value redaction does not match.
+                loop = asyncio.get_running_loop()
+                drain_until = loop.time() + EXIT_DRAIN_SECONDS
+                while streams and (left := drain_until - loop.time()) > 0:
+                    start_reads()
+                    finished, _ = await asyncio.wait(
+                        reads.values(),
+                        timeout=left,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for name in [n for n, read in reads.items() if read in finished]:
+                        take_line(name)
 
-                        if line:
-                            # Got output - update heartbeat
-                            job.last_heartbeat = time.time()
-                            try:
-                                decoded = line.decode().strip()
-                            except Exception:
-                                decoded = str(line)
+            except asyncio.CancelledError:
+                raise  # the job is ended by the handler below
 
-                            if decoded:
-                                job.output_lines.append(f"[{stream_name}] {decoded}")
-                                # Keep last 20 lines
-                                job.output_lines = job.output_lines[-20:]
-                                # Try to parse progress from npm output
-                                try:
-                                    job.progress = self._parse_progress(
-                                        decoded, job.progress
-                                    )
-                                except Exception:
-                                    pass
-                                logger.debug(
-                                    f"Install {job.id} [{stream_name}]: {decoded}"
-                                )
-
-                                # Check both stdout AND stderr for server started
-                                # (some servers like memory-mcp write startup to stderr)
-                                try:
-                                    if self._is_server_started(decoded):
-                                        logger.info(
-                                            f"Install {job.id}: Server started on {stream_name}, ready for handoff"
-                                        )
-                                        job.status = "server_ready"
-                                        job.progress = 100
-                                        # Cancel pending tasks
-                                        for t in pending:
-                                            t.cancel()
-                                        # DON'T terminate - process stays running for ClientManager
-                                        return
-                                except Exception as e:
-                                    logger.warning(
-                                        f"Install {job.id}: Error in server detection: {exception_text(e)}"
-                                    )
-
-                except asyncio.CancelledError:
-                    # Task was cancelled - clean up
-                    if stdout_task:
-                        stdout_task.cancel()
-                    if stderr_task:
-                        stderr_task.cancel()
-                    raise
+            finally:
+                # On every exit, the handoff included: no read left behind may
+                # take a line from the process's next owner.
+                for task in (exited, *reads.values()):
+                    task.cancel()
 
             # Process finished - check return code
             try:
@@ -486,8 +531,14 @@ class JobManager:
             else:
                 job.status = "failed"
                 job.error = f"Process exited with code {process.returncode}"
-                if job.output_lines:
-                    job.error += f": {job.output_lines[-1]}"
+                # The last stderr line, where installers put the reason, and
+                # the last line of all when that is another one: the two pipes
+                # are read independently, so their relative order is not known.
+                last = job.output_lines[-1:]
+                reason = [last_stderr] if last_stderr else []
+                reason += [line for line in last if line != last_stderr]
+                if reason:
+                    job.error += f": {'; '.join(reason)}"
                 logger.error(f"Install job {job.id} failed: {job.error}")
 
         except asyncio.CancelledError:
@@ -548,6 +599,7 @@ class JobManager:
                     kill_tree(job.process)
                     release(job.process)  # a flooded, paused pipe too (round 10)
                     job.process = None
+                    job.spawn_evidence = None
                     job.status = "failed"
                     job.error = (
                         "Server was not adopted in time"
@@ -647,6 +699,7 @@ class JobManager:
         # Ownership is taken before the first await (round 12, claude), as the
         # handoff does: nothing else acts on this process from here on.
         job.process = None
+        job.spawn_evidence = None
         try:
             if process is not None and process.returncode is None:
                 logger.info(f"Cancelling install job {job_id}")
@@ -688,6 +741,7 @@ class JobManager:
         abandon_pending_spawns()
         for job in list(self._jobs.values()):
             process, job.process = job.process, None
+            job.spawn_evidence = None
             if process is not None:
                 with contextlib.suppress(Exception):
                     kill_tree(process)
@@ -720,7 +774,11 @@ def get_job_manager() -> JobManager:
 
 
 def build_install_child_env(
-    server_config: ServerConfig, project_root: Path | None = None
+    server_config: ServerConfig,
+    project_root: Path | None = None,
+    *,
+    secrets: Mapping[str, str] | None = None,
+    captured: list[SpawnEvidence] | None = None,
 ) -> dict[str, str]:
     """Build the subprocess environment for a server's install/run command.
 
@@ -738,7 +796,7 @@ def build_install_child_env(
     reach a non-default endpoint is to start the whole gateway with the variable
     already exported, which is process-global and invisible to the manifest.
 
-    ``project_root`` is the root the GATEWAY was given (``pmcp serve --project X``),
+    ``project_root`` is the root the GATEWAY was given (``pmcp --project X``),
     and it must be supplied by every production caller. Omitted, the strip below
     resolves the project store by walking up from ``Path.cwd()``, while
     ``_write_secret`` writes through the gateway's own root -- so a gateway started
@@ -748,21 +806,96 @@ def build_install_child_env(
     ``tests/test_install_child_env_project_root.py`` asserts that no production
     call omits it.
     """
-    # Declared non-secret vars first (e.g. a self-hosted base URL), so the
-    # credential resolved below always wins if the two name the same key.
-    own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
-    env_var = server_config.env_var
-    if env_var:
-        # For the root the gateway serves, not the working directory
-        # (Consiliency/pmcp#372 round 9).
-        for key in credential_lookup_keys(server_config):
-            value = credential_value(key, root=project_root)
-            if value:
-                own_env[env_var] = value
-                break
+    spawn = _install_spawn_config(server_config, project_root)
+    own_env = (
+        dict(spawn.config.env or {})
+        if isinstance(spawn.config, LocalMcpServerConfig)
+        else {}
+    )
+    # ``secrets``: the values its references resolved to
+    # (:func:`resolve_install_secrets`, awaited before the spawn). A reference
+    # due for resolution with no resolved value fails CLOSED
+    # (``resolution_required``): the child never gets the literal reference.
+    own_env.update(
+        require_resolved(
+            spawn, None if secrets is None else SpawnSecrets(dict(secrets))
+        )
+    )
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
-    return sanitized_subprocess_env(own_env, project_root)
+    env = sanitized_subprocess_env(own_env, project_root)
+    if captured is not None:
+        # ``captured`` (an out-parameter) receives what exactly this
+        # environment holds, for the provider check after the handoff.
+        captured.append(
+            SpawnEvidence(
+                {name: env.get(name) for name in auth_check_env_vars()},
+                spawn_credential(spawn.auth_check, env),
+            )
+        )
+    return env
+
+
+def _install_spawn_config(
+    server_config: ServerConfig, project_root: Path | None
+) -> ResolvedServerConfig:
+    """The install child's own env, as a config with its provenance (plan 3.2.3).
+
+    Declared non-secret vars first (e.g. a self-hosted base URL), then the
+    credential, which always wins a collision. Raises
+    :class:`CredentialUnavailableError` for a typed lookup failure or a static
+    reference failure (grammar, source, token file).
+    """
+    own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
+    sources: dict[str, str] = {}
+    opted_in = bool(getattr(server_config, "resolve_secret_refs", False)) and (
+        getattr(server_config, "entry_origin", None)
+        in ("operator_overlay", "env_overlay")
+    )
+    if opted_in:
+        extra_sources = getattr(server_config, "extra_env_sources", {}) or {}
+        sources.update({key: extra_sources.get(key, "unknown") for key in own_env})
+    env_var = server_config.env_var
+    looked_up = False
+    if env_var:
+        # For the root the gateway serves, not the working directory
+        # (Consiliency/pmcp#372 round 9). A typed answer (an unreadable user
+        # store) raises CredentialUnavailableError out of the first key's
+        # lookup: the spawn is refused, never made without the credential or
+        # with the legacy key's (Consiliency/pmcp#487).
+        for key in credential_lookup_keys(server_config):
+            value = credential_value_sourced(key, root=project_root)
+            if value:
+                own_env[env_var] = str(value)
+                sources[env_var] = consumer_source_kind(server_config, value.source)
+                looked_up = True
+                break
+    spawn = ResolvedServerConfig(
+        name=server_config.name,
+        source="manifest",
+        config=LocalMcpServerConfig(
+            command=server_config.command, args=list(server_config.args), env=own_env
+        ),
+        credential_sources=sources,
+        resolve_secret_refs=opted_in,
+    )
+    if looked_up:
+        spawn.auth_check = manifest_auth_check(server_config)
+    reason = static_failure(spawn)
+    if reason is not None:
+        raise CredentialUnavailableError(reason)
+    return spawn
+
+
+async def resolve_install_secrets(
+    server_config: ServerConfig, project_root: Path | None = None
+) -> dict[str, str]:
+    """Resolve the install child's references BEFORE its spawn (plan 3.5).
+
+    Covers install-and-run (Bright Data's provision path), ``install_server``
+    and ``verify_installation``. Raises :class:`CredentialUnavailableError`.
+    """
+    return await resolve_spawn_env(_install_spawn_config(server_config, project_root))
 
 
 async def check_api_key(
@@ -775,6 +908,9 @@ async def check_api_key(
 
     Raises:
         MissingApiKeyError: If API key is required but not set
+        CredentialUnavailableError: If the lookup gave a typed failure (an
+            unreadable user store); the walk stops there and never tries
+            the legacy key (Consiliency/pmcp#487)
     """
     if not requires_credential(server_config):
         return
@@ -837,13 +973,16 @@ async def install_server(
             f"Installing {_operator_safe(server_config.name)}: "
             f"{_render_install_argv(install_cmd)}"
         )
+        secrets = await resolve_install_secrets(server_config, project_root)
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *install_cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_install_child_env(server_config, project_root),
+                env=build_install_child_env(
+                    server_config, project_root, secrets=secrets
+                ),
                 **detached(),
             )
         )
@@ -857,7 +996,9 @@ async def install_server(
             )
 
         if process.returncode != 0:
-            error_output = stderr.decode() or stdout.decode()
+            error_output = redact_registered(
+                stderr.decode("utf-8", "replace") or stdout.decode("utf-8", "replace")
+            )
             raise InstallError(
                 f"Installation of {server_config.name} failed: {error_output[:500]}"
             )
@@ -903,13 +1044,16 @@ async def verify_installation(
             f"Verifying installation of {_operator_safe(server_config.name)}: "
             f"{_render_install_argv(verify_cmd)}"
         )
+        secrets = await resolve_install_secrets(server_config, project_root)
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
                 *verify_cmd,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_install_child_env(server_config, project_root),
+                env=build_install_child_env(
+                    server_config, project_root, secrets=secrets
+                ),
                 **detached(),
             )
         )

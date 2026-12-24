@@ -47,11 +47,13 @@ from pmcp.parsing import load_json, parse_timestamp
 
 from pmcp.home_identity import (
     HOME_NOT_PLAIN,
+    HOME_UNKNOWN,
     HomeInsideCheckoutError,
     checkout_controlling_home,
     enclosing_checkouts,
     forget_home_verdicts,
     has_checkout_marker,
+    home_is_unknown,
     is_operator_owned,
     home_path,
 )
@@ -105,12 +107,12 @@ class TrustRecord:
 
 
 #: The project root the gateway was told to SERVE, or ``None`` when nothing set
-#: it. ``pmcp serve --project X`` binds this once at startup
+#: it. ``pmcp --project X`` binds this once at startup
 #: (``set_active_project_root``); the residency guard then keys on it instead of
 #: walking up from ``Path.cwd()``. It exists because the guard's question --
 #: "does the store resolve inside the checkout being judged?" -- was silently
 #: answered against the *launch directory's* checkout, not the *served* one: a
-#: ``pmcp serve --project <checkout>`` run from any other directory therefore
+#: ``pmcp --project <checkout>`` run from any other directory therefore
 #: failed to refuse a store planted inside that checkout, reopening EC-TRUST-5
 #: cwd-dependently (see Consiliency/pmcp#251, #230). A process global, not a
 #: threaded argument, because the guard is reached through ``is_approved`` deep
@@ -178,7 +180,7 @@ def _boundaries(root: Path) -> list[Path]:
 def set_active_project_root(root: Path | None) -> None:
     """Bind the residency check to the project the gateway is SERVING.
 
-    ``pmcp serve --project X`` (and ``pmcp status --project X``) calls this once,
+    ``pmcp --project X`` (and ``pmcp status --project X``) calls this once,
     before any config is loaded, so the checkout-residency guard in
     ``trust_store_path`` keys on the *served* checkout rather than on wherever
     the process was launched. A store that resolves inside the served checkout
@@ -188,7 +190,7 @@ def set_active_project_root(root: Path | None) -> None:
     Passing ``None`` clears the binding and restores the ``cwd``-derived
     behaviour, which every non-serving caller relies on: the ``pmcp trust``
     verbs legitimately run inside a checkout and MUST keep using ``cwd``, and a
-    bare ``pmcp serve`` with no ``--project`` keeps discovering its root from the
+    bare ``pmcp`` with no ``--project`` keeps discovering its root from the
     launch directory exactly as before. The value is resolved eagerly so the
     guard compares two already-resolved paths.
     """
@@ -224,7 +226,7 @@ def _checkout_roots(also: tuple[Path, ...] = ()) -> tuple[Path, ...]:
     deduped union of:
 
     * the project root the gateway was told to SERVE
-      (``set_active_project_root``, bound by ``pmcp serve --project X``), kept
+      (``set_active_project_root``, bound by ``pmcp --project X``), kept
       *verbatim* -- a store resident in a served directory that lies inside no
       checkout must still be refused;
     * every checkout ENCLOSING the served root; and
@@ -242,8 +244,8 @@ def _checkout_roots(also: tuple[Path, ...] = ()) -> tuple[Path, ...]:
     would stop at that subdirectory and never reach the real checkout. A store
     planted in the enclosing checkout would then escape the guard while the
     repository self-approves ``<repo>/app/.mcp.json`` -- whether the gateway was
-    pointed at the subdirectory with ``serve --project <repo>/app`` (the served
-    arm) or simply launched from inside it with a bare ``pmcp serve`` or a
+    pointed at the subdirectory with ``--project <repo>/app`` (the served
+    arm) or simply launched from inside it with a bare ``pmcp`` or a
     ``pmcp trust`` verb (the cwd arm). Both are EC-TRUST-5 (subdirectory-
     dependent; Consiliency/pmcp#251, #230); closing one arm and not the other
     leaves the hole open on the everyday developer cwd, so both arms walk up. The
@@ -259,7 +261,7 @@ def _checkout_roots(also: tuple[Path, ...] = ()) -> tuple[Path, ...]:
     judged".
 
     Each source, alone, leaves a hole the others close. Keying only on the served
-    root would reopen the launch-checkout hole -- ``serve --project X`` from
+    root would reopen the launch-checkout hole -- ``pmcp --project X`` from
     inside a second checkout ``Y`` whose committed store resolves into ``Y`` (the
     dotfiles-symlink shape
     ``test_a_checkout_resident_store_is_refused_through_a_symlink`` treats as
@@ -269,7 +271,7 @@ def _checkout_roots(also: tuple[Path, ...] = ()) -> tuple[Path, ...]:
     an acceptance.
 
     With nothing served bound -- every ``pmcp trust`` verb, and a bare
-    ``pmcp serve`` -- only the cwd walk applies, so ``pmcp trust approve`` run
+    ``pmcp`` -- only the cwd walk applies, so ``pmcp trust approve`` run
     inside a checkout keeps working (its store lives in the operator's home,
     outside the checkout).
     """
@@ -356,9 +358,8 @@ def home_scoped_location(
         spelled = home_path(*parts)
     except HomeInsideCheckoutError as exc:
         if exc.reason == HOME_NOT_PLAIN:
-            raise TrustStoreError(
-                f"{label} {name}: {HOME_NOT_PLAIN}; refusing it."
-            ) from exc
+            said = HOME_UNKNOWN if home_is_unknown() else HOME_NOT_PLAIN
+            raise TrustStoreError(f"{label} {name}: {said}; refusing it.") from exc
         checkout = checkout_controlling_home()
         where = f"the checkout at {checkout}" if checkout is not None else "a checkout"
         raise TrustStoreError(
@@ -874,7 +875,7 @@ def assert_store_outside_path_checkout(path: Path) -> None:
     ``trust_store_path`` already refuses a store resident in the served root or
     the cwd checkout, but ``pmcp trust approve`` run from OUTSIDE the approved
     file's checkout would otherwise write into a store resident in THAT checkout
-    and print "Approved" -- and ``serve --project`` then refuses the same store
+    and print "Approved" -- and ``pmcp --project`` then refuses the same store
     forever. The approve verb calls this so approve and serve agree
     (Consiliency/pmcp#252). Raises ``TrustStoreError`` naming the checkout; a
     store outside every enclosing checkout is left alone. This guards the verb,

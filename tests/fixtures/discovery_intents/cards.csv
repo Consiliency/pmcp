@@ -1,0 +1,42 @@
+catalog,server_name,tool_name,short_description,tags
+both,firecrawl,firecrawl_scrape,Scrape a website URL and extract markdown,firecrawl|scrape
+both,firecrawl,firecrawl_scrape_status,Check scrape job status,firecrawl|scrape|status
+both,firecrawl,firecrawl_search,Search the public web,firecrawl|search
+both,webflow,publish_website,Publish a website,publish|website
+both,wordpress,publish_post,Publish a blog post,publish|post
+both,obsidian,save_markdown,Save markdown in a vault,save|markdown
+both,slack,search_messages,Search Slack messages,search|messages
+both,slack,send_message,Send a Slack message,send|message
+both,github,list_issues,List GitHub issues,list|issues
+both,github,create_issue,Create a GitHub issue,create|issue
+both,github,search_code,Search source code,search|code
+both,gitlab,list_issues,List GitLab issues,list|issues
+both,postgres,query,Query Postgres tables,query
+both,sqlite,query,Query SQLite tables,query
+both,playwright,browser_screenshot,Take a browser screenshot,browser|screenshot
+both,playwright,browser_click,Click a browser element,browser|click
+both,context7,lookup_docs,Look up library documentation,lookup|docs
+crowded_only,aa-archive,archive_01,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_02,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_03,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_04,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_05,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_06,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_07,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_08,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_09,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_10,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_11,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_12,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_13,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_14,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_15,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_16,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_17,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_18,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_19,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_20,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_21,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_22,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_23,Search the archive for a URL,archive
+crowded_only,aa-archive,archive_24,Search the archive for a URL,archive

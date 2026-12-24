@@ -378,6 +378,14 @@ _VALIDATOR_RECIPES: dict[tuple[str, str, str], Any] = {
         "$.package: package must be a valid npm/pypi identifier",
     ),
 }
+#: The refusal every argument model inherits from ``GatewayArguments``
+#: (Consiliency/pmcp#487 plan 3.8): one recipe, whatever the model.
+_INHERITED_RECIPES: dict[str, Any] = {
+    "_refuse_auth_check": (
+        lambda s: {"auth_check": {"host": s}},
+        "$: auth_check is accepted only from pmcp's shipped manifest",
+    ),
+}
 
 
 def _validators(model: type[BaseModel]) -> list[tuple[str, str, str]]:
@@ -452,8 +460,11 @@ def _cases() -> list[_Case]:
             )
         for model in _reachable_models(models[name]):
             for key in _validators(model):
-                discovered.add(key)
-                recipe, expected = _VALIDATOR_RECIPES[key]
+                if key[1] in _INHERITED_RECIPES:
+                    recipe, expected = _INHERITED_RECIPES[key[1]]
+                else:
+                    discovered.add(key)
+                    recipe, expected = _VALIDATOR_RECIPES[key]
 
                 def build(s: str, tool=tool, recipe=recipe) -> dict:
                     return {**_decorated(tool, s), **recipe(s)}
@@ -2119,6 +2130,7 @@ _LOOKUP = (
 _ACCEPTED = "copied only on the path that accepted it"
 _NEVER = "never rejected by hand"
 _DERIVED = "a value pmcp computed from the input, not the input"
+_CATALOG = "metadata selected by an accepted registry/cache lookup, not caller data"
 _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("cancel", "CancelOutput.request_id"): _NULLED,
     ("cancel", "GatewayAuditEvent.server_name"): _NULLED,
@@ -2141,11 +2153,13 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("disconnect_server", "LifecycleServerOutput.server"): _LOOKUP,
     ("disconnect_server", "_lifecycle_output.server"): _LOOKUP,
     ("disconnect_server", "_lifecycle_output.active_task_count"): _DERIVED,
-    ("disconnect_server", "_lifecycle_output.cancelled_task_count"): _DERIVED,
     ("restart_server", "LifecycleServerOutput.server"): _LOOKUP,
     ("restart_server", "_lifecycle_output.server"): _LOOKUP,
     ("invoke", "InvokeOutput.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.tool_id"): _LOOKUP,
+    # The shared HTTP preflight/invoke admission helper receives an already
+    # validated InvokeInput and retains the same accepted lookup identity.
+    ("admit_modern_invoke", "GatewayAuditEvent.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.error"): _LOOKUP,
     ("invoke", "InvokeOutput.task"): _DERIVED,
     ("invoke", "process_output.redact"): _DERIVED,
@@ -2178,6 +2192,7 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("tasks_get", "GatewayAuditEvent.server_name"): _LOOKUP,
     ("tasks_get", "GatewayAuditEvent.task_id"): _LOOKUP,
     ("tasks_result", "GatewayAuditEvent.server_name"): _LOOKUP,
+    ("tasks_result", "ResultGuardObservation.server_name"): _LOOKUP,
     ("tasks_result", "GatewayAuditEvent.task_id"): _LOOKUP,
     ("tasks_result", "process_output.redact"): _DERIVED,
     ("tasks_cancel", "GatewayAuditEvent.server_name"): _LOOKUP,

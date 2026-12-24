@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import statistics
 import sys
 import time
 from collections.abc import Callable
@@ -28,6 +27,16 @@ INPUTS: tuple[tuple[str, Callable[[int], str]], ...] = (
     ("open-lines-then-close", lambda size: "{\n" * (size // 2) + "}"),
     ("text-open-lines-then-close", lambda size: "a{\n" * (size // 3) + "}"),
 )
+
+
+def grew_nonlinearly(previous: list[float], current: list[float]) -> bool:
+    """Whether CPU cost outgrew the limit between two sizes.
+
+    Each size is judged by its cheapest sample. Contention only ever adds CPU
+    time, so the cheapest is the closest to the matcher's own cost; a median
+    is wrong as soon as most samples are contended (Consiliency/pmcp#400).
+    """
+    return min(current) > min(previous) * GROWTH_LIMIT + CPU_NOISE_S
 
 
 def _line_copy_mutant(text: str) -> str | None:
@@ -61,7 +70,7 @@ def main() -> int:
     inputs = INPUTS[:1] if historical else INPUTS[2:] if mode == "line-copy" else INPUTS
     for input_class, build in inputs:
         rows = []
-        previous = None
+        previous: list[float] | None = None
         for size in SIZES:
             text = build(size)
             assert "{" in text and "}" in text
@@ -88,19 +97,19 @@ def main() -> int:
                     json.dumps({"phase": "sample", **identity, **samples[-1]}),
                     flush=True,
                 )
-            median = statistics.median(sample["process_cpu_s"] for sample in samples)
+            costs = [sample["process_cpu_s"] for sample in samples]
             rows.append(
                 {
                     "size": len(text),
                     "target_size": size,
                     "samples": samples,
-                    "median_cpu_s": median,
+                    "best_cpu_s": min(costs),
                 }
             )
-            if previous is not None and median > previous * GROWTH_LIMIT + CPU_NOISE_S:
+            if previous is not None and grew_nonlinearly(previous, costs):
                 verdict = "nonlinear"
                 break
-            previous = median
+            previous = costs
         else:
             verdict = "linear"
         experiments.append(
