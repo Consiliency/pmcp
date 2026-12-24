@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import logging
 import pathlib
 import traceback
@@ -31,9 +32,13 @@ from pmcp.client.manager import (
     _MAX_DESCRIBED_LEAVES,
     ClientManager,
     ManagedClient,
+    _downstream_error,
     _iter_leaf_exceptions,
     describe_exception,
 )
+from pmcp.manifest.loader import Manifest, ServerConfig
+from pmcp.policy.policy import PolicyManager
+from pmcp.tools.handlers import GatewayTools
 from pmcp.types import (
     LocalMcpServerConfig,
     ResolvedServerConfig,
@@ -236,6 +241,100 @@ class TestTheCallSitesAreWired:
         assert "TimeoutError" in errors[0], errors
         assert "unhandled errors in a TaskGroup" not in errors[0], errors
         assert errors[0] in [record.getMessage() for record in caplog.records]
+
+    @pytest.mark.parametrize("kind", ["scopes", "elicitation"])
+    async def test_provision_reads_sign_in_data_from_a_plain_connect_error(
+        self,
+        kind: str,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """``gateway.provision`` parses the string ``connect_all`` returns.
+        Redacted, a challenge lost its scopes (``missing_auth`` instead of
+        ``insufficient_scope``); cut at 400 characters, elicitation JSON no
+        longer parsed. The log line stays redacted. From the downstream's
+        ``initialize`` error, through the real manager and its retries."""
+        elicitation = {
+            "error": {
+                "code": -32042,
+                "data": {
+                    "elicitationId": "consent-1",
+                    "message": "Please sign in. " * 40,
+                    "url": "https://auth.example/consent?code=opaque-value",
+                },
+            }
+        }
+        if kind == "scopes":
+            text = 'WWW-Authenticate: Bearer scope="files:read files:write"'
+        else:
+            text = json.dumps(elicitation)
+            assert len(text) > 400
+
+        async def _refused(config: object) -> None:
+            raise _downstream_error({"code": -32000, "message": text})
+
+        manager = ClientManager()
+        manager._connect_server = _refused  # type: ignore[assignment,method-assign]
+        manifest = Manifest(
+            version="1.0",
+            cli_alternatives={},
+            servers={
+                "remote-auth": ServerConfig(
+                    name="remote-auth",
+                    description="Remote auth",
+                    keywords=["remote"],
+                    install={},
+                    command="",
+                    args=[],
+                    requires_api_key=False,
+                    transport="streamable-http",
+                    url="https://mcp.example",
+                )
+            },
+            discovery_queue_path=".mcp-gateway/discovery_queue.json",
+        )
+        monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
+        monkeypatch.setattr("pmcp.tools.handlers.load_manifest", lambda **_k: manifest)
+        monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_k: [])
+        tools = GatewayTools(client_manager=manager, policy_manager=PolicyManager())
+
+        with caplog.at_level(logging.ERROR, logger="pmcp.client.manager"):
+            result = await tools.provision({"server_name": "remote-auth"})
+
+        assert result.ok is False
+        if kind == "scopes":
+            assert result.auth_state == "insufficient_scope", result
+            assert result.auth_challenge is not None
+            assert result.auth_challenge.missing_scopes == ["files:read", "files:write"]
+        else:
+            assert result.auth_state == "elicitation_required", result
+            assert result.url_elicitations
+            assert result.url_elicitations[0].elicitation_id == "consent-1"
+        lines = [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("Failed to connect to remote-auth: ")
+        ]
+        assert len(lines) == 1, lines
+        assert "files:read" not in lines[0] and "opaque-value" not in lines[0], lines
+
+    async def test_a_group_returned_by_connect_all_is_still_redacted(self) -> None:
+        """Naming a group's causes must not carry their secrets out."""
+        group = await _group_from_anyio(
+            ConnectionError("refused, Authorization: Bearer abcdef0123456789abcdef")
+        )
+
+        async def _fail(config: object) -> None:
+            raise group
+
+        manager = ClientManager()
+        manager._connect_server = _fail  # type: ignore[assignment,method-assign]
+        config = ResolvedServerConfig(
+            name="srv", source="project", config=LocalMcpServerConfig(command="x")
+        )
+        errors = await manager.connect_all([config], retry=False)
+        assert len(errors) == 1 and "ConnectionError: refused" in errors[0], errors
+        assert "abcdef0123456789abcdef" not in errors[0], errors
 
     def test_no_caught_exception_in_manager_is_stringified_bare(self) -> None:
         """Structural guard: inside `except ... as e`, `e` may not become a

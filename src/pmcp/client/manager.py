@@ -2415,11 +2415,17 @@ class ClientManager:
         errors: list[str] = []
         for config, result in zip(configs, results):
             if isinstance(result, Exception):
-                error_msg = (
-                    f"Failed to connect to {config.name}: {describe_exception(result)}"
-                )
-                logger.error(error_msg)
-                errors.append(error_msg)
+                described = describe_exception(result)
+                logger.error(f"Failed to connect to {config.name}: {described}")
+                # `gateway.provision` reads sign-in data (a `WWW-Authenticate`
+                # challenge, URL elicitation JSON) back out of the returned
+                # string, so a plain error keeps its own text there: redacted
+                # or cut, it no longer parses. A group's own text names
+                # nothing, so its causes are returned as they are logged
+                # (Consiliency/pmcp#365).
+                grouped = next(_iter_leaf_exceptions(result)) is not result
+                returned = described if grouped else exception_text(result)
+                errors.append(f"Failed to connect to {config.name}: {returned}")
 
         self._revision_id = _generate_revision_id()
         self._last_refresh_ts = time.time()

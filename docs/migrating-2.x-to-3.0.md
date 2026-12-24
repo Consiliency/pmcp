@@ -1382,7 +1382,9 @@ The text passes through the auth-diagnostic redactor first. One place still
 prints the old string: the batch-connect line
 `Failed to connect to <server>: unhandled errors in a TaskGroup (1 sub-exception)`,
 which also appears in the CLI's `Error: cannot reach PMCP gateway: …` when
-the gateway is down. The WARNING lines just before it name the cause. A
+the gateway is down. The WARNING lines just before it name the cause. (That
+was so through 4.0.1; the release after it names the cause in that line too,
+see [Consiliency/pmcp#365](https://github.com/Consiliency/pmcp/issues/365).) A
 `gateway.update_server` probe that hangs on Python 3.10 now reports
 `Update probe timed out after 60 seconds.` instead of an empty
 `Failed to run update probe: `.
