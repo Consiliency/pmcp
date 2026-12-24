@@ -234,19 +234,39 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   space. Several single-quoted parameters are not a credential by their number
   alone, so `authorization=none user='bob', retry='2'` is unchanged. Once one
   parameter counts, the whole run is withheld.
-- **Signed URLs (#411).** The values of `X-Amz-Signature`, `X-Goog-Signature`,
-  `x-oss-signature`, `q-signature`, `Signature`, `sig`, `hdnea`, `hdnts` and
-  `hdntl` are withheld in a URL query, in any case, percent-encoded or after an
-  HTML `&amp;`. Whatever the value is, it is withheld: `sig=1` too.
-- **Query names with other joiners (#422, narrow).** A name holding `token`,
-  `api_key`, `password` or `secret` as a whole word is read as if `.`, `+`,
-  space, `-` and brackets were `_`, and an index (`[0]`, `[]`) were absent:
-  `api.key=` as `api_key=` and `user[password]=` as `user_password=`, whose
-  values are withheld whatever they are. A name with a suffix (`token.x=`,
-  `secret.name=`) counts only when its value looks like a credential:
-  `secret.name=prod-database` is withheld and `token.x=quokka` is kept. That is
-  narrower than the `_` spelling, which the base pass always withholds
-  (`token_x=quokka`).
+- **Signed URLs (#411).** The values of `Signature`, `X-Signature`,
+  `X-<vendor>-Signature` (AWS, Google Cloud Storage, Alibaba OSS, Volcengine
+  TOS), `q-signature`, `sig`, `hdnea`, `hdnts`, `hdntl` and `__gda__` are
+  withheld in a URL query, in any case, percent-encoded, after an HTML `&amp;`,
+  with other joiners (`X_Amz_Signature`, `__hdnea__`) or an index (`sig[]`).
+  Whatever the value is, it is withheld: `sig=1` too. A name ending in `hmac`
+  or `sign`, or in `signature` after any other word, counts only over a hex
+  digest (32 digits or more), so `hmac=sha256` and `sign=leo` are kept.
+- **Relative URLs (#411).** All of these names, and those below, are also read
+  in a query without `http(s)://`: `/a?sig=...`, `//host/a?...`, `wss://...`
+  and a query on its own (`?sig=...`). The `?` must follow a path with a `/` in
+  it or start its word, so `ready?sig=1` is prose, and it must not follow a
+  bracket or quantifier, as in a regular expression (`/v1/(?:token)=`). A
+  known limit: a value runs to the next `&`, `#`, space, quote or backtick, so
+  in `path=/a?sig=1,status=500` and `|/a?sig=1|200|` the text after the `,` or
+  `|` goes with it. Neither can end a value: a password or an Akamai token can
+  hold both, and the rest of it would show.
+- **Query names with other joiners (#422).** A name is percent-decoded up to
+  three times (`token%252Ex`), an index (`[0]`, `[]`) is dropped, and any run
+  of characters other than letters and digits is read as `_`. Then:
+  - `token`, `api_key`, `password`, `passwd` and `secret` as a whole word:
+    `api.key=` is read as `api_key=` and `user[password]=` as
+    `user_password=`, whose values are withheld whatever they are. A name with
+    a suffix (`token.x=`, `secret.name=`) counts only when its value looks like
+    a credential: `secret.name=prod-database` is withheld and `token.x=quokka`
+    is kept. That is narrower than the `_` spelling, which the base pass always
+    withholds (`token_x=quokka`);
+  - `pwd`, `jwt` and `private_key` as the last word: any value.
+    `private.key.path=` and `jwt.issuer=` are kept;
+  - `access_key`, `session_id` and `credential` as the last word: a value that
+    looks like a credential. `access_key=readonly`, `session[id]=12` and
+    `credentials[]=include` are kept. No rule read `access_key` before, so it
+    counts in its plain spellings (`access_key`, `accessKey`) too.
 - **Where a named value ends (#411, #422).** At the end of its URL or
   parameter, or at a JSON escape (`\n`, `\t`, `\"`, `\\`) when a double quote
   has opened a string before the URL in that layer of the text. That string
@@ -265,7 +285,18 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   as search words (`q=iPhone+15+Pro+Max+256GB`) is kept. A piece reads as one
   when it has four characters or fewer, or at most one number and two cased
   words, so a query the shape rule takes is withheld when one word has more
-  (`q=DDR5+6000MHz+32GB+2x16GB`).
+  (`q=DDR5+6000MHz+32GB+2x16GB`). Two cases beside that one:
+  - a secret can be the query's name: `?BNVOQ9Al+x7Kp2QzR=` is one base64
+    token whose padding reads as the `=` of a pair. A name with a `+` or `%2B`
+    is judged like a value;
+  - the digits of `%20` can make the shape rule take one piece of a secret it
+    does not take whole (`tI+OIyy9DwcB` came out as `tI%[REDACTED]`). The value
+    then goes whole, unless it is not base64 (`version=1.2.3.dev4+g3f9ab12c`)
+    or a piece of it is a word of three letters or more (`q=order+A1b2C3d4`
+    keeps `order`) or a commit id. This applies only to the `http(s)://` URLs
+    the base pass rewrites. A `+` does not split a value in
+    `GET /a?version=...`, but an encoded one can: `/a?state=BNVOQ9Al%2Bx7Kp2QzR%3D`
+    still shows `BNVOQ9Al`.
 
 Left visible on purpose:
 
@@ -274,9 +305,13 @@ Left visible on purpose:
   signature. A value that has a credential's own shape (a real `AKIA…` id) is
   still withheld by the shape rules. `GoogleAccessId` is of the same kind, but
   the base pass withholds it (it reads the `sid` in the name), as before;
-- weak `key` names: `x-key`, `sort-key`, `key[0]`;
-- a signature in a relative URL (`GET /a?X-Amz-Signature=…`): the URL rules
-  read absolute URLs only;
+- weak names with other joiners or an index: `x-key`, `sort-key`, `key[0]`,
+  `code[0]`, `session[0]`, `ticket[0]`, `sid[0]`, `auth[0]`, `tenant.id`. They
+  often hold ordinary data (`code[]=SKU-12345`, `ticket[0]=OPS-12345`);
+- generic names that a CDN or server can be set up to sign with: `md5`,
+  `hash`, `verify`, `st`. A checksum has the same shape;
+- a query after a word with no `/` (`index.php?sig=…`) without `http(s)://`, and
+  a relative URL inside such a query (`index.php?u=/a?sig=…`);
 - a suffixed strong name whose value is a plain word (`token.x=quokka`);
 - a single-quoted value that is one single-case or Titlecase word
   (`response='qzhunterwombat'`), as for a bare one;
