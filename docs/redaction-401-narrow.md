@@ -384,9 +384,8 @@ If the output is not a JSON document even with every piece put back, its strings
 cannot be read, and nothing is put back. The result is then a string, as before.
 
 Check 2 adds no redaction. What the passes print respelled or in clear stays as
-they print it: `?v=1\nghp_…` is still `?v=1%5Cnghp_…`, because the default
-pattern does not match a token right after an escaped line break, with or without
-a URL. Unlike the restore above, this one survives redactions on other lines.
+they print it. Unlike the restore above, this one survives redactions on other
+lines.
 
 A URL is **not** ended at an escaped quote. The backslash before the quote that
 ends a URL stays `%5C` unless the restore above applies, so the dict-to-string
@@ -428,7 +427,9 @@ document inside it that quoted the value does not parse.
 
 A key with no space between it and a URL before it is not covered
 (`?v=1\npassword="x"`): the URL pass takes the backslash with the line, and the
-result is a string, as before.
+result is a string, as before. The result is also still a string when something
+else in it breaks the document, such as a URL with a query right before a quote
+(Consiliency/pmcp#483), wherever that stands.
 
 Because the later rules still read the text without the backslash, they can
 withhold more beside such a value than in a result without one: a key that looks
