@@ -3163,25 +3163,26 @@ class ClientManager:
         reader stopped at an oversized SSE event
         (`_close_after_sse_overflow`): the text for the server's status.
         That connection is finished whatever its close does, and its server
-        was not disconnected on purpose, so three things differ:
+        was not disconnected on purpose, so two things differ:
 
         * a transport whose exit raises is forgotten all the same, where a
           deliberate disconnect keeps the client and reports the failure
           (the result is still ``False`` with the described failure);
-        * the registries are written only while the name's client is still
-          this connection. A deliberate disconnect that was cancelled while
-          it waited for this teardown has removed the client by then, and
-          whoever called it may have withdrawn the server since: nothing is
-          registered, restored or recorded under the name after that, on
-          the cancelled path or the other;
         * the server stays startable on demand whatever its config's source
           (`_keep_startable`), on the cancelled path too, and its status
           carries the reason. Unless another config has been published for
           the name: the replaced one is then not registered again, for any
           source.
 
-        A deliberate disconnect (no ``overflow_reason``) does none of this:
-        its bookkeeping is `_forget_disconnected`, always.
+        A deliberate disconnect (no ``overflow_reason``) does neither: its
+        bookkeeping is `_forget_disconnected`.
+
+        Either way the registries are written only while the name's client is
+        still this connection (`_record_disconnected`). Another disconnect
+        that was cancelled while it waited for this one has removed the client
+        by then, and whoever called it may have withdrawn the server since:
+        nothing is registered, restored or recorded under the name after that,
+        on the cancelled path or the other (Consiliency/pmcp#359).
         """
         self._cancel_auth_check(name)
         managed = self._clients.get(name)
@@ -3218,7 +3219,6 @@ class ClientManager:
                     status.pending_request_count = 0
             return (True, cancelled, None)
 
-        config = managed.config
         managed.status.status = ServerStatusEnum.OFFLINE
         managed.status.pending_request_count = 0
 
@@ -3241,22 +3241,26 @@ class ClientManager:
             # without awaiting.
             self._abandon_client_io(name, managed)
             self._cancel_background_tasks_now(server_name=name)
-            if overflow_reason is None:
-                self._forget_disconnected(name, config)
-            elif self._clients.get(name) is managed:
-                kept = None if self._superseded(config) else config
-                self._forget_disconnected(name, kept)
-                self._keep_startable(name, kept)
-                self._servers[name].last_error = overflow_reason
+            self._record_disconnected(name, managed, overflow_reason)
             raise
+        self._record_disconnected(name, managed, overflow_reason)
+        return (closed is None, cancelled, closed)
+
+    def _record_disconnected(
+        self, name: str, managed: ManagedClient, overflow_reason: str | None
+    ) -> None:
+        """The registry writes that end `_disconnect_server_locked`, on both
+        of its paths; only while ``managed`` is still the name's client."""
+        if self._clients.get(name) is not managed:
+            return
+        config = managed.config
         if overflow_reason is None:
             self._forget_disconnected(name, config)
-        elif self._clients.get(name) is managed:
-            kept = None if self._superseded(config) else config
-            self._forget_disconnected(name, kept)
-            self._keep_startable(name, kept)
-            self._servers[name].last_error = overflow_reason
-        return (closed is None, cancelled, closed)
+            return
+        kept = None if self._superseded(config) else config
+        self._forget_disconnected(name, kept)
+        self._keep_startable(name, kept)
+        self._servers[name].last_error = overflow_reason
 
     async def _close_or_terminate(
         self, name: str, managed: ManagedClient
@@ -5489,7 +5493,7 @@ class ClientManager:
         if task is not None and not task.done():
             return
         task = asyncio.create_task(
-            self._reconnect_loop(name, config),
+            self._reconnect_loop(name, config, managed=self._clients.get(name)),
             name=f"reconnect-{name}",
         )
         self._reconnect_tasks[name] = task
@@ -5501,12 +5505,23 @@ class ClientManager:
 
         task.add_done_callback(clear_reconnect)
 
-    async def _reconnect_loop(self, name: str, config: ResolvedServerConfig) -> None:
+    async def _reconnect_loop(
+        self,
+        name: str,
+        config: ResolvedServerConfig,
+        *,
+        managed: ManagedClient | None = None,
+    ) -> None:
         """Attempt to reconnect a crashed server with exponential back-off.
 
         Tries up to 3 times with 5 s / 15 s / 30 s delays. Gives up if another
         caller has already brought the server back online.
+
+        ``managed`` is the connection that crashed (default: the name's client
+        now). This loop ends that one's ``reconnecting`` flag, and its own
+        registry entry, never a replacement's.
         """
+        crashed = managed if managed is not None else self._clients.get(name)
         delays = [5.0, 15.0, 30.0]
         try:
             for attempt, delay in enumerate(delays, start=1):
@@ -5586,9 +5601,10 @@ class ClientManager:
                 f"[{name}] all reconnect attempts failed; server remains offline"
             )
         finally:
-            self._reconnect_tasks.pop(name, None)
-            if managed := self._clients.get(name):
-                managed.reconnecting = False
+            if self._reconnect_tasks.get(name) is asyncio.current_task():
+                self._reconnect_tasks.pop(name, None)
+            if crashed is not None:
+                crashed.reconnecting = False
 
     async def _read_sse(
         self, name: str, managed: ManagedClient, read_stream: Any
@@ -6402,11 +6418,19 @@ class ClientManager:
             self._abandon_client_io(name, managed)
             raise
         finally:
-            self._forget_client(name)
+            self._forget_client(name, managed)
 
-    def _forget_client(self, name: str) -> None:
+    def _forget_client(self, name: str, managed: ManagedClient | None = None) -> None:
+        """Drop ``name``'s client, status entry and indexes. With ``managed``,
+        only what belongs to that connection: a teardown that finishes late
+        must not remove the client that replaced it, which would then run
+        without being known as online (Consiliency/pmcp#359)."""
+        current = self._clients.get(name)
+        if managed is None or self._servers.get(name) is managed.status:
+            self._servers.pop(name, None)
+        if managed is not None and current is not None and current is not managed:
+            return
         self._clients.pop(name, None)
-        self._servers.pop(name, None)
         self._remove_server_indexes(name)
 
     async def _cleanup_client_io(self, name: str, managed: ManagedClient) -> None:
@@ -6750,7 +6774,7 @@ class ClientManager:
             status.status = ServerStatusEnum.ERROR
             status.last_error = _handshake_error(e)
             self._abandon_client_io(name, managed)
-            self._forget_client(name)
+            self._forget_client(name, managed)
             raise
         except Exception as e:
             status.status = ServerStatusEnum.ERROR
