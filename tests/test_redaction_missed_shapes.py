@@ -59,14 +59,13 @@ def _assert_url_kept(text: str, depth: int) -> None:
     x = dumps(text, depth)
     for name, run in BENIGN_SURFACES.items():
         out, oracle = run(x), BENIGN_ORACLES[name](x)
-        if name == "POd":
-            printed = oracle if isinstance(oracle, str) else json.dumps(oracle)
+        if name == "POd" and isinstance(oracle, dict):
             printed = re.sub(
                 r"((?:%5C)+)ud83c\1udf89",
                 lambda match: match.group().replace("%5C", "\\"),
-                printed,
+                json.dumps(oracle),
             )
-            oracle = printed if isinstance(oracle, str) else json.loads(printed)
+            oracle = json.loads(printed)
         assert "REDACTED" not in str(oracle), name
         assert out in (oracle, {"t": x} if name == "POd" else x), name
 
@@ -748,13 +747,16 @@ def test_text_that_cannot_be_encoded_does_not_raise(
 @pytest.mark.parametrize("depth", DEPTHS)
 @pytest.mark.parametrize("lone", ["\ud800", "\udc00", "\udf89\ud83c"])
 def test_a_raw_lone_surrogate_does_not_raise(lone: str, depth: int) -> None:
-    """Not in JSON: the character itself. Not in an `https://` URL at depth 0,
-    which the base pass refuses to encode, nor for a string result, whose size
-    is counted in UTF-8: both raise without these rules too."""
+    """Not in JSON: the character itself. In a text it comes back as U+FFFD
+    (`pmcp.parsing.encodable`); in a structured result it is unchanged."""
     for query in (f"q=a+{lone}", f"{lone}+a=1", f"q={lone}+a&page=2"):
         x = dumps(f"GET /s?{query}", depth)
         for name in ("E", "P", "POd") if depth == 0 else BENIGN_SURFACES:
-            assert BENIGN_SURFACES[name](x) == BENIGN_ORACLES[name](x), name
+            expected = BENIGN_ORACLES[name](x)
+            if name in ("E", "P") and depth == 0:
+                # text that cannot be encoded comes back as U+FFFD
+                expected = x.replace(lone, "\ufffd" * len(lone))
+            assert BENIGN_SURFACES[name](x) == expected, name
 
 
 def test_a_url_the_base_pass_refuses_does_not_raise() -> None:
@@ -767,7 +769,7 @@ def test_a_url_the_base_pass_refuses_does_not_raise() -> None:
 def test_a_structured_result_with_an_emoji_in_a_search() -> None:
     payload = {"url": "https://h.test/s?q=happy+birthday+\U0001f389"}
     out = PolicyManager().process_output(payload, redact=True)["result"]
-    assert out == {"url": "https://h.test/s?q=happy%20birthday%20%5Cud83c%5Cudf89"}
+    assert out == {"url": "https://h.test/s?q=happy%20birthday%20\U0001f389"}
 
 
 def test_mutant_no_search_word_guard(monkeypatch: pytest.MonkeyPatch) -> None:
