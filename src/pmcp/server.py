@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -49,6 +50,7 @@ from pmcp.argument_errors import (
     exception_text,
     install_log_scrubber,
     safe_exc_info,
+    safe_traceback_text,
 )
 from pmcp.env_store import (
     bind_project_root,
@@ -61,7 +63,7 @@ from pmcp.secret_registry import (
     redact_registered_in,
 )
 from mcp.shared.exceptions import MCPError
-from pmcp.client.manager import ClientManager
+from pmcp.client.manager import ClientManager, DownstreamError
 from pmcp.client.modern_partitions import (
     OWNER,
     RequestLocal,
@@ -80,6 +82,8 @@ from pmcp.client.modern_adapter import (
     ModernInternalError,
     ModernPeerError,
 )
+from pmcp.client.result_guard import UnsupportedResult
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.config.guidance import GuidanceConfig, load_guidance_config
 from pmcp.config.loader import (
     startup_skip_message,
@@ -126,7 +130,12 @@ from pmcp.scoped_advisor_audit import (
 from pmcp.skills.upstream import FirstPartyRoute, SkillsStatus
 from pmcp.subscriptions import BusCatalogEventSink
 from pmcp.summary import generate_capability_summary
-from pmcp.sdk_rejections import PMCP_HANDLER_MARK
+from pmcp.sdk_rejections import (
+    PMCP_HANDLER_MARK,
+    PMCP_LOG_LEVEL_ATTRIBUTE,
+    PMCP_REASON_ATTRIBUTE,
+    PMCP_TRACEBACK_ATTRIBUTE,
+)
 from pmcp.tools.handlers import (
     GATEWAY_TOOL_INPUT_MODELS,
     GatewayTools,
@@ -138,6 +147,7 @@ from pmcp.types import (
     GatewayDiagnosticsInfo,
     InvokeInput,
     ResourceInfo,
+    ServerStatusEnum,
 )
 from pmcp.waits import bounded_wait
 
@@ -222,6 +232,100 @@ def _listed_resource(resource: ResourceInfo, listed_uri: str) -> Resource:
     return Resource(**fields)
 
 
+class _RequestRefused(ValueError):
+    """A resource read or prompt get this module refuses. Its text is
+    pmcp's, written for the caller; it may name the URI or prompt the caller
+    asked for."""
+
+
+class _GatewayFault(ValueError):
+    """A request pmcp should have served and could not. Fixed text."""
+
+
+#: The exceptions whose own text pmcp has reviewed for callers: fixed text or
+#: a fixed reason, and `DownstreamError`, whose text is the downstream's own
+#: message once `pmcp.client.manager._downstream_error` has withheld the SDK's.
+#: Matched by exact class: a subclass's text is not one pmcp reviewed.
+_REVIEWED_REASONS: tuple[type[Exception], ...] = (
+    _RequestRefused,
+    _GatewayFault,
+    DownstreamError,
+    ResourceReadRefused,
+    ScopedAdvisorAuditError,
+    SseEventLimitExceeded,
+    UnknownResource,
+    UnsupportedResult,
+)
+
+#: Those of them that are failures, not refusals, and the level each is logged
+#: at (`PMCP_LOG_LEVEL_ATTRIBUTE`): pmcp's own, and a downstream's.
+_FAILURE_LEVELS: dict[type[Exception], int] = {
+    _GatewayFault: logging.ERROR,
+    ScopedAdvisorAuditError: logging.ERROR,
+    SseEventLimitExceeded: logging.WARNING,
+}
+
+#: `ClientManager._fail_oversized_line`'s text.
+_OVERSIZED_LINE = re.compile(
+    r"Downstream response exceeded the [0-9]+-byte stdout line limit and was "
+    r"dropped; the server stays connected\. Raise PMCP_STDIO_READ_LIMIT or "
+    r"reduce the tool's output size\."
+)
+
+
+def _is_manager_failure(
+    kind: type[Exception],
+    text: str,
+    server_name: str,
+    method: str,
+    prompt_id: str | None,
+) -> bool:
+    """Whether an exception of class ``kind`` and text ``text`` is one of the
+    failures `ClientManager` reports as a builtin exception for a request to
+    ``server_name``: the exact class and the whole text, whose only parts are
+    the server's name, the method, a status word, a byte count and the prompt
+    the caller named. A builtin exception raised by anything else (an
+    `OSError` naming a path, say) is not one."""
+    if kind is ValueError:
+        return prompt_id is not None and text == f"Unknown prompt: {prompt_id}"
+    if kind is Exception:
+        return _OVERSIZED_LINE.fullmatch(text) is not None
+    if kind is ConnectionError:
+        return text == f"Server {server_name} disconnected"
+    if kind is TimeoutError:
+        return text == f"Request {method} timed out"
+    if kind is RuntimeError:
+        return text in {
+            "Process not running",
+            "Remote stream not connected",
+            f"Server {server_name} is not connected",
+            *(f"Server {server_name} is {status.value}" for status in ServerStatusEnum),
+        }
+    return False
+
+
+async def _proxied(
+    work: Awaitable[Any], server_name: str, method: str, prompt_id: str | None = None
+) -> Any:
+    """Await a request to a downstream server. The manager's own failures are
+    marked with their text, for `_described_errors`; every exception keeps its
+    class and is raised as it is."""
+    try:
+        return await work
+    except Exception as error:
+        # Matched as the manager wrote it, sent as `exception_text` renders it:
+        # a name with a control character or a registered secret in it is
+        # rewritten there, and would no longer match.
+        if safe_exc_info(error) is not None:
+            if _is_manager_failure(
+                type(error), str(error), server_name, method, prompt_id
+            ):
+                setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
+                if type(error) is not ValueError:  # not the unknown prompt
+                    setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, logging.WARNING)
+        raise
+
+
 def _described_errors(handler: Any) -> Any:
     """Wrap a request handler so an exception it lets escape never carries a
     validation or parse error's text to the caller (Consiliency/pmcp#297,
@@ -231,19 +335,34 @@ def _described_errors(handler: Any) -> Any:
     (`mcp/shared/jsonrpc_dispatcher.py` `handler_exception_to_error_data`):
     an `MCPError` carries its own `ErrorData`; a bare pydantic
     `ValidationError` becomes `-32602 "Invalid request parameters"` with no
-    text; anything else becomes `code=0, message=str(e)`, which is where a
-    wrapper such as `ValueError(f"... {e}") from e` sends the value. When
-    the chain holds a validation or parse error, the replacement keeps that
-    mapping's code and changes only the text:
+    text. Anything else depends on the SDK and the protocol era. On a
+    handshake-era connection SDK 2.2 and 2.3 send `code=0, message=str(e)`,
+    which is where a wrapper such as `ValueError(f"... {e}") from e` sends
+    the value, and SDK 2.4 sends `-32603 "Internal server error"`. On the
+    modern era every SDK sends the latter.
+
+    So that a caller on SDK 2.4 still learns why pmcp refused, an exception
+    whose text pmcp has reviewed (`_REVIEWED_REASONS`, `_proxied`, and the
+    description below) carries it in `PMCP_REASON_ATTRIBUTE`. The mapping
+    pmcp installs (`pmcp.sdk_rejections`) sends it on a handshake-era
+    connection with code 0, on every SDK: what SDK 2.2 and 2.3 send anyway,
+    but rendered by `exception_text` (registered secrets redacted, terminal
+    control characters escaped).
+    An exception that is not marked is unexpected, and is left to the SDK.
+    The SDK logs an exception only when it maps it itself, so that mapping
+    logs a marked one, at the level set here. A replacement is logged as an
+    error, with the traceback of the exception it replaced.
+
+    When the chain holds a validation or parse error, the replacement keeps
+    the mapping's code and changes only the text:
     - an `MCPError` keeps its code, with the structural description as its
       message and no `data` (rev 23);
     - a bare `ValidationError` keeps `-32602`, now with the structural
       description;
-    - anything else is a `ValueError` of its description (the SDK's
-      `code=0`).
+    - anything else is a `ValueError` of its description (code 0).
 
     The replacement is raised outside the `except`, so it chains nothing.
-    Every other exception passes unchanged.
+    Every other exception passes with its class and text unchanged.
     """
     import functools
     import inspect
@@ -295,6 +414,10 @@ def _described_errors(handler: Any) -> Any:
             # (`pmcp.sdk_rejections`) passes it unchanged (rev 20).
             setattr(error, PMCP_HANDLER_MARK, True)
             if safe_exc_info(error) is not None:
+                if type(error) in _REVIEWED_REASONS:
+                    setattr(error, PMCP_REASON_ATTRIBUTE, exception_text(error))
+                    level = _FAILURE_LEVELS.get(type(error), logging.INFO)
+                    setattr(error, PMCP_LOG_LEVEL_ATTRIBUTE, level)
                 raise
             described = exception_text(error)
             if isinstance(error, MCPError):
@@ -309,6 +432,10 @@ def _described_errors(handler: Any) -> Any:
                 replacement = MCPError(INVALID_PARAMS, described)
             else:
                 replacement = ValueError(described)
+                setattr(replacement, PMCP_REASON_ATTRIBUTE, described)
+                setattr(replacement, PMCP_LOG_LEVEL_ATTRIBUTE, logging.ERROR)
+                frames = safe_traceback_text(error)
+                setattr(replacement, PMCP_TRACEBACK_ATTRIBUTE, frames)
         setattr(replacement, PMCP_HANDLER_MARK, True)
         raise replacement
 
@@ -1416,18 +1543,20 @@ class GatewayServer:
             # downstream copy of it is reachable only in qualified form.
             if uri_str == GUIDANCE_RESOURCE_URI:
                 if not self._policy_manager.is_resource_allowed(GUIDANCE_RESOURCE_ID):
-                    raise ValueError("Resource blocked by policy")
+                    raise _RequestRefused("Resource blocked by policy")
                 if not self._guidance_config.include_methodology_resource:
-                    raise ValueError("Code execution guidance resource is disabled")
+                    raise _RequestRefused(
+                        "Code execution guidance resource is disabled"
+                    )
 
                 # Read the guidance markdown file
                 guidance_path = (
                     Path(__file__).parent / "resources" / "code_execution_guide.md"
                 )
                 if not guidance_path.exists():
-                    raise ValueError("Code execution guide not found")
+                    raise _GatewayFault("Code execution guide not found")
 
-                with open(guidance_path) as f:
+                with open(guidance_path, encoding="utf-8") as f:
                     content = f.read()
 
                 return [
@@ -1484,7 +1613,7 @@ class GatewayServer:
                     known_server_names=self._client_manager.known_server_names(),
                 )
             except UnknownResource:
-                raise ValueError(f"Unknown resource: {uri_str}") from None
+                raise _RequestRefused(f"Unknown resource: {uri_str}") from None
             except ResourceReadRefused as refused:
                 # Two origins list this bare URI. If the policy hides every
                 # one of them, the answer is what a nonexistent URI gets: an
@@ -1496,7 +1625,7 @@ class GatewayServer:
                     if entry.uri == uri_str
                 )
                 if hidden:
-                    raise ValueError(f"Unknown resource: {uri_str}") from None
+                    raise _RequestRefused(f"Unknown resource: {uri_str}") from None
                 raise
 
             # A bare (unqualified) URI resolves from the whole catalog, so a
@@ -1511,7 +1640,7 @@ class GatewayServer:
                 and decode_qualified_resource_uri(uri_str) is None
                 and _is_modern_target(self._client_manager, resolved.resource_id)
             ):
-                raise ValueError(f"Unknown resource: {uri_str}")
+                raise _RequestRefused(f"Unknown resource: {uri_str}")
             # The modern origin's stage-2 order first: route, then policy
             # (server and resource), then an installed peer -- -31004 with
             # data.reason (v14 MODERN M1b part 2).
@@ -1530,14 +1659,20 @@ class GatewayServer:
                 self._policy_manager.is_server_allowed(resolved.server_name)
                 and self._policy_manager.is_resource_allowed(resolved.resource_id)
             ):
-                raise ValueError("Resource blocked by policy")
+                raise _RequestRefused("Resource blocked by policy")
 
             # The origin must already be online. A resource read never
             # connects, lazy-starts, provisions or reconnects a server.
             if not self._client_manager.is_resource_origin_online(resolved.server_name):
                 raise ResourceReadRefused("not_connected")
 
-            result = await _modern_wire(self._client_manager.read_resource(resolved))
+            result = await _modern_wire(
+                _proxied(
+                    self._client_manager.read_resource(resolved),
+                    resolved.server_name,
+                    "resources/read",
+                )
+            )
             # Exact-value redaction of resolved secrets (Consiliency/pmcp#487
             # plan 3.7), unconditional -- of everything but the blobs the
             # manager admitted, which are forwarded byte-identical.
@@ -1588,7 +1723,7 @@ class GatewayServer:
                     if processed["truncated"] and not processed["result"]:
                         # Even the marker could not fit. An empty resource
                         # would be indistinguishable from a valid empty file.
-                        raise ValueError("Resource text exceeds output limit")
+                        raise _RequestRefused("Resource text exceeds output limit")
                     converted.append(
                         TextResourceContents(
                             uri=item_uri,
@@ -1701,10 +1836,15 @@ class GatewayServer:
                 self._policy_manager.is_prompt_allowed(name)
                 and self._policy_manager.is_server_allowed(prompt_server)
             ):
-                raise ValueError(f"Prompt blocked by policy: {name}")
+                raise _RequestRefused(f"Prompt blocked by policy: {name}")
 
             result = await _modern_wire(
-                self._client_manager.get_prompt(name, arguments)
+                _proxied(
+                    self._client_manager.get_prompt(name, arguments),
+                    prompt_server,
+                    "prompts/get",
+                    prompt_id=name,
+                )
             )
             result = redact_registered_in(result)
 
