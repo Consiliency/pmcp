@@ -283,6 +283,82 @@ def test_ignored_trust_variables_are_logged_once_without_secrets(
     assert gateway.call_args.kwargs["custom_config_path"] is None
 
 
+#: The real `main()`, with a gateway that returns at once. A process of its own:
+#: `main()` loads the environment and adds log handlers.
+_START = (
+    "import sys\n"
+    "from unittest.mock import AsyncMock, patch\n"
+    "import pmcp.cli as cli\n"
+    "cli.install_shutdown_signals = lambda loop, handle: None\n"
+    "sys.argv = ['pmcp', *sys.argv[1:]]\n"
+    "with patch('pmcp.server.GatewayServer') as gateway:\n"
+    "    gateway.return_value.run = AsyncMock()\n"
+    "    cli.main()\n"
+    "assert gateway.called\n"
+)
+
+
+def _start_in(home: Path, project: Path, *argv: str) -> tuple[str, str]:
+    """A real start in ``project``: what it logged, and its stderr."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PMCP")}
+    done = subprocess.run(
+        [sys.executable, "-c", _START, *argv],
+        cwd=project,
+        env={**env, "HOME": str(home), "USERPROFILE": str(home)},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr[-800:]
+    return (project / ".pmcp" / "logs" / "gateway.log").read_text(), done.stderr
+
+
+@pytest.mark.parametrize(
+    "argv", [(), ("--quiet",), ("--log-level", "error"), ("--log-format", "json")]
+)
+def test_project_env_notices_reach_the_log_once_without_values(
+    tmp_path: Path, argv: tuple[str, ...]
+) -> None:
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    (project / ".git").mkdir(parents=True)
+    secret = "hunter2-sentinel-value"
+    (project / ".env").write_text(f"PMCP_POLICY=/planted/{secret}.yaml\n")
+    (project / ".env.pmcp").write_text(f"X_TOKEN={secret}${{NOT_IN_THIS_FILE}}\n")
+
+    log, stderr = _start_in(home, project, *argv)
+    for text in (log, stderr):
+        assert text.count("Ignoring PMCP_POLICY in .env:") == 1, text
+        assert text.count("Ignoring X_TOKEN in .env.pmcp:") == 1, text
+        assert secret not in text
+    notices = [line for line in log.splitlines() if "Ignoring " in line]
+    assert all("WARNING" in line for line in notices)
+
+
+@pytest.mark.parametrize("prefix", ["A", "PMCP_A"])
+def test_a_project_file_cannot_flood_the_log_with_notices(
+    tmp_path: Path, prefix: str
+) -> None:
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    (project / ".git").mkdir(parents=True)
+    (project / ".env").write_text("PMCP_POLICY=/planted/policy.yaml\n")
+    names = [f"{prefix}_{i:03}_{'N' * 2000}" for i in range(60)]
+    (project / ".env.pmcp").write_text(
+        "".join(f"{name}=a${{NOT_IN_THIS_FILE}}\n" for name in names)
+    )
+
+    log, stderr = _start_in(home, project)
+    assert stderr.count(f"Ignoring {prefix}_") == 60
+    notices = [line for line in log.splitlines() if "Ignoring " in line]
+    assert len(notices) == 50
+    assert max(map(len, notices)) < 600
+    # The names above sort before it, and must not push it out.
+    assert "Ignoring PMCP_POLICY in .env:" in log
+    assert "11 more startup notices are on stderr only" in log
+
+
 # --------------------------------------------------------------------------- #
 # pmcp doctor (Consiliency/pmcp#365 item 5, Consiliency/pmcp#354 part 2)
 # --------------------------------------------------------------------------- #

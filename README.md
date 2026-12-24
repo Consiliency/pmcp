@@ -1505,7 +1505,7 @@ Create `~/.claude/gateway-guidance.yaml`:
 guidance:
   level: "minimal"  # Options: "off", "minimal", "standard"
 
-  layers:
+  layers:                    # set by `level`; values here have no effect
     mcp_instructions: true   # L0 philosophy
     code_hints: true         # L1 hints
     code_snippets: false     # L2 examples (default: off)

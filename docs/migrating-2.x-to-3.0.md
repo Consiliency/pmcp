@@ -121,10 +121,12 @@ log is `~/.pmcp/logs/gateway.log`.
    The first command shows every WARNING that 3.0 adds or rewords in the log
    file: anything pmcp ignored (project files, invalid version pins, malformed
    config, overlay entries it cannot use) and every package-runner start, install
-   and update probe. The
-   "Ignoring PMCP_…" lines for `PMCP_*` variables set in a `.env` file go only
-   to the gateway's stderr, not to `gateway.log`; the `journalctl` line catches
-   them for a service, or watch the terminal for a gateway you started by hand.
+   and update probe. Through
+   4.0.1, the "Ignoring PMCP_…" lines for `PMCP_*` variables set in a `.env`
+   file go only to the gateway's stderr, not to `gateway.log`; the `journalctl`
+   line catches them for a service, or watch the terminal for a gateway you
+   started by hand. After 4.0.1, the ones printed at startup are in
+   `gateway.log` too.
 
    The first command reads a service's log. For a gateway started from a
    checkout, read `<checkout>/.pmcp/logs/gateway.log` instead. `pmcp logs`
@@ -256,7 +258,7 @@ Ignoring PMCP_CONFIG=/path/to/config.json: it was set by a project file (.env or
 The gateway checks these at startup and prints the result on stderr, so for a
 service look in `journalctl --user -u pmcp`. `PMCP_MANIFEST_PATH`, and
 `PMCP_CONFIG` as read by `pmcp status`, are logged at WARNING in
-`gateway.log` too.
+`gateway.log` too. After 4.0.1, so are the others.
 
 **What changed.** These three variables choose which manifest, config and
 policy pmcp uses. pmcp now honours them only when they came from your own

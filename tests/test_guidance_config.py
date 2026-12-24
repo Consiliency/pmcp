@@ -415,6 +415,11 @@ class TestGuidanceConfigEdgeCases:
         # "minimal" level should keep snippets OFF
         assert config.layers.code_snippets is False
 
+    def test_the_schema_says_that_level_overwrites_layers(self) -> None:
+        field = GuidanceConfig.model_json_schema()["properties"]["layers"]
+        assert "'level'" in field["description"]
+        assert "overwrites" in field["description"]
+
 
 class TestCustomInstructions:
     """Tests for custom_instructions field."""

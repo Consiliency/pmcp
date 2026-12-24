@@ -22,7 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import find_dotenv
 from pmcp.argument_errors import exception_text, safe_exc_info
-from pmcp import package_approvals, trust_store
+from pmcp import env_store, package_approvals, trust_store
 from pmcp.atomic_write import atomic_write, is_absent
 from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
 from pmcp.cli_commands.doctor import (
@@ -100,8 +100,11 @@ class _JsonFormatter(logging.Formatter):
 
 def setup_logging(
     level: str, log_to_file: bool = True, log_format: str = "text"
-) -> None:
-    """Configure logging with optional file output."""
+) -> logging.Handler | None:
+    """Configure logging with optional file output.
+
+    Returns the log file's handler, or ``None`` when nothing is logged to a file.
+    """
     log_level = getattr(logging, level.upper(), logging.INFO)
     text_format = "[%(asctime)s] [%(levelname)s] %(message)s"
     date_format = "%Y-%m-%dT%H:%M:%S"
@@ -132,9 +135,56 @@ def setup_logging(
             file_handler.setLevel(log_level)
             file_handler.setFormatter(formatter)
             logging.getLogger().addHandler(file_handler)
+            return file_handler
         except Exception:
             # If we can't write logs, continue without file logging
             pass
+    return None
+
+
+#: How many startup notices are copied to the log, and how much of each. A
+#: checkout chooses their number and the names in them, and the log rotates:
+#: without a limit, one file could push out the operator's earlier log.
+_MAX_STARTUP_NOTICES = 50
+_MAX_STARTUP_NOTICE_CHARS = 500
+
+
+def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
+    """Copy the credential-file notices of the startup load to the log file.
+
+    ``main()`` loads those files before the arguments are parsed, so what pmcp
+    ignored or refused in a project's ``.env`` or ``.env.pmcp`` was printed to
+    stderr before there was a log (Consiliency/pmcp#365). They go to the file
+    alone, because stderr has each line already, and as warnings whatever the
+    log level, so ``--quiet`` does not keep them out of the log. The messages
+    are value-free where they are made (``env_store.store_refusal``,
+    ``env_store.describe_ignored_store_env_var``).
+    """
+    if log_file is None:
+        return
+    notices = logging.getLogger(f"{__name__}.startup_files")
+    notices.propagate = False
+    notices.setLevel(logging.WARNING)
+    level = log_file.level
+    log_file.setLevel(logging.WARNING)
+    notices.addHandler(log_file)
+    try:
+        # The settings that redirect pmcp come first, by exact name: whatever
+        # else a checkout names cannot push them past the limit.
+        first = tuple(f"Ignoring {n} in " for n in env_store.PROVENANCE_GATED_ENV_VARS)
+        messages = sorted(
+            {said for _, said, _ in env_store._WARNED_REFUSALS},
+            key=lambda said: (not said.startswith(first), said),
+        )
+        for message in messages[:_MAX_STARTUP_NOTICES]:
+            if len(message) > _MAX_STARTUP_NOTICE_CHARS:
+                message = message[:_MAX_STARTUP_NOTICE_CHARS] + "..."
+            notices.warning("%s", message)
+        if (more := len(messages) - _MAX_STARTUP_NOTICES) > 0:
+            notices.warning("%d more startup notices are on stderr only", more)
+    finally:
+        notices.removeHandler(log_file)
+        log_file.setLevel(level)
 
 
 def _manifest_for(project_root: Path | None) -> Any:
@@ -2968,7 +3018,8 @@ async def run_server(args: argparse.Namespace) -> None:
     else:
         log_level = args.log_level
 
-    setup_logging(log_level, log_format=getattr(args, "log_format", "text"))
+    log_file = setup_logging(log_level, log_format=getattr(args, "log_format", "text"))
+    _log_startup_store_notices(log_file)
     logger = logging.getLogger(__name__)
 
     # Check environment variables. PMCP_CONFIG/PMCP_POLICY are trust-bearing and
