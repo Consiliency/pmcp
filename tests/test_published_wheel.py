@@ -162,6 +162,17 @@ def test_metadata_naming_an_unexpected_wheel_origin_is_refused(
         checker.current_wheel()
 
 
+def test_redirected_metadata_is_refused(web: Web) -> None:
+    """The mirror's answer is valid, so only the origin check refuses it."""
+    serve_release(web)
+    mirror = "https://example.org/pypi/pmcp/json"
+    web.responses[mirror] = web.responses[METADATA]
+    web.redirect(METADATA, mirror)
+    with pytest.raises(ValueError, match="unexpected URL host"):
+        checker.current_wheel()
+    assert web.requested == [METADATA]
+
+
 @pytest.mark.parametrize(
     "template, reason",
     # urllib percent-encodes a Location, so a control character cannot arrive raw.
@@ -279,6 +290,7 @@ def lane(web: Web, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lane:
 
 ALL_STEPS = ["venv", "install", "list", "--version", "--help", "probe"]
 INSTALLED_STEPS = {"--version", "--help", "probe"}
+SCRATCH_HOME_STEPS = INSTALLED_STEPS | {"list"}
 
 
 def test_report_is_ready_after_its_first_write_and_successful_last(lane: Lane) -> None:
@@ -365,7 +377,7 @@ def test_installed_cli_cannot_see_the_operator_home(
     checked = []
 
     def look(step: str, env: dict[str, str]) -> None:
-        if step not in INSTALLED_STEPS:
+        if step not in SCRATCH_HOME_STEPS:
             # uv keeps the runner's home: resolution follows its configuration.
             assert env["HOME"] == str(operator)
             return
@@ -378,7 +390,7 @@ def test_installed_cli_cannot_see_the_operator_home(
 
     lane.on_step = look
     assert checker.main() == 0
-    assert set(checked) == INSTALLED_STEPS
+    assert set(checked) == SCRATCH_HOME_STEPS
 
 
 def test_operator_configuration_is_stripped_from_every_child(

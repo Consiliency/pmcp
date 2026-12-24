@@ -85,8 +85,9 @@ def fetch(url: str, host: str, *, limit: int, timeout: int) -> bytes:
 def child_env() -> dict[str, str]:
     """The inherited environment without tool redirection or pmcp configuration.
 
-    uv runs with this and keeps the runner's HOME, because dependency resolution
-    deliberately follows the runner's uv configuration.
+    uv creates the venv and installs with this and keeps the runner's HOME,
+    because dependency resolution deliberately follows the runner's uv
+    configuration.
     """
     return {
         k: v
@@ -96,9 +97,10 @@ def child_env() -> dict[str, str]:
 
 
 def isolated_env(home: Path) -> dict[str, str]:
-    """child_env() re-homed to scratch, for everything that runs installed pmcp.
+    """child_env() re-homed to scratch, for every step after the install.
 
-    The CLI loads the HOME credential store before it handles --version.
+    The CLI loads the HOME credential store before it handles --version, and
+    listing the packages starts the venv's Python, which runs any .pth file.
     """
     dirs = {
         "HOME": home,
@@ -199,7 +201,7 @@ def main() -> int:
             subprocess.check_output(
                 ["uv", "pip", "list", "--python", str(python), "--format", "json"],
                 cwd=work,
-                env=uv_env,
+                env=pmcp_env,
                 text=True,
                 timeout=30,
             )

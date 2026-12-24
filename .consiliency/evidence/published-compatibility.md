@@ -46,8 +46,9 @@ independent proof that the metadata is authentic.
 Everything that runs the installed package gets a scratch HOME and scratch XDG
 directories. `PMCP_*`, `CONTEXT7_*` and `PLAYWRIGHT_*` variables, and the variables
 that redirect Python, pytest, npm or pnpm, are removed from every child process.
-The uv steps keep the runner's HOME, because dependency resolution deliberately
-follows the runner's uv configuration.
+The uv steps that create the environment and install into it keep the runner's
+HOME, because dependency resolution deliberately follows the runner's uv
+configuration. A dependency without a wheel would run its build code there.
 
 ## Report schema 2
 
