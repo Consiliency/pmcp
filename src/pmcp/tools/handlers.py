@@ -1574,8 +1574,8 @@ class GatewayTools:
 
         Policy and package approval are judged on what is registered. The
         credential is looked up under the keys the registration was resolved
-        with. ``running``: the server was just started with ``config``, so what
-        counts as missing is a credential it was given.
+        with. ``running``: the server was just started with ``config``, so a
+        credential it was given counts as missing too, required or not.
         """
         gating = _GATING_TOOL_CALL.set(True)
         try:
@@ -1654,10 +1654,11 @@ class GatewayTools:
         if reason is not None:
             return config, unavailable(reason)
         if lookup is not None and not found:
-            needed = (
-                config.credential_sources.keys() > current.credential_sources.keys()
-                if running
-                else lookup.required
+            # What the gate refuses to start is not left running either: a
+            # refresh during the start may have registered it without its key.
+            needed = lookup.required or (
+                running
+                and config.credential_sources.keys() > current.credential_sources.keys()
             )
             others = self._other_credential_options(name)
             if needed and not self._check_any_api_key_available(others):

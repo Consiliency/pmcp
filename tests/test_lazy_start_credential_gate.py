@@ -981,6 +981,43 @@ def test_a_start_that_misses_the_stop_is_stopped_once_it_is_up(
     _run(scenario())
 
 
+def test_a_refresh_during_a_start_does_not_leave_the_server_without_its_key(
+    host: Host, npx: Npx, servers: dict[str, Any]
+) -> None:
+    """The key is deleted and a refresh registers the server without it, while
+    the call resolves the old registration: the start takes the new one."""
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host, servers)
+        assert (await tools.refresh({"reason": "test"})).ok
+        resolved, release = asyncio.Event(), asyncio.Event()
+        prepare = manager.prepare_spawn
+
+        async def held(config: ResolvedServerConfig) -> Any:
+            secrets = await prepare(config)
+            resolved.set()
+            await release.wait()
+            return secrets
+
+        manager.prepare_spawn = held  # type: ignore[method-assign]
+        calling = asyncio.create_task(_invoke(tools))
+        await resolved.wait()
+        host.write_store("UNRELATED=x\n")
+        assert (await tools.refresh({"reason": "test"})).ok
+        release.set()
+        _assert_refused_missing(await calling)
+        assert not manager.is_server_online("brightdata")
+        assert "brightdata" not in manager.get_connected_configs()
+        assert KEY not in npx.spawns()
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
 @pytest.mark.parametrize("action", ["connect", "restart"])
 @pytest.mark.parametrize("before", ["unknown", "lazy", "failed"])
 def test_a_server_that_is_not_running_is_left_as_it_was(
