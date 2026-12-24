@@ -108,7 +108,12 @@ from pmcp.resource_routing import (
     redact_resource_result,
     with_safe_meta,
 )
-from pmcp.client.task_registry import TaskCustody, TaskRegistry, task_is_terminal
+from pmcp.client.task_registry import (
+    TERMINAL_TASK_STATUSES,
+    TaskCustody,
+    TaskRegistry,
+    task_is_terminal,
+)
 from pmcp.client.modern_partitions import (
     OWNER,
     Principal,
@@ -1856,11 +1861,12 @@ class TaskCancelCounts:
     """What a forced teardown did with one server's active MCP tasks
     (Consiliency/pmcp#349). A task that finished by itself is in neither."""
 
-    #: The server answered `tasks/cancel` with the task cancelled.
+    #: The server answered `tasks/cancel` with this task, cancelled.
     cancelled: int = 0
     #: Let go without that: no cancel could be sent (the task's connection was
     #: gone, or the server does not support tasks), or the server's answer left
-    #: the task unfinished.
+    #: the task unfinished or held no task pmcp could read. An empty answer or
+    #: an error result does not say the task was cancelled.
     skipped: int = 0
 
 
@@ -3821,7 +3827,7 @@ class ClientManager:
                     if self._terminal_task(current):
                         cancelled += 1
                         continue
-                    answer = await self._send_task_cancel(
+                    _record, answered = await self._send_task_cancel(
                         server_name,
                         task_id,
                         force=True,
@@ -3829,9 +3835,13 @@ class ClientManager:
                         bound_to=snapped,
                     )
                     cancelled += 1
-                    if answer.task_id != task_id or not self._terminal_task(answer):
+                    if (
+                        answered is None
+                        or answered.task_id != task_id
+                        or answered.status not in TERMINAL_TASK_STATUSES
+                    ):
                         counts.skipped += 1
-                    elif answer.status == "cancelled":
+                    elif answered.status == "cancelled":
                         counts.cancelled += 1
         return cancelled
 
@@ -7502,8 +7512,16 @@ class ClientManager:
 
     def can_list_tasks(self, server_name: str) -> bool:
         """Whether `list_tasks(server_name)` has a connection to ask right now.
-        Never starts a server."""
-        return self._task_client_unavailable(server_name, bound_to=None) is None
+        Never starts a server.
+
+        A server that crashed or is shutting down keeps its client for a
+        while, so its status has to be ONLINE as well."""
+        managed = self._clients.get(server_name)
+        return (
+            managed is not None
+            and managed.status.status == ServerStatusEnum.ONLINE
+            and self._task_client_unavailable(server_name, bound_to=None) is None
+        )
 
     def _task_client(
         self, server_name: str, *, bound_to: McpTaskRecord | None
@@ -7686,7 +7704,7 @@ class ClientManager:
             return (True, record, f"Task is already terminal: {record.status}")
         if record is None:
             return (False, None, f"Task not found: {server_name}::{task_id}")
-        cancelled = await self._send_task_cancel(
+        cancelled, _answered = await self._send_task_cancel(
             server_name,
             task_id,
             force=force,
@@ -7703,11 +7721,15 @@ class ClientManager:
         force: bool,
         requestor_context: dict[str, Any] | None,
         bound_to: McpTaskRecord,
-    ) -> McpTaskRecord:
+    ) -> tuple[McpTaskRecord, McpTaskInfo | None]:
         """Send `tasks/cancel` with `requestor_context` and record the reply:
         the one sender, for `cancel_task` and the forced teardowns
         (Consiliency/pmcp#338). Sent only on the connection `bound_to` came
-        from (rev 5); the caller has pinned the task's key (rev 9)."""
+        from (rev 5); the caller has pinned the task's key (rev 9).
+
+        Returns the record, and the task the server answered with. That is
+        ``None`` when the answer has no task pmcp can parse; the record then
+        says "cancelled" although the server did not."""
         managed = self._task_client(server_name, bound_to=bound_to)
         params = self._task_request_params(
             task_id=task_id, requestor_context=requestor_context
@@ -7716,8 +7738,9 @@ class ClientManager:
         result = await self._send_request(managed, "tasks/cancel", params)
         result = self._guard_result(managed, "tasks/cancel", result, classify=False)
         found = task_answer_of(result)
-        if found is not None:
-            task_info = found[1]
+        answered = found[1] if found is not None else None
+        if answered is not None:
+            task_info = answered
         else:
             # The answer carries no task pmcp can parse, so nothing in it was
             # read: `raw` stays empty rather than holding the whole answer
@@ -7728,12 +7751,13 @@ class ClientManager:
                 status="cancelled",
                 updated_at=time.time(),
             )
-        return self._record_task(
+        record = self._record_task(
             server_name,
             task_info,
             requestor_context=None,  # a reply supplies no context
             connection=managed,
         )
+        return record, answered
 
     def known_server_names(self) -> frozenset[str]:
         """Every server name this manager knows: connected, tracked or

@@ -1469,7 +1469,8 @@ class LifecycleServerOutput(BaseModel):
     cancelled_request_count: int = 0
     active_task_count: int = 0
     # Active MCP tasks the server confirmed cancelled, and those pmcp let go
-    # without that (Consiliency/pmcp#349).
+    # without that (Consiliency/pmcp#349). An empty answer to the cancel, or one
+    # without a readable task, confirms nothing: the task counts as skipped.
     cancelled_task_count: int = 0
     skipped_task_count: int = 0
     message: str

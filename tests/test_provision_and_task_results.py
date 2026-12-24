@@ -6,7 +6,13 @@ Consiliency/pmcp#349."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import signal
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +32,7 @@ from pmcp.types import (
     ServerStatus,
     ServerStatusEnum,
 )
+from tests._timing import eventually
 from tests.test_credential_roots import no_home  # noqa: F401 - a fixture
 from tests.test_task_numeric_bounds import _task_server
 from tests.test_tools import MockClientManager
@@ -216,6 +223,168 @@ async def test_a_server_that_goes_away_meanwhile_does_not_fail_the_list(
     assert asked == [kept]
 
 
+#: A stdio server with task support. What it does when asked for its tasks is
+#: its argument: list one, answer with an error, exit without an answer, or
+#: never answer. "stubborn" lists one, and ends neither at the end of its input
+#: nor at SIGTERM.
+_TASK_SERVER = """
+import json, os, signal, sys, time
+mode = sys.argv[1]
+if mode == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get("method"), message.get("params") or {}
+    if "id" not in message:
+        continue
+    if method == "initialize":
+        result = {
+            "protocolVersion": params["protocolVersion"],
+            "capabilities": {"tasks": {"list": {}, "cancel": {}}},
+            "serverInfo": {"name": "tasks", "version": "1"},
+        }
+    elif method == "tasks/list" and mode == "exit":
+        os._exit(1)
+    elif method == "tasks/list" and mode == "hang":
+        continue
+    elif method == "tasks/list":
+        result = {"tasks": [{"taskId": "t-" + mode, "status": "working"}]}
+    elif method == "tasks/cancel":
+        result = {"taskId": params["taskId"], "status": "cancelled"}
+    else:
+        result = {"tools": []}
+    answer = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+    if method == "tasks/list" and mode == "error":
+        del answer["result"]
+        answer["error"] = {"code": -32603, "message": "the listing broke"}
+    print(json.dumps(answer), flush=True)
+while mode == "stubborn":
+    time.sleep(1)
+"""
+
+
+@asynccontextmanager
+async def _two_servers(mode: str) -> AsyncIterator[tuple[GatewayTools, ClientManager]]:
+    """Server "a", which behaves as ``mode`` says, and "b", which lists a task."""
+    manager = ClientManager()
+    try:
+        for name, behaviour in (("a", mode), ("b", "list")):
+            config = ResolvedServerConfig(
+                name=name,
+                source="custom",
+                config=LocalMcpServerConfig(
+                    command=sys.executable, args=["-c", _TASK_SERVER, behaviour]
+                ),
+            )
+            assert await manager.connect_server(config, retry=False) == []
+        yield (
+            GatewayTools(client_manager=manager, policy_manager=PolicyManager()),
+            manager,
+        )
+    finally:
+        await manager.disconnect_all()
+
+
+def _assert_only_b(out: Any) -> None:
+    assert out.ok, out.errors
+    assert [task.task_id for task in out.tasks] == ["t-list"]
+
+
+async def _asked(manager: ClientManager) -> None:
+    """Wait until "a" has the listing request and "b" was not asked yet."""
+    await eventually(lambda: manager._clients["a"].pending_requests)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="posix signals")
+@pytest.mark.parametrize("noticed", [True, False])
+async def test_a_killed_server_does_not_fail_the_list(noticed: bool) -> None:
+    async with _two_servers("list") as (tools, manager):
+        crashed = manager._clients["a"]
+        assert crashed.process is not None
+        os.kill(crashed.process.pid, signal.SIGKILL)
+        if noticed:
+            await eventually(lambda: crashed.status.status == ServerStatusEnum.ERROR)
+        else:
+            await crashed.process.wait()
+        assert manager._clients["a"] is crashed  # kept until the reconnect
+        _assert_only_b(await tools.tasks_list({}))
+        named = await tools.tasks_list({"server_name": "a"})
+        assert not named.ok and named.errors
+
+
+async def test_a_server_that_exits_while_it_answers_does_not_fail_the_list() -> None:
+    async with _two_servers("exit") as (tools, _manager):
+        _assert_only_b(await tools.tasks_list({}))
+
+
+async def test_a_server_that_exits_while_it_answers_fails_a_call_that_names_it() -> (
+    None
+):
+    async with _two_servers("exit") as (tools, _manager):
+        out = await tools.tasks_list({"server_name": "a"})
+        assert not out.ok and out.errors == ["Server a disconnected"]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_a_forced_disconnect_during_its_listing_does_not_fail_the_list(
+    busy: bool,
+) -> None:
+    """With an active task, "a" is still connected when its request is
+    cancelled: its tasks are cancelled first."""
+    async with _two_servers("hang") as (tools, manager):
+        if busy:
+            record = McpTaskRecord(server_name="a", task_id="t", status="working")
+            record._connection_id = manager._clients["a"].connection_id
+            manager._tasks.put(record)
+        listing = asyncio.create_task(tools.tasks_list({}))
+        await _asked(manager)
+        assert (await manager.disconnect_server("a", force=True))[0]
+        _assert_only_b(await listing)
+
+
+async def test_a_forced_disconnect_during_its_listing_fails_a_call_that_names_it() -> (
+    None
+):
+    async with _two_servers("hang") as (tools, manager):
+        listing = asyncio.create_task(tools.tasks_list({"server_name": "a"}))
+        await _asked(manager)
+        await manager.disconnect_server("a", force=True)
+        out = await listing
+        assert not out.ok and out.errors == ["The request to a was cancelled"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="posix signals")
+async def test_a_server_that_is_shutting_down_is_not_waited_for() -> None:
+    async with _two_servers("stubborn") as (tools, manager):
+        leaving = manager._clients["a"]
+        stopping = asyncio.create_task(manager.disconnect_server("a", force=True))
+        await eventually(lambda: leaving.status.status == ServerStatusEnum.OFFLINE)
+        _assert_only_b(await tools.tasks_list({}))
+        assert not leaving.pending_requests
+        # The shutdown is still waiting for the server, so the list was not.
+        assert not stopping.done()
+        await stopping
+
+
+@pytest.mark.parametrize("arguments", [{}, {"server_name": "a"}])
+async def test_a_cancelled_task_list_stays_cancelled(arguments: dict[str, str]) -> None:
+    async with _two_servers("hang") as (tools, manager):
+        listing = asyncio.create_task(tools.tasks_list(arguments))
+        await _asked(manager)
+        listing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await listing
+        # The request it had sent is given up too.
+        await eventually(lambda: not manager._clients["a"].pending_requests)
+        assert manager.is_server_online("a")
+
+
+async def test_an_error_answer_from_a_connected_server_fails_the_list() -> None:
+    async with _two_servers("error") as (tools, _manager):
+        out = await tools.tasks_list({})
+        assert not out.ok and "the listing broke" in str(out.errors)
+
+
 async def test_an_error_from_a_connected_server_still_fails_the_list() -> None:
     tools, manager, _asked = _tasks_gateway()
 
@@ -306,3 +475,33 @@ async def test_a_refused_disconnect_cancels_and_skips_nothing(
     assert not out.ok and sent == []
     assert (out.cancelled_task_count, out.skipped_task_count) == (0, 0)
     assert out.active_task_count == 5
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"isError": True, "content": [{"type": "text", "text": "no"}]},
+        {"task": {"taskId": 7, "status": "working"}},
+        {},
+    ],
+    ids=["error-result", "unusable-task", "empty"],
+)
+async def test_an_answer_without_a_usable_task_confirms_no_cancel(
+    answer: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools, manager, _sent = _busy_gateway(monkeypatch)
+    config = manager._clients["svc"].config
+    monkeypatch.setattr(
+        tools, "_resolve_lifecycle_config", lambda *_a, **_k: (config, None)
+    )
+
+    async def send(*_args: Any, **_: Any) -> Any:
+        return answer
+
+    manager._send_request = send  # type: ignore[method-assign, assignment]
+    # The call that cancels one task answers as it did.
+    one = await tools.tasks_cancel({"server_name": "svc", "task_id": "a-confirmed"})
+    assert one.ok and one.task is not None and one.task.status == "cancelled"
+    out = await tools.disconnect_server({"server_name": "svc", "force": True})
+    assert out.ok, out
+    assert (out.cancelled_task_count, out.skipped_task_count) == (0, 4)

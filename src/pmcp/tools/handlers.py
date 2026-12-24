@@ -65,6 +65,7 @@ from pmcp.client.manager import (
     TaskCancelCounts,
     _kill_process_tree_now,
     _reserved_name,
+    _retrieve_outcome,
     _spawned_group_pgid,
     _terminate_process_tree,
     parse_request_id,
@@ -8144,6 +8145,47 @@ class GatewayTools:
             total_pending=len(requests),
         )
 
+    async def _list_server_tasks(
+        self, server_name: str, parsed: TasksListInput
+    ) -> dict[str, Any] | None:
+        """One server's answer for `tasks_list`, or ``None`` when the server
+        went away while it was asked and the caller did not name it: it
+        disconnected, or its request was cancelled for it (a forced
+        disconnect). An error a connected server answers with is raised.
+
+        The request runs in a task of its own. A forced disconnect cancels the
+        request, and in this task that would look like the cancellation of
+        this call; the wait below raises only the latter.
+        """
+        listing = asyncio.ensure_future(
+            self._client_manager.list_tasks(
+                server_name,
+                parsed.cursor,
+                requestor_context=parsed.requestor_context,
+            )
+        )
+        listing.add_done_callback(_retrieve_outcome)
+        try:
+            await asyncio.wait({listing})
+        finally:
+            listing.cancel()  # no effect unless this call was cancelled
+        if listing.cancelled():
+            if parsed.server_name:
+                raise ConnectionError(f"The request to {server_name} was cancelled")
+            return None
+        failure = listing.exception()
+        if failure is None:
+            return listing.result()
+        # A write to a server that just exited can fail before its status says
+        # so.
+        gone = isinstance(
+            failure,
+            (ConnectionError, anyio.ClosedResourceError, anyio.BrokenResourceError),
+        ) or not self._client_manager.can_list_tasks(server_name)
+        if parsed.server_name or not gone:
+            raise failure
+        return None
+
     async def tasks_list(self, input_data: dict[str, Any]) -> TasksListOutput:
         """gateway.tasks_list - List downstream MCP tasks."""
         audit_started_at = time.monotonic()
@@ -8190,18 +8232,9 @@ class GatewayTools:
                     server_name
                 ):
                     continue
-                try:
-                    result = await self._client_manager.list_tasks(
-                        server_name,
-                        parsed.cursor,
-                        requestor_context=parsed.requestor_context,
-                    )
-                except Exception:
-                    if parsed.server_name or self._client_manager.can_list_tasks(
-                        server_name
-                    ):
-                        raise
-                    continue  # it went away while it was asked
+                result = await self._list_server_tasks(server_name, parsed)
+                if result is None:
+                    continue
                 next_cursor = result.get("nextCursor") or next_cursor
                 for task in result.get("tasks", []):
                     if not isinstance(task, dict) or not isinstance(
