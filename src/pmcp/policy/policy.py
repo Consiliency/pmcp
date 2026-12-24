@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pmcp.argument_errors import exception_text
 from pmcp.home_identity import spelled_home as _spelled_home
 from pmcp.project_consent import log_refusal, read_and_gate
-from pmcp.secret_registry import redact_registered
+from pmcp.secret_registry import bound_nesting
 from pmcp.types import (
     GatewayPolicy,
     PackagePolicy,
@@ -27,12 +27,13 @@ from pmcp.types import (
 )
 from pmcp.auth import (
     _URL_TAIL_RECORD,
+    _registered_then_encodable,
     _restore_url_tails,
     _sanitize_base,
     _url_tail_restore,
     _usable_edits,
 )
-from pmcp.parsing import load_json, load_yaml
+from pmcp.parsing import encodable, load_json, load_yaml
 from pmcp.redaction_additive import (
     REDACTED,
     URL_RE,
@@ -311,8 +312,20 @@ def _effective_redaction_patterns(policy: GatewayPolicy) -> list[str]:
 
 
 def _output_text(output: Any) -> str:
-    """The payload measured by policy, before gateway framing."""
-    return output if isinstance(output, str) else json.dumps(output, indent=2)
+    """The payload measured by policy, before gateway framing. A structure
+    nested too deeply to be written keeps its outer levels."""
+    if isinstance(output, str):
+        return output
+    try:
+        return json.dumps(output, indent=2)
+    except RecursionError:
+        return json.dumps(bound_nesting(output), indent=2)
+
+
+def _utf8(text: str) -> bytes:
+    """``text`` as UTF-8. A lone surrogate, which has no encoding, counts the
+    three bytes of the U+FFFD that `process_output` returns for it."""
+    return text.encode("utf-8", "surrogatepass")
 
 
 def _truncation_marker(size: int, limit: int) -> str:
@@ -848,7 +861,7 @@ class PolicyManager:
     def output_fits(self, output: Any, max_bytes: int | None = None) -> bool:
         """Check the payload again after edits that can expand it."""
         budget = self._output_budget(max_bytes)
-        return len(_output_text(output).encode("utf-8")) <= budget
+        return len(_utf8(_output_text(output))) <= budget
 
     def truncate_output(
         self, output: str, max_bytes: int | None = None
@@ -863,7 +876,7 @@ class PolicyManager:
             logger.debug(
                 "Output policy clamped %d bytes to %d bytes", max_bytes, max_size
             )
-        encoded = output.encode("utf-8")
+        encoded = _utf8(output)
         original_size = len(encoded)
 
         if original_size <= max_size:
@@ -900,6 +913,7 @@ class PolicyManager:
         additive rules read; when a pattern changed anything, the context
         rules' spans of the base output are carried through its edits too.
         """
+        output = encodable(output)
         with _url_tail_restore() as record:
             return _restore_url_tails(self._redact_secrets_main(output), record)
 
@@ -1042,7 +1056,9 @@ class PolicyManager:
         # truncation and the summary, so a value cut by the size cap is never
         # half-shown (Consiliency/pmcp#487 plan 3.7). Raw and JSON-escaped
         # forms are matched.
-        output_str = redact_registered(_output_text(output))
+        # Text that has no UTF-8 encoding is given one here, so that neither
+        # the size check, a redaction rule nor the caller's reply raises on it.
+        output_str = _registered_then_encodable(_output_text(output))
         truncated_str, truncated, raw_size = self.truncate_output(output_str, max_bytes)
 
         # Redact if requested

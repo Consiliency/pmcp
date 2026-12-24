@@ -165,6 +165,13 @@ def _redact_in(value: Any, depth: int) -> Any:
     return _redact_scalar(value)
 
 
+def bound_nesting(value: Any) -> Any:
+    """``value`` with whatever is nested deeper than ``_MAX_DEPTH`` replaced
+    by :data:`REDACTION_MARKER`, and every registered value redacted. For a
+    value ``json.dumps`` cannot write because it is nested too deeply."""
+    return _redact_in(value, 0)
+
+
 def redact_registered_in_place(value: dict[str, Any]) -> None:
     """:func:`redact_registered_in` applied to ``value`` itself (keys too)."""
     if _pattern is None:

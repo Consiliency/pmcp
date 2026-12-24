@@ -96,6 +96,20 @@ class TimestampParseError(ParseError):
     """An ISO-8601 timestamp parse failed."""
 
 
+def encodable(text: str) -> str:
+    """``text`` with a UTF-8 encoding: a surrogate pair becomes the character
+    it spells and a lone surrogate U+FFFD. Any other text is returned as it is.
+
+    A JSON string can carry a lone surrogate (``"\\ud800"``), and Python keeps
+    it. `str.encode`, `urllib.parse.quote` and pydantic all raise on one."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        wide = text.encode("utf-16-le", "surrogatepass")
+        return wide.decode("utf-16-le", "replace")
+    return text
+
+
 def _yaml_position(error: BaseException) -> tuple[int | None, int | None]:
     if isinstance(error, yaml.MarkedYAMLError):
         mark = error.problem_mark or error.context_mark

@@ -33,7 +33,7 @@ from jwt import PyJWKSet
 from pmcp.secret_registry import redact_registered
 from pmcp.argument_errors import exception_text, safe_exc_info
 from pmcp.keyword_matcher import key_start_pattern, redact_keyword_values
-from pmcp.parsing import load_json
+from pmcp.parsing import encodable, load_json
 from pmcp.redaction_additive import (
     Edit,
     carried_view_spans,
@@ -736,6 +736,7 @@ _JWT_RE = re.compile(
 
 def redact_auth_url(url: str) -> str:
     """Strip URL userinfo and redact auth-bearing query values."""
+    url = encodable(url)  # `quote` raises on a lone surrogate
     try:
         parsed = urlparse(url)
         port = parsed.port
@@ -1645,6 +1646,15 @@ def _restore_url_tails(
     return "".join(parts)
 
 
+def _registered_then_encodable(text: str) -> str:
+    """``text`` without registered values and with a UTF-8 encoding. The
+    values go first, as they were registered; and again when the text changed,
+    because joining a surrogate pair can spell one."""
+    text = redact_registered(text)
+    readable = encodable(text)
+    return text if readable == text else redact_registered(readable)
+
+
 def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> str:
     """Return a display-safe diagnostic string for auth failures.
 
@@ -1663,7 +1673,7 @@ def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> 
     # Exact-value redaction of resolved secrets and the service-account token
     # first, before every other pass and the cut (Consiliency/pmcp#487 plan
     # 3.7): unconditional, raw and JSON-escaped forms.
-    raw = redact_registered(raw)
+    raw = _registered_then_encodable(raw)
     with _url_tail_restore() as record:
         base = _sanitize_base(raw)
         carried = carried_view_spans(raw, base, _usable_edits(record))
