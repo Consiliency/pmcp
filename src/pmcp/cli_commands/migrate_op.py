@@ -30,7 +30,9 @@ from pmcp.config.loader import (
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.env_store import (
+    TENANT_SCAN_MAX_BYTES,
     StoreRewriteError,
+    TenantStoreNames,
     UserStoreSnapshot,
     backup_user_store,
     copy_allowed,
@@ -41,9 +43,11 @@ from pmcp.env_store import (
     home_dotenv_names,
     names_interpolated_by,
     replace_store_values,
+    repository_may_supply,
     require_unchanged,
     rewrite_user_store,
     store_entries,
+    tenant_store_names,
     user_store_snapshot,
     validate_env_var_name,
 )
@@ -325,7 +329,9 @@ def _check_store(
 
 def _notes(mappings: list[_Mapping], project: Path | None, manifest: Manifest) -> None:
     """Advice, names only: a second key for the same credential, name-based
-    references."""
+    references. A tenant store too large to read may hold the second key too,
+    so each one is named."""
+    tenants: TenantStoreNames | None = None
     for mapping in mappings:
         if not reference_is_id_based(mapping.reference):
             mapping.notes.append(
@@ -338,15 +344,25 @@ def _notes(mappings: list[_Mapping], project: Path | None, manifest: Manifest) -
             for other in keys:
                 if other == mapping.name:
                     continue
-                layers = credential_layers(other, root=project)
+                if tenants is None:
+                    tenants = tenant_store_names(project)
+                layers = credential_layers(other, root=project, tenants=tenants)
+                notes = []
                 if layers:
-                    note = (
+                    notes.append(
                         f"second_key: {other} also holds this credential "
                         f"({', '.join(layers)}); migrating or deleting one does "
                         "not revoke the other"
                     )
-                    if note not in mapping.notes:
-                        mapping.notes.append(note)
+                if repository_may_supply(other):
+                    notes.extend(
+                        f"unchecked_store: .pmcp/tenants/{tenant_id}/pmcp.env is "
+                        f"larger than {TENANT_SCAN_MAX_BYTES} bytes and was not "
+                        f"read; {other} may hold another copy of this credential "
+                        "there"
+                        for tenant_id in tenants.too_large
+                    )
+                mapping.notes.extend(n for n in notes if n not in mapping.notes)
 
 
 def _same(left: str, right: str) -> bool:

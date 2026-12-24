@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from dotenv import dotenv_values
 
 from pmcp.atomic_write import (
+    FileTooLargeError,
     is_absent,
     atomic_write,
     create_exclusive,
@@ -27,6 +28,7 @@ from pmcp.atomic_write import (
 )
 from pmcp.config.loader import find_project_root
 from pmcp.credential_state import (
+    OP_NAME_NOT_ALLOWED,
     REFERENCE_NOT_ALLOWED_HERE as REFERENCE_NOT_ALLOWED_HERE,
     STORE_UNREADABLE as STORE_UNREADABLE,
     CredentialUnavailableError as CredentialUnavailableError,
@@ -287,7 +289,12 @@ def _locate_or_warn(
 
 
 def _read_confined_text(
-    path: Path, confinement: tuple[Path, str], *, strict: bool, verb: str
+    path: Path,
+    confinement: tuple[Path, str],
+    *,
+    strict: bool,
+    verb: str,
+    max_bytes: int | None = None,
 ) -> str | None:
     """A repository-controlled store's text through the confined walk.
 
@@ -296,11 +303,12 @@ def _read_confined_text(
     other failure -- a link leaving the root, a file that is not regular, a
     loop, no permission, bytes that are not UTF-8 -- raises when ``strict``;
     otherwise the store reads as empty and one value-free line names the file
-    and the reason on stderr (:func:`store_refusal`).
+    and the reason on stderr (:func:`store_refusal`). ``max_bytes`` bounds the
+    read; a larger file is such a failure.
     """
     root, label = confinement
     try:
-        data = read_confined(path, root, label=label, verb=verb)
+        data = read_confined(path, root, label=label, verb=verb, max_bytes=max_bytes)
         return None if data is None else data.decode("utf-8")
     except FileNotFoundError:
         return None
@@ -1096,7 +1104,8 @@ def _interpolated_store_values(
     environment. The environment here is the one a fresh start would have
     seen when it loaded the store -- the external environment and the static
     ``~/.env`` values -- never a stale startup copy of a store value or a
-    project-scope ``auth_connect`` write.
+    project-scope ``auth_connect`` write, and never a 1Password control name,
+    which the startup load removes and a library process may have set since.
     """
     from dotenv.variables import parse_variables
 
@@ -1104,6 +1113,7 @@ def _interpolated_store_values(
         key: value
         for key, value in os.environ.items()
         if _ENV_ORIGINS.get(key) not in ("user_store", "auth_connect_project")
+        and not _is_op_control_name(key)
     }
     resolved: dict[str, str | None] = {}
     for key, value in raw.items():
@@ -1262,9 +1272,16 @@ def credential_value_sourced(
     A reference-shaped ``~/.env`` value is never put into the environment
     (plan 3.2.5); its name still shadows the user store, and a lookup of it
     raises ``reference_not_allowed_here``.
+
+    A 1Password control name (``OP_SERVICE_ACCOUNT_TOKEN`` and its family) is
+    never answered from the environment: the startup load removes these names,
+    but a program that uses pmcp as a library can set one afterwards. A lookup
+    that finds one there raises ``op_name_not_allowed`` (plan 3.1).
     """
     ensure_startup_load()
     if environ:
+        if key in os.environ and _is_op_control_name(key):
+            raise CredentialUnavailableError(OP_NAME_NOT_ALLOWED)
         if key in os.environ and _ENV_ORIGINS.get(key) not in (
             "user_store",
             "auth_connect_project",
@@ -1331,7 +1348,62 @@ def first_credential(
     return None
 
 
-def credential_layers(key: str, *, root: Path | None = None) -> list[str]:
+#: The most ``pmcp doctor`` reads of one tenant store. A store is a few lines;
+#: a repository can ship any file at that path.
+TENANT_SCAN_MAX_BYTES = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class TenantStoreNames:
+    """The names a project's tenant stores hold, from one read of each file."""
+
+    names: frozenset[str] = frozenset()
+    #: The tenants whose file is larger than :data:`TENANT_SCAN_MAX_BYTES`: not
+    #: read, so what it holds is unknown. A caller must say so.
+    too_large: tuple[str, ...] = ()
+
+
+def tenant_store_names(root: Path | None = None) -> TenantStoreNames:
+    """Every name held by any tenant store under ``root``: names only.
+
+    Each file is read once, as :func:`repository_values` reads it (confined;
+    a refused file contributes nothing, with one warning), and never past
+    :data:`TENANT_SCAN_MAX_BYTES`.
+    """
+    names: set[str] = set()
+    too_large: list[str] = []
+    for tenant_id in _tenant_ids(root):
+        located = _locate_or_warn(
+            "tenant", root, tenant_id, None, strict=False, verb="read"
+        )
+        if located is None:
+            continue
+        store_path, confinement = located
+        assert confinement is not None
+        try:
+            text = _read_confined_text(
+                store_path,
+                confinement,
+                strict=True,
+                verb="read",
+                max_bytes=TENANT_SCAN_MAX_BYTES,
+            )
+        except (OSError, ValueError) as exc:
+            _warn_store_refused(store_path, store_refusal(store_path, exc, verb="read"))
+            if isinstance(exc, FileTooLargeError):
+                too_large.append(tenant_id)
+            continue
+        if text is not None:
+            names.update(_repository_values(text, store_path))
+    return TenantStoreNames(frozenset(names), tuple(too_large))
+
+
+def credential_layers(
+    key: str,
+    *,
+    root: Path | None = None,
+    tenants: TenantStoreNames | None = None,
+) -> list[str]:
     """Every layer that HOLDS ``key``, for ``pmcp doctor``: names only, never values.
 
     ``environment (external)``, ``environment (home_dotenv)``,
@@ -1344,7 +1416,9 @@ def credential_layers(key: str, *, root: Path | None = None) -> list[str]:
     a fallback). ``pmcp doctor`` reports the unreadable store on its own
     (Consiliency/pmcp#489 round 1, ASTRA-2). A tenant store is a layer when
     any tenant of the project holds ``key`` (GROK-N2): a remote header
-    lookup for that tenant answers from it after the user store.
+    lookup for that tenant answers from it after the user store. A caller that
+    asks about many keys passes ``tenants`` (:func:`tenant_store_names`), so
+    each tenant file is read once and not once per key (Consiliency/pmcp#498).
     """
     ensure_startup_load()
     layers: list[str] = []
@@ -1357,10 +1431,9 @@ def credential_layers(key: str, *, root: Path | None = None) -> list[str]:
     except CredentialUnavailableError:
         pass
     if repository_may_supply(key):
-        if any(
-            key in repository_values("tenant", project=root, tenant_id=tenant_id)
-            for tenant_id in _tenant_ids(root)
-        ):
+        if tenants is None:
+            tenants = tenant_store_names(root)
+        if key in tenants.names:
             layers.append("tenant store")
         entry = _root_entry(root)
         if entry is not None and key in entry.values:
@@ -1636,6 +1709,12 @@ def _never_loaded_name(key: str) -> bool:
 #: ``OP_SESSION_*`` (a regex: the store modules' AST ban reads ``startswith``
 #: as a path containment test).
 _OP_SESSION_NAMESPACE = re.compile(r"OP_SESSION_")
+
+
+def _is_op_control_name(name: str) -> bool:
+    from pmcp.secret_refs import is_op_control_name
+
+    return is_op_control_name(name)
 
 
 def _is_reference_shaped(value: str) -> bool:

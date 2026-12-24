@@ -390,15 +390,18 @@ def collect_credential_diagnostics(
       with an ``op://`` value, by server and layer;
     * a credential held in more than one place -- a legacy key next to its
       namespaced key, or one key in several layers -- so deleting one entry
-      is not mistaken for revoking the credential.
+      is not mistaken for revoking the credential;
+    * how many tenant stores are too large to check for such a duplicate.
     """
     from pmcp.config.loader import load_config_sources
     from pmcp.env_store import (
+        TENANT_SCAN_MAX_BYTES,
         CredentialUnavailableError,
         credential_layers,
         credential_value_sourced,
         environment_holds,
         operator_managed_secret_keys,
+        tenant_store_names,
         user_store_state,
     )
     from pmcp.manifest.loader import credential_lookup_keys, load_manifest
@@ -518,12 +521,28 @@ def collect_credential_diagnostics(
             )
 
     # Credential lookups: references, and credentials held more than once.
+    # Each tenant store is read here, once for the whole run
+    # (Consiliency/pmcp#498).
+    tenants = tenant_store_names(project_root)
+    if tenants.too_large:
+        checks.append(
+            (
+                "credentials",
+                "warn",
+                f"{len(tenants.too_large)} tenant store file(s) under .pmcp/tenants are "
+                f"larger than {TENANT_SCAN_MAX_BYTES} bytes and were not read: the "
+                "duplicate-credential checks below cannot see them.",
+            )
+        )
     for name, server in sorted(servers.items()):
         keys = credential_lookup_keys(server)
         if not keys:
             continue
         label = _manifest_name(name)
-        layers = {key: credential_layers(key, root=project_root) for key in keys}
+        layers = {
+            key: credential_layers(key, root=project_root, tenants=tenants)
+            for key in keys
+        }
         for key in keys:
             first = layers[key][0] if layers[key] else "unknown"
             try:
@@ -723,6 +742,7 @@ def collect_credential_sources(
     from pmcp.cli_commands.migrate_op import reference_is_id_based
     from pmcp.env_store import (
         CredentialUnavailableError,
+        TenantStoreNames,
         credential_layers,
         credential_value_sourced,
     )
@@ -737,12 +757,13 @@ def collect_credential_sources(
             except CredentialUnavailableError as exc:
                 level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads
-                # (a tenant's store answers only that tenant's headers).
+                # (a tenant's store answers only that tenant's headers, so no
+                # tenant file is read for it).
                 where = next(
-                    (
-                        layer
-                        for layer in credential_layers(key, root=project_root)
-                        if layer != "tenant store"
+                    iter(
+                        credential_layers(
+                            key, root=project_root, tenants=TenantStoreNames()
+                        )
                     ),
                     "user store" if exc.reason == "store_unreadable" else "unknown",
                 )

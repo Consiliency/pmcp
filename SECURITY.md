@@ -213,7 +213,9 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   unsupported (`platform_unsupported`). A reference in a remote header is
   refused, not resolved. An agent-registered (discovered) server never
   receives a resolved reference, whatever store holds it; it receives plain
-  values exactly as before, under the same gateway policy as today.
+  values as any other server does. Whether it may start at all is decided by
+  the policy's `servers` and `packages` rules and by the controls that C-01,
+  C-02 and C-05 below describe.
   `pmcp secrets migrate-op` and `pmcp secrets set NAME op://...` ask the gateway
   URL's `/health` whether the gateway resolves references, and do not
   authenticate the answer: another process on that port can answer it
