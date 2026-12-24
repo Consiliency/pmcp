@@ -3,13 +3,13 @@
 Weekly Test checks current main source, including the fresh-dependency wheel
 probe and the independent locked advisory audit. Published wheel compatibility
 instead selects the current public PyPI release, binds its exact wheel filename
-and SHA-256 to the index, installs those bytes with fresh admitted dependencies,
+and SHA-256 to the PyPI JSON metadata, installs those bytes with fresh admitted dependencies,
 and exercises installed startup, CLI, helper resolution, rejection/no-echo,
 downstream behavior and cleanup. Neither result stands in for the other.
 
 The new lane runs weekly at 08:30 UTC Monday and on manual dispatch. It is bounded
-to ten minutes, uses contents:read, and retains only version/hash/index/run and
-resolved dependency metadata for fourteen days. It has no package/registry write
+to ten minutes, uses contents:read, and retains only the report described
+below, for fourteen days. It has no package/registry write
 permission and does not publish a release. No token or private configuration is
 needed. The repository owner owns triage: during the weekly repository review,
 check this workflow's enabled state and latest scheduled run, including a missing
@@ -32,7 +32,47 @@ observation until a separately authorized fixed release passes. No production
 release is authorized by this lane. Hosted scheduling and failure-artifact wiring
 remain to be demonstrated after landing; observations have not started.
 
-The wheel_metadata_url field records the fixed public PyPI JSON metadata endpoint.
-It does not claim a dependency resolver index: uv may use runner configuration
-and index environment variables. The report retains actual resolved versions,
-without private index URLs or credentials.
+## Download origins
+
+The metadata must come from `https://pypi.org` and the wheel from
+`https://files.pythonhosted.org`. The checker requires https, that exact host, the
+default port and no userinfo for the first URL, for every redirect before it is
+followed, and for the final URL. A redirect that leaves the origin fails the run.
+The SHA-256 binds the wheel to the metadata that was fetched; it is not
+independent proof that the metadata is authentic.
+
+## Isolation
+
+Everything that runs the installed package gets a scratch HOME and scratch XDG
+directories. `PMCP_*`, `CONTEXT7_*` and `PLAYWRIGHT_*` variables, and the variables
+that redirect Python, pytest, npm or pnpm, are removed from every child process.
+The uv steps keep the runner's HOME, because dependency resolution deliberately
+follows the runner's uv configuration.
+
+## Report schema 2
+
+`report.json` in the `published-wheel-<run>-<attempt>` artifact is one JSON object.
+It is first written, with status `failed`, once the wheel is identified; a run
+that fails before that leaves no report.
+
+| Key | Meaning |
+| --- | --- |
+| `schema` | Integer report version, `2`. Check it before reading other keys. |
+| `status` | `success` only after every check passed, otherwise `failed`. |
+| `version` | Published pmcp version that was selected. |
+| `filename` | Exact wheel filename. |
+| `sha256` | Wheel digest stated by the metadata. The checker installs only bytes that match it, but a `failed` report may precede that comparison. |
+| `wheel_metadata_url` | Fixed public PyPI JSON endpoint that named the wheel. |
+| `source_sha` | Commit of this repository whose checker and probe ran. |
+| `run_id` | GitHub Actions run ID, as a string. |
+| `attempt` | GitHub Actions run attempt, as a string. |
+| `dependencies` | Installed distributions as listed by `uv pip list --format json`, pmcp included. Absent when the run failed before they were listed. |
+
+`wheel_metadata_url` does not claim a dependency resolver index: uv may use runner
+configuration and index environment variables. The report retains the resolved
+versions, never an index URL, a credential or an environment dump. A future
+resolver-configuration key must be a boolean or a similarly bounded value.
+
+Schema 1 reports have the same keys. A draft made before the checker landed named
+the metadata endpoint differently under the same version number, so schema 1 does
+not identify one key set; schema 2 does. Raise the version with any key change.
