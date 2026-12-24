@@ -1851,6 +1851,19 @@ class ManagedClient:
     connection_id: int = field(default_factory=lambda: next(_CONNECTION_IDS))
 
 
+@dataclass
+class TaskCancelCounts:
+    """What a forced teardown did with one server's active MCP tasks
+    (Consiliency/pmcp#349). A task that finished by itself is in neither."""
+
+    #: The server answered `tasks/cancel` with the task cancelled.
+    cancelled: int = 0
+    #: Let go without that: no cancel could be sent (the task's connection was
+    #: gone, or the server does not support tasks), or the server's answer left
+    #: the task unfinished.
+    skipped: int = 0
+
+
 class ClientManager:
     """Manages connections to downstream MCP servers."""
 
@@ -2970,9 +2983,17 @@ class ClientManager:
         return cancelled
 
     async def disconnect_server(
-        self, name: str, force: bool = False
+        self,
+        name: str,
+        force: bool = False,
+        *,
+        task_counts: TaskCancelCounts | None = None,
     ) -> tuple[bool, int, str | None]:
-        """Disconnect one server, refusing active requests unless forced."""
+        """Disconnect one server, refusing active requests unless forced.
+
+        ``task_counts`` (an out-parameter) receives what became of the
+        server's active MCP tasks (Consiliency/pmcp#349).
+        """
         pending_requests = self.get_pending_requests(name)
         active_tasks = self.get_active_tasks(name)
         if (pending_requests or active_tasks) and not force:
@@ -2991,14 +3012,13 @@ class ClientManager:
         # at either await still gets the synchronous teardown, then the cancel.
         # The tasks are cancelled through the one teardown helper
         # (Consiliency/pmcp#338): it owes every active task tracked now, an
-        # eviction meanwhile included. It returns how many it cancelled or
-        # found finished, which this caller does not use. When its custody is
-        # released, a task it did not cancel goes back to the registry only if
-        # it is unfinished, on its server's current connection, and owed by no
-        # other running teardown (R4).
+        # eviction meanwhile included. When its custody is released, a task it
+        # did not cancel goes back to the registry only if it is unfinished, on
+        # its server's current connection, and owed by no other running
+        # teardown (R4).
         try:
             if active_tasks:
-                await self._cancel_tracked_for_teardown([name])
+                await self._cancel_tracked_for_teardown([name], counts=task_counts)
             await self._lifecycle_lock.acquire()
         except asyncio.CancelledError:
             before_lock = self._clients.get(name)
@@ -3212,7 +3232,11 @@ class ClientManager:
             status.status = ServerStatusEnum.LAZY
 
     async def restart_server(
-        self, config: ResolvedServerConfig, force: bool = False
+        self,
+        config: ResolvedServerConfig,
+        force: bool = False,
+        *,
+        task_counts: TaskCancelCounts | None = None,
     ) -> tuple[bool, int, list[str]]:
         """Restart one server by disconnecting then connecting the same config.
 
@@ -3221,6 +3245,8 @@ class ClientManager:
         3.5): a failed lookup leaves the running instance up and returns the
         typed error -- no new spawn uses an old value, so this is not a
         fallback.
+
+        ``task_counts``: see :meth:`disconnect_server`.
         """
         name = config.name
         # Validated BEFORE anything destructive (#499 r2 A5): the shared
@@ -3230,7 +3256,9 @@ class ClientManager:
             return self._restart_refused(name, validated.held[name])
         target = validated.configs[0]
         prepared = validated.secrets[name]
-        disconnected, cancelled, error = await self.disconnect_server(name, force)
+        disconnected, cancelled, error = await self.disconnect_server(
+            name, force, task_counts=task_counts
+        )
         if not disconnected:
             return (False, cancelled, [error or "Restart refused."])
 
@@ -3709,7 +3737,9 @@ class ClientManager:
         cancelled = await self._cancel_tracked_for_teardown(servers)
         return cancelled, []
 
-    async def _cancel_tracked_for_teardown(self, server_names: list[str]) -> int:
+    async def _cancel_tracked_for_teardown(
+        self, server_names: list[str], *, counts: TaskCancelCounts | None = None
+    ) -> int:
         """Force-cancel every active task of each server in `server_names`.
 
         The only place a teardown cancels tasks (Consiliency/pmcp#338).
@@ -3755,9 +3785,11 @@ class ClientManager:
           with a custody's record whenever the registry no longer holds the
           key.
 
-        Returns how many were cancelled or found finished. A downstream error
-        propagates, as it always has: a teardown that fails or is cancelled
-        ends its obligation with it, and its caller sees the failure.
+        Returns how many were asked to cancel or found finished. ``counts``
+        receives what the servers confirmed (Consiliency/pmcp#349). A
+        downstream error propagates, as it always has: a teardown that fails or
+        is cancelled ends its obligation with it, and its caller sees the
+        failure.
         """
         snapshot = [
             task
@@ -3765,10 +3797,13 @@ class ClientManager:
             for task in self.get_active_tasks(server_name)
         ]
         cancelled = 0
+        if counts is None:
+            counts = TaskCancelCounts()
         with self._custody(snapshot):
             for snapped in snapshot:
                 server_name, task_id = snapped.server_name, snapped.task_id
                 if self._task_client_unavailable(server_name, bound_to=snapped):
+                    counts.skipped += 1
                     continue
                 # this entry's own tasks/cancel is a request in flight like
                 # any other: its key is pinned until the reply lands, and the
@@ -3781,11 +3816,12 @@ class ClientManager:
                         # the record is in the registry or a custody, and the
                         # pin has put it in the registry. An explicit skip,
                         # not an `assert` (round-9 N1).
+                        counts.skipped += 1
                         continue
                     if self._terminal_task(current):
                         cancelled += 1
                         continue
-                    await self._send_task_cancel(
+                    answer = await self._send_task_cancel(
                         server_name,
                         task_id,
                         force=True,
@@ -3793,6 +3829,10 @@ class ClientManager:
                         bound_to=snapped,
                     )
                     cancelled += 1
+                    if answer.task_id != task_id or not self._terminal_task(answer):
+                        counts.skipped += 1
+                    elif answer.status == "cancelled":
+                        counts.cancelled += 1
         return cancelled
 
     def _index_tools(
@@ -7459,6 +7499,11 @@ class ClientManager:
                 "its previous connection"
             )
         return None
+
+    def can_list_tasks(self, server_name: str) -> bool:
+        """Whether `list_tasks(server_name)` has a connection to ask right now.
+        Never starts a server."""
+        return self._task_client_unavailable(server_name, bound_to=None) is None
 
     def _task_client(
         self, server_name: str, *, bound_to: McpTaskRecord | None

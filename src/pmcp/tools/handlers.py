@@ -62,6 +62,7 @@ from pmcp.client.modern_adapter import (
 from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
+    TaskCancelCounts,
     _kill_process_tree_now,
     _reserved_name,
     _spawned_group_pgid,
@@ -91,7 +92,12 @@ from pmcp.config.loader import (
 )
 from pmcp.credential_state import CONFIG_CHANGED, REASONS
 from pmcp.errors import ErrorCode, GatewayException, make_error
-from pmcp.home_identity import home_path
+from pmcp.home_identity import (
+    HOME_UNKNOWN,
+    HomeInsideCheckoutError,
+    home_is_unknown,
+    home_path,
+)
 from pmcp.env_store import (
     CredentialUnavailableError,
     bind_project_root,
@@ -1463,8 +1469,10 @@ class GatewayTools:
 
     def _save_provisioned_registry(self) -> None:
         """Persist the provisioned-server registry to disk."""
-        path = self._provisioned_registry_path
         try:
+            # Inside the `try`: without a usable home there is no path, and a
+            # server that is connected stays provisioned all the same.
+            path = self._provisioned_registry_path
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "w") as f:
                 json.dump(self._provisioned_registry, f)
@@ -3759,12 +3767,11 @@ class GatewayTools:
         if failure is not None:
             return failure
 
-        active_tasks_before = len(self._client_manager.get_active_tasks(server_name))
+        tasks = TaskCancelCounts()
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
-            server_name, force=parsed.force
+            server_name, force=parsed.force, task_counts=tasks
         )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
-        cancelled_tasks = max(active_tasks_before - active_tasks_after, 0)
         if not disconnected:
             return self._lifecycle_output(
                 ok=False,
@@ -3773,7 +3780,8 @@ class GatewayTools:
                 prior_status=prior_status,
                 cancelled_request_count=cancelled,
                 active_task_count=active_tasks_after,
-                cancelled_task_count=cancelled_tasks,
+                cancelled_task_count=tasks.cancelled,
+                skipped_task_count=tasks.skipped,
                 message=error or f"Server '{server_name}' could not be disconnected.",
                 errors=[error] if error else None,
             )
@@ -3785,7 +3793,8 @@ class GatewayTools:
             prior_status=prior_status,
             cancelled_request_count=cancelled,
             active_task_count=active_tasks_after,
-            cancelled_task_count=cancelled_tasks,
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
             message=f"Server '{server_name}' disconnected.",
         )
 
@@ -3864,8 +3873,9 @@ class GatewayTools:
         # A server that a start queued ahead brings up is stopped as well, but
         # is not reported as an instance that was running.
         running = self._is_running(server_name)
+        tasks = TaskCancelCounts()
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
-            server_name, force=force
+            server_name, force=force, task_counts=tasks
         )
         if disconnected and running:
             # This server's registration only: pruning to "every other lazy
@@ -3889,6 +3899,8 @@ class GatewayTools:
                     f"gateway.restart_server(server_name='{server_name}', force=true)."
                 )
         failure.cancelled_request_count = cancelled
+        failure.cancelled_task_count = tasks.cancelled
+        failure.skipped_task_count = tasks.skipped
         failure.new_status = self._status_value(server_name)
         return failure
 
@@ -3920,9 +3932,9 @@ class GatewayTools:
         ``config``. This helper deliberately holds none of them, so calling it
         with an unresolved or unverified config would bypass all three.
         """
-        active_tasks_before = len(self._client_manager.get_active_tasks(server_name))
+        tasks = TaskCancelCounts()
         ok, cancelled, errors = await self._client_manager.restart_server(
-            config, force=force
+            config, force=force, task_counts=tasks
         )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
         return self._lifecycle_output(
@@ -3932,7 +3944,8 @@ class GatewayTools:
             prior_status=prior_status,
             cancelled_request_count=cancelled,
             active_task_count=active_tasks_after,
-            cancelled_task_count=max(active_tasks_before - active_tasks_after, 0),
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
             message=f"Server '{server_name}' restarted."
             if ok
             else f"Server '{server_name}' could not be restarted.",
@@ -4490,6 +4503,7 @@ class GatewayTools:
         cancelled_request_count: int = 0,
         active_task_count: int = 0,
         cancelled_task_count: int = 0,
+        skipped_task_count: int = 0,
         errors: list[str] | None = None,
         missing_env_vars: list[str] | None = None,
         auth_state: str = "none",
@@ -4521,6 +4535,7 @@ class GatewayTools:
             cancelled_request_count=cancelled_request_count,
             active_task_count=active_task_count,
             cancelled_task_count=cancelled_task_count,
+            skipped_task_count=skipped_task_count,
             message=message,
             errors=errors,
             missing_env_vars=missing_env_vars or [],
@@ -6574,13 +6589,16 @@ class GatewayTools:
             # A store that is not UTF-8 (a UnicodeDecodeError, a ValueError)
             # is reported without its bytes; other ValueErrors are input
             # validation messages and stay as they were.
-            message = (
-                # Named from the scope alone: re-resolving the path here could
-                # raise the very error being reported.
-                store_refusal(Path(scope_store_name(parsed.scope)), exc)
-                if isinstance(exc, (OSError, UnicodeDecodeError))
-                else exception_text(exc)
-            )
+            # Named from the scope alone: re-resolving the path here could
+            # raise the very error being reported.
+            store_name = scope_store_name(parsed.scope)
+            if isinstance(exc, HomeInsideCheckoutError) and home_is_unknown():
+                # Its errno only says "Operation not permitted".
+                message = f"refusing to write {store_name}: {HOME_UNKNOWN}"
+            elif isinstance(exc, (OSError, UnicodeDecodeError)):
+                message = store_refusal(Path(store_name), exc)
+            else:
+                message = exception_text(exc)
             self._audit(
                 method="gateway.auth_connect",
                 action="auth_connect",
@@ -7299,6 +7317,12 @@ class GatewayTools:
                 cancelled_request_count=(
                     refusal.cancelled_request_count if refusal is not None else 0
                 ),
+                cancelled_task_count=(
+                    refusal.cancelled_task_count if refusal is not None else 0
+                ),
+                skipped_task_count=(
+                    refusal.skipped_task_count if refusal is not None else 0
+                ),
                 message=(
                     f"Fetched the update for '{server_name}' "
                     f"({package_type}:{package_name}), but did not restart the "
@@ -7441,6 +7465,7 @@ class GatewayTools:
             latest_version=latest_version,
             cancelled_request_count=restart_result.cancelled_request_count,
             cancelled_task_count=restart_result.cancelled_task_count,
+            skipped_task_count=restart_result.skipped_task_count,
             message=message,
         )
 
@@ -8137,7 +8162,7 @@ class GatewayTools:
             )
             return TasksListOutput(ok=False, errors=[message])
         try:
-            server_names: list[str | None]
+            server_names: list[str]
             if parsed.server_name:
                 server_names = [parsed.server_name]
             else:
@@ -8157,18 +8182,32 @@ class GatewayTools:
             tasks: list[McpTaskInfo] = []
             next_cursor = None
             for server_name in server_names:
-                result = await self._client_manager.list_tasks(
-                    server_name,
-                    parsed.cursor,
-                    requestor_context=parsed.requestor_context,
-                )
+                # Without a server_name, a server that is not connected or has
+                # no task support has no tasks to list; it does not fail the
+                # others (Consiliency/pmcp#354). A caller that names it is told.
+                if not parsed.server_name and not self._client_manager.can_list_tasks(
+                    server_name
+                ):
+                    continue
+                try:
+                    result = await self._client_manager.list_tasks(
+                        server_name,
+                        parsed.cursor,
+                        requestor_context=parsed.requestor_context,
+                    )
+                except Exception:
+                    if parsed.server_name or self._client_manager.can_list_tasks(
+                        server_name
+                    ):
+                        raise
+                    continue  # it went away while it was asked
                 next_cursor = result.get("nextCursor") or next_cursor
                 for task in result.get("tasks", []):
                     if not isinstance(task, dict) or not isinstance(
                         task.get("task_id"), str
                     ):
                         continue
-                    task_server = task.get("server_name", server_name or "")
+                    task_server = task.get("server_name", server_name)
                     if not isinstance(task_server, str):
                         continue
                     if not self._policy_manager.is_server_allowed(task_server):

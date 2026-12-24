@@ -139,13 +139,13 @@ class _RecordingClientManager:
         return []
 
     async def restart_server(
-        self, config: Any, force: bool = False
+        self, config: Any, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, list[str]]:
         self.restarted.append(config)
         return (True, 0, [])
 
     async def disconnect_server(
-        self, name: str, force: bool = False
+        self, name: str, force: bool = False, *, task_counts: Any = None
     ) -> tuple[bool, int, str | None]:
         return (True, 0, None)
 

@@ -1139,7 +1139,7 @@ def test_a_restart_whose_lookup_fails_leaves_the_running_instance(
     config = _local({"K": REF}, {"K": "user_store"})
     disconnects: list[str] = []
 
-    async def disconnect(name: str, force: bool = False) -> Any:
+    async def disconnect(name: str, force: bool = False, **_: Any) -> Any:
         disconnects.append(name)
         return (True, 0, None)
 
@@ -2186,7 +2186,7 @@ def test_restart_never_republishes_a_config_replaced_during_teardown(
     old, new = _named("old", reference=reference), _named("new", reference=reference)
     spawned: list[str] = []
 
-    async def disconnect(*_args: Any) -> Any:
+    async def disconnect(*_args: Any, **_kwargs: Any) -> Any:
         manager.publish_config(new)  # e.g. gateway.refresh during the teardown
         return True, 0, None
 
@@ -2223,7 +2223,7 @@ def test_restart_validates_the_replacement_before_tearing_down(
         manager.publish_config(new)  # replaced while the op read was in flight
         return result
 
-    async def disconnect(*_args: Any) -> Any:
+    async def disconnect(*_args: Any, **_kwargs: Any) -> Any:
         torn.append("srv")
         return True, 0, None
 
@@ -2251,7 +2251,7 @@ def test_restart_whose_replacement_changes_again_tears_nothing_down(
         manager.publish_config(replacements.pop())  # replaced on every resolve
         return result
 
-    async def disconnect(*_args: Any) -> Any:
+    async def disconnect(*_args: Any, **_kwargs: Any) -> Any:
         torn.append("srv")
         return True, 0, None
 

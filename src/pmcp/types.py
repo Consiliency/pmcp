@@ -1468,7 +1468,10 @@ class LifecycleServerOutput(BaseModel):
     new_status: str
     cancelled_request_count: int = 0
     active_task_count: int = 0
+    # Active MCP tasks the server confirmed cancelled, and those pmcp let go
+    # without that (Consiliency/pmcp#349).
     cancelled_task_count: int = 0
+    skipped_task_count: int = 0
     message: str
     errors: list[str] | None = None
     missing_env_vars: list[str] = Field(default_factory=list)
@@ -1999,6 +2002,7 @@ class UpdateServerOutput(BaseModel):
     latest_version: str | None = None
     cancelled_request_count: int = 0
     cancelled_task_count: int = 0
+    skipped_task_count: int = 0
     message: str
     # Set only when the server's manifest entry carries a version pin that
     # pmcp itself materialised into the argv that runs (Consiliency/pmcp#294

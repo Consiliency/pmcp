@@ -446,6 +446,9 @@ def test_without_a_rejection_every_answer_is_main_s(
     assert [s["step"] for s in run.steps] == [s["step"] for s in golden]
     for step, expected in zip(run.steps, golden):
         for field, value in expected.items():
+            if field == "output" and value and "cancelled_task_count" in value:
+                # Consiliency/pmcp#349 adds a count. No scenario has a task.
+                value = {**value, "skipped_task_count": 0}
             if step["step"] == "provision" and field == "output":
                 # R5 adds provenance to CapabilityCards. This fake server has
                 # no annotations and no operator trust, so assert the exact
