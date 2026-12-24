@@ -973,6 +973,20 @@ def _legacy_numeric_addresses(hostname: str) -> set[IPv4Address]:
     return addresses
 
 
+#: Names that hosts files and resolvers send to loopback, besides `localhost`.
+_LOOPBACK_NAMES = frozenset({"localhost", "localhost6", "ip6-localhost"})
+
+
+def _is_loopback_name(hostname: str) -> bool:
+    """`localhost`, a name under it (RFC 6761), `localhost6` or
+    `ip6-localhost`: names no public auth URL may have (Consiliency/pmcp#350).
+
+    Only a reason to refuse. `_is_loopback_host`, which allows an operator's
+    plain ``http://`` URL, does not accept these names."""
+    name = hostname.lower()
+    return name in _LOOPBACK_NAMES or name.endswith(".localhost")
+
+
 def _is_public_auth_host(hostname: str) -> bool:
     """Report whether an auth URL's host is a public IP literal or a DNS name.
 
@@ -985,7 +999,7 @@ def _is_public_auth_host(hostname: str) -> bool:
     Legacy numeric forms are *not* names: anything readable as a number is
     canonicalised and classified as the literal it is.
     """
-    if hostname.lower() == "localhost":
+    if _is_loopback_name(hostname):
         return False
     # Only the parse is guarded: a ValueError escaping the classifier would
     # otherwise be misread as "not a literal" and fail open.
@@ -1015,7 +1029,7 @@ def _is_verified_public_auth_host(hostname: str) -> bool:
     defence without connection-time IP pinning -- so it does not know where one
     points and must not imply that it does.
     """
-    if hostname.lower() == "localhost":
+    if _is_loopback_name(hostname):
         return False
     address: IPv4Address | IPv6Address | None
     try:
@@ -1073,7 +1087,7 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     anywhere -- a C0 or C1 control, DEL, a format character (bidi, zero-width,
     tag), a line or paragraph separator, a space other than the ASCII one
     (`PUBLIC_URL_CONTROL_CHARACTER`); a backslash anywhere
-    (`PUBLIC_URL_BACKSLASH`); an unparseable port or host
+    (`PUBLIC_URL_BACKSLASH`); an unparseable port or host, or port 0
     (`PUBLIC_URL_INVALID`); no http(s) scheme or no host
     (`PUBLIC_URL_NOT_ABSOLUTE`); a host that is not
     a DNS name of dot-separated labels of 1 to 63 ASCII letters, digits and
@@ -1082,8 +1096,8 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     a dotted-quad IPv4 address with no leading zeros;
     or a bracketed IPv6 address with no zone id
     (`PUBLIC_URL_HOST_NOT_CANONICAL`); plain ``http://`` the caller does
-    not allow (`PUBLIC_URL_PLAIN_HTTP_REFUSED`); and ``localhost`` or a
-    non-public IP address, an IPv6 address also on every IPv4 address it
+    not allow (`PUBLIC_URL_PLAIN_HTTP_REFUSED`); and ``localhost``, a
+    name under it, ``localhost6``, ``ip6-localhost`` or a non-public IP address, an IPv6 address also on every IPv4 address it
     embeds (`PUBLIC_URL_NOT_PUBLIC`). A DNS name is not resolved. With
     ``allow_loopback_http`` (only the operator's URL-mode elicitation path),
     ``http://`` to ``localhost`` (any case), ``127.0.0.0/8``, ``::1`` or
@@ -1104,11 +1118,15 @@ def sanitize_public_auth_url(url: str, *, allow_loopback_http: bool = False) -> 
     try:
         parsed = urlparse(url)
         hostname = parsed.hostname
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         # `from None`: urllib's text quotes the rejected port, and a chained
         # cause reaches any traceback (Consiliency/pmcp#297).
         raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_INVALID)) from None
+    if port == 0:
+        # Nothing listens on port 0, and `redact_auth_url` would drop it: the
+        # URL stored would not be the one given (Consiliency/pmcp#350).
+        raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_INVALID))
 
     if not _is_absolute_http(parsed) or not hostname:
         raise ValueError(render_auth_message(AuthMessage.PUBLIC_URL_NOT_ABSOLUTE))

@@ -267,11 +267,11 @@ character (U+0000 to U+001F, or DEL) left after that strip is refused, a
 backslash is refused anywhere in the URL, and, for a JWKS or metadata URL,
 so is any whitespace character (anything Python's `str.isspace` matches,
 so a trailing space, a no-break space or U+2028 too). A DNS name is not
-resolved (see below), and only the exact name `localhost` is treated as
-loopback: `*.localhost` is a name like any other and passes unresolved.
+resolved (see below); the names treated as loopback are `localhost`,
+`*.localhost`, `localhost6` and `ip6-localhost`. Port 0 is refused.
 Userinfo such as `user:pass@` is accepted and dropped. Everything else is
 refused, including plain `http://` to any host, loopback hosts too, and
-`https://` to `localhost` or a loopback address. (Plain `http://` to
+`https://` to a loopback name or address. (Plain `http://` to
 `localhost`, `127.0.0.0/8`, `[::1]` or `[::ffff:127.x.y.z]` is accepted in
 one place only: a URL the operator types into `gateway.auth_connect`.) For
 example, as a JWKS URL or a metadata URL:
@@ -287,11 +287,13 @@ example, as a JWKS URL or a metadata URL:
 | `http://127.0.0.1:8080/jwks.json` | refused: plain http |
 | `http://localhost/jwks.json` | refused: plain http |
 | `https://localhost/jwks.json` | refused: non-public host |
+| `https://app.localhost/jwks.json` | refused: non-public host |
 | `https://127.0.0.1/jwks.json` | refused: non-public host |
 | `https://10.0.0.5/jwks.json` | refused: non-public host |
 | `/.well-known/oauth-protected-resource` | refused: not an absolute http(s) URL |
 | `ftp://auth.example.com/jwks.json` | refused: not an absolute http(s) URL |
 | `https://auth.example.com:abc/jwks.json` | refused: invalid URL |
+| `https://auth.example.com:0/jwks.json` | refused: invalid URL |
 | `https://auth.example.com/key set.json` | refused: whitespace |
 | `https://xn--bcher-kva.example/jwks.json` | accepted |
 | `https://１２７.0.0.1/jwks.json` | refused: host not in canonical form |
