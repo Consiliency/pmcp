@@ -549,14 +549,15 @@ def test_a_keyless_lazy_start_clears_the_rejection(host: Host, npx: Npx) -> None
 
     async def scenario() -> None:
         manager = ClientManager(project_root=host.root)
-        tools = _tools(manager, host)
         await _rejected(host, manager)
         await manager.disconnect_server("brightdata")
         host.write_store("UNRELATED=x\n")
         manager.register_lazy_configs([_brightdata(host)])
         assert manager.credential_rejected("brightdata")
-        invoked = await tools.invoke({"tool_id": "brightdata::search", "arguments": {}})
-        assert invoked.ok and npx.spawns()[-1] is None
+        # The manager's own start: gateway.invoke no longer makes a keyless one
+        # (Consiliency/pmcp#507).
+        assert await manager.ensure_connected("brightdata")
+        assert npx.spawns()[-1] is None
         assert not manager.credential_rejected("brightdata")
         await manager.disconnect_all()
 
