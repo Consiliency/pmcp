@@ -914,7 +914,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.tasks_cancel",
         input_model=TasksCancelInput,
         description=(
-            "Cancel a downstream MCP task by opaque task ID. Only a task PMCP has recorded (from gateway.invoke with task, gateway.tasks_list, gateway.tasks_get or gateway.tasks_result) can be cancelled; an already-finished task is reported without a downstream call. Use gateway.cancel only for PMCP request IDs from gateway.list_pending."
+            "Cancel a downstream MCP task by opaque task ID. Only a task PMCP has recorded (from gateway.invoke with task, gateway.tasks_list, gateway.tasks_get or gateway.tasks_result) can be cancelled; an already-finished task is reported without a downstream call. ok is true only when the task is over: status then says how it ended, and status unconfirmed means the server did not confirm the cancel. Use gateway.cancel only for PMCP request IDs from gateway.list_pending."
         ),
     ),
     _GatewayToolSpec(
@@ -8543,7 +8543,9 @@ class GatewayTools:
             self._audit(
                 method="gateway.tasks_cancel",
                 action="tasks_cancel",
-                outcome="success" if ok else "refused",
+                # No task: nothing was sent. A task: the server did not
+                # confirm the cancel.
+                outcome="success" if ok else "refused" if task is None else "failure",
                 started_at=audit_started_at,
                 server_name=parsed.server_name,
                 task_id=parsed.task_id,
@@ -8552,7 +8554,13 @@ class GatewayTools:
             return TasksCancelOutput(
                 ok=ok,
                 task=task,
-                status="cancelled" if ok else "not_found",
+                status=(
+                    "not_found"
+                    if task is None
+                    else task.status
+                    if ok
+                    else "unconfirmed"
+                ),
                 message=message,
                 errors=None if ok else [message],
             )

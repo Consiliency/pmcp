@@ -20,7 +20,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
-from typing import NamedTuple, Any, Iterator, TypeVar
+from typing import Any, Iterator, Literal, NamedTuple, TypeVar
 
 import httpx2
 import mcp.types as mcp_types
@@ -658,6 +658,34 @@ def task_answer_of(result: Any) -> tuple[dict[str, Any], McpTaskInfo] | None:
     if info is None:
         return None
     return payload, info
+
+
+def _cancel_outcome(
+    answered: McpTaskInfo | None, task_id: str
+) -> Literal["cancelled", "finished", "unfinished", "unconfirmed"]:
+    """What a server's answer to `tasks/cancel` says about the task ``task_id``.
+    ``answered`` is the task in it, if any. The one rule, for
+    `gateway.tasks_cancel` and for what a forced teardown counts
+    (Consiliency/pmcp#349): no task, or another one, confirms nothing."""
+    if answered is None or answered.task_id != task_id:
+        return "unconfirmed"
+    if answered.status == "cancelled":
+        return "cancelled"
+    return "finished" if answered.status in TERMINAL_TASK_STATUSES else "unfinished"
+
+
+#: What `cancel_task` says when the server did not confirm. Fixed text: the
+#: answer may hold anything.
+_CANCEL_NOT_CONFIRMED = {
+    "unfinished": (
+        "Cancel sent, but the server says the task has not finished. "
+        "Check it with gateway.tasks_get."
+    ),
+    "unconfirmed": (
+        "Cancel sent, but the server's answer does not say the task was "
+        "cancelled. It may still be running; check it with gateway.tasks_get."
+    ),
+}
 
 
 def usable_task_response(result: Any) -> Any:
@@ -3902,16 +3930,14 @@ class ClientManager:
                         force=True,
                         requestor_context=current.requestor_context,
                         bound_to=snapped,
+                        letting_go=True,
                     )
                     cancelled += 1
-                    if (
-                        answered is None
-                        or answered.task_id != task_id
-                        or answered.status not in TERMINAL_TASK_STATUSES
-                    ):
-                        counts.skipped += 1
-                    elif answered.status == "cancelled":
+                    outcome = _cancel_outcome(answered, task_id)
+                    if outcome == "cancelled":
                         counts.cancelled += 1
+                    elif outcome != "finished":
+                        counts.skipped += 1
         return cancelled
 
     def _index_tools(
@@ -7832,20 +7858,31 @@ class ClientManager:
         *,
         requestor_context: dict[str, Any] | None = None,
     ) -> tuple[bool, McpTaskInfo | None, str]:
-        """Proxy downstream tasks/cancel with idempotent local terminal handling."""
+        """Proxy downstream tasks/cancel with idempotent local terminal handling.
+
+        Returns whether the task is known to be over, the task as pmcp then
+        knows it, and a message. A task whose cancel the server did not confirm
+        is returned, and stays tracked, with the status it had or the one the
+        server gave it."""
         record = self.get_task_record(server_name, task_id)
         if record is not None and self._terminal_task(record):
             return (True, record, f"Task is already terminal: {record.status}")
         if record is None:
             return (False, None, f"Task not found: {server_name}::{task_id}")
-        cancelled, _answered = await self._send_task_cancel(
+        recorded, answered = await self._send_task_cancel(
             server_name,
             task_id,
             force=force,
             requestor_context=requestor_context or record.requestor_context,
             bound_to=record,
         )
-        return (True, cancelled, "Task cancelled")
+        outcome = _cancel_outcome(answered, task_id)
+        if outcome == "cancelled":
+            return (True, recorded, "Task cancelled")
+        if outcome == "finished":
+            return (True, recorded, f"Task had already finished: {recorded.status}")
+        task = record if outcome == "unconfirmed" else recorded
+        return (False, task, _CANCEL_NOT_CONFIRMED[outcome])
 
     async def _send_task_cancel(
         self,
@@ -7855,6 +7892,7 @@ class ClientManager:
         force: bool,
         requestor_context: dict[str, Any] | None,
         bound_to: McpTaskRecord,
+        letting_go: bool = False,
     ) -> tuple[McpTaskRecord, McpTaskInfo | None]:
         """Send `tasks/cancel` with `requestor_context` and record the reply:
         the one sender, for `cancel_task` and the forced teardowns
@@ -7862,8 +7900,10 @@ class ClientManager:
         from (rev 5); the caller has pinned the task's key (rev 9).
 
         Returns the record, and the task the server answered with. That is
-        ``None`` when the answer has no task pmcp can parse; the record then
-        says "cancelled" although the server did not."""
+        ``None`` when the answer is an error result or has no task pmcp can
+        parse. The record is then left as it was, unless ``letting_go``: a
+        teardown stops tracking the task, so it is recorded as cancelled
+        although the server did not say so."""
         managed = self._task_client(server_name, bound_to=bound_to)
         params = self._task_request_params(
             task_id=task_id, requestor_context=requestor_context
@@ -7871,10 +7911,14 @@ class ClientManager:
         params["force"] = force
         result = await self._send_request(managed, "tasks/cancel", params)
         result = self._guard_result(managed, "tasks/cancel", result, classify=False)
-        found = task_answer_of(result)
+        # An error result confirms nothing, whatever else it holds.
+        failed = isinstance(result, dict) and result.get("isError") is True
+        found = None if failed else task_answer_of(result)
         answered = found[1] if found is not None else None
         if answered is not None:
             task_info = answered
+        elif not letting_go:
+            return bound_to, None
         else:
             # The answer carries no task pmcp can parse, so nothing in it was
             # read: `raw` stays empty rather than holding the whole answer

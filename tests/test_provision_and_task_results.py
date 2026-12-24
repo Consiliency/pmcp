@@ -506,27 +506,72 @@ async def test_a_refused_disconnect_cancels_and_skips_nothing(
     "answer",
     [
         {"isError": True, "content": [{"type": "text", "text": "no"}]},
+        {"isError": True, "task": {"taskId": "a-confirmed", "status": "cancelled"}},
         {"task": {"taskId": 7, "status": "working"}},
         {},
     ],
-    ids=["error-result", "unusable-task", "empty"],
+    ids=["error-result", "error-result-with-task", "unusable-task", "empty"],
 )
 async def test_an_answer_without_a_usable_task_confirms_no_cancel(
     answer: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Neither `gateway.tasks_cancel` nor a forced teardown's count says that
+    the task was cancelled. The task stays tracked, so a second cancel is sent
+    and not answered "already terminal"."""
     tools, manager, _sent = _busy_gateway(monkeypatch)
     config = manager._clients["svc"].config
     monkeypatch.setattr(
         tools, "_resolve_lifecycle_config", lambda *_a, **_k: (config, None)
     )
 
-    async def send(*_args: Any, **_: Any) -> Any:
+    sent: list[str] = []
+
+    async def send(_client: Any, _method: str, params: Any, **_: Any) -> Any:
+        sent.append(params["taskId"])
         return answer
 
     manager._send_request = send  # type: ignore[method-assign, assignment]
-    # The call that cancels one task answers as it did.
-    one = await tools.tasks_cancel({"server_name": "svc", "task_id": "a-confirmed"})
-    assert one.ok and one.task is not None and one.task.status == "cancelled"
+    for asked in (1, 2):
+        one = await tools.tasks_cancel({"server_name": "svc", "task_id": "a-confirmed"})
+        assert sent == ["a-confirmed"] * asked
+        assert not one.ok and one.status == "unconfirmed", one
+        assert one.errors == [one.message] and "may still be running" in one.message
+        assert one.task is not None and one.task.status == "working"
+        assert tools._audit_events[-1].outcome == "failure"
     out = await tools.disconnect_server({"server_name": "svc", "force": True})
     assert out.ok, out
-    assert (out.cancelled_task_count, out.skipped_task_count) == (0, 4)
+    assert (out.cancelled_task_count, out.skipped_task_count) == (0, 5)
+
+
+@pytest.mark.parametrize(
+    "task_id, ok, status, known, message",
+    [
+        ("a-confirmed", True, "cancelled", "cancelled", "Task cancelled"),
+        ("b-finished", True, "completed", "completed", "already finished: completed"),
+        ("c-still-working", False, "unconfirmed", "working", "has not finished"),
+        ("d-other", False, "unconfirmed", "working", "may still be running"),
+    ],
+)
+async def test_a_cancel_reports_what_the_server_confirmed(
+    task_id: str,
+    ok: bool,
+    status: str,
+    known: str,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One rule with the counts of a forced teardown, above."""
+    tools, manager, sent = _busy_gateway(monkeypatch)
+    out = await tools.tasks_cancel({"server_name": "svc", "task_id": task_id})
+    assert sent == [task_id]
+    assert (out.ok, out.status) == (ok, status), out
+    assert message in out.message
+    assert out.task is not None
+    assert (out.task.task_id, out.task.status) == (task_id, known)
+    assert out.errors == (None if ok else [out.message])
+    record = manager.get_task_record("svc", task_id)
+    assert record is not None and record.status == known
+    # A finished task is not asked about again, and keeps its own status.
+    again = await tools.tasks_cancel({"server_name": "svc", "task_id": task_id})
+    assert (again.ok, again.status) == (ok, status)
+    assert sent == [task_id] * (1 if ok else 2)
