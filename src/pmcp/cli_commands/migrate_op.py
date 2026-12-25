@@ -142,12 +142,16 @@ def _any_refused(mappings: Iterable[_Mapping]) -> bool:
     return any(mapping.result == "refused" for mapping in mappings)
 
 
-def _refused_names(mappings: Iterable[_Mapping]) -> _Refused:
-    """The one refusal of a run whose mappings carry their own reasons."""
+def _refused_names(
+    mappings: Iterable[_Mapping], gateway_url: str | None = None
+) -> _Refused:
+    """The one refusal of a run whose mappings carry their own reasons, and
+    the gateway whose report gave them, if one did."""
     refused = [m for m in mappings if m.result == "refused"]
     reason = refused[0].reason or "refused"
     listed = "; ".join(f"{m.name}: {m.reason}" for m in refused)
-    return _Refused(reason, f"refused: {listed}; nothing was written")
+    asked = "" if gateway_url is None else f" (gateway asked: {gateway_url})"
+    return _Refused(reason, f"refused: {listed}{asked}; nothing was written")
 
 
 def _check_names(mappings: list[_Mapping]) -> None:
@@ -168,11 +172,16 @@ def _check_names(mappings: list[_Mapping]) -> None:
             _refuse(mapping, cs.REFERENCE_UNSUPPORTED)
 
 
-async def _check_gateway(mappings: list[_Mapping]) -> None:
+async def _check_gateway(
+    mappings: list[_Mapping], out: dict[str, object]
+) -> str | None:
     """The gate of ``pmcp secrets set NAME op://...``, for every name, and the
-    names the running gateway's remote servers use in headers."""
+    names the running gateway's remote servers use in headers. The URL asked:
+    returned, and reported as ``gateway_url`` (Consiliency/pmcp#501)."""
     from pmcp.cli_commands import secrets as secrets_command
 
+    url = secrets_command.queried_gateway_url()
+    out["gateway_url"] = url
     try:
         # The whole answer, not each of its reads: a gateway that trickles
         # one cannot hold this command -- or the writer lock -- longer.
@@ -182,10 +191,10 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
     except asyncio.TimeoutError:
         raise _Refused(
             "gateway_unreachable",
-            "the serving gateway did not answer /health in time; nothing was written",
+            f"the gateway asked at {url} did not answer in time; nothing was written",
         ) from None
     for mapping in mappings:
-        refusal = secrets_command.gateway_reference_refusal(health, mapping.name)
+        refusal = secrets_command.gateway_reference_refusal(health, mapping.name, url)
         if refusal is None:
             continue
         reason, message = refusal
@@ -196,7 +205,7 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
     if remote is None:
         raise _Refused(
             "gateway_names_hidden",
-            "the serving gateway does not list the names its remote servers use "
+            f"the gateway asked at {url} does not list the names its remote servers use "
             "in headers (a config or manifest file it could not read, an older "
             "pmcp, or its /health hides names while HTTP auth is on); nothing was "
             "written",
@@ -204,6 +213,7 @@ async def _check_gateway(mappings: list[_Mapping]) -> None:
     for mapping in mappings:
         if mapping.name in remote:
             _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
+    return url
 
 
 def _gateway_remote_names(health: object) -> set[str] | None:
@@ -413,10 +423,10 @@ async def _write(
     store's identity, backup, atomic replace."""
     async with store_write_lock_async(snapshot.path) as lock:
         # One bounded request (5 s), shorter than any writer's wait.
-        await _check_gateway(mappings)
+        url = await _check_gateway(mappings, outcome)
         _check_home_dotenv(mappings)
         if _any_refused(mappings):
-            raise _refused_names(mappings)
+            raise _refused_names(mappings, url)
         require_unchanged(snapshot)
         outcome["backup"] = backup_user_store(snapshot, held=lock)
         rewrite_user_store(snapshot, data, held=lock)
@@ -493,9 +503,9 @@ async def _migrate(
     if _any_refused(mappings):
         raise _refused_names(mappings)
 
-    await _check_gateway(mappings)
+    url = await _check_gateway(mappings, out)
     if _any_refused(mappings):
-        raise _refused_names(mappings)
+        raise _refused_names(mappings, url)
     try:
         secret_refs.read_service_account_token()
     except CredentialUnavailableError as exc:

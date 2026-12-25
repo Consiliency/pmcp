@@ -26,7 +26,11 @@ on purpose since, each derived from its cause rather than recorded again:
   credential, not the one registered before the key changed
   (Consiliency/pmcp#507, #496);
 * ``connect_server`` on a running server whose credential changed since it
-  started says so (Consiliency/pmcp#496).
+  started says so (Consiliency/pmcp#496);
+* a server whose command cannot be started (``npx`` or ``uvx`` is missing) says
+  that it failed at the spawn, its auth state is ``unknown``, its status is
+  ``error`` on every path, and ``next_step`` names the command
+  (Consiliency/pmcp#302).
 
 Nothing is contacted:
 ``npx`` is a fake that speaks MCP, nothing else is on ``PATH``, and ``op`` is

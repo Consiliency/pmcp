@@ -11,12 +11,18 @@ that they do.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import functools
 import importlib.util
+import io
 import os
+import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, NamedTuple
 
 import pytest
 import yaml
@@ -199,35 +205,16 @@ DRIFT_MUTANTS = (
 )
 
 # Mutants of the FORM of a pin, caught by `all_uses_are_sha_pinned` on raw
-# text. Each is the same edit the shell helper makes, applied to a copy:
-# (file, regex locating the CURRENT pinned line, replacement). Regex, not a
-# literal: the SHA and comment change on every Dependabot bump, and a literal
-# anchor made the first such bump (#219) fail this suite.
-_PIN_RE = r"@[0-9a-f]{40} # \S+"
-PIN_MUTANTS: dict[str, tuple[Path, str, str]] = {
-    "tag-pinned-action": (
-        TEST_YML,
-        "- uses: actions/setup-node" + _PIN_RE,
-        "- uses: actions/setup-node@v7",
-    ),
-    "sha-comment-dropped": (
-        RELEASE_YML,
-        r"(uses: actions/upload-artifact@[0-9a-f]{40}) # \S+",
-        r"\1",
-    ),
-    "composite-tag-pinned": (
-        REPO_ROOT / ".github" / "actions" / "pipeline-bootstrap-setup" / "action.yml",
-        "uses: actions/setup-node" + _PIN_RE,
-        "uses: actions/setup-node@v4",
-    ),
-    # Valid YAML GitHub runs; invisible to the line scan. Only the
-    # parsed-inventory cross-check sees it.
-    "uses-quoted-key": (
-        REPO_ROOT / ".github" / "actions" / "pipeline-bootstrap-setup" / "action.yml",
-        "- uses: actions/setup-node" + _PIN_RE,
-        '- "uses": actions/setup-node@v4',
-    ),
-}
+# text. The helper locates each pin by regex, not by a literal: the SHA and
+# comment change on every Dependabot bump, and a literal anchor made the first
+# such bump (#219) fail this suite. "uses-quoted-key" is valid YAML GitHub
+# runs that the line scan cannot see; only the parsed-inventory cross-check does.
+PIN_MUTANTS = (
+    "composite-tag-pinned",
+    "sha-comment-dropped",
+    "tag-pinned-action",
+    "uses-quoted-key",
+)
 
 # The guarded image cutover's mutants (G T7). Each is applied by the shell
 # helper itself to a scratch copy of the tree (see TestImagePublicationInvariants),
@@ -345,7 +332,12 @@ HTTP_MUTANTS = (
 # evidence matrix is generated from that TSV: a phantom row there would
 # otherwise appear in the matrix with nothing exercising it.
 TESTED_MUTANTS = (
-    {"bootstrap-suite-decoy", "bootstrap-selected-shell"}
+    {
+        "bootstrap-suite-decoy",
+        "bootstrap-selected-shell",
+        "bootstrap-suite-second-copy",
+        "bootstrap-step-name-duplicate",
+    }
     | {
         "release-xml-root",
         "release-bundle-hidden",
@@ -396,15 +388,446 @@ TESTED_MUTANTS = (
     | set(HTTP_MUTANTS)
 )
 
+# Rows the helper lists with expected exit 0: equivalent forms, and the cases
+# the checker is documented NOT to cover.
+EXPECTED_GREEN = (
+    "needs-as-list",
+    "timeout-below-p100",
+    "concurrency-added",
+    "guard-step-gutted",
+    "image-needs-reordered",
+)
+
+# Complete [ci-gate] reasons, spelled out on purpose: several controls in
+# full_bootstrap_invariants can reject the same edit, so "some reason came
+# back" does not show WHICH control is alive (Consiliency/pmcp#435).
+STEP_NAMES_REASON = "[ci-gate] selected step names must be unique and literal"
+SUITE_BINDING_REASON = (
+    "[ci-gate] actual full suite command must bind its unconditional step, name "
+    "and invocation"
+)
+STEP_SHELL_REASON = "[ci-gate] selected verification cannot override its shell"
+STEP_SKIP_REASON = "[ci-gate] selected verification cannot be conditionally skipped"
+JOB_SKIP_REASON = (
+    "[ci-gate] selected jobs must execute except enumerated PR-only checks"
+)
+WIRING_REASON = (
+    "[ci-gate] complete bootstrap job/wiring must match the reviewed contract"
+)
+CONTEXT_REASON = "[ci-gate] stable context collision or display-name override"
+
+_SUITE_STEP = "[release] missing or changed validation step: Run tests with coverage"
+_DOWNSTREAM = "[release] complete downstream execution mapping must remain exact: "
+_TIMEOUT = "[timeout] .github/workflows/release.yml:build has "
+_CONCURRENCY = (
+    "[concurrency] isolate PR cancellation and retain each integration run: "
+    ".github/workflows/test.yml"
+)
+_SAFE_UPLOAD = (
+    "[diagnostics] upload only bounded safe reports with run/attempt identity"
+)
+_GRANT = " grants packages: write or write-all; only image.yml:promote-main may"
+_CHECKOUT_FORM = " checkout is neither the trusted nor the candidate form"
+_DOCKER_ON = "[image] docker.yml on: must be exactly pull_request to main"
+_IMAGE_ON = "[image] image.yml on: must be exactly the workflow_run block"
+_WATCH_ON = (
+    "[image] image-watch.yml on: must be exactly schedule plus workflow_dispatch"
+)
+_GATE_FORM = "[image] image.yml:gate differs from its pinned form"
+_PROMOTE_NEEDS = "[image] image.yml:promote-main needs must be "
+
+# What the checker must say about each expected-1 row: text that appears in a
+# reported reason, one entry per tag the row declares. No commit SHA here, so
+# an action bump does not touch this table.
+ROW_REASONS: dict[str, tuple[str, ...]] = {
+    "tag-case": ("[release] on.push.tags is ['V*'], expected ['v*']",),
+    "tags-deleted": ("[release] on.push.tags is None, expected ['v*']",),
+    "trigger-pull-request-added": ("[release] extra trigger event(s): pull_request ",),
+    "trigger-push-branches-added": (
+        "[release] on.push carries branches alongside tags",
+    ),
+    "trigger-workflow-dispatch-added": (
+        "[release] extra trigger event(s): workflow_dispatch ",
+    ),
+    "trigger-paths-filter-added": ("[release] on.push carries paths alongside tags",),
+    "env-dropped": (
+        "[release] job 'publish' has environment: None, expected 'release'",
+    ),
+    "env-renamed": (
+        "[release] job 'publish' has environment: 'dev', expected 'release'",
+    ),
+    "needs-build-dropped": (
+        "[release] job 'publish' has needs: None, expected 'build'",
+    ),
+    "needs-publish-to-build": (
+        "[release] job 'github-release' has needs: 'build', expected 'publish'",
+    ),
+    "continue-on-error-job": (
+        "[release] job 'publish' declares continue-on-error: True",
+    ),
+    "continue-on-error-step": (
+        "[release] job 'publish' step 'Publish to PyPI' declares "
+        "continue-on-error: True",
+    ),
+    "if-on-build-job": ("[release] job 'build' declares if: ",),
+    "continue-on-error-build-job": (
+        "[release] job 'build' declares continue-on-error: True",
+    ),
+    "new-tag-triggered-workflow": (
+        "[release] .github/workflows/release-notes.yml declares on.push.tags: ['v*']",
+    ),
+    "if-on-publish-job": ("[release] job 'publish' declares if: ",),
+    "if-on-publish-step": (
+        "[release] job 'publish' step 'Publish to PyPI' declares if: ",
+    ),
+    "forked-action": ("'attacker-fork/gh-action-pypi-publish@",),
+    "permissions-job-widened": (
+        "[release] job 'publish' has permissions: "
+        "{'id-token': 'write', 'contents': 'write'}",
+    ),
+    "permissions-workflow-level": (
+        "[release] workflow-level permissions: 'write-all'",
+    ),
+    "job-added": ("(unexpected: exfil)",),
+    "job-deleted": (
+        "(missing: publish)",
+        "[drift] .github/workflows/release.yml (modified): job(s) removed since ",
+    ),
+    "file-deleted": (
+        "[release] .github/workflows/release.yml is missing",
+        "[drift] .github/workflows/release.yml (deleted): job(s) removed since ",
+    ),
+    "timeout-360": (_TIMEOUT + "timeout-minutes: 360, expected",),
+    "timeout-1": (_TIMEOUT + "timeout-minutes: 1, expected",),
+    "timeout-string": (_TIMEOUT + "timeout-minutes: 'not a number', expected",),
+    "timeout-bool": (_TIMEOUT + "timeout-minutes: True, expected",),
+    "timeout-deleted": (_TIMEOUT + "no timeout-minutes",),
+    "maintenance-deleted": (": notify-worker \u2014 a rename counts as a removal",),
+    "changelog-job-deleted": (": changelog \u2014 a rename counts as a removal",),
+    "workflows-job-deleted": (": workflows \u2014 a rename counts as a removal",),
+    "tag-pinned-action": (
+        " uses 'actions/setup-node@v7' \u2014 not pinned to a 40-hex commit SHA",
+    ),
+    "sha-comment-dropped": ("[pin] .github/workflows/release.yml:",),
+    "sha-moved": ("[release] job 'publish' uses: ",),
+    "pypa-rolled-back": ("[release] job 'publish' uses: ",),
+    "composite-tag-pinned": (
+        " uses 'actions/setup-node@v4' \u2014 not pinned to a 40-hex commit SHA",
+    ),
+    "uses-quoted-key": (
+        "uses: inventory mismatch \u2014 seen by the parser but not the scan: "
+        "['actions/setup-node@v4']",
+    ),
+    "guard-self-disabled": (JOB_SKIP_REASON,),
+    "guard-self-disabled-nonconstant": (JOB_SKIP_REASON,),
+    "bootstrap-suite-decoy": (STEP_NAMES_REASON,),
+    "bootstrap-selected-shell": (STEP_SHELL_REASON,),
+    "bootstrap-suite-second-copy": (SUITE_BINDING_REASON,),
+    "bootstrap-step-name-duplicate": (STEP_NAMES_REASON,),
+    "release-suite-removed": (_SUITE_STEP,),
+    "release-coverage-drift": (_SUITE_STEP,),
+    "release-xml-root": (_SUITE_STEP,),
+    "release-suite-env-filter": (_SUITE_STEP,),
+    "release-audit-removed": (
+        "[release] missing or changed validation step: "
+        "Audit locked dependencies before publication",
+    ),
+    "release-node-removed": ("[release] job 'build' uses: ",),
+    "release-history-shallow": (
+        "[release] build checkout must retain full history and tags",
+    ),
+    "release-bundle-hidden": (
+        "[release] upload only the verified bundle with immutable ID",
+    ),
+    "release-verifier-env": (_DOWNSTREAM + "publish",),
+    "release-notes-mutated": (_DOWNSTREAM + "github-release",),
+    "release-artifact-unverified": (
+        "[release] missing downstream archive identity verification: publish",
+    ),
+    "release-artifact-path-widened": (
+        "[release] publish only verified distribution files",
+    ),
+    "diagnostics-upload-raw": (_SAFE_UPLOAD,),
+    "diagnostics-upload-ungated": (
+        "[diagnostics] upload must require successful sanitization and honor disable",
+    ),
+    "diagnostics-sanitize-not-always": (
+        "[diagnostics] sanitizer must run after failures and fail closed",
+    ),
+    "diagnostics-retention": (_SAFE_UPLOAD,),
+    "scope-manufactures-asset": (
+        "[ci-gate] embedded FULL-only contract changed; deliberate review required",
+    ),
+    "gate-no-always": (WIRING_REASON,),
+    "gate-missing-audit": (WIRING_REASON,),
+    "test-needs-before-protection": (
+        "[ci-gate] pre-S suite must remain independent and unconditional",
+    ),
+    "gate-static-needs": (WIRING_REASON,),
+    "gate-step-false": (WIRING_REASON,),
+    "gate-shell-override": (WIRING_REASON,),
+    "scope-output-rebound": (WIRING_REASON,),
+    "scope-step-id": (WIRING_REASON,),
+    "scope-force-full-unbound": (WIRING_REASON,),
+    "gate-job-name": (WIRING_REASON,),
+    "gate-matrix": (WIRING_REASON,),
+    "workflow-shell-default": (
+        "[ci-gate] workflow defaults/env can alter the embedded contract",
+    ),
+    "audit-step-skipped": (STEP_SKIP_REASON,),
+    "audit-step-best-effort": (
+        "[ci-gate] selected verification cannot ignore failures",
+    ),
+    "audit-command-omitted": (
+        "[ci-gate] locked P3-A audit execution must remain unconditional and exact",
+    ),
+    "test-path-filtered": (
+        "[ci-gate] Test triggers must remain complete and unfiltered",
+    ),
+    "gate-context-collision": (
+        "[ci-gate] selected jobs cannot rename, ignore failures or override shells",
+    ),
+    "gate-context-cross-workflow": (CONTEXT_REASON,),
+    "integration-cancelled": (_CONCURRENCY,),
+    "integration-shared-group": (_CONCURRENCY,),
+    "image-docker-main-push": (_DOCKER_ON,),
+    "image-docker-tag-push": (
+        _DOCKER_ON,
+        "[release] .github/workflows/docker.yml declares on.push.tags: ['v*']",
+    ),
+    "image-docker-pull-request-target": (_DOCKER_ON,),
+    "image-docker-push-expression": (
+        "[image] docker.yml build push: must be literally false",
+    ),
+    "image-docker-packages-write": ("[image] docker.yml:build" + _GRANT,),
+    "image-docker-login": ("[image] docker.yml must not log in to a registry",),
+    "image-docker-cache-to": ("[image] docker.yml must not export a build cache",),
+    "image-docker-secrets": ("[image] docker.yml must not reference secrets.",),
+    "image-docker-extra-job": ("[image] docker.yml jobs must be exactly {build}",),
+    "image-tag-allowlist-docker": (
+        "[image] TAG_TRIGGERED_WORKFLOWS must be exactly {release.yml}",
+    ),
+    "image-workflow-packages-write": ("[image] image.yml:<workflow>" + _GRANT,),
+    "image-job-write-all": ("[image] image.yml:verify-upstream" + _GRANT,),
+    "image-promote-contents-dropped": (
+        "[image] image.yml:promote-main permissions must be exactly ",
+    ),
+    "image-watch-packages-write": ("[image] image-watch.yml:watch" + _GRANT,),
+    "image-job-no-permissions-image": (
+        "[image] image.yml:build-smoke must declare permissions",
+    ),
+    "image-job-no-permissions-watch": (
+        "[image] image-watch.yml:watch must declare permissions",
+    ),
+    "image-job-no-permissions-docker": (
+        "[image] docker.yml:build must declare permissions",
+    ),
+    "image-docker-push-step": ("[image] image.yml:build-smoke contains docker push",),
+    "image-buildx-push": ("[image] image.yml:build-smoke contains a buildx --push",),
+    "image-type-registry": (
+        "[image] image.yml:build-smoke contains a type=registry output",
+    ),
+    "image-curl-put": (
+        "[image] image.yml:build-smoke contains " + cw.MUTATING_HTTP_LABEL,
+    ),
+    "image-skopeo-delete": ("[image] image.yml:build-smoke runs skopeo delete",),
+    "image-crane": ("[image] image.yml:build-smoke contains crane",),
+    "image-oras": ("[image] image.yml:build-smoke contains oras",),
+    "image-regctl": ("[image] image.yml:build-smoke contains regctl",),
+    "image-podman-push": ("[image] image.yml:build-smoke contains podman push",),
+    "image-buildah-push": ("[image] image.yml:build-smoke contains buildah push",),
+    "image-promote-outside": (
+        "[image] image.yml:build-smoke contains an image_publish.py write",
+    ),
+    "image-stray-ghcr": ("[image] image.yml:build-smoke names ghcr.io",),
+    "image-promote-if-vars": (
+        "[image] image.yml:promote-main decides on vars.PMCP_IMAGE_PUBLISH in an if:",
+    ),
+    "image-needs-gate-dropped": (_PROMOTE_NEEDS,),
+    "image-needs-verify-dropped": (_PROMOTE_NEEDS,),
+    "image-gate-lower": (_GATE_FORM,),
+    "image-gate-literal-output": (_GATE_FORM,),
+    "image-gate-extra-step": (_GATE_FORM,),
+    "image-gate-literal-env": (_GATE_FORM,),
+    "image-gate-if": (_GATE_FORM,),
+    "image-candidate-ref-head-sha": ("[image] image.yml:build-smoke" + _CHECKOUT_FORM,),
+    "image-persist-credentials": ("[image] image.yml:build-smoke" + _CHECKOUT_FORM,),
+    "image-trusted-ref-main": ("[image] image.yml:build-smoke" + _CHECKOUT_FORM,),
+    "image-cone-mode": ("[image] image.yml:verify-upstream" + _CHECKOUT_FORM,),
+    "image-watch-baselines-dropped": (
+        "[image] image-watch.yml checkout differs from its pinned form",
+    ),
+    "image-gate-checkout": ("[image] image.yml:gate" + _CHECKOUT_FORM,),
+    "image-git-clone": (
+        "[image] image.yml:verify-upstream run step contains "
+        "git clone/fetch/pull/checkout",
+    ),
+    "image-curl-contents": (
+        "[image] image.yml:verify-upstream run step contains a contents API path",
+    ),
+    "image-run-head-sha": (
+        "[image] image.yml:build-smoke run step contains workflow_run.head_sha",
+    ),
+    "image-download-run-id": (
+        "[image] image.yml:promote-main downloads another run's artifact",
+    ),
+    "image-cancel-in-progress": (
+        "[image] image.yml:promote-main concurrency must be pmcp-image-main "
+        "without cancellation",
+    ),
+    "image-trigger-push-tags": (_IMAGE_ON,),
+    "image-trigger-workflow-call": (_IMAGE_ON,),
+    "image-trigger-schedule": (_IMAGE_ON,),
+    "image-trigger-repository-dispatch": (_IMAGE_ON,),
+    "image-trigger-workflow-dispatch": (_IMAGE_ON,),
+    "image-types-requested": (_IMAGE_ON,),
+    "image-branches-removed": (_IMAGE_ON,),
+    "image-tag-caller": ("[image] image-tag.yml:publish calls image.yml",),
+    "image-watch-push": (_WATCH_ON,),
+    "image-watch-pull-request": (_WATCH_ON,),
+    "image-ack-docker": (
+        "[image] release-diff-ack does not cover .github/workflows/docker.yml",
+    ),
+    "image-ack-image": (
+        "[image] release-diff-ack does not cover .github/workflows/image.yml",
+    ),
+    "image-ack-dockerfile": ("[image] release-diff-ack does not cover Dockerfile",),
+    "image-ack-baselines": (
+        "[image] release-diff-ack does not cover .consiliency/evidence/image-baselines/",
+    ),
+}
+# These two sets already carry the reason their rows must produce.
+ROW_REASONS.update({name: (cw.MUTATING_HTTP_LABEL,) for name in HTTP_MUTANTS})
+ROW_REASONS.update({name: (text,) for name, text in SPECIFIC_REASONS.items()})
+
+
+# --- applying a row with the shell helper -------------------------------------
+
+
+@functools.lru_cache(maxsize=None)
+def _parsed(text: str) -> Any:
+    """``yaml.safe_load``, once per distinct text. Callers must not edit it."""
+    return yaml.safe_load(text)
+
+
+class Applied(NamedTuple):
+    """One helper row applied to a scratch repository and checked by the CLI."""
+
+    changed: frozenset[str]
+    exit_code: int
+    reasons: tuple[str, ...]
+    files: dict[str, bytes]
+
+    def doc(self, filename: str) -> dict[str, Any]:
+        text = self.files[f".github/workflows/{filename}"].decode()
+        return copy.deepcopy(_parsed(text))
+
+
+def _scratch_checker(root: Path) -> Any:
+    """The checker of ``root``, parsing each distinct YAML text only once."""
+    spec = importlib.util.spec_from_file_location(
+        "check_workflows_row", root / "scripts" / "check_workflows.py"
+    )
+    assert spec and spec.loader
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    checker.yaml = SimpleNamespace(
+        safe_load=lambda text: copy.deepcopy(_parsed(text)), YAMLError=yaml.YAMLError
+    )
+    return checker
+
+
+def _scratch_files(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for top in (".github", "scripts")
+        for path in sorted((root / top).rglob("*"))
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def _scratch_git(root: Path, *args: str) -> str:
+    # Without the caller's GIT_*: under a git hook, GIT_DIR would point these
+    # commands at the real checkout.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # hooksPath: nor may a global hook run in the scratch repository.
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    isolated = ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    return subprocess.run(
+        ["git", *identity, *isolated, *args],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _run_checker(root: Path, base: str) -> tuple[int, tuple[str, ...]]:
+    """``check_workflows.py --base-ref <base>`` run in ``root``."""
+    out = io.StringIO()
+    with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(out):
+        for key in [k for k in os.environ if k.startswith("GIT_")]:
+            patch.delenv(key)
+        patch.delenv("GITHUB_ACTIONS", raising=False)
+        patch.chdir(root)
+        code = _scratch_checker(root).main(["--base-ref", base])
+    lines = out.getvalue().splitlines()
+    return code, tuple(
+        line.removeprefix("FAIL ") for line in lines if line.startswith("FAIL ")
+    )
+
+
+@pytest.fixture(scope="module")
+def mutated(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], Applied]:
+    """Apply a helper row to its own scratch repository; each row runs once."""
+    home = tmp_path_factory.mktemp("mutants")
+    template = _image_tree(home)
+    _scratch_git(template, "init", "-q", "--template=")
+    _scratch_git(template, "add", "-A")
+    _scratch_git(template, "commit", "-qm", "base")
+    base = _scratch_git(template, "rev-parse", "HEAD")
+    before = _scratch_files(template)
+    # Every reason a row reports below is therefore the row's own.
+    assert _run_checker(template, base) == (0, ())
+
+    @functools.lru_cache(maxsize=None)
+    def apply(mutant: str) -> Applied:
+        root = home / mutant
+        shutil.copytree(
+            template, root, ignore=shutil.ignore_patterns("__pycache__"), symlinks=True
+        )
+        try:
+            _mutate(root, mutant)
+            files = _scratch_files(root)
+            changed = frozenset(
+                name
+                for name in before.keys() | files.keys()
+                if before.get(name) != files.get(name)
+            )
+            if changed:
+                _scratch_git(root, "add", "-A")
+                _scratch_git(root, "commit", "-qm", mutant)
+            code, reasons = _run_checker(root, base)
+        finally:
+            shutil.rmtree(root)
+        return Applied(changed, code, reasons, files)
+
+    return apply
+
 
 class TestReleaseInvariants:
     @pytest.mark.parametrize("mutant", sorted(RELEASE_MUTANTS))
-    def test_mutant_is_rejected(self, mutant: str) -> None:
-        doc = release_doc()
-        RELEASE_MUTANTS[mutant](doc)
-        reasons = cw.release_invariants(doc)
+    def test_mutant_is_rejected(
+        self, mutant: str, mutated: Callable[[str], Applied]
+    ) -> None:
+        reasons = cw.release_invariants(mutated(mutant).doc("release.yml"))
         assert reasons, f"{mutant} passed release_invariants unnoticed"
         assert all(r.startswith("[release]") for r in reasons)
+        # The in-memory form other tests build on is the helper's edit.
+        doc = release_doc()
+        RELEASE_MUTANTS[mutant](doc)
+        assert cw.release_invariants(doc) == reasons
 
     def test_a_deleted_release_file_is_a_failure_not_a_pass(self) -> None:
         # mutant: file-deleted. Nothing else in the checker sees a file that is
@@ -538,8 +961,12 @@ class TestTimeoutInvariants:
         assert cw.timeout_invariants(doc, path) == []
 
     @pytest.mark.parametrize("mutant", sorted(TIMEOUT_MUTANTS))
-    def test_mutant_is_rejected(self, mutant: str) -> None:
-        doc = {"jobs": {"build": {"timeout-minutes": TIMEOUT_MUTANTS[mutant]}}}
+    def test_mutant_is_rejected(
+        self, mutant: str, mutated: Callable[[str], Applied]
+    ) -> None:
+        doc = mutated(mutant).doc("release.yml")
+        value = doc["jobs"]["build"]["timeout-minutes"]
+        assert repr(value) == repr(TIMEOUT_MUTANTS[mutant])
         reasons = cw.timeout_invariants(doc, "release.yml")
         assert reasons, f"{mutant} passed timeout_invariants unnoticed"
         assert reasons[0].startswith("[timeout]")
@@ -642,16 +1069,13 @@ class TestShaPinning:
         version = tuple(int(part) for part in comment[1:].split("."))
         assert version >= (1, 13, 0), comment
 
-    @pytest.mark.parametrize("mutant", sorted(PIN_MUTANTS))
-    def test_mutant_is_rejected(self, mutant: str, tmp_path: Path) -> None:
-        source, pattern, repl = PIN_MUTANTS[mutant]
-        text = source.read_text()
-        mutated, count = cw.re.subn(pattern, repl, text, count=1)
-        # tag-pinned-action's line is byte-identical in two jobs; the helper
-        # scopes it under `install-smoke:`. Here any one occurrence will do,
-        # but the pattern must still FIND the pin.
-        assert count == 1, f"{mutant}: pin pattern not found in {source.name}"
-        copy_path = _write(tmp_path, source.name, mutated)
+    @pytest.mark.parametrize("mutant", PIN_MUTANTS)
+    def test_mutant_is_rejected(
+        self, mutant: str, tmp_path: Path, mutated: Callable[[str], Applied]
+    ) -> None:
+        applied = mutated(mutant)
+        (name,) = applied.changed
+        copy_path = _write(tmp_path, Path(name).name, applied.files[name].decode())
         reasons = cw.all_uses_are_sha_pinned([copy_path])
         assert reasons and all(r.startswith("[pin]") for r in reasons), reasons
 
@@ -1091,19 +1515,11 @@ class TestCiWiring:
             "test-needs-before-protection",
         ],
     )
-    def test_bootstrap_mutants_fail(self, mutant: str) -> None:
-        doc = copy.deepcopy(_TEST_WF)
-        jobs = doc["jobs"]
-        if mutant == "scope-manufactures-asset":
-            step = jobs["ci-scope"]["steps"][0]
-            step["run"] = step["run"].replace("'mode': 'FULL'", "'mode': 'ASSET_V1'")
-        elif mutant == "gate-no-always":
-            jobs["ci-required"].pop("if")
-        elif mutant == "gate-missing-audit":
-            jobs["ci-required"]["needs"].remove("audit")
-        else:
-            jobs["test"]["needs"] = ["ci-scope"]
-        assert cw.full_bootstrap_invariants(doc)
+    def test_bootstrap_mutants_fail(
+        self, mutant: str, mutated: Callable[[str], Applied]
+    ) -> None:
+        doc = mutated(mutant).doc("test.yml")
+        assert cw.full_bootstrap_invariants(doc) == list(ROW_REASONS[mutant])
 
     @pytest.mark.parametrize(
         "mutant",
@@ -1125,45 +1541,17 @@ class TestCiWiring:
             "gate-context-cross-workflow",
         ],
     )
-    def test_complete_bootstrap_wiring_mutants_fail(self, mutant: str) -> None:
-        doc = copy.deepcopy(_TEST_WF)
-        jobs = doc["jobs"]
-        gate = jobs["ci-required"]
-        scope = jobs["ci-scope"]
-        audit = jobs["audit"]["steps"][-1]
-        if mutant == "gate-static-needs":
-            gate["steps"][0]["env"]["NEEDS_JSON"] = '{"test":{"result":"success"}}'
-        elif mutant == "gate-step-false":
-            gate["steps"][0]["if"] = False
-        elif mutant == "gate-shell-override":
-            gate["steps"][0]["shell"] = 'bash -c "exit 0" -- {0}'
-        elif mutant == "scope-output-rebound":
-            scope["outputs"]["decision"] = "${{ steps.scope.outputs.mode }}"
-        elif mutant == "scope-step-id":
-            scope["steps"][0]["id"] = "wrong"
-        elif mutant == "scope-force-full-unbound":
-            scope["steps"][0]["env"]["FORCE_FULL"] = ""
-        elif mutant == "gate-job-name":
-            gate["name"] = "harmless"
-        elif mutant == "gate-matrix":
-            gate["strategy"] = {"matrix": {"slot": ["one", "two"]}}
-        elif mutant == "workflow-shell-default":
-            doc["defaults"] = {"run": {"shell": 'bash -c "exit 0" -- {0}'}}
-        elif mutant == "audit-step-skipped":
-            audit["if"] = False
-        elif mutant == "audit-step-best-effort":
-            audit["continue-on-error"] = True
-        elif mutant == "audit-command-omitted":
-            audit["run"] = "echo audit disabled"
-        elif mutant == "test-path-filtered":
-            cw.get_on(doc)["pull_request"]["paths"] = ["src/**"]
-        elif mutant == "gate-context-collision":
-            jobs["lint"]["name"] = "ci-required"
+    def test_complete_bootstrap_wiring_mutants_fail(
+        self, mutant: str, mutated: Callable[[str], Applied]
+    ) -> None:
+        applied = mutated(mutant)
+        if mutant == "gate-context-cross-workflow":
+            reasons = cw.stable_context_invariants(
+                applied.doc("maintenance.yml"), Path("maintenance.yml")
+            )
         else:
-            other = {"jobs": {"build": {"name": "ci-required", "steps": []}}}
-            assert cw.stable_context_invariants(other, Path("maintenance.yml"))
-            return
-        assert cw.full_bootstrap_invariants(doc)
+            reasons = cw.full_bootstrap_invariants(applied.doc("test.yml"))
+        assert reasons == list(ROW_REASONS[mutant])
 
     @pytest.mark.parametrize("job", ["ci-scope", "ci-required"])
     @pytest.mark.parametrize("condition", [False, None, 0, "", "${{ false }}"])
@@ -1217,12 +1605,10 @@ class TestCiWiring:
     @pytest.mark.parametrize(
         "mutant", ["integration-cancelled", "integration-shared-group"]
     )
-    def test_integration_concurrency_mutants_fail(self, mutant: str) -> None:
-        doc = copy.deepcopy(_TEST_WF)
-        if mutant == "integration-cancelled":
-            doc["concurrency"]["cancel-in-progress"] = True
-        else:
-            doc["concurrency"]["group"] = "${{ github.workflow }}-${{ github.ref }}"
+    def test_integration_concurrency_mutants_fail(
+        self, mutant: str, mutated: Callable[[str], Applied]
+    ) -> None:
+        doc = mutated(mutant).doc("test.yml")
         assert cw.validation_concurrency_invariants(doc, TEST_YML)
 
     def test_diagnostic_contract_is_wired(self) -> None:
@@ -1237,24 +1623,11 @@ class TestCiWiring:
             "diagnostics-retention",
         ],
     )
-    def test_diagnostic_mutants_fail(self, mutant: str) -> None:
-        doc = copy.deepcopy(_TEST_WF)
-        steps = doc["jobs"]["test"]["steps"]
-        upload = next(
-            s
-            for s in steps
-            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
-        )
-        sanitizer = next(s for s in steps if s.get("id") == "sanitize")
-        if mutant == "diagnostics-upload-raw":
-            upload["with"]["path"] = ".ci-reports/raw/"
-        elif mutant == "diagnostics-upload-ungated":
-            upload["if"] = "always()"
-        elif mutant == "diagnostics-sanitize-not-always":
-            sanitizer.pop("if")
-        else:
-            upload["with"]["retention-days"] = 90
-        assert cw.diagnostic_invariants(doc)
+    def test_diagnostic_mutants_fail(
+        self, mutant: str, mutated: Callable[[str], Applied]
+    ) -> None:
+        doc = mutated(mutant).doc("test.yml")
+        assert cw.diagnostic_invariants(doc) == list(ROW_REASONS[mutant])
 
     @pytest.mark.parametrize("mutation", ["missing", "before-tests", "not-always"])
     def test_diagnostics_environment_cannot_suppress_tests(self, mutation: str) -> None:
@@ -1398,6 +1771,10 @@ class TestMutationHelperContract:
             rows.append((parts[0], parts[1], parts[2], parts[3]))
         return rows
 
+    @pytest.fixture(scope="class")
+    def rows(self) -> dict[str, Any]:
+        return {row[0]: row for row in self._rows()}
+
     def test_the_helper_is_executable(self) -> None:
         assert MUTATE_SH.exists()
 
@@ -1424,10 +1801,45 @@ class TestMutationHelperContract:
             f"only in tests={sorted(TESTED_MUTANTS - expected_to_fail)}"
         )
 
+    def test_every_listed_row_is_applied_by_these_tests(self) -> None:
+        # The rows test_every_row_... runs, against --list: a row missing there
+        # could stop applying without anyone noticing (Consiliency/pmcp#464).
+        assert {row[0] for row in self._rows()} == TESTED_MUTANTS | set(EXPECTED_GREEN)
+
+    @pytest.mark.parametrize("mutant", sorted(TESTED_MUTANTS | set(EXPECTED_GREEN)))
+    def test_every_row_applies_and_gets_its_stated_verdict(
+        self, mutant: str, mutated: Callable[[str], Applied], rows: dict[str, Any]
+    ) -> None:
+        _, expected_exit, tags, _ = rows[mutant]
+        applied = mutated(mutant)
+        assert applied.changed, f"{mutant} left the scratch tree unchanged"
+        assert applied.exit_code == int(expected_exit), applied.reasons
+        if mutant in EXPECTED_GREEN:
+            assert applied.reasons == ()
+            # Not a comment or whitespace edit that nothing could ever see.
+            (name,) = applied.changed
+            filename = Path(name).name
+            committed = _parsed((WORKFLOW_DIR / filename).read_text())
+            assert applied.doc(filename) != committed
+            return
+        stated = ROW_REASONS[mutant]
+        for text in stated:
+            assert any(text in reason for reason in applied.reasons), (
+                text,
+                applied.reasons,
+            )
+        # The stated reasons carry exactly the tags the row declares.
+        reported = {
+            reason.split(" ", 1)[0]
+            for reason in applied.reasons
+            if any(text in reason for text in stated)
+        }
+        assert reported == set(tags.split())
+
     def test_the_if_expression_matches_the_shell_helper(self) -> None:
-        # The tests re-implement each mutant in Python, so "single source"
-        # covers names, exit codes and tags — not the edit itself. This pins the
-        # one value where the two had already drifted apart.
+        # RELEASE_MUTANTS keeps an in-memory form of each release edit, compared
+        # with the helper's by the reasons it produces. This pins the one value
+        # where the two had already drifted apart.
         source = MUTATE_SH.read_text()
         assert "github.actor != " in source
         assert "nobody" in _IF_EXPR and "github.actor != " in _IF_EXPR
@@ -1457,16 +1869,7 @@ class TestMutationHelperContract:
         rows = {row[0]: row for row in self._rows()}
         assert rows[mutant][2] == "[release]"
 
-    @pytest.mark.parametrize(
-        "mutant",
-        [
-            "needs-as-list",
-            "timeout-below-p100",
-            "concurrency-added",
-            "guard-step-gutted",
-            "image-needs-reordered",
-        ],
-    )
+    @pytest.mark.parametrize("mutant", EXPECTED_GREEN)
     def test_the_uncovered_cases_are_listed_as_expected_green(
         self, mutant: str
     ) -> None:
@@ -1508,24 +1911,75 @@ class TestMutationHelperContract:
         assert result.returncode != 0
 
 
-@pytest.mark.parametrize(
-    "mutant", ["bootstrap-suite-decoy", "bootstrap-selected-shell"]
+# Spelled again here on purpose, like the pins: narrowing the suite (a path, a
+# marker, `|| true`) in the workflow and the checker together still needs a
+# deliberate edit in this file.
+FULL_SUITE_COMMAND = (
+    "uv run --locked python -m pytest tests/ -v --tb=short -n auto --dist loadfile "
+    "--cov --cov-report=xml --cov-report=term-missing -p tests.ci_diagnostics "
+    "--junitxml=.ci-reports/raw/junit.xml --durations=50"
 )
-def test_bootstrap_selected_execution_binds_actual_command(mutant: str) -> None:
+
+
+def _suite_step(steps: list[dict[str, Any]]) -> dict[str, Any]:
+    (step,) = [s for s in steps if s.get("name") == "Run tests with coverage"]
+    return step
+
+
+@pytest.mark.parametrize(
+    ("mutant", "reason"),
+    [
+        ("bootstrap-suite-decoy", STEP_NAMES_REASON),
+        ("bootstrap-selected-shell", STEP_SHELL_REASON),
+        ("bootstrap-suite-second-copy", SUITE_BINDING_REASON),
+        ("bootstrap-step-name-duplicate", STEP_NAMES_REASON),
+    ],
+)
+def test_bootstrap_selected_execution_binds_actual_command(
+    mutant: str, reason: str, mutated: Callable[[str], Applied]
+) -> None:
+    committed = _suite_step(_TEST_WF["jobs"]["test"]["steps"])
+    assert committed == {"name": "Run tests with coverage", "run": FULL_SUITE_COMMAND}
+    assert cw.EXPECTED_FULL_SUITE_COMMAND == FULL_SUITE_COMMAND
+    doc = mutated(mutant).doc("test.yml")
+    if mutant == "bootstrap-suite-decoy":
+        # The step with the suite's name no longer runs the suite.
+        assert _suite_step(doc["jobs"]["test"]["steps"])["run"] == "echo decoy"
+    assert cw.full_bootstrap_invariants(doc) == [reason]
+
+
+@pytest.mark.parametrize("job", ["test", "lint", "audit"])
+@pytest.mark.parametrize("name", ["duplicate", 7])
+def test_selected_step_names_are_unique_strings(job: str, name: Any) -> None:
+    # Consiliency/pmcp#435: no suite step and no `if:` involved, so nothing but
+    # the step-name control can reject this.
+    doc = copy.deepcopy(_TEST_WF)
+    extra = [{"name": name, "run": "true"}]
+    # In front: the audit job's last step is bound separately.
+    doc["jobs"][job]["steps"][:0] = extra * 2 if name == "duplicate" else extra
+    assert cw.full_bootstrap_invariants(doc) == [STEP_NAMES_REASON]
+
+
+@pytest.mark.parametrize(
+    "mutation", ["renamed", "decoy-takes-the-name", "second-copy", "other-job"]
+)
+def test_the_suite_command_is_bound_to_its_own_step(mutation: str) -> None:
+    # Consiliency/pmcp#435: every step name stays unique and no step is
+    # conditional, so nothing but the command binding can reject this.
     doc = copy.deepcopy(_TEST_WF)
     steps = doc["jobs"]["test"]["steps"]
-    if mutant == "bootstrap-suite-decoy":
-        real = next(s for s in steps if s.get("name") == "Run tests with coverage")
-        real["name"] = "Upload safe reports"
-        real["if"] = (
-            "${{ always() && steps.sanitize.outcome == 'success' && vars.PMCP_CI_DISABLE_REPORTS == '' }}"
-        )
+    suite = _suite_step(steps)
+    if mutation == "renamed":
+        suite["name"] = "Run something"
+    elif mutation == "decoy-takes-the-name":
+        suite["name"] = "Run something"
         steps.append({"name": "Run tests with coverage", "run": "echo decoy"})
+    elif mutation == "second-copy":
+        steps.append({"name": "Run something", "run": FULL_SUITE_COMMAND})
     else:
-        next(s for s in steps if s.get("name") == "Check coverage threshold")[
-            "shell"
-        ] = "true {0}"
-    assert cw.full_bootstrap_invariants(doc)
+        doc["jobs"]["lint"]["steps"].append(copy.deepcopy(suite))
+        suite["run"] = "echo decoy"
+    assert cw.full_bootstrap_invariants(doc) == [SUITE_BINDING_REASON]
 
 
 @pytest.mark.parametrize(
@@ -1538,29 +1992,22 @@ def test_bootstrap_selected_execution_binds_actual_command(mutant: str) -> None:
         "release-suite-env-filter",
     ],
 )
-def test_release_validation_identity_and_order(mutation: str) -> None:
+def test_release_validation_identity_and_order(
+    mutation: str, mutated: Callable[[str], Applied]
+) -> None:
     doc = release_doc()
     steps = doc["jobs"]["build"]["steps"]
-    if mutation == "release-xml-root":
-        step = next(x for x in steps if x.get("name") == "Run tests with coverage")
-        step["run"] = step["run"].replace(
-            'xml:"$RUNNER_TEMP/release-coverage.xml"', "xml"
-        )
+    if mutation in TESTED_MUTANTS:
+        doc = mutated(mutation).doc("release.yml")
     elif mutation == "identity-removed":
         steps[:] = [x for x in steps if x.get("name") != "Record environment identity"]
-    elif mutation == "release-history-shallow":
-        steps[0]["with"] = {"fetch-depth": 1}
-    elif mutation == "build-before-tests":
+    else:
         i = next(
             i
             for i, x in enumerate(steps)
             if x.get("name") == "Build and verify exact archives"
         )
         steps.insert(1, steps.pop(i))
-    else:
-        next(x for x in steps if x.get("name") == "Run tests with coverage")["env"] = {
-            "PYTEST_ADDOPTS": "-k nothing"
-        }
     assert any("[release]" in x for x in cw.release_invariants(doc))
 
 
@@ -1690,8 +2137,6 @@ def test_release_acknowledgement_covers_invoked_graph(filename: str) -> None:
 
 def _image_tree(tmp_path: Path) -> Path:
     """A scratch copy of everything the checker and the mutation helper touch."""
-    import shutil
-
     root = tmp_path / "tree"
     shutil.copytree(REPO_ROOT / ".github", root / ".github")
     (root / "scripts").mkdir()
@@ -1711,19 +2156,20 @@ def _image_reasons(root: Path) -> tuple[list[str], list[str]]:
     docs = {}
     release: list[str] = []
     for path in sorted((root / ".github" / "workflows").glob("*.y*ml")):
-        doc = yaml.safe_load(path.read_text())
+        doc = copy.deepcopy(_parsed(path.read_text()))
         docs[path.name] = doc
         release.extend(checker.tag_trigger_invariants(doc, path.name))
     return checker.image_publication_invariants(docs), release
 
 
 def _mutate(root: Path, mutant: str) -> None:
-    subprocess.run(
+    result = subprocess.run(
         [str(root / "scripts" / "_mutate_workflow.sh"), mutant],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    assert result.returncode == 0, f"{mutant} did not apply: {result.stderr}"
 
 
 class TestImagePublicationInvariants:
@@ -2271,6 +2717,18 @@ class TestBashGrammar:
             # Quadratic or deeper without the bound: reaching it must flag.
             assert bash or pwsh
 
+    @pytest.mark.parametrize("unit", ["-", "x-", "-x", "--x", "'-", "-'", "1-", "`-"])
+    def test_dash_runs_are_read_in_linear_time(self, unit: str) -> None:
+        # The alias write hint is searched for outside the work budget. It once
+        # rescanned the rest of a run from every dash: 25 s for 40,000 dashes.
+        import time
+
+        text = "curl " + unit * (40_000 // len(unit))
+        started = time.process_time()
+        cw.mutating_powershell_http(text)
+        elapsed = time.process_time() - started
+        assert elapsed < 2, f"{unit!r} took {elapsed:.1f}s"
+
     def test_long_powershell_argument_charges_character_work(self) -> None:
         assert cw.mutating_powershell_http("curl " + "x" * 70_000)
 
@@ -2391,6 +2849,10 @@ class TestBashGrammar:
             "`skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t`",
             '"x";skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t',
             "|skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t",
+            # Only the operands' own characters refuse these.
+            "$X",
+            '"$X"',
+            "{a,b}",
         ],
     )
     def test_anything_glued_to_the_smoke_load_leaves_skopeo_refused(
@@ -3997,6 +4459,8 @@ def test_command_object_tail_conservative_reading():
 # any `-f` with a stray `.`, `./` or the `&` of `2>&1` read as a PowerShell
 # format expression at an invocation.
 ORDINARY_STEPS = [
+    # A quote in single quotes, two parameter words deep and unquoted.
+    """curl -s -o ${X:-${Y:-'a"b'}} "$U"; grep -d skip "x" y""",
     "docker build -f Dockerfile .",
     "rm -f ./build.log",
     "test -f ./dist/a.whl",
@@ -4122,6 +4586,12 @@ def test_a_literal_in_a_workflow_expression_is_read(text):
     assert _step_refusals(text)
 
 
+def test_a_doubled_quote_in_a_workflow_literal_is_one_quote():
+    assert cw._expression_readings("curl ${{ '-H ''a: b''' }} x") == [
+        "curl -H 'a: b' x"
+    ]
+
+
 @pytest.mark.parametrize("value", ["$[8|1]", "$[a[0]|1]", '"$[8|1]"'])
 def test_old_arithmetic_does_not_end_the_command(value):
     assert cw.mutating_http(f'curl -s -m {value} -X PUT "$U"')
@@ -4146,6 +4616,30 @@ def test_publication_commands_are_read_as_words(tool, command):
     assert any(r.endswith(label) for r in _step_refusals(command.format(t=tool)))
 
 
+@pytest.mark.parametrize("operator", [":-", "-", ":+"])
+def test_publication_commands_are_read_with_both_quote_readings(operator):
+    # Bash honours the '...' here; read as sh, the " in it hides the command.
+    text = 'echo "${X' + operator + """'"'}"; docker "VERB" x"""
+    refused = _step_refusals(text.replace("VERB", "push"))
+    assert any(r.endswith("contains docker push") for r in refused)
+    assert not _step_refusals(text.replace("VERB", "pull"))
+
+
+@pytest.mark.parametrize(
+    "unit", ["echo x; >f ", "docker x {a,b} ", "aaaaaaaa a ", "\"${X:-'a'}\" "]
+)
+def test_the_publication_reading_never_ends_before_the_http_one(
+    unit, monkeypatch: pytest.MonkeyPatch
+):
+    # Out of budget, the lexed reading drops commands without a word, so
+    # mutating_http must refuse the same text at every such budget.
+    text = unit * 12 + '\ndocker "push" x'
+    for limit in range(1, 3_000):
+        monkeypatch.setattr(cw, "_WORK_LIMIT", limit)
+        assert cw.mutating_http(text) or "docker push x" in cw._lexed_commands(text)
+    assert not cw.mutating_http(text)
+
+
 @pytest.mark.parametrize(
     "text", ['sk""opeo copy a b', 'docker "login" ghcr', "cr''ane x"]
 )
@@ -4158,6 +4652,10 @@ def test_other_publication_tools_are_read_as_words(text):
     [
         "$h = New-Object -ComObject WinHttp.WinHttpRequest.5.1",
         "$h = New-Object -ComObject MSXML2.XMLHTTP",
+        # One listed name each: XMLHTTP60 is not the word XMLHTTP.
+        "$h = New-Object -ComObject MSXML2.XMLHTTP60",
+        "$h = New-Object -ComObject Microsoft.XMLHTTP",
+        "$h = New-Object -ComObject Microsoft.ServerXMLHTTP",
         "[type]'System.Net.WebXlient'.Replace('X','C')",
         "[type]::GetType('System.Net.WebXlient'.Replace('X','C'))",
         "New-Object -Type ('System.Net.WebXlient'.Replace('X','C'))",

@@ -1034,23 +1034,87 @@ alias of that name write.
   stub `curl`. No real write was accepted. The same check finds about 1,750
   accepted writes in 14,700 texts at `ac3abee`, so it does detect them.
 - 260,614 generated PowerShell writes that build the command name with `-f` or
-  `-join` were refused before and still are.
+  `-join`, using seven common ways to select a write, were refused before and are
+  refused now. For a name held in a variable the rule looks for a list of option
+  shapes, so this shows those seven, not every option that could write.
 - 1,432 distinct `run:` steps from real workflows: main refuses 28, `ac3abee`
   refused 90, this code refuses 30.
-- 31 hostile inputs at 30, 60 and 120 KB grow no faster than about linearly. This
-  check caught two quadratic paths in the new code before it was committed.
-- The 1,882 guard-test cases that need no pytest fixture pass when called
-  directly. The cases that need fixtures, and the full suite, are left to hosted CI.
+- 31 hostile inputs at 30, 60 and 120 KB grew no faster than about linearly, and
+  this caught two quadratic paths before they were committed. It measured only
+  those shapes, and it missed one: see "Re-check of 7bd6483" below.
+- The 1,882 guard-test cases that need no pytest fixture passed when called
+  directly at `7bd6483`. The cases that need fixtures, and the full suite, are
+  left to hosted CI.
 
-**Outside this guard.** These shapes pass clause (d) today, and passed it before:
+**Outside this guard.** Clause (d) reads a step's own text only. These classes are
+outside it, as they were before this change:
 
-- text that is not a step's own string: `run:` given as a list, `steps:` given as
-  a mapping, job- or workflow-level `env`, matrix values, the steps of a
-  composite action, and the arguments of a `uses: docker://` step;
-- actions other than the exact lower-case `docker/build-push-action`, such as
-  `docker/bake-action` or a different letter case of the same name;
-- a build output that puts `push=true` before `type=image`;
-- names built by another program: `cmd` carets, `xargs`, and globs.
+- commands held elsewhere in a workflow, in composite actions or in container
+  actions;
+- publishing through other actions, or through build options in a form the
+  patterns do not list;
+- commands whose name another program builds.
 
 They belong with the residuals of Consiliency/pmcp#468 and Consiliency/pmcp#476.
-Guard (c), which withholds the registry credentials, is what covers them.
+Accepting them depends on guard (c), the token defaults and the repository secrets
+together withholding registry and package write credentials outside
+`image.yml:promote-main`. For most workflows guard (c) reads only the permissions
+they state, so a change to the token defaults or the secrets would end that
+acceptance.
+
+### Re-check of 7bd6483: a quadratic search outside the budget (2026-12-25)
+
+A reviewer found that the search for a PowerShell alias write hint rescanned the
+rest of a run of dashes from every dash. It runs before the work budget applies:
+40,000 dashes took about 25 s. The option alternative may now start only at the
+start of a word, and the same input takes 0.04 s. Eight dash-run shapes have a
+cost test; each took 6.5 to 26 s on the old code and must stay under 2 s of CPU.
+
+**The rest of the change was searched for the same fault.**
+
+- 96 regular expressions, all those the guard compiled while reading the recorded
+  texts, were each timed on repetitions of 68 units with 14 prefixes and 3
+  endings. Apart from this one, the superlinear ones are either tried at one
+  fixed position, where they are linear, or belong to the `uses:` line scan that
+  main already has.
+- The PowerShell, Bash and publication readings were timed as a whole on 4,159
+  random hostile units. None grew faster than about linearly on the fixed code.
+
+This is a measurement of those shapes, not a proof for every input.
+
+**Verdicts.** The fix changes no verdict on the recorded texts. On about 37,900
+generated texts it accepts 777 more, all with the dash inside a word (`a-b,`),
+where it starts no option. 648,328 generated PowerShell writes that build the
+command name are still all refused.
+
+**Tests added for existing behaviour:** the doubled quote in a workflow string
+literal, and the MSXML2 and XMLHTTP names one at a time.
+
+**Hosted control run 51695001384, for `7bd6483`:** 159 of 162 controls killed, all
+169 mutation rows as expected, and the unedited copies passed. Three controls
+**survived**: `NC-F4-nested-quote-context-lost`, `NC-R4-smoke-regex-greedy` and
+`NC-R9-smoke-operands-restored`. The `c187800` battery had killed them. The guard
+still held each rule; the reading of publication commands as lexed words, and the
+second quote reading, had made their old tests pass for another reason. Each now has
+a test that only its own rule passes, and each is killed by it.
+
+**Two more gaps, found while tracing the survivors, both in the new lexed
+publication reading:**
+
+- It took only one of the two quote readings of `"${X<operator>word}"`, so a quoted
+  publication command after such a word was missed. It now takes both.
+- It charged more work than `mutating_http`, so in a narrow band of step sizes it
+  could run out of budget and drop commands while the step was still accepted. The
+  extra charge is gone; a test tries every budget up to 3,000 units.
+
+After these fixes, 1,905 guard-test cases that need no fixture pass when called
+directly, the comparison with main on the 2,527 texts gives the same single
+difference, and of 1,434 distinct real steps main refuses 28 and this code 30. The
+random timing search was repeated on 1,644 units with the same result. The control
+set has 170 rows; its hosted result at this code belongs in the pull request.
+
+**Main merged again at `eacbd7a`,** without conflicts. It changes the guard's tests
+and adds two mutation rows, so more was run this time than for the first merge: the
+1,853 cases that still need no fixture, the 67 that only need main's new
+mutation-helper fixture, and all 171 rows with their stated verdicts. All pass. The
+full suite is left to hosted CI.

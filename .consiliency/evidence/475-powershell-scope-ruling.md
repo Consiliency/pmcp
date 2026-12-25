@@ -152,7 +152,7 @@ The optional evaluation path (c) must cover only literal array elements and a li
 ## Items outside this ruling that remain open (not certified and not waived)
 
 - **C12 (Codex):** fix in `1c69b1c`. Root reports 1289 guards passing, the C12 control killed, and mypy and workflow checks clean. I have not verified this myself, and it is not certified by me.
-- **P-BOUNDARY and P-GROUP (Grok):** fixes in `4509f26` and `b324cee`, with tests for the measured texts and read controls. Validation for `b324cee` (guard run and negative controls) is **pending**. This ruling certifies neither fix.
+- **P-BOUNDARY and P-GROUP (Grok):** fixes in `4509f26` and `b324cee`, with tests for the measured texts and read controls. Validation for `b324cee` (guard run and negative controls) was not complete when this ruling was written. *(Update, 2026-12-25: it completed later, with 1310 guard passes and all four new boundary and group controls killed; see `image-cutover.md`.)* This ruling certifies neither fix.
 - **Gemini seat:** `t3-panel-7af323e/gemini/review.md` **exists on disk** (mtime 2026-11-04 00:02:17 -0500, verdict DISAGREE). The brief describes Gemini as outstanding, so root should reconcile it. That report's blocking findings:
   - GM-NEW-1: Bash `((` after compound prefixes;
   - GM-NEW-2: array subscripts that contain `}` or `]`;

@@ -17,7 +17,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { emitEvent } from "./emit-event.mjs";
@@ -280,6 +280,7 @@ export async function run(deps = {}) {
 
   let workDir;
   let tempDir = null;
+  let npmInstall = "skipped";
 
   try {
     // ── clone ────────────────────────────────────────────────────────────────
@@ -287,6 +288,7 @@ export async function run(deps = {}) {
       workDir = path.resolve(args.fixturePath);
       await emit("clone", `Using fixture directory: ${workDir}`);
     } else {
+      assertCloneTarget(repository_full_name, target_branch);
       tempDir = await mkdtemp(path.join(await bootstrapTempParent(), "bootstrap-"));
       workDir = path.join(tempDir, repository_full_name.split("/")[1]);
       await emit("clone", `Cloning ${repository_full_name} into ${workDir}`);
@@ -294,11 +296,7 @@ export async function run(deps = {}) {
       const cloneToken = process.env.BOOTSTRAP_CLONE_TOKEN || process.env.GITHUB_TOKEN;
       if (!cloneToken) throw new Error("BOOTSTRAP_CLONE_TOKEN or GITHUB_TOKEN required for clone");
 
-      const cloneUrl = `https://x-access-token:${cloneToken}@github.com/${repository_full_name}.git`;
-      await execFn("git", ["clone", "--depth", "1", "--branch", target_branch, cloneUrl, workDir]).catch(async () => {
-        await execFn("git", ["clone", "--depth", "1", cloneUrl, workDir]);
-        await execFn("git", ["checkout", target_branch], { cwd: workDir });
-      });
+      await cloneTarget({ execFn, repository: repository_full_name, branch: target_branch, workDir, cloneToken });
 
       await emit("clone", `Clone complete`, { target_branch });
     }
@@ -307,13 +305,21 @@ export async function run(deps = {}) {
     await emit("install", "Installing dependencies");
     if (!args.dryRun) {
       try {
-        await execFn("npm", ["install", "--ignore-scripts"], { cwd: workDir });
-      } catch {
+        // The flags outrank the target repository's own .npmrc.
+        await execFn("npm", ["install", "--ignore-scripts", "--git=git"], { cwd: workDir, env: minimalEnv() });
+        npmInstall = "ok";
+      } catch (error) {
         // Some repos may use pnpm or yarn; pipeline-init handles its own install.
-        await emit("install", "npm install skipped or failed — continuing");
+        npmInstall = "failed";
+        const exit = exitReason(error);
+        const npm_code = /^npm (?:error|ERR!) code ([A-Z0-9_]{1,40})$/m.exec(error?.stderr ?? "")?.[1] ?? null;
+        await emitWarn("install", "npm install failed — continuing without it", { exit, npm_code });
+        await appendStepSummary(
+          `:warning: npm install failed (${[exit, npm_code].filter(Boolean).join(", ")}); the bootstrap went on without it.`,
+        );
       }
     }
-    await emit("install", "Install step complete");
+    await emit("install", "Install step complete", { npm_install: npmInstall });
 
     // ── init ─────────────────────────────────────────────────────────────────
     const pipelineInitBin = process.env.PIPELINE_INIT_BIN || "pipeline-init";
@@ -332,6 +338,8 @@ export async function run(deps = {}) {
         cwd: workDir,
         env: {
           ...process.env,
+          // Only the clone uses this credential; undefined removes it.
+          BOOTSTRAP_CLONE_TOKEN: undefined,
           PIPELINE_NONINTERACTIVE: "1",
         },
       }).catch((error) => {
@@ -407,7 +415,7 @@ export async function run(deps = {}) {
     await emit("ingest", "Ingest complete");
 
     // ── complete ─────────────────────────────────────────────────────────────
-    await emit("complete", `Bootstrap job ${bootstrap_job_id} succeeded`);
+    await emit("complete", `Bootstrap job ${bootstrap_job_id} succeeded`, { npm_install: npmInstall });
   } catch (err) {
     const phase = err._phase ?? "complete";
     await emitError(phase, `Bootstrap failed: ${err.message}`, { stack: err.stack });
@@ -418,6 +426,79 @@ export async function run(deps = {}) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
+}
+
+function cloneError(message) {
+  return Object.assign(new Error(message), { _phase: "clone" });
+}
+
+/** Both names come from the dispatch payload and end up in a path, a URL and git arguments. */
+function assertCloneTarget(repository, branch) {
+  if (
+    typeof repository !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9_-]*\/(?!-|\.{1,2}$)[A-Za-z0-9._-]+$/.test(repository) ||
+    repository.endsWith(".git")
+  ) {
+    throw cloneError("repository_full_name must be a plain owner/name");
+  }
+  // The rules of git check-ref-format, plus no leading dash.
+  if (
+    typeof branch !== "string" ||
+    !branch ||
+    branch === "@" ||
+    /^-|[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\.$/.test(branch) ||
+    branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))
+  ) {
+    throw cloneError("target_branch must be a valid branch name");
+  }
+}
+
+/** What git and npm need to start: programs, the home directory and scratch space. */
+function minimalEnv() {
+  return Object.fromEntries(
+    ["PATH", "HOME", "TMPDIR"].filter((name) => process.env[name]).map((name) => [name, process.env[name]]),
+  );
+}
+
+function exitReason(error) {
+  if (Number.isInteger(error?.code)) return `exit ${error.code}`;
+  return error?.signal ?? error?.code ?? "unknown failure";
+}
+
+/**
+ * Clones one branch. The credential reaches git only through this command's
+ * environment, so git stores the plain URL as the remote. Errors are written
+ * here: a failed command's own message repeats its arguments and output.
+ */
+async function cloneTarget({ execFn, repository, branch, workDir, cloneToken }) {
+  const basic = Buffer.from(`x-access-token:${cloneToken}`).toString("base64");
+  const url = `https://github.com/${repository}.git`;
+  const missing = `branch "${branch}" does not exist in ${repository}`;
+  try {
+    await execFn("git", ["clone", "--depth", "1", "--branch", branch, "--", url, workDir], {
+      env: {
+        ...minimalEnv(),
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+      },
+    });
+  } catch (error) {
+    if (/Remote branch .* not found in upstream/.test(error?.stderr ?? "")) throw cloneError(missing);
+    throw cloneError(`clone of ${repository} failed (${exitReason(error)})`);
+  }
+  // `--branch` also accepts a tag, which leaves HEAD detached.
+  try {
+    await execFn("git", ["symbolic-ref", "--quiet", "HEAD"], { cwd: workDir, env: minimalEnv() });
+  } catch {
+    throw cloneError(missing);
+  }
+}
+
+async function appendStepSummary(line) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (file) await appendFile(file, `${line}\n`).catch(() => {});
 }
 
 async function linkGovernedPipelineInternals(workDir) {
@@ -493,11 +574,13 @@ function summarizeProcessError(error) {
     .map((line) => redactLogLine(line.trim()))
     .filter(Boolean);
   const tail = lines.slice(-12).join(" | ");
-  return tail || error?.message || "unknown failure";
+  return tail || redactLogLine(error?.message ?? "unknown failure");
 }
 
 function redactLogLine(line) {
-  return line
+  const credentials = [process.env.BOOTSTRAP_CLONE_TOKEN, process.env.GITHUB_TOKEN].filter(Boolean);
+  return credentials
+    .reduce((text, credential) => text.replaceAll(credential, "[redacted-token]"), line)
     .replace(/(token|secret|key|authorization|password)=\S+/gi, "$1=[redacted]")
     .replace(/gh[pousr]_[A-Za-z0-9_]{20,}/g, "[redacted-token]")
     .replace(/[A-Za-z0-9+/]{80,}={0,2}/g, "[redacted-blob]");
