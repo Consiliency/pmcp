@@ -2124,6 +2124,196 @@ class TestFailedInstallOutput:
             assert reply == b"got ping\n"
 
 
+#: Invented, and only words: long enough to lie across a cut.
+_CUT_SECRET = "-".join(["plainly", "made", "up", "words", "for", "this", "check"])
+_LEFT_OUT = "(the end of an over-long line was left out)"
+
+
+class _ShortLineReader(asyncio.StreamReader):
+    """A pipe with a 64-byte line limit that counts the lines cut at it."""
+
+    cuts = 0
+
+    def __init__(self) -> None:
+        super().__init__(limit=64)
+
+    async def readline(self) -> bytes:
+        try:
+            return await super().readline()
+        except ValueError:
+            self.cuts += 1
+            raise
+
+
+class _FakeInstaller:
+    """An installer whose output and exit the test decides."""
+
+    pid = None
+
+    def __init__(self) -> None:
+        self.stdout = asyncio.StreamReader()
+        self.stderr = _ShortLineReader()
+        self.returncode: int | None = None
+        self._exited = asyncio.Event()
+
+    def exit(self, code: int) -> None:
+        self.returncode = code
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+        self._exited.set()
+
+    def kill(self) -> None:
+        if self.returncode is None:
+            self.exit(-9)
+
+    terminate = kill
+
+    async def wait(self) -> int | None:
+        await self._exited.wait()
+        return self.returncode
+
+    async def cut_a_line(self, times: int) -> None:
+        """Write a line that passes the limit ``times`` times and stops, each
+        time, inside the secret. The line has not ended yet."""
+        for count in range(1, times + 1):
+            self.stderr.feed_data(b"x" * 60 + _CUT_SECRET[:12].encode())
+            await eventually(lambda: self.stderr.cuts == count, timeout=_GUARD_SECONDS)
+
+
+@contextlib.asynccontextmanager
+async def _monitored(process: _FakeInstaller) -> AsyncIterator[InstallJob]:
+    """The monitor at work on ``process``; it has read one stdout line."""
+    job = InstallJob(id="fake", server_name="test", status="installing")
+    job.process = process  # type: ignore[assignment]
+    job._monitor_task = asyncio.create_task(
+        JobManager.get_instance()._monitor_install(job)
+    )
+    try:
+        process.stdout.feed_data(b"begun\n")
+        await eventually(lambda: job.output_lines, timeout=_GUARD_SECONDS)
+        yield job
+    finally:
+        process.kill()
+        tasks = {t for t in (job._monitor_task, job._handoff_deadline) if t}
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks, timeout=_GUARD_SECONDS)
+
+
+def _assert_no_part_of_the_secret(*texts: str) -> None:
+    parts = {_CUT_SECRET[i : i + 8] for i in range(len(_CUT_SECRET) - 7)}
+    for text in texts:
+        assert not [part for part in parts if part in text], text
+
+
+class TestOverLongLine:
+    """What follows a cut in an over-long line is not a line of its own: the
+    exact-value redaction cannot match a value that lies across the cut."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cuts", [1, 3])
+    @pytest.mark.parametrize("ends", ["newline", "end of stream"])
+    async def test_the_rest_of_the_line_is_left_out(
+        self, caplog: pytest.LogCaptureFixture, cuts: int, ends: str
+    ) -> None:
+        register_secret_value(_CUT_SECRET)
+        process = _FakeInstaller()
+        with caplog.at_level(logging.DEBUG, logger="pmcp.manifest.installer"):
+            async with _monitored(process) as job:
+                await process.cut_a_line(cuts)
+                # The other pipe is not affected.
+                process.stdout.feed_data(b"fetching\n")
+                await eventually(
+                    lambda: "[stdout] fetching" in job.output_lines,
+                    timeout=_GUARD_SECONDS,
+                )
+                process.stderr.feed_data(_CUT_SECRET[12:].encode())
+                expected = [f"[stderr] {_LEFT_OUT}"]
+                if ends == "newline":
+                    process.stderr.feed_data(b"\nthe real reason\n")
+                    expected.append("[stderr] the real reason")
+                process.exit(1)
+                await _monitor_done(job)
+        assert job.status == "failed"
+        assert job.output_lines == ["[stdout] begun", "[stdout] fetching", *expected]
+        assert expected[-1] in (job.error or "")
+        _assert_no_part_of_the_secret(
+            job.error or "",
+            *job.output_lines,
+            *(r.getMessage() for r in caplog.records),
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_reason_before_the_line_is_kept(self) -> None:
+        process = _FakeInstaller()
+        async with _monitored(process) as job:
+            process.stderr.feed_data(b"the real reason\n")
+            await process.cut_a_line(1)
+            process.stderr.feed_data(b"rest\n")
+            process.exit(1)
+            await _monitor_done(job)
+        assert "[stderr] the real reason" in (job.error or "")
+        assert "rest" not in (job.error or "")
+
+    @pytest.mark.asyncio
+    async def test_a_server_start_in_the_rest_of_the_line_is_recognised(self) -> None:
+        process = _FakeInstaller()
+        async with _monitored(process) as job:
+            await process.cut_a_line(1)
+            process.stderr.feed_data(b" server started\n")
+            await _monitor_done(job)
+            assert job.status == "server_ready"
+            assert job.output_lines[-1] == f"[stderr] {_LEFT_OUT}"
+
+
+class TestMonitorCancelledTwice:
+    """A cancel during the wait for the kill does not leave the job
+    "installing" for good."""
+
+    @pytest.fixture
+    def kills(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """The kills begun; none of them ends by itself."""
+        begun: list[str] = []
+
+        async def hang(self: JobManager, process: Any, job_id: str, **_: Any) -> None:
+            begun.append(job_id)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(JobManager, "_safe_terminate_process", hang)
+        return begun
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_the_kill_of_a_cancelled_install(
+        self, kills: list[str]
+    ) -> None:
+        async with _monitored(_FakeInstaller()) as job:
+            assert job._monitor_task is not None
+            job._monitor_task.cancel()
+            await eventually(lambda: len(kills) == 1, timeout=_GUARD_SECONDS)
+            job._monitor_task.cancel()
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert job.error == "Installation cancelled"
+            assert job.process is None
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_the_kill_of_a_stalled_install(
+        self, kills: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with _monitored(_FakeInstaller()) as job:
+            assert job._monitor_task is not None
+            monkeypatch.setattr(installer, "HEARTBEAT_TIMEOUT", 0.0)
+            await eventually(lambda: len(kills) == 1, timeout=_GUARD_SECONDS)
+            job._monitor_task.cancel()
+            await eventually(lambda: len(kills) == 2, timeout=_GUARD_SECONDS)
+            assert job.status == "timeout"
+            assert "stalled" in (job.error or "")
+            job._monitor_task.cancel()
+            await _monitor_done(job)
+            assert job.status == "failed"
+            assert job.error == "Installation cancelled"
+
+
 class TestProgressParsing:
     """Tests for _parse_progress and _is_server_started."""
 
