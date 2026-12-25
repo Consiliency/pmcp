@@ -3586,6 +3586,7 @@ class ClientManager:
         task_counts: TaskCancelCounts | None = None,
         request: int | None = None,
         replacing: bool = False,
+        judged: ResolvedServerConfig | None = None,
     ) -> tuple[bool, int, str | None]:
         """Disconnect one server, refusing active requests unless forced.
 
@@ -3602,10 +3603,26 @@ class ClientManager:
         server is as the later request left it, and stopping it would leave it
         down. The error is then `superseded_message`. A caller that only
         removes the server does not set this, and always stops it.
+
+        ``judged``: the config, by identity, that the server runs with and may
+        not. Only that instance is stopped, and no request is superseded: one
+        that waits, or has replaced the instance meanwhile, may bring the
+        server up with another config. The error is `superseded_message` when
+        the server does not run with ``judged`` any more.
         """
-        if request is None:
+        if judged is not None:
+            request = self._floor(name)
+        elif request is None:
             request = next_lifecycle_request()
-        if replacing and self.is_outranked(name, request):
+
+        rank = request
+
+        def gives_way() -> bool:
+            if judged is not None:
+                return self.get_connected_configs().get(name) is not judged
+            return replacing and self.is_outranked(name, rank)
+
+        if gives_way():
             return (False, 0, superseded_message(name))
         pending_requests = self.get_pending_requests(name)
         active_tasks = self.get_active_tasks(name)
@@ -3634,7 +3651,7 @@ class ClientManager:
                 await self._cancel_tracked_for_teardown([name], counts=task_counts)
             await self._lifecycle_lock.acquire()
         except asyncio.CancelledError:
-            if replacing and self.is_outranked(name, request):
+            if gives_way():
                 raise  # The server, or its start, is the later request's.
             # First, so that a connect requested earlier and still waiting --
             # for the lock, or for its secrets -- is refused when its turn
@@ -3668,7 +3685,7 @@ class ClientManager:
         try:
             # Again, now that nothing else can run: a later restart may have
             # brought the server up while this waited.
-            if replacing and self.is_outranked(name, request):
+            if gives_way():
                 logger.info(superseded_message(name))
                 return (False, cancelled, superseded_message(name))
             self._raise_floor(name, request)

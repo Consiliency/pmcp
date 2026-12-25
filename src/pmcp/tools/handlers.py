@@ -1588,11 +1588,10 @@ class GatewayTools:
         async def check(name: str) -> None:
             nonlocal checked
             checked = True
-            await self._recheck_lazy_start(name, request)
+            await self._recheck_lazy_start(name)
 
         overtaken: str | None = None
         outdated = False
-        request = next_lifecycle_request()
         try:
             connected = await self._client_manager.ensure_connected(
                 server_name, check=check
@@ -1602,7 +1601,7 @@ class GatewayTools:
             outdated = ended.outdated
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
-            await self._recheck_lazy_start(server_name, request)
+            await self._recheck_lazy_start(server_name)
         if registered is not None and not connected:
             # A stop asked for since the gate supersedes this start. When the
             # server was stopped because its key was deleted, say that.
@@ -1820,17 +1819,14 @@ class GatewayTools:
             )
         return current, None
 
-    async def _recheck_lazy_start(
-        self, server_name: str, request: int | None = None
-    ) -> None:
+    async def _recheck_lazy_start(self, server_name: str) -> None:
         """Stop what was just started if its key was deleted meanwhile.
 
         Resolving an ``op://`` reference takes seconds, outside the lifecycle
         lock, and so does the handshake: the start goes ahead with what the
         gate had read. (A stop asked for in that time supersedes the start,
         but a key can be deleted without one.) The shared start itself runs
-        this, so no cancelled caller can skip it. ``request``: the rank of what
-        asked for the start; without one, the check counts as asked for now.
+        this, so no cancelled caller can skip it.
         """
         connected = getattr(self._client_manager, "get_connected_configs", None)
         running = connected().get(server_name) if callable(connected) else None
@@ -1847,23 +1843,22 @@ class GatewayTools:
         ):
             return
         # Another key would do as well (browser-use), but this process has the
-        # deleted one. Unlike above, a later restart is not refused for want
-        # of a key, so this stop gives way to one.
-        if request is None:
-            request = next_lifecycle_request()
+        # deleted one. Unlike above, a restart or connect is not refused for
+        # want of a key, so none may be undone: only this instance is stopped.
         logger.warning(f"Stopping {server_name}: its key was deleted")
         output = await self._stop_without_credential(
             server_name,
             self._deleted_key_failure(server_name),
             force=False,
-            request=request,
+            judged=running,
         )
-        if not self._client_manager.is_outranked(server_name, request):
+        now = self._client_manager.get_connected_configs().get(server_name)
+        if now is None or now is running:
             raise _LazyStartRefused(output)
 
     def _deleted_key_failure(self, server_name: str) -> LifecycleServerOutput:
-        """The answer to a tool call whose start brought up a server with a key
-        that was deleted meanwhile, while another one would do."""
+        """The answer to whoever started a server with a key that was deleted
+        meanwhile, while another one would do."""
         message = (
             f"The key that server '{server_name}' was started with was deleted "
             "meanwhile."
@@ -4036,9 +4031,25 @@ class GatewayTools:
                 next_step=next_step,
             )
 
-        errors = await self._client_manager.connect_server(config)
+        others = self._other_credential_options(server_name)
+        rank: dict[str, Any] = {"request": next_lifecycle_request()} if others else {}
+        errors = await self._client_manager.connect_server(config, **rank)
         if not errors:
             refusal = await self._recheck_start(server_name, "connect")
+            if others and not self._client_manager.is_server_online(server_name):
+                # It joined a start with a key that was deleted, and that was
+                # stopped for it, here or by whoever began it. Without that key,
+                # this connect starts the server itself, unless a later request
+                # has stopped it.
+                if self._key_is_gone(config) or not self._check_any_api_key_available(
+                    others
+                ):
+                    refusal = refusal or self._deleted_key_failure(server_name)
+                else:
+                    refusal = None
+                    errors = await self._client_manager.connect_server(config, **rank)
+                    if not errors:
+                        refusal = await self._recheck_start(server_name, "connect")
             if refusal is not None:
                 refusal.prior_status = prior_status
                 return refusal
@@ -4178,7 +4189,7 @@ class GatewayTools:
         failure: LifecycleServerOutput,
         *,
         force: bool,
-        request: int | None = None,
+        judged: ResolvedServerConfig | None = None,
     ) -> LifecycleServerOutput:
         """Stop a running server whose required credential is now MISSING.
 
@@ -4202,8 +4213,8 @@ class GatewayTools:
         unreadable store) leaves the running instance up (plan 3.5), and a
         policy or package refusal is not a credential answer.
 
-        ``request``: the stop gives way to a restart, refresh or disconnect
-        that is later than this one and has taken effect.
+        ``judged``: only the instance that runs with this very config is
+        stopped (`ClientManager.disconnect_server`).
         """
         if failure.auth_state != "missing_auth":
             return failure
@@ -4212,12 +4223,14 @@ class GatewayTools:
         # is not reported as an instance that was running.
         running = self._is_running(server_name)
         tasks = TaskCancelCounts()
-        rank: dict[str, Any] = (
-            {} if request is None else {"request": request, "replacing": True}
-        )
+        only: dict[str, Any] = {} if judged is None else {"judged": judged}
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
-            server_name, force=force, task_counts=tasks, **rank
+            server_name, force=force, task_counts=tasks, **only
         )
+        if judged is not None and isinstance(error, SupersededEntry):
+            # Another request has ended the instance already.
+            failure.new_status = self._status_value(server_name)
+            return failure
         if disconnected and running:
             # This server's registration only: pruning to "every other lazy
             # name" also reached the start of a server that is no longer a
