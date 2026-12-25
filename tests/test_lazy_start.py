@@ -886,7 +886,7 @@ class TestALockHolderNeverWaitsOnALazyStart:
         manager, config = _lazy_manager()
         start = _CountedStart(manager, failing=1)
         start.gate = asyncio.Event()
-        real_start = manager._connect_with_lifecycle_lock
+        real_start = manager._connect_lazy
 
         async def start_then_release(*args: object) -> None:
             try:
@@ -897,9 +897,7 @@ class TestALockHolderNeverWaitsOnALazyStart:
 
         with (
             patch.object(manager, "_connect_with_retry", new=start),
-            patch.object(
-                manager, "_connect_with_lifecycle_lock", new=start_then_release
-            ),
+            patch.object(manager, "_connect_lazy", new=start_then_release),
         ):
             first = asyncio.create_task(manager.ensure_connected("lazy-server"))
             await asyncio.wait_for(start.began.wait(), _LOCK_HANG_GUARD_S)

@@ -22,6 +22,7 @@ from pmcp.client import manager as manager_mod
 from pmcp.client.manager import (
     ClientManager,
     ManagedClient,
+    StartOvertakenError,
     _StartSuperseded,
     next_lifecycle_request,
     superseded_message,
@@ -680,6 +681,78 @@ async def test_a_refresh_replaces_one_that_is_still_connecting(
     assert world.spawned == ["a", "b"]
 
 
+@pytest.mark.parametrize("change", ["removed", "changed", "kept"])
+@pytest.mark.parametrize("began", ["connect", "call"])
+async def test_a_gateway_refresh_sees_a_start_that_has_no_client_yet(
+    world: _Slow, monkeypatch: pytest.MonkeyPatch, change: str, began: str
+) -> None:
+    """``a`` is in its pause between two attempts, so it is no connected
+    server. The refresh said ok, and ``a`` came up all the same: removed from
+    the configuration, or with its old arguments."""
+    manager = world.manager
+    if began == "call":
+        manager.register_lazy_configs([_config("a", "old")])
+        first = await world.park("retry", lambda: manager.ensure_connected("a"))
+    else:
+        first = await world.park(
+            "retry", lambda: manager.connect_server(_config("a", "old"))
+        )
+    configured = {
+        "removed": [],
+        "changed": [_config("a", "new")],
+        "kept": [_config("a", "old")],
+    }[change]
+    tools = _gateway(world, monkeypatch, _config("b"), *configured)
+    refresh = asyncio.ensure_future(tools.refresh({}))
+    if change == "kept":
+        await eventually(lambda: world.online("b"), message="b never came online")
+        assert not first.done() and not refresh.done()
+        world.backoff.open.set()
+    await _finish(refresh)
+    world.backoff.open.set()
+    await _finish(first)
+    await _start_over(world)
+    assert refresh.result().ok, refresh.result().errors
+    assert world.online("b")
+    managed = world.online("a")
+    if change == "removed":
+        assert managed is None and world.gone("a")
+        assert not manager.is_lazy_server("a")
+        assert world.spawned == ["a", "b"]
+    else:
+        assert managed is not None and managed.config == configured[0]
+        # The kept start was not begun again: its second attempt, not a third.
+        assert world.spawned.count("a") == 2
+    if change == "kept":
+        assert first.result() == ([] if began == "connect" else True)
+
+
+@pytest.mark.parametrize("connected", [False, True], ids=["adopted", "connected"])
+async def test_a_connect_of_a_running_server_ends_its_first_use_registration(
+    world: _Slow, connected: bool
+) -> None:
+    """A server from the manifest that was registered for first use, and is
+    then connected by name, is offline after a disconnect: the next call does
+    not start it again. So it is when the server was running already."""
+    manager = world.manager
+    config = ResolvedServerConfig(
+        name="a",
+        source="manifest",
+        config=LocalMcpServerConfig(command="a", args=[]),
+    )
+    manager.register_lazy_configs([config])
+    await _guarded(manager.adopt_process("a", _process(), config))
+    if connected:
+        assert await _guarded(manager.connect_server(config)) == []
+    assert (await _guarded(manager.disconnect_server("a", force=True)))[0]
+    status = manager.get_server_status("a")
+    assert status is not None
+    assert manager.is_lazy_server("a") is not connected
+    if connected:
+        assert status.status == ServerStatusEnum.OFFLINE
+    assert world.spawned == []
+
+
 # --- shutdown -----------------------------------------------------------------
 
 
@@ -711,7 +784,12 @@ def _stubborn(world: _Slow) -> Iterator[_Gate]:
                 await gate()
 
     with patch.object(world.manager, "_send_initialize", new=initialize):
-        yield gate
+        try:
+            yield gate
+        finally:
+            # Or a test that fails here leaves a task no cancel can end, and
+            # its loop never closes.
+            gate.open.set()
 
 
 async def test_no_start_begins_beside_one_that_a_cancelled_disconnect_ended(
@@ -1019,3 +1097,168 @@ async def test_a_start_ended_in_its_spawn_is_not_left_connecting(
     await _finish(start.task)
     status = manager.get_server_status("a")
     assert status is not None and status.status == ServerStatusEnum.ERROR
+
+
+# --- a request that is cancelled, or overtaken, while a start is ending --------
+
+
+async def test_a_disconnect_cancelled_before_the_lock_leaves_a_start_startable(
+    world: _Slow,
+) -> None:
+    """The start had no client yet: what is left is what a disconnect of the
+    running server would have left."""
+    manager = world.manager
+    connect = await world.park("retry")
+    assert manager._clients == {}
+    await world.cancelled_disconnect()
+    await _finish(connect)
+    assert connect.result() == [superseded_message("a")]
+    assert manager.is_lazy_server("a")
+    status = manager.get_server_status("a")
+    assert status is not None and status.status == ServerStatusEnum.LAZY
+
+
+async def test_a_cancelled_disconnect_does_not_bring_back_a_withdrawn_server(
+    world: _Slow,
+) -> None:
+    """The start was ended before, by whoever withdrew the server, and is
+    still unwinding. The second disconnect has nothing to record for it."""
+    manager = world.manager
+    with _stubborn(world) as gate:
+        connect = asyncio.ensure_future(manager.connect_server(_config()))
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        start = manager._live_start("a")
+        assert start is not None
+        manager._end_start_now(start)
+        manager._servers.pop("a")
+        await world.cancelled_disconnect()
+        assert not start.task.done()
+        assert not manager.is_lazy_server("a")
+        assert manager.get_server_status("a") is None
+        gate.open.set()
+        await _finish(connect)
+    assert not manager.is_lazy_server("a")
+
+
+async def test_an_adoption_outranked_while_it_ends_a_start_is_refused(
+    world: _Slow,
+) -> None:
+    """A disconnect asked for after the adoption, and cancelled, while the
+    start that the adoption ended still unwinds. There was no client."""
+    manager = world.manager
+    with _stubborn(world) as gate:
+        connect = asyncio.ensure_future(manager.connect_server(_config()))
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        adopted = _process()
+        adoption = await world.waiting(
+            lambda: manager.adopt_process("a", adopted, _config())
+        )
+        assert manager._clients == {}
+        await world.cancelled_disconnect()
+        gate.open.set()
+        await _finish(adoption, connect)
+    assert isinstance(adoption.exception(), _StartSuperseded)
+    assert world.gone()
+    assert manager._clients == {}
+
+
+async def test_a_shutdown_cancelled_while_a_start_ends_kills_the_running_servers(
+    world: _Slow,
+) -> None:
+    """They are not listed for the shutdown before the starts are over."""
+    manager = world.manager
+    await world.start(_config("b"))
+    running = world.online("b")
+    assert running is not None
+    with _stubborn(world) as gate:
+        connect = asyncio.ensure_future(manager.connect_server(_config()))
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        shutdown = await world.waiting(manager.disconnect_all)
+        killed = world.kill.call_args_list
+        assert running.process not in [kill.args[0] for kill in killed]
+        shutdown.cancel()
+        await _finish(shutdown)
+        assert running.process in [kill.args[0] for kill in killed]
+        gate.open.set()
+        await _finish(connect)
+    assert shutdown.cancelled()
+    assert manager._clients == {}
+
+
+async def test_a_disconnect_cancelled_as_a_start_ends_kills_the_client_before_it(
+    world: _Slow,
+) -> None:
+    """The crashed client that the start had come to replace, and had not
+    reached yet."""
+    manager = world.manager
+    crashed = _register(manager)
+    crashed.status.status = ServerStatusEnum.ERROR
+    holding = _Gate()
+
+    async def connect(*_args: Any) -> None:
+        while not holding.open.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await holding()
+
+    with patch.object(manager, "_connect_with_retry", new=connect):
+        starting = asyncio.ensure_future(manager.connect_server(_config()))
+        try:
+            await asyncio.wait_for(holding.entered.wait(), _HANG_GUARD_S)
+            disconnect = await world.waiting(
+                lambda: manager.disconnect_server("a", force=True)
+            )
+            assert not world.kill.called
+            disconnect.cancel()
+            await _finish(disconnect)
+            assert [kill.args[0] for kill in world.kill.call_args_list] == [
+                crashed.process
+            ]
+            assert manager._clients == {}
+        finally:
+            holding.open.set()
+        await _finish(starting)
+    assert disconnect.cancelled()
+    assert manager.is_lazy_server("a")
+
+
+async def test_a_tool_call_behind_an_ended_start_is_told_so(world: _Slow) -> None:
+    """The server is from the manifest and starts eagerly, so it was never
+    registered for first use: the call saw only the start it waited for. It is
+    to be retried, not told that the server failed."""
+    manager = world.manager
+    config = ResolvedServerConfig(
+        name="a",
+        source="manifest",
+        config=LocalMcpServerConfig(command="a", args=[]),
+    )
+    connect = await world.park("retry", lambda: manager.connect_server(config))
+    assert not manager.is_lazy_server("a")
+    call = await world.waiting(lambda: manager.ensure_connected("a", check=AsyncMock()))
+    assert (await _guarded(manager.disconnect_server("a", force=True)))[0]
+    await _finish(connect, call)
+    assert not manager.is_lazy_server("a")
+    failure = call.exception()
+    assert isinstance(failure, StartOvertakenError)
+    assert str(failure) == superseded_message("a")
+
+
+async def test_a_disconnect_of_a_withdrawn_lazy_start_registers_nothing(
+    world: _Slow,
+) -> None:
+    """Whoever withdrew the server took its registration. The start still
+    runs, and the disconnect that ends it must not put that back."""
+    manager = world.manager
+    manager.register_lazy_configs([_config()])
+    with _stubborn(world) as gate:
+        call = asyncio.ensure_future(manager.ensure_connected("a"))
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        manager._lazy_configs.pop("a")
+        disconnect = await world.waiting(
+            lambda: manager.disconnect_server("a", force=True)
+        )
+        gate.open.set()
+        await _finish(disconnect, call)
+    assert disconnect.result()[0]
+    assert call.result() is False
+    assert not manager.is_lazy_server("a")
+    assert world.gone()

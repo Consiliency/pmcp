@@ -2987,7 +2987,7 @@ class ClientManager:
         A done-callback runs one loop pass after the task ended, and another
         caller may run first. So nobody joins an entry whose task is done
         (`_live`), and a lazy start also drops its own entry as it ends
-        (`_connect_with_lifecycle_lock`); the callback is the fallback for a
+        (`_connect_lazy`); the callback is the fallback for a
         start that ended any other way.
 
         Whoever waits for a start it did not create waits with
@@ -3166,7 +3166,7 @@ class ClientManager:
 
         * queued for the lock, or connecting: it is cancelled, without
           waiting. One that was connecting ends its start and clears what
-          that left (`_connect_with_lifecycle_lock`);
+          that left (`_connect_lazy`);
         * its server is already ONLINE: it is not cancelled (round 5 I2).
           If it is the start that connected the server and has not run
           again yet, it finds the registration gone when it does, and tears
@@ -3333,15 +3333,15 @@ class ClientManager:
         # its own outcome and drops its own entry (`_register_start`).
         #
         # Waited for with the lifecycle lock released: the start takes that
-        # lock itself (`_connect_with_lifecycle_lock`).
+        # lock itself, to decide (`_connect_lazy`).
         await asyncio.wait({task})
         if task.cancelled():
             # The start itself was cancelled: its server was disconnected, or
             # the manager is shutting down. To this caller that is a start
             # that did not connect, never a `CancelledError` of its own.
             return overtaken(superseded_message(server_name))
-        # The start recorded its own outcome, under the lock. Nothing is
-        # written here: by now another caller may have connected the server,
+        # The start recorded its own outcome as it ended. Nothing is written
+        # here: by now another caller may have connected the server,
         # and a second ERROR would overwrite its ONLINE.
         failure = task.exception()
         if isinstance(failure, StartRefusedError):
@@ -3373,7 +3373,7 @@ class ClientManager:
         """The task `ensure_connected` shares: the start, then its caller's
         check, with the lifecycle lock released, since the check may stop the
         server. ``request`` is the call that began the start."""
-        await self._connect_with_lifecycle_lock(config, secrets, request)
+        await self._connect_lazy(config, secrets, request)
         task = asyncio.current_task()
         if check is None or task is None:
             return
@@ -3383,16 +3383,16 @@ class ClientManager:
         self._background_task_servers[task] = None
         await check(config.name)
 
-    async def _connect_with_lifecycle_lock(
+    async def _connect_lazy(
         self,
         config: ResolvedServerConfig,
         secrets: SpawnSecrets | None,
         request: int,
     ) -> None:
         """A lazy start, in the task `ensure_connected` shares
-        (`_lazy_starts`, `_lazy_start`). It records its own outcome under the
-        lock, and nobody else does: every waiter may have been cancelled by
-        the time it ends.
+        (`_lazy_starts`, `_lazy_start`). It records its own outcome, and no
+        waiter does: every one may have been cancelled by the time it ends.
+        The lifecycle lock is held to decide, not while the server starts.
 
         It decides with the lifecycle lock held, like any other caller, so
         another one can be served first (Consiliency/pmcp#491, PR 515 round 3
@@ -3551,6 +3551,10 @@ class ClientManager:
             return [f"Failed to connect to {name}: {describe_exception(e)}"]
         if refused is not None:
             return [refused]
+        if self.is_server_online(name):
+            # It may have been running, and still be registered for first use
+            # (an adopted server is). A start drops that itself (`_run_start`).
+            self._lazy_configs.pop(name, None)
         self._revision_id = _generate_revision_id()
         self._last_refresh_ts = time.time()
         return []
@@ -8892,6 +8896,16 @@ class ClientManager:
         resolved config set so unchanged servers are left running.
         """
         return {name: managed.config for name, managed in self._clients.items()}
+
+    def get_starting_configs(self) -> dict[str, ResolvedServerConfig]:
+        """The config of each start in flight, keyed by server name. A start
+        has no client before its handshake, nor between two attempts, so
+        `get_connected_configs` does not list its server then."""
+        return {
+            start.name: start.config
+            for start in self._start_by_task.values()
+            if not start.superseded and not start.task.done()
+        }
 
     def published_configs(self) -> dict[str, ResolvedServerConfig]:
         """The config last published for each name (a copy of the mapping)."""

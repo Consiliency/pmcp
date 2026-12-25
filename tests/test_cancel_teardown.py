@@ -2280,7 +2280,7 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
     ),
     (
         "client/manager.py",
-        "ClientManager._connect_with_lifecycle_lock",
+        "ClientManager._connect_lazy",
         "reraises",
     ): (
         1,
@@ -2442,7 +2442,7 @@ _TEARDOWN_ENTRIES = {
     "ClientManager._cleanup_client": "_abandon_client_io",
     # Consiliency/pmcp#491 (PR 515 round 5 I1): the helper abandons the
     # client the withdrawn start registered (`_abandon_client_io`).
-    "ClientManager._connect_with_lifecycle_lock": "_forget_withdrawn_start",
+    "ClientManager._connect_lazy": "_forget_withdrawn_start",
     "ClientManager._disconnect_all_unlocked._shutdown_one": "_abandon_client_io",
     "ClientManager._disconnect_all_unlocked": "_abandon_client_io",
     "ClientManager._start_failure": "_abandon_client_io",

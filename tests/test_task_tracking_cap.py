@@ -2170,7 +2170,7 @@ READ_AFTER_AWAIT: dict[str, str] = {
     # entries above: a drop (`_forget_client`), never a lookup. It cannot
     # be taken before the await, because what it drops is what the awaited
     # connect registered.
-    "client/manager.py:_connect_with_lifecycle_lock": (
+    "client/manager.py:_connect_lazy": (
         "drops the name's records, and only after `_forget_withdrawn_start` "
         "found, by identity, that the name's client is the one this start "
         "registered: so the records under the name are that connection's "
