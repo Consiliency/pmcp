@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import os
@@ -1489,27 +1490,28 @@ class TestRemoteConnectSseHeaders:
         ]
         mock_streamable_http_client.assert_not_called()
 
-    def test_remote_headers_passes_tenant_context_to_resolver(self) -> None:
+    def test_the_gateways_remote_headers_have_no_tenant(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No caller ever had a tenant to pass (Consiliency/pmcp#353): the
+        path takes none, and a tenant store fills no header of the gateway."""
+        assert list(inspect.signature(_remote_headers).parameters) == [
+            "server_name",
+            "config",
+            "project_root",
+        ]
+        monkeypatch.delenv("PMCP_TEST_TOKEN", raising=False)
+        store = tmp_path / ".pmcp" / "tenants" / "tenant-a" / "pmcp.env"
+        store.parent.mkdir(parents=True)
+        store.write_text("PMCP_TEST_TOKEN=tenant-secret\n", encoding="utf-8")
         config = RemoteMcpServerConfig(
             type="streamable-http",
             url="https://example.com/mcp",
             headers={"Authorization": "Bearer ${PMCP_TEST_TOKEN}"},
         )
 
-        with patch("pmcp.client.manager.resolve_remote_headers_for_tenant") as resolver:
-            resolver.return_value.resolved_headers = {
-                "Authorization": "Bearer tenant-secret"
-            }
-            resolver.return_value.missing_env_vars = []
-            headers = _remote_headers("remote-http", config, tenant_id="tenant-a")
-
-        assert headers == {"Authorization": "Bearer tenant-secret"}
-        resolver.assert_called_once_with(
-            config.headers,
-            server_name="remote-http",
-            tenant_id="tenant-a",
-            project_root=None,
-        )
+        with pytest.raises(MissingRemoteHeaderAuthError):
+            _remote_headers("remote-http", config, project_root=tmp_path)
 
 
 class TestRemoteConnectTransportDispatch:

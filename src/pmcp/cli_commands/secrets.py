@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pmcp.config.loader import load_configs
 from pmcp.env_store import (
@@ -217,29 +219,94 @@ def _extract_required_keys(
     )
 
 
-async def fetch_gateway_health(timeout_s: float = 5.0) -> dict[str, Any] | None:
-    """The serving gateway's ``/health`` JSON, or ``None`` when unreachable.
+#: What a wrong or missing report can mean besides the gateway's own state.
+PROXY_LOGIN = "a proxy there may want a login, which pmcp does not send"
 
-    A seam: tests replace it. Never sends a credential.
+
+class NoHealthReport(dict[str, Any]):
+    """Something answered ``/health``, but not with a gateway's report. Empty
+    where a report is read; ``status`` is the HTTP status, if there was one."""
+
+    def __init__(self, status: int | None = None) -> None:
+        super().__init__()
+        self.status = status
+
+
+def unusable_gateway_url() -> str:
+    """Why no gateway was asked: the variable that holds the URL, not its text."""
+    name = (
+        "PMCP_GATEWAY_URL"
+        if "PMCP_GATEWAY_URL" in os.environ
+        else "PMCP_STATUS_SSE_URL"
+    )
+    return (
+        f"{name} is not a usable http(s) URL, so no gateway was asked (in a login, "
+        "`/`, `#`, `?` and `@` must be percent-encoded; pmcp does not send the "
+        "login anyway)"
+    )
+
+
+def queried_gateway_url() -> str | None:
+    """The ``/health`` URL ``fetch_gateway_health`` asks, or ``None`` when the
+    configured gateway URL is not one that can be asked.
+
+    Fit to print: scheme, host, port and ``/health`` only. The answer is not
+    authenticated, so ``pmcp secrets set`` and ``migrate-op`` say whom they
+    asked (Consiliency/pmcp#501). A URL httpx cannot ask is never quoted: where
+    its credentials end is unknown. Nor is one with an ``@`` after its netloc:
+    an unescaped ``/``, ``#`` or ``?`` in a login ends the netloc early, so the
+    "host" is a piece of the credential.
     """
     import httpx
 
-    from pmcp.cli import _get_gateway_health_url
+    from pmcp.cli import _get_gateway_health_url, _get_gateway_url
 
+    try:
+        configured = urlsplit(_get_gateway_url())
+        if "@" in configured.path + configured.query + configured.fragment:
+            return None
+        url = httpx.URL(_get_gateway_health_url())
+        if url.scheme not in ("http", "https") or not url.host:
+            return None
+        return str(url.copy_with(userinfo=b"", query=None, fragment=None))
+    except Exception:  # noqa: BLE001 - its text can quote the URL
+        return None
+
+
+async def fetch_gateway_health(timeout_s: float = 5.0) -> dict[str, Any] | None:
+    """The serving gateway's ``/health`` JSON, ``None`` when nothing answered,
+    or an empty ``NoHealthReport`` when what answered gave no JSON object.
+
+    A seam: tests replace it. Never sends a credential -- not the gateway
+    URL's userinfo either, which httpx would send as Basic auth: what answers
+    is not known to be the operator's gateway (Consiliency/pmcp#501).
+    """
+    import httpx
+
+    url = queried_gateway_url()
+    if url is None:
+        return None
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout=timeout_s), follow_redirects=False
         ) as client:
-            response = await client.get(_get_gateway_health_url())
-        if response.status_code != 200:
-            return None
-        payload = response.json()
-    except Exception:  # noqa: BLE001 - unreachable or not JSON: no report
+            response = await client.get(url)
+    except (httpx.ConnectError, httpx.TimeoutException):
         return None
-    return payload if isinstance(payload, dict) else None
+    except Exception:  # noqa: BLE001 - an answer that is not HTTP: no report
+        return NoHealthReport()
+    if response.status_code != 200:
+        return NoHealthReport(response.status_code)
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - not JSON: no report
+        payload = None
+    return payload if isinstance(payload, dict) else NoHealthReport(200)
 
 
-async def _reference_write_refusal(scope: str, key: str, value: str) -> str | None:
+async def _reference_write_refusal(
+    scope: str, key: str, value: str, asked: dict[str, object]
+) -> str | None:
     """Why ``pmcp secrets set KEY op://...`` must not write, or ``None``.
 
     Consiliency/pmcp#487 plan 3.2.5: user scope only; a supported reference
@@ -247,7 +314,8 @@ async def _reference_write_refusal(scope: str, key: str, value: str) -> str | No
     -- never this CLI's own version -- reports ``secret_refs`` and does not
     report KEY as coming from its environment or ``~/.env`` (a reference
     written under such a name would never be the answer, or would arrive
-    through an untrusted source). Value-free.
+    through an untrusted source). Value-free. ``asked`` gets the
+    ``gateway_url``, once a gateway is asked.
     """
     from pmcp.env_store import copy_allowed, declared_credential_names
     from pmcp.secret_refs import parse_reference
@@ -268,23 +336,48 @@ async def _reference_write_refusal(scope: str, key: str, value: str) -> str | No
         declared = frozenset()
     if not copy_allowed(key, declared):
         return f"{key} is not a credential name a reference may be written under"
-    refusal = gateway_reference_refusal(await fetch_gateway_health(), key)
+    url = queried_gateway_url()
+    asked["gateway_url"] = url
+    refusal = gateway_reference_refusal(await fetch_gateway_health(), key, url)
     return None if refusal is None else refusal[1]
 
 
 def gateway_reference_refusal(
-    health: dict[str, Any] | None, key: str
+    health: dict[str, Any] | None, key: str, url: str | None
 ) -> tuple[str, str] | None:
     """``(reason, message)``: why the SERVING gateway's report does not let a
     reference be written under ``key``, or ``None``. The one gate of ``pmcp
     secrets set NAME op://...`` and ``pmcp secrets migrate-op``. Value-free.
 
     The limit of the gate (Consiliency/pmcp#501): the report is whatever
-    answers ``/health`` at the gateway URL; pmcp does not authenticate it.
+    answers ``/health`` at the gateway URL; pmcp does not authenticate it, so
+    every message names ``url`` (``queried_gateway_url``).
     """
     from pmcp.secret_refs import SECRET_REFS_CAPABILITY
 
-    diagnostics = (health or {}).get("gateway_diagnostics")
+    if url is None:
+        return (
+            "gateway_not_capable",
+            f"{unusable_gateway_url()}; nothing was written",
+        )
+    if health is None:
+        return (
+            "gateway_not_capable",
+            f"nothing answered at {url}, so no gateway can confirm that it resolves "
+            "references; nothing was written",
+        )
+    if isinstance(health, NoHealthReport):
+        what = (
+            "no usable HTTP answer"
+            if health.status is None
+            else f"HTTP {health.status}"
+        )
+        return (
+            "gateway_not_capable",
+            f"what answered at {url} gave no gateway report ({what}): {PROXY_LOGIN}, "
+            "or it is not a pmcp gateway; nothing was written",
+        )
+    diagnostics = health.get("gateway_diagnostics")
     if not isinstance(diagnostics, dict):
         diagnostics = {}
     capabilities = diagnostics.get("capabilities")
@@ -296,24 +389,24 @@ def gateway_reference_refusal(
     if SECRET_REFS_CAPABILITY not in capabilities or not report.get("capable"):
         return (
             "gateway_not_capable",
-            "the serving gateway does not report the secret_refs capability "
+            f"the gateway asked at {url} does not report the secret_refs capability "
             "(it must run a pmcp that resolves references, have its "
             "service-account token, and not load pmcp.env into its "
-            "environment); nothing was written",
+            f"environment; or {PROXY_LOGIN}); nothing was written",
         )
     shadowed = report.get("shadowed_names")
     from_environment = report.get("store_names_from_environment_names")
     if not isinstance(shadowed, list) or not isinstance(from_environment, list):
         return (
             "gateway_names_hidden",
-            "the serving gateway does not list name origins (its /health hides "
+            f"the gateway asked at {url} does not list name origins (its /health hides "
             "them while HTTP auth is on), so it cannot confirm that "
             f"{key} is not shadowed; nothing was written",
         )
     if key in shadowed or key in from_environment:
         return (
             "name_shadowed",
-            f"the serving gateway answers {key} from its environment or "
+            f"the gateway asked at {url} answers {key} from its environment or "
             "~/.env, which outranks the user store; remove it there first",
         )
     return None
@@ -326,6 +419,8 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
 
     project = getattr(args, "project", None)
     path = Path(scope_store_name(args.scope))
+    # ``gateway_url``, when a gateway was asked: in every answer after that.
+    asked: dict[str, object] = {}
     if is_op_control_name(args.key):
         return {
             "ok": False,
@@ -340,13 +435,14 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
         refusal = (
             f"{args.key} is pmcp's own variable, which is never a secret reference"
             if is_pmcp_environment_name(args.key)
-            else await _reference_write_refusal(args.scope, args.key, args.value)
+            else await _reference_write_refusal(args.scope, args.key, args.value, asked)
         )
         if refusal is not None:
             return {
                 "ok": False,
                 "command": "secrets.set",
                 "scope": args.scope,
+                **asked,
                 "error": f"refusing to write a secret reference: {refusal}",
             }
     # The read sits inside the same boundary as the write, and for the project
@@ -369,6 +465,7 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
             "ok": False,
             "command": "secrets.set",
             "scope": args.scope,
+            **asked,
             "error": store_refusal(path, exc),
         }
 
@@ -376,6 +473,7 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
         "ok": True,
         "command": "secrets.set",
         "scope": args.scope,
+        **asked,
         "path": str(path),
         "key": args.key,
         "changed": changed,

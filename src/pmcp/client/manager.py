@@ -90,7 +90,8 @@ from pmcp.manifest.installer import _operator_safe, _render_install_argv
 from pmcp.parsing import load_json
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
-    resolve_remote_headers_for_tenant,
+    build_remote_header_env_lookup,
+    resolve_remote_headers,
 )
 from pmcp.client.sse_limits import (
     LIMIT_KEYWORD,
@@ -1724,17 +1725,13 @@ def _remote_headers(
     server_name: str,
     config: RemoteMcpServerConfig,
     *,
-    tenant_id: str | None = None,
     project_root: Path | None = None,
 ) -> dict[str, str] | None:
     """Return remote transport headers with env-var placeholders expanded."""
     if not config.headers:
         return None
-    resolution = resolve_remote_headers_for_tenant(
-        config.headers,
-        server_name=server_name,
-        tenant_id=tenant_id,
-        project_root=project_root,
+    resolution = resolve_remote_headers(
+        config.headers, build_remote_header_env_lookup(project_root)
     )
     if "remote_reference_unsupported" in resolution.unavailable_env_vars.values():
         # A reference in a remote header (Consiliency/pmcp#487 plan 3.2.7):

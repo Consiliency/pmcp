@@ -708,12 +708,16 @@ Supported flows:
   process env, project env-store, and user env-store values, but status, doctor,
   health, and feedback output only show required or missing env var names, not
   the resolved header value.
-- A tenant-scoped header resolver exists for applications that embed PMCP: it
-  reads only `<project>/.pmcp/tenants/<tenant_id>/pmcp.env` and reports missing
-  env var names without printing header values. The gateway's own remote
-  connections never select a tenant, and no config key, flag or env var turns
-  tenant mode on (see
-  [Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)).
+- The gateway itself has no tenants: its remote connections never read a tenant
+  file, and no config key, flag or env var changes that (see
+  [Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)). For
+  applications that embed PMCP there is
+  `pmcp.remote_auth.resolve_remote_headers_for_tenant`, which reads
+  `<project>/.pmcp/tenants/<tenant_id>/pmcp.env` and reports missing env var
+  names without header values. **By default it also reads the operator's
+  credentials**: the process environment and the user store, which both win over
+  the tenant's file, then the project's credentials loaded at startup. Pass
+  `include_process_env=False` to read the tenant's file alone.
 - Remote authorization discovery is diagnostic-only. PMCP can preserve and report
   OAuth Protected Resource Metadata, Authorization Server Metadata, OpenID
   Connect discovery, Client ID Metadata Document URLs, and declared scopes when a
@@ -1761,6 +1765,31 @@ For MCP servers not in the manifest, add them to `~/.mcp.json`:
 
 PMCP supports both local command-based and remote URL-based downstream entries from discovered config files. Entries in `mcpServers` make downstream servers available lazily/on demand; they do not by themselves mean the server should be eagerly started.
 
+**Where a local server starts.** A server without `cwd` starts in the gateway's
+own working directory, wherever its entry comes from: your user config, the
+project's `.mcp.json`, `-c` or the manifest. `--project` does not change that:
+`pmcp --project B` started from A starts such a server in A, where it sees A's
+`./.env`, `.npmrc` and `node_modules`. To choose the directory, set `cwd` in the
+server's entry; a relative path counts from the folder of the config file it is
+in:
+
+```json
+{
+  "mcpServers": {
+    "my-custom-server": {
+      "command": "node",
+      "args": ["./my-server.js"],
+      "cwd": "/path/to/my-custom-server"
+    }
+  }
+}
+```
+
+A manifest server takes a `cwd` the same way: give it an entry in your
+`~/.mcp.json` that has its name and only `"cwd"`. The files in that directory can
+influence the server, so do not point a server that holds your credentials at a
+checkout you do not trust.
+
 #### `index-it-mcp` code-index pilot
 
 For a fleet pilot of the local-first code indexer, add `index-it-mcp` to your
@@ -2281,7 +2310,8 @@ at the next restart of the server, without restarting the gateway.
   once the serving HTTP gateway's `/health` reports the `secret_refs`
   capability (a token is usable and the gateway does not load `pmcp.env`
   into its environment) and does not answer `NAME` from its environment or
-  `~/.env`. `gateway.health` and `/health` report the token's state and
+  `~/.env`. The answer names the gateway it asked (`gateway_url`), and so does
+  a refusal. `gateway.health` and `/health` report the token's state and
   source, never its value.
 - `pmcp doctor` also lists, per server, the layer its credential comes from and
   what it is (a plain value, an id-based or name-based reference, a refusal),
@@ -2316,7 +2346,13 @@ pmcp secrets migrate-op --backup \
   it restarts; `migrate-op` refuses in both cases. `/health` lists names
   only while HTTP auth is off. The gate believes whatever answers `/health` at
   the gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
-  authenticate that answer (Consiliency/pmcp#501).
+  authenticate that answer (Consiliency/pmcp#501). On a shared host that can be
+  another user's gateway, so check the URL that both commands report as
+  `gateway_url` and in a refusal: scheme, host, port and `/health`, never a user
+  name, password, query or token. They send it no credential, not even one
+  written into `PMCP_GATEWAY_URL`, and neither does `pmcp doctor`. If a proxy in
+  front of the gateway wants a login for `/health`, set `PMCP_GATEWAY_URL` to the
+  gateway's own address, or let `/health` through without one.
 - Refused: a name the gateway answers from its environment or `~/.env`, or that
   `~/.env` sets now; a name a remote server's headers use, by the gateway's own
   report and by the configs and manifest this command reads (also pass the
@@ -2625,13 +2661,13 @@ redaction:
     - "artifact_token=[^\\s]+"
 ```
 
-For hosted tenant auth, keep credentials in PMCP env storage or tenant-scoped
-project storage and reference only placeholders from config:
+For hosted tenant auth, keep credentials in PMCP's user or project env store
+and reference only placeholders from config:
 `${TENANT_CODE_MODE_MCP_TOKEN}` and `${TENANT_CODE_MODE_TENANT_ID}`. Use
 `pmcp secrets set ... --scope project` or `gateway.auth_connect` to populate
 env-store values (a key also in your user store wins over the project's; see
 [the 2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md#a-project-file-supplies-credentials-only)); the
-gateway does not select a per-tenant env file itself
+gateway itself has no tenants and never reads a per-tenant env file
 (see [Auth And Elicitation](#auth-and-elicitation)). PMCP diagnostics report missing
 field or env-var names such as
 `TENANT_CODE_MODE_MCP_TOKEN`; they must not print token values.
@@ -2759,7 +2795,7 @@ Other environment variables:
 
 | Env var | Purpose |
 | --- | --- |
-| `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
+| `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth`, `pmcp doctor`, `pmcp secrets set NAME op://...` and `pmcp secrets migrate-op` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
 | `PMCP_SKILLS_FIRST_PARTY`, `PMCP_SKILLS_FIRST_PARTY_SHA256` | Operator-exported switch (`0` default, `1`) and manifest pin for [First-party Skills](#first-party-skills-opt-in). |
 | `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
