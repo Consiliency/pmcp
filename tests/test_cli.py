@@ -1876,13 +1876,28 @@ class TestGatewayCliRemoteConfig:
             ("http://h.invalid:3344/mcp", "http://h.invalid:3344/mcp"),
             ("http://userpart:passpart@h.invalid:1/mcp", "http://h.invalid:1/mcp"),
             ("http://h.invalid:1/mcp?k=querypart#fragpart", "http://h.invalid:1/mcp"),
+            ("http://h.invalid:1", "http://h.invalid:1"),
             # A path other than the gateway's own can hold a token.
-            ("http://h.invalid:1/pathpart/mcp", "http://h.invalid:1"),
+            ("http://h.invalid:1/pathpart/mcp", "http://h.invalid:1, path not shown"),
+            # A login encoded as it should be, and an encoded "@" after a host
+            # that is no piece of a login.
+            ("http://user%40corp:pass%3Aw@gw:1/mcp", "http://gw:1/mcp"),
+            ("http://h.invalid/mcp?user=a%40b.c", "http://h.invalid/mcp"),
+            ("http://localhost:1/mcp?user=a%40b.c", "http://localhost:1/mcp"),
+            ("http://127.0.0.1:1/mcp?user=a%40b.c", "http://127.0.0.1:1/mcp"),
+            ("http://[::1]:1/mcp?user=a%40b.c", "http://[::1]:1/mcp"),
             # An unescaped "/", "#" or "?" in a login: what a parser takes for
             # the host is part of the credential.
             ("http://userpart/passpart@realhost:3344/mcp", None),
             ("http://userpart:12#passpart@realhost:3344/mcp", None),
             ("http://userpart:12?passpart@realhost:3344/mcp", None),
+            # The "@" before the host is encoded too, once or twice.
+            ("http://userpart:12/passpart%40realhost/mcp", None),
+            ("http://userpart/passpart%2540realhost/mcp", None),
+            ("http://userpart:12?passpart%40realhost/mcp", None),
+            ("http://userpart%3Apasspart%40realhost/mcp", None),
+            ("http://userpart%3apasspart%2540realhost:3344/mcp", None),
+            ("http://userpart%3A12/passpart/mcp", None),
         ],
     )
     @pytest.mark.asyncio

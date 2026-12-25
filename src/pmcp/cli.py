@@ -3023,8 +3023,9 @@ def _int_setting(name: str, raw: str | None, kind: str) -> int | None:
     try:
         return int(raw)
     except ValueError:
-        print(f"error: {name} must be {kind}.", file=sys.stderr)
-        sys.exit(1)
+        pass  # its text holds the value: the exit below must not carry it
+    print(f"error: {name} must be {kind}.", file=sys.stderr)
+    sys.exit(1)
 
 
 async def run_server(args: argparse.Namespace) -> None:

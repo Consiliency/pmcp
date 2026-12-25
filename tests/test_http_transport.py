@@ -222,8 +222,9 @@ class TestCliHttpArguments:
         setting: str,
         kind: str,
     ) -> None:
-        """A bad number ends the start with a message, not a traceback, and the
-        value is not shown (Consiliency/pmcp#315). What int() reads is kept."""
+        """A bad number ends the start with a message that names the variable and
+        does not repeat the value (Consiliency/pmcp#315), nor does the exit
+        carry it. What int() reads is kept."""
         gs = await self._run_server_with_env(monkeypatch, variable, " 1_0 ")
         assert gs.call_args.kwargs[setting] == 10
 
@@ -232,9 +233,33 @@ class TestCliHttpArguments:
             with pytest.raises(SystemExit) as stopped:
                 await self._run_server_with_env(monkeypatch, variable, bad)
             assert stopped.value.code == 1
+            assert stopped.value.__context__ is None
+            assert stopped.value.__cause__ is None
             err = capsys.readouterr().err
             assert f"error: {variable} must be {kind}" in err
             assert bad not in err
+
+    @pytest.mark.parametrize(
+        ("variable", "setting", "default"),
+        [
+            ("PMCP_PORT", "port", 3344),
+            ("PMCP_MAX_SPAWNS", "max_concurrent_spawns", 8),
+            ("PMCP_RATE_LIMIT", "rate_limit_rpm", 0),
+            ("PMCP_REQUEST_TIMEOUT", "request_timeout", 60),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_env_zero_is_a_value_and_empty_is_unset(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        variable: str,
+        setting: str,
+        default: int,
+    ) -> None:
+        gs = await self._run_server_with_env(monkeypatch, variable, "0")
+        assert gs.call_args.kwargs[setting] == 0
+        gs = await self._run_server_with_env(monkeypatch, variable, "")
+        assert gs.call_args.kwargs[setting] == default
 
 
 class TestHttpTransportRoutes:

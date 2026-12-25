@@ -7,7 +7,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from pmcp.config.loader import load_configs
 from pmcp.env_store import (
@@ -234,9 +234,13 @@ class NoHealthReport(dict[str, Any]):
 
 #: How to write a gateway URL that pmcp refuses to read.
 _URL_ENCODING = (
-    "in a login, `/`, `#`, `?` and `@` must be percent-encoded, and an `@` in a "
-    "path must be written `%40`"
+    "in a login, `/`, `#`, `?` and `@` must be percent-encoded, but not the `@` "
+    "before the host; after the host, `@` must be written `%40`, and the host must "
+    "then be `localhost`, an IP address or a name with a dot"
 )
+
+#: An `@` that was percent-encoded, once or more often.
+_ENCODED_AT_RE = re.compile(r"%(?:25)*40")
 
 
 def _gateway_url_variable() -> str:
@@ -258,14 +262,41 @@ def unusable_gateway_url() -> str:
 def shown_gateway_url() -> str:
     """The configured gateway URL as ``pmcp status`` prints it: what
     ``queried_gateway_url`` lets through, with the gateway's own ``/mcp`` path
-    and no other, or the variable's name when the URL is not fit to print."""
+    or a note that there is another one, which can hold a token. When the URL is
+    not fit to print, the variable's name."""
     from pmcp.cli import _get_gateway_url
 
     url = queried_gateway_url()
     if url is None:
         return f"{_gateway_url_variable()}, not shown: {_URL_ENCODING}"
-    path = "/mcp" if urlsplit(_get_gateway_url()).path == "/mcp" else ""
-    return url.removesuffix("/health") + path
+    path = urlsplit(_get_gateway_url()).path
+    return url.removesuffix("/health") + (
+        path if path in ("", "/", "/mcp") else ", path not shown"
+    )
+
+
+def _may_be_a_piece_of_a_login(configured: SplitResult) -> bool:
+    """Is the host of ``configured`` perhaps not a host?
+
+    An unescaped ``/``, ``#`` or ``?`` in a login ends the netloc early: the
+    ``@`` before the real host then stands after the netloc. Where that ``@``
+    is percent-encoded, it can also be an ordinary one (``?user=a%40b.c``), so
+    it counts only after a host that a login could begin with: a name without a
+    dot, not ``localhost``. And with no ``/``, ``#`` or ``?`` in the login, an
+    encoded ``@`` or ``:`` makes all of it the host, where no ``%`` belongs
+    outside an IPv6 address."""
+    host = configured.netloc.rpartition("@")[2]
+    if "%" in host and not host.startswith("["):
+        return True
+    after = configured.path + configured.query + configured.fragment
+    if "@" in after:
+        return True
+    name = configured.hostname or ""
+    return bool(
+        _ENCODED_AT_RE.search(after)
+        and name != "localhost"
+        and not any(mark in name for mark in ".:")
+    )
 
 
 def queried_gateway_url() -> str | None:
@@ -275,9 +306,8 @@ def queried_gateway_url() -> str | None:
     Fit to print: scheme, host, port and ``/health`` only. The answer is not
     authenticated, so ``pmcp secrets set`` and ``migrate-op`` say whom they
     asked (Consiliency/pmcp#501). A URL httpx cannot ask is never quoted: where
-    its credentials end is unknown. Nor is one with an ``@`` after its netloc:
-    an unescaped ``/``, ``#`` or ``?`` in a login ends the netloc early, so the
-    "host" is a piece of the credential.
+    its credentials end is unknown. Nor is one whose "host" can be a piece of
+    the credential (``_may_be_a_piece_of_a_login``).
     """
     import httpx
 
@@ -285,7 +315,7 @@ def queried_gateway_url() -> str | None:
 
     try:
         configured = urlsplit(_get_gateway_url())
-        if "@" in configured.path + configured.query + configured.fragment:
+        if _may_be_a_piece_of_a_login(configured):
             return None
         url = httpx.URL(_get_gateway_health_url())
         if url.scheme not in ("http", "https") or not url.host:
