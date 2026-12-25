@@ -2784,7 +2784,9 @@ _PWSH_WRITE_HINT = re.compile(
 # What could make PowerShell's curl or wget alias write: a parameter, a splat or
 # an option in an array. Bash options are read by mutating_http.
 _PWSH_ALIAS_WRITE_HINT = re.compile(
-    r"(?<![\w-])(?:[-–—―](?i:me|cu|cm\b)|@[A-Za-z_])|[(,]\s*['\"]?-|['\"]?-[\w-]+['\"]?\s*,"
+    r"(?<![\w-])(?:[-–—―](?i:me|cu|cm\b)|@[A-Za-z_])|[(,]\s*['\"]?-|"
+    # The lookbehind keeps this linear on a run of dashes; an option starts a word.
+    r"(?<![\w-])['\"]?-[\w-]+['\"]?\s*,"
 )
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
 # The name after an invocation operator, up to a blank outside "...".
