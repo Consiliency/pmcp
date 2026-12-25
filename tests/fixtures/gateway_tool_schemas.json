@@ -1,5 +1,6 @@
 {
  "gateway.auth_connect": {
+  "additionalProperties": false,
   "properties": {
    "auth_mode": {
     "default": "api_key",
@@ -81,6 +82,7 @@
   "type": "object"
  },
  "gateway.cancel": {
+  "additionalProperties": false,
   "properties": {
    "force": {
     "default": false,
@@ -99,10 +101,12 @@
   "type": "object"
  },
  "gateway.catalog_search": {
+  "additionalProperties": false,
   "properties": {
    "filters": {
     "anyOf": [
      {
+      "additionalProperties": false,
       "properties": {
        "risk_max": {
         "anyOf": [
@@ -181,10 +185,12 @@
   "type": "object"
  },
  "gateway.config_status": {
+  "additionalProperties": false,
   "properties": {},
   "type": "object"
  },
  "gateway.connect_server": {
+  "additionalProperties": false,
   "properties": {
    "server_name": {
     "description": "Name of the server to connect",
@@ -198,6 +204,7 @@
   "type": "object"
  },
  "gateway.describe": {
+  "additionalProperties": false,
   "properties": {
    "tool_id": {
     "description": "The tool ID in format \"server_name::tool_name\"",
@@ -211,6 +218,7 @@
   "type": "object"
  },
  "gateway.disconnect_server": {
+  "additionalProperties": false,
   "properties": {
    "force": {
     "default": false,
@@ -229,14 +237,17 @@
   "type": "object"
  },
  "gateway.get_startup_policy": {
+  "additionalProperties": false,
   "properties": {},
   "type": "object"
  },
  "gateway.health": {
+  "additionalProperties": false,
   "properties": {},
   "type": "object"
  },
  "gateway.invoke": {
+  "additionalProperties": false,
   "properties": {
    "_meta": {
     "anyOf": [
@@ -269,9 +280,22 @@
     ],
     "description": "SHA-256 digest of the caller evidence label"
    },
+   "meta": {
+    "anyOf": [
+     {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "description": "Another spelling of _meta"
+   },
    "options": {
     "anyOf": [
      {
+      "additionalProperties": false,
       "properties": {
        "max_output_chars": {
         "anyOf": [
@@ -336,6 +360,7 @@
    "task": {
     "anyOf": [
      {
+      "additionalProperties": false,
       "properties": {
        "enabled": {
         "default": true,
@@ -406,9 +431,22 @@
     "minLength": 1,
     "type": "string"
    },
+   "traceContext": {
+    "anyOf": [
+     {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "description": "Another spelling of trace_context"
+   },
    "trace_context": {
     "anyOf": [
      {
+      "additionalProperties": false,
       "properties": {
        "baggage": {
         "anyOf": [
@@ -459,6 +497,7 @@
   "type": "object"
  },
  "gateway.list_pending": {
+  "additionalProperties": false,
   "properties": {
    "server": {
     "anyOf": [
@@ -475,6 +514,7 @@
   "type": "object"
  },
  "gateway.provision": {
+  "additionalProperties": false,
   "properties": {
    "server_name": {
     "description": "Name of the server to provision (from manifest)",
@@ -488,6 +528,7 @@
   "type": "object"
  },
  "gateway.provision_status": {
+  "additionalProperties": false,
   "properties": {
    "job_id": {
     "description": "Job ID from gateway.provision response",
@@ -501,6 +542,7 @@
   "type": "object"
  },
  "gateway.refresh": {
+  "additionalProperties": false,
   "properties": {
    "force": {
     "default": false,
@@ -537,6 +579,7 @@
   "type": "object"
  },
  "gateway.register_discovered_server": {
+  "additionalProperties": false,
   "properties": {
    "description": {
     "default": "",
@@ -568,6 +611,7 @@
   "type": "object"
  },
  "gateway.request_capability": {
+  "additionalProperties": false,
   "properties": {
    "available_clis": {
     "anyOf": [
@@ -595,6 +639,7 @@
   "type": "object"
  },
  "gateway.restart_server": {
+  "additionalProperties": false,
   "properties": {
    "force": {
     "default": false,
@@ -613,6 +658,7 @@
   "type": "object"
  },
  "gateway.search_registry": {
+  "additionalProperties": false,
   "properties": {
    "limit": {
     "default": 5,
@@ -633,6 +679,7 @@
   "type": "object"
  },
  "gateway.set_startup_policy": {
+  "additionalProperties": false,
   "properties": {
    "apply": {
     "default": false,
@@ -694,6 +741,7 @@
   "type": "object"
  },
  "gateway.submit_feedback": {
+  "additionalProperties": false,
   "properties": {
    "confirm_submission": {
     "default": false,
@@ -750,6 +798,7 @@
   "type": "object"
  },
  "gateway.sync_environment": {
+  "additionalProperties": false,
   "properties": {
    "detected_clis": {
     "anyOf": [
@@ -786,6 +835,7 @@
   "type": "object"
  },
  "gateway.tasks_cancel": {
+  "additionalProperties": false,
   "properties": {
    "force": {
     "default": false,
@@ -822,6 +872,7 @@
   "type": "object"
  },
  "gateway.tasks_get": {
+  "additionalProperties": false,
   "properties": {
    "requestor_context": {
     "anyOf": [
@@ -853,6 +904,7 @@
   "type": "object"
  },
  "gateway.tasks_list": {
+  "additionalProperties": false,
   "properties": {
    "cursor": {
     "anyOf": [
@@ -892,10 +944,12 @@
   "type": "object"
  },
  "gateway.tasks_result": {
+  "additionalProperties": false,
   "properties": {
    "options": {
     "anyOf": [
      {
+      "additionalProperties": false,
       "properties": {
        "max_output_chars": {
         "anyOf": [
@@ -961,6 +1015,7 @@
   "type": "object"
  },
  "gateway.update_server": {
+  "additionalProperties": false,
   "properties": {
    "force": {
     "default": false,

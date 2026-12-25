@@ -554,11 +554,40 @@ def _schema_phrase(
     return f"fails the schema's {keyword} constraint", None
 
 
-def describe_schema_error(
-    error: jsonschema.ValidationError, schema: Any, arguments: Any
+def _undeclared_phrase(
+    error: jsonschema.ValidationError, schema: Any, tool_name: str
 ) -> str:
-    """``$.<path>: <phrase>`` for one jsonschema error, from its structure."""
+    """What a gateway tool's caller is told about an argument it does not
+    accept: the tool and the names accepted there, all from our own schema.
+    The refused key is the caller's own text and may be a secret, so it is not
+    repeated, nor is its value (Consiliency/pmcp#236, #297)."""
+    node = _schema_node(schema, list(error.absolute_schema_path)[:-1])
+    names = list(node.get("properties") or {})
+    phrase = f"has an argument that {tool_name} does not accept"
+    if names:
+        return f"{phrase}; accepted here: {', '.join(names)}"
+    return f"{phrase}; it takes no arguments"
+
+
+def describe_schema_error(
+    error: jsonschema.ValidationError,
+    schema: Any,
+    arguments: Any,
+    *,
+    tool_name: str | None = None,
+) -> str:
+    """``$.<path>: <phrase>`` for one jsonschema error, from its structure.
+
+    ``tool_name`` is the registry's name of the gateway tool ``schema``
+    belongs to, never the caller's string: with it, an undeclared argument's
+    refusal names the tool and the arguments accepted there."""
     try:
+        if (
+            tool_name is not None
+            and schema_error_keyword(error, schema) == "additionalProperties"
+        ):
+            path = _render_path(schema_error_path(error, schema, arguments))
+            return f"{path}: {_undeclared_phrase(error, schema, tool_name)}"
         return _describe_schema_error(error, schema, arguments)
     except Exception:
         return _UNDESCRIBED

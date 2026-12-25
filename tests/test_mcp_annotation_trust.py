@@ -722,7 +722,7 @@ async def test_withdrawn_definition_revokes_cached_trust(tmp_path, monkeypatch, 
 async def test_lazy_replacement_revokes_trust_after_failed_disconnect(
     tmp_path, monkeypatch
 ):
-    from unittest.mock import AsyncMock
+    from unittest.mock import ANY, AsyncMock
     from tests.test_tools import patch_refresh_config_sources
 
     monkeypatch.setenv("PMCP_STRICT_TOOL_HINTS", "1")
@@ -738,7 +738,9 @@ async def test_lazy_replacement_revokes_trust_after_failed_disconnect(
     result = await gateway.refresh({})
     assert not result.ok
     assert any("forced disconnect failure" in error for error in result.errors)
-    disconnect.assert_awaited_once_with("sample", force=True)
+    disconnect.assert_awaited_once_with(
+        "sample", force=True, request=ANY, replacing=False
+    )
     assert manager.is_server_online("sample")
     assert manager.get_connected_configs()["sample"] == old
     assert not manager.lazy_configs()

@@ -12,8 +12,9 @@
 > `pyproject.toml` pins). That re-run needed three local changes:
 > `streamablehttp_client` → `streamable_http_client`; the context manager yields
 > `(read, write)`, not a 3-tuple; `read_timeout_seconds` takes a float, not a
-> `timedelta`. It also passes `timeout_ms` at the top level of the
-> `gateway.invoke` arguments, but the schema puts it under `options.timeout_ms`.
+> `timedelta`. In that re-run it passed `timeout_ms` at the top level of the
+> `gateway.invoke` arguments, where it was ignored; it now sends
+> `options.timeout_ms`, because the gateway refuses arguments it does not know.
 > The line numbers and "not yet implemented" wording below describe the code as
 > of 2026-06-28.
 

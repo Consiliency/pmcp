@@ -31,6 +31,7 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
   [`pmcp doctor` flags](#pmcp-doctor-refuses---config-and---policy-without---probe) ·
   [Skills pin](#first-party-skills-need-the-400-manifest-pin)
 - [Other things you may notice](#other-things-you-may-notice)
+- [After 4.0.1](#after-401)
 - [Rolling back to 3.1.0](#rolling-back-to-310)
 
 ## Upgrade checklist
@@ -275,7 +276,9 @@ server.
   before, under the same URI.
 - A qualified URI can read any URI at any known online server, including one
   the server does not list, if the `servers` and `resources` policies allow it.
-  Being absent from `resources/list` does not protect a resource.
+  Being absent from `resources/list` does not protect a resource. After 4.0.1,
+  a `resources` deny pattern closes such reads: see
+  [below](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources).
 - Resource text is capped at `limits.max_output_bytes`, like tool output, with
   the same `[... OUTPUT TRUNCATED: …]` marker. The policy's
   `redaction.patterns` now apply to resource text too. The built-in tool-output
@@ -373,7 +376,9 @@ scheme.
 - `resources` allow and deny patterns match `server::uri` exactly as the read
   spells it. Now that a qualified URI can name an unlisted resource, a deny
   pattern for one spelling does not stop another spelling the server treats
-  as the same resource, and a `*` in an allow pattern also matches `..`.
+  as the same resource, and a `*` in an allow pattern also matches `..`. After
+  4.0.1, a deny pattern stops the unlisted spellings too: see
+  [below](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources).
 
 **What to do.** Remove a server from `servers.denylist` (or add it to
 `servers.allowlist`) if its prompts or resources should stay visible. Where a
@@ -463,6 +468,105 @@ packaged `gateway-health` skill instead of answering `approval_changed`.
 - **The modern downstream adapter** (a `modern` block on one streamable HTTP
   entry in your own config) is off by default. Nothing changes until you add
   one.
+
+## After 4.0.1
+
+These changes are in the releases after 4.0.1.
+
+### A `resources` deny pattern also refuses reads of unlisted resources
+
+**Am I affected?** You are if your policy, or an approved project policy, has a
+`resources.denylist`, and a client reads resources by a qualified
+`pmcp://resource/...` URI that `resources/list` does not show.
+
+**What changed.** Up to 4.0.1 a deny pattern stopped only the spelling it
+matched. With `files::file:///secret.txt` denied, a qualified read of
+`file:///./secret.txt` still reached the server. After 4.0.1, such a pattern
+also refuses every read of a resource the server does not list, with the usual
+`Resource blocked by policy`, and nothing is sent to the server. It applies to
+each server the pattern could match. A pattern whose server part is not literal
+text (`*::*.env`, `git*::file:///x`), or that has none (`file:///x`,
+`file:///x::y`), counts for every server; so does one whose server name has a
+colon, because it cannot be told from a URI. Resources that are listed and not denied read as before. A server
+that has not connected yet has listed nothing, so its reads get this answer
+instead of `not_connected`. A read of the modern downstream entry gets its own
+`access_denied`. Allow patterns are unchanged: `..` can still get past
+`files::file:///public/*`.
+
+**What to do.** Nothing, if clients read what `resources/list` shows. To let a
+client read unlisted resources of one server again, give each deny pattern the
+literal name of the server it is about, so it stops counting for the others:
+
+<!-- snippet: policy -->
+```yaml
+resources:
+  denylist:
+    - "files::file:///secret.txt"   # was "*::file:///secret.txt"
+```
+
+To go back to the old behaviour for a server, remove every `resources` deny
+pattern that could match it. If a resource there must stay unreadable, use an
+allowlist of exact IDs, which does not close unlisted reads by itself but
+refuses every ID it does not hold.
+
+**How to verify.** A qualified read of an unlisted URI on that server answers
+`Resource blocked by policy`; one on another server is still sent.
+
+### Gateway tools refuse arguments they do not declare
+
+**Am I affected?** You are if a client, script or prompt of yours sends a
+`gateway.*` tool an argument the tool does not have: a misspelled name, an
+option at the wrong level (`timeout_ms` beside `tool_id` instead of inside
+`options`), or a placeholder argument for a tool that takes none, such as
+`gateway.health`. You are too if your host adds keys of its own to tool calls,
+such as `description` or `reason`: every call it adds one to that the tool does
+not have now fails, `gateway.health` included. The model did not write that key,
+so it cannot correct the call.
+
+**What changed.** Up to 4.0.1 such an argument was dropped and the call went on
+without it, so a misspelled `redact_secrets` returned unredacted output. After
+4.0.1, the call is refused before anything runs, with `isError: true`:
+
+```text
+Input validation error: $.options: has an argument that gateway.invoke does not accept; accepted here: timeout_ms, max_output_chars, redact_secrets
+```
+
+The error names the tool and the accepted arguments, not what you sent. The
+schemas in `tools/list` say the same with `additionalProperties: false`, so a
+host that checks arguments itself may refuse the call first. `gateway.invoke`
+still accepts trace context as `_meta`, `meta`, `trace_context` or
+`traceContext`; `trace_context` takes only `traceparent`, `tracestate` and
+`baggage`. A `traceContext` that is not an object used to be ignored and is now
+refused. A downstream tool's own arguments, inside `arguments`, are not
+checked by this.
+
+**What to do.** Use the names in the error, or remove the argument: it never had
+an effect. Reconnect a client that caches `tools/list`. If the host adds the
+key, stop it there: change its setting or update it. There is no setting in pmcp
+that turns the check off. If you cannot change a client or host yet, keep the gateway on
+4.0.1, by its exact version, until you can.
+
+**How to verify.** Call `gateway.health` with `{}` and your usual
+`gateway.invoke`; neither answers `Input validation error`.
+
+### `gateway_tools` denylist entries that start with `gateway_` take effect
+
+**Am I affected?** You are if your policy, or an approved project policy, has a
+`gateway_tools` denylist entry that starts with `gateway_`, such as `gateway_*`
+or a tool name written with `_` for the dot.
+
+**What changed.** Up to 4.0.1 such an entry matched nothing, because the tools
+are named `gateway.provision` and so on. After 4.0.1, it denies the tools it
+names in that spelling. **`gateway_*` denies every gateway tool**:
+clients see an empty tool list. Allowlist entries are unchanged and still need
+the dotted name.
+
+**What to do.** Read those entries before you upgrade. Remove one you do not
+want enforced, and write one you want to keep with the dot
+(`gateway.provision`), which works in every version.
+
+**How to verify.** `tools/list` shows the tools you expect. At startup pmcp also
+warns about a `gateway_tools` denylist entry that matches no tool.
 
 ## Rolling back to 3.1.0
 

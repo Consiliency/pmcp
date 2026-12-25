@@ -2696,7 +2696,12 @@ def _refresh_with_a_concurrent_replacement(
             return await real.prepare_validated(configs)
 
         async def connect_all(
-            self, configs: list[Any], retry: bool = True, *, prepared: Any = None
+            self,
+            configs: list[Any],
+            retry: bool = True,
+            *,
+            prepared: Any = None,
+            request: int | None = None,
         ) -> list[str]:
             self.prepared = prepared
             return await super().connect_all(configs, retry)

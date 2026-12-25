@@ -17,7 +17,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { appendFile, mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { emitEvent } from "./emit-event.mjs";
@@ -34,6 +34,10 @@ export const PHASE_ORDER = [
   "ingest",
   "complete",
 ];
+
+// State of the current run. run() resets both.
+let secretList = null;
+const refusedPaths = new Set();
 
 function signBody(body, secret) {
   return "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
@@ -250,6 +254,8 @@ function buildSynthesisArtifacts(bundle) {
  */
 export async function run(deps = {}) {
   const { emitFn = emitEvent, fetchFn = fetch, execFn = execFileAsync, markFailedFn = markBootstrapFailure } = deps;
+  secretList = secretTexts();
+  refusedPaths.clear();
 
   const args = parseArgs(process.argv.slice(2));
   const payload = getPayload();
@@ -263,26 +269,36 @@ export async function run(deps = {}) {
 
   const hmacSecret = process.env.BOOTSTRAP_HMAC_SECRET;
 
+  async function emitRedacted({ phase, level, message, data }) {
+    return emitFn({
+      bootstrap_job_id,
+      phase,
+      level,
+      message: redactSecrets(message),
+      data: redactSecretsDeep(data),
+    });
+  }
+
   async function emit(phase, message, data) {
-    return emitFn({ bootstrap_job_id, phase, level: "info", message, data });
+    return emitRedacted({ phase, level: "info", message, data });
   }
 
   async function emitError(phase, message, data) {
-    return emitFn({ bootstrap_job_id, phase, level: "error", message, data });
+    return emitRedacted({ phase, level: "error", message, data });
   }
 
   async function emitWarn(phase, message, data) {
-    return emitFn({ bootstrap_job_id, phase, level: "warn", message, data });
+    return emitRedacted({ phase, level: "warn", message, data });
   }
-
-  // ── dispatch ──────────────────────────────────────────────────────────────
-  await emit("dispatch", `Bootstrap job ${bootstrap_job_id} received for ${repository_full_name}`);
 
   let workDir;
   let tempDir = null;
   let npmInstall = "skipped";
 
   try {
+    // ── dispatch ─────────────────────────────────────────────────────────────
+    await emit("dispatch", `Bootstrap job ${bootstrap_job_id} received for ${repository_full_name}`);
+
     // ── clone ────────────────────────────────────────────────────────────────
     if (args.fixturePath) {
       workDir = path.resolve(args.fixturePath);
@@ -294,7 +310,7 @@ export async function run(deps = {}) {
       await emit("clone", `Cloning ${repository_full_name} into ${workDir}`);
 
       const cloneToken = process.env.BOOTSTRAP_CLONE_TOKEN || process.env.GITHUB_TOKEN;
-      if (!cloneToken) throw new Error("BOOTSTRAP_CLONE_TOKEN or GITHUB_TOKEN required for clone");
+      if (!cloneToken) throw cloneError("BOOTSTRAP_CLONE_TOKEN or GITHUB_TOKEN required for clone");
 
       await cloneTarget({ execFn, repository: repository_full_name, branch: target_branch, workDir, cloneToken });
 
@@ -336,12 +352,7 @@ export async function run(deps = {}) {
       await emit("init", "Worker relay preflight passed", workerPreflight);
       const initResult = await execFn(pipelineInitBin, pipelineInitArgs, {
         cwd: workDir,
-        env: {
-          ...process.env,
-          // Only the clone uses this credential; undefined removes it.
-          BOOTSTRAP_CLONE_TOKEN: undefined,
-          PIPELINE_NONINTERACTIVE: "1",
-        },
+        env: { ...minimalEnv(PIPELINE_INIT_ENV), PIPELINE_NONINTERACTIVE: "1" },
       }).catch((error) => {
         throw new Error(`pipeline-init failed: ${summarizeProcessError(error)}`);
       });
@@ -362,12 +373,15 @@ export async function run(deps = {}) {
     await emit("synthesis", "Synthesis phase starting");
     const bundle = args.dryRun
       ? cannedSynthesisBundle()
-      : await readSynthesisBundle(workDir);
+      : redactSecretsDeep(await readSynthesisBundle(workDir));
     if (!args.dryRun) {
       const summary = summarizeSynthesisBundle(bundle);
       await emit("synthesis", "Synthesis artifacts inspected", summary);
       if (summary.pipeline_phase_count === 0) {
-        throw new Error("pipeline-init did not produce canonical roadmap phases");
+        const refused = [...refusedPaths].slice(0, 10).map(printableName).join(", ");
+        throw new Error(
+          `pipeline-init did not produce canonical roadmap phases${refused && `; not read because of a link: ${refused}`}`,
+        );
       }
     }
     await emit("synthesis", "Synthesis complete");
@@ -417,10 +431,20 @@ export async function run(deps = {}) {
     // ── complete ─────────────────────────────────────────────────────────────
     await emit("complete", `Bootstrap job ${bootstrap_job_id} succeeded`, { npm_install: npmInstall });
   } catch (err) {
-    const phase = err._phase ?? "complete";
-    await emitError(phase, `Bootstrap failed: ${err.message}`, { stack: err.stack });
-    await markFailedFn({ bootstrap_job_id, run_id, error: err }).catch(() => {});
-    throw err;
+    // Neither report may stop the other; what could not be reported joins the error.
+    const notes = [];
+    try {
+      const { message, stack } = reportableError(err, notes);
+      await emitError(err?._phase ?? "complete", `Bootstrap failed: ${message}`, { stack });
+    } catch (error) {
+      notes.push(`the failure could not be recorded as an event: ${error?.message}`);
+    }
+    try {
+      await markFailedFn({ bootstrap_job_id, run_id, error: reportableError(err, notes) });
+    } catch (error) {
+      notes.push(`the job could not be marked failed: ${error?.message}`);
+    }
+    throw reportableError(err, notes);
   } finally {
     if (tempDir) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -441,6 +465,9 @@ function assertCloneTarget(repository, branch) {
   ) {
     throw cloneError("repository_full_name must be a plain owner/name");
   }
+  if (typeof branch === "string" && branch.startsWith("refs/")) {
+    throw cloneError("target_branch must be the short branch name, for example main and not refs/heads/main");
+  }
   // The rules of git check-ref-format, plus no leading dash.
   if (
     typeof branch !== "string" ||
@@ -453,11 +480,30 @@ function assertCloneTarget(repository, branch) {
   }
 }
 
-/** What git and npm need to start: programs, the home directory and scratch space. */
-function minimalEnv() {
+/**
+ * What pipeline-init and the harness shims read besides the basics. GH_TOKEN
+ * and the two model keys serve its preflight; without CI it would pick another
+ * Claude route.
+ */
+const PIPELINE_INIT_ENV = [
+  "CI",
+  "PHASE_LOOP_CLAUDE_ROUTE",
+  "GH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "WORKER_BASE_URL",
+  "WORKER_API_KEY",
+];
+
+/** What every command needs to start (programs, home, scratch space), plus the named extras. */
+function minimalEnv(extra = []) {
   return Object.fromEntries(
-    ["PATH", "HOME", "TMPDIR"].filter((name) => process.env[name]).map((name) => [name, process.env[name]]),
+    ["PATH", "HOME", "TMPDIR", ...extra].filter((name) => process.env[name]).map((name) => [name, process.env[name]]),
   );
+}
+
+function basicCredential(token) {
+  return Buffer.from(`x-access-token:${token}`).toString("base64");
 }
 
 function exitReason(error) {
@@ -471,7 +517,6 @@ function exitReason(error) {
  * here: a failed command's own message repeats its arguments and output.
  */
 async function cloneTarget({ execFn, repository, branch, workDir, cloneToken }) {
-  const basic = Buffer.from(`x-access-token:${cloneToken}`).toString("base64");
   const url = `https://github.com/${repository}.git`;
   const missing = `branch "${branch}" does not exist in ${repository}`;
   try {
@@ -481,12 +526,14 @@ async function cloneTarget({ execFn, repository, branch, workDir, cloneToken }) 
         GIT_TERMINAL_PROMPT: "0",
         GIT_CONFIG_COUNT: "1",
         GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
-        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basicCredential(cloneToken)}`,
       },
     });
   } catch (error) {
     if (/Remote branch .* not found in upstream/.test(error?.stderr ?? "")) throw cloneError(missing);
-    throw cloneError(`clone of ${repository} failed (${exitReason(error)})`);
+    throw cloneError(
+      `clone of ${repository} failed (${exitReason(error)}); check the repository name and the clone token's access`,
+    );
   }
   // `--branch` also accepts a tag, which leaves HEAD detached.
   try {
@@ -577,10 +624,51 @@ function summarizeProcessError(error) {
   return tail || redactLogLine(error?.message ?? "unknown failure");
 }
 
+/** Every text a secret of this job could appear as, longest first. Listed once per run: logs can be long. */
+function secretTexts() {
+  const texts = new Set();
+  for (const [name, raw] of Object.entries(process.env)) {
+    // The workflow also keeps these two addresses as secrets.
+    const address = ["SUPABASE_URL", "WORKER_BASE_URL"].includes(name);
+    const trimmed = raw?.trim() ?? "";
+    const value = address ? trimmed.replace(/\/+$/, "") : trimmed;
+    // A very short value would blank out ordinary text.
+    if (!(address || /TOKEN|SECRET|PASSW|CREDENTIAL|KEY$/i.test(name)) || value.length < 8) continue;
+    texts
+      .add(value)
+      .add(encodeURIComponent(value))
+      .add(JSON.stringify(value).slice(1, -1))
+      .add(basicCredential(value));
+  }
+  return [...texts].sort((a, b) => b.length - a.length);
+}
+
+function redactSecrets(text) {
+  secretList ??= secretTexts();
+  return secretList.reduce((result, secret) => result.replaceAll(secret, "[redacted]"), text);
+}
+
+function redactSecretsDeep(value) {
+  if (typeof value === "string") return redactSecrets(value);
+  if (!value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(redactSecretsDeep);
+  return Object.fromEntries(
+    Object.entries(value).map(([key, nested]) => [redactSecrets(key), redactSecretsDeep(nested)]),
+  );
+}
+
+/** A copy that is safe to print and store: no secrets and no fields a failed command adds. */
+function reportableError(err, notes) {
+  const cause = err?.cause?.message ? ` (cause: ${err.cause.message})` : "";
+  const message = redactSecrets([`${err?.message ?? String(err)}${cause}`, ...notes].join("; "));
+  const frames = String(err?.stack ?? "").split("\n").filter((line) => /^\s+at /.test(line));
+  const error = new Error(message);
+  error.stack = redactSecrets([`Error: ${message}`, ...frames].join("\n"));
+  return error;
+}
+
 function redactLogLine(line) {
-  const credentials = [process.env.BOOTSTRAP_CLONE_TOKEN, process.env.GITHUB_TOKEN].filter(Boolean);
-  return credentials
-    .reduce((text, credential) => text.replaceAll(credential, "[redacted-token]"), line)
+  return redactSecrets(line)
     .replace(/(token|secret|key|authorization|password)=\S+/gi, "$1=[redacted]")
     .replace(/gh[pousr]_[A-Za-z0-9_]{20,}/g, "[redacted-token]")
     .replace(/[A-Za-z0-9+/]{80,}={0,2}/g, "[redacted-blob]");
@@ -598,17 +686,20 @@ async function markBootstrapFailure({ bootstrap_job_id, run_id, error }) {
     message: error?.message ?? "Bootstrap runner failed",
   };
 
-  await supabase
-    .from("bootstrap_jobs")
-    .update({ status: "failed", error: failure })
-    .eq("id", bootstrap_job_id);
-
-  if (run_id) {
-    await supabase
-      .from("agent_runs")
-      .update({ status: "failed", end_time: new Date().toISOString() })
-      .eq("id", run_id);
+  // The client returns most errors instead of throwing them.
+  const problems = [];
+  async function update(table, row, id) {
+    try {
+      const { error: problem } = await supabase.from(table).update(row).eq("id", id);
+      if (problem) problems.push(`${table}: ${problem.message}`);
+    } catch (problem) {
+      problems.push(`${table}: ${problem?.message}`);
+    }
   }
+
+  await update("bootstrap_jobs", { status: "failed", error: failure }, bootstrap_job_id);
+  if (run_id) await update("agent_runs", { status: "failed", end_time: new Date().toISOString() }, run_id);
+  if (problems.length) throw new Error(problems.join("; "));
 }
 
 function summarizeSynthesisBundle(bundle) {
@@ -629,8 +720,6 @@ function summarizeSynthesisBundle(bundle) {
  * Pipeline-init writes .pipeline/synthesis/ after a brownfield run.
  */
 export async function readSynthesisBundle(workDir) {
-  const { readFile } = await import("node:fs/promises");
-
   async function readDoc(candidates) {
     for (const candidate of candidates) {
       const doc = await readDocCandidate(workDir, candidate);
@@ -641,7 +730,7 @@ export async function readSynthesisBundle(workDir) {
 
   async function readDiscoveryArtifact(name) {
     try {
-      const raw = await readFile(path.join(workDir, ".pipeline", "artifacts", "synthesis", name), "utf8");
+      const raw = await readCheckoutFile(workDir, `.pipeline/artifacts/synthesis/${name}`);
       return JSON.parse(raw);
     } catch {
       return null;
@@ -724,10 +813,9 @@ async function readDocCandidate(workDir, candidate) {
 
   if (!isAllowedPipelinePath(candidate.path)) return null;
   if (await hasLegacyMarkdownPair(workDir, candidate.path)) return null;
-  const filePath = path.join(workDir, candidate.path);
   let raw;
   try {
-    raw = await readFileUtf8(filePath);
+    raw = await readCheckoutFile(workDir, candidate.path);
   } catch {
     return null;
   }
@@ -750,8 +838,10 @@ async function hasLegacyMarkdownPair(workDir, candidatePath) {
   if (!candidatePath.endsWith(".json") && !candidatePath.endsWith(".jsonl")) return false;
   const markdownPath = candidatePath.replace(/\.(json|jsonl)$/i, ".md");
   try {
-    await stat(path.join(workDir, markdownPath));
-    return true;
+    const entry = await lstat(path.join(workDir, markdownPath));
+    // A link is not read, so it must not hide the plain file beside it either.
+    if (entry.isSymbolicLink()) noteRefused(markdownPath);
+    return entry.isFile();
   } catch {
     return false;
   }
@@ -759,9 +849,8 @@ async function hasLegacyMarkdownPair(workDir, candidatePath) {
 
 async function readMarkdownDocCandidate(workDir, candidate) {
   if (!isAllowedPipelinePath(candidate.markdown)) return null;
-  const mdPath = path.join(workDir, candidate.markdown);
   try {
-    const markdown = await readFileUtf8(mdPath);
+    const markdown = await readCheckoutFile(workDir, candidate.markdown);
     const sidecar = await readStructuredSidecar(workDir, candidate);
     const payload = {
       markdown,
@@ -784,9 +873,9 @@ async function readStructuredSidecar(workDir, candidate) {
   if (!sidecarPath || !isAllowedPipelinePath(sidecarPath)) return {};
   try {
     if (sidecarPath.endsWith(".jsonl")) {
-      return await readJsonlArtifactSummary(path.join(workDir, sidecarPath));
+      return await readJsonlArtifactSummary(workDir, sidecarPath);
     }
-    const raw = await readFileUtf8(path.join(workDir, sidecarPath));
+    const raw = await readCheckoutFile(workDir, sidecarPath);
     return redactArtifactValue(JSON.parse(raw));
   } catch {
     return {};
@@ -821,10 +910,38 @@ function sha256Bytes(raw) {
   return createHash("sha256").update(raw).digest("hex");
 }
 
-async function readFileUtf8(filePath) {
-  const { readFile } = await import("node:fs/promises");
-  await stat(filePath);
-  return readFile(filePath, "utf8");
+// Redacted before it is escaped, so that a value is still found. `#` is escaped
+// because the runner reads `##[` anywhere in a line as a command.
+function printableName(name) {
+  return JSON.stringify(redactSecrets(name)).replace(/[^ -~]|#/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+function noteRefused(relative) {
+  if (refusedPaths.has(relative)) return;
+  refusedPaths.add(relative);
+  console.error(`bootstrap: did not read ${printableName(relative)}: it is or passes through a link`);
+}
+
+/**
+ * The real path of an entry in the checkout. The repository decides what is in
+ * there, so a link anywhere below the checkout is refused, wherever it points.
+ */
+async function checkoutPath(workDir, relative) {
+  const root = await realpath(workDir);
+  const target = path.join(root, relative);
+  // A dangling link has no real path but is still a link; a missing file stays an error.
+  const real = await realpath(target).catch(async () => ((await lstat(target)).isSymbolicLink() ? null : target));
+  if (!target.startsWith(root + path.sep) || real !== target) {
+    noteRefused(relative);
+    throw new Error("not a plain path inside the checkout");
+  }
+  return target;
+}
+
+async function readCheckoutFile(workDir, relative) {
+  const target = await checkoutPath(workDir, relative);
+  if (!(await stat(target)).isFile()) throw new Error("not a regular file");
+  return redactSecrets(await readFile(target, "utf8"));
 }
 
 async function readBootstrapArtifacts(workDir) {
@@ -848,22 +965,21 @@ async function readBootstrapArtifacts(workDir) {
   const artifacts = [];
 
   for (const spec of artifactSpecs) {
-    const payload = await spec.reader(path.join(workDir, spec.path));
+    const payload = await spec.reader(workDir, spec.path);
     if (payload) {
       artifacts.push({ kind: spec.kind, path: spec.path, payload });
     }
   }
 
-  const eventsDir = path.join(workDir, ".pipeline", "events");
   let eventNames = [];
   try {
-    eventNames = await readdir(eventsDir);
+    eventNames = await readdir(await checkoutPath(workDir, ".pipeline/events"));
   } catch {}
 
   for (const name of eventNames.sort()) {
     if (!name.endsWith(".jsonl") || name === "portal-projection-events.v1.jsonl") continue;
     const artifactPath = `.pipeline/events/${name}`;
-    const payload = await readJsonlArtifactSummary(path.join(workDir, artifactPath));
+    const payload = await readJsonlArtifactSummary(workDir, artifactPath);
     if (payload) {
       artifacts.push({ kind: "events", path: artifactPath, payload });
     }
@@ -872,20 +988,18 @@ async function readBootstrapArtifacts(workDir) {
   return artifacts;
 }
 
-async function readJsonArtifact(filePath) {
-  const { readFile } = await import("node:fs/promises");
+async function readJsonArtifact(workDir, relative) {
   try {
-    const raw = await readFile(filePath, "utf8");
+    const raw = await readCheckoutFile(workDir, relative);
     return redactArtifactValue(JSON.parse(raw));
   } catch {
     return null;
   }
 }
 
-async function readJsonlArtifactSummary(filePath) {
-  const { readFile } = await import("node:fs/promises");
+async function readJsonlArtifactSummary(workDir, relative) {
   try {
-    const raw = await readFile(filePath, "utf8");
+    const raw = await readCheckoutFile(workDir, relative);
     const events = raw
       .split(/\r?\n/)
       .map((line) => line.trim())

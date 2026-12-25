@@ -2,8 +2,9 @@
 // against a local bare repository and Supabase is a recording stub, so nothing
 // needs an install or the network.
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -24,8 +25,18 @@ export function createClient() {
   return {
     from: (table) => ({
       select: () => ({ eq: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }) }),
-      insert: async (row) => (rows.push({ table, row }), { error: null }),
-      update: (row) => ({ eq: async () => (rows.push({ table, row }), { error: null }) }),
+      insert: async (row) => {
+        if (globalThis.__down?.events) throw new Error("event endpoint is down");
+        rows.push({ table, row });
+        return { error: null };
+      },
+      update: (row) => ({
+        eq: async () => {
+          if (globalThis.__down?.jobs) return { error: { message: "job table is down" } };
+          rows.push({ table, row });
+          return { error: null };
+        },
+      }),
     }),
   };
 }
@@ -34,6 +45,7 @@ export function createClient() {
 let root;
 let scripts;
 let run;
+let readSynthesisBundle;
 let baseEnv;
 
 function git(...args) {
@@ -80,10 +92,18 @@ before(async () => {
   git("-C", seed, "commit", "-qm", "seed");
   git("-C", seed, "branch", "feature/one");
   git("-C", seed, "tag", "only-a-tag");
+  // A branch whose expected documents are links that leave the checkout.
+  git("-C", seed, "switch", "-qc", "linked");
+  await mkdir(path.join(seed, ".pipeline", "artifacts", "roadmap"), { recursive: true });
+  await symlink("/proc/self/environ", path.join(seed, ".pipeline", "artifacts", "roadmap", "ARCHITECTURE.md"));
+  await symlink("/proc/self", path.join(seed, ".pipeline", "events"));
+  git("-C", seed, "add", "-A");
+  git("-C", seed, "commit", "-qm", "links");
+  git("-C", seed, "switch", "-q", "main");
   git("clone", "-q", "--bare", seed, bare);
 
   baseEnv = { PATH: process.env.PATH, HOME: home, TMPDIR: root };
-  ({ run } = await import(pathToFileURL(path.join(scripts, "run.mjs"))));
+  ({ run, readSynthesisBundle } = await import(pathToFileURL(path.join(scripts, "run.mjs"))));
 });
 
 after(async () => {
@@ -91,13 +111,15 @@ after(async () => {
 });
 
 beforeEach(() => {
-  globalThis.__rows = [];
+  globalThis.__down = {};
 });
 
 /** Runs the bootstrap with a fake exec and returns everything it emitted. */
-async function bootstrap({ target_branch = "main", repository_full_name = REPO, env = {}, onExec }) {
+async function bootstrap({ target_branch = "main", repository_full_name = REPO, requested_mode = "brownfield", env = {}, onExec, ingest }) {
   const saved = { env: process.env, argv: process.argv };
+  globalThis.__rows = [];
   const calls = [];
+  const posted = [];
   const workspace = await mkdtemp(path.join(root, "workspace-"));
   process.argv = ["node", "test"];
   process.env = {
@@ -115,15 +137,25 @@ async function bootstrap({ target_branch = "main", repository_full_name = REPO, 
       run_id: "run",
       repository_full_name,
       target_branch,
-      requested_mode: "brownfield",
-      callback: { supabase_url: "", ingest_endpoint: "", hmac_key_id: "v1" },
+      requested_mode,
+      callback: { supabase_url: "", ingest_endpoint: "http://ingest.invalid", hmac_key_id: "v1" },
     }),
     ...env,
   };
+  let environmentListings = 0;
+  process.env = new Proxy(process.env, {
+    ownKeys: (target) => (environmentListings++, Reflect.ownKeys(target)),
+  });
   let error = null;
   try {
     await run({
-      fetchFn: async () => ({ ok: true, status: 200 }),
+      fetchFn: async (url, options) => {
+        if (url === "http://ingest.invalid") {
+          posted.push(options.body);
+          if (ingest) return ingest();
+        }
+        return { ok: true, status: 200 };
+      },
       execFn: async (command, args, options) => {
         calls.push({ command, args, options });
         return onExec(command, args, options ?? {});
@@ -137,7 +169,7 @@ async function bootstrap({ target_branch = "main", repository_full_name = REPO, 
   }
   const summary = await readFile(path.join(workspace, "summary.md"), "utf8").catch(() => "");
   const rows = globalThis.__rows;
-  return { calls, error, rows, summary, events: rows.filter((r) => r.table === "bootstrap_events").map((r) => r.row) };
+  return { calls, error, rows, summary, posted, environmentListings, events: rows.filter((r) => r.table === "bootstrap_events").map((r) => r.row) };
 }
 
 function describeError(error) {
@@ -166,11 +198,12 @@ const nodeFailure = (command, args, stderr, code = 128) =>
   });
 
 /** Real git, a passing npm, and a pipeline-init that writes one roadmap phase. */
-function passing({ npm = async () => ({ stdout: "", stderr: "" }), init = async () => {} } = {}) {
+function passing({ npm = async () => ({ stdout: "", stderr: "" }), init = async () => {}, phases = true } = {}) {
   return async (command, args, options) => {
     if (command === "git") return execFileAsync(command, args, options);
     if (command === "npm") return npm(args, options);
     await init(options);
+    if (!phases) return { stdout: "", stderr: "" };
     const dir = path.join(options.cwd, ".pipeline", "artifacts", "roadmap");
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, "PIPELINE-README.md"), "# readme\n");
@@ -385,4 +418,325 @@ test("a failing pipeline-init cannot pass the credential on", async () => {
     assertNoCredential("the error", describeError(result.error));
     assertNoCredential("an event or job row", result.rows);
   }
+});
+
+test("documents are read only from plain files inside the checkout", async () => {
+  const dir = await mkdtemp(path.join(root, "bundle-"));
+  const outside = await mkdtemp(path.join(root, "outside-"));
+  const roadmap = path.join(dir, ".pipeline", "artifacts", "roadmap");
+  const events = path.join(dir, ".pipeline", "events");
+  const doc = JSON.stringify({ phase: "OUTSIDE", markdown: "OUTSIDE" });
+  await mkdir(roadmap, { recursive: true });
+  await mkdir(events, { recursive: true });
+  for (const name of ["a.md", "a.json", "a.jsonl", "current.json", "current-state-discovery.code.json"]) {
+    await writeFile(path.join(outside, name), doc);
+  }
+  await writeFile(path.join(roadmap, "PIPELINE-README.md"), "INSIDE");
+  await writeFile(path.join(dir, "elsewhere.json"), doc);
+  await writeFile(path.join(events, "kept.jsonl"), JSON.stringify({ phase: "KEPT" }));
+  // Links as the last part of the path: markdown, sidecar inside the checkout, event log.
+  await symlink(path.join(outside, "a.md"), path.join(roadmap, "ARCHITECTURE.md"));
+  await symlink("../../../elsewhere.json", path.join(roadmap, "PIPELINE-README.json"));
+  await symlink(path.join(outside, "a.jsonl"), path.join(events, "linked.jsonl"));
+  // Links as a parent directory.
+  await symlink(outside, path.join(dir, ".pipeline", "state"));
+  await symlink(outside, path.join(dir, ".pipeline", "artifacts", "synthesis"));
+
+  const text = JSON.stringify(await readSynthesisBundle(dir));
+  assert.ok(!text.includes("OUTSIDE"), text);
+  assert.ok(text.includes("INSIDE") && text.includes("KEPT"));
+
+  const linked = await mkdtemp(path.join(root, "bundle-"));
+  await symlink(path.join(dir, ".pipeline"), path.join(linked, ".pipeline"));
+  assert.ok(!/INSIDE|KEPT/.test(JSON.stringify(await readSynthesisBundle(linked))));
+
+  // The checkout itself may be reached through a link.
+  await symlink(dir, path.join(root, "alias"));
+  assert.ok(JSON.stringify(await readSynthesisBundle(path.join(root, "alias"))).includes("INSIDE"));
+});
+
+test("committed links add nothing to the posted bundle", async () => {
+  const result = await bootstrap({ target_branch: "linked", onExec: passing() });
+  assert.equal(result.error, null);
+  const bundle = JSON.parse(result.posted[0]).bundle.synthesis;
+  assert.equal(bundle.architecture.markdown, "");
+  assert.deepEqual(bundle.bootstrapArtifacts, []);
+  assert.equal(bundle.pipelineReadme.markdown, "# readme\n");
+});
+
+const JOB_SECRETS = {
+  SUPABASE_URL: "http://supabase-host.invalid",
+  SUPABASE_SERVICE_ROLE_KEY: "synthetic service role value",
+  BOOTSTRAP_HMAC_SECRET: "synthetic-hmac+value/9",
+  BOOTSTRAP_CLONE_TOKEN: TOKEN,
+  GITHUB_TOKEN: "ghs_12345.synthetic-part.second-part",
+  GH_TOKEN: "synthetic-gh-token-value",
+  WORKER_BASE_URL: "http://worker-host.invalid/",
+  WORKER_API_KEY: "synthetic-worker-key\n",
+  OPENAI_API_KEY: "synthetic-openai-key",
+  ANTHROPIC_API_KEY: "synthetic-anthropic-key",
+  VERCEL_AUTOMATION_BYPASS_SECRET: "synthetic-bypass-value",
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN: "synthetic-id-token-value",
+  ANOTHER_PASSWORD: "synthetic\"quoted",
+};
+
+/** Each secret as it is, in a URL, in JSON and in a git header. */
+const secretForms = () =>
+  Object.values(JOB_SECRETS).flatMap((raw) => {
+    const value = raw.trim().replace(/\/$/, "");
+    return [
+      value,
+      encodeURIComponent(value),
+      JSON.stringify(value).slice(1, -1),
+      Buffer.from(`x-access-token:${value}`).toString("base64"),
+    ];
+  });
+
+function assertNoJobSecret(label, value) {
+  const strings = [];
+  (function walk(node) {
+    if (typeof node === "string") strings.push(node);
+    else if (node && typeof node === "object") Object.entries(node).forEach((entry) => entry.forEach(walk));
+  })(value);
+  const text = strings.join("\n");
+  for (const form of secretForms()) assert.ok(!text.includes(form), `${label} holds ${form}`);
+}
+
+const everySecret = () => secretForms().map((form) => `x ${form} y`);
+
+test("a failure message holds no secret of the job, whatever surrounds it", async () => {
+  const result = await bootstrap({
+    env: { ...JOB_SECRETS, EMPTY_SECRET: "", SHORT_TOKEN: "v1" },
+    onExec: passing({
+      init: async () => {
+        // The last twelve lines are kept, so put everything on one.
+        throw nodeFailure("pipeline-init", [], `boom v1 ${everySecret().join(" ")}`, 1);
+      },
+    }),
+  });
+  assert.match(result.error.message, /pipeline-init failed: boom v1 x \[redacted/);
+  assertNoJobSecret("the error", describeError(result.error));
+  assertNoJobSecret("an event or job row", result.rows);
+});
+
+test("an ingest reply cannot carry a secret into an event", async () => {
+  const result = await bootstrap({
+    env: JOB_SECRETS,
+    onExec: passing(),
+    ingest: () => ({ ok: false, status: 500, text: async () => everySecret().join(" ") }),
+  });
+  assert.match(result.error.message, /Ingest endpoint returned 500/);
+  assertNoJobSecret("the error", describeError(result.error));
+  assertNoJobSecret("an event or job row", result.rows);
+});
+
+test("a secret in the payload does not reach an event", async () => {
+  const result = await bootstrap({ repository_full_name: `o/${TOKEN}?`, onExec: async () => assert.fail("a command ran") });
+  assert.match(result.events[0].message, /received for o\/\[redacted\]/);
+  assertNoCredential("an event or job row", result.rows);
+});
+
+test("collected documents hold no secret of the job", async () => {
+  const result = await bootstrap({
+    env: JOB_SECRETS,
+    onExec: passing({
+      init: async ({ cwd }) => {
+        const write = async (relative, text) => {
+          const file = path.join(cwd, ".pipeline", relative);
+          await mkdir(path.dirname(file), { recursive: true });
+          await writeFile(file, text);
+        };
+        const values = JSON.stringify({ note: everySecret(), [`x ${TOKEN}`]: 1, message: everySecret().join(" ") });
+        await write("artifacts/roadmap/ARCHITECTURE.md", `KEPT ${everySecret().join(" ")}`);
+        await write("artifacts/roadmap/ARCHITECTURE.json", values);
+        await write("artifacts/synthesis/current-state-discovery.code.json", values);
+        await write("state/current.json", values);
+        await write("events/a.jsonl", values);
+      },
+    }),
+  });
+  assert.equal(result.error, null);
+  const body = JSON.parse(result.posted[0]);
+  assert.equal(body.bundle.discovery.harnessRuns.length, 1);
+  assert.match(body.bundle.synthesis.architecture.markdown, /^KEPT x \[redacted/);
+  assertNoJobSecret("the bundle", body);
+  const { markdown, digest } = body.bundle.synthesis.architecture;
+  assert.equal(digest, createHash("sha256").update(markdown).digest("hex"), "the digest is of the posted text");
+});
+
+test("the job is marked failed when no event can be written", async () => {
+  globalThis.__down = { events: true };
+  const result = await bootstrap({ onExec: async () => assert.fail("a command ran") });
+  const job = result.rows.find((r) => r.table === "bootstrap_jobs");
+  assert.equal(job.row.status, "failed");
+  assert.ok(result.rows.some((r) => r.table === "agent_runs" && r.row.status === "failed"));
+  assert.match(result.error.message, /event endpoint is down/);
+});
+
+test("both the failure and the event outage are reported", async () => {
+  const result = await bootstrap({
+    onExec: async (command, args) => {
+      globalThis.__down = { events: true };
+      throw nodeFailure(command, args, "fatal: no");
+    },
+  });
+  const both = /clone of .* failed .*could not be recorded as an event: event endpoint is down/s;
+  assert.match(result.error.message, both);
+  assert.match(describeError(result.error), both);
+  assert.match(result.rows.find((r) => r.table === "bootstrap_jobs").row.error.message, both);
+});
+
+test("a job that cannot be marked failed is reported", async () => {
+  const result = await bootstrap({
+    onExec: async (command, args) => {
+      globalThis.__down = { events: true, jobs: true };
+      throw nodeFailure(command, args, "fatal: no");
+    },
+  });
+  assert.match(result.error.message, /clone of .* event endpoint is down.*could not be marked failed: .*job table is down/s);
+});
+
+test("pipeline-init receives only the variables it reads", async () => {
+  let env;
+  const capture = passing({ init: async (options) => (env = options.env) });
+  const given = {
+    ...JOB_SECRETS,
+    CI: "true",
+    PHASE_LOOP_CLAUDE_ROUTE: "claude_print",
+    ACTIONS_ID_TOKEN_REQUEST_URL: "http://id.invalid",
+    GITHUB_ENV: "/tmp/env",
+    GITHUB_PATH: "/tmp/path",
+    NODE_OPTIONS: "",
+  };
+  assert.equal((await bootstrap({ env: given, onExec: capture })).error, null);
+  assert.deepEqual(Object.keys(env).sort(), [
+    "ANTHROPIC_API_KEY", "CI", "GH_TOKEN", "HOME", "OPENAI_API_KEY", "PATH", "PHASE_LOOP_CLAUDE_ROUTE",
+    "PIPELINE_NONINTERACTIVE", "TMPDIR", "WORKER_API_KEY", "WORKER_BASE_URL",
+  ]);
+  assert.equal(env.GH_TOKEN, JOB_SECRETS.GH_TOKEN);
+  assert.equal(env.WORKER_API_KEY, JOB_SECRETS.WORKER_API_KEY);
+});
+
+test("clone errors say what to check", async () => {
+  const failing = async (command, args) => {
+    throw nodeFailure(command, args, "fatal: no");
+  };
+  const refused = await bootstrap({ onExec: failing });
+  assert.match(refused.error.message, /check the repository name and the clone token's access/);
+  for (const target_branch of ["refs/heads/main", "refs/tags/v1"]) {
+    const full = await bootstrap({ target_branch, onExec: async () => assert.fail("a command ran") });
+    assert.match(full.error.message, /target_branch must be the short branch name/);
+  }
+  const none = await bootstrap({ env: { BOOTSTRAP_CLONE_TOKEN: "" }, onExec: failing });
+  assert.match(none.error.message, /BOOTSTRAP_CLONE_TOKEN or GITHUB_TOKEN required/);
+  assert.equal(none.events.at(-1).phase, "clone");
+});
+
+test("the secrets of the job are listed once per run", async () => {
+  const events = (count) =>
+    passing({
+      init: async ({ cwd }) => {
+        const dir = path.join(cwd, ".pipeline", "events");
+        await mkdir(dir, { recursive: true });
+        await writeFile(path.join(dir, "a.jsonl"), `${JSON.stringify({ phase: "p", message: `m ${TOKEN}` })}\n`.repeat(count));
+      },
+    });
+  for (const count of [1, 300]) {
+    const result = await bootstrap({ onExec: events(count) });
+    assert.equal(result.error, null);
+    assert.equal(result.environmentListings, 1);
+  }
+  // The next run holds other secrets.
+  const next = await bootstrap({ env: { BOOTSTRAP_CLONE_TOKEN: "another-synthetic-value" }, repository_full_name: "o/another-synthetic-value?" });
+  assert.match(next.events[0].message, /received for o\/\[redacted\]/);
+});
+
+test("missing roadmap phases name the documents that were refused", async () => {
+  const outside = await mkdtemp(path.join(root, "outside-"));
+  await writeFile(path.join(outside, "unrelated.jsonl"), "{}");
+  const link = passing({
+    phases: false,
+    init: async ({ cwd }) => {
+      const roadmap = path.join(cwd, ".pipeline", "artifacts", "roadmap");
+      await mkdir(roadmap, { recursive: true });
+      await symlink("nowhere.json", path.join(roadmap, "ARCHITECTURE.json"));
+      await writeFile(path.join(cwd, "plain.json"), JSON.stringify({ phases: [{ id: "P1" }] }));
+      await symlink("../../../plain.json", path.join(roadmap, "PIPELINE-README.json"));
+      await symlink(outside, path.join(cwd, ".pipeline", "events"));
+    },
+  });
+  const odd = passing({
+    phases: false,
+    init: async ({ cwd }) => {
+      await mkdir(path.join(cwd, ".pipeline", "events"), { recursive: true });
+      await symlink("nowhere", path.join(cwd, ".pipeline", "events", "a##[error]\u202e\u0085.jsonl"));
+    },
+  });
+  const oddName = (await bootstrap({ onExec: odd })).error.message;
+  assert.ok(oddName.includes('".pipeline/events/a\\u0023\\u0023[error]\\u202e\\u0085.jsonl"'), oddName);
+  const { error } = await bootstrap({ onExec: link });
+  assert.match(error.message, /did not produce canonical roadmap phases; not read because of a link: /);
+  assert.ok(error.message.includes('".pipeline/artifacts/roadmap/PIPELINE-README.json"'));
+  assert.ok(error.message.includes('".pipeline/artifacts/roadmap/ARCHITECTURE.json"'), "a dangling link is named");
+  assert.ok(error.message.includes('".pipeline/events"'));
+  assert.ok(!error.message.includes("unrelated"), "a linked directory is not even listed");
+
+  // Nothing carries over into the next run.
+  const clean = await bootstrap({ onExec: passing({ phases: false }) });
+  assert.match(clean.error.message, /did not produce canonical roadmap phases$/);
+});
+
+test("a linked markdown file does not discard its plain sidecar", async () => {
+  const dir = await mkdtemp(path.join(root, "bundle-"));
+  const roadmap = path.join(dir, ".pipeline", "artifacts", "roadmap");
+  await mkdir(roadmap, { recursive: true });
+  await writeFile(path.join(dir, "outside.md"), "LINKED");
+  await symlink("../../../outside.md", path.join(roadmap, "PIPELINE-README.md"));
+  await writeFile(path.join(roadmap, "PIPELINE-README.json"), JSON.stringify({ phases: [{ id: "P1" }] }));
+  const { pipelineReadme } = (await readSynthesisBundle(dir)).synthesis;
+  assert.deepEqual(pipelineReadme.sidecar.phases, [{ id: "P1" }]);
+  assert.equal(pipelineReadme.markdown, "");
+});
+
+test("a named pipe is not read as a document", async () => {
+  const dir = await mkdtemp(path.join(root, "bundle-"));
+  const pipe = path.join(dir, ".pipeline", "state", "current.json");
+  await mkdir(path.dirname(pipe), { recursive: true });
+  execFileSync("mkfifo", [pipe]);
+  // The writer waits for a reader, so a read would return its text.
+  const writer = spawn("sh", ["-c", 'echo "{}" > "$0"', pipe], { stdio: "ignore" });
+  try {
+    assert.deepEqual((await readSynthesisBundle(dir)).synthesis.bootstrapArtifacts, []);
+  } finally {
+    writer.kill();
+  }
+});
+
+test("a secret that starts another one does not leave its tail", async () => {
+  const result = await bootstrap({
+    env: { FIRST_TOKEN: "synthetic-start", SECOND_TOKEN: "synthetic-start-and-tail" },
+    onExec: passing({
+      init: async () => {
+        throw nodeFailure("pipeline-init", [], "boom synthetic-start-and-tail.", 1);
+      },
+    }),
+  });
+  assert.match(result.error.message, /boom \[redacted\]\.$/);
+});
+
+test("a secret does not reach the data of an event", async () => {
+  const result = await bootstrap({ requested_mode: `mode ${TOKEN}`, onExec: passing() });
+  const warning = result.events.find((e) => e.level === "warn");
+  assert.equal(warning.data.requested_mode, "mode [redacted]");
+});
+
+test("the cause of a failure is reported without secrets", async () => {
+  const result = await bootstrap({
+    onExec: passing(),
+    ingest: () => {
+      throw new TypeError("fetch failed", { cause: new Error(`refused for ${TOKEN}`) });
+    },
+  });
+  assert.match(result.error.message, /^fetch failed \(cause: refused for \[redacted\]\)$/);
+  assertNoCredential("an event or job row", result.rows);
 });

@@ -1503,6 +1503,13 @@ saying another gateway instance is running.
   own `~/.pmcp/manifest.yaml` as a project overlay that needs approval.
 - **`pmcp secrets set` takes the value from a prompt or `--stdin`**, so it
   stays out of your shell history: `pmcp secrets set API_TOKEN --scope user`.
+- **`gateway.tasks_cancel` can answer `ok: false` with `status: "unconfirmed"`**
+  when the server did not confirm the cancel. The task may still be running:
+  check it with `gateway.tasks_get`, or cancel it again. Up to 4.0.1 pmcp
+  answered `ok: true`.
+- **`gateway.list_pending` shows a handle of pmcp's own** in `server::number`,
+  and `gateway.cancel` takes it. Up to 4.0.1 the number was the id that was sent
+  to the server, so do not match it against that server's log any more.
 
 ### A rotated user-store key is used at the next server restart
 

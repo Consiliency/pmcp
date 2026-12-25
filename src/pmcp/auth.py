@@ -232,6 +232,12 @@ class AuthMessage:
         "without a percent sign or dot segment, and not a gateway route "
         "(/mcp, /health, /metrics)."
     )
+    METADATA_STRIP_PREFIX_INVALID = AuthText(
+        "protected_resource_metadata_strip_prefix must be the leading whole "
+        "path segments of the protected-resource metadata URL, such as /pmcp, "
+        "with no trailing slash, and must leave a path that is not / or a "
+        "gateway route (/mcp, /health, /metrics)."
+    )
     AUTHORIZATION_SERVER_ISSUER_INVALID = AuthText(
         "Each authorization server issuer must be an absolute http(s) URL with "
         "no whitespace, user information, query or fragment."

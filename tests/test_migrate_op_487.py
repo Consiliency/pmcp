@@ -1133,6 +1133,10 @@ def test_migrate_op_names_the_gateway_in_its_own_refusals(
         "http://ghp_tok/en@realhost:3344/mcp",
         "http://user:12#34@realhost:3344/mcp",
         "http://userpart:12?passpart@h.invalid/mcp",
+        # The "@" before the host is encoded.
+        "http://userpart%3Apasspart%40h.invalid/mcp",
+        # No login: the "@" is in the query, and the hint says how to write it.
+        "http://h.invalid/mcp?user=a@b.c",
     ],
 )
 @pytest.mark.parametrize("variable", ["PMCP_GATEWAY_URL", "PMCP_STATUS_SSE_URL"])
@@ -1161,7 +1165,36 @@ def test_a_gateway_url_that_cannot_be_asked_is_never_quoted_or_asked(
     ok, detail, status = _run(cli._probe_http_health(1.0))  # `pmcp doctor`
     assert (ok, status) == (False, None) and variable in detail
     assert not [part for part in quotable if part in detail], detail
+    assert "after the host, `@` must be written `%40`" in detail
+    # Nothing was asked, so doctor must not say that nothing answered.
+    text = _text(collect_gateway_secret_refs(None))
+    assert "nothing answered" not in text and "no gateway was asked" in text
+    assert not [part for part in quotable if part in text], text
     assert sent == []
+
+
+@pytest.mark.parametrize(
+    "configured",
+    ["http://gateway:3344/mcp?user=a%40b.c", "http://gateway:3344/t/a%40b.c/mcp"],
+)
+def test_an_encoded_at_after_the_host_is_an_ordinary_url(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, configured: str
+) -> None:
+    import httpx
+
+    sent: list[str] = []
+
+    async def send(_client: Any, request: Any, **_kwargs: Any) -> Any:
+        sent.append(str(request.url))
+        raise httpx.ConnectError("no")
+
+    monkeypatch.setenv("PMCP_GATEWAY_URL", configured)
+    url = "http://gateway:3344/health"
+    for out in (_migrate(ready, MAPS), _set(ready)):
+        assert out["ok"] is True and out["gateway_url"] == url, out
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    _run(cli._probe_http_health(1.0))  # `pmcp doctor`
+    assert sent == [url]
 
 
 def _real_doctor(h: Host, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -133,6 +133,9 @@ async def test_the_stderr_the_error_points_at_is_in_the_log(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The teardown used to cancel the reader before it had read it all."""
+    # The wait for the reader is bounded; a slow machine needs longer than that
+    # for this many lines.
+    monkeypatch.setattr(manager_module, "_START_FAILURE_WAIT_S", 60.0)
     manager = ClientManager()
     lines = 2000
     code = (

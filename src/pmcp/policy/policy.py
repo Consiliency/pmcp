@@ -131,6 +131,35 @@ _ADDITIVE_FOR_DEFAULT = {
 }
 
 
+#: The characters `fnmatch` reads as something other than themselves. An
+#: unclosed `[` is literal to it; here it counts as a glob, which only refuses
+#: more.
+_GLOB_CHARACTER = re.compile(r"[*?\[]")
+
+
+def _deny_pattern_may_cover(pattern: str, server_name: str) -> bool:
+    """Could resource deny ``pattern`` match an ID of ``server_name``?
+
+    Decided on the pattern's literal text before its first glob character. A
+    pattern whose server part (before ``::``) is empty, absent or not wholly
+    literal (``*::*.env``, ``git*::x``, ``file:///x``) counts for every
+    server. So does one with a ``:`` before its first ``::``
+    (``file:///x::y``): a server's name can be any text, a colon included, but
+    every absolute URI has a colon after its scheme, so that text cannot be
+    told from a URI. For a server named ``a:b`` this only refuses more.
+    Otherwise the literal text must agree with ``server_name::`` as far as
+    both go: a server's own name may contain ``::``, so the pattern is never
+    split into a server and a URI.
+    """
+    glob = _GLOB_CHARACTER.search(pattern)
+    literal = pattern if glob is None else pattern[: glob.start()]
+    server_part, separator, _ = literal.partition("::")
+    if not separator or not server_part or ":" in server_part:
+        return True
+    # `zip` stops at the shorter text: one is a prefix of the other.
+    return all(a == b for a, b in zip(literal, f"{server_name}::", strict=False))
+
+
 def _pattern_replacement(full_match: str) -> str:
     """What one redaction-pattern match is replaced with: the marker, after
     the match's first `:` or `=` when it has one (the key and its separator
@@ -620,6 +649,7 @@ class PolicyManager:
             failure = exception_text(e)
         else:
             logger.info(f"Loaded policy from {policy_path}")
+            self._warn_dead_gateway_denials(policy, policy_path)
             return policy
         if fatal:
             raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
@@ -797,12 +827,66 @@ class PolicyManager:
 
         Composed like every other boolean predicate: a project policy may take
         gateway controls away, and may never hand one back.
+
+        ``tool_name`` is the dotted name, whichever spelling the caller used
+        and the gateway advertises (Consiliency/pmcp#368).
         """
-        if not self._section_allows(self._policy.gateway_tools, tool_name):
+        if not self._gateway_section_allows(self._policy.gateway_tools, tool_name):
             return False
         if self._project_policy is None:
             return True
-        return self._section_allows(self._project_policy.gateway_tools, tool_name)
+        return self._gateway_section_allows(
+            self._project_policy.gateway_tools, tool_name
+        )
+
+    def _gateway_section_allows(self, section: _ListPolicy, tool_name: str) -> bool:
+        """`_section_allows`, where a denial may also be written as a gateway
+        that advertises ``gateway_invoke`` shows the tool.
+
+        Such a pattern matches no dotted name, so without this it would be a
+        denial that fails open. An allowlist takes the dotted name only: one
+        written the other way admits nothing.
+        """
+        if self._denies_gateway_tool(section.denylist, tool_name):
+            return False
+        return self._section_allows(section, tool_name)
+
+    def _denies_gateway_tool(self, denylist: list[str], tool_name: str) -> bool:
+        advertised = [p for p in denylist if self._matches_any(p, ["gateway_*"])]
+        return self._matches_any(tool_name, denylist) or self._matches_any(
+            tool_name.replace(".", "_"), advertised
+        )
+
+    def _warn_dead_gateway_denials(
+        self, policy: GatewayPolicy, policy_path: Path
+    ) -> None:
+        """Name each ``gateway_tools`` denial that denies no gateway tool, such
+        as ``*_provision`` or a misspelled name: it reads like a protection and
+        is none (Consiliency/pmcp#368)."""
+        denylist = policy.gateway_tools.denylist
+        if not denylist:
+            return
+        # Imported here: both modules import this one.
+        from pmcp.provision_gate import operator_safe
+        from pmcp.tools.handlers import GATEWAY_TOOL_INPUT_MODELS
+
+        dead = [
+            entry
+            for entry in denylist
+            if not any(
+                self._denies_gateway_tool([entry], name)
+                for name in GATEWAY_TOOL_INPUT_MODELS
+            )
+        ]
+        if not dead:
+            return
+        shown = ", ".join(operator_safe(entry[:80]) for entry in dead[:5])
+        more = f" and {len(dead) - 5} more" if len(dead) > 5 else ""
+        logger.warning(
+            f"Policy file {policy_path}: these gateway_tools denylist entries match "
+            f"no gateway tool and deny nothing: {shown}{more}. Write the dotted "
+            "name, such as gateway.provision."
+        )
 
     @property
     def explicit_policy(self) -> bool:
@@ -882,6 +966,28 @@ class PolicyManager:
         if self._project_policy is None:
             return True
         return self._section_allows(self._project_policy.resources, resource_id)
+
+    def is_unlisted_resource_allowed(self, server_name: str) -> bool:
+        """May a resource ``server_name`` does not list be read at all?
+
+        No, once a resource deny pattern of **either** policy could match an ID
+        of that server (Consiliency/pmcp#522). Patterns match the URI text the
+        caller spells, and the server decides which spellings name one
+        resource (``file:///./secret.txt`` for ``file:///secret.txt``), so the
+        text of an unlisted read cannot show that no deny rule covers it.
+
+        This adds to `is_resource_allowed` and never replaces it. Allow
+        patterns are not looked at: ``A::file:///public/*`` still admits
+        ``file:///public/../private.txt``.
+        """
+        policies = [self._policy]
+        if self._project_policy is not None:
+            policies.append(self._project_policy)
+        return not any(
+            _deny_pattern_may_cover(pattern, server_name)
+            for policy in policies
+            for pattern in policy.resources.denylist
+        )
 
     def is_prompt_allowed(self, prompt_id: str) -> bool:
         """Check if prompt is allowed by policy.
