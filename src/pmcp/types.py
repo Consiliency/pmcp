@@ -15,6 +15,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    SecretStr,
     field_validator,
     model_validator,
 )
@@ -602,6 +603,19 @@ class CredentialLookup:
     auth_check: AuthCheck | None = None
 
 
+@dataclass(frozen=True)
+class CredentialFallback:
+    """The operator's own overlay value for the variable a credential lookup
+    fills: what the server gets once the lookup finds nothing.
+
+    It may be a secret, so it is masked wherever it could be shown.
+    """
+
+    value: SecretStr
+    #: The overlay that set it (``secret_refs.SOURCE_KINDS``).
+    source: str
+
+
 class ResolvedServerConfig(BaseModel):
     """A server config resolved from a config file."""
 
@@ -630,6 +644,10 @@ class ResolvedServerConfig(BaseModel):
     #: The lookup behind the credential, also when it found nothing. ``None``
     #: when pmcp looks up none for this server. Not serialized.
     credential_lookup: CredentialLookup | None = Field(default=None, exclude=True)
+    #: What a stored credential took the place of. Not serialized or shown.
+    credential_fallback: CredentialFallback | None = Field(
+        default=None, exclude=True, repr=False
+    )
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)

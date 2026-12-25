@@ -1711,8 +1711,7 @@ class GatewayTools:
             # What the gate refuses to start is not left running either: a
             # refresh during the start may have registered it without its key.
             needed = lookup.required or (
-                running
-                and config.credential_sources.keys() > current.credential_sources.keys()
+                running and config.credential_sources != current.credential_sources
             )
             others = self._other_credential_options(name)
             if needed and not self._check_any_api_key_available(others):

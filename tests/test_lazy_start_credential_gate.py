@@ -18,6 +18,7 @@ import logging
 import os
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,7 +26,11 @@ from typing import Any
 import pytest
 
 from pmcp.client.manager import ClientManager
-from pmcp.config.loader import load_configs
+from pmcp.config.loader import (
+    load_configs,
+    manifest_server_to_config,
+    with_current_credential,
+)
 from pmcp.errors import GatewayException
 from pmcp.manifest import installer
 from pmcp.manifest.loader import load_manifest
@@ -1705,6 +1710,147 @@ def test_an_overlay_placeholder_leaves_the_key_to_the_store(
         else:
             assert out.ok, out
         assert npx.spawns() == ([value] if value else [])
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+_OWN = "overlay-value-4c1d7e90b2"
+
+
+def _own_value(host: Host, *, opted: bool = False) -> None:
+    """The operator's overlay sets the variable the server reads."""
+    overlay = host.home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    entry = {**_PRIVATE, "secret_key": NAMESPACED, "resolve_secret_refs": True}
+    overlay.write_text(
+        _overlay(
+            servers={"brightdata": entry} if opted else {},
+            server_env={"brightdata": {LEGACY: _OWN}},
+        )
+    )
+
+
+@pytest.mark.parametrize("opted", [False, True])
+@pytest.mark.parametrize("stored", ["before the load", "after the load"])
+def test_an_overlay_value_is_used_again_once_the_stored_key_is_deleted(
+    host: Host, npx: Npx, stored: str, opted: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The stored key wins while it is there. Deleted, it leaves the server
+    with the operator's own value, as a restart does."""
+    _own_value(host, opted=opted)
+    if stored == "before the load":
+        host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+    caplog.set_level(logging.DEBUG)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        host.write_store(f"{NAMESPACED}={KEY}\n")
+        config, failure = tools._check_registered(manager.lazy_configs()["brightdata"])
+        assert failure is None
+        assert _env(config) == {LEGACY: KEY}
+        manager.register_lazy_configs([config])
+
+        host.write_store("UNRELATED=x\n")
+        out = await _invoke(tools)
+
+        assert out.ok, out
+        assert npx.spawns() == [_OWN]
+        # Exactly what a restarted gateway registers.
+        running = manager.get_connected_configs()["brightdata"]
+        assert running == _brightdata(host)
+        said = out.model_dump_json() + (await tools.health()).model_dump_json()
+        assert _OWN not in said and KEY not in said
+        await manager.disconnect_all()
+
+    _run(scenario())
+    assert _OWN not in caplog.text and KEY not in caplog.text
+
+
+def test_the_kept_overlay_value_is_not_shown(host: Host) -> None:
+    _own_value(host)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    config = _brightdata(host)
+    assert _env(config) == {LEGACY: KEY}
+    host.write_store("UNRELATED=x\n")
+    assert _env(with_current_credential(config, host.root)[0]) == {LEGACY: _OWN}
+    for shown in (
+        repr(config),
+        str(config),
+        repr(config.credential_fallback),
+        str(config.model_dump()),
+        str(config.model_dump(include={"credential_fallback"})),
+        config.model_dump_json(),
+        ClientManager._fingerprint(config),
+    ):
+        assert _OWN not in shown
+
+
+@pytest.mark.parametrize(
+    ("origin", "kept"),
+    [
+        ("operator_overlay", True),
+        ("env_overlay", True),
+        ("project_overlay", False),
+        ("shipped_manifest", False),
+        ("discovered", False),
+        (None, False),
+    ],
+)
+def test_only_the_operators_own_value_replaces_a_deleted_key(
+    host: Host, origin: str | None, kept: bool
+) -> None:
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    server = load_manifest(project_root=host.root).get_server("brightdata")
+    assert server is not None
+    server = replace(
+        server,
+        extra_env={LEGACY: _OWN},
+        extra_env_sources={} if origin is None else {LEGACY: origin},
+    )
+    config = manifest_server_to_config(server, host.root)
+    assert _env(config) == {LEGACY: KEY}
+    host.write_store("UNRELATED=x\n")
+    current, found = with_current_credential(config, host.root)
+    assert not found
+    assert _env(current) == ({LEGACY: _OWN} if kept else {})
+    # A key stored again wins again; the deleted one never comes back.
+    host.write_store(f"{NAMESPACED}={KEY2}\n")
+    again, found = with_current_credential(current, host.root)
+    assert found and _env(again) == {LEGACY: KEY2}
+    host.write_store("UNRELATED=x\n")
+    assert _env(with_current_credential(again, host.root)[0]) == _env(current)
+
+
+@pytest.mark.parametrize("opted", [False, True])
+def test_an_overlay_value_does_not_keep_a_server_with_the_deleted_key(
+    host: Host, npx: Npx, opted: bool
+) -> None:
+    """The key was deleted while the server started with it: that server is
+    stopped. The overlay's value is for the next one."""
+    _own_value(host, opted=opted)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200, 200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        (call,), release = await _calls_in_one_start(host, manager, tools, 1)
+        release.set()
+        assert (await call).auth_state == "missing_auth"
+        assert npx.spawns() == [KEY]
+        assert not manager.is_server_online("brightdata")
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert (await _invoke(tools)).ok
+        assert npx.spawns() == [KEY, _OWN]
         await manager.disconnect_all()
 
     _run(scenario())
