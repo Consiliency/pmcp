@@ -14,6 +14,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from pydantic import SecretStr
+
 from pmcp.argument_errors import describe_value, exception_text
 from pmcp.auth_check import (
     AUTH_CHECK_NOT_ALLOWED_HERE,
@@ -27,6 +29,7 @@ from pmcp.parsing import load_json
 from pmcp.types import (
     ConfigSourceInfo,
     ConfigSourceName,
+    CredentialFallback,
     CredentialLookup,
     LocalMcpServerConfig,
     McpConfigFile,
@@ -1821,6 +1824,7 @@ def _manifest_server_to_config(
     env_lookup: Callable[[str], str | None],
 ) -> ResolvedServerConfig:
     lookup: CredentialLookup | None = None
+    fallback: CredentialFallback | None = None
     if server.env_var:
         from pmcp.manifest.loader import (
             credential_lookup_keys,
@@ -1837,6 +1841,10 @@ def _manifest_server_to_config(
             discovered=getattr(server, "entry_origin", None) == "discovered",
             auth_check=None if server.url else manifest_auth_check(server),
         )
+        # Kept for when a stored key, which wins over it, is deleted.
+        set_by = (getattr(server, "extra_env_sources", None) or {}).get(server.env_var)
+        if set_by in _OPERATOR_MANIFEST_ORIGINS and is_usable_credential_value(own):
+            fallback = CredentialFallback(SecretStr(str(own)), set_by)
     if server.url:
         remote_type = server.transport
         if remote_type == "local":
@@ -1905,6 +1913,7 @@ def _manifest_server_to_config(
         ),
         credential_sources=credential_sources,
         credential_lookup=lookup,
+        credential_fallback=fallback,
         resolve_secret_refs=opted_in,
     )
     if looked_up and lookup is not None:
@@ -2110,7 +2119,8 @@ def with_current_credential(
 
     Nothing else about it changes, and no config file or manifest is read: the
     same keys, in the same stores and order. A credential that is gone is taken
-    out. Raises :class:`CredentialUnavailableError` when a store cannot be read.
+    out, and the operator's overlay value it had replaced, if any, is put back.
+    Raises :class:`CredentialUnavailableError` when a store cannot be read.
     """
     lookup = config.credential_lookup
     config = config.model_copy()  # shallow: only replace its attributes
@@ -2125,6 +2135,11 @@ def with_current_credential(
             if sources.get(env_var, "shipped_manifest") not in _DEFINITION_KINDS:
                 del sources[env_var]
                 env.pop(env_var, None)
+                fallback = config.credential_fallback
+                if fallback is not None:
+                    env[env_var] = fallback.value.get_secret_value()
+                    if config.resolve_secret_refs:
+                        sources[env_var] = fallback.source
             if value:
                 env[env_var] = str(value)
                 sources[env_var] = (

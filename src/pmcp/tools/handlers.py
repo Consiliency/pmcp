@@ -1740,15 +1740,21 @@ class GatewayTools:
             current.credential_unavailable
             or self._unavailable_remote_header_reason(current)
         )
-        if reason is not None:
+        # The server runs with a key that is gone. That is judged before what
+        # took the key's place in the config: a reference that cannot be
+        # resolved is no reason to leave the server running with it.
+        gone = (
+            running
+            and lookup is not None
+            and not found
+            and config.credential_sources != current.credential_sources
+        )
+        if reason is not None and not gone:
             return config, unavailable(reason)
         if lookup is not None and not found:
             # What the gate refuses to start is not left running either: a
             # refresh during the start may have registered it without its key.
-            needed = lookup.required or (
-                running
-                and config.credential_sources.keys() > current.credential_sources.keys()
-            )
+            needed = lookup.required or gone
             others = self._other_credential_options(name)
             if needed and not self._check_any_api_key_available(others):
                 options = list(dict.fromkeys([*lookup.keys, *others]))
@@ -1772,6 +1778,8 @@ class GatewayTools:
                     auth_metadata=self._auth_metadata_for_server(entry),
                     next_step=self._missing_key_next_step(config, entry),
                 )
+        if reason is not None:
+            return config, unavailable(reason)
         missing = self._missing_remote_header_env_vars(current)
         if missing:
             return config, self._remote_header_missing_lifecycle_output(
