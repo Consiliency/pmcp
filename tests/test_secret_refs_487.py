@@ -648,6 +648,36 @@ def test_doctor_and_the_loader_agree_on_an_unknown_op_path(
         assert "op://PMCP" not in message
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any folder")
+def test_op_path_is_unknown_when_the_config_folder_cannot_be_searched(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loader refuses every reference, and doctor says so instead of raising."""
+    from pmcp.cli_commands.doctor import collect_credential_diagnostics
+
+    folder = host.home / "locked"
+    folder.mkdir()
+    path = folder / "named.json"
+    path.write_text("{}")
+    monkeypatch.setenv("PMCP_CONFIG", str(path))
+    _start(host)
+    folder.chmod(0)
+    try:
+        load_configs(project_root=host.root)
+        with pytest.raises(CredentialUnavailableError) as raised:
+            secret_refs.trusted_op_executable()
+        checks = collect_credential_diagnostics(host.root)
+    finally:
+        folder.chmod(0o700)
+    assert raised.value.reason == cs.OP_PATH_UNKNOWN
+    ((level, message),) = [
+        (level, message)
+        for _area, level, message in checks
+        if "op_path_unknown" in message
+    ]
+    assert level == "fail" and str(path) in message
+
+
 def test_an_unknown_op_path_refusal_says_what_to_do(
     host: Host, caplog: pytest.LogCaptureFixture
 ) -> None:

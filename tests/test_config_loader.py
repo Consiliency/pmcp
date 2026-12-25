@@ -27,17 +27,21 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 
 from pmcp.config.loader import (
+    _gate_project_config,
+    _load_project_source,
     _manifest_server_to_config,
     _credential_value_for,
     _merge_manifest_defaults,
     build_startup_observation_snapshot,
+    config_source_unusable,
     find_project_root,
     get_startup_policy,
     load_disabled_auto_start,
@@ -47,6 +51,7 @@ from pmcp.config.loader import (
     make_tool_id,
     manifest_server_to_config,
     parse_tool_id,
+    registry_allow_private_from_config,
     resolve_startup_configs,
     set_startup_policy,
 )
@@ -970,3 +975,111 @@ class TestLoadAutoStartPolicy:
         assert applied.changed is True
         assert written["autoStart"] == ["existing", "new"]
         assert written["unrelated"] == {"keep": True}
+
+
+#: Root searches any folder, and Windows has no search bit to take away.
+_needs_search_bit = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs a folder that this user may not search",
+)
+
+
+@_needs_search_bit
+class TestUnsearchableConfigFolder:
+    """A config path that may not be looked up is reported. It never raises and
+    it never counts as an absent file."""
+
+    @pytest.fixture
+    def locked(self, tmp_path: Path) -> Iterator[Path]:
+        """A folder for the test to fill and then ``chmod(0)``."""
+        folder = tmp_path / "locked"
+        folder.mkdir()
+        yield folder
+        folder.chmod(0o700)
+
+    @pytest.mark.parametrize("scope", ["user", "custom"])
+    def test_an_operator_config_is_reported_as_unreadable(
+        self, tmp_path: Path, locked: Path, scope: str
+    ) -> None:
+        path = locked / "servers.json"
+        path.write_text(json.dumps({"mcpServers": {"s": {"command": "node"}}}))
+        locked.chmod(0)
+        user = [path] if scope == "user" else []
+        custom = path if scope == "custom" else None
+
+        sources = load_config_sources(tmp_path, user, custom)
+        policy = get_startup_policy(tmp_path, user, custom)
+
+        (row,) = [source for source in sources if source.source == scope]
+        assert row.config is None and row.raw_data is None
+        assert row.error is not None and row.error.startswith("unreadable: ")
+        assert config_source_unusable(row)
+        assert [(item.code, item.path) for item in policy.diagnostics] == [
+            ("invalid_source", str(path))
+        ]
+
+    def test_a_project_config_is_refused_not_absent(
+        self, locked: Path, approve_project_file: ApproveProjectFile
+    ) -> None:
+        path = locked / ".mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"s": {"command": "node"}}}))
+        # Even approved content is refused while it cannot be read.
+        approve_project_file(path)
+        locked.chmod(0)
+
+        content, decision = _gate_project_config(path)
+        row = _load_project_source(path)
+
+        assert content is None
+        assert decision is not None and not decision.allowed
+        assert decision.reason == "unreadable"
+        assert row.config is None and row.raw_data is None
+        assert row.error is not None and row.error.startswith("unreadable: ")
+        assert config_source_unusable(row)
+
+    def test_private_registries_stay_off(self, tmp_path: Path, locked: Path) -> None:
+        """The user config may say ``false``; the next one must not answer for it."""
+        user, custom = locked / "user.json", tmp_path / "custom.json"
+        user.write_text(json.dumps({"allowPrivateRegistry": False}))
+        custom.write_text(json.dumps({"allowPrivateRegistry": True}))
+        locked.chmod(0)
+
+        assert registry_allow_private_from_config(None, [user], custom) is False
+
+    def test_a_startup_policy_change_does_not_pick_the_other_file(
+        self, tmp_path: Path, locked: Path
+    ) -> None:
+        hidden, other = locked / "hidden.json", tmp_path / "other.json"
+        for path in (hidden, other):
+            path.write_text("{}")
+        locked.chmod(0)
+
+        def change(**target: str) -> list[str]:
+            preview = set_startup_policy(
+                StartupPolicyOperation(
+                    operation="add", names=["s"], dry_run=False, apply=True, **target
+                ),
+                project_root=tmp_path,
+                user_config_paths=[hidden, other],
+            )
+            assert not preview.ok
+            return [item.code for item in preview.diagnostics]
+
+        assert change(source="user") == ["ambiguous_source"]
+        assert change(path=str(hidden)) == ["invalid_source"]
+        assert change(path=str(locked / "unlisted.json")) == ["invalid_source"]
+        assert other.read_text() == "{}"
+
+    def test_a_missing_file_is_still_just_absent(self, tmp_path: Path) -> None:
+        (tmp_path / "file").write_text("")
+        # No such file; and a "folder" that is a file.
+        for path in (tmp_path / "none.json", tmp_path / "file" / "none.json"):
+            (_project, row) = load_config_sources(tmp_path, [path])
+            assert not row.exists and row.error is None
+            assert _gate_project_config(path) == (None, None)
+
+    def test_a_link_loop_is_reported(self, tmp_path: Path) -> None:
+        path = tmp_path / "loop.json"
+        path.symlink_to(path)
+        (_project, row) = load_config_sources(tmp_path, [path])
+        assert row.error is not None and row.error.startswith("unreadable: ")

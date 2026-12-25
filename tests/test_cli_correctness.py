@@ -437,6 +437,43 @@ def test_doctor_is_quiet_without_unapproved_project_files(
     ]
 
 
+@pytest.mark.parametrize("named", ["exported", "same-file", "project-env", "empty"])
+def test_doctor_gives_approval_advice_only_for_a_policy_that_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    named: str,
+) -> None:
+    """With an exported PMCP_POLICY the gateway never looks for a project policy."""
+    project = tmp_path / "project"
+    project.mkdir()
+    policy = project / ".mcp-gateway-policy.yaml"
+    policy.write_text("{sentinel-content: [")
+    value = {"same-file": str(policy), "empty": ""}.get(
+        named, str(tmp_path / "my.yaml")
+    )
+    monkeypatch.setenv("PMCP_POLICY", value)
+    if named == "project-env":
+        record_pmcp_introduced_keys({"PMCP_POLICY"})
+
+    trust = _check(
+        _doctor(monkeypatch, capsys, "doctor", "--project", str(project)), "trust"
+    )
+
+    quiet = "[OK] trust: No project file is waiting for approval."
+    if named in ("project-env", "empty"):  # ignored, as if it were not set
+        (line,) = trust
+        assert line.startswith("[WARN] ") and line.endswith(f"{APPROVE} {policy}")
+    elif named == "same-file":  # read without approval: the operator named it
+        assert trust == [quiet]
+    else:
+        assert trust == [
+            f"[OK] trust: {policy} is not used: PMCP_POLICY names the policy in "
+            "this environment.",
+            quiet,
+        ]
+
+
 @pytest.mark.parametrize("how", ["global", "doctor", "environment"])
 def test_doctor_reports_the_lock_in_the_gateways_directory(
     how: str,
