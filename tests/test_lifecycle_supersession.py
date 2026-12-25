@@ -17,7 +17,7 @@ import json
 import textwrap
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
@@ -280,6 +280,7 @@ class _World:
             self.failing[command] -= 1
             raise OSError("no such program")
         process = MagicMock()
+        process.stdin.drain = AsyncMock()
         process.returncode = None
         process.stderr = None
         return process

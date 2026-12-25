@@ -1950,6 +1950,10 @@ class ManagedClient:
     # drains the queue, recreated on demand when the previous one is done.
     outbound: asyncio.Queue[dict[str, Any]] | None = None
     outbound_writer: asyncio.Task[None] | None = None
+    # Set by `_abandon_client_io`, for good. A request that was waiting on the
+    # client can unwind after that: it may not begin a new writer, which nobody
+    # would end.
+    abandoned: bool = False
     # Forgets the group the moment it is empty (round 8, claude N-A);
     # cancelled with the client's other tasks (round 9, codex F002).
     group_watch: asyncio.Task[None] | None = None
@@ -5418,6 +5422,7 @@ class ClientManager:
             managed.group_watch,
         ):
             _cancel_without_waiting(task)
+        managed.abandoned = True
         managed.outbound = None
         managed.outbound_writer = None
         try:
@@ -6486,7 +6491,7 @@ class ClientManager:
         `_schedule_cancelled_notification`) can be called from a sync dispatch
         path and from a cancellation cleanup without any failure mode escaping.
         """
-        if managed.is_remote and managed.write_stream is None:
+        if managed.abandoned or (managed.is_remote and managed.write_stream is None):
             return
         if managed.outbound is None:
             managed.outbound = asyncio.Queue(maxsize=_OUTBOUND_QUEUE_MAXSIZE)

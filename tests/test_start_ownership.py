@@ -14,7 +14,7 @@ import inspect
 import textwrap
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -28,6 +28,7 @@ from pmcp.client.manager import (
 )
 from pmcp.types import (
     LocalMcpServerConfig,
+    RemoteMcpServerConfig,
     ResolvedServerConfig,
     ServerStatusEnum,
 )
@@ -237,6 +238,30 @@ async def test_a_disconnect_ends_a_start(world: _Slow, where: str) -> None:
     await _start_over(world)
 
 
+@pytest.mark.parametrize("how", ["disconnect", "restart"])
+async def test_a_start_with_a_pending_request_is_stopped_only_by_force(
+    world: _Slow, how: str
+) -> None:
+    """Refused without it, as for a running server, and the start goes on."""
+    manager = world.manager
+    connect = await world.park("initialize")
+    world.unpark()
+    if how == "disconnect":
+        done, _count, error = await _guarded(manager.disconnect_server("a"))
+    else:
+        done, _count, errors = await _guarded(manager.restart_server(_config()))
+        error = errors[0]
+    assert done is False
+    assert error is not None and "force=true" in error
+    assert not connect.done() and manager._live_start("a") is not None
+    if how == "disconnect":
+        assert (await _guarded(manager.disconnect_server("a", force=True)))[0]
+    else:
+        assert (await _guarded(manager.restart_server(_config(), force=True)))[0]
+    await _finish(connect)
+    assert connect.result() == [superseded_message("a")]
+
+
 @pytest.mark.parametrize("where", ["initialize", "listing"])
 async def test_a_cancelled_requester_has_its_process_killed_first(
     world: _Slow, where: str
@@ -264,6 +289,76 @@ async def test_a_cancelled_requester_has_its_process_killed_first(
     await _finish(other)
     assert other.result() == []
     assert world.online("b")
+
+
+class _Transport:
+    """A remote transport whose peer takes every message and never answers."""
+
+    async def __aenter__(self) -> tuple[Any, Any]:
+        return (MagicMock(), MagicMock(send=AsyncMock()))
+
+    async def __aexit__(self, *_exc_info: Any) -> None:
+        return None
+
+
+def _writers() -> list[asyncio.Task[Any]]:
+    """The tasks that write queued messages to a server."""
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__name__", "") == "_drain_outbound"
+    ]
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["stdio", "remote"])
+@pytest.mark.parametrize("ended_by", ["cancel", "disconnect", "adoption"])
+async def test_a_start_ended_in_its_listing_leaves_no_writer(
+    world: _Slow, remote: bool, ended_by: str
+) -> None:
+    """The start's client is gone by the time its `tools/list` is cancelled.
+    That request then queued a `notifications/cancelled` for the client, and so
+    began a writer task that nobody ended."""
+    manager = world.manager
+    config = _config()
+    if remote:
+        config = ResolvedServerConfig(
+            name="a",
+            source="project",
+            config=RemoteMcpServerConfig(
+                type="streamable-http", url="http://example.invalid/mcp"
+            ),
+        )
+
+    async def connect_remote(*_args: Any) -> None:
+        await manager._connect_remote_stream(config, _Transport(), transport_name="t")
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(manager, "_read_sse", new=_Gate()))
+        if remote:
+            stack.enter_context(
+                patch.object(manager, "_connect_server", new=connect_remote)
+            )
+        real_listings = ClientManager._fetch_server_listings.__get__(manager)
+        with patch.object(manager, "_fetch_server_listings", new=real_listings):
+            connect = asyncio.ensure_future(manager.connect_server(config))
+            await eventually(
+                lambda: "a" in manager._clients
+                and manager._clients["a"].pending_requests,
+                message="the listing was never requested",
+            )
+            ended = manager._clients["a"]
+        if ended_by == "cancel":
+            connect.cancel()
+        elif ended_by == "disconnect":
+            await _guarded(manager.disconnect_server("a", force=True))
+        else:
+            await _guarded(manager.adopt_process("a", _process(), _config()))
+        await _finish(connect)
+        await _start_over(world)
+        assert not ended.pending_requests  # its requests have unwound
+        assert manager._clients.get("a") is not ended
+        assert _writers() == []
+        assert ended.outbound is None and ended.outbound_writer is None
 
 
 @pytest.mark.parametrize("first", ["ended", "cancelled"])
