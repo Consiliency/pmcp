@@ -104,7 +104,7 @@ The curl/wget clause is the union of two detectors: the 5d416e4 detector, kept b
 - **Bounded work (2026-11-03 dev0 incident).** All lexing, nested classification, rescans and lookaheads of the bash-grammar classifier for one text are charged to `_WORK_LIMIT` (250,000 characters). That budget does not cover the regex scans that run outside the classifier: the publication scans have the bounds described above, and the 5d416e4 floor, which is quadratic in a token's run of letters after its `-` (`-[A-Za-z]*X[A-Za-z]+`, about 1.5 s for 32,000 letters), is not run when such a run is longer than `_FLOOR_LETTERS_LIMIT` (1,024): the text counts as a write instead. The floor itself stays byte-identical. Each PowerShell reading has a scan budget of the same size and stops when it reaches it; at most four static readings are considered, with an input-length check before normalization. Exceeding a budget, or Python's stack depth, counts as a write. Memoisation is per call. The committed-tree regression requires every step to use less than 10% of the budget. Tests run 12 hostile, linear-size inputs (each quadratic or worse without the bound) under a 60 s timeout, with CPU-time and `tracemalloc` peak assertions. CPU time excludes time descheduled on a loaded host; wall-time timeouts are hang guards.
 - **Out of reach (AC1 and follow-ups).** Three classes: commands or options put together only at runtime, options a tool reads from a configuration file, and registry writes through tools or API clients the clause does not list (Consiliency/pmcp#468).
 
-The committed tree's classification is unchanged. All 117 step and `defaults.run.shell` texts lex completely, only `maintenance.yml:notify-worker` is flagged (and exempt by its unchanged pin), and the PowerShell clause flags none of them.
+The committed tree's classification is unchanged. All 125 step and `defaults.run.shell` texts lex completely, only `maintenance.yml:notify-worker` is flagged (and exempt by its unchanged pin), and the PowerShell clause flags none of them.
 
 **Never weaker than 5d416e4 (PR re-check R6).** The president's re-check of round 1 found 23 writes (A1-A23) that the 5d416e4 detector refused and the shell-word classifier accepted (command substitution and backticks ending a command, comments with apostrophes, a fail-open nesting cap, `curl.exe`, runtime command words and methods). The clause is therefore the union of both: the 5d416e4 detector is kept verbatim as `_mutating_http_5d416e4`, with its `_HTTP_COMMAND` regex, and a command is mutating if either flags it. The 23 cases (A14/A15 at nesting depths 5, 6 and 8, in double- and single-quoted forms) are must-flag tests, and negative control NC-R6 (drop the old detector) kills them. Owner scope decision, 2026-11-01: land G with this floor; the bash-grammar lexer, the per-tool option grammars and the smoke-operand tightening (R7-R9, with their mutants and controls) and PowerShell web cmdlets move to Consiliency/pmcp#472, which must be done before publishing is enabled. Consiliency/pmcp#472 (the section above) keeps the floor and its wiring: with the classifier stubbed to return False, every A case is still flagged, which NC-R6 kills. R10 made `mypy scripts/check_workflows.py` clean with no behaviour change.
 
@@ -1017,7 +1017,9 @@ a step that also has `-f` or `-join`; `&` or `.` before a parenthesis in a step
 with either operator, including across a line end (`docker build -f D .` followed
 by a line starting with `(`); a trailing `.` followed by a line that runs a
 variable with write-shaped options; `"$(...)"` as an argument of a PowerShell web
-cmdlet; and every child `pwsh -Command`. The same string after `curl` or `wget`
+cmdlet; every child `pwsh -Command`; and a step with more than eight string
+literals in one workflow expression, of which only eight are read (split the
+expression). The same string after `curl` or `wget`
 (`curl "https://host/$(uname -m)"`) was refused too, although main accepts it; it
 is now refused only if the step also holds something that could make PowerShell's
 alias of that name write.
@@ -1053,7 +1055,11 @@ outside it, as they were before this change:
   actions;
 - publishing through other actions, or through build options in a form the
   patterns do not list;
-- commands whose name another program builds.
+- commands whose name another program builds;
+- a command that appears only when string literals from different positions in two
+  or more workflow expressions are combined: they are read paired by position;
+- registry writers and tool plugin subcommands the patterns do not list;
+- typographic quotes around a publication command's words in PowerShell.
 
 They belong with the residuals of Consiliency/pmcp#468 and Consiliency/pmcp#476.
 Accepting them depends on guard (c), the token defaults and the repository secrets
@@ -1127,8 +1133,8 @@ Two reviewers of `308af53` found the same cause independently. The publication
 reading caught its own failure, dropped the commands it had not reached, and relied
 on `mutating_http` to refuse the same text. That does not hold in two places:
 
-- A step is read for publication in one more form than for HTTP, with every line
-  continuation removed. That form can need more work, or hold an expansion the scan
+- At `308af53` a step was read for publication in one form that HTTP did not read,
+  with every line continuation removed. That form can need more work, or hold an expansion the scan
   does not model, when the others do not.
 - The `promote-main` job is checked only for deletion, and never reaches the HTTP
   check.
@@ -1148,8 +1154,7 @@ another to notice an unread text.
 - Substitutions in a here-document pass on their brace expansions and their second
   quote reading. Brace lists are read with both quote readings, and after line
   continuations are removed.
-- An expression with more than eight string literals is refused: only eight are
-  read.
+- An expression with more than eight string literals is refused.
 - The faster dash search had dropped one refusal; it is back at the same cost.
 
 **Tests.** The budget test now checks the step clause and the promote job, not two
@@ -1177,3 +1182,30 @@ bodies another reading always covered it.
 The control set now has 183 rows. All but two were killed here by direct call,
 some just before a last simplification of the line-based reading; those two need
 pytest itself. The hosted result at this code belongs in the pull request.
+
+### Review of 4c5f718: escaped backslashes at a line's end (2026-12-25)
+
+One reviewer found that removing line continuations from a brace word also cut an
+escaped backslash that ends a line inside quotes. The word could then not be read,
+and its brace list was dropped without a reason. Three changes close this:
+
+- Continuations are removed from a brace word with escapes respected. This matters
+  by itself: with two such quoted parts the cut text could be read again, wrongly,
+  so refusing unreadable words alone would not have been enough.
+- A brace word that cannot be read now refuses the step.
+- A step is also read for publication as written. Before, on main too, it was read
+  only in the two forms with its lines joined.
+
+Only now is it true, as the comment in the code and the section above say, that no
+text is left unread without a refusal; `4c5f718` still had this exception. That
+covers text the scan is given. The classes under "Outside this guard" remain.
+
+**Checks on this code:** the workflows and actions of `origin/main`,
+Consiliency/pmcp#560 and Consiliency/pmcp#606 give no refusal, and no verdict
+changes on the 2,533 recorded texts or the 1,434 real steps. The Bash generator now
+also makes words of this shape: 17,330 accepted commands were run in live bash with
+a harmless stub and none wrote, while `4c5f718` accepted 1,515 writes among 2,808.
+30 hostile shapes at 30, 60 and 120 KB grow no faster than about linearly. 1,922
+guard-test cases that need no fixture pass, as do the 67 with the mutation helper
+and all 171 mutation rows. The control set has 188 rows; its hosted result at this
+code belongs in the pull request.
