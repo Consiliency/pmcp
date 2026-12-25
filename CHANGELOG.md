@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A `resources` deny pattern now also refuses reads of resources the server does not list** (see Consiliency/pmcp#522). `A::file:///secret.txt` did not stop a qualified read of `file:///./secret.txt`, which many servers read as the same file. If a deny pattern in your policy or the project's could match a server, a read of anything that server does not list is refused with `Resource blocked by policy`, and nothing is sent to the server. A pattern without a literal server part (`*::*.env`, `file:///x`, `file:///x::y`) counts for every server. Listed resources that no pattern matches read as before. Allow patterns are unchanged: `..` can still get past `A::file:///public/*`. To read unlisted resources of a server again, name the other servers literally in your deny patterns, or remove the pattern. See [After 4.0.1](MIGRATING.md#after-401).
 - Ordinary startup instructions now respect disabled and custom workflow guidance even when no tools are indexed. Generated workflow hints follow the gateway control policy.
 - **A tool call no longer starts a server without its required credential** (see Consiliency/pmcp#507 and Consiliency/pmcp#496). `gateway.invoke` and `gateway.describe` look the key up again before they start a lazy server:
   - Missing key: nothing starts, and the answer is `missing_auth` with the variable names and the next step. pmcp used to start the server without the key, or with a deleted one.

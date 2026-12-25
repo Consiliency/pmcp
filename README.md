@@ -1275,22 +1275,31 @@ even when the `resources` policy alone would allow it, and every resource the
 server lists it. A resource being absent from `resources/list` does not stop
 it being read; the server decides what it returns for the URI. To restrict
 resource reads, deny the server in `servers`, or give `resources` an allowlist
-of exact `server::uri` IDs.
+of exact `server::uri` IDs. A `resources` deny pattern also closes unlisted
+reads, as described next.
 
 Resource allow and deny patterns are globs matched against the `server::uri`
 text exactly as the read spells the URI. The gateway does not normalize a URI
 before matching it. So:
 
-- a denylist entry for one spelling does not cover another spelling the
-  server treats as the same resource. With `A::file:///secret.txt` denied,
-  `file:///./secret.txt`, `file:////secret.txt`, `file://localhost/secret.txt`
-  and `file:///%73ecret.txt` can still be read from `A` through a qualified
-  URI;
+- a deny pattern in the operator's or the project's policy also refuses every
+  read of a resource the server does **not** list, on each server the pattern
+  could match. With `A::file:///secret.txt` denied, `file:///./secret.txt`,
+  `file:////secret.txt`, `file://localhost/secret.txt` and
+  `file:///%73ecret.txt` are refused with `Resource blocked by policy`, and so
+  is any other URI that `A` does not list. What `A` lists and no pattern
+  matches still reads. A pattern whose server part is not literal text
+  (`*::*.env`, `git*::file:///x`) or is missing (`file:///x`, `file:///x::y`)
+  counts for every server. Text with a `:` before the first `::` is read as a
+  URI, so a pattern for a server whose name has a colon counts for every server
+  too;
+- if the server itself *lists* a second spelling of a denied resource, that
+  spelling needs its own deny pattern;
 - a `*` in an allowlist entry also matches `..` segments:
   `A::file:///public/*` admits `file:///public/../private.txt`.
 
 Denying the server, or allowlisting exact IDs without a wildcard, are the
-reliable controls.
+strictest controls.
 
 **What is preserved.** A listed resource keeps its `title`, `mimeType`,
 declared `size`, `icons`, `annotations` and `_meta`; a returned content item

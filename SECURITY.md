@@ -174,15 +174,19 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   and `resources` lists) it can name any URI at any known server that is
   online, listed or not, so a resource missing from the listing is not
   protected from being read. Deny the server, or allowlist exact
-  `server::uri` IDs, to restrict reads.
+  `server::uri` IDs, to restrict reads. A `resources` deny pattern that could
+  match a server also refuses every unlisted read of that server.
 - **Resource policy matches URI text**: `resources` allow and deny patterns
   are globs over the `server::uri` text as the read spells it. URIs are not
-  normalized, so denying one spelling does not deny another spelling the
-  server treats as the same resource (`file:///./x`, `file:////x`,
-  `file://localhost/x`, a percent-encoded character), and a `*` in an
-  allowlist entry also matches `..` segments. Such a spelling can be read
-  through a qualified URI. Denying the server, or allowlisting exact IDs
-  without a wildcard, are the reliable controls.
+  normalized. A deny pattern therefore also refuses every read of a resource
+  the server does not list, on each server the pattern could match, so another
+  spelling of a denied resource (`file:///./x`, `file:////x`,
+  `file://localhost/x`, a percent-encoded character) is refused unless the
+  server lists that spelling itself. Allow patterns get no such protection: a
+  `*` in an allowlist entry also matches `..` segments, so
+  `A::file:///public/*` admits `file:///public/../private.txt` through a
+  qualified URI. Denying the server, or allowlisting exact IDs without a
+  wildcard, are the strictest controls.
 - **Resource text** gets exact-value redaction of registered secrets, the
   output size cap and the patterns the policy's `redaction.patterns` lists.
   The built-in redaction rules of tool output (the default patterns and the

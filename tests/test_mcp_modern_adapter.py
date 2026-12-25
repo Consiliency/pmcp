@@ -3822,6 +3822,28 @@ async def _p2_resource_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) 
     assert [c.text for c in result.contents] == ["doc-body"]
 
 
+async def _p2_unlisted_resource_deny(
+    gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch
+) -> None:
+    # Another spelling of a denied resource is not listed, so the deny rule
+    # refuses it before the read is sent (Consiliency/pmcp#522).
+    from pmcp.resource_routing import qualify_resource_uri
+
+    await enabled(gw, peer, ("resources/read",))
+    denylist = gw.server._policy_manager._policy.resources.denylist
+    denylist.append("peer::mem://secret")
+    for spelling in ("mem://./secret", "mem://no-such-resource"):
+        assert await _read_wire(gw, qualify_resource_uri("peer", spelling)) == (
+            -31004,
+            ADAPTER_MESSAGE,
+            {"reason": "access_denied"},
+        )
+    assert peer.calls("resources/read") == []
+    # What the peer lists still reads by its qualified URI.
+    result = await _read_wire(gw, qualify_resource_uri("peer", "mem://doc"))
+    assert [c.text for c in result.contents] == ["doc-body"]
+
+
 async def _p2_prompt_policy(gw: Gateway, peer: Peer, _mp: pytest.MonkeyPatch) -> None:
     await enabled(gw, peer, ("prompts/get",))
     gw.server._policy_manager._policy.prompts.denylist.append("peer::greet")
@@ -3885,6 +3907,7 @@ PART2 = {
     "new_schema": _p2_new_schema,
     "subscriptions": _p2_subscriptions,
     "resource_policy": _p2_resource_policy,
+    "unlisted_resource_deny": _p2_unlisted_resource_deny,
     "prompt_policy": _p2_prompt_policy,
     "audit_policy": _p2_audit_policy,
     "audit_route": _p2_audit_route,

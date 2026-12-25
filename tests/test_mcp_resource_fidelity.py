@@ -60,6 +60,7 @@ from pmcp.resource_routing import (
     resolve_resource_uri,
     safe_resource_meta,
 )
+from pmcp.policy.policy import PolicyManager
 from pmcp.server import GatewayServer, _described_errors
 from pmcp.types import (
     GatewayPolicy,
@@ -768,6 +769,132 @@ async def test_unlisted_unknown_or_denied_origin_never_dispatches(
         with pytest.raises(UnknownResource):
             await gw.manager.read_resource(descriptor)
     assert gw.calls == [] and gw.connects == []
+
+
+#: Spellings of `file:///secret.txt` a server may read as that same file, and
+#: which a deny pattern for the plain spelling does not match.
+_OTHER_SPELLINGS = [
+    "file:///./secret.txt",
+    "file:////secret.txt",
+    "file://localhost/secret.txt",
+    "file:///%73ecret.txt",
+    "file:///public/../secret.txt",
+    "FILE:///secret.txt",
+]
+
+
+@pytest.mark.parametrize("scope", ["user", "project"])
+@pytest.mark.parametrize("spelling", _OTHER_SPELLINGS)
+async def test_unlisted_spelling_cannot_pass_a_resource_deny(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, spelling: str
+) -> None:
+    """A deny rule in either policy stops every unlisted read of the server it
+    names, whatever the read's spelling (Consiliency/pmcp#522)."""
+    secret = "file:///secret.txt"
+    public = "file:///public.txt"
+    deny = {"resources": {"denylist": [f"A::{secret}"]}}
+    gw = Gateway(
+        tmp_path,
+        monkeypatch,
+        {"A": [_entry(secret), _entry(public)], "B": []},
+        policy=deny if scope == "user" else None,
+    )
+    if scope == "project":
+        gw.server._policy_manager._project_policy = GatewayPolicy.model_validate(deny)
+
+    refusals = set()
+    for uri in (
+        qualify_resource_uri("A", spelling),
+        # Listed and denied, and unlisted with no such file: one answer, so
+        # it does not say which of them exists.
+        qualify_resource_uri("A", secret),
+        qualify_resource_uri("A", "file:///no/such/file"),
+    ):
+        with pytest.raises(ValueError) as caught:
+            await gw.read(uri)
+        refusals.add((type(caught.value), str(caught.value)))
+    assert {text for _, text in refusals} == {"Resource blocked by policy"}
+    assert len(refusals) == 1
+    assert gw.calls == [] and gw.connects == []
+
+    # What A lists and no rule denies still reads, in both forms.
+    await gw.read(public)
+    await gw.read(qualify_resource_uri("A", public))
+    assert gw.calls == [("A", "resources/read", public)] * 2
+    # A rule that names A says nothing about B.
+    gw.calls.clear()
+    await gw.read(qualify_resource_uri("B", spelling))
+    assert gw.calls == [("B", "resources/read", spelling)]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "server", "allowed"),
+    [
+        ("A::file:///secret.txt", "A", False),
+        ("A::*", "A", False),
+        ("A::file:///secret.txt", "B", True),
+        # Matching is case-sensitive, as everywhere in the policy.
+        ("a::file:///secret.txt", "A", True),
+        # One name is a prefix of the other.
+        ("AB::file:///x", "A", True),
+        ("A::file:///x", "AB", True),
+        # No literal server part: every server.
+        ("*", "A", False),
+        ("*::*.env", "A", False),
+        ("*secret*", "A", False),
+        ("B*::file:///x", "A", False),
+        ("[B]::file:///x", "A", False),
+        ("file:///secret.txt", "A", False),
+        ("::file:///secret.txt", "A", False),
+        # A URI that contains the separator still names no server.
+        ("file:///x::y", "A", False),
+        ("file:///x::*", "A", False),
+        ("urn:x::y", "A", False),
+        # So a name with a colon, legal for a server, counts for every server.
+        ("a:b::file:///x", "a:b", False),
+        ("a:b::file:///x", "A", False),
+        # Other names a server can have are literal server parts.
+        ("io.example/my server-1::file:///x", "io.example/my server-1", False),
+        ("io.example/my server-1::file:///x", "A", True),
+        ("A:::x", "A:", False),
+        ("A:::x", "B", True),
+        # A server's name may itself contain the separator.
+        ("A::B::file:///x", "A::B", False),
+        ("A::B::file:///x", "A", False),
+        ("A::*", "A::B", False),
+        ("A::C::file:///x", "A::B", True),
+        # The gateway's own guidance and Skills files.
+        ("pmcp::skill://pmcp/*", "A", True),
+    ],
+)
+def test_which_servers_a_deny_pattern_closes_to_unlisted_reads(
+    tmp_path: Path, pattern: str, server: str, allowed: bool
+) -> None:
+    policy_file = tmp_path / "policy.yaml"
+    policy_file.write_text(json.dumps({"resources": {"denylist": [pattern]}}))
+    manager = PolicyManager(policy_file, project_root=tmp_path)
+    assert manager.is_unlisted_resource_allowed(server) is allowed
+    # Never laxer than the glob itself: an ID the pattern matches is closed.
+    if not manager.is_resource_allowed(f"{server}::file:///x"):
+        assert not allowed
+
+
+async def test_unlisted_read_is_open_without_a_resource_deny(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allow patterns do not close unlisted reads, and `..` still passes an
+    allow glob: documented, and out of scope for Consiliency/pmcp#522."""
+    gw = Gateway(
+        tmp_path,
+        monkeypatch,
+        {"A": []},
+        policy={"resources": {"allowlist": ["A::file:///public/*"]}},
+    )
+    climbing = "file:///public/../private.txt"
+    await gw.read(qualify_resource_uri("A", climbing))
+    assert gw.calls == [("A", "resources/read", climbing)]
+    with pytest.raises(ValueError, match="^Resource blocked by policy$"):
+        await gw.read(qualify_resource_uri("A", "file:///private.txt"))
 
 
 @pytest.mark.parametrize("scope", ["user", "project"])
