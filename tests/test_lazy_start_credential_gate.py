@@ -25,7 +25,11 @@ from typing import Any
 
 import pytest
 
-from pmcp.client.manager import ClientManager
+from pmcp.client.manager import (
+    ClientManager,
+    StartRefusedError,
+    next_lifecycle_request,
+)
 from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
@@ -118,6 +122,8 @@ def _assert_refused_missing(out: Any) -> None:
     assert {NAMESPACED, LEGACY} <= set(out.missing_env_vars)
     assert out.next_step.startswith("gateway.auth_connect(server_name='brightdata')")
     assert NAMESPACED in " ".join(out.errors or [])
+    if out.errors[0].startswith("{"):  # a tool call's
+        assert json.loads(out.errors[0])["retryable"] is True
 
 
 @pytest.fixture(params=["manifest", "configured"])
@@ -284,6 +290,7 @@ def test_a_server_the_policy_denies_is_not_started_by_a_tool_call(
         monkeypatch.setattr(policy, "is_server_allowed", lambda _name: False)
         out = await _invoke(tools)
         assert not out.ok and out.auth_state == "policy_denied"
+        assert json.loads(out.errors[0])["retryable"] is False
         assert npx.spawns() == []
         await manager.disconnect_all()
 
@@ -779,11 +786,27 @@ def _assert_stopped(manager: ClientManager, out: Any) -> None:
     assert "brightdata" not in manager.get_connected_configs()
 
 
+#: What the operator's overlay sets for the server besides its stored key: it
+#: must not keep a server that has the deleted key. (The reference cannot be
+#: resolved: there is no token.)
+_with_overlay = pytest.mark.parametrize(
+    "own",
+    [
+        pytest.param(None, id="no overlay"),
+        pytest.param("overlay-value", id="overlay value"),
+        pytest.param(REF, id="overlay reference"),
+    ],
+)
+
+
+@_with_overlay
 @pytest.mark.parametrize("action", ["connect", "restart"])
 def test_a_deleted_key_stops_a_server_that_is_being_replaced(
-    host: Host, npx: Npx, action: str
+    host: Host, npx: Npx, action: str, own: str | None
 ) -> None:
     """The previous instance is being taken down, and its status says OFFLINE."""
+    if own is not None:
+        _own_value(host, opted=True, value=own)
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(200, 200)
@@ -810,7 +833,7 @@ def test_a_deleted_key_stops_a_server_that_is_being_replaced(
         stopping = asyncio.create_task(
             getattr(tools, f"{action}_server")({"server_name": "brightdata"})
         )
-        await asked.wait()
+        await asyncio.wait_for(asked.wait(), timeout=10)  # a hang guard
         release.set()
         assert (await adopting).status == "complete"
         _assert_stopped(manager, await stopping)
@@ -820,10 +843,14 @@ def test_a_deleted_key_stops_a_server_that_is_being_replaced(
     _run(scenario())
 
 
+@_with_overlay
+@pytest.mark.parametrize("action", ["connect", "restart"])
 def test_a_deleted_key_stops_a_server_whose_adoption_waits_for_the_lock(
-    host: Host, npx: Npx
+    host: Host, npx: Npx, action: str, own: str | None
 ) -> None:
     """Nothing is registered for the server yet, and its status is not there."""
+    if own is not None:
+        _own_value(host, opted=True, value=own)
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(200)
@@ -839,14 +866,78 @@ def test_a_deleted_key_stops_a_server_whose_adoption_waits_for_the_lock(
         host.write_store("UNRELATED=x\n")
         asked = _announce(tools, "_stop_without_credential")
         stopping = asyncio.create_task(
-            tools.connect_server({"server_name": "brightdata"})
+            getattr(tools, f"{action}_server")({"server_name": "brightdata"})
         )
-        await asked.wait()
+        await asyncio.wait_for(asked.wait(), timeout=10)  # a hang guard
         manager._lifecycle_lock.release()
         assert (await adopting).status == "complete"
         assert (await stopping).auth_state == "missing_auth"
         assert not manager.is_server_online("brightdata")
         assert "brightdata" not in manager.get_connected_configs()
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@_with_overlay
+@pytest.mark.parametrize("action", ["connect", "restart"])
+def test_a_deleted_key_stops_an_adoption_that_is_about_to_get_the_lock(
+    host: Host, npx: Npx, action: str, own: str | None
+) -> None:
+    """The lock is released, and the adoption has not run since."""
+    if own is not None:
+        _own_value(host, opted=True, value=own)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        job_id = await _install(host, npx)
+        await manager._lifecycle_lock.acquire()
+        adopting = asyncio.create_task(tools.provision_status({"job_id": job_id}))
+        await eventually(lambda: bool(manager._lifecycle_lock._waiters))
+        host.write_store("UNRELATED=x\n")
+        manager._lifecycle_lock.release()
+        assert not manager._lifecycle_lock.locked()
+        out = await getattr(tools, f"{action}_server")({"server_name": "brightdata"})
+        assert out.auth_state == "missing_auth"
+        await adopting
+        assert not manager.is_server_online("brightdata")
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("action", ["connect", "restart"])
+@pytest.mark.parametrize("own", ["overlay-value", REF])
+def test_a_deleted_key_stops_a_start_that_has_no_client_yet(
+    host: Host, npx: Npx, action: str, own: str
+) -> None:
+    """As between two attempts of a start: only the manager knows of it."""
+    _own_value(host, opted=True, value=own)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        (call,), release = await _calls_in_one_start(host, manager, tools, 1)
+        assert "brightdata" not in manager.get_connected_configs()
+        asked = _announce(tools, "_stop_without_credential")
+        asking = asyncio.create_task(
+            getattr(tools, f"{action}_server")({"server_name": "brightdata"})
+        )
+        await asyncio.wait_for(asked.wait(), timeout=10)  # a hang guard
+        release.set()
+        assert (await asking).auth_state == "missing_auth"
+        assert not (await call).ok
+        assert not manager.is_server_online("brightdata")
         assert npx.spawns() == [KEY]
         await manager.disconnect_all()
 
@@ -991,10 +1082,17 @@ def test_a_call_that_resolves_its_key_during_the_stop_is_refused(
 
 
 async def _calls_in_one_start(
-    host: Host, manager: ClientManager, tools: GatewayTools, calls: int
+    host: Host,
+    manager: ClientManager,
+    tools: GatewayTools,
+    calls: int,
+    *,
+    tool: str = TOOL,
+    store: str = "UNRELATED=x\n",
 ) -> tuple[list[asyncio.Task[Any]], asyncio.Event]:
     """That many calls waiting for one start, whose key was deleted while it
-    connects. The connect goes on when the event is set."""
+    connects (``store``: what is stored then). The connect goes on when the
+    event is set."""
     connecting, release = asyncio.Event(), asyncio.Event()
     connect = manager._connect_with_retry
 
@@ -1015,10 +1113,10 @@ async def _calls_in_one_start(
 
     manager.ensure_connected = counted  # type: ignore[method-assign]
     for _ in range(calls):
-        waiting.append(asyncio.create_task(_invoke(tools)))
+        waiting.append(asyncio.create_task(_invoke(tools, tool)))
     await connecting.wait()
     await eventually(lambda: joined == calls)
-    host.write_store("UNRELATED=x\n")
+    host.write_store(store)
     return waiting, release
 
 
@@ -1186,11 +1284,18 @@ def test_a_server_that_is_not_running_is_left_as_it_was(
     _run(scenario())
 
 
+@_with_overlay
 @pytest.mark.parametrize("change", ["deleted", "replaced"])
 def test_an_update_does_not_restart_with_a_key_that_has_changed(
-    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch, change: str
+    host: Host,
+    npx: Npx,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    own: str | None,
 ) -> None:
     """The key changes after the update's last look at the configuration."""
+    if own is not None:
+        _own_value(host, opted=True, value=own)
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(200)
@@ -1726,7 +1831,13 @@ def _own_value(host: Host, *, opted: bool = False, value: str = _OWN) -> None:
     """The operator's overlay sets the variable the server reads."""
     overlay = host.home / ".pmcp" / "manifest.yaml"
     overlay.parent.mkdir()
-    entry = {**_PRIVATE, "secret_key": NAMESPACED, "resolve_secret_refs": True}
+    run = ["npx", *_PRIVATE["args"]]
+    entry = {
+        **_PRIVATE,
+        "secret_key": NAMESPACED,
+        "resolve_secret_refs": True,
+        "install": {"linux": run, "mac": run},
+    }
     overlay.write_text(
         _overlay(
             servers={"brightdata": entry} if opted else {},
@@ -1958,6 +2069,434 @@ def test_a_server_that_is_not_running_answers_for_the_overlays_reference(
             assert not out.ok and out.auth_state == "credential_unavailable"
             assert reason in " ".join(out.errors or [])
             assert npx.spawns() == []
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# The key is deleted while the server starts with it
+# --------------------------------------------------------------------------- #
+
+
+@_with_overlay
+@pytest.mark.parametrize("action", ["connect", "restart"])
+def test_a_request_that_read_the_key_before_it_was_deleted_does_not_keep_it(
+    host: Host, npx: Npx, action: str, own: str | None
+) -> None:
+    """A connect or restart waits behind the start, and has read the key too."""
+    if own is not None:
+        _own_value(host, opted=True, value=own)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200, 200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        (call,), release = await _calls_in_one_start(
+            host, manager, tools, 1, store=f"{NAMESPACED}={KEY}\n"
+        )
+        asking = asyncio.create_task(
+            getattr(tools, f"{action}_server")({"server_name": "brightdata"})
+        )
+        await eventually(lambda: bool(manager._lifecycle_lock._waiters))
+        host.write_store("UNRELATED=x\n")
+        release.set()
+        assert (await call).auth_state == "missing_auth"
+        await asking
+        assert not manager.is_server_online("brightdata")
+        assert "brightdata" not in manager.get_connected_configs()
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_the_overlays_value_counts_once_a_stop_has_ended_what_had_the_key(
+    host: Host, npx: Npx
+) -> None:
+    """The server was never started, only registered, with the deleted key."""
+    _own_value(host)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        host.write_store("UNRELATED=x\n")
+        name = {"server_name": "brightdata"}
+        assert (await tools.connect_server(name)).auth_state == "missing_auth"
+        assert npx.spawns() == []
+        assert (await tools.connect_server(name)).ok
+        assert npx.spawns() == [_OWN]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_stop_does_not_cover_a_later_start_with_the_same_key(
+    host: Host, npx: Npx
+) -> None:
+    """The key comes back after the stop, and is deleted during a new start."""
+    _own_value(host)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        name = {"server_name": "brightdata"}
+        host.write_store("UNRELATED=x\n")
+        assert (await tools.connect_server(name)).auth_state == "missing_auth"
+        host.write_store(f"{NAMESPACED}={KEY}\n")
+        (call,), release = await _calls_in_one_start(host, manager, tools, 1)
+        asking = asyncio.create_task(tools.connect_server(name))
+        await eventually(lambda: bool(manager._lifecycle_lock._waiters))
+        release.set()
+        assert (await asking).auth_state == "missing_auth"
+        assert not (await call).ok
+        assert not manager.is_server_online("brightdata")
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+_OURS, _OTHER = "OPENAI_API_KEY", "ANTHROPIC_API_KEY"
+_BROWSER = {"server_name": "browser-use"}
+
+
+@pytest.fixture
+def browser(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """browser-use, which may run with either key and is given the first."""
+    for key in (_OURS, _OTHER):
+        monkeypatch.delenv(key, raising=False)
+    overlay = host.home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    entry = {**_BRIGHT, "requires_api_key": True, "env_var": _OURS}
+    overlay.write_text(_overlay(servers={"browser-use": entry}))
+    host.write_store(f"{_OURS}={KEY}\n{_OTHER}={KEY2}\n")
+    _start(host)
+    return host
+
+
+async def _browser_call(
+    host: Host, store: str
+) -> tuple[ClientManager, GatewayTools, asyncio.Task[Any], asyncio.Event]:
+    """A tool call that starts browser-use, and what is stored meanwhile."""
+    manager = ClientManager(project_root=host.root)
+    tools = _tools(manager, host)
+    assert (await tools.refresh({"reason": "test"})).ok
+    (call,), release = await _calls_in_one_start(
+        host, manager, tools, 1, tool="browser-use::search", store=store
+    )
+    return manager, tools, call, release
+
+
+def test_a_key_deleted_during_a_start_counts_although_another_would_do(
+    browser: Host, npx: Npx
+) -> None:
+    async def scenario() -> None:
+        manager, tools, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        release.set()
+        out = await call
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert "The running instance was stopped" in out.errors[0]
+        assert out.next_step.startswith("gateway.connect_server(")
+        assert "browser-use" not in manager.get_connected_configs()
+        assert KEY not in out.model_dump_json() and KEY2 not in out.model_dump_json()
+
+        assert (await tools.connect_server(_BROWSER)).ok
+        running = manager.get_connected_configs()["browser-use"]
+        assert _OURS not in _env(running)
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_later_restart_is_not_undone_for_the_deleted_key(
+    browser: Host, npx: Npx, force: bool
+) -> None:
+    """It needs no stop: it starts the server without that key, and lasts."""
+
+    async def scenario() -> None:
+        manager, tools, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        asking = asyncio.create_task(tools.restart_server({**_BROWSER, "force": force}))
+        await eventually(lambda: bool(manager._lifecycle_lock._waiters))
+        release.set()
+        assert (await asking).ok
+        await call
+        running = manager.get_connected_configs()["browser-use"]
+        assert manager.is_server_online("browser-use")
+        assert _OURS not in _env(running)
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_the_stop_for_a_deleted_key_gives_way_to_a_restart_that_took_effect(
+    browser: Host, npx: Npx
+) -> None:
+    """The server is the restart's then, and the call goes on with it."""
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=browser.root)
+        tools = _tools(manager, browser)
+        assert (await tools.connect_server(_BROWSER)).ok
+        request = next_lifecycle_request()
+        assert (await tools.restart_server(_BROWSER)).ok
+        browser.write_store(f"{_OTHER}={KEY2}\n")
+        await tools._recheck_lazy_start("browser-use", request)
+        assert manager.is_server_online("browser-use")
+        with pytest.raises(StartRefusedError):
+            await tools._recheck_lazy_start("browser-use", next_lifecycle_request())
+        assert not manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        pytest.param(f"{_OURS}={KEY}\n", id="the other key deleted"),
+        pytest.param(f"{_OURS}={KEY}\n{_OTHER}=new\n", id="the other key replaced"),
+        pytest.param(None, id="unreadable"),
+    ],
+)
+def test_a_start_whose_own_key_is_not_known_to_be_deleted_goes_on(
+    browser: Host, npx: Npx, store: str | None
+) -> None:
+    async def scenario() -> None:
+        manager, _tools_, call, release = await _browser_call(browser, store or "")
+        if store is None:
+            browser.store.unlink()
+            browser.store.mkdir()
+        release.set()
+        assert (await call).ok
+        assert manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_busy_server_with_the_deleted_key_is_not_reported_as_stopped(
+    browser: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        manager, _tools_, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        with monkeypatch.context() as busy:
+            busy.setattr(manager, "get_pending_requests", lambda *_args: [object()])
+            release.set()
+            out = await call
+        assert not out.ok
+        assert "stopped" not in out.errors[0]
+        assert "still uses the removed credential" in out.next_step
+        assert manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# The overlay's value is the only one: a tool call, connect and restart agree
+# --------------------------------------------------------------------------- #
+
+
+async def _start_by(tools: GatewayTools, starter: str) -> Any:
+    if starter == "invoke":
+        return await _invoke(tools)
+    call = getattr(tools, f"{starter}_server")
+    return await call({"server_name": "brightdata"})
+
+
+_STARTERS = ["invoke", "connect", "restart"]
+
+
+@pytest.mark.parametrize("opted", [False, True])
+@pytest.mark.parametrize("starter", _STARTERS)
+def test_every_start_accepts_the_overlays_own_value(
+    host: Host, npx: Npx, starter: str, opted: bool
+) -> None:
+    _own_value(host, opted=opted)
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        out = await _start_by(tools, starter)
+        assert out.ok, out
+        assert _OWN not in out.model_dump_json()
+        assert npx.spawns() == [_OWN]
+        assert manager.is_server_online("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("starter", _STARTERS)
+@pytest.mark.parametrize(
+    ("value", "state"),
+    [("${X}", "missing_auth"), ("", "missing_auth"), (REF, "credential_unavailable")],
+)
+def test_no_start_accepts_an_overlay_without_a_usable_value(
+    host: Host, npx: Npx, starter: str, value: str, state: str
+) -> None:
+    _own_value(host, opted=True, value=value)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        host.write_store("UNRELATED=x\n")
+        if starter != "invoke":  # The registered config still had the key.
+            out = await _start_by(tools, starter)
+            assert not out.ok and out.auth_state == "missing_auth"
+        out = await _start_by(tools, starter)
+        assert not out.ok and out.auth_state == state
+        assert npx.spawns() == []
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("starter", _STARTERS)
+def test_no_start_accepts_the_value_of_an_unapproved_project_overlay(
+    host: Host, npx: Npx, starter: str
+) -> None:
+    overlay = host.root / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    overlay.write_text(_overlay(server_env={"brightdata": {LEGACY: _OWN}}))
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        out = await _start_by(tools, starter)
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert npx.spawns() == []
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("starter", ["connect", "restart"])
+def test_a_remote_server_does_not_take_its_key_from_the_overlays_server_env(
+    host: Host, npx: Npx, starter: str
+) -> None:
+    """It would never get it: a remote server has no environment."""
+    overlay = host.home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    entry = {
+        "description": "Bright Data",
+        "keywords": ["brightdata"],
+        "url": "https://mcp.example.com/mcp",
+        "requires_api_key": True,
+        "env_var": LEGACY,
+    }
+    overlay.write_text(
+        _overlay(
+            servers={"brightdata": entry}, server_env={"brightdata": {LEGACY: _OWN}}
+        )
+    )
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        server = load_manifest(project_root=host.root).get_server("brightdata")
+        assert server is not None and server.url
+        assert server.extra_env == {LEGACY: _OWN}
+        out = await _start_by(_tools(manager, host), starter)
+        assert not out.ok and out.auth_state == "missing_auth"
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_an_overlay_value_does_not_adopt_an_installation_with_the_deleted_key(
+    host: Host, npx: Npx
+) -> None:
+    _own_value(host)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        job_id = await _install(host, npx)
+        host.write_store("UNRELATED=x\n")
+        polled = await tools.provision_status({"job_id": job_id})
+        assert polled.status == "failed"
+        assert "brightdata" not in manager.get_connected_configs()
+        assert npx.spawns() == [KEY]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    "force", [None, False, True], ids=["connect", "restart", "forced"]
+)
+@pytest.mark.parametrize(
+    ("value", "token"),
+    [
+        pytest.param(_OWN, False, id="value"),
+        pytest.param(REF, False, id="reference without a token"),
+        pytest.param("op://bad", False, id="malformed reference"),
+        pytest.param(REF, True, id="resolvable reference"),
+    ],
+)
+def test_an_overlay_value_does_not_leave_the_deleted_key_running(
+    host: Host, npx: Npx, force: bool | None, value: str, token: bool
+) -> None:
+    """The server is stopped whether or not the overlay's value can be used,
+    and the next connect starts it with that value."""
+    if token:
+        host.write_token()
+    _own_value(host, opted=True, value=value)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200, 200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.connect_server({"server_name": "brightdata"})).ok
+        host.write_store("UNRELATED=x\n")
+        name = {"server_name": "brightdata"}
+        if force is None:
+            out = await tools.connect_server(name)
+        else:
+            out = await tools.restart_server({**name, "force": force})
+        _assert_stopped(manager, out)
+        assert not (await _invoke(tools)).ok
+        assert npx.spawns() == [KEY]
+
+        out = await tools.connect_server(name)
+        if value == _OWN or token:
+            assert out.ok, out
+            assert npx.spawns() == [KEY, VALUE if token else _OWN]
+        else:
+            assert out.auth_state == "credential_unavailable"
+            assert npx.spawns() == [KEY]
         await manager.disconnect_all()
 
     _run(scenario())

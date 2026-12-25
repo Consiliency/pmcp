@@ -483,6 +483,19 @@ def requires_credential(
     return credential_requirement(server, child_env=child_env).required
 
 
+def has_own_credential(server: Any) -> bool:
+    """Does the definition itself give the server its credential?
+
+    Its ``extra_env`` (an overlay's ``server_env``) sets the variable the
+    server reads, to a usable value. The server then starts without a stored
+    key. Not for a remote server: ``extra_env`` never reaches one.
+    """
+    if getattr(server, "url", None):
+        return False
+    env = getattr(server, "extra_env", None) or {}
+    return is_usable_credential_value(env.get(getattr(server, "env_var", None)))
+
+
 def _category_keyword_norms(server: ServerConfig) -> list[str]:
     """``server``'s normalized keywords, or none if they are unusable.
 
