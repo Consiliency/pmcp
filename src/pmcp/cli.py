@@ -87,6 +87,10 @@ from logging.handlers import RotatingFileHandler
 
 LOG_DIR = Path(".pmcp/logs")
 LOG_FILE = LOG_DIR / "gateway.log"
+#: How many rotated files (``gateway.log.1`` is the newest) are kept.
+_LOG_BACKUPS = 5
+#: What ``PMCP_LOG_LEVEL`` may hold, in any case.
+_LOG_LEVEL_VALUES = ("debug", "info", "warn", "warning", "error", "critical")
 
 
 class _JsonFormatter(logging.Formatter):
@@ -135,7 +139,7 @@ def setup_logging(
             file_handler = RotatingFileHandler(
                 LOG_FILE,
                 maxBytes=1024 * 1024,  # 1MB
-                backupCount=5,
+                backupCount=_LOG_BACKUPS,
             )
             file_handler.setLevel(log_level)
             file_handler.setFormatter(formatter)
@@ -1991,6 +1995,19 @@ class _LogLevelFilter:
         return level if isinstance(level, str) else None
 
 
+def _print_log_line(line: str) -> None:
+    """Print a line of the log, whatever the output's encoding lacks.
+
+    A character it cannot encode is shown as its backslash escape. U+FFFD is a
+    common one: it stands for the bytes of the log that are not text.
+    """
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding
+        print(line.encode(encoding, "backslashreplace").decode(encoding))
+
+
 async def run_logs(args: argparse.Namespace) -> None:
     """View gateway logs."""
 
@@ -2012,31 +2029,59 @@ async def run_logs(args: argparse.Namespace) -> None:
         return True
 
     def read_last_lines(n: int) -> list[str]:
-        """The last n lines that match, however far back they are."""
-        with open(LOG_FILE, errors="replace") as f:
-            lines = [line.rstrip() for line in f if filter_line(line)]
-        return lines[-n:]
+        """The last n lines that match, however far back they are.
+
+        The rotated files come first, oldest to newest, so the filter sees the
+        records in the order they were written. A negative n leaves out that
+        many of the first lines.
+        """
+        rotated = [
+            LOG_FILE.with_name(f"{LOG_FILE.name}.{number}")
+            for number in range(_LOG_BACKUPS, 0, -1)
+        ]
+        lines: list[str] = []
+        for path in [*rotated, LOG_FILE]:
+            try:
+                with open(path, errors="replace") as f:
+                    lines += [line.rstrip() for line in f if filter_line(line)]
+            except FileNotFoundError:
+                continue  # never written, or a rotation just moved it
+            except OSError:
+                if path == LOG_FILE:
+                    raise
+                print(f"Skipped {path}: it could not be read.", file=sys.stderr)
+        return lines[-n:] if n else []
+
+    def log_size() -> int:
+        """The current file's size; 0 while a rotation is replacing it."""
+        try:
+            return LOG_FILE.stat().st_size
+        except FileNotFoundError:
+            return 0
 
     # Show initial lines
     lines = read_last_lines(args.tail)
     for line in lines:
-        print(line)
+        _print_log_line(line)
 
     # Follow mode
     if args.follow:
         print("\n--- Following logs (Ctrl+C to stop) ---\n")
         try:
-            last_pos = LOG_FILE.stat().st_size
+            last_pos = log_size()
             while True:
                 await asyncio.sleep(0.5)
-                current_size = LOG_FILE.stat().st_size
+                current_size = log_size()
                 if current_size > last_pos:
-                    with open(LOG_FILE, errors="replace") as f:
-                        f.seek(last_pos)
-                        new_lines = f.readlines()
-                        for line in new_lines:
-                            if filter_line(line):
-                                print(line.rstrip())
+                    try:
+                        with open(LOG_FILE, errors="replace") as f:
+                            f.seek(last_pos)
+                            new_lines = f.readlines()
+                    except FileNotFoundError:  # rotated since its size was read
+                        new_lines, current_size = [], 0
+                    for line in new_lines:
+                        if filter_line(line):
+                            _print_log_line(line.rstrip())
                     last_pos = current_size
                 elif current_size < last_pos:
                     # File was rotated
@@ -3051,8 +3096,9 @@ async def run_server(args: argparse.Namespace) -> None:
 
     # Logging first: everything below can warn, and a warning logged before it
     # reaches stderr only, never gateway.log (Consiliency/pmcp#365).
-    if os.environ.get("PMCP_LOG_LEVEL"):
-        args.log_level = os.environ["PMCP_LOG_LEVEL"]
+    env_level = os.environ.get("PMCP_LOG_LEVEL")
+    if env_level:
+        args.log_level = env_level
     if args.debug:
         log_level = "debug"
     elif args.quiet:
@@ -3063,6 +3109,13 @@ async def run_server(args: argparse.Namespace) -> None:
     log_file = setup_logging(log_level, log_format=getattr(args, "log_format", "text"))
     _log_startup_store_notices(log_file)
     logger = logging.getLogger(__name__)
+    if env_level and env_level.lower() not in _LOG_LEVEL_VALUES:
+        # Never the value: whatever was put in the variable by mistake.
+        logger.warning(
+            "PMCP_LOG_LEVEL is not one of %s. Logging at %s.",
+            ", ".join(_LOG_LEVEL_VALUES),
+            logging.getLevelName(logging.getLogger().level),
+        )
 
     # Check environment variables. PMCP_CONFIG/PMCP_POLICY are trust-bearing and
     # are honoured only when the operator exported them (S-11); see

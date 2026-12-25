@@ -2800,7 +2800,8 @@ pmcp status --server playwright # Filter by server
 pmcp status --pending           # Include pending requests
 pmcp status --probe             # Actively connect to each configured server
 
-# View logs (reads .pmcp/logs/gateway.log in the current directory)
+# View logs (reads .pmcp/logs/gateway.log in the current directory, after its
+# rotated files gateway.log.5 to gateway.log.1)
 pmcp logs
 pmcp logs --follow              # Live tail
 pmcp logs --tail 100            # Last 100 matching lines (default 50)
