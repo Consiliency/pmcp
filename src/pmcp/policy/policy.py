@@ -649,6 +649,7 @@ class PolicyManager:
             failure = exception_text(e)
         else:
             logger.info(f"Loaded policy from {policy_path}")
+            self._warn_dead_gateway_denials(policy, policy_path)
             return policy
         if fatal:
             raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
@@ -826,12 +827,66 @@ class PolicyManager:
 
         Composed like every other boolean predicate: a project policy may take
         gateway controls away, and may never hand one back.
+
+        ``tool_name`` is the dotted name, whichever spelling the caller used
+        and the gateway advertises (Consiliency/pmcp#368).
         """
-        if not self._section_allows(self._policy.gateway_tools, tool_name):
+        if not self._gateway_section_allows(self._policy.gateway_tools, tool_name):
             return False
         if self._project_policy is None:
             return True
-        return self._section_allows(self._project_policy.gateway_tools, tool_name)
+        return self._gateway_section_allows(
+            self._project_policy.gateway_tools, tool_name
+        )
+
+    def _gateway_section_allows(self, section: _ListPolicy, tool_name: str) -> bool:
+        """`_section_allows`, where a denial may also be written as a gateway
+        that advertises ``gateway_invoke`` shows the tool.
+
+        Such a pattern matches no dotted name, so without this it would be a
+        denial that fails open. An allowlist takes the dotted name only: one
+        written the other way admits nothing.
+        """
+        if self._denies_gateway_tool(section.denylist, tool_name):
+            return False
+        return self._section_allows(section, tool_name)
+
+    def _denies_gateway_tool(self, denylist: list[str], tool_name: str) -> bool:
+        advertised = [p for p in denylist if self._matches_any(p, ["gateway_*"])]
+        return self._matches_any(tool_name, denylist) or self._matches_any(
+            tool_name.replace(".", "_"), advertised
+        )
+
+    def _warn_dead_gateway_denials(
+        self, policy: GatewayPolicy, policy_path: Path
+    ) -> None:
+        """Name each ``gateway_tools`` denial that denies no gateway tool, such
+        as ``*_provision`` or a misspelled name: it reads like a protection and
+        is none (Consiliency/pmcp#368)."""
+        denylist = policy.gateway_tools.denylist
+        if not denylist:
+            return
+        # Imported here: both modules import this one.
+        from pmcp.provision_gate import operator_safe
+        from pmcp.tools.handlers import GATEWAY_TOOL_INPUT_MODELS
+
+        dead = [
+            entry
+            for entry in denylist
+            if not any(
+                self._denies_gateway_tool([entry], name)
+                for name in GATEWAY_TOOL_INPUT_MODELS
+            )
+        ]
+        if not dead:
+            return
+        shown = ", ".join(operator_safe(entry[:80]) for entry in dead[:5])
+        more = f" and {len(dead) - 5} more" if len(dead) > 5 else ""
+        logger.warning(
+            f"Policy file {policy_path}: these gateway_tools denylist entries match "
+            f"no gateway tool and deny nothing: {shown}{more}. Write the dotted "
+            "name, such as gateway.provision."
+        )
 
     @property
     def explicit_policy(self) -> bool:

@@ -26,6 +26,7 @@ def get_prebuilt_summary(
     provisionable_categories: str | None = None,
     *,
     is_gateway_tool_allowed: Callable[[str], bool] | None = None,
+    spell_gateway_tools: Callable[[str], str] | None = None,
 ) -> str | None:
     """Try to build summary from pre-built cache.
 
@@ -36,6 +37,7 @@ def get_prebuilt_summary(
         custom_instructions: Custom L0 text replacing default workflow guidance
         provisionable_categories: Manifest examples for capability requests
         is_gateway_tool_allowed: Policy check for default control hints
+        spell_gateway_tools: Names gateway tools in the default hints as advertised
 
     Returns:
         Summary string if all servers found in cache, None otherwise
@@ -68,6 +70,7 @@ def get_prebuilt_summary(
         custom_instructions=custom_instructions,
         provisionable_categories=provisionable_categories,
         is_gateway_tool_allowed=is_gateway_tool_allowed,
+        spell_gateway_tools=spell_gateway_tools,
     )
 
 
@@ -79,6 +82,7 @@ async def generate_capability_summary(
     provisionable_categories: str | None = None,
     *,
     is_gateway_tool_allowed: Callable[[str], bool] | None = None,
+    spell_gateway_tools: Callable[[str], str] | None = None,
 ) -> str:
     """Generate a capability summary for MCP tools.
 
@@ -93,6 +97,7 @@ async def generate_capability_summary(
         custom_instructions: Custom L0 text replacing default workflow guidance
         provisionable_categories: Manifest examples for capability requests
         is_gateway_tool_allowed: Policy check for default control hints
+        spell_gateway_tools: Names gateway tools in the default hints as advertised
 
     Returns:
         Human-readable capability summary for MCP instructions
@@ -105,6 +110,7 @@ async def generate_capability_summary(
             custom_instructions=custom_instructions,
             provisionable_categories=provisionable_categories,
             is_gateway_tool_allowed=is_gateway_tool_allowed,
+            spell_gateway_tools=spell_gateway_tools,
         )
         if prebuilt:
             logger.info("Using pre-built capability summary from cache")
@@ -117,4 +123,5 @@ async def generate_capability_summary(
         custom_instructions=custom_instructions,
         provisionable_categories=provisionable_categories,
         is_gateway_tool_allowed=is_gateway_tool_allowed,
+        spell_gateway_tools=spell_gateway_tools,
     )

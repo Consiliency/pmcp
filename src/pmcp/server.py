@@ -56,6 +56,7 @@ from pmcp.env_store import (
     bind_project_root,
     credential_value,
     first_party_skills_setting,
+    host_safe_tool_names_enabled,
 )
 from pmcp.secret_registry import (
     install_log_redaction,
@@ -141,6 +142,12 @@ from pmcp.tools.handlers import (
     GATEWAY_TOOL_INPUT_MODELS,
     GatewayTools,
     get_gateway_tool_definitions,
+)
+from pmcp.tools.names import (
+    canonical_tool_name,
+    host_safe_text,
+    host_safe_tool,
+    respell_result,
 )
 from pmcp.tools.schema import gate_error_for, validate_at_gate
 from pmcp.types import (
@@ -562,6 +569,11 @@ def _modern_stage(
 class GatewayServer:
     """MCP Gateway Server."""
 
+    #: Advertise ``gateway_invoke`` instead of ``gateway.invoke``. Read once, at
+    #: construction: the tools and instructions a caller was given must not
+    #: change under it.
+    _host_safe_tool_names: bool = False
+
     def __init__(
         self,
         project_root: Path | None = None,
@@ -609,6 +621,7 @@ class GatewayServer:
         self._max_concurrent_spawns = max_concurrent_spawns
         self._rate_limit_rpm = rate_limit_rpm
         self._request_timeout = request_timeout
+        self._host_safe_tool_names = host_safe_tool_names_enabled()
         self._auth_mode = auth_mode
         self._resource_server_issuer = resource_server_issuer
         self._resource_server_jwks_url = resource_server_jwks_url
@@ -784,6 +797,10 @@ class GatewayServer:
         if self._scoped_advisor_audit is not None:
             self._scoped_advisor_audit.require_available()
 
+    def _advertised(self, text: str) -> str:
+        """pmcp's own ``text`` with its tools named as this gateway lists them."""
+        return host_safe_text(text) if self._host_safe_tool_names else text
+
     async def _handle_list_tools(
         self,
         ctx: ServerRequestContext[Any, Any],
@@ -795,7 +812,7 @@ class GatewayServer:
             self._require_scoped_audit()
             return sorted(
                 (
-                    tool
+                    host_safe_tool(tool) if self._host_safe_tool_names else tool
                     for tool in get_gateway_tool_definitions()
                     if self._policy_manager.is_gateway_tool_allowed(tool.name)
                 ),
@@ -823,7 +840,10 @@ class GatewayServer:
         (2.0.0's low-level ``Server`` does none), and wrapping the domain
         body's bare ``list[TextContent]`` into a ``CallToolResult``.
         """
-        name = params.name
+        # Either spelling is accepted, whichever is advertised. From here on
+        # there is only the dotted name: policy, the schema gate, dispatch, the
+        # audit and the logs never see the other one (Consiliency/pmcp#368).
+        name = canonical_tool_name(params.name)
         arguments = params.arguments or {}
 
         tool = self._find_gateway_tool(name)
@@ -876,7 +896,10 @@ class GatewayServer:
                             type="text",
                             text="Input validation error: "
                             + describe_schema_error(
-                                e, tool.input_schema, arguments, tool_name=tool.name
+                                e,
+                                tool.input_schema,
+                                arguments,
+                                tool_name=self._advertised(tool.name),
                             ),
                         )
                     ],
@@ -894,7 +917,8 @@ class GatewayServer:
                 if not allowed:
                     payload = {
                         "error": True,
-                        "message": f"Gateway tool blocked by policy: {name}",
+                        "message": "Gateway tool blocked by policy: "
+                        + self._advertised(name),
                     }
                     # Nothing from the call: `audited_arguments` is None
                     # here, and `payload` echoes the caller's name.
@@ -1036,6 +1060,7 @@ class GatewayServer:
                 else:
                     raise ValueError(f"Unknown tool: {name}")
 
+                output = result
                 # Convert Pydantic model to dict if needed
                 if hasattr(result, "model_dump"):
                     result = result.model_dump()
@@ -1071,6 +1096,10 @@ class GatewayServer:
                     ):
                         # The old excerpt may end midway through a new match.
                         result["summary"] = None
+                # After the redaction, which must see the text as it was
+                # written, and before the audit's digest of what is sent.
+                if self._host_safe_tool_names:
+                    respell_result(output, result)
 
                 terminal_status = "success"
                 if isinstance(result, dict) and result.get("ok") is False:
@@ -1199,7 +1228,9 @@ class GatewayServer:
                             {
                                 "error": True,
                                 # Redacted BEFORE the truncation (plan 3.7).
-                                "message": redact_registered(described)[:400],
+                                "message": self._advertised(
+                                    redact_registered(described)
+                                )[:400],
                             }
                         ),
                     )
@@ -1249,11 +1280,14 @@ class GatewayServer:
                 audited_arguments: dict[str, Any] | None = None
                 parsed: InvokeInput | None = None
                 target: str | None = None
+                # As the caller spelled it: the mirrored `Mcp-Name` header is
+                # compared with it below.
                 name = params.get("name")
                 allowed = True
                 if (
                     method == "tools/call"
-                    and name == "gateway.invoke"
+                    and isinstance(name, str)
+                    and canonical_tool_name(name) == "gateway.invoke"
                     and self._targets_modern_peer(params.get("arguments"))
                 ):
                     arguments = params["arguments"]
@@ -1606,7 +1640,7 @@ class GatewayServer:
                     raise _GatewayFault("Code execution guide not found")
 
                 with open(guidance_path, encoding="utf-8") as f:
-                    content = f.read()
+                    content = self._advertised(f.read())
 
                 return [
                     TextResourceContents(
@@ -2066,7 +2100,7 @@ class GatewayServer:
         # Use cached descriptions when available, otherwise the startup index.
         logger.info("Generating capability summary...")
         if self._policy_manager.scoped_advisor_active:
-            self._capability_summary = (
+            self._capability_summary = self._advertised(
                 "PMCP scoped advisor research: only approved Firecrawl and Bright "
                 "Data tools are available. Use gateway.catalog_search, "
                 "gateway.describe, and correlated gateway.invoke calls."
@@ -2078,6 +2112,7 @@ class GatewayServer:
                 include_code_guidance=self._guidance_config.include_mcp_instructions,
                 custom_instructions=self._guidance_config.custom_instructions,
                 is_gateway_tool_allowed=self._policy_manager.is_gateway_tool_allowed,
+                spell_gateway_tools=self._advertised,
                 provisionable_categories=manifest.get_category_summary()
                 if manifest
                 else None,

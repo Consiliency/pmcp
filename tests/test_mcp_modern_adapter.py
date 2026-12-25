@@ -6969,6 +6969,69 @@ async def test_resource_prompt_mirrors(
             wire.close()
 
 
+@pytest.mark.parametrize("setting", ["0", "1"])
+@pytest.mark.parametrize("name", ["gateway.invoke", "gateway_invoke"])
+async def test_both_spellings_take_the_modern_route(
+    setting: str, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Consiliency/pmcp#368: the admission checks before dispatch apply to
+    `gateway_invoke` too, `Mcp-Name` mirrors the spelling the caller sent, and
+    the audit names `gateway.invoke`."""
+    from pmcp.scoped_advisor_audit import (
+        ScopedAdvisorAudit,
+        validate_scoped_advisor_audit,
+    )
+    from tests.test_mcp_skills_upstream import _message, _modern
+
+    monkeypatch.setenv("PMCP_HOST_SAFE_TOOL_NAMES", setting)
+    other = "gateway_invoke" if name == "gateway.invoke" else "gateway.invoke"
+    with _PeerThread() as peer:
+        gw = Gateway(tmp_path, monkeypatch)
+        await enabled(gw, peer)
+        wire = _HttpGateway(gw, "shared-secret")
+        audit = ScopedAdvisorAudit(tmp_path / "audit.jsonl", policy_digest="test")
+        gw.server._scoped_advisor_audit = audit
+        try:
+
+            def send(**extra: str) -> Any:
+                headers, body = _modern(
+                    "tools/call",
+                    name=name,
+                    arguments={
+                        "tool_id": "peer::echo",
+                        "arguments": {"text": "hi"},
+                        "run_correlation_id": "run",
+                        "seat_correlation_id": "seat",
+                        "evidence_label_digest": "a" * 64,
+                    },
+                )
+                headers["Authorization"] = "Bearer shared-secret-value"
+                headers.update(extra)
+                return wire.client.post("/mcp", headers=headers, json=body)
+
+            wire_ok(_message(send()))
+            assert len(peer.calls("tools/call")) == 1
+            # Only the pre-dispatch check sees an undeclared mirrored header.
+            _header_refused(send(**{"Mcp-Param-extra": SENTINEL}))
+            assert send(**{"Mcp-Name": other}).status_code == 400
+            assert len(peer.calls("tools/call")) == 1
+            audit.complete()
+            rows = [
+                (record["gateway_tool"], record["terminal_status"])
+                for record in validate_scoped_advisor_audit(audit.path)
+                if record["event"] == "audit.invocation"
+            ]
+            assert rows == [
+                ("gateway.invoke", "success"),
+                ("gateway.invoke", "failure"),
+                ("gateway.invoke", "failure"),
+            ]
+        finally:
+            gw.server._scoped_advisor_audit = None
+            audit.complete()
+            wire.close()
+
+
 def test_mirror_version_matches_body() -> None:
     from pmcp.client.modern_adapter import validate_incoming_mirrors
 
