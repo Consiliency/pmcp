@@ -1526,8 +1526,10 @@ If the key is gone from every layer, `gateway.restart_server` and
 key and has no other key it accepts stored, they also do so if your own manifest
 overlay sets its key variable under `server_env` and no config file has the
 server. After the refresh, the next tool call starts it with the overlay's
-value. If that value is a secret reference that cannot be resolved,
-`gateway.refresh` leaves the instance running with the deleted key.
+value, unless it is in `autoStart`. If that value is a secret reference that
+cannot be resolved, `gateway.refresh` leaves the instance running with the
+deleted key only when the failure is known without calling `op` (an unsupported
+form, no usable token file); otherwise it stops it.
 
 In 3.1.0 through 4.0.1 only those three calls read the store again: a lazy
 server's first start (its first tool call) reuses the credential resolved at the

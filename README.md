@@ -1914,10 +1914,11 @@ Notes:
   `server_env:` sets the variable that a local server reads its key from (its
   `env_var`), and only the manifest defines the server, a stored key takes its
   place. If that server requires a key and none it accepts is stored, only a
-  tool call starts it with the overlay's value: `gateway.connect_server`,
-  `gateway.restart_server` and `gateway.provision` answer `missing_auth`, and
-  the first two also stop the server if it runs. For a server like this one, put
-  its env in the `.mcp.json` `mcpServers` entry.
+  tool call or `gateway.describe` starts it with the overlay's value, and
+  neither does if it is in `autoStart`: `gateway.connect_server` and
+  `gateway.restart_server` answer `missing_auth` and stop the server if it runs,
+  and `gateway.provision` answers `missing_auth` if it is not running. For a
+  server like this one, put its env in the `.mcp.json` `mcpServers` entry.
 - **Pin the Python interpreter** with `"args": ["--python", "3.12", "--from", …]`.
   `index-it-mcp==1.2.0` depends on `tree-sitter-languages`, which has no wheel for
   CPython 3.13; without the pin, `uvx` may pick 3.13 and fail to launch.
@@ -2380,7 +2381,9 @@ at the next restart of the server, without restarting the gateway.
   a stored key that is now deleted from every layer, and has no other key it
   accepts stored, `gateway.connect_server` and `gateway.restart_server` stop it
   also when the overlay's reference that would replace the key cannot be
-  resolved; `gateway.refresh` leaves it running then.
+  resolved. `gateway.refresh` leaves it running only if that failure is known
+  without calling `op` (an unsupported form, no usable token file); otherwise it
+  stops it.
 - **Remote servers**: a reference in a remote header is refused in this
   release.
 - **Agent-registered servers** (`gateway.register_discovered_server`) never
