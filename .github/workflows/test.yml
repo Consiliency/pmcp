@@ -344,7 +344,7 @@ jobs:
               f"unreachable floors are {sorted(moved)}, expected {sorted(UNREACHABLE)}"
           )
           pathlib.Path(sys.argv[2]).write_text(
-              "".join(f"{name}=={lowest[name]}\n" for name in sorted(declared))
+              "".join(sorted(f"{name}=={lowest[name]}\n" for name in declared))
           )
           PY
           cat /tmp/floors.txt
