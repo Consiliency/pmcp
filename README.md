@@ -1763,6 +1763,31 @@ For MCP servers not in the manifest, add them to `~/.mcp.json`:
 
 PMCP supports both local command-based and remote URL-based downstream entries from discovered config files. Entries in `mcpServers` make downstream servers available lazily/on demand; they do not by themselves mean the server should be eagerly started.
 
+**Where a local server starts.** A server without `cwd` starts in the gateway's
+own working directory, wherever its entry comes from: your user config, the
+project's `.mcp.json`, `-c` or the manifest. `--project` does not change that:
+`pmcp --project B` started from A starts such a server in A, where it sees A's
+`./.env`, `.npmrc` and `node_modules`. To choose the directory, set `cwd` in the
+server's entry; a relative path counts from the folder of the config file it is
+in:
+
+```json
+{
+  "mcpServers": {
+    "my-custom-server": {
+      "command": "node",
+      "args": ["./my-server.js"],
+      "cwd": "/path/to/my-custom-server"
+    }
+  }
+}
+```
+
+A manifest server takes a `cwd` the same way: give it an entry in your
+`~/.mcp.json` that has its name and only `"cwd"`. The files in that directory can
+influence the server, so do not point a server that holds your credentials at a
+checkout you do not trust.
+
 #### `index-it-mcp` code-index pilot
 
 For a fleet pilot of the local-first code indexer, add `index-it-mcp` to your
