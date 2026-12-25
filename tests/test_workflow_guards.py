@@ -2271,6 +2271,18 @@ class TestBashGrammar:
             # Quadratic or deeper without the bound: reaching it must flag.
             assert bash or pwsh
 
+    @pytest.mark.parametrize("unit", ["-", "x-", "-x", "--x", "'-", "-'", "1-", "`-"])
+    def test_dash_runs_are_read_in_linear_time(self, unit: str) -> None:
+        # The alias write hint is searched for outside the work budget. It once
+        # rescanned the rest of a run from every dash: 25 s for 40,000 dashes.
+        import time
+
+        text = "curl " + unit * (40_000 // len(unit))
+        started = time.process_time()
+        cw.mutating_powershell_http(text)
+        elapsed = time.process_time() - started
+        assert elapsed < 2, f"{unit!r} took {elapsed:.1f}s"
+
     def test_long_powershell_argument_charges_character_work(self) -> None:
         assert cw.mutating_powershell_http("curl " + "x" * 70_000)
 
@@ -4122,6 +4134,12 @@ def test_a_literal_in_a_workflow_expression_is_read(text):
     assert _step_refusals(text)
 
 
+def test_a_doubled_quote_in_a_workflow_literal_is_one_quote():
+    assert cw._expression_readings("curl ${{ '-H ''a: b''' }} x") == [
+        "curl -H 'a: b' x"
+    ]
+
+
 @pytest.mark.parametrize("value", ["$[8|1]", "$[a[0]|1]", '"$[8|1]"'])
 def test_old_arithmetic_does_not_end_the_command(value):
     assert cw.mutating_http(f'curl -s -m {value} -X PUT "$U"')
@@ -4158,6 +4176,10 @@ def test_other_publication_tools_are_read_as_words(text):
     [
         "$h = New-Object -ComObject WinHttp.WinHttpRequest.5.1",
         "$h = New-Object -ComObject MSXML2.XMLHTTP",
+        # One listed name each: XMLHTTP60 is not the word XMLHTTP.
+        "$h = New-Object -ComObject MSXML2.XMLHTTP60",
+        "$h = New-Object -ComObject Microsoft.XMLHTTP",
+        "$h = New-Object -ComObject Microsoft.ServerXMLHTTP",
         "[type]'System.Net.WebXlient'.Replace('X','C')",
         "[type]::GetType('System.Net.WebXlient'.Replace('X','C'))",
         "New-Object -Type ('System.Net.WebXlient'.Replace('X','C'))",
