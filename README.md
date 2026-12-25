@@ -228,8 +228,12 @@ instead. The same option covers an application that mounts PMCP under the ASGI
 `root_path` `/pmcp`. The prefix comes only from this setting, never from a
 request header. PMCP refuses to start with one that is not whole leading
 segments of the URL's path, or that leaves `/` or a gateway route. The option
-does not change the published `resource`, so set `resource_server_audience`
-too. The `pmcp` command has no flag for it.
+needs an explicit `protected_resource_metadata_url`: a URL derived from the
+audience does not start with the prefix. A parent application that mounts PMCP
+must also run the mounted app's lifespan, which starts MCP sessions;
+Starlette's `Mount` does not run it. The option does not change the published
+`resource`, so set `resource_server_audience` too. The `pmcp` command has no
+flag for it.
 
 Without the option, use the RFC 9728 form for a resource with a path,
 `https://<host>/.well-known/oauth-protected-resource/pmcp/mcp`, and forward

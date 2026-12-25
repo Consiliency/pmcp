@@ -519,9 +519,11 @@ def _served_metadata_path(metadata_url: str | None, strip_prefix: str | None) ->
     parts = urlsplit(metadata_url or "")
     if strip_prefix is None:
         return parts.path
-    served = parts.path[len(strip_prefix) :]
+    # A non-string (bytes, a list) gets the same refusal, not a `TypeError`.
+    usable = isinstance(strip_prefix, str) and bool(strip_prefix)
+    served = parts.path[len(strip_prefix) :] if usable else ""
     if (
-        not strip_prefix
+        not usable
         or not parts.path.startswith(strip_prefix + "/")
         or served == "/"
         or not metadata_url_servable(urlunsplit(parts._replace(path=served)))

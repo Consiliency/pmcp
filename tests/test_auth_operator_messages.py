@@ -48,6 +48,7 @@ import ast
 import asyncio
 import re
 import functools
+import inspect
 import string
 from pathlib import Path
 import time
@@ -1470,7 +1471,29 @@ def test_strip_prefix_may_be_several_segments() -> None:
     assert client.get(_SERVED_META).status_code == 200
 
 
-_BAD_STRIP_PREFIXES = {
+def test_strip_prefix_serves_whatever_path_is_left() -> None:
+    """The rest of the URL's own path, not the well-known path."""
+    client = _client(
+        protected_resource_metadata_url="https://pub.example/pmcp/meta;v=1",
+        protected_resource_metadata_strip_prefix="/pmcp",
+    )
+    assert client.get("/meta;v=1").status_code == 200
+    for other in ("/meta", "/pmcp/meta;v=1", _SERVED_META):
+        assert client.get(other).status_code == 404
+
+
+def test_strip_prefix_is_keyword_only() -> None:
+    parameters = inspect.signature(create_http_app).parameters
+    option = parameters["protected_resource_metadata_strip_prefix"]
+    assert option.kind is inspect.Parameter.KEYWORD_ONLY
+    assert option.default is None
+
+
+_BAD_STRIP_PREFIXES: dict[str, Any] = {
+    "bytes": b"/pmcp",
+    "list": ["/pmcp"],
+    "integer": 5,
+    "zero": 0,
     "empty": "",
     "slash": "/",
     "no-leading-slash": "pmcp",
