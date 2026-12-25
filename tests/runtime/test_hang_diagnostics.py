@@ -125,11 +125,19 @@ class _SwallowsCancellation:
         await self.escape.wait()
 
 
+def _shorten_the_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both mutants always use up these waits; `_MUTANT_BOUND` keeps the
+    shipped ones."""
+    monkeypatch.setattr(fake_remote, "SERVE_STOP_TIMEOUT", 0.5)
+    monkeypatch.setattr(fake_remote, "CANCEL_GRACE", 1.0)
+
+
 async def test_a_server_task_that_never_finishes_raises_instead_of_hanging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On unchanged `main` this hangs forever on `await task`."""
     monkeypatch.setattr(fake_remote.uvicorn, "Server", _NeverStops)
+    _shorten_the_stop(monkeypatch)
     port = alloc_port()
 
     async def _body() -> None:
@@ -160,6 +168,7 @@ async def test_a_serve_task_that_swallows_cancellation_still_raises(
     """The mutant a `wait_for`-based stop sequence cannot survive."""
     _SwallowsCancellation.instances.clear()
     monkeypatch.setattr(fake_remote.uvicorn, "Server", _SwallowsCancellation)
+    _shorten_the_stop(monkeypatch)
     port = alloc_port()
 
     async def _body() -> None:
