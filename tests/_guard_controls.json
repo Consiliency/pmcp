@@ -127,16 +127,28 @@
   ],
   "killers": []
  },
+ "N-brace-as-written": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "[joined, *([written] if written != joined else [])]",
+    "[joined]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_brace_word_is_also_read_as_written"
+  ]
+ },
  "N-brace-continuation": {
   "edits": [
    [
     "scripts/check_workflows.py",
-    "_without_continuations(s[start:end])",
-    "s[start:end]"
+    "[joined, *([written] if written != joined else [])]",
+    "[written]"
    ]
   ],
   "killers": [
-   "tests/test_workflow_guards.py::test_a_continuation_in_a_brace_range_is_removed_first"
+   "tests/test_workflow_guards.py::test_a_brace_word_is_also_read_joined"
   ]
  },
  "N-brace-quotes": {
@@ -289,8 +301,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "_without_continuations(s[start:end])",
-    "s[start:end].replace(\"\\\\\\n\", \"\")"
+    "[_without_continuations(raw) for raw in written]",
+    "[raw.replace(\"\\\\\\n\", \"\") for raw in written]"
    ]
   ],
   "killers": [
@@ -606,6 +618,18 @@
    ]
   ],
   "killers": []
+ },
+ "N-range-continuation": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_BRACE_SEQUENCE.fullmatch(_without_continuations(body))",
+    "_BRACE_SEQUENCE.fullmatch(body)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_brace_word_is_also_read_as_written"
+  ]
  },
  "N-tool-exe": {
   "edits": [
@@ -1336,7 +1360,7 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "sequence = _BRACE_SEQUENCE.fullmatch(body)",
+    "sequence = _BRACE_SEQUENCE.fullmatch(_without_continuations(body))",
     "sequence = None"
    ]
   ],
