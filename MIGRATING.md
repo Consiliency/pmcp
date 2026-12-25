@@ -512,6 +512,43 @@ refuses every ID it does not hold.
 **How to verify.** A qualified read of an unlisted URI on that server answers
 `Resource blocked by policy`; one on another server is still sent.
 
+### Gateway tools refuse arguments they do not declare
+
+**Am I affected?** You are if a client, script or prompt of yours sends a
+`gateway.*` tool an argument the tool does not have: a misspelled name, an
+option at the wrong level (`timeout_ms` beside `tool_id` instead of inside
+`options`), or a placeholder argument for a tool that takes none, such as
+`gateway.health`. You are too if your host adds keys of its own to tool calls,
+such as `description` or `reason`: every call it adds one to that the tool does
+not have now fails, `gateway.health` included. The model did not write that key,
+so it cannot correct the call.
+
+**What changed.** Up to 4.0.1 such an argument was dropped and the call went on
+without it, so a misspelled `redact_secrets` returned unredacted output. After
+4.0.1, the call is refused before anything runs, with `isError: true`:
+
+```text
+Input validation error: $.options: has an argument that gateway.invoke does not accept; accepted here: timeout_ms, max_output_chars, redact_secrets
+```
+
+The error names the tool and the accepted arguments, not what you sent. The
+schemas in `tools/list` say the same with `additionalProperties: false`, so a
+host that checks arguments itself may refuse the call first. `gateway.invoke`
+still accepts trace context as `_meta`, `meta`, `trace_context` or
+`traceContext`; `trace_context` takes only `traceparent`, `tracestate` and
+`baggage`. A `traceContext` that is not an object used to be ignored and is now
+refused. A downstream tool's own arguments, inside `arguments`, are not
+checked by this.
+
+**What to do.** Use the names in the error, or remove the argument: it never had
+an effect. Reconnect a client that caches `tools/list`. If the host adds the
+key, stop it there: change its setting or update it. There is no setting in pmcp
+that turns the check off. If you cannot change a client or host yet, keep the gateway on
+4.0.1, by its exact version, until you can.
+
+**How to verify.** Call `gateway.health` with `{}` and your usual
+`gateway.invoke`; neither answers `Input validation error`.
+
 ## Rolling back to 3.1.0
 
 Do the first step **before** you reinstall 3.1.0, or it refuses to start:

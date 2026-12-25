@@ -1068,14 +1068,17 @@ async def test_an_ungated_call_records_nothing_the_caller_chose(
 async def test_a_gated_call_records_only_the_keys_its_schema_declares(
     tmp_path: Path,
 ) -> None:
-    """The gate ignores undeclared keys (until piece B of Consiliency/pmcp#236).
+    """The gate refuses undeclared keys (piece B of Consiliency/pmcp#236).
 
     `gateway.describe` declares only `tool_id`, so the correlation-shaped keys
-    and the URL below pass the gate unexamined. They must not reach the record.
+    and the URL below are refused before the handler. They must not reach the
+    refusal or its record.
     """
     server, audit_path = _scoped_server(tmp_path)
+    reached: list[dict] = []
 
     async def stub_describe(arguments: dict) -> dict:
+        reached.append(arguments)
         return {"ok": True}
 
     server._gateway_tools.describe = stub_describe  # type: ignore[method-assign]
@@ -1086,23 +1089,21 @@ async def test_a_gated_call_records_only_the_keys_its_schema_declares(
             "gateway.describe",
             {"tool_id": "firecrawl::web_search", **undeclared},
         )
-        assert json.loads(result.content[0].text) == {"ok": True}
+        assert result.is_error is True
+        assert result.content[0].text == (
+            "Input validation error: $: has an argument that gateway.describe "
+            "does not accept; accepted here: tool_id"
+        )
     await server.shutdown()
 
+    assert reached == []
     records = validate_scoped_advisor_audit(audit_path)
-    first, second = [r for r in records if r["event"] == "audit.invocation"]
+    assert [r for r in records if r["event"] == "audit.invocation"] == []
+    first, second = [r for r in records if r["event"] == "audit.rejection"]
     assert _stable(first) == _stable(second)
-    assert first["terminal_status"] == "success"
-    # Not even the declared `tool_id`: only `gateway.invoke` calls a downstream
-    # tool, so only its records name one (Consiliency/pmcp#305).
-    for field in (
-        "downstream_tool_id",
-        "run_correlation_id",
-        "seat_correlation_id",
-        "evidence_label_digest",
-        "source_reference_hash",
-    ):
-        assert first[field] is None, field
+    assert first["terminal_status"] == "invalid_arguments"
+    assert first["rejected_argument_path"] == []
+    assert first["rejected_argument_validator"] == "additionalProperties"
     raw_audit = audit_path.read_text()
     for forbidden in ("caller_chosen", "caller-chosen", "0" * 64):
         assert forbidden not in raw_audit, forbidden
@@ -1285,13 +1286,10 @@ async def test_an_allowed_call_that_raises_records_only_declared_keys(
         raise ValueError("downstream describe failed")
 
     server._gateway_tools.describe = failing_describe  # type: ignore[method-assign]
+    # The one declared key: undeclared ones never get this far.
     for tag in ("a", "b"):
-        undeclared = {k: v for k, v in _caller_values(tag).items() if k != "tool_id"}
-        await _call(
-            server,
-            "gateway.describe",
-            {"tool_id": "firecrawl::web_search", **undeclared},
-        )
+        tool_id = _caller_values(tag)["tool_id"]
+        await _call(server, "gateway.describe", {"tool_id": tool_id})
     await server.shutdown()
 
     records = validate_scoped_advisor_audit(audit_path)
@@ -1307,7 +1305,7 @@ async def test_an_allowed_call_that_raises_records_only_declared_keys(
     ):
         assert first[field] is None, field
     raw_audit = audit_path.read_text()
-    for forbidden in ("caller_chosen", "caller-chosen", "0" * 64):
+    for forbidden in ("caller_chosen", "caller::chosen", "caller-chosen", "0" * 64):
         assert forbidden not in raw_audit, forbidden
 
 
@@ -1421,9 +1419,11 @@ async def test_a_url_in_a_search_query_is_not_recorded_as_a_source(
 # record those formatters do not print (Consiliency/pmcp#308).
 #
 # One documented exception (F1, *Non-goals*): a URL nested under a declared
-# object key of an allowed `gateway.invoke` still reaches `source_reference_hash` through
-# the recursive URL scan, as on main, until piece B of Consiliency/pmcp#236
-# forbids the undeclared nested key. That one field is exempt only there.
+# free-form object of an allowed `gateway.invoke` (`arguments`, `_meta`) still
+# reaches `source_reference_hash` through the recursive URL scan. That one
+# field is exempt only there. An undeclared key, at the top level or in an
+# object that declares its keys, is refused by the gate (piece B of
+# Consiliency/pmcp#236) and leaves a rejection record that names no key.
 
 #: Argument names `record_invocation` reads by name.
 _RECORD_READ_NAMES = (
@@ -1446,16 +1446,21 @@ _MARKERS = (
 #: The index of the one generated value that sits in a declared key the gate
 #: rejects (see `_invalid_declared`).
 _INVALID_INDEX = 99
-#: An undeclared `meta` reaches `InvokeInput` by name (`populate_by_name`)
-#: and, when it is not a dict, fails it: since Consiliency/pmcp#297 that call
-#: is an `audit.rejection` naming only the tool and `["meta"]`, so a
-#: generated key no longer changes any field of an invocation record.
+#: A non-object `meta`: an `audit.rejection` naming only the tool, `["meta"]`
+#: and the schema keyword that refused it (Consiliency/pmcp#297).
 _META_REJECTION = {
     "event": "audit.rejection",
     "gateway_tool": "gateway.invoke",
     "terminal_status": "invalid_arguments",
     "rejected_argument_path": ["meta"],
-    "rejected_argument_validator": None,
+    "rejected_argument_validator": "type",
+}
+#: Any undeclared top-level key, whatever its name, value or number.
+_UNDECLARED_REJECTION = {
+    "event": "audit.rejection",
+    "terminal_status": "invalid_arguments",
+    "rejected_argument_path": [],
+    "rejected_argument_validator": "additionalProperties",
 }
 
 
@@ -1596,8 +1601,10 @@ def test_open_containers_see_every_nullable_object_argument() -> None:
         for name in ("gateway.invoke", "gateway.tasks_result", "gateway.tasks_get")
     }
     assert found == {
-        "gateway.invoke": ["_meta", "arguments", "options", "task", "trace_context"],
-        "gateway.tasks_result": ["options", "requestor_context"],
+        # `options`, `task` and `trace_context` declare their keys, and take
+        # no other (Consiliency/pmcp#236).
+        "gateway.invoke": ["_meta", "arguments", "meta", "traceContext"],
+        "gateway.tasks_result": ["requestor_context"],
         "gateway.tasks_get": ["requestor_context"],
     }
 
@@ -1755,11 +1762,13 @@ def _call_records(audit_path: Path) -> list[dict[str, Any]]:
 def _assert_against(
     tool_name: str, label: str, record: dict, reference: dict, exempt: frozenset
 ) -> None:
-    """`record` equals the declared-arguments `reference` bar `exempt`, unless
-    it is the one rejection a generated key can cause (`_META_REJECTION`)."""
-    if record["event"] == "audit.rejection":
-        assert tool_name == "gateway.invoke", (tool_name, label)
-        assert {k: record.get(k) for k in _META_REJECTION} == _META_REJECTION, label
+    """`record` equals the declared-arguments `reference` bar `exempt`. A call
+    with generated top-level keys was refused for them instead, by a record
+    that says only that (`_UNDECLARED_REJECTION`)."""
+    if label.startswith("top-level "):
+        got = {k: record.get(k) for k in _UNDECLARED_REJECTION}
+        assert got == _UNDECLARED_REJECTION, (tool_name, label)
+        assert record["gateway_tool"] == reference["gateway_tool"], label
         return
     _assert_pair(tool_name, label, record, reference, exempt)
 
@@ -1900,8 +1909,8 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, tool_name: str
 ) -> None:
     """Allowed paths E7 (handler returns) and E9 (handler raises every raised
-    exception type), with generated keys at top level and inside every open
-    declared container.
+    exception type), with generated keys inside every open declared container;
+    and generated keys at top level, which are refused before the handler.
 
     Scope: this sweep runs against `_StubGatewayTools`, whose handlers return
     a constant or raise, so it reaches every tool's record site without a
@@ -1957,6 +1966,21 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
                 )
             )
 
+    # What a raising handler is called with: undeclared keys never reach one,
+    # so the generated ones go inside an open container, where there is one.
+    host = "arguments" if "arguments" in containers else (containers or [None])[0]
+
+    def _raising_payload(tag: str) -> dict[str, Any]:
+        if host is None:
+            return baseline
+        return {**baseline, host: _mixed(_generated_keys(set(), tag), tag)}
+
+    raising_exempt: frozenset[str] = (
+        frozenset({"source_reference_hash"})  # F1
+        if tool_name == "gateway.invoke"
+        else frozenset()
+    )
+
     records_per_case = []
     raised_errors = _raised_exceptions()
     # gateway.invoke answers a modern-peer refusal or peer error as a
@@ -1984,13 +2008,7 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
         else:
             await calls.pair(
                 f"raises {error()!r}",
-                [
-                    (
-                        tool_name,
-                        {**baseline, **_mixed(_generated_keys(declared, tag), tag)},
-                    )
-                    for tag in _TAGS
-                ],
+                [(tool_name, _raising_payload(tag)) for tag in _TAGS],
             )
         records_per_case.append(error)
     server._gateway_tools = real_tools
@@ -2011,8 +2029,8 @@ async def test_generated_caller_values_never_reach_an_allowed_record(
         errors, zip(raised[::3], raised[1::3], raised[2::3])
     ):
         label = f"raises {error()!r}"
-        _assert_pair(tool_name, label, first, second, frozenset())
-        _assert_against(tool_name, label, first, reference, exempt)
+        _assert_pair(tool_name, label, first, second, raising_exempt)
+        _assert_against(tool_name, label, first, reference, raising_exempt)
     _assert_nothing_generated_leaked(
         audit_path.read_text(),
         _log_text(caplog, calls),
@@ -2126,10 +2144,10 @@ async def test_generated_caller_values_never_reach_an_uncorrelated_invoke_record
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Exit E6: a scoped `gateway.invoke` without correlations raises before
-    dispatch, inside the audited path; its record and log are caller-free."""
+    dispatch, inside the audited path; its record and log are caller-free.
+    The generated keys are in `arguments`: at top level the gate refuses them."""
     caplog.set_level(logging.DEBUG)
     tool = _gateway_tools_by_name()["gateway.invoke"]
-    declared = set(tool.input_schema.get("properties") or {})
     baseline = _declared_baseline(tool, correlated=False)
     server, audit_path = _scoped_server(tmp_path)
     calls = _LoggedCalls(server, caplog)
@@ -2142,7 +2160,9 @@ async def test_generated_caller_values_never_reach_an_uncorrelated_invoke_record
                     "gateway.invoke",
                     {
                         **baseline,
-                        **_generated(_generated_keys(declared, tag), shape, tag),
+                        "arguments": _generated(
+                            _generated_keys(set(), tag), shape, tag
+                        ),
                     },
                 )
                 for tag in _TAGS
@@ -2154,13 +2174,15 @@ async def test_generated_caller_values_never_reach_an_uncorrelated_invoke_record
     assert len(records) == 1 + len(_TAGS) * len(_SHAPES)
     reference, generated = records[0], records[1:]
     assert reference["terminal_status"] == "failure"
+    exempt = frozenset({"source_reference_hash"})  # F1
     for shape, first, second in zip(_SHAPES, generated[::2], generated[1::2]):
-        _assert_pair("gateway.invoke", f"E6 {shape}", first, second, frozenset())
-        _assert_against("gateway.invoke", f"E6 {shape}", first, reference, frozenset())
+        _assert_pair("gateway.invoke", f"E6 {shape}", first, second, exempt)
+        _assert_against("gateway.invoke", f"E6 {shape}", first, reference, exempt)
     _assert_nothing_generated_leaked(
         audit_path.read_text(),
         _log_text(caplog, calls),
-        len(_generated_keys(declared, _TAGS[1])),
+        len(_generated_keys(set(), _TAGS[1])),
+        url_hash=False,
     )
 
 
@@ -2185,11 +2207,8 @@ async def test_generated_caller_values_never_reach_a_rejection_record(
     tool = _gateway_tools_by_name()[tool_name]
     declared = set(tool.input_schema.get("properties") or {})
     baseline = _declared_baseline(tool)
-    if _invalid_declared(tool, baseline, _TAGS[0]) is None:
-        # No declared property -- the gate accepts any object until piece B
-        # of Consiliency/pmcp#236 -- so this tool has no rejection path.
-        assert not declared, tool_name
-        return
+    # A tool with no declared property rejects undeclared keys only.
+    assert (_invalid_declared(tool, baseline, _TAGS[0]) is None) == (not declared)
     server, audit_path = _scoped_server(tmp_path)
     server._policy_manager.is_gateway_tool_allowed = (  # type: ignore[method-assign]
         lambda name: True
@@ -2198,18 +2217,26 @@ async def test_generated_caller_values_never_reach_a_rejection_record(
     for shape in _SHAPES:
         payloads = []
         for tag in _TAGS:
-            invalid = _invalid_declared(tool, baseline, tag)
-            assert invalid is not None
+            invalid = _invalid_declared(tool, baseline, tag) or baseline
             keys = _generated_keys(declared, tag)
             payloads.append((tool_name, {**invalid, **_generated(keys, shape, tag)}))
         for result in await calls.pair(f"rejected {shape}", payloads):
+            assert result.is_error is True
+    # An undeclared key outranks a bad declared value, so the latter alone too.
+    alone = [_invalid_declared(tool, baseline, tag) for tag in _TAGS]
+    if declared:
+        for result in await calls.pair(
+            "rejected value alone", [(tool_name, a) for a in alone if a is not None]
+        ):
             assert result.is_error is True
     await server.shutdown()
 
     assert _invocations(audit_path, "audit.invocation") == []
     records = _invocations(audit_path, "audit.rejection")
-    assert len(records) == len(_TAGS) * len(_SHAPES)
-    for shape, first, second in zip(_SHAPES, records[::2], records[1::2]):
+    assert len(records) == len(_TAGS) * (len(_SHAPES) + bool(declared))
+    for shape, first, second in zip(
+        [*_SHAPES, "value alone"], records[::2], records[1::2]
+    ):
         assert first == second, (tool_name, shape)
     _assert_nothing_generated_leaked(
         audit_path.read_text(),
@@ -2306,7 +2333,7 @@ async def test_generated_caller_values_on_the_real_scoped_handlers(
     await _call(server, tool_name, baseline)
     for shape in _SHAPES:
         await calls.pair(
-            f"real {shape}",
+            f"top-level real {shape}",
             [
                 (
                     tool_name,
@@ -2324,8 +2351,8 @@ async def test_generated_caller_values_on_the_real_scoped_handlers(
     assert len(records) == 1 + len(_TAGS) * len(_SHAPES)
     reference, generated = records[0], records[1:]
     for shape, first, second in zip(_SHAPES, generated[::2], generated[1::2]):
-        _assert_pair(tool_name, f"real {shape}", first, second, frozenset())
-        _assert_against(tool_name, f"real {shape}", first, reference, exempt)
+        _assert_pair(tool_name, f"top-level real {shape}", first, second, frozenset())
+        _assert_against(tool_name, f"top-level real {shape}", first, reference, exempt)
     _assert_nothing_generated_leaked(
         audit_path.read_text(),
         _log_text(caplog, calls),
@@ -2451,13 +2478,13 @@ async def test_the_formerly_excluded_log_echoes_are_gone(
     """The sweep's log oracle used to skip two exact lines from `call_tool`'s
     `except Exception`: pydantic's `InvokeInput` error for a non-dict `meta`
     (value included) and `Unknown tool: <name>`. Consiliency/pmcp#297 fixes
-    both, so nothing is excluded; this pins the fixed lines."""
+    both, so nothing is excluded; this pins what replaced them."""
     caplog.set_level(logging.DEBUG)
     server, audit_path = _scoped_server(tmp_path)
     server._policy_manager.is_gateway_tool_allowed = (  # type: ignore[method-assign]
         lambda name: True
     )
-    await _call(
+    refused = await _call(
         server,
         "gateway.invoke",
         {
@@ -2470,10 +2497,11 @@ async def test_the_formerly_excluded_log_echoes_are_gone(
     await server.shutdown()
     text = _log_text(caplog)
     assert "caller_marker" not in text, text
-    assert (
-        "Tool execution error: invalid arguments for gateway.invoke: "
-        "$.meta: must be an object"
-    ) in text
+    # `meta` is declared now, so the gate refuses it before the model.
+    assert refused.is_error is True
+    assert refused.content[0].text == (
+        "Input validation error: $.meta: must be of type object or null"
+    )
     assert "Tool execution error: unknown gateway tool" in text
     rejections = _invocations(audit_path, "audit.rejection")
     assert [{k: r.get(k) for k in _META_REJECTION} for r in rejections] == [

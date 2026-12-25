@@ -845,8 +845,7 @@ class GatewayServer:
         # (never the caller's string), and only the top-level keys the tool's
         # schema declares, of arguments that passed the gate. A blocked or
         # unregistered call never met a schema, so nothing in it is vouched
-        # for; and until the gate forbids undeclared keys (piece B of
-        # Consiliency/pmcp#236), an undeclared key passes it unexamined.
+        # for. The gate refuses an undeclared key (Consiliency/pmcp#236).
         audited_name = tool.name if tool is not None else None
         audited_arguments: dict[str, Any] | None = None
         if tool is not None and allowed:
@@ -884,7 +883,9 @@ class GatewayServer:
                         TextContent(
                             type="text",
                             text="Input validation error: "
-                            + describe_schema_error(e, tool.input_schema, arguments),
+                            + describe_schema_error(
+                                e, tool.input_schema, arguments, tool_name=tool.name
+                            ),
                         )
                     ],
                 )

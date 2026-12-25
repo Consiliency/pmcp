@@ -624,7 +624,11 @@ compliance matrix and next-revision tracking checklist.
 PMCP checks that required downstream argument keys are present; it does not
 fully validate downstream argument or output schemas. Type mismatches are
 forwarded to the downstream tool. Gateway-owned arguments (such as `tool_id`
-and `options`) still pass the gateway's schema validation. Gateway schema
+and `options`) still pass the gateway's schema validation. An argument that a
+gateway tool does not declare is refused, at the top level and inside objects
+such as `options`: the error names the tool and the arguments accepted there,
+and does not repeat what was sent. A downstream tool's own arguments, inside
+`arguments`, are not checked this way. Gateway schema
 derivation only inlines local `#/$defs/` references and rejects other `$ref`
 values locally. Downstream schemas containing external references remain data;
 PMCP does not fetch them.
@@ -1147,6 +1151,7 @@ companion tenant server remains the execution authority.
 Gateway observability is local and structured. `gateway.invoke` accepts trace
 context through `_meta.traceparent`, `_meta.tracestate`, and `_meta.baggage` and
 preserves those string values on PMCP-owned downstream request metadata. The
+spellings `meta`, `trace_context` and `traceContext` are accepted too. The
 same keys are tolerated on HTTP requests. PMCP does not require or configure an
 OpenTelemetry exporter.
 

@@ -185,7 +185,14 @@ class GatewayArguments(BaseModel):
     this base marks which models are agent-facing argument contracts. Models
     that parse *downstream* data (McpTaskInfo, registry results, .mcp.json)
     must NOT use this base.
+
+    An argument no field declares is refused, not dropped: a misspelled
+    ``redact_secrets`` must not return unredacted output as a success. The
+    advertised schemas say so too (``additionalProperties: false``). Arguments
+    for a downstream tool are a free-form ``dict`` field and are not checked.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     @model_validator(mode="before")
     @classmethod
@@ -1304,9 +1311,13 @@ class InvokeOptions(GatewayArguments):
 
 
 class InvokeInput(GatewayArguments):
-    """Input for gateway.invoke."""
+    """Input for gateway.invoke.
 
-    model_config = ConfigDict(populate_by_name=True)
+    Trace context is read from four spellings, together, by
+    ``GatewayTools._extract_trace_context``: ``_meta``, ``meta``,
+    ``trace_context`` and ``traceContext``. Each is a field, so each is
+    accepted here and advertised.
+    """
 
     tool_id: str = Field(
         min_length=1, description='The tool ID in format "server_name::tool_name"'
@@ -1324,10 +1335,18 @@ class InvokeInput(GatewayArguments):
     trace_context: TraceContextInfo | None = Field(
         default=None, description="Trace context forwarded to the downstream server"
     )
-    meta: dict[str, Any] | None = Field(
+    request_meta: dict[str, Any] | None = Field(
         default=None,
         alias="_meta",
         description="Request metadata; trace context keys are forwarded downstream",
+    )
+    meta: dict[str, Any] | None = Field(
+        default=None, description="Another spelling of _meta"
+    )
+    trace_context_camel: dict[str, Any] | None = Field(
+        default=None,
+        alias="traceContext",
+        description="Another spelling of trace_context",
     )
     run_correlation_id: str | None = Field(
         default=None,
