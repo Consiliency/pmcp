@@ -3298,10 +3298,11 @@ def test_pins_are_taken_and_released_only_by_the_one_context_manager() -> None:
         if decorated or with_block:
             pinned.add(func.name)
     readers = _sync_readers([ast.parse(path.read_text()) for path in SRC.rglob("*.py")])
+    requests = _request_functions(tree)
     capture = {
         func.name
         for func in _functions(tree)
-        if func.name in _request_functions(tree)
+        if func.name in requests
         and any(
             isinstance(n, ast.Attribute)
             and n.attr in {"get_task_record", "get_active_tasks", "get_tracked_tasks"}
