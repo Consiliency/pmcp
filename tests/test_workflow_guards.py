@@ -4571,6 +4571,13 @@ def test_single_quotes_in_a_parameter_word(operator):
     assert not cw.mutating_http(text.replace(" -d@report.json", ""))
 
 
+def test_both_quote_readings_of_a_parameter_word_are_needed():
+    # No reading that ignores where the quotes end finds the split tool name.
+    text = "cu\\rl \"${U:-'\"'}\" -d@report.json '}\"' x"
+    assert cw.mutating_http(text)
+    assert not cw.mutating_http(text.replace(" -d@report.json", ""))
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -4796,6 +4803,79 @@ def test_a_brace_word_is_also_read_joined():
     # Only the joined form shows the unfinished parameter.
     refused = _step_refusals('curl {x,$\\\n{ "$U"')
     assert any(UNFINISHED in reason for reason in refused)
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        'bash -c "$(PRINT)"',
+        'eval "$(PRINT)"',
+        'ssh h "$(PRINT)"',
+        'x="$(PRINT)"\neval "$x"',
+        "eval $(PRINT)",
+    ],
+    ids=["bash", "eval", "ssh", "variable", "unquoted"],
+)
+@pytest.mark.parametrize(
+    "printed",
+    [
+        "echo curl \\\\-d f $U",
+        "echo curl '\\-XPOST' $U",
+        'echo curl \\"-d\\" f $U',
+        "echo cu\\\\rl -d f $U",
+        "echo true\\;wg\\et --post-data f $U",
+        "echo wget \\\\--post-data f $U",
+        "cat <<E\ncurl \\\\--data f $U\nE\n",
+    ],
+    ids=[
+        "escape",
+        "quote",
+        "escaped-quote",
+        "tool",
+        "separator",
+        "wget",
+        "here-document",
+    ],
+)
+def test_what_a_substitution_prints_is_read_as_a_command(run, printed):
+    refused = _step_refusals(run.replace("PRINT", printed))
+    assert any(cw.MUTATING_HTTP_LABEL in reason for reason in refused)
+    for write, read in (
+        ("-XPOST", "-XGET"),
+        ("--data f", "--silent"),
+        ("--post-data f", "--quiet"),
+        ("-d", "-s"),
+    ):
+        printed = printed.replace(write, read)
+    printed = printed.replace(" f $U", " $U").replace("rl -d", "rl -s")
+    assert not _step_refusals(run.replace("PRINT", printed))
+
+
+def test_a_here_document_script_is_read_after_its_escapes():
+    text = 'bash <<E\ncurl \\\\--dataX "$U"\nE\n'
+    assert _step_refusals(text.replace("X", "$X"))
+    assert not _step_refusals(text.replace("dataX", "silent"))
+    # Read as words, this body would end in an open quote.
+    text = "bash <<E\ncu\\\\rl -T f it\\'s $U\nE\n"
+    assert _step_refusals(text)
+    assert not _step_refusals(text.replace("-T f", "-s"))
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        'x="$(curl -sS "$U" | sed "s/\\"//g" | cut -d: -f2)"',
+        'x="$(curl -sS "$U" | awk -F\\" \'{print $2}\' | cut -d- -f1)"',
+        'x="$(curl -sS "$U" | tr -d \\\')"',
+        'x="$(curl -s -w \'%{http_code}\\n\' -H "A: \\"b\\"" "$U")"',
+        'x="$(curl -sS -H "A: it\'s" "$U" | cut -d: -f2)"',
+        "cat <<E\n$(curl -s $U | sed 's/\\\\/x/g' | tr -d '\"')\nE\n",
+    ],
+    ids=["sed", "awk", "tr", "format", "own-argument", "here-document"],
+)
+def test_an_escape_beside_a_read_is_accepted(run):
+    # The escapes belong to another command, or to curl itself.
+    assert not _step_refusals(run)
 
 
 @pytest.mark.parametrize("word", ["{a,'b}", '{a,"b}', "{a,<(b}"])
