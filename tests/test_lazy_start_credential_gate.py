@@ -1231,6 +1231,43 @@ def test_a_refresh_that_brings_a_deleted_key_back_stops_the_server(
     _run(scenario())
 
 
+def test_a_refresh_says_that_a_busy_server_still_runs_with_a_deleted_key(
+    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server is already busy when the refresh finds its key gone. It is
+    not stopped then, and the refresh says so and how to stop it."""
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_enabled_auto_start", lambda **_: {"brightdata"}
+    )
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        connect_all = manager.connect_all
+
+        async def then_busy(*args: Any, **kwargs: Any) -> list[str]:
+            errors = await connect_all(*args, **kwargs)
+            host.write_store("UNRELATED=x\n")
+            patched.setattr(manager, "get_pending_requests", lambda *_: [object()])
+            return errors
+
+        with monkeypatch.context() as patched:
+            patched.setattr(manager, "connect_all", then_busy)
+            out = await tools.refresh({"reason": "test"})
+        assert manager.is_server_online("brightdata")
+        assert not out.ok
+        (error,) = out.errors or []
+        assert "requires authentication" in error
+        assert "still uses the removed credential" in error
+        assert "force=true" in error
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
 def test_a_refresh_during_a_start_does_not_leave_the_server_without_its_key(
     host: Host, npx: Npx, servers: dict[str, Any]
 ) -> None:

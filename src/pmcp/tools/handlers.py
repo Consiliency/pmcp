@@ -3371,8 +3371,10 @@ class GatewayTools:
                 # reported, not dropped: the server is still connected, though
                 # it may be removed from config or denied by policy
                 # (Consiliency/pmcp#338). A server connected again below is
-                # left running if a later restart brought it up meanwhile; one
+                # left running if a later restart brought it up meanwhile, and
+                # so is one that was only starting, unless it was removed: one
                 # that is only removed is always stopped.
+                starting_only = name in keep_by_name and name not in current_configs
                 (
                     disconnected,
                     _cancelled,
@@ -3381,11 +3383,15 @@ class GatewayTools:
                     name,
                     force=True,
                     request=request,
-                    replacing=name in reconnected,
+                    replacing=name in reconnected or starting_only,
                 )
                 if isinstance(error, SupersededEntry):
-                    disconnect_errors.append(error)
                     superseded.add(name)
+                    # One that is to start on first use need not be running.
+                    if name in reconnected or self._client_manager.is_server_online(
+                        name
+                    ):
+                        disconnect_errors.append(error)
                 elif not disconnected:
                     disconnect_errors.append(
                         f"Server '{name}' could not be disconnected: "
@@ -3423,7 +3429,12 @@ class GatewayTools:
                 for config in to_connect:
                     refusal = await self._recheck_start(config.name, "connect")
                     if refusal is not None:
-                        errors.append(refusal.message)
+                        running = self._client_manager.is_server_online(config.name)
+                        errors.append(
+                            f"{refusal.message}. {refusal.next_step}"
+                            if running
+                            else refusal.message
+                        )
             errors = await self._without_reached(
                 errors, request, keep_by_name, header_env_lookup
             )

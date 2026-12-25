@@ -41,6 +41,7 @@ from tests.test_lifecycle_supersession import (
     _Gate,
     _gateway,
     _guarded,
+    _held_resolution,
     _patched,
     _register,
     _World,
@@ -725,6 +726,46 @@ async def test_a_gateway_refresh_sees_a_start_that_has_no_client_yet(
         assert world.spawned.count("a") == 2
     if change == "kept":
         assert first.result() == ([] if began == "connect" else True)
+
+
+@pytest.mark.parametrize("meanwhile", ["new", "old", "disconnect"])
+async def test_a_refresh_leaves_a_start_that_was_replaced_meanwhile(
+    world: _Slow, monkeypatch: pytest.MonkeyPatch, meanwhile: str
+) -> None:
+    """The refresh found ``a``, which starts on first use, starting with its
+    old config, and resolves the secret of ``b``. A later restart brings ``a``
+    up meanwhile: the refresh would stop it, and not start it again. That is an
+    error only when ``a`` does not run what the refresh read. After a later
+    disconnect ``a`` is as the refresh wants it: down, and registered."""
+    manager = world.manager
+    first = await world.park(
+        "retry", lambda: manager.connect_server(_config("a", "old"))
+    )
+    tools = _gateway(
+        world, monkeypatch, _config("a", "new"), _config("b"), references=("b",)
+    )
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_enabled_auto_start", lambda **_: {"b"}
+    )
+    gate, held = await _held_resolution(world, "b")
+    with held:
+        refresh = asyncio.ensure_future(tools.refresh({}))
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        if meanwhile == "disconnect":
+            assert (await _guarded(manager.disconnect_server("a")))[0]
+        else:
+            restart = manager.restart_server(_config("a", meanwhile))
+            assert (await _guarded(restart))[0]
+        later = world.online("a")
+        gate.open.set()
+        await _finish(refresh, first)
+    assert world.online("a") is later
+    assert (later is None) is (meanwhile == "disconnect")
+    assert manager.is_lazy_server("a") is (meanwhile == "disconnect")
+    assert world.online("b")
+    out = refresh.result()
+    assert out.errors == ([superseded_message("a")] if meanwhile == "old" else None)
+    assert out.ok is (meanwhile != "old")
 
 
 @pytest.mark.parametrize("connected", [False, True], ids=["adopted", "connected"])
