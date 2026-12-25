@@ -42,6 +42,7 @@ import socket
 import string
 import subprocess
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -275,6 +276,20 @@ def _outcome(call: Callable[[], object]) -> str | None:
     except ValueError as exc:
         return _member(exc)
     return None
+
+
+def _failing(
+    check: Callable[[str], None], inputs: Iterable[str]
+) -> list[tuple[str, str]]:
+    """Every input `check` fails for, and why. One test runs thousands of
+    inputs, so it must not stop at the first."""
+    failures = []
+    for value in inputs:
+        try:
+            check(value)
+        except Exception as exc:  # noqa: BLE001 -- reported by the caller
+            failures.append((value, f"{type(exc).__name__}: {exc}"))
+    return failures
 
 
 # --- the oracle: what each refusal's TEXT claims -------------------------------
@@ -743,15 +758,36 @@ _ENTRIES: dict[str, Callable[[pytest.MonkeyPatch], Callable[[str], None]]] = {
 }
 
 
-@pytest.mark.parametrize("entry", list(_ENTRIES))
-@pytest.mark.parametrize("label", list(_BY_LABEL))
+#: `run_server` can add root-log handlers, which only a per-test fixture
+#: removes, so the CLI takes one label per test.
+_ONE_LABEL_PER_TEST = "CLI --oauth-jwks-url"
+
+
+@pytest.mark.parametrize(
+    ("entry", "labels"),
+    [
+        pytest.param(entry, list(_BY_LABEL), id=entry)
+        for entry in _ENTRIES
+        if entry != _ONE_LABEL_PER_TEST
+    ]
+    + [
+        pytest.param(_ONE_LABEL_PER_TEST, [label], id=f"{label}-{_ONE_LABEL_PER_TEST}")
+        for label in _BY_LABEL
+    ],
+)
 def test_every_entry_point_applies_the_rule(
-    monkeypatch: pytest.MonkeyPatch, label: str, entry: str
+    monkeypatch: pytest.MonkeyPatch, entry: str, labels: list[str]
 ) -> None:
-    url, strict, operator = _BY_LABEL[label]
-    expected = operator if entry == "elicitation, operator" else strict
+    assert len(labels) >= (1 if entry == _ONE_LABEL_PER_TEST else 90)
     call = _ENTRIES[entry](monkeypatch)
-    assert _outcome(lambda: call(url)) == expected
+
+    def check(label: str) -> None:
+        url, strict, operator = _BY_LABEL[label]
+        expected = operator if entry == "elicitation, operator" else strict
+        assert _outcome(lambda: call(url)) == expected, url
+
+    failures = _failing(check, labels)
+    assert not failures, (len(failures), failures[:20])
 
 
 @pytest.mark.parametrize(
@@ -993,11 +1029,7 @@ def _yarl_host(url: str) -> str | None:
         return None
 
 
-@pytest.mark.parametrize("host", _GENERATED)
-def test_pmcp_classifies_the_host_yarl_will_connect_to(host: str) -> None:
-    """The differential: whatever pmcp accepts, yarl (aiohttp's URL parser,
-    which `AsyncJWKS` fetches with) reads as the same host, and that host
-    is public; whatever yarl reads as a non-public host, pmcp refuses."""
+def _check_host_against_yarl(host: str) -> None:
     for scheme, allow in (("https", False), ("http", True)):
         url = f"{scheme}://{host}/jwks.json"
         got = _outcome(lambda: sanitize_public_auth_url(url, allow_loopback_http=allow))
@@ -1016,6 +1048,15 @@ def test_pmcp_classifies_the_host_yarl_will_connect_to(host: str) -> None:
             assert got is not None, (url, fetched)
         if got is None or got == NOT_CANONICAL:
             assert (got is None) == _matches_a_described_form(_CANONICAL_TEXT, url), url
+
+
+def test_pmcp_classifies_the_host_yarl_will_connect_to() -> None:
+    """The differential: whatever pmcp accepts, yarl (aiohttp's URL parser,
+    which `AsyncJWKS` fetches with) reads as the same host, and that host
+    is public; whatever yarl reads as a non-public host, pmcp refuses."""
+    assert len(_GENERATED) >= 470
+    failures = _failing(_check_host_against_yarl, _GENERATED)
+    assert not failures, (len(failures), failures[:20])
 
 
 _NODE = shutil.which("node")
@@ -1236,14 +1277,7 @@ def _truth_inputs() -> list[str]:
 _TRUTH_INPUTS = _truth_inputs()
 
 
-@pytest.mark.parametrize(
-    "url", _TRUTH_INPUTS, ids=[repr(u)[:60] for u in _TRUTH_INPUTS]
-)
-def test_each_message_is_true_and_acceptance_is_exact(url: str) -> None:
-    """For a strict caller: a refusal's text is true of the URL it refuses,
-    and a URL is accepted only when no refusal text is true of it. For the
-    operator: the same, except that plain http to a loopback host is the one
-    true claim it may accept through."""
+def _check_message_and_acceptance(url: str) -> None:
     for allow in (False, True):
         try:
             sanitize_public_auth_url(url, allow_loopback_http=allow)
@@ -1263,6 +1297,16 @@ def test_each_message_is_true_and_acceptance_is_exact(url: str) -> None:
             assert _is_loopback(_host(url)), url
             continue
         assert true_claims == set(), (url, allow, true_claims)
+
+
+def test_each_message_is_true_and_acceptance_is_exact() -> None:
+    """For a strict caller: a refusal's text is true of the URL it refuses,
+    and a URL is accepted only when no refusal text is true of it. For the
+    operator: the same, except that plain http to a loopback host is the one
+    true claim it may accept through."""
+    assert len(_TRUTH_INPUTS) >= 1200
+    failures = _failing(_check_message_and_acceptance, _TRUTH_INPUTS)
+    assert not failures, (len(failures), failures[:20])
 
 
 @pytest.mark.parametrize("code", _CONTROLS, ids=hex)
