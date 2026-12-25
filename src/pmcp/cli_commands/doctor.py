@@ -283,8 +283,15 @@ def collect_project_consent_diagnostics(
     The three files the gateway gates, found where it looks for them. The
     consent gate reads and judges each one; its content is dropped here, never
     parsed or shown, and nothing is approved (Consiliency/pmcp#365).
+
+    With ``PMCP_POLICY`` exported by the operator the gateway reads that policy
+    and looks for no project one, so approving it would change nothing.
     """
-    from pmcp.env_store import project_scope_root, resolve_project_root
+    from pmcp.env_store import (
+        env_key_is_operator_supplied,
+        project_scope_root,
+        resolve_project_root,
+    )
     from pmcp.manifest.loader import _find_project_manifest
     from pmcp.policy.policy import PROJECT_POLICY_PATHS
     from pmcp.project_consent import ProjectSourceKind, read_and_gate
@@ -304,10 +311,23 @@ def collect_project_consent_diagnostics(
     # Only the first policy file present is ever used.
     policies = [root / name for name in PROJECT_POLICY_PATHS]
     policy = next((path for path in policies if os.path.exists(path)), None)
-    if policy is not None:
-        candidates.append((policy, "project_policy"))
-
     checks: list[tuple[str, str, str]] = []
+    # As the gateway decides it (``cli.resolve_env_config_and_policy``): empty is
+    # unset, and a value from a file pmcp loaded does not count.
+    named_policy = os.environ.get("PMCP_POLICY")
+    if policy is not None:
+        if not named_policy or not env_key_is_operator_supplied("PMCP_POLICY"):
+            candidates.append((policy, "project_policy"))
+        elif os.path.realpath(named_policy) != os.path.realpath(policy):
+            checks.append(
+                (
+                    "trust",
+                    "ok",
+                    f"{operator_safe(str(policy))} is not used: PMCP_POLICY names "
+                    "the policy in this environment.",
+                )
+            )
+
     for path, kind in candidates:
         # Regular files only: reading a fifo would wait for a writer.
         if not os.path.isfile(path):
@@ -329,7 +349,7 @@ def collect_project_consent_diagnostics(
                 f"{decision.remediation}"
             )
         checks.append(("trust", "warn", message))
-    if not checks:
+    if all(level == "ok" for _area, level, _message in checks):
         checks.append(("trust", "ok", "No project file is waiting for approval."))
     return checks
 

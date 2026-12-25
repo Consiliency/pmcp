@@ -399,9 +399,30 @@ def _iter_config_source_paths(
     return paths
 
 
+def _config_presence(path: Path) -> tuple[bool, str | None]:
+    """Is there a file at ``path``? Never raises.
+
+    ``(False, None)`` only when the kernel says there is none. When it cannot
+    say (a folder that may not be searched, a link loop) the answer is
+    ``(False, "unreadable: ...")``, and a caller must not take that for absent.
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False, None
+    except OSError as exc:
+        return False, f"{_UNREADABLE}{exception_text(exc)}"
+    return True, None
+
+
+#: Starts the error of a config path that could not be looked up.
+_UNREADABLE = "unreadable: "
+
+
 def _read_config_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    if not path.exists():
-        return None, None
+    present, unreadable = _config_presence(path)
+    if not present:
+        return None, unreadable
     try:
         content = path.read_bytes()
     except Exception as exc:
@@ -444,15 +465,18 @@ def _gate_project_config(path: Path) -> tuple[bytes | None, ConsentDecision | No
     bytes, and ``(None, decision)`` otherwise. A refusal is logged once, here,
     so every reader produces the same actionable message.
 
-    The ``exists`` pre-check keeps the common case quiet: most checkouts have no
+    The presence pre-check keeps the common case quiet: most checkouts have no
     ``.mcp.json``, and the gate reports a missing file as ``unreadable`` -- a
     refusal the operator can do nothing about and should not be warned about on
     every startup. It is not a trust decision and cannot widen one: a file that
     appears after the check is still read and gated exactly once, and one that
     vanishes is simply absent. The returned decision is ``None`` for that absent
-    case, distinguishing "nothing to consent to" from "consent withheld".
+    case, distinguishing "nothing to consent to" from "consent withheld". A path
+    that cannot be looked up is not absent: it goes on to the gate, which refuses
+    it as ``unreadable``.
     """
-    if not path.exists():
+    present, unreadable = _config_presence(path)
+    if not present and unreadable is None:
         return None, None
     # The project is the directory holding the .mcp.json being judged.
     content, decision = read_and_gate(
@@ -536,6 +560,10 @@ def registry_allow_private_from_config(
                     path,
                     error,
                 )
+                if error.startswith(_UNREADABLE):
+                    # The operator's file may say ``false``: a file of lower
+                    # precedence must not turn the opt-in on in its place.
+                    return False
             continue
         if REGISTRY_ALLOW_PRIVATE_CONFIG_KEY not in raw:
             continue
@@ -562,7 +590,8 @@ def _parse_config_or_warn(path: Path) -> McpConfigFile | None:
     fail-soft while logging the path and reason at WARNING so ``pmcp status``
     and operators can see that the file's servers were dropped.
     """
-    if not path.exists():
+    present, unreadable = _config_presence(path)
+    if not present and unreadable is None:
         return None
     config = parse_json_file(path)
     if config is None:
@@ -684,18 +713,20 @@ def _load_project_source(path: Path) -> LoadedConfigSource:
     see *which* file was ignored, and ``exists`` stays truthful rather than
     pretending the file is absent. What it loses is all of its content --
     ``config`` and ``raw_data`` are ``None``, so every consumer of this row
-    behaves as if the file were not there.
+    behaves as if the file were not there. A file that cannot be looked up is
+    refused too, and its row says why.
     """
-    exists = path.exists()
+    exists, unreadable = _config_presence(path)
     content, decision = _gate_project_config(path)
     if content is None:
+        refused = PROJECT_SOURCE_NOT_APPROVED if decision is not None else None
         return LoadedConfigSource(
             source="project",
             path=path,
             exists=exists,
             config=None,
             raw_data=None,
-            error=PROJECT_SOURCE_NOT_APPROVED if decision is not None else None,
+            error=unreadable or refused,
         )
 
     raw_data, error = _config_object_from_bytes(content)
@@ -739,7 +770,7 @@ def load_config_sources(
             LoadedConfigSource(
                 source=source,
                 path=path,
-                exists=path.exists(),
+                exists=_config_presence(path)[0],
                 config=config,
                 raw_data=raw_data,
                 error=error,
@@ -867,14 +898,15 @@ def _select_policy_source(
         return LoadedConfigSource(
             source=operation.source or "custom",
             path=target,
-            exists=target.exists(),
+            exists=_config_presence(target)[0],
             config=None,
             raw_data=None,
         )
     if not operation.source:
         return None
     candidates = [source for source in sources if source.source == operation.source]
-    existing = [source for source in candidates if source.exists]
+    # One that cannot be looked up (it has an error) may exist, so it counts.
+    existing = [source for source in candidates if source.exists or source.error]
     if len(existing) == 1:
         return existing[0]
     if len(candidates) == 1:
