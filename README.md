@@ -1908,10 +1908,16 @@ Notes:
   OpenAI-compatible endpoint (e.g. a vLLM embedding server at
   `SEMANTIC_EMBEDDING_BASE_URL`); it is not an api.openai.com secret.
 - **Env must go via `.mcp.json`.** An `env:` key in a shipped-manifest or
-  private-overlay entry is ignored. Manifest entries take non-secret variables
-  only through `extra_env:` (or an overlay `server_env:` patch), which cannot
-  carry a credential; for a server like this one, put its env in the
-  `.mcp.json` `mcpServers` entry.
+  private-overlay entry is ignored. Manifest entries take variables only through
+  `extra_env:` (or an overlay `server_env:` patch), which are meant for
+  non-secret values. Do not rely on them for a key: if your own overlay's
+  `server_env:` sets the variable that a local server reads its key from (its
+  `env_var`), and only the manifest defines the server, a stored key takes its
+  place. If that server requires a key and none it accepts is stored, only a
+  tool call starts it with the overlay's value: `gateway.connect_server`,
+  `gateway.restart_server` and `gateway.provision` answer `missing_auth`, and
+  the first two also stop the server if it runs. For a server like this one, put
+  its env in the `.mcp.json` `mcpServers` entry.
 - **Pin the Python interpreter** with `"args": ["--python", "3.12", "--from", …]`.
   `index-it-mcp==1.2.0` depends on `tree-sitter-languages`, which has no wheel for
   CPython 3.13; without the pin, `uvx` may pick 3.13 and fail to launch.
@@ -2367,9 +2373,14 @@ at the next restart of the server, without restarting the gateway.
   `token_invalid`, `op_missing`, `op_untrusted`, `auth_failed`, `not_found`,
   `rate_limited`, `network`, `timeout`, `output_invalid`,
   `reference_unsupported`, `reference_not_allowed_here`,
-  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`), is not started, and a running instance
-  is left running by a failed restart or refresh. Never a stale value, an
-  empty one, or the literal reference.
+  `remote_reference_unsupported`, `op_name_not_allowed`, `op_path_unknown`,
+  `config_changed`), is not started, and a running instance is left running by a
+  failed restart or refresh. Never a stale value, an empty one, or the literal
+  reference. One exception: for a manifest server that requires a key, runs with
+  a stored key that is now deleted from every layer, and has no other key it
+  accepts stored, `gateway.connect_server` and `gateway.restart_server` stop it
+  also when the overlay's reference that would replace the key cannot be
+  resolved; `gateway.refresh` leaves it running then.
 - **Remote servers**: a reference in a remote header is refused in this
   release.
 - **Agent-registered servers** (`gateway.register_discovered_server`) never
