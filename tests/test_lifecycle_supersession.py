@@ -547,6 +547,33 @@ async def test_a_cancelled_disconnect_supersedes_a_waiting_adoption(
     assert isinstance(task.exception(), manager_mod._StartSuperseded)
 
 
+async def test_a_cancelled_disconnect_supersedes_an_adoption_in_its_teardown(
+    world: _World,
+) -> None:
+    """The adoption has the lock and is still closing the process it replaces
+    when the disconnect is cancelled. The new process is neither registered nor
+    left running."""
+    manager = world.manager
+    await world.start(_config())
+    gate = world.teardowns["a"] = _Gate()
+    process = MagicMock()
+    process.returncode = None
+    process.stderr = None
+    adoption = asyncio.create_task(manager.adopt_process("a", process, _config()))
+    await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+    await world.cancelled_disconnect()
+    killed = MagicMock()
+    with patch.object(manager_mod, "_kill_process_tree_now", new=killed):
+        gate.open.set()
+        await _finish(adoption)
+    assert manager._clients == {}
+    assert isinstance(adoption.exception(), manager_mod._StartSuperseded)
+    assert [call.args[0] for call in killed.call_args_list] == [process]
+    assert manager.is_lazy_server("a")  # as the disconnect left it
+    status = manager.get_server_status("a")
+    assert status is not None and status.status == ServerStatusEnum.LAZY
+
+
 async def test_a_connect_requested_after_a_cancelled_disconnect_starts(
     world: _World,
 ) -> None:
@@ -782,6 +809,134 @@ async def test_a_tool_call_whose_queued_start_a_restart_cancels(
     assert (error["code"], error["retryable"]) == ("E201", True)
     assert (await _call(world, tools)()).ok
     assert world.spawned == ["a"]
+
+
+def _error(out: Any) -> tuple[str, bool]:
+    assert not out.ok
+    error = json.loads(out.errors[0])
+    return error["code"], error["retryable"]
+
+
+async def test_a_tool_call_made_after_the_restart_that_ends_its_start(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another server's slow start holds the lock. A restart is requested, then
+    the call: the call's start is queued between the restart's validation and
+    its teardown, which cancels it. No later request outranks the call."""
+    manager = world.manager
+    tools = _gateway(world, monkeypatch)
+    manager.register_lazy_configs([_config()])
+    slow = world.listings["b"] = _Gate()
+    other = asyncio.create_task(manager.connect_server(_config("b")))
+    await asyncio.wait_for(slow.entered.wait(), _HANG_GUARD_S)
+    restart = await world.queued(lambda: manager.restart_server(_config()))
+    call = await world.queued(_call(world, tools), 2)
+    slow.open.set()
+    await _finish(other, restart, call)
+    assert restart.result()[0]
+    assert _error(call.result()) == ("E201", True)
+    assert (await _call(world, tools)()).ok
+    assert world.spawned == ["b", "a"]
+
+
+async def test_a_tool_call_whose_start_a_forced_refresh_interrupts(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refresh cancels every pending request, the starting server's
+    `initialize` included."""
+    tools = _gateway(world, monkeypatch, _config())
+    world.manager.register_lazy_configs([_config()])
+    gate = world.handshakes["a"] = _Gate()
+    call = asyncio.ensure_future(_call(world, tools)())
+    await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+    del world.handshakes["a"]
+    assert (await tools.refresh({"force": True})).ok
+    await _finish(call)
+    assert _error(call.result()) == ("E201", True)
+    assert "a startup request was cancelled" in call.result().errors[0]
+    assert (await _call(world, tools)()).ok
+
+
+async def test_a_tool_call_whose_queued_start_has_an_older_config(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start waits for its turn while another request registers a new
+    config: it may not start the old one, and a second call starts the new."""
+    manager = world.manager
+    tools = _gateway(world, monkeypatch)
+    manager.register_lazy_configs([_config("a", "old")])
+    slow = world.listings["b"] = _Gate()
+    await manager._lifecycle_lock.acquire()
+    call = await world.queued(_call(world, tools))
+    other = await world.queued(lambda: manager.connect_server(_config("b")), 2)
+    manager._lifecycle_lock.release()
+    await asyncio.wait_for(slow.entered.wait(), _HANG_GUARD_S)
+    await _until_waiting(manager, 1)  # the call's start, behind ``b``
+    manager.register_lazy_configs([_config("a", "new")])
+    slow.open.set()
+    await _finish(call, other)
+    assert _error(call.result()) == ("E201", True)
+    assert (await _call(world, tools)()).ok
+    managed = world.online()
+    assert managed is not None and managed.config == _config("a", "new")
+
+
+async def test_a_tool_call_whose_server_was_disconnected_for_good(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the call resolves the server's key, others connect the server and
+    disconnect it. One from the manifest is then not startable on demand any
+    more: the call says that another request did that."""
+    manager = world.manager
+    tools = _gateway(world, monkeypatch)
+    config = _config().model_copy(update={"source": "manifest"})
+    manager.register_lazy_configs([config])
+    monkeypatch.setattr(tools, "_check_registered", lambda config, **_: (config, None))
+    gate, held = await _held_resolution(world, "a")
+    with held:
+        call = asyncio.ensure_future(_call(world, tools)())
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        assert await manager.connect_server(config) == []
+        assert (await manager.disconnect_server("a"))[0]
+        assert not manager.is_lazy_server("a")
+        gate.open.set()
+        await _finish(call)
+    assert _error(call.result()) == ("E201", True)
+    assert world.spawned == ["a"]
+
+
+async def test_a_tool_that_is_missing_or_a_start_that_fails_is_not_retryable(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: no other request ended these."""
+    tools = _gateway(world, monkeypatch)
+    world.manager.register_lazy_configs([_config("a"), _config("b")])
+    missing = await tools.invoke({"tool_id": "a::missing", "arguments": {}})
+    assert world.online("a")
+    assert _error(missing) == ("E301", False)
+    with patch.object(
+        world.manager, "_connect_with_retry", side_effect=RuntimeError("broken")
+    ):
+        failed = await tools.invoke({"tool_id": "b::tool", "arguments": {}})
+    assert _error(failed) == ("E301", False)
+
+
+async def test_a_cancelled_tool_call_sees_its_own_cancellation(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also when a disconnect ends its start in the same step."""
+    tools = _gateway(world, monkeypatch)
+    world.manager.register_lazy_configs([_config()])
+    gate = world.listings["a"] = _Gate()
+    call = asyncio.ensure_future(_call(world, tools)())
+    await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+    disconnect = await world.queued(
+        lambda: world.manager.disconnect_server("a", force=True)
+    )
+    disconnect.cancel()
+    call.cancel()
+    await _finish(disconnect, call)
+    assert call.cancelled()
 
 
 async def test_a_later_call_does_not_join_a_start_that_a_disconnect_ends(

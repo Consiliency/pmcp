@@ -65,6 +65,7 @@ from pmcp.client.manager import (
     DownstreamError,
     RESERVED_NAME_REFUSAL,
     ClientManager,
+    StartOvertakenError,
     StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
@@ -75,7 +76,6 @@ from pmcp.client.manager import (
     next_lifecycle_request,
     parse_request_id,
     SupersededEntry,
-    superseded_message,
 )
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
@@ -1588,10 +1588,13 @@ class GatewayTools:
             checked = True
             await self._recheck_lazy_start(name)
 
-        request = next_lifecycle_request()
-        connected = await self._client_manager.ensure_connected(
-            server_name, check=check
-        )
+        overtaken: str | None = None
+        try:
+            connected = await self._client_manager.ensure_connected(
+                server_name, check=check
+            )
+        except StartOvertakenError as ended:
+            connected, overtaken = False, ended.entry
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
@@ -1603,14 +1606,13 @@ class GatewayTools:
                 _config, failure = self._check_registered(current, running=True)
                 if failure is not None and failure.auth_state == "missing_auth":
                     raise _LazyStartRefused(failure)
-        if not connected and self._client_manager.is_outranked(server_name, request):
+        if overtaken is not None:
             # Not a missing tool: the call can be made again.
-            raise _LazyStartRefused(self._overtaken_start(server_name))
+            raise _LazyStartRefused(self._overtaken_start(server_name, overtaken))
         return connected
 
-    def _overtaken_start(self, server_name: str) -> LifecycleServerOutput:
+    def _overtaken_start(self, server_name: str, message: str) -> LifecycleServerOutput:
         """The answer to a tool call whose lazy start another request ended."""
-        message = superseded_message(server_name)
         gating = _GATING_TOOL_CALL.set(True)
         try:
             return self._lifecycle_output(
