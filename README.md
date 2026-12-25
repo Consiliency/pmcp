@@ -1319,7 +1319,8 @@ output. If redaction expands the text past the limit, only the marker is
 returned. If the marker itself cannot fit, the resource read fails.
 The patterns listed under the policy's `redaction.patterns` (in the
 user policy or an approved project policy) are applied to it, each match
-replaced as it is in tool output. The built-in rules of tool-output redaction
+replaced as it is in tool output, also where the text is JSON-escaped. The
+built-in rules of tool-output redaction
 are not applied to resource text: neither the default patterns that stand in
 for an empty `redaction.patterns`, nor the redactor's fixed credential rules.
 Those rewrite ordinary prose, and a resource read has no option to turn them

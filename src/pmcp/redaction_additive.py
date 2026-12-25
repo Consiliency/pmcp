@@ -369,10 +369,10 @@ _ROUTE_WORD_RE = re.compile(r"[a-z]{3,}")
 _WORDY_PIECES_RE = re.compile(r"(?:^|/)[a-z]{3,}/(?:[^/]*/)*[a-z]{3,}(?:/|$)")
 
 
-def _shape_spans(text: str) -> list[Span]:
-    """Spans of every credential-shaped run in ``text``: JWTs, the vendor
-    supplement, prefixed tokens and scored opaque runs."""
-    work(len(text) * (3 + len(_VENDOR_SHAPE_RES)))  # one scan per pattern
+def fixed_shape_spans(text: str) -> list[Span]:
+    """Spans of every token with a fixed form in ``text``: JWTs, the vendor
+    supplement and prefixed tokens."""
+    work(len(text) * (2 + len(_VENDOR_SHAPE_RES)))  # one scan per pattern
     spans: list[Span] = [
         (m.start(), m.end(), REDACTED) for m in _counted(_JWT_RE.finditer(text))
     ]
@@ -381,6 +381,14 @@ def _shape_spans(text: str) -> list[Span]:
     spans.extend(
         (m.start(), m.end(), REDACTED) for m in _PREFIXED_TOKEN_RE.finditer(text)
     )
+    return spans
+
+
+def _shape_spans(text: str) -> list[Span]:
+    """Spans of every credential-shaped run in ``text``: the fixed forms and
+    scored opaque runs."""
+    spans = fixed_shape_spans(text)
+    work(len(text))
     for m in _counted(_OPAQUE_RUN_RE.finditer(text)):
         spans.extend(_run_spans(m.start(), m.group(0)))
     return spans
@@ -1463,7 +1471,9 @@ def _is_object_key(text: str, end: int) -> bool:
     return rest < len(text) and text[rest] == ":"
 
 
-def _clip_to_json_strings(text: str, spans: list[Span]) -> list[Span]:
+def _clip_to_json_strings(
+    text: str, spans: list[Span], *, keys: bool = False
+) -> list[Span]:
     """When ``text`` is a JSON document, confine every span to the contents
     of string VALUES, whole escapes at a time: a replacement then never
     touches a delimiting quote, a bracket, a separator, a bare scalar or an
@@ -1471,7 +1481,9 @@ def _clip_to_json_strings(text: str, spans: list[Span]) -> list[Span]:
     document, and no two keys of an object can collide into one (rev 15's
     board: random-looking keys redacted to the same marker collapsed a map
     to its last entry). Anything a span covered outside a string value is
-    left as it is."""
+    left as it is. With ``keys``, object keys count as values: for the policy
+    patterns, which read keys too (`PolicyManager.process_output` numbers keys
+    that become equal)."""
     head = text.lstrip()[:1]
     if head not in ("{", "[", '"') or not spans:
         return spans
@@ -1483,7 +1495,7 @@ def _clip_to_json_strings(text: str, spans: list[Span]) -> list[Span]:
     values: list[tuple[int, int]] = []
     for match in _JSON_STRING_RE.finditer(text):
         start, end = match.span()
-        if _is_object_key(text, end):
+        if not keys and _is_object_key(text, end):
             continue
         values.append((start, end))
     starts = [start for start, _ in values]
@@ -1516,10 +1528,13 @@ def redact_additive(
 ) -> str:
     """Apply the additive rules (and ``extra`` spans) to ``text``: the
     output of the redactor that ran before them."""
-    spans = collect_redaction_spans(text, covers=covers)
-    if extra:
-        spans.extend(extra)
-    return apply_redaction_spans(text, _clip_to_json_strings(text, spans))
+    return apply_redaction_spans(text, additive_spans(text, covers, extra or []))
+
+
+def additive_spans(text: str, covers: Covers | None, extra: list[Span]) -> list[Span]:
+    """The disjoint spans `redact_additive` applies, ascending."""
+    spans = collect_redaction_spans(text, covers=covers) + extra
+    return merge_redaction_spans(text, _clip_to_json_strings(text, spans))
 
 
 # ===================================================== Consiliency/pmcp#478 ==== #
@@ -1883,6 +1898,20 @@ def _unescape_layer(text: str) -> tuple[str, _EscapeLayer] | None:
     return "".join(parts), _EscapeLayer(positions, deltas)
 
 
+def _escape_views(raw: str) -> Iterator[tuple[str, list[_EscapeLayer]]]:
+    """Each decoded view of ``raw``, up to `_MAX_ESCAPE_VIEWS`, and the layers
+    that lead back to it (the same list, one longer each time)."""
+    layers: list[_EscapeLayer] = []
+    view = raw
+    for _ in range(_MAX_ESCAPE_VIEWS):
+        decoded = _unescape_layer(view) if "\\" in view else None
+        if decoded is None:
+            return
+        view, layer = decoded
+        layers.append(layer)
+        yield view, layers
+
+
 _VIEW_WORD_RE = re.compile(r"authorization|bearer|://", re.IGNORECASE)
 #: A scheme word `_AUTHORIZATION_RE` names, between the key and a bracket.
 _SCHEME_WORD_RE = re.compile(r"bearer|basic|digest|negotiate|ntlm|token", re.IGNORECASE)
@@ -2213,6 +2242,8 @@ def _requoted_offsets(query: str, positions: list[int]) -> tuple[dict[int, int],
             elif key_end < end:
                 requote(key_end + 1, end)
         start = end + 1
+    for position in positions[done:]:  # after the last pair printed
+        offsets[position] = printed
     return offsets, printed
 
 
@@ -2249,12 +2280,9 @@ def _through_the_url_pass(
     return carried + _transport_one(others, edits)
 
 
-def _requoted_spans(
-    url: str, start: int, new_end: int, spans: list[tuple[int, int]]
-) -> tuple[list[Span], list[Span]]:
-    """`_through_the_url_pass` for one URL, at ``start`` in the raw text and
-    printed up to ``new_end``: its query is the last thing printed. The
-    second list holds the spans that are not inside that query."""
+def _query_range(url: str, start: int) -> tuple[str, int, int]:
+    """The query of ``url``, a URL at ``start``, and where it begins and ends.
+    An empty range if the base pass prints the URL as it was."""
     work(len(url))
     head, _, query = url.partition("#")[0].partition("?")
     query_start = start + len(head) + 1
@@ -2262,7 +2290,17 @@ def _requoted_spans(
     try:
         urlparse(url).port  # the base pass's own test
     except ValueError:
-        query_end = query_start  # printed as it was: nothing is re-quoted
+        query_end = query_start  # nothing is re-quoted
+    return query, query_start, query_end
+
+
+def _requoted_spans(
+    url: str, start: int, new_end: int, spans: list[tuple[int, int]]
+) -> tuple[list[Span], list[Span]]:
+    """`_through_the_url_pass` for one URL, at ``start`` in the raw text and
+    printed up to ``new_end``: its query is the last thing printed. The
+    second list holds the spans that are not inside that query."""
+    query, query_start, query_end = _query_range(url, start)
     inside = [
         # a span may open before this query: `HTTPS://a/?u=https://b/?s=...`,
         # where the base pass rewrites only the inner URL
@@ -2314,16 +2352,7 @@ def escape_view_spans(
         )
     if _AUTH_WORD_RE.search(raw) is not None:
         out.extend(_authorization_credential_spans(raw))
-    if "\\" not in raw:
-        return out
-    current = raw
-    layers: list[_EscapeLayer] = []
-    for _ in range(_MAX_ESCAPE_VIEWS):
-        decoded = _unescape_layer(current)
-        if decoded is None:
-            break
-        current, layer = decoded
-        layers.append(layer)
+    for current, layers in _escape_views(raw):
         if _view_may_match(current):
             found = _context_spans(current, covers, view=True)
             if _AUTH_WORD_RE.search(current) is not None:
@@ -2336,15 +2365,200 @@ def escape_view_spans(
                     start, end = outer.to_outer(start), outer.to_outer(end)
                 out.append((start, end, replacement))
         if query_values is not None and "?" in current:
-            string_start = layer.first_decoded(current, '"')
+            string_start = layers[-1].first_decoded(current, '"')
             for start, end in _query_value_spans(current, covers, string_start):
                 work(len(layers))
                 for outer in reversed(layers):
                     start, end = outer.to_outer(start), outer.to_outer(end)
                 query_values.append((start, end))
-        if "\\" not in current:
-            break
     return widen_over_escapes(raw, out)
+
+
+# ------------------------- patterns and fixed shapes in the views (#482) --- #
+# The rules above need context. The policy's patterns and the tokens with a
+# fixed form do not, and an escape hides them too: in `\\nAKIA…` the letter of
+# the escape stands where the token must begin. They are read in every view,
+# and what they find is applied last (`withhold_spans`), over the text that is
+# otherwise ready to be returned.
+
+_SURROGATE_PAIR_RE = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+
+
+def _join_surrogates(view: str) -> tuple[str, _EscapeLayer] | None:
+    """``view`` with each character that was escaped as a surrogate pair as one
+    character, as a pattern spells it. None when there is none."""
+    work(len(view))
+    parts: list[str] = []
+    positions: array[int] = array("q")
+    deltas: array[int] = array("q")
+    cursor = 0
+    for match in _SURROGATE_PAIR_RE.finditer(view):
+        parts.append(view[cursor : match.start()])
+        parts.append(match.group().encode("utf-16", "surrogatepass").decode("utf-16"))
+        positions.append(match.start() - len(positions))
+        deltas.append(len(positions))
+        cursor = match.end()
+    if not positions:
+        return None
+    parts.append(view[cursor:])
+    return "".join(parts), _EscapeLayer(positions, deltas)
+
+
+def may_hold_escaped_text(raw: str) -> bool:
+    """Can a decoded view of ``raw`` differ from it, or is it perhaps JSON?"""
+    return "\\" in raw or raw.lstrip().startswith(("{", "[", '"'))
+
+
+def escaped_spans(
+    raw: str, rules: list[Callable[[str], list[Span]]]
+) -> list[list[tuple[int, int]]]:
+    """For each of ``rules``, what it finds in the decoded views of ``raw``, in
+    ``raw`` offsets and over whole escapes, ascending."""
+    out: list[list[tuple[int, int]]] = [[] for _ in rules]
+    for view, layers in _escape_views(raw):
+        joined = _join_surrogates(view)
+        if joined is not None:
+            view, layers = joined[0], [*layers, joined[1]]
+        for rule, found in zip(rules, out, strict=True):
+            spans = rule(view)
+            if not spans:
+                continue
+            work(len(spans) * len(layers))
+            for start, end, _ in widen_over_escapes(view, spans):
+                for outer in reversed(layers):
+                    start, end = outer.to_outer(start), outer.to_outer(end)
+                found.append((start, end))
+    return [sorted(set(found)) for found in out]
+
+
+_PERCENT_RUN_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+
+
+def _cut_at_queries(
+    raw: str, spans: list[tuple[int, int]], url_edits: list[Edit]
+) -> list[tuple[int, int]]:
+    """``spans`` (ascending) cut where a URL that the URL pass rewrote, or its
+    query, begins or ends, so that `_through_the_url_pass` maps each piece in a
+    query exactly. In a query a piece holds whole runs of `%XX`. What lies in a
+    fragment is left out: the pass drops it."""
+    starts = [edit.start for edit in url_edits]
+    ranges: dict[int, tuple[int, int, int, int, list[tuple[int, int]]]] = {}
+    pieces: list[tuple[int, int]] = []
+    for start, end in spans:
+        i = max(0, bisect.bisect_right(starts, start) - 1)
+        while start < end and i < len(url_edits) and starts[i] < end:
+            work(1)
+            if url_edits[i].end <= start:
+                i += 1
+                continue
+            if i not in ranges:
+                url = raw[starts[i] : url_edits[i].end].rstrip(").,;")
+                query, query_start, query_end = _query_range(url, starts[i])
+                ranges[i] = (
+                    query_start,
+                    query_end,
+                    starts[i] + len(url.partition("#")[0]),
+                    starts[i] + len(url),
+                    [m.span() for m in _PERCENT_RUN_RE.finditer(query)],
+                )
+            query_start, query_end, fragment, url_end, runs = ranges[i]
+            if start < query_start:
+                pieces.append((start, min(end, query_start)))
+            low, high = max(start, query_start), min(end, query_end)
+            if low < high:
+                j = bisect.bisect_right(runs, (low - query_start, len(raw))) - 1
+                if j >= 0 and low - query_start < runs[j][1]:
+                    low = query_start + runs[j][0]
+                j = bisect.bisect_left(runs, (high - query_start, 0)) - 1
+                if j >= 0 and high - query_start < runs[j][1]:
+                    high = query_start + runs[j][1]
+                pieces.append((low, high))
+            pieces.append((max(start, query_end), min(end, fragment)))
+            start = max(start, url_end)
+            i += 1
+        pieces.append((start, end))
+    return [(a, b) for a, b in pieces if a < b]
+
+
+def carry_escaped_spans(
+    raw: str,
+    found: list[tuple[int, int]],
+    edits: list[list[Edit]],
+    final: str,
+    *,
+    keys: bool = False,
+) -> list[Span]:
+    """What `escaped_spans` ``found`` in ``raw``, as spans of ``final``:
+    through the ``edits`` of each pass, the URL pass first. In a JSON document
+    they are confined to string contents, with ``keys`` those of keys too: in
+    ``raw``, and again in ``final``, as a pass can widen a span or break the
+    document."""
+    if not found:
+        return []
+    spans = [(start, end, REDACTED) for start, end in found]
+    spans = _clip_to_json_strings(raw, spans, keys=keys)
+    ordered = sorted({(start, end) for start, end, _ in spans})
+    pieces = _cut_at_queries(raw, ordered, edits[0])
+    carried = _through_the_url_pass(raw, pieces, edits[0])
+    carried = transport_spans(carried, edits[1:], final, drop_nested=False)
+    return _clip_to_json_strings(final, carried, keys=keys)
+
+
+#: An escaped control character, at any depth: no part of a value. Tried once
+#: for each run of backslashes, not once for each backslash in it.
+_CONTROL_ESCAPE_RE = re.compile(r"(?<!\\)\\+[bfnrt]")
+
+
+def _holds_a_value(stretch: str) -> bool:
+    """Is there a letter or a digit in ``stretch``, which stands beside a
+    marker? Not counted: the letters of an escape, or of what the URL pass
+    printed for one (`%5Cn`)."""
+    work(len(stretch))
+    return any(map(str.isalnum, _CONTROL_ESCAPE_RE.sub("", unquote(stretch))))
+
+
+def withhold_spans(text: str, spans: list[Span]) -> str:
+    """``text`` with every stretch of ``spans`` outside a marker replaced.
+
+    Unlike `apply_redaction_spans`, a span that starts on a marker keeps its
+    reach: a pattern wants all of its match, not a value the redactor cut
+    short. Spans that touch are one. Beside a marker, a stretch without a
+    letter or digit is left, as `merge_redaction_spans` leaves it."""
+    if not spans:
+        return text
+    work(len(text) + len(spans) * max(1, len(spans).bit_length()))
+    joined: list[tuple[int, int]] = []
+    for start, end, _ in sorted(spans):
+        if joined and start <= joined[-1][1]:
+            joined[-1] = (joined[-1][0], max(end, joined[-1][1]))
+        else:
+            joined.append((start, end))
+    markers = [marker.span() for marker in _MARKER_RE.finditer(text)]
+    parts: list[str] = []
+    cursor = i = 0
+    for start, end in joined:
+        while i < len(markers) and markers[i][1] < start:
+            i += 1
+        # the markers this span overlaps or touches; the last can touch the next
+        j = i
+        stretches: list[tuple[int, int]] = []
+        at = start
+        while j < len(markers) and markers[j][0] <= end:
+            stretches.append((at, markers[j][0]))
+            at = max(at, markers[j][1])
+            j += 1
+        stretches.append((at, end))
+        for low, high in stretches:
+            stretch = text[low:high]
+            if low >= high or stretch.isspace():
+                continue
+            if j > i and not _holds_a_value(stretch):
+                continue
+            parts += (text[cursor:low], REDACTED)
+            cursor = high
+        i = max(i, j - 1)
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 # ----------------------------------------------------- recorded edits ------- #
