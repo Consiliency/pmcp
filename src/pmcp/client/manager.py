@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 import functools
 import hmac
 import itertools
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import random
 import re
+from secrets import randbelow
 import signal
 import string
 import time
@@ -20,7 +21,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
-from typing import NamedTuple, Any, Iterator, TypeVar
+from typing import Any, Iterator, Literal, NamedTuple, TypeVar
 
 import httpx2
 import mcp.types as mcp_types
@@ -51,6 +52,7 @@ from pmcp.argument_errors import (
     install_log_scrubber,
 )
 import pmcp
+from pmcp.client.request_handles import next_request_handle
 from pmcp.client.result_guard import (
     FILES_META_KEY,
     SUPPORTED_PROTOCOL_VERSIONS,
@@ -75,6 +77,7 @@ from pmcp.env_store import (
     credential_value,
     sanitized_subprocess_env,
 )
+from pmcp.errors import StdioLineLimitExceeded
 from pmcp import auth_check as _auth_check
 from pmcp import secret_refs as _secret_refs
 from pmcp.secret_refs import SpawnSecrets
@@ -154,6 +157,7 @@ from pmcp.types import (
     RiskHint,
     ServerStatus,
     ServerStatusEnum,
+    StartupPhase,
     TaskMetadataInput,
     TaskSupportMode,
     ToolInfo,
@@ -659,6 +663,34 @@ def task_answer_of(result: Any) -> tuple[dict[str, Any], McpTaskInfo] | None:
     return payload, info
 
 
+def _cancel_outcome(
+    answered: McpTaskInfo | None, task_id: str
+) -> Literal["cancelled", "finished", "unfinished", "unconfirmed"]:
+    """What a server's answer to `tasks/cancel` says about the task ``task_id``.
+    ``answered`` is the task in it, if any. The one rule, for
+    `gateway.tasks_cancel` and for what a forced teardown counts
+    (Consiliency/pmcp#349): no task, or another one, confirms nothing."""
+    if answered is None or answered.task_id != task_id:
+        return "unconfirmed"
+    if answered.status == "cancelled":
+        return "cancelled"
+    return "finished" if answered.status in TERMINAL_TASK_STATUSES else "unfinished"
+
+
+#: What `cancel_task` says when the server did not confirm. Fixed text: the
+#: answer may hold anything.
+_CANCEL_NOT_CONFIRMED = {
+    "unfinished": (
+        "Cancel sent, but the server says the task has not finished. "
+        "Check it with gateway.tasks_get."
+    ),
+    "unconfirmed": (
+        "Cancel sent, but the server's answer does not say the task was "
+        "cancelled. It may still be running; check it with gateway.tasks_get."
+    ),
+}
+
+
 def usable_task_response(result: Any) -> Any:
     """`result` with its task replaced by that task's parse (`raw`, without
     the values pmcp dropped), so a dropped hint is neither returned nor sized
@@ -674,9 +706,9 @@ def usable_task_response(result: Any) -> Any:
 
 
 def parse_request_id(request_id: str) -> tuple[str, int] | None:
-    """`server_name::local_id` as `gateway.cancel` takes it, or None when the
-    id does not have that format (no `::`, or a local id that is not an
-    integer). The handler uses the same parse, so a rejected id is never
+    """`server_name::local_id` as `gateway.cancel` takes it, where the local id
+    is a `PendingRequest.request_id`, or None when the id does not have that
+    format (no `::`, or a local id that is not an integer). The handler uses the same parse, so a rejected id is never
     copied into the response or the audit event (rev 13, round-12 B1)."""
     if "::" not in request_id:
         return None
@@ -686,6 +718,11 @@ def parse_request_id(request_id: str) -> tuple[str, int] | None:
     except ValueError:
         return None
 
+
+#: The largest request id pmcp sends. Servers built on the official Rust SDK
+#: keep ids in 32 bits and answer a larger one with a truncated id, which
+#: matches no request; this fits signed and unsigned 32-bit integers.
+MAX_REQUEST_ID = 2**31 - 1
 
 #: Value-free text of a refused reserved-name peer (no name is echoed).
 RESERVED_NAME_REFUSAL = (
@@ -1725,6 +1762,9 @@ def _trace_context_payload(
 class PendingRequest:
     """Metadata for tracking a pending tool invocation."""
 
+    # pmcp's own handle, which callers see (`next_request_handle`). The id on
+    # the wire is only the key in `ManagedClient.pending_requests`: it must
+    # not reach a caller or a log (Consiliency/pmcp#328).
     request_id: int
     server_name: str
     tool_id: str  # Empty for non-tool requests (initialize, tools/list)
@@ -1821,6 +1861,7 @@ class ManagedClient:
             tool_count=0,
         )
     )
+    #: By the id on the wire, which stays in here (see `PendingRequest`).
     pending_requests: dict[int, PendingRequest] = field(default_factory=dict)
     read_task: asyncio.Task[None] | None = None
     # stderr reader task for stdio servers; tracked so a failed/replaced connect
@@ -1869,6 +1910,32 @@ class TaskCancelCounts:
     #: the task unfinished or held no task pmcp could read. An empty answer or
     #: an error result does not say the task was cancelled.
     skipped: int = 0
+
+
+class ServerStartError(ConnectionError):
+    """A local server did not start: its command could not be run, or it ended
+    or fell silent before pmcp had its tools (Consiliency/pmcp#302).
+
+    The text says which phase failed, the exit status when it is known, and
+    where the server's stderr is. It never quotes the stderr, which can hold a
+    credential."""
+
+
+#: How long a failed start waits for the exit status of a server that closed
+#: its output, and then for the rest of its stderr to reach the log.
+_START_FAILURE_WAIT_S = 1.0
+
+
+def _exit_text(returncode: Any) -> str:
+    """A child's ``returncode`` in words."""
+    if type(returncode) is not int:
+        return "it closed its output; exit status unknown"
+    if returncode < 0:
+        try:
+            return f"ended by signal {signal.Signals(-returncode).name}"
+        except ValueError:
+            return f"ended by signal {-returncode}"
+    return f"exit status {returncode}"
 
 
 class StartRefusedError(Exception):
@@ -1986,7 +2053,6 @@ class ClientManager:
         # depth so overlapping reconciles of the same name nest correctly. Keyed
         # by server so a reconcile of A never swallows a genuine publish for B.
         self._catalog_suppressed: dict[str, int] = {}
-        self._request_counters: dict[str, int] = {}
         # Every tracked downstream task. Read-only mapping: `_record_task` is
         # the one writer (`TaskRegistry.put`), and `put` applies the per-server
         # and total caps (Consiliency/pmcp#338).
@@ -2144,6 +2210,7 @@ class ClientManager:
                 self._servers[name] = status
             status.status = ServerStatusEnum.ERROR
             status.last_error = state
+            status.startup_phase = None
         logger.warning(message)
         return message
 
@@ -2616,10 +2683,20 @@ class ClientManager:
             )
         ]
 
-    def _next_request_id(self, server_name: str) -> int:
-        request_id = self._request_counters.get(server_name, 0) + 1
-        self._request_counters[server_name] = request_id
-        return request_id
+    @staticmethod
+    def _next_request_id(managed: ManagedClient) -> int:
+        """An id for a new request on ``managed``: random, and not one it is
+        waiting on. A server that prints what a caller sent would otherwise let
+        that caller answer another one's request: the text only has to hold a
+        response frame with the next id (Consiliency/pmcp#328).
+
+        A forged frame now hits one given pending request with a chance of
+        about 1 in 2 billion. That makes a guess unlikely, not impossible:
+        each further frame is another try."""
+        while True:
+            request_id = randbelow(MAX_REQUEST_ID) + 1
+            if request_id not in managed.pending_requests:
+                return request_id
 
     def register_lazy_configs(self, configs: list[ResolvedServerConfig]) -> None:
         """Register configs for lazy (on-demand) server connections.
@@ -3390,6 +3467,10 @@ class ClientManager:
             )
         if _reserved_name(config.name):
             raise ValueError(RESERVED_NAME_REFUSAL)
+        previous = self._servers.get(config.name)
+        if previous is not None:
+            # This attempt may be refused before it makes a status of its own.
+            previous.startup_phase = None
         if isinstance(config.config, RemoteMcpServerConfig):
             if config.config.type in ("http", "streamable-http"):
                 await self._connect_streamable_http(config)
@@ -3870,16 +3951,14 @@ class ClientManager:
                         force=True,
                         requestor_context=current.requestor_context,
                         bound_to=snapped,
+                        letting_go=True,
                     )
                     cancelled += 1
-                    if (
-                        answered is None
-                        or answered.task_id != task_id
-                        or answered.status not in TERMINAL_TASK_STATUSES
-                    ):
-                        counts.skipped += 1
-                    elif answered.status == "cancelled":
+                    outcome = _cancel_outcome(answered, task_id)
+                    if outcome == "cancelled":
                         counts.cancelled += 1
+                    elif outcome != "finished":
+                        counts.skipped += 1
         return cancelled
 
     def _index_tools(
@@ -4537,23 +4616,36 @@ class ClientManager:
         credential = _auth_check.spawn_credential(config.auth_check, env)
 
         # Spawn process (semaphore caps concurrent spawns to avoid FD exhaustion)
+        process: asyncio.subprocess.Process | None = None
         async with self._spawn_semaphore:
-            process = await spawn_owned(
-                lambda: asyncio.create_subprocess_exec(
-                    local_config.command,
-                    *local_config.args,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=local_config.cwd,
-                    env=env,
-                    limit=_stdio_read_limit(),
-                    # New session/process group so we can reap the whole tree
-                    # (e.g. browsers launched by the server) on disconnect, and
-                    # no controlling terminal (`start_new_session=True` on POSIX).
-                    **detached(),
+            try:
+                process = await spawn_owned(
+                    lambda: asyncio.create_subprocess_exec(
+                        local_config.command,
+                        *local_config.args,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        cwd=local_config.cwd,
+                        env=env,
+                        limit=_stdio_read_limit(),
+                        # New session/process group so we can reap the whole tree
+                        # (e.g. browsers launched by the server) on disconnect, and
+                        # no controlling terminal (`start_new_session=True` on POSIX).
+                        **detached(),
+                    )
                 )
+            except OSError as e:
+                not_spawned = describe_exception(e)
+        if process is None:
+            # Raised here, not in the handler: see `exception_text`.
+            not_started = ServerStartError(
+                f"Server {name} could not be started (phase: spawn): {not_spawned}"
             )
+            status.status = ServerStatusEnum.ERROR
+            status.startup_phase = "spawn"
+            status.last_error = describe_exception(not_started)
+            raise not_started
 
         managed = ManagedClient(
             config=config,
@@ -4578,6 +4670,7 @@ class ClientManager:
                 name,
             )
 
+        phase: StartupPhase = "initialize"
         try:
             # Start reading stdout
             managed.read_task = self._track_background_task(
@@ -4587,6 +4680,7 @@ class ClientManager:
 
             # Initialize connection
             await self._send_initialize(managed)
+            phase = "list"
 
             indexed, resource_count, prompt_count = await self._index_capabilities(
                 managed
@@ -4615,8 +4709,15 @@ class ClientManager:
             raise
         except Exception as e:
             status.status = ServerStatusEnum.ERROR
+            status.startup_phase = phase
             status.last_error = describe_exception(e)
+            failure = e
             try:
+                if isinstance(e, (ConnectionError, TimeoutError)):
+                    failure = await self._start_failure(
+                        name, managed, phase, silent=isinstance(e, TimeoutError)
+                    )
+                    status.last_error = describe_exception(failure)
                 await self._abort_stdio_handshake(name, managed, process)
             except asyncio.CancelledError:
                 # Cancelled while tearing down a failed handshake.
@@ -4627,7 +4728,52 @@ class ClientManager:
                 # connection on the next connect attempt (issue: stale entry +
                 # leak) -- also when a teardown step raises.
                 self._drop_client(name, managed)
+            if failure is not e:
+                raise failure from e
             raise
+
+    async def _start_failure(
+        self, name: str, managed: ManagedClient, phase: StartupPhase, *, silent: bool
+    ) -> ServerStartError:
+        """What to report for a local server that ended, or with ``silent``
+        gave no answer in time, during ``phase`` (Consiliency/pmcp#302).
+
+        Its output can close a moment before its exit status is known, so that
+        is waited for, and then the reader of its stderr: the teardown cancels
+        that reader, and what it had not read would be missing from the log
+        this error points at. Both waits are bounded. A caller cancelled here
+        abandons the connection as the handshake's own handler does.
+        """
+        process = managed.process
+        try:
+            if not silent and process is not None:
+                if process.returncode is None:
+                    with suppress(asyncio.TimeoutError):
+                        await bounded_wait(process.wait(), _START_FAILURE_WAIT_S)
+                if process.returncode is not None and managed.stderr_task is not None:
+                    await asyncio.wait(
+                        {managed.stderr_task}, timeout=_START_FAILURE_WAIT_S
+                    )
+        except asyncio.CancelledError as cancelled:
+            # As for a cancel during the handshake itself.
+            managed.status.last_error = _handshake_error(cancelled)
+            managed.status.startup_phase = None
+            self._abandon_client_io(name, managed)
+            self._drop_client(name, managed)
+            raise
+        returncode = None if process is None else process.returncode
+        found = _exit_text(returncode)
+        if silent:
+            # The server may have ended while a child of it held its output.
+            found = (
+                "no answer in time"
+                if returncode is None
+                else f"no answer in time, {found}"
+            )
+        return ServerStartError(
+            f"Server {name} failed to start (phase: {phase}, {found}). "
+            "Its stderr goes to pmcp's log, at debug level only."
+        )
 
     async def _abort_stdio_handshake(
         self,
@@ -5249,15 +5395,11 @@ class ClientManager:
         request with an actionable message, leaving the connection and other
         pending requests intact.
         """
-        msg = (
-            f"Downstream response exceeded the {limit}-byte stdout line limit and "
-            f"was dropped; the server stays connected. Raise PMCP_STDIO_READ_LIMIT "
-            f"or reduce the tool's output size."
-        )
-        logger.warning(f"[{name}] {msg}")
+        too_long = StdioLineLimitExceeded(limit)
+        logger.warning(f"[{name}] {too_long}")
         for req_id, pending in list(managed.pending_requests.items()):
             if not pending.future.done():
-                pending.future.set_exception(Exception(msg))
+                pending.future.set_exception(too_long)
             managed.pending_requests.pop(req_id, None)
             managed.status.pending_request_count = len(managed.pending_requests)
             break
@@ -5842,7 +5984,7 @@ class ClientManager:
             # (`_fail_sse_overflow`): a request sent now could be carried out
             # by the server, and its answer would never be read.
             raise SseEventLimitExceeded(managed.sse_overflow_limit)
-        request_id = self._next_request_id(managed.config.name)
+        request_id = self._next_request_id(managed)
         now = self._clock()
 
         request = {
@@ -5855,7 +5997,7 @@ class ClientManager:
         # Create PendingRequest with metadata for health monitoring
         future: asyncio.Future[Any] = asyncio.get_event_loop().create_future()
         pending = PendingRequest(
-            request_id=request_id,
+            request_id=next_request_handle(),
             server_name=managed.config.name,
             tool_id=tool_id,
             started_at=now,
@@ -5923,7 +6065,7 @@ class ClientManager:
 
             result = await self._await_with_idle_timeout(
                 managed,
-                request_id,
+                pending.request_id,
                 pending,
                 future,
                 idle_timeout_s=idle_timeout_s,
@@ -6577,6 +6719,7 @@ class ClientManager:
                 name,
             )
 
+        phase: StartupPhase = "initialize"
         try:
             # Start reading stdout for JSON-RPC responses
             managed.read_task = self._track_background_task(
@@ -6586,6 +6729,7 @@ class ClientManager:
 
             # Initialize MCP connection
             await self._send_initialize(managed)
+            phase = "list"
 
             indexed, resource_count, prompt_count = await self._index_capabilities(
                 managed
@@ -6614,7 +6758,14 @@ class ClientManager:
         except Exception as e:
             status.status = ServerStatusEnum.ERROR
             status.last_error = describe_exception(e)
+            failure = e
+            if isinstance(e, (ConnectionError, TimeoutError)):
+                failure = await self._start_failure(
+                    name, managed, phase, silent=isinstance(e, TimeoutError)
+                )
             await self._cleanup_client(name, managed)
+            if failure is not e:
+                raise failure from e
             raise
 
     def set_result_guard_sink(
@@ -7048,7 +7199,7 @@ class ClientManager:
                 continue
             pending.extend(
                 PendingRequest(
-                    request_id=entry.request_id,
+                    request_id=entry.handle,
                     server_name=adapter.config.server_name,
                     tool_id=entry.label,
                     started_at=entry.started_at,
@@ -7735,20 +7886,31 @@ class ClientManager:
         *,
         requestor_context: dict[str, Any] | None = None,
     ) -> tuple[bool, McpTaskInfo | None, str]:
-        """Proxy downstream tasks/cancel with idempotent local terminal handling."""
+        """Proxy downstream tasks/cancel with idempotent local terminal handling.
+
+        Returns whether the task is known to be over, the task as pmcp then
+        knows it, and a message. A task whose cancel the server did not confirm
+        is returned, and stays tracked, with the status it had or the one the
+        server gave it."""
         record = self.get_task_record(server_name, task_id)
         if record is not None and self._terminal_task(record):
             return (True, record, f"Task is already terminal: {record.status}")
         if record is None:
             return (False, None, f"Task not found: {server_name}::{task_id}")
-        cancelled, _answered = await self._send_task_cancel(
+        recorded, answered = await self._send_task_cancel(
             server_name,
             task_id,
             force=force,
             requestor_context=requestor_context or record.requestor_context,
             bound_to=record,
         )
-        return (True, cancelled, "Task cancelled")
+        outcome = _cancel_outcome(answered, task_id)
+        if outcome == "cancelled":
+            return (True, recorded, "Task cancelled")
+        if outcome == "finished":
+            return (True, recorded, f"Task had already finished: {recorded.status}")
+        task = record if outcome == "unconfirmed" else recorded
+        return (False, task, _CANCEL_NOT_CONFIRMED[outcome])
 
     async def _send_task_cancel(
         self,
@@ -7758,6 +7920,7 @@ class ClientManager:
         force: bool,
         requestor_context: dict[str, Any] | None,
         bound_to: McpTaskRecord,
+        letting_go: bool = False,
     ) -> tuple[McpTaskRecord, McpTaskInfo | None]:
         """Send `tasks/cancel` with `requestor_context` and record the reply:
         the one sender, for `cancel_task` and the forced teardowns
@@ -7765,8 +7928,10 @@ class ClientManager:
         from (rev 5); the caller has pinned the task's key (rev 9).
 
         Returns the record, and the task the server answered with. That is
-        ``None`` when the answer has no task pmcp can parse; the record then
-        says "cancelled" although the server did not."""
+        ``None`` when the answer is an error result or has no task pmcp can
+        parse. The record is then left as it was, unless ``letting_go``: a
+        teardown stops tracking the task, so it is recorded as cancelled
+        although the server did not say so."""
         managed = self._task_client(server_name, bound_to=bound_to)
         params = self._task_request_params(
             task_id=task_id, requestor_context=requestor_context
@@ -7774,10 +7939,14 @@ class ClientManager:
         params["force"] = force
         result = await self._send_request(managed, "tasks/cancel", params)
         result = self._guard_result(managed, "tasks/cancel", result, classify=False)
-        found = task_answer_of(result)
+        # An error result confirms nothing, whatever else it holds.
+        failed = isinstance(result, dict) and result.get("isError") is True
+        found = None if failed else task_answer_of(result)
         answered = found[1] if found is not None else None
         if answered is not None:
             task_info = answered
+        elif not letting_go:
+            return bound_to, None
         else:
             # The answer carries no task pmcp can parse, so nothing in it was
             # read: `raw` stays empty rather than holding the whole answer
@@ -8188,8 +8357,9 @@ class ClientManager:
                 continue
             result.extend(list(managed.pending_requests.values()))
         result.extend(self._modern_pending(server, caller=caller))
+        # Oldest first for each server. The ids are random, so they say nothing.
         return sorted(
-            result, key=lambda pending: (pending.server_name, pending.request_id)
+            result, key=lambda pending: (pending.server_name, pending.started_at)
         )
 
     def cancel_all_pending_requests(self) -> int:
@@ -8235,7 +8405,8 @@ class ClientManager:
         Cancel a pending request.
 
         Args:
-            request_id: Format "server_name::local_id"
+            request_id: Format "server_name::local_id", as
+                ``gateway.list_pending`` shows it: not the id on the wire
             force: Force cancel even if heartbeat is recent
 
         Returns:
@@ -8265,8 +8436,15 @@ class ClientManager:
         if not managed:
             return ("not_found", f"Server not found: {server_name}", False, None)
 
-        pending = managed.pending_requests.get(local_id)
-        if not pending:
+        wire_id, pending = next(
+            (
+                (key, entry)
+                for key, entry in managed.pending_requests.items()
+                if entry.request_id == local_id
+            ),
+            (None, None),
+        )
+        if wire_id is None or pending is None:
             return ("not_found", f"Request not found: {request_id}", False, None)
 
         if pending.future.done():
@@ -8291,11 +8469,11 @@ class ClientManager:
         # future.cancel() propagates a CancelledError into `_send_request`, and
         # its `except CancelledError` only notifies when the id is still pending.
         # Removing it first makes THIS the single site that notifies downstream.
-        managed.pending_requests.pop(local_id, None)
+        managed.pending_requests.pop(wire_id, None)
         managed.status.pending_request_count = len(managed.pending_requests)
         pending.future.cancel()
         self._schedule_cancelled_notification(
-            managed, local_id, pending.method, "cancelled via gateway.cancel"
+            managed, wire_id, pending.method, "cancelled via gateway.cancel"
         )
         logger.info(
             f"Cancelled request {request_id} (stalled={was_stalled}, elapsed={elapsed:.1f}s)"

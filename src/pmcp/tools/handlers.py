@@ -50,6 +50,7 @@ from pmcp.client.result_guard import (
     SUPPORTED_PROTOCOL_VERSIONS,
     GuardReason,
     ResultGuardObservation,
+    UnsupportedProtocolVersion,
     sanitize_files_metadata,
 )
 from pmcp.client.modern_partitions import request_scope
@@ -61,6 +62,7 @@ from pmcp.client.modern_adapter import (
     ModernPeerError,
 )
 from pmcp.client.manager import (
+    DownstreamError,
     RESERVED_NAME_REFUSAL,
     ClientManager,
     StartRefusedError,
@@ -94,7 +96,14 @@ from pmcp.config.loader import (
     with_current_credential,
 )
 from pmcp.credential_state import CONFIG_CHANGED, REASONS
-from pmcp.errors import ErrorCode, GatewayException, make_error
+from pmcp.errors import (
+    SSE_EVENT_LIMIT_SUGGESTION,
+    STDIO_LINE_LIMIT_SUGGESTION,
+    ErrorCode,
+    GatewayException,
+    StdioLineLimitExceeded,
+    make_error,
+)
 from pmcp.home_identity import (
     HOME_UNKNOWN,
     HomeInsideCheckoutError,
@@ -908,7 +917,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.tasks_cancel",
         input_model=TasksCancelInput,
         description=(
-            "Cancel a downstream MCP task by opaque task ID. Only a task PMCP has recorded (from gateway.invoke with task, gateway.tasks_list, gateway.tasks_get or gateway.tasks_result) can be cancelled; an already-finished task is reported without a downstream call. Use gateway.cancel only for PMCP request IDs from gateway.list_pending."
+            "Cancel a downstream MCP task by opaque task ID. Only a task PMCP has recorded (from gateway.invoke with task, gateway.tasks_list, gateway.tasks_get or gateway.tasks_result) can be cancelled; an already-finished task is reported without a downstream call. ok is true only when the task is over: status then says how it ended, and status unconfirmed means the server did not confirm the cancel. Use gateway.cancel only for PMCP request IDs from gateway.list_pending."
         ),
     ),
     _GatewayToolSpec(
@@ -1369,6 +1378,37 @@ class GatewayTools:
             ServerStatusEnum.ONLINE,
             ServerStatusEnum.CONNECTING,
         )
+
+    def _failed_start(self, server_name: str) -> tuple[str, str] | None:
+        """``(error, next_step)`` when the last start of a local server failed,
+        else ``None`` (Consiliency/pmcp#302). Whether the server lacks a login
+        is then not known: ``auth_state`` is ``unknown``, not ``none``."""
+        status = self._client_manager.get_server_status(server_name)
+        phase = getattr(status, "startup_phase", None)
+        if (
+            status is None
+            or status.status is not ServerStatusEnum.ERROR
+            or phase is None
+        ):
+            return None
+        connect = f"gateway.connect_server(server_name='{server_name}')"
+        if phase == "spawn":
+            next_step = (
+                f"Check that the command configured for '{server_name}' exists and "
+                f"that pmcp may run it, then {connect}."
+            )
+        elif status.last_error == str(UnsupportedProtocolVersion()):
+            next_step = (
+                "The server and pmcp have no MCP protocol version in common. "
+                f"Update the server or pmcp, then {connect}."
+            )
+        else:
+            next_step = (
+                "Read what the server wrote to stderr: run pmcp with "
+                f"--log-level debug, call {connect} again, then "
+                f"`pmcp logs --server {server_name}`."
+            )
+        return self._sanitize_error(Exception(status.last_error or "")), next_step
 
     def _rejection_outranks(self, server_name: str, *states: str) -> bool:
         """Is ``credential_rejected`` what to report for the server, when the
@@ -2858,9 +2898,15 @@ class GatewayTools:
             logger.info(
                 f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok=False elapsed_ms={elapsed_ms} reason=exception"
             )
+            suggestion = None
+            if isinstance(e, StdioLineLimitExceeded):
+                suggestion = STDIO_LINE_LIMIT_SUGGESTION
+            elif isinstance(e, SseEventLimitExceeded):
+                suggestion = SSE_EVENT_LIMIT_SUGGESTION
             error = make_error(
                 ErrorCode.E302_TOOL_EXECUTION_FAILED,
                 message=self._sanitize_error(e),
+                suggestion=suggestion,
                 tool_id=parsed.tool_id,
             )
             self._audit(
@@ -3417,6 +3463,9 @@ class GatewayTools:
                         else "missing_auth"
                     )
                     info.next_step = "Resolve remote authorization out of band, then retry connection."
+            failed = self._failed_start(status.name)
+            if failed is not None and info.auth_state == "none":
+                info.auth_state, info.next_step = "unknown", failed[1]
             if self._rejection_outranks(status.name, observed, info.auth_state):
                 info.auth_state = "credential_rejected"
                 info.next_step = self._credential_rejected_next_step(status.name)
@@ -3751,6 +3800,9 @@ class GatewayTools:
                 if auth_challenge.missing_scopes
                 else "missing_auth"
             )
+        failed = self._failed_start(server_name) if errors else None
+        if failed is not None and auth_challenge is None:
+            auth_state = "unknown"
         return self._lifecycle_output(
             ok=not errors,
             server=server_name,
@@ -3766,6 +3818,8 @@ class GatewayTools:
             next_step=(
                 "Resolve remote authorization out of band, then retry connection."
                 if auth_challenge
+                else failed[1]
+                if failed is not None
                 else None
             ),
         )
@@ -3954,6 +4008,7 @@ class GatewayTools:
             config, force=force, task_counts=tasks
         )
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
+        failed = None if ok else self._failed_start(server_name)
         return self._lifecycle_output(
             ok=ok,
             server=server_name,
@@ -3967,6 +4022,8 @@ class GatewayTools:
             if ok
             else f"Server '{server_name}' could not be restarted.",
             errors=errors or None,
+            auth_state="none" if failed is None else "unknown",
+            next_step=None if failed is None else failed[1],
         )
 
     def _check_api_key_available(self, env_var: str | None) -> bool:
@@ -5953,6 +6010,7 @@ class GatewayTools:
                     feedback_hint=None,
                 )
 
+            failed = self._failed_start(server_name)
             return ProvisionOutput(
                 ok=False,
                 server=server_name,
@@ -5960,8 +6018,10 @@ class GatewayTools:
                 message=(
                     f"Server '{server_name}' is configured but could not be started. "
                     "Run gateway.refresh and check gateway.health for connection errors."
+                    + ("" if failed is None else f" Last error: {failed[0]}")
                 ),
                 auth_state="unknown",
+                next_step=None if failed is None else failed[1],
                 feedback_hint=self._feedback_hint(),
             )
 
@@ -6122,7 +6182,11 @@ class GatewayTools:
                         auth_state=cast(Any, auth_state),
                         auth_challenge=auth_challenge,
                         auth_metadata=self._auth_metadata_for_server(server_config),
-                        next_step="Resolve remote authorization out of band, then retry gateway.provision.",
+                        next_step=(
+                            "Resolve remote authorization out of band, then retry gateway.provision."
+                            if auth_challenge
+                            else "Check the error and the server's URL, then retry gateway.provision."
+                        ),
                         feedback_hint=self._feedback_hint(),
                     )
 
@@ -8167,9 +8231,10 @@ class GatewayTools:
         """One server's answer for `tasks_list`, or ``None`` when the server
         went away while it was asked and the caller did not name it: it
         disconnected, or its request was cancelled for it (a forced
-        disconnect). An error a connected server answers with is raised, and
-        so is an answer over the event size limit: pmcp closes the connection
-        for it, and only the error says which setting to raise.
+        disconnect). An error the server answered with is raised, also when it
+        went away right after. So is an answer over the event size limit: pmcp
+        closes the connection for it, and only the error says which setting to
+        raise. Any other failure of a connected server is raised too.
 
         The request runs in a task of its own. A forced disconnect cancels the
         request, and in this task that would look like the cancellation of
@@ -8200,7 +8265,8 @@ class GatewayTools:
             failure,
             (ConnectionError, anyio.ClosedResourceError, anyio.BrokenResourceError),
         ) or not self._client_manager.can_list_tasks(server_name)
-        if parsed.server_name or not gone or isinstance(failure, SseEventLimitExceeded):
+        answered = isinstance(failure, (DownstreamError, SseEventLimitExceeded))
+        if parsed.server_name or answered or not gone:
             raise failure
         return None
 
@@ -8488,7 +8554,9 @@ class GatewayTools:
             self._audit(
                 method="gateway.tasks_cancel",
                 action="tasks_cancel",
-                outcome="success" if ok else "refused",
+                # No task: nothing was sent. A task: the server did not
+                # confirm the cancel.
+                outcome="success" if ok else "refused" if task is None else "failure",
                 started_at=audit_started_at,
                 server_name=parsed.server_name,
                 task_id=parsed.task_id,
@@ -8497,7 +8565,13 @@ class GatewayTools:
             return TasksCancelOutput(
                 ok=ok,
                 task=task,
-                status="cancelled" if ok else "not_found",
+                status=(
+                    "not_found"
+                    if task is None
+                    else task.status
+                    if ok
+                    else "unconfirmed"
+                ),
                 message=message,
                 errors=None if ok else [message],
             )

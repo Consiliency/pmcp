@@ -1359,7 +1359,8 @@ A transport limit applies before any of these (see
   limit's own error and the connection to that server is closed. Raise the
   setting to read larger blobs from a remote server.
 - A stdio server's response line longer than `PMCP_STDIO_READ_LIMIT` (10 MiB
-  by default) is dropped and the read fails with a transport error.
+  by default) is dropped and the read fails with that limit's own error. The
+  server stays connected.
 
 Neither is a `Resource read refused` reason.
 
@@ -2882,7 +2883,8 @@ pmcp --lock-dir ./.mcp-gateway
 ```bash
 # Per-line stdout read limit for downstream stdio servers (default 10 MiB).
 # A single response line larger than this is dropped (failing only that call,
-# with the server kept connected) rather than disconnecting the server.
+# with the server kept connected) rather than disconnecting the server. The
+# error's suggestion names this variable.
 export PMCP_STDIO_READ_LIMIT=$((20 * 1024 * 1024))
 
 # Absolute backstop for a single downstream tool call (default 600000ms / 10 min).
