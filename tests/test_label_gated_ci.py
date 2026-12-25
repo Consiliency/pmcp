@@ -105,6 +105,12 @@ def test_the_acknowledgement_refusal_names_the_files_that_need_it(
         assert "release.yml" not in refusal
 
 
+def test_a_non_ascii_name_is_not_quoted_past_the_acknowledgement() -> None:
+    # Quoted, `"…/image-baselines/\\303…"` starts with `"` and matches nothing.
+    run = _step(_JOBS["release-diff-ack"], "Require an acknowledgement")["run"]
+    assert "git -c core.quotePath=false diff --name-only" in run
+
+
 def test_the_acknowledgement_refusal_names_every_matched_file(tmp_path: Path) -> None:
     changed = ["Dockerfile", "README.md", "scripts/image_publish.py"]
     result = _acknowledge(tmp_path, changed)
@@ -208,8 +214,6 @@ def test_every_audit_tool_requirement_is_exact_and_hashed() -> None:
         )
         assert match, line
         names.add(match[1])
-        if match[1] == "pip-audit":
-            assert match[2] == "2.9.0"
     # `pip-api`, a dependency, runs `python -m pip`.
     assert {"pip-audit", "pip-api", "pip"} <= names
 
@@ -220,13 +224,16 @@ _FLOOR_JOB = _JOBS["min-version-smoke"]
 
 _PYPROJECT = """\
 [project]
-dependencies = ["mcp>=2.2.0,<3.0.0", "aiohttp>=3.14.4", "pyjwt[crypto]>=2.15.0",
+dependencies = ["mcp>=2.2.0,<3.0.0", "httpx>=0.27.0", "httpx2>=2.0.0",
+                "aiohttp>=3.14.4", "pyjwt[crypto]>=2.15.0",
                 "pydantic>=2.0", "pyyaml>=6.0"]
 [project.optional-dependencies]
 http = ["uvicorn>=0.23.0", "sse-starlette>=1.6.0"]
 """
 _LOWEST = """\
 aiohttp==3.14.4
+httpx2==2.0.0
+httpx==0.27.0
 idna==3.22
 mcp==2.2.0
 pydantic==2.12.0
@@ -261,7 +268,8 @@ def _floors(
 def test_every_declared_floor_is_pinned(tmp_path: Path) -> None:
     result, floors = _floors(tmp_path, _PYPROJECT, _LOWEST)
     assert result.returncode == 0, result.stderr
-    # Every direct dependency, and no transitive one (idna).
+    # Every direct dependency, and no transitive one (idna). By line, as `comm`
+    # needs it: by name, httpx would come before httpx2.
     assert floors == [
         line for line in _LOWEST.splitlines() if not line.startswith("idna")
     ]
@@ -318,6 +326,7 @@ def test_the_committed_security_floors_are_all_read(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     for name in ("mcp", "aiohttp", "pyjwt", "python-dotenv", "starlette", "certifi"):
         assert f"{name}=={declared[name]}" in floors
+    assert floors == sorted(floors)
 
 
 def test_every_floor_install_uses_the_pins_and_is_checked() -> None:

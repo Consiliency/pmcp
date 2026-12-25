@@ -338,7 +338,7 @@ jobs:
           for name in sorted(moved):
               print(
                   f"::warning::declared floor {name}>={declared[name]} cannot be "
-                  f"installed with the other floors; testing {lowest[name]}"
+                  f"installed here (reasons in this step); testing {lowest[name]}"
               )
           assert moved == UNREACHABLE, (
               f"unreachable floors are {sorted(moved)}, expected {sorted(UNREACHABLE)}"
@@ -728,7 +728,7 @@ jobs:
           # so a label's text can never be parsed as shell.
           PAYLOAD_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          CHANGED=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")
+          CHANGED=$(git -c core.quotePath=false diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")
           echo "Changed files:"
           echo "$CHANGED"
 
