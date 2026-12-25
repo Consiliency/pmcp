@@ -75,6 +75,18 @@
    "tests/test_workflow_guards.py::TestMutatingHttpClause::test_shell_and_defaults_are_scanned_and_never_exempt[workflow]"
   ]
  },
+ "N-alias-mid-word": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "r\"(?<![\\w-])\\w*-[\\w-]+",
+    "r\"(?<![\\w-])-[\\w-]+"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_more_static_powershell_spellings_are_refused"
+  ]
+ },
  "N-alias-subexpression": {
   "edits": [
    [
@@ -114,6 +126,30 @@
    ]
   ],
   "killers": []
+ },
+ "N-brace-continuation": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "s[start:end].replace(\"\\\\\\n\", \"\") for start, end, _ in raw_words",
+    "s[start:end] for start, end, _ in raw_words"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_continuation_in_a_brace_range_is_removed_first"
+  ]
+ },
+ "N-brace-quotes": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_brace_expand(raw, self.work, self.bash_quotes)",
+    "_brace_expand(raw, self.work)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_brace_list_is_read_with_both_quote_readings"
+  ]
  },
  "N-budget-note": {
   "edits": [
@@ -217,8 +253,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "    r\"(?<![\\w-])['\\\"]?-[\\w-]+['\\\"]?\\s*,\"\n",
-    "    r\"['\\\"]?-[\\w-]+['\\\"]?\\s*,\"\n"
+    "r\"(?<![\\w-])\\w*-[\\w-]+['\\\"]?\\s*,\"",
+    "r\"\\w*-[\\w-]+['\\\"]?\\s*,\""
    ]
   ],
   "killers": [
@@ -251,8 +287,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "        for reading in [text, *_expression_readings(text)]\n",
-    "        for reading in [text]\n"
+    "for reading in [text, *_expression_readings(text)]:",
+    "for reading in [text]:"
    ]
   ],
   "killers": []
@@ -266,6 +302,18 @@
    ]
   ],
   "killers": []
+ },
+ "N-expression-literal-limit": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "> _MAX_EXPRESSION_READINGS\n        for text in texts",
+    "> 10**9\n        for text in texts"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_an_expression_with_more_literals_than_are_read_is_refused"
+  ]
  },
  "N-expression-publication": {
   "edits": [
@@ -377,12 +425,24 @@
   ],
   "killers": []
  },
+ "N-heredoc-braces": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        self.braced += sub.braced\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_substitutions_in_a_here_document_are_read_in_full"
+  ]
+ },
  "N-lexed-publication": {
   "edits": [
    [
     "scripts/check_workflows.py",
-    "return read + [_lexed_commands(reading) for reading in read]",
-    "return read"
+    "return read + [commands for commands, _ in lexed], unread",
+    "return read, unread"
    ]
   ],
   "killers": []
@@ -407,6 +467,54 @@
   ],
   "killers": []
  },
+ "N-plain-paired": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "m[0][1:-1]), text)",
+    "m[0]) and m[0], text)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_text_bash_cannot_finish_is_still_read_for_publication"
+  ]
+ },
+ "N-plain-redirection": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "return _REDIRECTION.sub(\" \", re.sub(r\"[\\\\'\\\"`^]\", \"\", paired))",
+    "return re.sub(r\"[\\\\'\\\"`^]\", \"\", paired)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_text_bash_cannot_finish_is_still_read_for_publication"
+  ]
+ },
+ "N-plain-unread-part": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "unread = [] if complete else [current]",
+    "unread = []"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_an_apostrophe_hides_no_publication_command"
+  ]
+ },
+ "N-plain-whole-text": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "lines = [_plain_commands(text)]",
+    "lines = [\"\"]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_text_bash_cannot_finish_is_still_read_for_publication"
+  ]
+ },
  "N-publication-both-quotes": {
   "edits": [
    [
@@ -417,18 +525,6 @@
   ],
   "killers": [
    "tests/test_workflow_guards.py::test_publication_commands_are_read_with_both_quote_readings"
-  ]
- },
- "N-publication-budget": {
-  "edits": [
-   [
-    "scripts/check_workflows.py",
-    "                for words in lexer.commands:\n                    lines.append(",
-    "                for words in lexer.commands:\n                    work.spend(sum(len(word.text) + 1 for word in words))\n                    lines.append("
-   ]
-  ],
-  "killers": [
-   "tests/test_workflow_guards.py::test_the_publication_reading_never_ends_before_the_http_one"
   ]
  },
  "N-quote-operators": {
@@ -471,6 +567,68 @@
   ],
   "killers": []
  },
+ "N-unfinished-lexed": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "return \"\\n\".join(lines), _unfinished(error)",
+    "return \"\\n\".join(lines), \"\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_step_with_a_split_unread_range_is_refused",
+   "tests/test_workflow_guards.py::test_no_budget_hides_a_command_of_a_step"
+  ]
+ },
+ "N-unfinished-own-message": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        return False, _unfinished(error)\n",
+    "        return True, \"\"\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_an_unfinished_reading_has_its_own_message"
+  ]
+ },
+ "N-unfinished-promote": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                    for why in dict.fromkeys([*unread, *(ended for _, ended in http)])\n                    if why\n",
+    "                    for why in dict.fromkeys([*unread, *(ended for _, ended in http)])\n                    if why and not promote\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_the_promote_job_reads_every_command_or_refuses"
+  ]
+ },
+ "N-unfinished-shell": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "dict.fromkeys([*unread, ended])",
+    "dict.fromkeys([])"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_an_unfinished_default_shell_has_its_own_message"
+  ]
+ },
+ "N-unfinished-step-publication": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "dict.fromkeys([*unread, *(ended for _, ended in http)])",
+    "dict.fromkeys([ended for _, ended in http])"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_step_with_a_split_unread_range_is_refused",
+   "tests/test_workflow_guards.py::test_the_promote_job_reads_every_command_or_refuses"
+  ]
+ },
  "N-unicode-escape": {
   "edits": [
    [
@@ -497,8 +655,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "    except (_OverBudget, _UnmodelledExpansion, RecursionError):\n        return True",
-    "    except (_OverBudget, RecursionError):\n        return False"
+    "        return False, _unfinished(error)\n",
+    "        return False, \"\"\n"
    ]
   ],
   "killers": [
@@ -1132,8 +1290,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "        not _floor_input_is_bounded(reading)\n        or _mut",
-    "        _mut"
+    "if not _floor_input_is_bounded(reading) or _mut",
+    "if _mut"
    ]
   ],
   "killers": [
@@ -1320,8 +1478,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "        return _http_writes(text) or (\"\\\\\\n\" in text and _http_writes(_joined(text)))",
-    "        return _http_writes(_joined(text))"
+    "dict.fromkeys([reading, _joined(reading)])",
+    "[_joined(reading)]"
    ]
   ],
   "killers": [
@@ -1334,8 +1492,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "mutating_http(text) or mutating_http(_raw_step_text(step))",
-    "mutating_http(text)"
+    "dict.fromkeys([text, _raw_step_text(step)])",
+    "[text]"
    ]
   ],
   "killers": [
@@ -1822,8 +1980,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "        or _bash_writes(reading)\n",
-    "        or any(_bash_writes(p) for p in re.split(r\"[;&|]\", _joined(reading)))\n"
+    "dict.fromkeys([reading, _joined(reading)])",
+    "re.split(r\"[;&|]\", _joined(reading))"
    ]
   ],
   "killers": [
@@ -1905,8 +2063,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "        or _mutating_http_5d416e4(reading)\n",
-    ""
+    "not _floor_input_is_bounded(reading) or _mutating_http_5d416e4(reading)",
+    "not _floor_input_is_bounded(reading)"
    ]
   ],
   "killers": [

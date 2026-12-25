@@ -36,7 +36,10 @@ FIRST = [
         "test_a_refusal_of_a_very_long_script_names_the_work_budget",
         "test_a_doubled_quote_in_a_workflow_literal_is_one_quote",
         "test_publication_commands_are_read_with_both_quote_readings",
-        "test_the_publication_reading_never_ends_before_the_http_one",
+        "test_a_step_with_a_split_unread_range_is_refused",
+        "test_the_promote_job_reads_every_command_or_refuses",
+        "test_an_unfinished_reading_has_its_own_message",
+        "test_text_bash_cannot_finish_is_still_read_for_publication",
     )
 ]
 
