@@ -837,8 +837,7 @@ class GatewayServer:
         # (never the caller's string), and only the top-level keys the tool's
         # schema declares, of arguments that passed the gate. A blocked or
         # unregistered call never met a schema, so nothing in it is vouched
-        # for; and until the gate forbids undeclared keys (piece B of
-        # Consiliency/pmcp#236), an undeclared key passes it unexamined.
+        # for. The gate refuses an undeclared key (Consiliency/pmcp#236).
         audited_name = tool.name if tool is not None else None
         audited_arguments: dict[str, Any] | None = None
         if tool is not None and allowed:
@@ -876,7 +875,9 @@ class GatewayServer:
                         TextContent(
                             type="text",
                             text="Input validation error: "
-                            + describe_schema_error(e, tool.input_schema, arguments),
+                            + describe_schema_error(
+                                e, tool.input_schema, arguments, tool_name=tool.name
+                            ),
                         )
                     ],
                 )
@@ -1695,18 +1696,33 @@ class GatewayServer:
             _modern_stage(
                 self._client_manager,
                 resolved.resource_id,
-                allowed=self._policy_manager.is_server_allowed(resolved.server_name)
-                and self._policy_manager.is_resource_allowed(resolved.resource_id),
+                allowed=resource_allowed,
                 method="resources/read",
             )
+            # A resource its server does not list is refused once a deny
+            # pattern could match that server: the pattern sees only the
+            # caller's spelling of the URI, not what the server reads it as
+            # (#522). After the stage above, which answers `unavailable` when
+            # this caller's modern listing could not be fetched.
+            if not resolved.listed:
+                resource_allowed = (
+                    resource_allowed
+                    and self._policy_manager.is_unlisted_resource_allowed(
+                        resolved.server_name
+                    )
+                )
+                _modern_stage(
+                    self._client_manager,
+                    resolved.resource_id,
+                    allowed=resource_allowed,
+                    method="resources/read",
+                )
             # Both policies, on the RESOLVED origin and ID, for a listed, a
             # legacy and an unlisted qualified read alike. Being listed is not
             # authorization, and a denied server is refused even when the
-            # resource policy alone allows the ID.
-            if not (
-                self._policy_manager.is_server_allowed(resolved.server_name)
-                and self._policy_manager.is_resource_allowed(resolved.resource_id)
-            ):
+            # resource policy alone allows the ID. One text for every case: it
+            # does not say whether the resource exists.
+            if not resource_allowed:
                 raise _RequestRefused("Resource blocked by policy")
 
             # The origin must already be online. A resource read never

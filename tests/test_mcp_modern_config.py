@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from pmcp import cli
 from pmcp.client.manager import ClientManager, ManagedClient
@@ -536,15 +537,27 @@ async def _inbound_claim(
         {"force": True, "route_allowlist": ["tools/call"], "origin": ORIGIN},
     ]
     for claim in claims:
-        output = await env.refresh(**claim)
-        assert output.ok
+        # An argument refresh does not declare is refused (Consiliency/pmcp#236).
+        with pytest.raises(ValidationError) as refused:
+            await env.refresh(**claim)
+        assert {e["type"] for e in refused.value.errors()} == {"extra_forbidden"}
         assert env.recorder.calls == []
         assert env.gateway._modern_config is None
+    # The same claim inside the arguments it does declare changes nothing.
+    declared = {
+        "source": "custom",
+        "force": True,
+        "reason": json.dumps({"mcpServers": {"peer": _peer()}}),
+    }
+    output = await env.refresh(**declared)
+    assert output.ok
+    assert env.recorder.calls == []
+    assert env.gateway._modern_config is None
     assert env.loaded() is None
     assert "modern_peer" not in (await env.cli_status(capsys))
-    # Positive control: the operator's definition, under the same claims.
+    # Positive control: the operator's definition, under the same claim.
     env.write({"legacy": LEGACY, "peer": _peer()})
-    output = await env.refresh(**claims[0])
+    output = await env.refresh(**declared)
     assert output.ok and len(env.recorder.calls) == 1
     assert env.recorder.calls[0][1] == env.loaded()
 

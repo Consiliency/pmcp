@@ -6361,7 +6361,7 @@ class TestInvokeErrorPaths:
             {
                 "tool_id": "tenant-code-mode::run_script",
                 "arguments": {},
-                "trace_context": {"authorization": "Bearer should-not-log"},
+                "_meta": {"authorization": "Bearer should-not-log"},
             }
         )
         health = await gt.health()

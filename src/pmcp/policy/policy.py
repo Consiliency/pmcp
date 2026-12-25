@@ -131,6 +131,35 @@ _ADDITIVE_FOR_DEFAULT = {
 }
 
 
+#: The characters `fnmatch` reads as something other than themselves. An
+#: unclosed `[` is literal to it; here it counts as a glob, which only refuses
+#: more.
+_GLOB_CHARACTER = re.compile(r"[*?\[]")
+
+
+def _deny_pattern_may_cover(pattern: str, server_name: str) -> bool:
+    """Could resource deny ``pattern`` match an ID of ``server_name``?
+
+    Decided on the pattern's literal text before its first glob character. A
+    pattern whose server part (before ``::``) is empty, absent or not wholly
+    literal (``*::*.env``, ``git*::x``, ``file:///x``) counts for every
+    server. So does one with a ``:`` before its first ``::``
+    (``file:///x::y``): a server's name can be any text, a colon included, but
+    every absolute URI has a colon after its scheme, so that text cannot be
+    told from a URI. For a server named ``a:b`` this only refuses more.
+    Otherwise the literal text must agree with ``server_name::`` as far as
+    both go: a server's own name may contain ``::``, so the pattern is never
+    split into a server and a URI.
+    """
+    glob = _GLOB_CHARACTER.search(pattern)
+    literal = pattern if glob is None else pattern[: glob.start()]
+    server_part, separator, _ = literal.partition("::")
+    if not separator or not server_part or ":" in server_part:
+        return True
+    # `zip` stops at the shorter text: one is a prefix of the other.
+    return all(a == b for a, b in zip(literal, f"{server_name}::", strict=False))
+
+
 def _pattern_replacement(full_match: str) -> str:
     """What one redaction-pattern match is replaced with: the marker, after
     the match's first `:` or `=` when it has one (the key and its separator
@@ -882,6 +911,28 @@ class PolicyManager:
         if self._project_policy is None:
             return True
         return self._section_allows(self._project_policy.resources, resource_id)
+
+    def is_unlisted_resource_allowed(self, server_name: str) -> bool:
+        """May a resource ``server_name`` does not list be read at all?
+
+        No, once a resource deny pattern of **either** policy could match an ID
+        of that server (Consiliency/pmcp#522). Patterns match the URI text the
+        caller spells, and the server decides which spellings name one
+        resource (``file:///./secret.txt`` for ``file:///secret.txt``), so the
+        text of an unlisted read cannot show that no deny rule covers it.
+
+        This adds to `is_resource_allowed` and never replaces it. Allow
+        patterns are not looked at: ``A::file:///public/*`` still admits
+        ``file:///public/../private.txt``.
+        """
+        policies = [self._policy]
+        if self._project_policy is not None:
+            policies.append(self._project_policy)
+        return not any(
+            _deny_pattern_may_cover(pattern, server_name)
+            for policy in policies
+            for pattern in policy.resources.denylist
+        )
 
     def is_prompt_allowed(self, prompt_id: str) -> bool:
         """Check if prompt is allowed by policy.

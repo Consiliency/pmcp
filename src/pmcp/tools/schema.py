@@ -39,7 +39,11 @@ from pydantic import BaseModel
 from referencing import Registry
 
 #: Advertised for gateway tools that take no arguments at all.
-NO_ARGUMENTS_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
+NO_ARGUMENTS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": False,
+}
 
 _REF_PREFIX = "#/$defs/"
 
