@@ -75,6 +75,9 @@ HANDOFF_DEADLINE_SECONDS = 600.0
 
 _REDACTED = "<redacted>"
 
+# Kept in place of what follows a cut in a line over the reader's limit.
+_CUT_LINE_END = "(the end of an over-long line was left out)"
+
 # Flag literals shown as themselves wherever they appear. Frozen: widening this set
 # widens what an install log line can disclose.
 _SHOWN_FLAGS = frozenset({"-y", "--yes", "--quiet"})
@@ -386,6 +389,11 @@ class JobManager:
         }
         reads: dict[str, asyncio.Task[tuple[str, bytes | None]]] = {}
         last_stderr: str | None = None
+        # The pipes inside a line that passed the reader's limit. The reader
+        # drops what it held and returns the rest as if it were a line. A
+        # secret across the cut is only partly in it, which the exact-value
+        # redaction does not match, so that rest is never kept or logged.
+        cut: set[str] = set()
 
         def start_reads() -> None:
             for name, stream in streams.items():
@@ -402,6 +410,10 @@ class JobManager:
                     del streams[name]  # at its end, or broken for good
                 else:  # a line over the reader's limit is output all the same
                     last_output = time.monotonic()
+                    # Again for each further cut in the same line. If the
+                    # reader had its newline already, the next whole line is
+                    # left out needlessly: the reader does not tell.
+                    cut.add(name)
                 return None
             # Got output - update heartbeat
             job.last_heartbeat = time.time()
@@ -413,20 +425,23 @@ class JobManager:
             # Exact-value redaction of resolved secrets before
             # the line is kept, logged or shown (plan 3.7).
             decoded = redact_registered(decoded)
+            rest_of_cut_line = name in cut
+            cut.discard(name)  # it ended here, at a newline or with the pipe
             if not decoded:
                 return None
-            job.output_lines.append(f"[{name}] {decoded}")
+            shown = _CUT_LINE_END if rest_of_cut_line else decoded
+            job.output_lines.append(f"[{name}] {shown}")
             # Keep last 20 lines
             job.output_lines = job.output_lines[-20:]
-            if name == "stderr":
+            if name == "stderr" and not rest_of_cut_line:
                 last_stderr = job.output_lines[-1]
             # Try to parse progress from npm output
             try:
                 job.progress = self._parse_progress(decoded, job.progress)
             except Exception:
                 pass
-            logger.debug(f"Install {job.id} [{name}]: {decoded}")
-            return decoded
+            logger.debug(f"Install {job.id} [{name}]: {shown}")
+            return decoded  # only to recognise a server start; never shown
 
         exited = asyncio.create_task(process.wait())
         try:
@@ -470,11 +485,13 @@ class JobManager:
                             logger.warning(
                                 f"Install job {job.id} stalled (no output for {elapsed_since_heartbeat:.0f}s), killing"
                             )
-                            await self._safe_terminate_process(
-                                process, job.id, force=True
-                            )
-                            job.status = "timeout"
-                            job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
+                            try:
+                                await self._safe_terminate_process(
+                                    process, job.id, force=True
+                                )
+                            finally:  # also when this wait is cancelled
+                                job.status = "timeout"
+                                job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
                             return
 
                     # Process completed reads
@@ -544,9 +561,11 @@ class JobManager:
         except asyncio.CancelledError:
             # Task was cancelled - clean up
             logger.info(f"Install job {job.id} monitor cancelled")
-            await self._safe_terminate_process(process, job.id, force=True)
-            job.status = "failed"
-            job.error = "Installation cancelled"
+            try:
+                await self._safe_terminate_process(process, job.id, force=True)
+            finally:  # a second cancel must not leave the job "installing"
+                job.status = "failed"
+                job.error = "Installation cancelled"
 
         except Exception as e:
             logger.error(
