@@ -1049,7 +1049,7 @@ alias of that name write.
   left to hosted CI.
 
 **Outside this guard.** Clause (d) reads a step's own text only. These classes are
-outside it, as they were before this change:
+outside it. They were before this change too, with one exception, marked below:
 
 - commands held elsewhere in a workflow, in composite actions or in container
   actions;
@@ -1064,7 +1064,10 @@ outside it, as they were before this change:
   the publication reading does not always model it;
 - what a command prints, when that is more than its own words or its here-document
   (a format string, a filter, the output of several commands) and it then runs as a
-  command;
+  command. **Exception:** the guard this one replaces refuses some of these, in
+  nested evaluation, because it reads the text again with fewer escapes. This one
+  accepts them. That is a known, narrow step back, and accepting it is the owner's
+  decision;
 - a string whose opening `$` and quote are separated by a line continuation: the HTTP
   reading does not decode it.
 
