@@ -826,12 +826,30 @@ class PolicyManager:
 
         Composed like every other boolean predicate: a project policy may take
         gateway controls away, and may never hand one back.
+
+        ``tool_name`` is the dotted name, whichever spelling the caller used
+        and the gateway advertises (Consiliency/pmcp#368).
         """
-        if not self._section_allows(self._policy.gateway_tools, tool_name):
+        if not self._gateway_section_allows(self._policy.gateway_tools, tool_name):
             return False
         if self._project_policy is None:
             return True
-        return self._section_allows(self._project_policy.gateway_tools, tool_name)
+        return self._gateway_section_allows(
+            self._project_policy.gateway_tools, tool_name
+        )
+
+    def _gateway_section_allows(self, section: _ListPolicy, tool_name: str) -> bool:
+        """`_section_allows`, where a denial may also be written as a gateway
+        that advertises ``gateway_invoke`` shows the tool.
+
+        Such a pattern matches no dotted name, so without this it would be a
+        denial that fails open. An allowlist takes the dotted name only: one
+        written the other way admits nothing.
+        """
+        advertised = [p for p in section.denylist if p.startswith("gateway_")]
+        if self._matches_any(tool_name.replace(".", "_"), advertised):
+            return False
+        return self._section_allows(section, tool_name)
 
     @property
     def explicit_policy(self) -> bool:

@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `PMCP_HOST_SAFE_TOOL_NAMES=1` lists the gateway's tools without dots, `gateway_invoke` instead of `gateway.invoke`, for hosts that refuse or rewrite dotted names (see Consiliency/pmcp#368). Descriptions, instructions, error texts and next steps use the same names. The default does not change, and the dotted names stay through 4.x. Only the operator's own export counts. Permission rules in your host name the tools as listed, so update them when you turn it on.
+- The gateway accepts a call to its own tools by either spelling, with or without the setting. Policy, audit records and logs use the dotted name, so a rule for `gateway.invoke` also covers `gateway_invoke`.
+
 ### Changed
 
+- A `gateway_tools` denylist entry that starts with `gateway_`, such as `gateway_invoke` or `gateway_*`, now denies the tools it names. It used to match nothing. Allowlist entries still need the dotted name (see Consiliency/pmcp#368).
 - **Gateway tools now refuse arguments they do not declare** (see Consiliency/pmcp#236). They used to drop them, so a misspelled `redact_secrets` returned unredacted output, and a `timeout_ms` beside `tool_id` was ignored. The error names the tool and the arguments accepted there, never the name or value you sent. This covers nested objects (`options`, `task`, `trace_context`, `filters`) and the tools that take no arguments, and the advertised schemas say `additionalProperties: false`. `gateway.invoke` still accepts trace context as `_meta`, `meta`, `trace_context` or `traceContext`, and now lists all four. Arguments for a downstream tool are not checked by this. Remove the argument or use the name in the error; no setting turns the check off, so a client you cannot change yet needs pmcp 4.0.1. See [After 4.0.1](MIGRATING.md#after-401).
 - **A `resources` deny pattern now also refuses reads of resources the server does not list** (see Consiliency/pmcp#522). `A::file:///secret.txt` did not stop a qualified read of `file:///./secret.txt`, which many servers read as the same file. If a deny pattern in your policy or the project's could match a server, a read of anything that server does not list is refused with `Resource blocked by policy`, and nothing is sent to the server. A pattern without a literal server part (`*::*.env`, `file:///x`, `file:///x::y`) counts for every server. Listed resources that no pattern matches read as before. Allow patterns are unchanged: `..` can still get past `A::file:///public/*`. To read unlisted resources of a server again, name the other servers literally in your deny patterns, or remove the pattern. See [After 4.0.1](MIGRATING.md#after-401).
 - Ordinary startup instructions now respect disabled and custom workflow guidance even when no tools are indexed. Generated workflow hints follow the gateway control policy.

@@ -1256,7 +1256,7 @@ async def run_update(args: argparse.Namespace) -> None:
 
     async def _call(tool_name: str, arguments: dict[str, object]) -> dict[str, object]:
         raw = await client_manager.call_tool(
-            f"pmcp-gateway::{tool_name}", arguments, timeout_ms=60000
+            _gateway_tool_id(client_manager, tool_name), arguments, timeout_ms=60000
         )
         return _extract_tool_payload(raw) or {}
 
@@ -1441,6 +1441,23 @@ def _extract_tool_payload(result: dict[str, object]) -> dict[str, object] | None
     return None
 
 
+def _gateway_tool_id(client_manager: Any, tool_name: str) -> str:
+    """The id of the running gateway's own tool ``tool_name`` in
+    ``client_manager``, as that gateway advertises it: ``gateway.health``, or
+    ``gateway_health`` under ``PMCP_HOST_SAFE_TOOL_NAMES`` (Consiliency/pmcp#368).
+    The answer is in its tool list; this process's environment says nothing
+    about it."""
+    from pmcp.tools.names import host_safe_name
+
+    tool_id = f"pmcp-gateway::{tool_name}"
+    host_safe_id = f"pmcp-gateway::{host_safe_name(tool_name)}"
+    if client_manager.get_tool(tool_id) is None and (
+        client_manager.get_tool(host_safe_id) is not None
+    ):
+        return host_safe_id
+    return tool_id
+
+
 async def _query_running_gateway_status(
     args: argparse.Namespace, policy_manager: object
 ) -> dict[str, object] | None:
@@ -1468,7 +1485,7 @@ async def _query_running_gateway_status(
             return None
 
         health_raw = await probe_manager.call_tool(
-            "pmcp-gateway::gateway.health", {}, timeout_ms=3000
+            _gateway_tool_id(probe_manager, "gateway.health"), {}, timeout_ms=3000
         )
         health_payload = _extract_tool_payload(health_raw)
         if not health_payload:
@@ -1501,7 +1518,7 @@ async def _query_running_gateway_status(
 
         if args.pending:
             pending_raw = await probe_manager.call_tool(
-                "pmcp-gateway::gateway.list_pending",
+                _gateway_tool_id(probe_manager, "gateway.list_pending"),
                 {"server": args.server} if args.server else {},
                 timeout_ms=3000,
             )
@@ -3518,7 +3535,7 @@ async def _call_gateway_tool(
     client_manager: Any, tool_name: str, arguments: dict[str, object]
 ) -> dict[str, object]:
     raw = await client_manager.call_tool(
-        f"pmcp-gateway::{tool_name}", arguments, timeout_ms=30000
+        _gateway_tool_id(client_manager, tool_name), arguments, timeout_ms=30000
     )
     payload = _extract_tool_payload(raw)
     return payload or {}

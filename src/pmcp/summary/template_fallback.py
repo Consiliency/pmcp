@@ -87,6 +87,7 @@ def _default_guidance(
     *,
     empty: bool,
     is_gateway_tool_allowed: Callable[[str], bool] | None,
+    spell_gateway_tools: Callable[[str], str] | None,
     provisionable_categories: str | None,
 ) -> tuple[str, str | None]:
     """Build the workflow and footer using only permitted gateway controls."""
@@ -158,6 +159,12 @@ def _default_guidance(
                 "existing connections before considering setup."
             )
 
+    # Only pmcp's own words: not the manifest's names below, nor the operator's
+    # or a downstream's text, which `_render_summary` adds as they are.
+    if spell_gateway_tools is not None:
+        lines = [spell_gateway_tools(line) for line in lines]
+        footer = spell_gateway_tools(footer) if footer is not None else None
+
     if request and provisionable_categories:
         if empty:
             lines.append("")
@@ -173,6 +180,7 @@ def _render_summary(
     custom_instructions: str | None,
     provisionable_categories: str | None,
     is_gateway_tool_allowed: Callable[[str], bool] | None,
+    spell_gateway_tools: Callable[[str], str] | None,
 ) -> str:
     """Render a startup snapshot with optional guidance.
 
@@ -186,6 +194,7 @@ def _render_summary(
         guidance, footer = _default_guidance(
             empty=capabilities is None,
             is_gateway_tool_allowed=is_gateway_tool_allowed,
+            spell_gateway_tools=spell_gateway_tools,
             provisionable_categories=provisionable_categories,
         )
 
@@ -213,6 +222,7 @@ def template_summary(
     provisionable_categories: str | None = None,
     *,
     is_gateway_tool_allowed: Callable[[str], bool] | None = None,
+    spell_gateway_tools: Callable[[str], str] | None = None,
 ) -> str:
     """Summarize indexed capabilities with optional, policy-aware workflow hints."""
     lines = []
@@ -228,4 +238,5 @@ def template_summary(
         custom_instructions=custom_instructions,
         provisionable_categories=provisionable_categories,
         is_gateway_tool_allowed=is_gateway_tool_allowed,
+        spell_gateway_tools=spell_gateway_tools,
     )

@@ -563,6 +563,8 @@ Add to `~/.gemini/settings.json` (verify in the Gemini CLI documentation):
 
 > **Note**: Configuration paths and formats vary by client. Verify the exact location and format in each client's official documentation.
 
+If a client refuses the gateway's tools because their names contain a dot, see [Tool Names Without Dots](#tool-names-without-dots).
+
 ### Your First Interaction
 
 ```
@@ -621,6 +623,44 @@ continue to use PMCP's own risk model. When a tool schema omits `$schema`, PMCP
 reports the JSON Schema dialect as `https://json-schema.org/draft/2020-12/schema`.
 See [SPEC_COMPLIANCE.md](SPEC_COMPLIANCE.md) for the current MCP specification
 compliance matrix and next-revision tracking checklist.
+
+### Tool Names Without Dots
+
+Some hosts refuse or rewrite a tool name that contains a dot. For such a host,
+export `PMCP_HOST_SAFE_TOOL_NAMES=1` in the gateway's environment, for example
+in the `env` of the host's own entry for pmcp:
+
+```json
+{
+  "mcpServers": {
+    "pmcp": {
+      "command": "pmcp",
+      "args": [],
+      "env": { "PMCP_HOST_SAFE_TOOL_NAMES": "1" }
+    }
+  }
+}
+```
+
+The gateway then lists `gateway_invoke` instead of `gateway.invoke`, and so on
+for every tool below. Only one set is listed.
+
+- The default stays dotted, and pmcp does not detect the host. The dotted names
+  stay through 4.x; no removal is planned.
+- A call may use either spelling, whichever is listed.
+- Tool descriptions, startup instructions, error texts, next steps and the code
+  execution guide use the listed names. This README, the command line, the
+  first-party Skills files, `/health`, and text that is not pmcp's (your
+  `custom_instructions`, downstream descriptions and results) do not change.
+- pmcp decides and records with the dotted name only. Write
+  [policy](#policy-file) rules for `gateway.invoke`; they also cover
+  `gateway_invoke`. Audit records, audit events and logs say `gateway.invoke`.
+- **Permission rules in your host name the tools as listed.** Update them when
+  you turn this on: a rule against `gateway.provision` does not match
+  `gateway_provision` there.
+- The value is `0` (default) or `1`, read when the gateway starts. Like
+  `PMCP_STRICT_TOOL_HINTS`, it is ignored when it comes from a dotenv file or a
+  pmcp store. A shared HTTP gateway lists the same names to every client.
 
 ### Core Tools
 
@@ -2518,7 +2558,9 @@ Besides `servers`, `tools` (`server::tool`), `packages`, `limits` and
 
 - `gateway_tools` — which `gateway.*` tools are advertised and callable (for
   example, allowlist only `gateway.health`, `gateway.catalog_search`,
-  `gateway.describe` and `gateway.invoke`).
+  `gateway.describe` and `gateway.invoke`). Use the dotted names, also with
+  `PMCP_HOST_SAFE_TOOL_NAMES=1`. A denylist entry that starts with `gateway_`
+  is honored too; such an allowlist entry admits nothing.
 - `resources` — downstream resources, matched as `server::uri`.
 - `prompts` — downstream prompts, matched as `server::name`.
 
@@ -2827,6 +2869,7 @@ Other environment variables:
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
 | `PMCP_SKILLS_FIRST_PARTY`, `PMCP_SKILLS_FIRST_PARTY_SHA256` | Operator-exported switch (`0` default, `1`) and manifest pin for [First-party Skills](#first-party-skills-opt-in). |
 | `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
+| `PMCP_HOST_SAFE_TOOL_NAMES` | Operator-exported `0` (default) or `1`; `1` lists the gateway's tools as `gateway_invoke` instead of `gateway.invoke` ([Tool Names Without Dots](#tool-names-without-dots)). |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
 | `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
 | `PMCP_REGISTRY_ALLOW_PRIVATE`, `PMCP_REGISTRY_PRIVATE_ENDPOINT` | [Private registry](#private-registry-debugging-opt-in). |

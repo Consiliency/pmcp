@@ -730,6 +730,7 @@ PROVENANCE_GATED_ENV_VARS: frozenset[str] = frozenset(
         "PMCP_FEEDBACK_REPO",
         "PMCP_FEEDBACK_TOKEN",
         "PMCP_STRICT_TOOL_HINTS",
+        "PMCP_HOST_SAFE_TOOL_NAMES",
         "PMCP_SKILLS_FIRST_PARTY",
         "PMCP_SKILLS_FIRST_PARTY_SHA256",
     }
@@ -2384,6 +2385,22 @@ def _operator_only_value(name: str, operator_supplied: bool) -> str | None:
             _SKILLS_IGNORED_WARNED.add(name)
         return None
     return value
+
+
+def host_safe_tool_names_enabled() -> bool:
+    """Whether the gateway advertises its tools as ``gateway_invoke`` instead
+    of ``gateway.invoke`` (Consiliency/pmcp#368). Off unless the operator
+    exported ``PMCP_HOST_SAFE_TOOL_NAMES=1``: a host's own permission rules
+    name the tools as advertised, so a checkout must not choose the spelling."""
+    value = _operator_only_value(
+        "PMCP_HOST_SAFE_TOOL_NAMES",
+        env_key_is_operator_supplied("PMCP_HOST_SAFE_TOOL_NAMES"),
+    )
+    if value is None:
+        return False
+    if value not in ("0", "1"):
+        raise ValueError("PMCP_HOST_SAFE_TOOL_NAMES must be 0 or 1")
+    return value == "1"
 
 
 @dataclass(frozen=True)
