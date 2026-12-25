@@ -425,11 +425,13 @@ class TestTheCallSitesAreWired:
         async def _raise_group(*args: object, **kwargs: object) -> None:
             raise group
 
-        manager._connect_singleflight = _raise_group  # type: ignore[method-assign]
+        # The task of the start records its failure, so what fails is what that
+        # task runs; and the server is not online, or nothing would start.
+        manager._connect_with_retry = _raise_group  # type: ignore[method-assign]
         config = MagicMock()
         config.name = "remote"
         manager._servers["remote"] = ServerStatus(
-            name="remote", status=ServerStatusEnum.ONLINE, tool_count=0
+            name="remote", status=ServerStatusEnum.CONNECTING, tool_count=0
         )
 
         errors = await manager.connect_server(config)

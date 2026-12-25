@@ -15,9 +15,9 @@ import contextlib
 import inspect
 import json
 import textwrap
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import pytest
@@ -36,10 +36,8 @@ from pmcp.tools.handlers import GatewayTools
 from pmcp.types import (
     LocalMcpServerConfig,
     ResolvedServerConfig,
-    RiskHint,
     ServerStatus,
     ServerStatusEnum,
-    ToolInfo,
 )
 from tests._timing import eventually
 from tests.test_tools import patch_refresh_config_sources
@@ -262,11 +260,13 @@ class _World:
     ``handshakes`` parks in `initialize`, on a pending request as a real one
     does; one in ``spawns`` parks in the spawn; one in ``listings`` parks after
     `initialize`, with no request pending; one in ``teardowns`` parks in its
-    graceful teardown, which holds the lifecycle lock."""
+    graceful teardown, which holds the lifecycle lock. ``failing`` says how
+    many of a name's next spawns fail."""
 
     def __init__(self) -> None:
         self.manager = ClientManager()
         self.spawned: list[str] = []
+        self.failing: dict[str, int] = {}
         self.spawns: dict[str, _Gate] = {}
         self.handshakes: dict[str, _Gate] = {}
         self.listings: dict[str, _Gate] = {}
@@ -276,7 +276,11 @@ class _World:
         self.spawned.append(command)
         if command in self.spawns:
             await self.spawns[command]()
+        if self.failing.get(command, 0) > 0:
+            self.failing[command] -= 1
+            raise OSError("no such program")
         process = MagicMock()
+        process.stdin.drain = AsyncMock()
         process.returncode = None
         process.stderr = None
         return process
@@ -291,21 +295,12 @@ class _World:
         gate.entered.set()
         await future
 
-    async def _index(self, managed: ManagedClient) -> tuple[int, int, int]:
-        if managed.config.name in self.listings:
-            await self.listings[managed.config.name]()
+    async def _list(self, managed: ManagedClient) -> dict[str, Any]:
         name = managed.config.name
-        self.manager._tools[f"{name}::tool"] = ToolInfo(
-            tool_id=f"{name}::tool",
-            server_name=name,
-            tool_name="tool",
-            description="",
-            short_description="",
-            input_schema={"type": "object"},
-            tags=[],
-            risk_hint=RiskHint.LOW,
-        )
-        return (1, 0, 0)
+        if name in self.listings:
+            await self.listings[name]()
+        tool = {"name": "tool", "inputSchema": {"type": "object"}}
+        return {"tools": [tool], "resources": None, "prompts": None}
 
     async def _terminate(self, _process: Any, name: str, **_kwargs: Any) -> None:
         if name in self.teardowns:
@@ -336,14 +331,43 @@ class _World:
         return task
 
     async def cancelled_disconnect(self, name: str = "a") -> None:
-        """A forced disconnect that is cancelled while it waits for the lock."""
-        before = _lock_waiters(self.manager)
-        task = await self.queued(
-            lambda: self.manager.disconnect_server(name, force=True), before + 1
-        )
-        task.cancel()
-        await _finish(task)
+        """A forced disconnect that is cancelled while it waits for the lock.
+        The test holds the lock for that, unless a teardown does."""
+        async with self.locked():
+            before = _lock_waiters(self.manager)
+            task = await self.queued(
+                lambda: self.manager.disconnect_server(name, force=True), before + 1
+            )
+            task.cancel()
+            await _finish(task)
         assert task.cancelled()
+
+    @contextlib.asynccontextmanager
+    async def locked(self) -> AsyncIterator[None]:
+        """The lifecycle lock is held, by the test if by nobody else."""
+        lock = self.manager._lifecycle_lock
+        ours = not lock.locked()
+        if ours:
+            await lock.acquire()
+        try:
+            yield
+        finally:
+            if ours:
+                lock.release()
+
+    async def waiting(self, call: Callable[[], Awaitable[Any]]) -> asyncio.Task[Any]:
+        """``call()`` in a task, once it waits for the start in flight: it is
+        parked on the same await for ten turns of the loop."""
+        task = asyncio.ensure_future(call())
+        seen: list[Any] = []
+
+        def parked() -> bool:
+            seen.append(getattr(task, "_fut_waiter", None))
+            return len(seen) > 10 and seen[-1] is not None and len(set(seen[-10:])) == 1
+
+        await eventually(parked, message="the caller never waited")
+        assert _lock_waiters(self.manager) == 0
+        return task
 
 
 @contextlib.contextmanager
@@ -354,7 +378,7 @@ def _patched(world: _World) -> Iterator[None]:
             patch("asyncio.create_subprocess_exec", new=world._spawn),
             patch.object(manager, "_read_stdout", new=_park),
             patch.object(manager, "_send_initialize", new=world._initialize),
-            patch.object(manager, "_index_capabilities", new=world._index),
+            patch.object(manager, "_fetch_server_listings", new=world._list),
             patch.object(manager_mod, "_kill_process_tree_now", new=MagicMock()),
             patch.object(manager_mod, "_terminate_process_tree", new=world._terminate),
         ):
@@ -377,13 +401,14 @@ def world() -> Iterator[_World]:
 
 
 async def _behind_a_cancelled_disconnect(
-    world: _World, call: Callable[[], Awaitable[Any]]
+    world: _World, call: Callable[[], Awaitable[Any]], servers: int = 1
 ) -> asyncio.Task[Any]:
-    """``call()`` queues for the lock; a forced disconnect of ``a`` queues
-    behind it and is cancelled; then the lock is free."""
+    """``call()``, which connects so many ``servers``, queues for the lock; a
+    forced disconnect of ``a`` queues behind it and is cancelled; then the lock
+    is free."""
     await world.manager._lifecycle_lock.acquire()
     try:
-        task = await world.queued(call)
+        task = await world.queued(call, servers)
         await world.cancelled_disconnect()
     finally:
         world.manager._lifecycle_lock.release()
@@ -407,7 +432,7 @@ async def test_a_cancelled_disconnect_supersedes_only_its_own_server(
     world: _World,
 ) -> None:
     task = await _behind_a_cancelled_disconnect(
-        world, lambda: world.manager.connect_all([_config("a"), _config("b")])
+        world, lambda: world.manager.connect_all([_config("a"), _config("b")]), 2
     )
     assert world.spawned == ["b"]
     assert world.online("b")
@@ -634,7 +659,7 @@ async def test_a_disconnect_that_waits_its_turn_stops_the_earlier_connect(
     world: _World,
 ) -> None:
     """Control: a disconnect takes effect when it has the lock, not when it
-    is called. So the connect queued before it runs first, and is stopped."""
+    is called. So the connect queued before it begins first, and is stopped."""
     manager = world.manager
     await manager._lifecycle_lock.acquire()
     connect = await world.queued(lambda: manager.connect_server(_config()))
@@ -643,10 +668,10 @@ async def test_a_disconnect_that_waits_its_turn_stops_the_earlier_connect(
     )
     manager._lifecycle_lock.release()
     await _finish(connect, disconnect)
-    assert connect.result() == []
+    assert connect.result() == [superseded_message("a")]
     assert disconnect.result() == (True, 0, None)
-    assert world.spawned == ["a"]
     assert world.online() is None
+    assert manager.is_lazy_server("a")  # as if it had been connected
 
 
 # --- a replacement that a later request outranks ------------------------------
@@ -853,30 +878,27 @@ def _error(out: Any) -> tuple[str, bool]:
 async def test_a_tool_call_made_after_the_restart_that_ends_its_start(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Another server's slow start holds the lock. A restart is requested, then
+    """Another server's teardown holds the lock. A restart is requested, then
     the call: the call's start is queued between the restart's validation and
     its teardown, which cancels it. No later request outranks the call."""
     manager = world.manager
     tools = _gateway(world, monkeypatch)
     manager.register_lazy_configs([_config()])
-    slow = world.listings["b"] = _Gate()
-    other = asyncio.create_task(manager.connect_server(_config("b")))
-    await asyncio.wait_for(slow.entered.wait(), _HANG_GUARD_S)
-    restart = await world.queued(lambda: manager.restart_server(_config()))
-    call = await world.queued(_call(world, tools), 2)
-    slow.open.set()
-    await _finish(other, restart, call)
+    async with world.locked():
+        restart = await world.queued(lambda: manager.restart_server(_config()))
+        call = await world.queued(_call(world, tools), 2)
+    await _finish(restart, call)
     assert restart.result()[0]
     assert _error(call.result()) == ("E201", True)
     assert (await _answer(world, tools)).ok
-    assert world.spawned == ["b", "a"]
+    assert world.spawned == ["a"]
 
 
 async def test_a_tool_call_whose_start_a_forced_refresh_interrupts(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The refresh cancels every pending request, the starting server's
-    `initialize` included."""
+    `initialize` included, and then ends the start."""
     tools = _gateway(world, monkeypatch, _config())
     world.manager.register_lazy_configs([_config()])
     gate = world.handshakes["a"] = _Gate()
@@ -886,7 +908,7 @@ async def test_a_tool_call_whose_start_a_forced_refresh_interrupts(
     assert (await _guarded(tools.refresh({"force": True}))).ok
     await _finish(call)
     assert _error(call.result()) == ("E201", True)
-    assert "a startup request was cancelled" in call.result().errors[0]
+    assert "superseded by another" in call.result().errors[0]
     assert (await _answer(world, tools)).ok
 
 
@@ -898,13 +920,17 @@ async def test_a_tool_call_whose_queued_start_has_an_older_config(
     manager = world.manager
     tools = _gateway(world, monkeypatch)
     manager.register_lazy_configs([_config("a", "old")])
-    slow = world.listings["b"] = _Gate()
-    await manager._lifecycle_lock.acquire()
-    call = await world.queued(_call(world, tools))
-    other = await world.queued(lambda: manager.connect_server(_config("b")), 2)
-    manager._lifecycle_lock.release()
+    slow = _Gate()
+
+    async def teardown() -> None:
+        async with manager._lifecycle_lock:
+            await slow()
+
+    async with world.locked():
+        call = await world.queued(_call(world, tools))
+        other = await world.queued(teardown, 2)
     await asyncio.wait_for(slow.entered.wait(), _HANG_GUARD_S)
-    await _until_waiting(manager, 1)  # the call's start, behind ``b``
+    await _until_waiting(manager, 1)  # the call's start, behind the teardown
     manager.register_lazy_configs([_config("a", "new")])
     slow.open.set()
     await _finish(call, other)
@@ -1156,12 +1182,13 @@ async def test_a_cancelled_tool_call_sees_its_own_cancellation(
     gate = world.listings["a"] = _Gate()
     call = asyncio.ensure_future(_call(world, tools)())
     await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
-    disconnect = await world.queued(
-        lambda: world.manager.disconnect_server("a", force=True)
-    )
-    disconnect.cancel()
-    call.cancel()
-    await _finish(disconnect, call)
+    async with world.locked():
+        disconnect = await world.queued(
+            lambda: world.manager.disconnect_server("a", force=True)
+        )
+        disconnect.cancel()
+        call.cancel()
+        await _finish(disconnect, call)
     assert call.cancelled()
 
 
@@ -1501,23 +1528,18 @@ async def test_a_disconnect_that_ends_a_start_is_reported_to_its_caller(
     assert status is not None and status.status != ServerStatusEnum.CONNECTING
 
 
-@pytest.mark.parametrize("by", ["refresh", "disconnect"])
 @pytest.mark.parametrize("how", ["connect_server", "connect_all"])
 async def test_a_start_whose_request_is_cancelled_is_not_called_superseded(
-    world: _World, how: str, by: str
+    world: _World, how: str
 ) -> None:
     """A forced refresh clears every pending request, a starting server's
-    `initialize` included, and so does a forced disconnect for its server,
-    before it has the lock. Nothing outranks the start then, and the error
+    `initialize` included. Nothing outranks the start then, and the error
     says what happened. (`connect_server` raised a ``CancelledError``, and
     `connect_all` returned no error.)"""
     gate = world.handshakes["a"] = _Gate()
     connect = asyncio.ensure_future(_connect(world, how)())
     await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
-    if by == "refresh":
-        assert world.manager.cancel_all_pending_requests() == 1
-    else:
-        assert (await world.manager.disconnect_server("a", force=True))[:2] == (True, 1)
+    assert world.manager.cancel_all_pending_requests() == 1
     await _finish(connect)
     assert not connect.cancelled()
     (error,) = connect.result()
@@ -1526,17 +1548,33 @@ async def test_a_start_whose_request_is_cancelled_is_not_called_superseded(
     assert world.manager._clients == {}
 
 
+@pytest.mark.parametrize("how", ["connect_server", "connect_all"])
+async def test_a_forced_disconnect_during_the_handshake_ends_the_start(
+    world: _World, how: str
+) -> None:
+    """It clears the server's pending requests, `initialize` included, and
+    then ends the start itself, so that is what its caller is told."""
+    gate = world.handshakes["a"] = _Gate()
+    connect = asyncio.ensure_future(_connect(world, how)())
+    await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+    assert (await world.manager.disconnect_server("a", force=True))[:2] == (True, 1)
+    await _finish(connect)
+    assert connect.result() == [superseded_message("a")]
+    assert world.manager._clients == {}
+
+
 async def test_a_cancelled_caller_sees_its_own_cancellation(world: _World) -> None:
     """Also when a disconnect ends its start in the same step."""
     gate = world.listings["a"] = _Gate()
     connect = asyncio.create_task(world.manager.connect_server(_config()))
     await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
-    disconnect = await world.queued(
-        lambda: world.manager.disconnect_server("a", force=True)
-    )
-    disconnect.cancel()
-    connect.cancel()
-    await _finish(disconnect, connect)
+    async with world.locked():
+        disconnect = await world.queued(
+            lambda: world.manager.disconnect_server("a", force=True)
+        )
+        disconnect.cancel()
+        connect.cancel()
+        await _finish(disconnect, connect)
     assert connect.cancelled()
     assert world.manager._clients == {}
     assert not world.manager._lifecycle_lock.locked()
@@ -1572,9 +1610,8 @@ async def _nested(gate: _Gate, depth: int = 5) -> None:
 async def test_a_connect_behind_one_that_a_scope_cancels_starts_the_server(
     world: _World, how: str, phase: str, newer: str
 ) -> None:
-    """The cancelled caller keeps the lock until its start has unwound. When
-    it left at the second cancel, the newer caller joined the dying start, and
-    the server stayed down."""
+    """The newer caller waits until the cancelled start has unwound, and then
+    begins its own. When it joined the dying start, the server stayed down."""
     manager = world.manager
     gate = _Gate()
     held = [gate]  # the first start only
@@ -1590,7 +1627,7 @@ async def test_a_connect_behind_one_that_a_scope_cancels_starts_the_server(
     with patch.object(manager, method, new=hold):
         first, scope = _cancellable(_connect(world, how))
         await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
-        second = await world.queued(
+        second = await world.waiting(
             (lambda: manager.ensure_connected("a"))
             if newer == "lazy_start"
             else _connect(world, newer)
@@ -1605,17 +1642,20 @@ async def test_a_connect_behind_one_that_a_scope_cancels_starts_the_server(
 
 
 @pytest.mark.parametrize("how", ["connect_server", "connect_all"])
-async def test_a_start_that_ignores_its_cancel_keeps_the_lock_until_it_ends(
+async def test_a_start_that_ignores_its_cancel_keeps_its_server_until_it_ends(
     world: _World, how: str
 ) -> None:
-    """However often its caller is cancelled: nobody may start the server a
-    second time beside it."""
+    """Nobody may start the server a second time beside it. Its caller leaves
+    all the same, and no other server waits for it."""
     manager = world.manager
     gate = _Gate()
     cancels = 0
+    real = manager._send_initialize
 
-    async def stubborn(*_args: Any) -> None:
+    async def stubborn(managed: ManagedClient) -> None:
         nonlocal cancels
+        if managed.config.name != "a":
+            return await real(managed)
         while not gate.open.is_set():
             try:
                 await gate()
@@ -1626,19 +1666,21 @@ async def test_a_start_that_ignores_its_cancel_keeps_the_lock_until_it_ends(
         try:
             first, scope = _cancellable(_connect(world, how))
             await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
-            second = await world.queued(_connect(world, "connect_server"))
+            second = await world.waiting(_connect(world, "connect_server"))
             scope.cancel()
-            await _yield_until(lambda: cancels > 10)
-            assert not first.done()
-            assert manager._lifecycle_lock.locked()
-            assert _lock_waiters(manager) == 1
-            assert world.spawned == ["a"]
+            await _finish(first)
+            await _yield_until(lambda: cancels > 0)
+            assert not manager._lifecycle_lock.locked()
+            assert await _guarded(manager.connect_server(_config("b"))) == []
+            assert not second.done()
+            assert world.spawned == ["a", "b"]
         finally:
             gate.open.set()  # or it would outlive a failed test
         await _finish(first, second)
     assert second.result() == []
     assert world.online()
-    assert world.spawned == ["a"]
+    # The first start was ended: it does not bring the server up after all.
+    assert world.spawned == ["a", "b", "a"]
 
 
 async def test_a_caller_cancelled_after_its_start_finished_leaves_it_running(
