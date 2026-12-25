@@ -1303,3 +1303,91 @@ async def test_a_disconnect_of_a_withdrawn_lazy_start_registers_nothing(
     assert call.result() is False
     assert not manager.is_lazy_server("a")
     assert world.gone()
+
+
+# --- which starts a refresh ends ----------------------------------------------
+
+
+async def test_only_a_start_that_goes_on_is_listed_as_starting(world: _Slow) -> None:
+    """Not one that was ended and still unwinds, nor one that is over and has
+    not been dropped yet."""
+    manager = world.manager
+    with _stubborn(world) as gate:
+        connect = asyncio.ensure_future(manager.connect_server(_config()))
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        assert manager.get_starting_configs() == {"a": _config()}
+        start = manager._live_start("a")
+        assert start is not None
+        manager._end_start_now(start)
+        assert not start.task.done()
+        assert manager.get_starting_configs() == {}
+        gate.open.set()
+        await _finish(connect)
+    start.superseded = False
+    manager._start_by_task[start.task] = start
+    assert manager.get_starting_configs() == {}
+
+
+async def test_a_refresh_leaves_a_start_whose_key_cannot_be_looked_up_now(
+    world: _Slow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As it leaves a running server: a store problem is not a removed key."""
+    connect = await world.park("retry")
+    unreadable = _config().model_copy(
+        update={"credential_unavailable": "store_unreadable"}
+    )
+    tools = _gateway(world, monkeypatch, unreadable)
+    await _guarded(tools.refresh({}))
+    assert not connect.done()
+    world.backoff.open.set()
+    await _finish(connect)
+    assert connect.result() == []
+    assert world.online("a")
+
+
+async def test_a_refresh_stops_a_starting_server_with_a_client_once(
+    world: _Slow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It is listed as connected and as starting."""
+    manager = world.manager
+    connect = await world.park(
+        "listing", lambda: manager.connect_server(_config("a", "old"))
+    )
+    world.unpark()
+    assert "a" in manager.get_connected_configs()
+    assert "a" in manager.get_starting_configs()
+    stops: list[str] = []
+    real = manager.disconnect_server
+
+    async def disconnect(name: str, **kwargs: Any) -> Any:
+        stops.append(name)
+        return await real(name, **kwargs)
+
+    tools = _gateway(world, monkeypatch, _config("a", "new"))
+    with patch.object(manager, "disconnect_server", new=disconnect):
+        assert (await _guarded(tools.refresh({}))).ok
+    await _finish(connect)
+    assert stops == ["a"]
+
+
+async def test_a_connect_whose_server_was_stopped_again_keeps_its_registration(
+    world: _Slow,
+) -> None:
+    """Stopped as its start ended, before the connect ran again: it stays
+    registered for first use, as after any disconnect."""
+    manager = world.manager
+    connect = await world.park("listing")
+    start = manager._live_start("a")
+    assert start is not None
+
+    def stop(_done: Any) -> None:
+        managed = world.online()
+        assert managed is not None
+        manager._abandon_client_io("a", managed)
+        manager._forget_disconnected("a", managed.config)
+
+    start.task.add_done_callback(stop)
+    world.listings["a"].open.set()
+    await _finish(connect)
+    assert world.gone("a")
+    assert manager.is_lazy_server("a")

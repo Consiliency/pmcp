@@ -1176,10 +1176,48 @@ def test_a_start_whose_key_is_deleted_meanwhile_is_stopped_whoever_asked_for_it(
             _assert_refused_missing(out)
             assert out.action == ("connect" if action == "connect" else "restart")
             assert "running instance was stopped" in out.message
-        assert npx.spawns() == [KEY]  # it did come up
+        # It did come up. The child of a start that was ended may have got as
+        # far as recording its key too, before it was killed.
+        assert set(npx.spawns()) == {KEY}
         assert not manager.is_server_online("brightdata")
         assert "brightdata" not in manager.get_connected_configs()
         assert not manager.is_lazy_server("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("again", ["connect", "restart"])
+@pytest.mark.parametrize("action", ["connect", "restart"])
+def test_a_server_that_can_do_without_the_deleted_key_starts_when_asked_again(
+    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch, action: str, again: str
+) -> None:
+    """context7's key is optional. The start that began with it is refused as
+    for a tool call, since the key is gone; the next request starts the server
+    without one."""
+    monkeypatch.delenv("CONTEXT7_API_KEY", raising=False)
+    host.write_store(f"CONTEXT7_API_KEY={KEY}\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        asked = _announce(manager, f"{action}_server")
+        started = asyncio.create_task(
+            getattr(tools, f"{action}_server")({"server_name": "context7"})
+        )
+        await asked.wait()
+        host.write_store("UNRELATED=x\n")
+        out = await started
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert not manager.is_server_online("context7")
+        out = await getattr(tools, f"{again}_server")({"server_name": "context7"})
+        assert out.ok, out.errors
+        assert manager.is_server_online("context7")
+        config = manager.get_connected_configs()["context7"].config
+        assert isinstance(config, LocalMcpServerConfig)
+        assert not (config.env or {}).get("CONTEXT7_API_KEY")
         await manager.disconnect_all()
 
     _run(scenario())
