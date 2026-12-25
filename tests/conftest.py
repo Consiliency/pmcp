@@ -963,3 +963,12 @@ def create_mock_process(
     process.terminate = MagicMock()
     process.kill = MagicMock()
     return process
+
+
+# Throwaway branch proof/guard-475-controls: collect only the control files.
+if "GUARD_CONTROLS_INNER" not in os.environ:
+    collect_ignore = [
+        path.name
+        for path in Path(__file__).parent.iterdir()
+        if path.name.startswith("test_") and "guard_controls" not in path.name
+    ] + [path.name for path in Path(__file__).parent.iterdir() if path.is_dir()]

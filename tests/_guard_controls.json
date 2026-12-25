@@ -1,0 +1,2161 @@
+{
+ "D1-1-exempt-without-hash-r2": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            http_exempt = pinned is not None and job_pin(job) == pinned",
+    "            http_exempt = pinned is not None"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_mutant_is_rejected_by_the_curl_wget_clause[image-http-notify-curlrc]",
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_mutant_is_rejected_by_the_curl_wget_clause[image-http-notify-put]",
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_mutant_is_rejected_by_the_curl_wget_clause[image-http-notify-url-repointed]"
+  ]
+ },
+ "D1-2-hash-over-run-block-only-r2": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            http_exempt = pinned is not None and job_pin(job) == pinned",
+    "            http_exempt = pinned is not None and any(\n                hashlib.sha256(str(s.get(\"run\", \"\")).encode()).hexdigest()\n                == \"050b8443afe48ee582e35e030ed4e6348529534fc3e2f5378e1b3d03b91dd4be\"\n                for s in _steps(job)\n            )"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_mutant_is_rejected_by_the_curl_wget_clause[image-http-notify-curlrc]",
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_mutant_is_rejected_by_the_curl_wget_clause[image-http-notify-url-repointed]",
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_shell_and_defaults_are_scanned_and_never_exempt[step]"
+  ]
+ },
+ "D1-3-implied-methods-removed-r2": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                if letter in \"dFT\":\n                    return True\n",
+    ""
+   ],
+   [
+    "scripts/check_workflows.py",
+    "            kind = _long_option(name, _CURL_LONG_NAMES, abbreviated=True)\n            if kind == \"implied\":\n                return True\n",
+    "            kind = _long_option(name, _CURL_LONG_NAMES, abbreviated=True)\n"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "            value = _option_value(word, eq, attached, following)\n            if kind == \"implied\":\n                return True\n",
+    "            value = _option_value(word, eq, attached, following)\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[12]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[60]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H2]"
+  ]
+ },
+ "D1-4-shell-and-defaults-unscanned-r2": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        [step.get(\"run\"), step.get(\"shell\")]",
+    "        [step.get(\"run\")]"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "        shells = [(\"<workflow>\", _defaults_shell(doc))] + [\n            (job_name, _defaults_shell(job)) for job_name, job in _jobs(doc).items()\n        ]",
+    "        shells: list[tuple[str, str | None]] = []"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "                            for s in [step.get(\"run\"), step.get(\"shell\")]",
+    "                            for s in [step.get(\"run\")]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_mutant_is_rejected_by_the_curl_wget_clause[image-http-defaults-shell]",
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_mutant_is_rejected_by_the_curl_wget_clause[image-http-step-shell]",
+   "tests/test_workflow_guards.py::TestMutatingHttpClause::test_shell_and_defaults_are_scanned_and_never_exempt[workflow]"
+  ]
+ },
+ "N-alias-subexpression": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if native not in {\"curl\", \"wget\"} or alias_write_hint:",
+    "if True:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-alias-write-hint": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "{\"curl\", \"wget\"} or alias_write_hint:",
+    "{\"curl\", \"wget\"}:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-bare-word-brackets": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if char in \"[]\" and not depth and",
+    "if False and"
+   ]
+  ],
+  "killers": []
+ },
+ "N-bare-word-quotes": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if unquoted != unescaped and",
+    "if False and"
+   ]
+  ],
+  "killers": []
+ },
+ "N-budget-note": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if len(text) <= _WORK_LIMIT // 10:",
+    "if True:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-child-shape-work": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if _CHILD_POWERSHELL.search(word.text) or (",
+    "if word.expanded or ("
+   ]
+  ],
+  "killers": []
+ },
+ "N-com-names": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "|WinHttpRequest|MSXML2|(?:Server)?XMLHTTP",
+    ""
+   ]
+  ],
+  "killers": []
+ },
+ "N-computed-strings": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_PWSH_COMPUTED = r\"(?:[(\\[]|'[^'\\n]*'\\s*[.\\[]|\\\"[^\\\"\\n]*\\\"\\s*[.\\[])\"",
+    "_PWSH_COMPUTED = r\"(?:[(\\[])\""
+   ]
+  ],
+  "killers": []
+ },
+ "N-computed-type-parameter": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "\\s-T[a-z]*[\\s:]*\"",
+    "\\s-TypeNever\\s*\""
+   ]
+  ],
+  "killers": []
+ },
+ "N-expression-each-literal": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_MAX_EXPRESSION_READINGS = 8",
+    "_MAX_EXPRESSION_READINGS = 1"
+   ]
+  ],
+  "killers": []
+ },
+ "N-expression-http": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        for reading in [text, *_expression_readings(text)]\n",
+    "        for reading in [text]\n"
+   ]
+  ],
+  "killers": []
+ },
+ "N-expression-linear": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "[^'}$]|\\$(?!\\{\\{)|",
+    "[^'}]|"
+   ]
+  ],
+  "killers": []
+ },
+ "N-expression-publication": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "for r in [text, *_expression_readings(text)]]",
+    "for r in [text]]"
+   ]
+  ],
+  "killers": []
+ },
+ "N-expression-pwsh": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_powershell_writes(r) for r in [text, *_expression_readings(text)]",
+    "_powershell_writes(r) for r in [text]"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-any-invocation": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if _PWSH_FORMAT.search(text):\n        if expression_site:",
+    "if _PWSH_FORMAT.search(text):\n        if expression_site or invoked:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-assignment": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "and _ASSIGNMENT.match(invoked_name[0]) is None",
+    "and True"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-built-name": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "and \"$\" in invoked_name[0]",
+    "and False"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-escaped-dot": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "escaped = text[max(invocation.start() - 1, 0)] == \"\\\\\"",
+    "escaped = False"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-hash-name": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if candidate == \"@{\":",
+    "if False:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-literal": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if invoked and _PWSH_LITERAL_FORMAT.search(text):",
+    "if False:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-name": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if formatted and not (built_name or escaped or candidate == \"$(\"):",
+    "if False:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-redirect-lookbehind": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_PWSH_INVOCATION = re.compile(r\"(?<![\\w.&])[&.](?![&.])\")",
+    "_PWSH_INVOCATION = re.compile(r\"(?<![\\w.&>])[&.](?![&.])\")"
+   ]
+  ],
+  "killers": []
+ },
+ "N-format-write-hint": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                and write_hint\n",
+    ""
+   ]
+  ],
+  "killers": []
+ },
+ "N-lexed-publication": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "return read + [_lexed_commands(reading) for reading in read]",
+    "return read"
+   ]
+  ],
+  "killers": []
+ },
+ "N-native-array": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "\"(\" in arg or _PWSH_OPTION_ELEMENT.search(arg)",
+    "\"(\" in arg"
+   ]
+  ],
+  "killers": []
+ },
+ "N-old-arithmetic": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if following == \"[\":",
+    "if False:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-quote-operators": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "quoted and operator in _SH_LITERAL_QUOTES",
+    "quoted and not substitution"
+   ]
+  ],
+  "killers": []
+ },
+ "N-quote-second-reading": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if lexer.quotes_differ:",
+    "if False:"
+   ]
+  ],
+  "killers": []
+ },
+ "N-tool-exe": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "{tool}(?:\\.exe)?(?=\\s)",
+    "{tool}(?=\\s)"
+   ]
+  ],
+  "killers": []
+ },
+ "N-unbalanced-bracket": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if depth and pos >= len(text) and",
+    "if False and"
+   ]
+  ],
+  "killers": []
+ },
+ "N-unicode-escape": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "r\"`u\\{([0-9A-Fa-f]{1,6})\\}\"",
+    "r\"`u\\{([0-9A-Fa-f]{99})\\}\""
+   ]
+  ],
+  "killers": []
+ },
+ "NC-AD-B-comment-work": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "expression_spent += len(text) - operand",
+    "expression_spent += 0"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_unterminated_invocation_comments_charge_scanned_suffix"
+  ]
+ },
+ "NC-BOUND-work-limit-fails-open": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    except (_OverBudget, _UnmodelledExpansion, RecursionError):\n        return True",
+    "    except (_OverBudget, RecursionError):\n        return False"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[400]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_many_expansions_charge_allocation_work",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_many_short_words_charge_allocation_work"
+  ]
+ },
+ "NC-C1-nul-segment": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if decoded == \"\\0\":\n            break",
+    "if False:\n            break"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelOptionAndNulFindings::test_nul_truncates_only_the_quoted_segment[direct-\\\\000]",
+   "tests/test_workflow_guards.py::TestPanelOptionAndNulFindings::test_nul_truncates_only_the_quoted_segment[direct-\\\\0]",
+   "tests/test_workflow_guards.py::TestPanelOptionAndNulFindings::test_nul_truncates_only_the_quoted_segment[direct-\\\\400]"
+  ]
+ },
+ "NC-C12-http-api": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    # Refuse the HTTP message/handler API family, including namespace-qualified\n    # references. This deliberately also refuses construction and read-only use;\n    # it does not attempt to evaluate object lifetimes or request methods.\n    if re.search(\n        r\"(?<![\\w-])(?:(?:System\\.)?Net\\.Http\\b|\"\n        r\"(?:HttpMessageInvoker|HttpMessageHandler|HttpRequestMessage|\"\n        r\"SocketsHttpHandler|HttpClientHandler)\\b)\",\n        text,\n        re.IGNORECASE,\n    ):\n        return True\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_http_api_references_conservatively_refused[[HttpClientHandler]]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_http_api_references_conservatively_refused[[HttpMessageHandler]]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_http_api_references_conservatively_refused[[HttpMessageInvoker]]"
+  ]
+ },
+ "NC-C13-format-token": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "[-–—―]f(?![a-zA-Z])",
+    "(?<![\\w-])-f(?=\\s|[()])"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-f--]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-f-\\u2013]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-f-\\u2014]"
+  ]
+ },
+ "NC-C13-join-token": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "[-–—―]join(?![a-zA-Z])",
+    "(?<![\\w-])-join(?=\\s|[()])"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-join--]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-join-\\u2013]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-join-\\u2014]"
+  ]
+ },
+ "NC-C14-invocation-site": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_PWSH_INVOCATION = re.compile(r\"(?<![\\w.&])[&.](?![&.])\")",
+    "_PWSH_INVOCATION = re.compile(r\"(?<![\\w.&])[&.](?=\\s*\\()\")"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[&<#note#>('name{0}' -f 0) -Method Get]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[.`\\n(-join('name','part')) -Method Get]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-f--]"
+  ]
+ },
+ "NC-C15-format": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "[-–—―]f(?![a-zA-Z])",
+    "(?<![\\w-])[-–—―]f(?![\\w-])"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_numeric_operator_member_names[0-f]",
+   "tests/test_workflow_guards.py::test_numeric_operator_member_names[0x0-f]",
+   "tests/test_workflow_guards.py::test_numeric_operator_member_names[1,2,3-f]"
+  ]
+ },
+ "NC-C15-join": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "[-–—―]join(?![a-zA-Z])",
+    "(?<![\\w-])[-–—―]join(?![\\w-])"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_numeric_operator_member_names[0-join]",
+   "tests/test_workflow_guards.py::test_numeric_operator_member_names[0x0-join]",
+   "tests/test_workflow_guards.py::test_numeric_operator_member_names[1,2,3-join]"
+  ]
+ },
+ "NC-C16-aliases": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "|ni|si|cpi|cp|copy|mi|mv|move|rni|ren",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P10-alias-ni]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P11-alias-si]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_alias_provider_operation_spellings[Get-copy]"
+  ]
+ },
+ "NC-CHILD-grouped-options": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "for argument in _pwsh_native_arguments(child_args):",
+    "for argument in [_Word(arg) for arg in child_args]:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[grok7e-command-array-plain]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[grok7e-command-paren-plain]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[grok7e-enc-array]"
+  ]
+ },
+ "NC-CL1-metacharacter": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "finish_word()  # A metacharacter ends even a space-free keyword.",
+    "pass  # Negative control: retain pending keyword."
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B1-for-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B2-while-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B3-if-nospace]"
+  ]
+ },
+ "NC-CL10-array-operand": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "candidate in {\"$(\", \"@(\"}",
+    "candidate == \"$(\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N3-atparen]",
+   "tests/test_workflow_guards.py::test_powershell_expression_argument_boundary[Put- -@('Invoke-RestXethod' -replace 'X','M')[0]]",
+   "tests/test_workflow_guards.py::test_powershell_expression_argument_boundary[Put--@('Invoke-RestXethod' -replace 'X','M')[0]]"
+  ]
+ },
+ "NC-CL10-member-operand": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "text.find(\"$(\", operand, end) < 0 and text[end + 1 : end + 2] not in {\n                \".\",\n                \"[\",\n            }",
+    "text.find(\"$(\", operand, end) < 0"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N3-dot-sq-replace]",
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N3-dq-replace]",
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N3-sq-replace]"
+  ]
+ },
+ "NC-CL11-type-expressions": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    if re.search(\n        r\"(?i)(?:(?<![\\w-])(?:New-Object|TypeName)\\b\\s*(?:-TypeName\\s*)?\"\n        + _PWSH_COMPUTED\n        + r\"|(?<![\\w-])New-Object\\b[^\\n;|]{0,256}?\\s-T[a-z]*[\\s:]*\"\n        + _PWSH_COMPUTED\n        + r\"|\\[\\s*type\\s*\\]\\s*(?!\\[)\"\n        + _PWSH_COMPUTED\n        + r\"|(?<![\\w])Activator\\b|\"\n        r\"(?:GetType|GetMethod|GetMember|InvokeMember)\\s*\\(\\s*(?!\\[)\"\n        + _PWSH_COMPUTED\n        + \")\",\n        text,\n    ):\n        return True",
+    "    pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N4-newobj-replace-op]",
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N4-newobj-replace]",
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N4-type-replace]"
+  ]
+ },
+ "NC-CL2-switch-aliases": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "{\"ec\", \"ea\", \"cwa\", \"commandwithargs\"}",
+    "{\"commandwithargs\"}"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K1-ec]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K10-endash-ec]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K7-cwa-readonly]"
+  ]
+ },
+ "NC-CL2-switch-shapes": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "(?:/|[-–—―]{1,2})([A-Za-z]+)(:.*)?",
+    "[-–—―]([A-Za-z]+)(:.*)?"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K2-slash-encodedcommand]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K3-doubledash-encodedcommand]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K4-slash-e]"
+  ]
+ },
+ "NC-CL3-parameter-boundary": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if char in \"{}();,|&.[\" and token and token[0] in \"-–—―\":\n            if all(piece.isascii() and piece.isalpha() for piece in token[1:]):\n                finish_token()",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P1-method-paren]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P2-custom-paren]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P3-iwr-me-paren]"
+  ]
+ },
+ "NC-CL4-content-provider": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "|(?:Set|Add|Clear)-Content",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[Add-Content Alias:x Get-Date]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[Set-Content Alias:x Get-Date]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P9-alias-setcontent]"
+  ]
+ },
+ "NC-CL4-provider-variable": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if re.search(r\"\\$\\{?alias\\s*:\", text, re.IGNORECASE):\n        return True",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[$alias:x = 'Get-Date']",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[${alias:x} = 'Get-Date']",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P7-alias-var]"
+  ]
+ },
+ "NC-CL5-call-separators": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_PWSH_INVOCATION = re.compile(r\"(?<![\\w.&])[&.](?![&.])\")",
+    "_PWSH_INVOCATION = re.compile(r\"(?<![\\w.&])[&.](?=\\s)\")"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[&<#note#>('name{0}' -f 0) -Method Get]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[.`\\n(-join('name','part')) -Method Get]"
+  ]
+ },
+ "NC-CL6-expression-tail": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "for invocation in _PWSH_INVOCATION.finditer(text):",
+    "for invocation in _PWSH_INVOCATION.finditer(\"\"):"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P13-replace-op]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P14-replace-method]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P15-char-cast]"
+  ]
+ },
+ "NC-CL7-eval-members": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "|AddCommand|AddScript|AddParameter",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[$builder.AddCommand('Get-Date')]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[$builder.AddParameter('Method', 'Get')]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[$builder.AddScript('Get-Date')]"
+  ]
+ },
+ "NC-CL7-powershell-type": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if re.search(\n        r\"\\[\\s*(?:System\\.Management\\.Automation\\.)?PowerShell\\s*\\]\",\n        text,\n        re.IGNORECASE,\n    ):\n        return True",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[[System.Management.Automation.PowerShell]::Create()]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[[powershell]::Create()]"
+  ]
+ },
+ "NC-CL7-static-member": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if re.search(r\"::\\s*\\(?\\s*['\\\"]?(?:Format|Join|Concat)\\b\", text, re.IGNORECASE):\n        return True",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[(''.GetType())::Concat('text', 'value')]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[([type]'System.String')::Format('text {0}', 'value')]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_scope_ruling_conservative_refusals[[string]::Format('plain {0}', 'text')]"
+  ]
+ },
+ "NC-CL8-bash-child": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if any(\n                re.split(r\"[/\\\\]\", name)[-1].lower()\n                in {\"pwsh\", \"powershell\", \"pwsh.exe\", \"powershell.exe\"}\n                for name in child_readings\n            ):\n                for arg in words[index + 1 :]:\n                    work.spend(len(arg.text) + 1)\n                    if _powershell_execution_option(arg.text):\n                        return True\n                    for reading in _argument_shapes(arg, work):\n                        work.spend(sum(len(part.text) + 1 for part in reading))\n                        if any(\n                            _powershell_execution_option(part.text) for part in reading\n                        ):\n                            return True",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N1-esc-name]",
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N1-esc-switch2]",
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N1-esc-switch]"
+  ]
+ },
+ "NC-CL9-argument-string": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "for token in text.split():",
+    "for token in [text]:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_child_switch_whitespace_trim[powershell.exe '-EncodedCommand ' QQ==]",
+   "tests/test_workflow_guards.py::test_child_switch_whitespace_trim[pwsh ' -Command' 'Write-Output hi']",
+   "tests/test_workflow_guards.py::test_claude_552_literal_invocations[N2-argstring-sq]"
+  ]
+ },
+ "NC-F1a-default-word-not-in-shape": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                shape += re.sub(r\"[ \\t\\n]+\", _MARK, value.shape) + _MARK\n",
+    "                pass\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F1-default-glued]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F1-long-name-default]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_the_classifier_alone_flags_each_write[F1-default-glued]"
+  ]
+ },
+ "NC-F1b-hyphen-back-in-tool-word": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "r\"(?<![A-Za-z0-9_.])(curl|wget)(?:\\.exe)?(?![A-Za-z0-9_.-])\"",
+    "r\"(?<![A-Za-z0-9_.-])(curl|wget)(?:\\.exe)?(?![A-Za-z0-9_.-])\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_the_unlexable_fallback_reads_the_same_class[${X-curl} -s -d@report.json \"$URL\" \"oops]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_the_unlexable_fallback_reads_the_same_class[${X:-curl} -s -d@report.json \"$URL\" \"oops]"
+  ]
+ },
+ "NC-F1c-value-operators-empty": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_VALUE_OPERATORS = {\":-\", \"-\", \":=\", \"=\", \":+\", \"+\", \"/\", \"//\", \"/#\", \"/%\"}",
+    "_VALUE_OPERATORS: set[str] = set()"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F1-default-glued]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F1-long-name-default]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_the_classifier_alone_flags_each_write[F1-default-glued]"
+  ]
+ },
+ "NC-F2a-shape-rule-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        found += _shape_tools(word.shape, work)\n",
+    "        pass\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_accepted_false_positive_is_flagged[FX-quoted-glue-no-split]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F1-default-glued]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F1-long-name-default]"
+  ]
+ },
+ "NC-F2b-word-arguments-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        found.append((tool, [_Word(part, expanded=True) for part in rest if part]))",
+    "        found.append((tool, []))"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "found.append((tool, [remainder]))",
+    "found.append((tool, []))"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_accepted_false_positive_is_flagged[FX-quoted-glue-no-split]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F2-ifs-braced]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F2-ifs-method]"
+  ]
+ },
+ "NC-F2c-expansion-start-not-a-boundary": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        if not (begin == 0 or begin in cuts or stripped[begin - 1] in \"/\\\\\"):",
+    "        if not (begin == 0 or stripped[begin - 1] in \"/\\\\\"):"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_each_write_is_flagged[F2-split-after-literal]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_the_classifier_alone_flags_each_write[F2-split-after-literal]",
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_the_operator_class_decides_whether_the_word_is_a_value[${X/#a/curl}-True]"
+  ]
+ },
+ "NC-F2d-fallback-split-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        if not any(word.expanded for word in args):\n            continue\n",
+    "        if True:\n            continue\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestExpansionBuiltCommandWords::test_the_unlexable_fallback_reads_the_same_class[curl$IFS-d@report.json$IFS\"$URL\" \"oops]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_unlexable_remainder_preserves_glue"
+  ]
+ },
+ "NC-F3a-docker-regex-restored": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    \"docker push\": _ToolPush(\"docker\", image=True),",
+    "    \"docker push\": re.compile(r\"\"\"\\bdocker(?:\\s+-\\S*(?:\\s+(?:\"[^\"\\n]*\"|'[^'\\n]*'|[^\\s\"'-]\\S*))?)*\\s+(?:image\\s+)?push\\b\"\"\"),"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_a_hostile_line_is_scanned_in_linear_time[docker push]",
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_the_checker_scans_a_hostile_step_in_bounded_time[docker push]"
+  ]
+ },
+ "NC-F3b-type-image-regex-restored": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    \"a pushing type=image output\": _LinePair(r\"type=image\", r\"push=true\"),",
+    "    \"a pushing type=image output\": re.compile(r\"type=image[^\\n]*push=true\"),"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_a_hostile_line_is_scanned_in_linear_time[a pushing type=image output]",
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_the_checker_scans_a_hostile_step_in_bounded_time[a pushing type=image output]"
+  ]
+ },
+ "NC-F3c-skopeo-delete-regex-restored": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "SKOPEO_DELETE = _LinePair(r\"\\bskopeo\\b\", r\"\\bdelete\\b\", re.IGNORECASE)",
+    "SKOPEO_DELETE = re.compile(r\"\\bskopeo\\b[^\\n]*\\bdelete\\b\", re.IGNORECASE)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_a_hostile_skopeo_line_is_scanned_in_linear_time"
+  ]
+ },
+ "NC-F3d-quoted-values-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        positions = quotes[char]\n",
+    "        return None\n        positions = quotes[char]\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_global_options_before_push_are_publication[docker --config \"$RUNNER_TEMP/cfg\" push \"$IMAGE_REF\"-docker push]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-docker-global-option-push]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_publication_commands_outside_promote_main_fail[docker --config \"$RUNNER_TEMP/cfg\" push \"$IMAGE_REF\"]"
+  ]
+ },
+ "NC-F3e-line-pair-first-line-only": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            start = stop + 1\n        return False\n",
+    "            break\n        return False\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_each_scanner_answers_as_the_old_regex[a pushing type=image output]",
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_skopeo_delete_answers_as_the_old_regex"
+  ]
+ },
+ "NC-F3f-image-push-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            self.image\n            and text[begin:end] == \"image\"",
+    "            False\n            and text[begin:end] == \"image\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_global_options_before_push_are_publication[docker -H unix:///x.sock image push x-docker push]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-docker-image-push]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_publication_commands_outside_promote_main_fail[docker -H unix:///x.sock image push x]"
+  ]
+ },
+ "NC-F3g-value-needs-no-blank": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        if runs[last][1] != close + 1 or close + 1 >= len(text):\n            return None\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_each_scanner_answers_as_the_old_regex[docker push]",
+   "tests/test_workflow_guards.py::TestLinearPublicationScans::test_the_scanners_refuse_what_the_regex_refused[docker push-docker -x \"a\"b push]"
+  ]
+ },
+ "NC-F4-extquote-disabled": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "quoted=quoted and not extended_quote",
+    "quoted=True"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelOptionAndNulFindings::test_nul_truncates_only_the_quoted_segment[parameter-\\\\000]",
+   "tests/test_workflow_guards.py::TestPanelOptionAndNulFindings::test_nul_truncates_only_the_quoted_segment[parameter-\\\\0]",
+   "tests/test_workflow_guards.py::TestPanelOptionAndNulFindings::test_nul_truncates_only_the_quoted_segment[parameter-\\\\400]"
+  ]
+ },
+ "NC-F4-nested-quote-context-lost": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "quoted=quoted and not extended_quote",
+    "quoted=not extended_quote"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_write_and_read[${X:-${Y:-'cu'rl}}]"
+  ]
+ },
+ "NC-F4-substitution-quotes-literal": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "end = self.parameter(pos + 2, operand_quoted, value, operand, substitution)",
+    "end = self.parameter(pos + 2, quoted, value, operand, substitution)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_write_and_read[\"${X/a/'cu'rl}\"]"
+  ]
+ },
+ "NC-F5-expanded-reading-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if any(_classify(expanded, work) for expanded in lexer.braced):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_braces_supply_arguments[curl -s {-d@report.json,\"$URL\"}]",
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_braces_supply_arguments[{curl,-X,POST} \"$URL\"]",
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_braces_supply_arguments[{curl,-sd@report.json} \"$URL\"]"
+  ]
+ },
+ "NC-F5-generated-quote-refusal-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if not numeric and any(value in values for value in (92, 96)):\n                raise _UnmodelledExpansion",
+    "if not numeric and any(value in values for value in (92, 96)):\n                pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_generated_quoting_syntax_is_refused[x{Z..b}{q,r}]",
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_generated_quoting_syntax_is_refused[{Z..b}]",
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_generated_quoting_syntax_is_refused[{Z..b}y]"
+  ]
+ },
+ "NC-F5-ranges-disabled": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "sequence = _BRACE_SEQUENCE.fullmatch(body)",
+    "sequence = None"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_expansion_budget_fails_closed[{1..99999999999999999999999999999999999999999999999999}]",
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_expansion_budget_fails_closed[{1..999999999}]",
+   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_generated_quoting_syntax_is_refused[x{Z..b}{q,r}]"
+  ]
+ },
+ "NC-FLOOR-input-bound-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        not _floor_input_is_bounded(reading)\n        or _mut",
+    "        _mut"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestFloorInputBound::test_a_token_over_the_limit_flags_without_running_the_floor",
+   "tests/test_workflow_guards.py::TestFloorInputBound::test_the_floor_input_is_bounded[one-long-token]"
+  ]
+ },
+ "NC-FOR-prefix": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                        and _compound_prefix(command[:-1])",
+    "                        and len(command) == 1"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B5-bang-for-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B6-brace-for-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results3.json:C10-prior-grok-bang-for-spaced]"
+  ]
+ },
+ "NC-G1-only-joined-option": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "following.add((*reading, part))",
+    "# no splitting"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF1-ifs-wget-long]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF1-outer-default-long-request]",
+   "tests/test_workflow_guards.py::TestPanelOptionAndNulFindings::test_option_shapes_write[split-and-join]"
+  ]
+ },
+ "NC-G1-only-split-option": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "following.add((*reading[:-1], reading[-1] + part))",
+    "# no joining"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF1-ifs-wget-long]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF1-outer-default-long-request]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[N1-long]"
+  ]
+ },
+ "NC-G1-option-shapes": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "for arg_index, arg in enumerate(args):\n                for reading in _argument_shapes(arg, work):\n                    # Readers inspect each option independently and at most\n                    # its following word; avoid a cross-product across argv.\n                    following = args[arg_index + 1 : arg_index + 2]\n                    work.spend(sum(len(w.text) + 1 for w in reading + following))\n                    if tool == \"curl\" and _curl_writes(reading + following):\n                        return True\n                    if tool == \"wget\" and _wget_writes(reading + following):\n                        return True",
+    "for arg_index, arg in enumerate(args):\n                for reading in []:\n                    # Readers inspect each option independently and at most\n                    # its following word; avoid a cross-product across argv.\n                    following = args[arg_index + 1 : arg_index + 2]\n                    work.spend(sum(len(w.text) + 1 for w in reading + following))\n                    if tool == \"curl\" and _curl_writes(reading + following):\n                        return True\n                    if tool == \"wget\" and _wget_writes(reading + following):\n                        return True"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_array_operand_shape[+-\"0\"]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_array_operand_shape[+-$(echo 0)]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_array_operand_shape[+-${i:-0}]"
+  ]
+ },
+ "NC-G1-substitution-boundary": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "into.add(char, _MARK)",
+    "into.add(char)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[replacement-no-dash-pattern]"
+  ]
+ },
+ "NC-G2-command-expression-tail": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if char == \")\":\n                    # A statically",
+    "if False:\n                    # A statically"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_command_object_tail_conservative_reading"
+  ]
+ },
+ "NC-G2-unicode-dash": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "r\"[-\\u2013\\u2014\\u2015]([A-Za-z]+)(:.*)?\"",
+    "r\"[-]([A-Za-z]+)(:.*)?\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results.json:P4-endash-paren]",
+   "tests/test_workflow_guards.py::TestPanelPowerShellForms::test_methods_across_command_expressions[& \"Microsoft.PowerShell.Utility\\\\Invoke-RestMethod\"-\\u2013]",
+   "tests/test_workflow_guards.py::TestPanelPowerShellForms::test_methods_across_command_expressions[& \"Microsoft.PowerShell.Utility\\\\Invoke-RestMethod\"-\\u2014]"
+  ]
+ },
+ "NC-GEM552-escaped-space": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if at_token_start and text[pos + 1 : pos + 2] in {\" \", \"\\t\"}:",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_powershell_invocation_escaped_whitespace[` ]",
+   "tests/test_workflow_guards.py::test_powershell_invocation_escaped_whitespace[`\\t]",
+   "tests/test_workflow_guards.py::test_powershell_token_start_escaped_whitespace[& ('Invoke-RestXethod' -replace 'X','M')-Put-` ]"
+  ]
+ },
+ "NC-GEM552-expression-splat": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if re.fullmatch(r\"@[A-Za-z_]\\w*\", token):\n                return True\n            parameter =",
+    "if False:\n                return True\n            parameter ="
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_powershell_expression_splat_tail"
+  ]
+ },
+ "NC-GEM552-group-boundary": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if char in \")]}\" and not depth:",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_powershell_expression_argument_boundary[Put--$(('Invoke-RestXethod' -replace 'X','M'))]",
+   "tests/test_workflow_guards.py::test_powershell_expression_argument_boundary[Put--('Invoke-RestXethod' -replace 'X','M')]",
+   "tests/test_workflow_guards.py::test_powershell_expression_argument_boundary[Put--@('Invoke-RestXethod' -replace 'X','M')[0]]"
+  ]
+ },
+ "NC-GEM552-implicit-loop": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if name in {\"for\", \"select\"}:",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_implicit_positional_loop_header[True-! for x do]",
+   "tests/test_workflow_guards.py::test_implicit_positional_loop_header[True-for x do]",
+   "tests/test_workflow_guards.py::test_implicit_positional_loop_header[True-select x do]"
+  ]
+ },
+ "NC-GEM552-invocation-space": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "elif text[operand : operand + 2] in {\"` \", \"`\\t\"}:",
+    "elif False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_powershell_invocation_escaped_whitespace[` ]",
+   "tests/test_workflow_guards.py::test_powershell_invocation_escaped_whitespace[`\\t]"
+  ]
+ },
+ "NC-GM2-publication-continuation": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "[text] if continued == text else [text, continued]",
+    "[text]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_publication_continuations[run-buildah-push x]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_publication_continuations[run-podman-push x]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_publication_continuations[run-skopeo-delete x]"
+  ]
+ },
+ "NC-GM2-raw-classifier": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        return _http_writes(text) or (\"\\\\\\n\" in text and _http_writes(_joined(text)))",
+    "        return _http_writes(_joined(text))"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF2-continued-curl-name]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF2-continued-long-dashes]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF2-continued-short-dash]"
+  ]
+ },
+ "NC-GM2-raw-step": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "mutating_http(text) or mutating_http(_raw_step_text(step))",
+    "mutating_http(text)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF2-continued-curl-name]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF2-continued-long-dashes]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF2-continued-short-dash]"
+  ]
+ },
+ "NC-GM3-case-newline": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if reserved == \"in\" and cases and cases[-1] == [\"head\", depth]:",
+    "if reserved == \"in\" and cases and cases[-1] == [\"head\", depth] and command[0].text == \"case\":"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF3-brace-group-case]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF3-case-newline-in]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF3-if-case]"
+  ]
+ },
+ "NC-GM3-case-prefix": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "def _compound_prefix(words: list[_Word]) -> bool:\n    \"\"\"Recognize command-prefix productions before a compound command.\n\n    Time options, optional coprocess names and function names are operands of\n    their prefix, rather than arbitrary words allowed everywhere.\n    \"\"\"\n    index = 0\n    while index < len(words):\n        word = words[index]\n        if word.quoted:\n            return False\n        name = word.text\n        index += 1\n        if name in {\"if\", \"then\", \"while\", \"until\", \"do\", \"else\", \"elif\", \"!\", \"{\"}:\n            continue\n        if name == \"time\":\n            while index < len(words) and words[index].text in {\"-p\", \"--\"}:\n                index += 1\n            continue\n        if name in {\"for\", \"select\"}:\n            # With implicit positional arguments Bash permits `for x do`\n            # without a separator before do (also for select).\n            if (\n                index + 1 >= len(words)\n                or words[index].quoted\n                or not re.fullmatch(r\"[A-Za-z_][A-Za-z0-9_]*\", words[index].text)\n                or words[index + 1].quoted\n                or words[index + 1].text != \"do\"\n            ):\n                return False\n            index += 2\n            continue\n        if name == \"function\":\n            if index >= len(words):\n                return False\n            index += 1  # Bash function names are words, not just identifiers.\n            continue\n        if name == \"coproc\":\n            if index < len(words) and re.fullmatch(\n                r\"[A-Za-z_][A-Za-z0-9_]*\", words[index].text\n            ):\n                index += 1\n            continue\n        return False\n    return True",
+    "def _compound_prefix(words: list[_Word]) -> bool:\n    return not words"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B2-while-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B3-if-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B4-until-nospace]"
+  ]
+ },
+ "NC-GM4-raw-arithmetic": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    def _arithmetic_end(self, pos: int) -> int | None:\n        s, depth, scratch = self.s, 0, _Word()\n        while pos < self.n:\n            char = s[pos]\n            if char == \"\\\\\":\n                pos += 2\n                continue\n            if char == \"$\":\n                pos = self.dollar(pos, scratch, quoted=False)\n                continue\n            if char == \"`\":\n                pos = self.backtick(pos, scratch)\n                continue\n            if char == '\"':\n                pos = self.double_quoted(pos + 1, scratch)\n                continue\n            if char == \"'\":\n                close = s.find(\"'\", pos + 1)\n                if close < 0:\n                    raise _Unlexable\n                pos = close + 1\n                continue\n            if char == \"(\":\n                depth += 1\n            elif char == \")\":\n                if depth == 0:\n                    return pos + 2 if s.startswith(\"))\", pos) else None\n                depth -= 1\n            pos += 1\n        return None\n\n",
+    "    def _arithmetic_end(self, pos: int) -> int | None:\n        s, depth = self.s, 0\n        while pos < self.n:\n            char = s[pos]\n            if char == \"(\":\n                depth += 1\n            elif char == \")\":\n                if depth == 0:\n                    return pos + 2 if s.startswith(\"))\", pos) else None\n                depth -= 1\n            pos += 1\n        return None\n\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF4-arith-cmdsubst-quotes]"
+  ]
+ },
+ "NC-GM5-block-comments": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if at_token_start and text.startswith(\"<#\", pos):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3a-colon-block-comment]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3a-rparen-block-comment]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[group-block]"
+  ]
+ },
+ "NC-GNEW1-arithmetic-prefix": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                    _compound_prefix(command)\n                    or (",
+    "                    not command\n                    or ("
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B2-while-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B3-if-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results.json:B4-until-nospace]"
+  ]
+ },
+ "NC-GNEW2-array-head": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            head_end, operator = self.parameter_head(pos + 2)",
+    "            head_end, operator = (pos + 2, \"\") if \"[\" in s[pos + 2 : pos + 80] else self.parameter_head(pos + 2)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_array_operand_shape[+-\"0\"]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_array_operand_shape[+-$(echo 0)]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_array_operand_shape[+-${i:-0}]"
+  ]
+ },
+ "NC-GNEW3a-colon": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            char == \":\"\n            and len(token) > 1",
+    "            False\n            and len(token) > 1"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3a-colon-block-comment]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3a-colon-herestring-dquote]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3a-colon-herestring-squote]"
+  ]
+ },
+ "NC-GNEW3a-comma": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "char in \"(){}[];|,\"",
+    "char in \"(){}[];|\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3a-comma-herestring]"
+  ]
+ },
+ "NC-GNEW3b-quoted-variable": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                if char == '\"' and text.startswith(\"${\", end):",
+    "                if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3b-dquote-braced-var-quote-semi]"
+  ]
+ },
+ "NC-GNEW3b-variable": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        if text.startswith(\"${\", pos):",
+    "        if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3b-braced-var-squote]"
+  ]
+ },
+ "NC-GNEW3c-qualified-quote": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            starts.append(match.end() + 1)",
+    "            pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3c-quoted-alias-provider-irm]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3c-quoted-winpath-iwr]",
+   "tests/test_workflow_guards.py::TestPanelPowerShellForms::test_methods_across_command_expressions[& \"Microsoft.PowerShell.Utility\\\\Invoke-RestMethod\"--]"
+  ]
+ },
+ "NC-GNEW3d-raw-powershell": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                if mutating_powershell_http(text) or mutating_powershell_http(\n                    _raw_step_text(step)\n                ):",
+    "                if mutating_powershell_http(text):"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[NEW3d-joined-backslash-comment-in-parens]"
+  ]
+ },
+ "NC-GSEP-argument-start": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "text, operand, _WORK_LIMIT - expression_spent",
+    "text, invocation.end(), _WORK_LIMIT - expression_spent"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # comment\\n-&]",
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # comment\\n-.]",
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # comment\\r\\n-&]"
+  ]
+ },
+ "NC-GSEP-crlf": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "elif text.startswith(\"`\\r\\n\", operand):",
+    "elif False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # first\\n<#second#>`\\r\\n-&]",
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # first\\n<#second#>`\\r\\n-.]",
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')-`\\r\\n-&]"
+  ]
+ },
+ "NC-GSEP-line-comment": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "elif text.startswith(\"#\", operand):",
+    "elif False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # comment\\n-&]",
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # comment\\n-.]",
+   "tests/test_workflow_guards.py::test_invocation_operand_separator_classes[Put-'Invoke-RestXethod'.Replace('X','M')- # comment\\r\\n-&]"
+  ]
+ },
+ "NC-K1-coproc": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if name == \"coproc\":",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[prefix-coproc WORKER]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[prefix-coproc]"
+  ]
+ },
+ "NC-K1-function": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if name == \"function\":",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[function-hyphen]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[function-one-line]"
+  ]
+ },
+ "NC-K1-time-options": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if name == \"time\":",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results3.json:C11-time-for-nospace]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[NEW1-time-p-arith-shift-heredoc]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[grok7e-new1-time-for]"
+  ]
+ },
+ "NC-N1-remainder-shape": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "found.append((tool, [remainder]))",
+    "# remainder reading removed"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF1-ifs-long-default]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF1-ifs-quoted-empty]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF1-ifs-short-default]"
+  ]
+ },
+ "NC-N2-smart-quotes": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "normalized = text.translate(_PWSH_QUOTES)",
+    "normalized = text"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[N1-native-smart-quoted-opt]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[N4-native-exe-smart-long]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[native-smart-group]"
+  ]
+ },
+ "NC-N3-defaults": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if re.search(\n        r\"\\$\\{?(?:[A-Za-z0-9_]+:)?PSDefaultParameterValues\\b\", text, re.IGNORECASE\n    ):\n        return True",
+    "if False:\n        return True"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H4-global-psdefault]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H5-braced-psdefault]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[escaped-default]"
+  ]
+ },
+ "NC-N3-dotnet": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    if re.search(\n        r\"(?<![\\w-])(?:WebClient|HttpClient|WebRequest|HttpWebRequest|Start-BitsTransfer|\"\n        r\"Invoke-Expression|iex|WinHttpRequest|MSXML2|(?:Server)?XMLHTTP)\\b\",\n        text,\n        re.IGNORECASE,\n    ):\n        return True",
+    "    pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H6-backtick-webclient]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H8-webrequest-create]",
+   "tests/test_workflow_guards.py::TestPanelPowerShellQuoting::test_dotnet_clients_are_conservatively_refused[System.Net.WebClient]"
+  ]
+ },
+ "NC-N3-literal-concatenation": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "joined = _PWSH_LITERAL_CHAIN.sub(\n        lambda match: \"'\"\n        + \"\".join(\n            fragment[0][1:-1] for fragment in _PWSH_LITERAL_NAME.finditer(match[0])\n        )\n        + \"'\",\n        unescaped,\n    )",
+    "joined = unescaped"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelPowerShellQuoting::test_literal_concatenation_has_an_independent_reading"
+  ]
+ },
+ "NC-N3-static-ticks": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    unescaped = re.sub(r\"`(?=[A-Za-z-])\", \"\", unescaped)\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H6-backtick-webclient]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[escaped-default]",
+   "tests/test_workflow_guards.py::TestPanelPowerShellQuoting::test_static_names[& \"Microsoft.PowerShell.Utility\\\\Invoke-RestMet`hod\"]"
+  ]
+ },
+ "NC-NEWITEM-alias": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if re.search(r\"(?<![\\w])Alias\\s*:\", text, re.IGNORECASE):\n        # Qualified invocation names alone are handled by the cmdlet scanner;\n        # provider manipulation is the additional refusal here.\n        if re.search(\n            r\"(?<![\\w-])(?:(?:New|Set|Copy|Move|Rename|Clear|Remove)-Item|(?:Set|Add|Clear)-Content|ni|si|cpi|cp|copy|mi|mv|move|rni|ren|cli|ri|rm|rmdir|del|erase|rd|sc|ac|clc)\\b\",\n            text,\n            re.IGNORECASE,\n        ):\n            return True",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[Add-Content Alias:x Get-Date]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[Set-Content Alias:x Get-Date]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[ac Alias:x Get-Date]"
+  ]
+ },
+ "NC-P1-token-boundary": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if at_token_start and char == \"#\":",
+    "if char == \"#\":"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H1-hash-in-url]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H1b-hash-iwr]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H9-hash-in-parens]"
+  ]
+ },
+ "NC-P2-here-string": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if at_token_start and text[pos : pos + 2] in (\"@'\", '@\"'):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_complex_strings_conservatively_refused[@'\\nplain\\n'@-Get]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H2-herestring-apostrophe]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H2b-herestring-dquote]"
+  ]
+ },
+ "NC-P2-subexpression": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if char == '\"' and text.startswith(\"$(\", end):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_complex_strings_conservatively_refused[\"$(1)\"-Get]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[H3-subexpr-nested-dquote]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[groksubexpr]"
+  ]
+ },
+ "NC-P3-native-quotes": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_powershell_http_reading(normalized) or mutating_http(normalized)",
+    "_powershell_http_reading(normalized)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[N1-native-smart-quoted-opt]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[N4-native-exe-smart-long]"
+  ]
+ },
+ "NC-PBOUNDARY-continuation": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "at_token_start = text[pos + 1 : pos + 2] == \"\\n\"",
+    "at_token_start = False"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_continued_comment_read_is_conservative_refusal",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[continued-comment]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[continued-here]"
+  ]
+ },
+ "NC-PBOUNDARY-group": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "char in \"(){}[];|,\"",
+    "char in \"({[;|,\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[group-block]",
+   "tests/test_workflow_guards.py::test_powershell_expression_argument_boundary[Put-<#c#>-$(('Invoke-RestXethod' -replace 'X','M'))]",
+   "tests/test_workflow_guards.py::test_powershell_expression_argument_boundary[Put-<#c#>-('Invoke-RestXethod' -replace 'X','M')]"
+  ]
+ },
+ "NC-PBOUNDARY-quote": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            at_token_start = True\n            pos = end + 1",
+    "            at_token_start = False\n            pos = end + 1"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_native_group_and_boundary_reads[Invoke-RestMethod -Uri 'http://example.invalid'# -Method Put]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[quote-block]"
+  ]
+ },
+ "NC-PGROUP-native": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                \"(\" in arg or _PWSH",
+    "                _PWSH"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[native-array-method]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[native-array]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[native-group-long]"
+  ]
+ },
+ "NC-PS-powershell-clause-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                if mutating_powershell_http(text) or mutating_powershell_http(\n                    _raw_step_text(step)\n                ):\n                    reasons.append(\n                        f\"{tag} {where} contains {MUTATING_PWSH_LABEL}{note}\"\n                    )\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-pwsh-invoke-method]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_publication_commands_outside_promote_main_fail[Invoke-RestMethod -Method Put -Uri $env:URL -InFile f]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_alias_provider_operation_spellings[Get-Copy-Item]"
+  ]
+ },
+ "NC-R1-top-level-check-deleted": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        extra = sorted(str(k) for k in image if k not in IMAGE_TOP_LEVEL_KEYS)\n        if extra:\n            reasons.append(\n                f\"{tag} {IMAGE_WORKFLOW} top-level keys must be a subset of \"\n                f\"name, on, permissions and jobs; found {', '.join(extra)}\"\n            )\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-gate-workflow-defaults]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-gate-workflow-env]",
+   "tests/test_workflow_guards.py::TestRoundOneGuards::test_extra_top_level_keys_in_image_yml_are_refused[concurrency-value2]"
+  ]
+ },
+ "NC-R2a-split-at-any-separator-r475": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        or _bash_writes(reading)\n",
+    "        or any(_bash_writes(p) for p in re.split(r\"[;&|]\", _joined(reading)))\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[12]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[60]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H1]"
+  ]
+ },
+ "NC-R2b-alphanumeric-only-groups": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        elif text.startswith(\"-\") and len(text) > 1:\n            for position, letter",
+    "        elif re.fullmatch(r\"-[A-Za-z0-9]+\", text):\n            for position, letter"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[12]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[60]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H2]"
+  ]
+ },
+ "NC-R2c-quotes-stripped-at-ends-only-r475": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        word.add(inner, shape)\n        word.quoted = True\n",
+    "        word.add('\"' + inner + '\"', shape)\n        word.quoted = True\n"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "    base = re.split(r\"[/\\\\]\", text)[-1].lower()",
+    "    base = re.split(r\"[/\\\\]\", text)[-1].strip(\"'\\\"\").lower()"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "        text = word.text\n        following = args[index + 1] if index + 1 < len(args) else None\n        if text.startswith(\"--\"):\n            name, eq, attached = text[2:].partition(\"=\")\n            kind = _long_option(name, _CURL_LONG_NAMES",
+    "        text = word.text.strip(\"'\\\"\")\n        following = args[index + 1] if index + 1 < len(args) else None\n        if text.startswith(\"--\"):\n            name, eq, attached = text[2:].partition(\"=\")\n            kind = _long_option(name, _CURL_LONG_NAMES"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "        text = word.text\n        following = args[index + 1] if index + 1 < len(args) else None\n        if text.startswith(\"--\"):\n            name, eq, attached = text[2:].partition(\"=\")\n            kind = _long_option(name, _WGET_LONG_WRITES",
+    "        text = word.text.strip(\"'\\\"\")\n        following = args[index + 1] if index + 1 < len(args) else None\n        if text.startswith(\"--\"):\n            name, eq, attached = text[2:].partition(\"=\")\n            kind = _long_option(name, _WGET_LONG_WRITES"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_the_committed_tree_lexes_completely_and_only_notify_is_flagged",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results2.json:C1-for-nospace]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_bash_metacharacter_boundary[results2.json:C2-while-nospace]"
+  ]
+ },
+ "NC-R3-docker-image-push-reverted-r475": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    \"docker push\": _ToolPush(\"docker\", image=True),",
+    "    \"docker push\": _ToolPush(\"docker\", image=False),"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_global_options_before_push_are_publication[docker -H unix:///x.sock image push x-docker push]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-docker-image-push]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_publication_commands_outside_promote_main_fail[docker -H unix:///x.sock image push x]"
+  ]
+ },
+ "NC-R4-smoke-regex-greedy": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "r\"copy oci-archive:[A-Za-z0-9_./:@+-]+(?!\\S) docker-daemon:[A-Za-z0-9_./:@+-]+(?!\\S)\"",
+    "r\"copy oci-archive:\\S+ docker-daemon:\\S+\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[\"x\";skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[$(skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t)]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[`skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t`]"
+  ]
+ },
+ "NC-R6-old-detector-dropped-r475": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        or _mutating_http_5d416e4(reading)\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestNeverWeakerThan5d416e4::test_the_floor_is_still_wired_in_when_the_classifier_says_no"
+  ]
+ },
+ "NC-R7a-comments-unhandled": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            if char == \"#\" and not word.started:\n                end = s.find(\"\\n\", pos)\n                end = n if end < 0 else end\n                self.nested.append(s[pos + 1 : end])\n                pos = end\n                continue\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H2]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_the_classifier_alone_flags_each_5d416e4_case[A6]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_the_classifier_alone_flags_each_5d416e4_case[A7]"
+  ]
+ },
+ "NC-R7b-substitutions-terminate": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            if char == \"$\":\n                pos = self.dollar(pos, word, quoted=False)\n                continue\n            if char == \"`\":\n                pos = self.backtick(pos, word)\n                continue\n",
+    "            if s.startswith(\"$(\", pos) or char == \"`\":\n                finish_command()\n                pos += 1 if char == \"`\" else 2\n                continue\n            if char == \"$\":\n                pos = self.dollar(pos, word, quoted=False)\n                continue\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H1]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H5]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[X12-arith-shift]"
+  ]
+ },
+ "NC-R7b2-heredoc-bodies-unread": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                pos = self.read_heredocs(pos + 1)\n",
+    "                pos += 1\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H3]"
+  ]
+ },
+ "NC-R7c-redirection-ampersand-terminates": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    \"&>>\",\n    \"&>\",\n    \"<<<\",",
+    "    \"<<<\","
+   ],
+   [
+    "scripts/check_workflows.py",
+    "    \"<&\",\n    \"<>\",",
+    "    \"<>\","
+   ],
+   [
+    "scripts/check_workflows.py",
+    "    \">&\",\n    \">|\",",
+    "    \">|\","
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S1]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S2]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[X10-fd-var-redirect]"
+  ]
+ },
+ "NC-R7c2-case-untracked": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if _compound_prefix(command):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[X2-case-paren-hides-args]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF3-brace-group-case]",
+   "tests/test_workflow_guards.py::TestPanelGrammarCorrections::test_raw_and_workflow_write[GF3-case-newline-in]"
+  ]
+ },
+ "NC-R7d-fail-open-depth-cap": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "def _classify(text: str, work: _Work) -> bool:\n",
+    "def _classify(text: str, work: _Work, depth: int = 0) -> bool:\n    if depth > 4:\n        return False\n"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "        _classify(inner, work) for inner in lexer.nested",
+    "        _classify(inner, work, depth + 1) for inner in lexer.nested"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[12]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[400]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_deep_nesting_never_fails_open[60]"
+  ]
+ },
+ "NC-R7e-quoted-parts-unclassified-r475": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        word.add(inner, shape)\n        word.quoted = True\n        self.nested.append(inner)\n",
+    "        word.add(inner, shape)\n        word.quoted = True\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H4-depth5-double]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H4-depth5-single]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[H4-depth8-double]"
+  ]
+ },
+ "NC-R7f-unlexable-fallback-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    unlexed = lexer.unlexed if complete else [*lexer.unlexed, text]",
+    "    unlexed = lexer.unlexed"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_text_bash_cannot_finish_reading_is_read_conservatively[X=$(curl -s \"$URL?a&b\" -d@report.json]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_text_bash_cannot_finish_reading_is_read_conservatively[X=`curl -s \"$URL?a&b\" -d@report.json]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_text_bash_cannot_finish_reading_is_read_conservatively[curl -s \"$URL?a&b\" ${X -d@report.json]"
+  ]
+ },
+ "NC-R8a-short-group-stops-at-non-alnum": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            for position, letter in enumerate(text[1:], start=1):\n",
+    "            for position, letter in enumerate(text[1:], start=1):\n                if not letter.isalnum():\n                    break\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S3]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S4]"
+  ]
+ },
+ "NC-R8b-expand-rule-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_CURL_LONG_NAMES = _CURL_LONG_WRITES + tuple(\n    (_CURL_EXPAND + name, kind) for name, kind in _CURL_LONG_WRITES\n)",
+    "_CURL_LONG_NAMES = _CURL_LONG_WRITES"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S10]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S11]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S7]"
+  ]
+ },
+ "NC-R8d-wget-prefix-rule-dropped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "kind = _long_option(name, _WGET_LONG_WRITES, abbreviated=True)",
+    "kind = _long_option(name, _WGET_LONG_WRITES, abbreviated=False)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S12]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S13]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_each_write_is_flagged[S14]"
+  ]
+ },
+ "NC-R8f-docker-pattern-reverted-r475": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            if text[begin] != \"-\" or index + 1 >= count:\n                continue\n",
+    "            continue\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_global_options_before_push_are_publication[buildah --root /x push x-buildah push]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_global_options_before_push_are_publication[docker --config \"$RUNNER_TEMP/cfg\" push \"$IMAGE_REF\"-docker push]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_global_options_before_push_are_publication[docker --config=/x --debug image push x-docker push]"
+  ]
+ },
+ "NC-R9-smoke-operands-restored": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "r\"copy oci-archive:[A-Za-z0-9_./:@+-]+(?!\\S) docker-daemon:[A-Za-z0-9_./:@+-]+(?!\\S)\"",
+    "r\"copy oci-archive:[^\\s;&|]+ docker-daemon:[^\\s;&|]+\""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[$(skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t)]",
+   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[`skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t`]",
+   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-skopeo-smoke-cmdsubst]"
+  ]
+ },
+ "NC-RULING-child": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "for child in re.finditer(\n        r\"(?<![\\w.-])(?:pwsh|powershell)(?:\\.exe)?(?![\\w.-])\", text, re.IGNORECASE\n    ):\n        try:\n            child_args, child_cost = _pwsh_arguments(\n                text, child.end(), _WORK_LIMIT - child_spent\n            )\n        except _UnmodelledExpansion:\n            return True\n        child_spent += child_cost + 1\n        if child_spent > _WORK_LIMIT:\n            return True\n        child_spent += sum(len(argument) for argument in child_args)\n        if child_spent > _WORK_LIMIT:\n            return True\n        for argument in _pwsh_native_arguments(child_args):\n            if _powershell_execution_option(argument.text):\n                return True",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K1-ec]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K10-endash-ec]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_static_powershell_write[results5.json:K2-slash-encodedcommand]"
+  ]
+ },
+ "NC-RULING-eval-alias": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if re.search(\n        r\"(?<![\\w-])(?:scriptblock|NewScriptBlock|InvokeScript|Add-Type|\"\n        r\"Set-Alias|New-Alias|sal|nal|AddCommand|AddScript|AddParameter)\\b\",\n        text,\n        re.IGNORECASE,\n    ):\n        return True",
+    "pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[$builder.AddCommand('Get-Date')]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[$builder.AddParameter('Method', 'Get')]",
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[$builder.AddScript('Get-Date')]"
+  ]
+ },
+ "NC-RULING-format": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if _PWSH_FORMAT.search(text):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[&<#note#>('name{0}' -f 0) -Method Get]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-f--]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-f-\\u2013]"
+  ]
+ },
+ "NC-RULING-join": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if _PWSH_JOIN.search(text):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestClaudeB42Regressions::test_explicit_conservative_refusals[.`\\n(-join('name','part')) -Method Get]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-join--]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_literal_operator_tokens_and_invocation_sites[Get-& $({})-join-\\u2013]"
+  ]
+ },
+ "NC-TOKEN-QUOTE-command": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "        starts = [match.end()]",
+    "        starts = [] if text[match.end() : match.end() + 1] in {\"'\", '\"'} else [match.end()]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[grok7e-hole-cmd-glued-dquote]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[grok7e-hole-cmd-glued-squote]"
+  ]
+ },
+ "NC-TOKEN-QUOTE-parameter": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                finish_token()  # A quote terminates a parameter token.",
+    "                pass"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[grok7e-hole-custom-glued]",
+   "tests/test_workflow_guards.py::TestPanelFinalRegressions::test_powershell_write_at_workflow_entry[grok7e-hole-method-glued-quote]"
+  ]
+ },
+ "NC-TOKEN-WORK-bash": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            self.work.spend(_TOKEN_WORK)",
+    "            self.work.spend(0)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_many_short_words_charge_allocation_work"
+  ]
+ },
+ "NC-TOKEN-WORK-pwsh": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            token_work += _TOKEN_WORK",
+    "            token_work += 0"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_many_short_words_charge_allocation_work"
+  ]
+ },
+ "NC-expansion-work": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "self.work.spend(_TOKEN_WORK + end - start)",
+    "self.work.spend(end - start)"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_many_expansions_charge_allocation_work"
+  ]
+ },
+ "NC-pwsh-character-work": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "n = min(len(text), pos + limit // 4 + 1)",
+    "n = min(len(text), pos + limit + 1)"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "if 4 * (pos - start) + token_work > limit:\n                raise _UnmodelledExpansion\n            tokens.append",
+    "if pos - start + token_work > limit:\n                raise _UnmodelledExpansion\n            tokens.append"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "while pos < n:\n        if 4 * (pos - start) + token_work > limit:",
+    "while pos < n:\n        if pos - start + token_work > limit:"
+   ],
+   [
+    "scripts/check_workflows.py",
+    "return tokens, 4 * (pos - start) + token_work",
+    "return tokens, pos - start + token_work"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_long_powershell_argument_charges_character_work"
+  ]
+ }
+}
