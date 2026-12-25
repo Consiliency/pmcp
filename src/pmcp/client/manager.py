@@ -837,7 +837,9 @@ class _ManagerAbandoned(Exception):
 # cancelled before that. A start whose number is below the floor is refused.
 _LIFECYCLE_REQUESTS = itertools.count(1)
 
-_SUPERSEDED = "superseded by a later disconnect, restart, refresh or shutdown"
+# Not "a later" one: an earlier disconnect that is cancelled only now also ends
+# a start that is already running.
+_SUPERSEDED = "superseded by another disconnect, restart, refresh or shutdown"
 
 
 def next_lifecycle_request() -> int:
@@ -847,13 +849,22 @@ def next_lifecycle_request() -> int:
     return next(_LIFECYCLE_REQUESTS)
 
 
-def superseded_message(name: str) -> str:
-    """The error entry of a request for ``name`` that a later one outranks."""
-    return f"Failed to connect to {name}: {_SUPERSEDED}"
+class SupersededEntry(str):
+    """The error entry of a request that another one overtook for ``server``.
+    A type, so that no caller has to compare the text."""
+
+    server: str
+
+
+def superseded_message(name: str) -> SupersededEntry:
+    entry = SupersededEntry(f"Failed to connect to {name}: {_SUPERSEDED}")
+    entry.server = name
+    return entry
 
 
 class _StartSuperseded(Exception):
-    """A start refused or ended because a later request outranks it."""
+    """A start refused because a later request outranks it, or ended by a
+    teardown of its server."""
 
     def __init__(self, name: str) -> None:
         super().__init__(_SUPERSEDED)
@@ -2231,7 +2242,7 @@ class ClientManager:
         """
         self._config_generations[name] = self._config_generations.get(name, 0) + 1
 
-    def _superseded(self, config: ResolvedServerConfig) -> bool:
+    def _config_replaced(self, config: ResolvedServerConfig) -> bool:
         """Has a different config been published for ``config``'s name?"""
         published = self._config_fingerprints.get(config.name)
         return published is not None and published != self._fingerprint(config)
@@ -2585,7 +2596,7 @@ class ClientManager:
             if (
                 lazy is not None
                 and lazy.trust_tool_hints != config.trust_tool_hints
-                and self._superseded(lazy)
+                and self._config_replaced(lazy)
             ):
                 self._lazy_configs.pop(config.name, None)
             task = tasks_by_name.get(config.name)
@@ -2612,7 +2623,10 @@ class ClientManager:
                 # The child was cancelled and this caller was not (`gather`
                 # would have raised): a teardown of the server did it.
                 result = self._ended_by_teardown(config.name)
-            if isinstance(result, Exception):
+            if isinstance(result, _StartSuperseded):
+                logger.info(superseded_message(config.name))
+                errors.append(superseded_message(config.name))
+            elif isinstance(result, Exception):
                 described = describe_exception(result)
                 logger.error(f"Failed to connect to {config.name}: {described}")
                 # `gateway.provision` reads sign-in data (a `WWW-Authenticate`
@@ -2685,12 +2699,16 @@ class ClientManager:
         # cancellation here, where it looks like this caller's. Like it, a
         # cancelled caller leaves only once the start has unwound, and so
         # still holds the lifecycle lock while the start drops its client.
+        # In a loop, as an anyio scope cancels its task again on every turn:
+        # each cancel is passed on, and none ends the wait. A start that
+        # ignores them all keeps the lock until it ends by itself.
         try:
             await asyncio.wait({task})
         finally:
-            if not task.done():
+            while not task.done():
                 task.cancel()
-                await asyncio.wait({task})
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({task})
         if not task.cancelled():
             return task.result()
         if self._abandoned or task in self._stopped_starts:
@@ -2961,8 +2979,7 @@ class ClientManager:
                 # done-callback has not run yet.
                 task = _live(self._lazy_starts.get(server_name))
                 if task is None and self.is_outranked(server_name, request):
-                    logger.info(superseded_message(server_name))
-                    return False
+                    break
                 if task is None and (
                     secrets is None
                     or config is not candidate
@@ -2987,6 +3004,14 @@ class ClientManager:
                 break
         else:  # pragma: no cover - the second attempt always returns or breaks
             return False
+
+        if task is None:
+            # Another request took the server over while the secrets were
+            # resolved. When that is a restart, its connect was queued for the
+            # lock before this: wait behind it, and use what it started.
+            logger.info(superseded_message(server_name))
+            async with self._lifecycle_lock:
+                return self.is_server_online(server_name)
 
         # The start is shared by every caller waiting for this server, so no
         # caller owns it (Consiliency/pmcp#491): one that is cancelled -- at
@@ -3091,7 +3116,7 @@ class ClientManager:
                     raise CredentialUnavailableError(CONFIG_CHANGED)
                 if self.is_outranked(name, request):
                     raise _StartSuperseded(name)
-                if self._superseded(config) or (
+                if self._config_replaced(config) or (
                     secrets is not None and self._stale(config, secrets)
                 ):
                     self._record_unavailable(name, CONFIG_CHANGED)
@@ -3211,7 +3236,7 @@ class ClientManager:
             if (
                 lazy is not None
                 and lazy.trust_tool_hints != current.trust_tool_hints
-                and self._superseded(lazy)
+                and self._config_replaced(lazy)
             ):
                 self._lazy_configs.pop(current.name, None)
             try:
@@ -3431,7 +3456,7 @@ class ClientManager:
             elif overflow_reason is None:
                 self._forget_disconnected(name, config)
             else:
-                kept = None if self._superseded(config) else config
+                kept = None if self._config_replaced(config) else config
                 self._forget_disconnected(name, kept)
                 self._keep_startable(name, kept)
                 self._servers[name].last_error = overflow_reason
@@ -3441,7 +3466,7 @@ class ClientManager:
         elif overflow_reason is None:
             self._forget_disconnected(name, config)
         else:
-            kept = None if self._superseded(config) else config
+            kept = None if self._config_replaced(config) else config
             self._forget_disconnected(name, kept)
             self._keep_startable(name, kept)
             self._servers[name].last_error = overflow_reason
@@ -5752,7 +5777,7 @@ class ClientManager:
                 try:
                     # A crashed config that a newer one has replaced is never
                     # respawned, and never re-published (#499 r1 G1).
-                    if self._superseded(config):
+                    if self._config_replaced(config):
                         # Recorded on the status, not only logged (#499 r2 N4).
                         self._record_unavailable(name, CONFIG_CHANGED)
                         return
@@ -5768,7 +5793,9 @@ class ClientManager:
                             return
                         if self.is_outranked(name, request):
                             raise _StartSuperseded(name)
-                        if self._superseded(config) or self._stale(config, secrets):
+                        if self._config_replaced(config) or self._stale(
+                            config, secrets
+                        ):
                             self._record_unavailable(name, CONFIG_CHANGED)
                             return
                         resolved = _nonempty(secrets)

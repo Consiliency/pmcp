@@ -74,6 +74,7 @@ from pmcp.client.manager import (
     _terminate_process_tree,
     next_lifecycle_request,
     parse_request_id,
+    SupersededEntry,
     superseded_message,
 )
 from pmcp.config.guidance import GuidanceConfig
@@ -1162,6 +1163,8 @@ class GatewayTools:
         # that already reached the lock is stale and skipped, so a slow
         # consumer can never let an older read overwrite a newer one.
         self._modern_lock = asyncio.Lock()
+        # The accepted refreshes that have not ended, by their request number.
+        self._refreshing: dict[int, asyncio.Event] = {}
         # Set when a delivery failed or was cancelled: the manager then holds
         # no modern peer while ``_modern_config`` still names the last value
         # delivered, so the next accepted refresh delivers even when the
@@ -1585,6 +1588,7 @@ class GatewayTools:
             checked = True
             await self._recheck_lazy_start(name)
 
+        request = next_lifecycle_request()
         connected = await self._client_manager.ensure_connected(
             server_name, check=check
         )
@@ -1599,7 +1603,27 @@ class GatewayTools:
                 _config, failure = self._check_registered(current, running=True)
                 if failure is not None and failure.auth_state == "missing_auth":
                     raise _LazyStartRefused(failure)
+        if not connected and self._client_manager.is_outranked(server_name, request):
+            # Not a missing tool: the call can be made again.
+            raise _LazyStartRefused(self._overtaken_start(server_name))
         return connected
+
+    def _overtaken_start(self, server_name: str) -> LifecycleServerOutput:
+        """The answer to a tool call whose lazy start another request ended."""
+        message = superseded_message(server_name)
+        gating = _GATING_TOOL_CALL.set(True)
+        try:
+            return self._lifecycle_output(
+                ok=False,
+                server=server_name,
+                action="connect",
+                prior_status=self._status_value(server_name),
+                message=message,
+                errors=[message],
+                next_step="Retry the call: it starts the server if it is not running.",
+            )
+        finally:
+            _GATING_TOOL_CALL.reset(gating)
 
     def _registered(self, server_name: str) -> ResolvedServerConfig | None:
         """The config registered for the server's lazy start, if any."""
@@ -2976,6 +3000,8 @@ class GatewayTools:
         pending_cancelled = 0
         active_tasks_seen = 0
         active_tasks_cancelled = 0
+        request = 0  # until the refresh is accepted
+        finished = asyncio.Event()
 
         try:
             self.begin_config_generation()
@@ -3088,6 +3114,7 @@ class GatewayTools:
             # restart asked for while it works outranks each of its calls below
             # (Consiliency/pmcp#359).
             request = next_lifecycle_request()
+            self._refreshing[request] = finished
             if pending_seen:
                 pending_cancelled = self._client_manager.cancel_all_pending_requests()
                 logger.warning(
@@ -3286,7 +3313,7 @@ class GatewayTools:
                     request=request,
                     replacing=name in reconnected,
                 )
-                if error == superseded_message(name):
+                if isinstance(error, SupersededEntry):
                     disconnect_errors.append(error)
                     superseded.add(name)
                 elif not disconnected:
@@ -3322,6 +3349,9 @@ class GatewayTools:
                         to_connect, request=request
                     )
                 )
+            errors = await self._without_reached(
+                errors, request, keep_by_name, header_env_lookup
+            )
             self._drop_gone_rejections(resolution, removed)
             pending_remaining = len(self._client_manager.get_pending_requests())
 
@@ -3376,6 +3406,50 @@ class GatewayTools:
                 mcp_tasks_seen=active_tasks_seen,
                 mcp_tasks_cancelled=active_tasks_cancelled,
             )
+        finally:
+            finished.set()
+            self._refreshing.pop(request, None)
+
+    async def _without_reached(
+        self,
+        errors: list[str],
+        request: int,
+        wanted: dict[str, ResolvedServerConfig],
+        header_env_lookup: Callable[[str], str | None],
+    ) -> list[str]:
+        """A refresh's ``errors`` without those for a server that another
+        request took over and that now runs what this refresh read.
+
+        Two refreshes after one edit: the later one starts the server for
+        both, so the earlier one waits for it to end. A refresh waits only for
+        later ones, and holds no lock here, so none waits for itself.
+        """
+        if not any(isinstance(error, SupersededEntry) for error in errors):
+            return errors
+        for number, finished in list(self._refreshing.items()):
+            if number > request:
+                await finished.wait()
+        manager = self._client_manager
+        running = manager.get_connected_configs()
+
+        def reached(name: str) -> bool:
+            return (
+                name in wanted
+                and name in running
+                and manager.is_server_online(name)
+                and _refresh_config_unchanged(
+                    running[name],
+                    wanted[name],
+                    header_env_lookup=header_env_lookup,
+                    old_resolved_headers=manager.get_connected_resolved_headers(name),
+                )
+            )
+
+        return [
+            error
+            for error in errors
+            if not (isinstance(error, SupersededEntry) and reached(error.server))
+        ]
 
     async def _deliver_modern_config(
         self, current: ModernPeerConfig | None, generation: int
