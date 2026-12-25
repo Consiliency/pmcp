@@ -2348,7 +2348,9 @@ pmcp secrets migrate-op --backup \
   another user's gateway, so check the URL that both commands report as
   `gateway_url` and in a refusal: scheme, host, port and `/health`, never a user
   name, password, query or token. They send it no credential, not even one
-  written into `PMCP_GATEWAY_URL`.
+  written into `PMCP_GATEWAY_URL`, and neither does `pmcp doctor`. If a proxy in
+  front of the gateway wants a login for `/health`, set `PMCP_GATEWAY_URL` to the
+  gateway's own address, or let `/health` through without one.
 - Refused: a name the gateway answers from its environment or `~/.env`, or that
   `~/.env` sets now; a name a remote server's headers use, by the gateway's own
   report and by the configs and manifest this command reads (also pass the
@@ -2791,7 +2793,7 @@ Other environment variables:
 
 | Env var | Purpose |
 | --- | --- |
-| `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth` and `pmcp doctor` talk to (default `http://127.0.0.1:3344/mcp`). |
+| `PMCP_GATEWAY_URL` | Running HTTP gateway that `pmcp status`, `pmcp update`, `pmcp auth`, `pmcp doctor`, `pmcp secrets set NAME op://...` and `pmcp secrets migrate-op` talk to (default `http://127.0.0.1:3344/mcp`). |
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
 | `PMCP_SKILLS_FIRST_PARTY`, `PMCP_SKILLS_FIRST_PARTY_SHA256` | Operator-exported switch (`0` default, `1`) and manifest pin for [First-party Skills](#first-party-skills-opt-in). |
 | `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |

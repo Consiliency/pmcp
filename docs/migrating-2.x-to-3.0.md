@@ -1620,6 +1620,11 @@ you write one, but two of these changes apply to everyone: the `OP_*` and
   all or none, after comparing each one with its current value: run it with
   `--check` first, then with `--backup` (see the README). It refuses until the
   running gateway reports `secret_refs`.
+- `pmcp secrets set NAME op://...`, `pmcp secrets migrate-op` and `pmcp doctor` ask
+  the gateway's `/health` without the user name and password you may have written
+  into `PMCP_GATEWAY_URL`. If a proxy there wants them, the two commands refuse and
+  `pmcp doctor` says why: set `PMCP_GATEWAY_URL` to the gateway's own address, or
+  let `/health` through without a login. Up to 4.0.1 pmcp sent them.
 - Every pmcp command that writes the user store now holds a lock on an empty
   `pmcp.env.lock` beside the file it rewrites, also when you use no references. If
   `pmcp.env` is a link, the lock file appears beside the link's target and is named

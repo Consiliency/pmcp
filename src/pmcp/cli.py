@@ -40,10 +40,14 @@ from pmcp.cli_commands.install import (
 )
 from pmcp.cli_commands.migrate_op import run_secrets_migrate_op
 from pmcp.cli_commands.secrets import (
+    PROXY_LOGIN,
+    NoHealthReport,
     fetch_gateway_health,
+    queried_gateway_url,
     run_secrets_check,
     run_secrets_set,
     run_secrets_sync,
+    unusable_gateway_url,
 )
 from pmcp.config.loader import (
     get_startup_policy,
@@ -2508,12 +2512,16 @@ async def _probe_http_health(timeout_s: float) -> tuple[bool, str, int | None]:
     """Probe gateway /health and return (ok, details, status_code).
 
     status_code is the HTTP status when the gateway responded (even on an error
-    status like 401/403), or None when the gateway was unreachable.
+    status like 401/403), or None when the gateway was unreachable. Sends no
+    credential, not the gateway URL's userinfo either: what answers is not
+    known to be the operator's gateway (Consiliency/pmcp#501).
     """
     import httpx
 
-    url = _get_gateway_health_url()
-    safe_url = _redact_url_credentials(url)
+    url = queried_gateway_url()
+    if url is None:
+        return False, unusable_gateway_url(), None
+    safe_url = url
     try:
         timeout = httpx.Timeout(timeout=timeout_s)
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
@@ -2698,15 +2706,16 @@ async def run_doctor(args: argparse.Namespace) -> None:
         checks.append(
             ("http", "ok", f"Gateway /health reachability OK: {http_detail}.")
         )
-    elif http_status in (401, 403):
+    elif http_status in (401, 403, 407):
         checks.append(
             (
                 "http",
                 "warn",
                 "Gateway is up but /health requires authentication "
-                f"(HTTP {http_status}): {http_detail}. The gateway is reachable; "
-                "supply credentials (PMCP_AUTH_TOKEN or the configured auth mode) "
-                "rather than restarting it.",
+                f"(HTTP {http_status}): {http_detail}. pmcp's own /health needs "
+                f"none: {PROXY_LOGIN}. Do not restart the gateway; set "
+                "PMCP_GATEWAY_URL to its own address, or let /health through "
+                "without a login.",
             )
         )
     else:
@@ -2759,7 +2768,11 @@ async def run_doctor(args: argparse.Namespace) -> None:
     checks.extend(collect_credential_sources(doctor_project))
     checks.extend(
         collect_gateway_secret_refs(
-            await fetch_gateway_health(args.timeout) if http_ok else None
+            await fetch_gateway_health(args.timeout)
+            if http_ok
+            else None
+            if http_status is None
+            else NoHealthReport(http_status)
         )
     )
     if getattr(args, "resolve", False):

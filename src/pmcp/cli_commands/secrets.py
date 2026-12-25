@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pmcp.config.loader import load_configs
 from pmcp.env_store import (
@@ -217,6 +219,33 @@ def _extract_required_keys(
     )
 
 
+#: What a wrong or missing report can mean besides the gateway's own state.
+PROXY_LOGIN = "a proxy there may want a login, which pmcp does not send"
+
+
+class NoHealthReport(dict[str, Any]):
+    """Something answered ``/health``, but not with a gateway's report. Empty
+    where a report is read; ``status`` is the HTTP status, if there was one."""
+
+    def __init__(self, status: int | None = None) -> None:
+        super().__init__()
+        self.status = status
+
+
+def unusable_gateway_url() -> str:
+    """Why no gateway was asked: the variable that holds the URL, not its text."""
+    name = (
+        "PMCP_GATEWAY_URL"
+        if "PMCP_GATEWAY_URL" in os.environ
+        else "PMCP_STATUS_SSE_URL"
+    )
+    return (
+        f"{name} is not a usable http(s) URL, so no gateway was asked (in a login, "
+        "`/`, `#`, `?` and `@` must be percent-encoded; pmcp does not send the "
+        "login anyway)"
+    )
+
+
 def queried_gateway_url() -> str | None:
     """The ``/health`` URL ``fetch_gateway_health`` asks, or ``None`` when the
     configured gateway URL is not one that can be asked.
@@ -224,13 +253,18 @@ def queried_gateway_url() -> str | None:
     Fit to print: scheme, host, port and ``/health`` only. The answer is not
     authenticated, so ``pmcp secrets set`` and ``migrate-op`` say whom they
     asked (Consiliency/pmcp#501). A URL httpx cannot ask is never quoted: where
-    its credentials end is unknown.
+    its credentials end is unknown. Nor is one with an ``@`` after its netloc:
+    an unescaped ``/``, ``#`` or ``?`` in a login ends the netloc early, so the
+    "host" is a piece of the credential.
     """
     import httpx
 
-    from pmcp.cli import _get_gateway_health_url
+    from pmcp.cli import _get_gateway_health_url, _get_gateway_url
 
     try:
+        configured = urlsplit(_get_gateway_url())
+        if "@" in configured.path + configured.query + configured.fragment:
+            return None
         url = httpx.URL(_get_gateway_health_url())
         if url.scheme not in ("http", "https") or not url.host:
             return None
@@ -240,7 +274,8 @@ def queried_gateway_url() -> str | None:
 
 
 async def fetch_gateway_health(timeout_s: float = 5.0) -> dict[str, Any] | None:
-    """The serving gateway's ``/health`` JSON, or ``None`` when unreachable.
+    """The serving gateway's ``/health`` JSON, ``None`` when nothing answered,
+    or an empty ``NoHealthReport`` when what answered gave no JSON object.
 
     A seam: tests replace it. Never sends a credential -- not the gateway
     URL's userinfo either, which httpx would send as Basic auth: what answers
@@ -256,12 +291,17 @@ async def fetch_gateway_health(timeout_s: float = 5.0) -> dict[str, Any] | None:
             timeout=httpx.Timeout(timeout=timeout_s), follow_redirects=False
         ) as client:
             response = await client.get(url)
-        if response.status_code != 200:
-            return None
-        payload = response.json()
-    except Exception:  # noqa: BLE001 - unreachable or not JSON: no report
+    except (httpx.ConnectError, httpx.TimeoutException):
         return None
-    return payload if isinstance(payload, dict) else None
+    except Exception:  # noqa: BLE001 - an answer that is not HTTP: no report
+        return NoHealthReport()
+    if response.status_code != 200:
+        return NoHealthReport(response.status_code)
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - not JSON: no report
+        payload = None
+    return payload if isinstance(payload, dict) else NoHealthReport(200)
 
 
 async def _reference_write_refusal(
@@ -318,10 +358,26 @@ def gateway_reference_refusal(
     if url is None:
         return (
             "gateway_not_capable",
-            "the configured gateway URL (PMCP_GATEWAY_URL) is not a usable http(s) "
-            "URL, so no gateway was asked; nothing was written",
+            f"{unusable_gateway_url()}; nothing was written",
         )
-    diagnostics = (health or {}).get("gateway_diagnostics")
+    if health is None:
+        return (
+            "gateway_not_capable",
+            f"nothing answered at {url}, so no gateway can confirm that it resolves "
+            "references; nothing was written",
+        )
+    if isinstance(health, NoHealthReport):
+        what = (
+            "no usable HTTP answer"
+            if health.status is None
+            else f"HTTP {health.status}"
+        )
+        return (
+            "gateway_not_capable",
+            f"what answered at {url} gave no gateway report ({what}): {PROXY_LOGIN}, "
+            "or it is not a pmcp gateway; nothing was written",
+        )
+    diagnostics = health.get("gateway_diagnostics")
     if not isinstance(diagnostics, dict):
         diagnostics = {}
     capabilities = diagnostics.get("capabilities")
@@ -336,7 +392,7 @@ def gateway_reference_refusal(
             f"the gateway asked at {url} does not report the secret_refs capability "
             "(it must run a pmcp that resolves references, have its "
             "service-account token, and not load pmcp.env into its "
-            "environment); nothing was written",
+            f"environment; or {PROXY_LOGIN}); nothing was written",
         )
     shadowed = report.get("shadowed_names")
     from_environment = report.get("store_names_from_environment_names")
