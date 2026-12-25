@@ -1591,6 +1591,14 @@ class GatewayTools:
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
+        if registered is not None and not connected:
+            # A stop asked for since the gate supersedes this start. When the
+            # server was stopped because its key was deleted, say that.
+            current = self._registered(server_name)
+            if current is not None:
+                _config, failure = self._check_registered(current, running=True)
+                if failure is not None and failure.auth_state == "missing_auth":
+                    raise _LazyStartRefused(failure)
         return connected
 
     def _registered(self, server_name: str) -> ResolvedServerConfig | None:
@@ -1630,8 +1638,9 @@ class GatewayTools:
 
         Policy and package approval are judged on what is registered. The
         credential is looked up under the keys the registration was resolved
-        with. ``running``: the server was just started with ``config``, so a
-        credential it was given counts as missing too, required or not.
+        with. ``running``: the server was just started with ``config``, or was
+        about to be, so a credential it was given counts as missing too,
+        required or not.
         """
         gating = _GATING_TOOL_CALL.set(True)
         try:
@@ -1753,9 +1762,10 @@ class GatewayTools:
         """Stop what was just started if its key was deleted meanwhile.
 
         Resolving an ``op://`` reference takes seconds, outside the lifecycle
-        lock. A stop asked for in that time finds nothing to stop yet, and the
-        start then goes ahead with what the gate had read. The shared start
-        itself runs this, so no cancelled caller can skip it.
+        lock, and so does the handshake: the start goes ahead with what the
+        gate had read. (A stop asked for in that time supersedes the start,
+        but a key can be deleted without one.) The shared start itself runs
+        this, so no cancelled caller can skip it.
         """
         connected = getattr(self._client_manager, "get_connected_configs", None)
         running = connected().get(server_name) if callable(connected) else None
