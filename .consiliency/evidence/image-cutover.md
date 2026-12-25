@@ -1059,7 +1059,9 @@ outside it, as they were before this change:
 - a command that appears only when string literals from different positions in two
   or more workflow expressions are combined: they are read paired by position;
 - registry writers and tool plugin subcommands the patterns do not list;
-- typographic quotes around a publication command's words in PowerShell.
+- typographic quotes around a publication command's words in PowerShell;
+- a brace list split by a comment or a here-document inside a command substitution:
+  the publication reading does not always model it.
 
 They belong with the residuals of Consiliency/pmcp#468 and Consiliency/pmcp#476.
 Accepting them depends on guard (c), the token defaults and the repository secrets
@@ -1193,12 +1195,15 @@ and its brace list was dropped without a reason. Three changes close this:
   by itself: with two such quoted parts the cut text could be read again, wrongly,
   so refusing unreadable words alone would not have been enough.
 - A brace word that cannot be read now refuses the step.
-- A step is also read for publication as written. Before, on main too, it was read
-  only in the two forms with its lines joined.
+- A step is also read for publication as written. Main reads one form, with each
+  line continuation replaced by a space; the second form, with continuations
+  removed, came with this change. Neither keeps an escaped backslash at a line's
+  end.
 
-Only now is it true, as the comment in the code and the section above say, that no
-text is left unread without a refusal; `4c5f718` still had this exception. That
-covers text the scan is given. The classes under "Outside this guard" remain.
+A text or brace word that the scan finds it cannot read now refuses the step;
+`4c5f718` still had this exception. The scan cannot refuse a text it misreads
+without noticing: the next review found one. The classes under "Outside this guard"
+remain as well.
 
 **Checks on this code:** the workflows and actions of `origin/main`,
 Consiliency/pmcp#560 and Consiliency/pmcp#606 give no refusal, and no verdict
@@ -1209,3 +1214,28 @@ a harmless stub and none wrote, while `4c5f718` accepted 1,515 writes among 2,80
 guard-test cases that need no fixture pass, as do the 67 with the mutation helper
 and all 171 mutation rows. The control set has 188 rows; its hosted result at this
 code belongs in the pull request.
+
+### Review of 2c989e4: comments and here-documents in a brace word (2026-12-25)
+
+One reviewer found that joining the lines of a brace word also joined a backslash at
+the end of a comment, or of a line of a quoted here-document, inside a substitution
+in that word. There it continues nothing, so the comment or body took in the text
+after it, and the brace list was lost without a reason. Main accepts such a step
+too; `308af53` refused it.
+
+- A brace word is now expanded both joined and as written.
+- A brace range split by a continuation is recognised in the form as written, so it
+  is not lost when the joined form is misread.
+
+This guard is one layer. It reads the shapes it models and refuses what it finds it
+cannot read; the classes listed under "Outside this guard" are not covered.
+
+**Checks on this code:** the workflows and actions of `origin/main`,
+Consiliency/pmcp#560 and Consiliency/pmcp#606 give no refusal, and no verdict
+changes on the 2,533 recorded texts; of the 1,434 real steps this code refuses 30, as
+before. A new generator makes brace words that hold comments and here-documents:
+3,973 accepted commands were run in live bash with a harmless stub and none wrote,
+while `2c989e4` accepted 33 writes among 1,242. The earlier generator found none in
+8,952. 30 hostile shapes cost the same as before. 1,926 guard-test cases that need no
+fixture pass, as do all 171 mutation rows. The control set has 190 rows; its hosted
+result at this code belongs in the pull request.

@@ -1763,26 +1763,26 @@ class _ShellLexer:
                 # copy the command, charging all source copies first.
                 if any(candidate for _, _, candidate in raw_words):
                     self.work.spend(sum(end - start for start, end, _ in raw_words))
-                    # Bash removes a continuation before it reads the braces.
-                    sources = [
-                        _without_continuations(s[start:end])
-                        for start, end, _ in raw_words
-                    ]
-                    expanded = [
-                        _brace_expand(raw, self.work, self.bash_quotes)
-                        if candidate
-                        else [raw]
-                        for raw, (_, _, candidate) in zip(sources, raw_words)
-                    ]
-                else:
-                    sources, expanded = [], []
-                if any(parts != [raw] for raw, parts in zip(sources, expanded)):
-                    self.work.spend(
-                        sum(len(part) + 1 for parts in expanded for part in parts)
-                    )
-                    self.braced.append(
-                        " ".join(part for parts in expanded for part in parts)
-                    )
+                    written = [s[start:end] for start, end, _ in raw_words]
+                    # Bash removes a continuation before it reads the braces,
+                    # but not one that ends a comment or a line of a quoted
+                    # here-document in a substitution: read both forms.
+                    joined = [_without_continuations(raw) for raw in written]
+                    for sources in [joined, *([written] if written != joined else [])]:
+                        expanded = [
+                            _brace_expand(raw, self.work, self.bash_quotes)
+                            if candidate
+                            else [raw]
+                            for raw, (_, _, candidate) in zip(sources, raw_words)
+                        ]
+                        if all(p == [raw] for raw, p in zip(sources, expanded)):
+                            continue
+                        self.work.spend(
+                            sum(len(part) + 1 for parts in expanded for part in parts)
+                        )
+                        self.braced.append(
+                            " ".join(part for parts in expanded for part in parts)
+                        )
             command = []
             raw_words.clear()
 
@@ -2593,7 +2593,7 @@ def _brace_expand(raw: str, work: _Work, bash_quotes: bool = False) -> list[str]
             boundaries = [start, *commas, end]
             choices = [raw[a + 1 : b] for a, b in zip(boundaries, boundaries[1:])]
         else:
-            sequence = _BRACE_SEQUENCE.fullmatch(body)
+            sequence = _BRACE_SEQUENCE.fullmatch(_without_continuations(body))
             if sequence is None:
                 continue
             first, last, increment = sequence.groups()
