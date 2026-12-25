@@ -1588,10 +1588,11 @@ class GatewayTools:
         async def check(name: str) -> None:
             nonlocal checked
             checked = True
-            await self._recheck_lazy_start(name)
+            await self._recheck_lazy_start(name, request)
 
         overtaken: str | None = None
         outdated = False
+        request = next_lifecycle_request()
         try:
             connected = await self._client_manager.ensure_connected(
                 server_name, check=check
@@ -1601,7 +1602,7 @@ class GatewayTools:
             outdated = ended.outdated
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
-            await self._recheck_lazy_start(server_name)
+            await self._recheck_lazy_start(server_name, request)
         if registered is not None and not connected:
             # A stop asked for since the gate supersedes this start. When the
             # server was stopped because its key was deleted, say that.
@@ -1819,14 +1820,17 @@ class GatewayTools:
             )
         return current, None
 
-    async def _recheck_lazy_start(self, server_name: str) -> None:
+    async def _recheck_lazy_start(
+        self, server_name: str, request: int | None = None
+    ) -> None:
         """Stop what was just started if its key was deleted meanwhile.
 
         Resolving an ``op://`` reference takes seconds, outside the lifecycle
         lock, and so does the handshake: the start goes ahead with what the
         gate had read. (A stop asked for in that time supersedes the start,
         but a key can be deleted without one.) The shared start itself runs
-        this, so no cancelled caller can skip it.
+        this, so no cancelled caller can skip it. ``request``: the rank of what
+        asked for the start; without one, the check counts as asked for now.
         """
         connected = getattr(self._client_manager, "get_connected_configs", None)
         running = connected().get(server_name) if callable(connected) else None
@@ -1838,6 +1842,61 @@ class GatewayTools:
             raise _LazyStartRefused(
                 await self._stop_without_credential(server_name, failure, force=False)
             )
+        if not self._other_credential_options(server_name) or not self._key_is_gone(
+            running
+        ):
+            return
+        # Another key would do as well (browser-use), but this process has the
+        # deleted one. Unlike above, a later restart is not refused for want
+        # of a key, so this stop gives way to one.
+        if request is None:
+            request = next_lifecycle_request()
+        logger.warning(f"Stopping {server_name}: its key was deleted")
+        output = await self._stop_without_credential(
+            server_name,
+            self._deleted_key_failure(server_name),
+            force=False,
+            request=request,
+        )
+        if not self._client_manager.is_outranked(server_name, request):
+            raise _LazyStartRefused(output)
+
+    def _deleted_key_failure(self, server_name: str) -> LifecycleServerOutput:
+        """The answer to a tool call whose start brought up a server with a key
+        that was deleted meanwhile, while another one would do."""
+        message = (
+            f"The key that server '{server_name}' was started with was deleted "
+            "meanwhile."
+        )
+        gating = _GATING_TOOL_CALL.set(True)
+        try:
+            return self._lifecycle_output(
+                ok=False,
+                server=server_name,
+                action="connect",
+                prior_status=self._status_value(server_name),
+                message=message,
+                errors=[message],
+                auth_state="missing_auth",
+                auth_event="missing_credential",
+                next_step=(
+                    f"gateway.connect_server(server_name='{server_name}') starts it "
+                    "without that key."
+                ),
+            )
+        finally:
+            _GATING_TOOL_CALL.reset(gating)
+
+    def _key_is_gone(self, config: ResolvedServerConfig) -> bool:
+        """Was ``config`` given a stored key that its lookup does not find any
+        more? Not when that cannot be told: a store may be unreadable."""
+        if config.credential_lookup is None:
+            return False
+        try:
+            current, found = with_current_credential(config, self._project_root)
+        except CredentialUnavailableError:
+            return False
+        return not found and config.credential_sources != current.credential_sources
 
     def _update_lazy_registration(self, config: ResolvedServerConfig) -> None:
         """Have the lazy start of ``config``'s server use ``config``.
@@ -4069,6 +4128,7 @@ class GatewayTools:
         failure: LifecycleServerOutput,
         *,
         force: bool,
+        request: int | None = None,
     ) -> LifecycleServerOutput:
         """Stop a running server whose required credential is now MISSING.
 
@@ -4091,6 +4151,9 @@ class GatewayTools:
         Only ``missing_auth``: a typed ``credential_unavailable`` (an
         unreadable store) leaves the running instance up (plan 3.5), and a
         policy or package refusal is not a credential answer.
+
+        ``request``: the stop gives way to a restart, refresh or disconnect
+        that is later than this one and has taken effect.
         """
         if failure.auth_state != "missing_auth":
             return failure
@@ -4099,8 +4162,11 @@ class GatewayTools:
         # is not reported as an instance that was running.
         running = self._is_running(server_name)
         tasks = TaskCancelCounts()
+        rank: dict[str, Any] = (
+            {} if request is None else {"request": request, "replacing": True}
+        )
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
-            server_name, force=force, task_counts=tasks
+            server_name, force=force, task_counts=tasks, **rank
         )
         if disconnected and running:
             # This server's registration only: pruning to "every other lazy

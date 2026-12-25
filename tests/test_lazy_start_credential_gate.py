@@ -25,7 +25,11 @@ from typing import Any
 
 import pytest
 
-from pmcp.client.manager import ClientManager
+from pmcp.client.manager import (
+    ClientManager,
+    StartRefusedError,
+    next_lifecycle_request,
+)
 from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
@@ -991,10 +995,16 @@ def test_a_call_that_resolves_its_key_during_the_stop_is_refused(
 
 
 async def _calls_in_one_start(
-    host: Host, manager: ClientManager, tools: GatewayTools, calls: int
+    host: Host,
+    manager: ClientManager,
+    tools: GatewayTools,
+    calls: int,
+    *,
+    tool: str = TOOL,
+    store: str = "UNRELATED=x\n",
 ) -> tuple[list[asyncio.Task[Any]], asyncio.Event]:
-    """That many calls waiting for one start, whose key was deleted while it
-    connects. The connect goes on when the event is set."""
+    """That many calls waiting for one start, whose key was deleted (or what
+    ``store`` says) while it connects. It goes on when the event is set."""
     connecting, release = asyncio.Event(), asyncio.Event()
     connect = manager._connect_with_retry
 
@@ -1015,10 +1025,10 @@ async def _calls_in_one_start(
 
     manager.ensure_connected = counted  # type: ignore[method-assign]
     for _ in range(calls):
-        waiting.append(asyncio.create_task(_invoke(tools)))
+        waiting.append(asyncio.create_task(_invoke(tools, tool)))
     await connecting.wait()
     await eventually(lambda: joined == calls)
-    host.write_store("UNRELATED=x\n")
+    host.write_store(store)
     return waiting, release
 
 
@@ -2045,6 +2055,155 @@ def test_a_registration_that_does_not_say_which_keys_does_not_start(
         assert "gateway.refresh" in out.next_step
         assert KEY not in out.model_dump_json()
         assert npx.spawns() == []
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# browser-use, which may run with another key than the deleted one
+# --------------------------------------------------------------------------- #
+
+
+_OURS, _OTHER = "OPENAI_API_KEY", "ANTHROPIC_API_KEY"
+_BROWSER = {"server_name": "browser-use"}
+
+
+@pytest.fixture
+def browser(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """browser-use, which may run with either key and is given the first."""
+    for key in (_OURS, _OTHER):
+        monkeypatch.delenv(key, raising=False)
+    overlay = host.home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    entry = {**_BRIGHT, "requires_api_key": True, "env_var": _OURS}
+    overlay.write_text(_overlay(servers={"browser-use": entry}))
+    host.write_store(f"{_OURS}={KEY}\n{_OTHER}={KEY2}\n")
+    _start(host)
+    return host
+
+
+async def _browser_call(
+    host: Host, store: str
+) -> tuple[ClientManager, GatewayTools, asyncio.Task[Any], asyncio.Event]:
+    """A tool call that starts browser-use, and what is stored meanwhile."""
+    manager = ClientManager(project_root=host.root)
+    tools = _tools(manager, host)
+    assert (await tools.refresh({"reason": "test"})).ok
+    (call,), release = await _calls_in_one_start(
+        host, manager, tools, 1, tool="browser-use::search", store=store
+    )
+    return manager, tools, call, release
+
+
+def test_a_key_deleted_during_a_start_counts_although_another_would_do(
+    browser: Host, npx: Npx
+) -> None:
+    async def scenario() -> None:
+        manager, tools, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        release.set()
+        out = await call
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert "The running instance was stopped" in out.errors[0]
+        assert out.next_step.startswith("gateway.connect_server(")
+        assert "browser-use" not in manager.get_connected_configs()
+        assert KEY not in out.model_dump_json() and KEY2 not in out.model_dump_json()
+
+        assert (await tools.connect_server(_BROWSER)).ok
+        running = manager.get_connected_configs()["browser-use"]
+        assert _OURS not in _env(running)
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_later_restart_is_not_undone_for_the_deleted_key(
+    browser: Host, npx: Npx, force: bool
+) -> None:
+    """It needs no stop: it starts the server without that key, and lasts."""
+
+    async def scenario() -> None:
+        manager, tools, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        asked = _announce(manager, "restart_server")
+        asking = asyncio.create_task(tools.restart_server({**_BROWSER, "force": force}))
+        await asyncio.wait_for(asked.wait(), timeout=10)  # a hang guard
+        release.set()
+        assert (await asking).ok
+        await call
+        running = manager.get_connected_configs()["browser-use"]
+        assert manager.is_server_online("browser-use")
+        assert _OURS not in _env(running)
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_the_stop_for_a_deleted_key_gives_way_to_a_restart_that_took_effect(
+    browser: Host, npx: Npx
+) -> None:
+    """The server is the restart's then, and the call goes on with it."""
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=browser.root)
+        tools = _tools(manager, browser)
+        assert (await tools.connect_server(_BROWSER)).ok
+        request = next_lifecycle_request()
+        assert (await tools.restart_server(_BROWSER)).ok
+        browser.write_store(f"{_OTHER}={KEY2}\n")
+        await tools._recheck_lazy_start("browser-use", request)
+        assert manager.is_server_online("browser-use")
+        with pytest.raises(StartRefusedError):
+            await tools._recheck_lazy_start("browser-use", next_lifecycle_request())
+        assert not manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        pytest.param(f"{_OURS}={KEY}\n", id="the other key deleted"),
+        pytest.param(f"{_OURS}={KEY}\n{_OTHER}=new\n", id="the other key replaced"),
+        pytest.param(None, id="unreadable"),
+    ],
+)
+def test_a_start_whose_own_key_is_not_known_to_be_deleted_goes_on(
+    browser: Host, npx: Npx, store: str | None
+) -> None:
+    async def scenario() -> None:
+        manager, _tools_, call, release = await _browser_call(browser, store or "")
+        if store is None:
+            browser.store.unlink()
+            browser.store.mkdir()
+        release.set()
+        assert (await call).ok
+        assert manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_busy_server_with_the_deleted_key_is_not_reported_as_stopped(
+    browser: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        manager, _tools_, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        with monkeypatch.context() as busy:
+            busy.setattr(manager, "get_pending_requests", lambda *_args: [object()])
+            release.set()
+            out = await call
+        assert not out.ok
+        assert "stopped" not in out.errors[0]
+        assert "still uses the removed credential" in out.next_step
+        assert manager.is_server_online("browser-use")
         await manager.disconnect_all()
 
     _run(scenario())
