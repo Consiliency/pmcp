@@ -1231,7 +1231,7 @@ SKOPEO_SMOKE_LOAD = re.compile(
 
 
 class _ToolPush:
-    """``\\b<tool>(?:\\s+-\\S*(?:\\s+VALUE)?)*\\s+(?:image\\s+)?push\\b``, where
+    """``\\b<tool>(?:\\.exe)?(?:\\s+-\\S*(?:\\s+VALUE)?)*\\s+(?:image\\s+)?push\\b``, where
     VALUE is ``"[^"\\n]*"``, ``'[^'\\n]*'`` or ``[^\\s"'-]\\S*``, decided in
     O(n log n) time.
 
@@ -1248,7 +1248,7 @@ class _ToolPush:
     _VALUE_QUOTES = "\"'"
 
     def __init__(self, tool: str, image: bool) -> None:
-        self.tool = re.compile(rf"\b{tool}(?=\s)")
+        self.tool = re.compile(rf"\b{tool}(?:\.exe)?(?=\s)")
         self.image = image
         self.push = re.compile(r"push\b")
 
@@ -1464,6 +1464,10 @@ _SIMPLE_PARAMETER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]")
 _PARAMETER_NAME = re.compile(r"[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])")
 _PARAMETER_OPERATOR = re.compile(r":?[-=+?]|##?|%%?|/[#%]|//?|\^\^?|,,?|@")
 _VALUE_OPERATORS = {":-", "-", ":=", "=", ":+", "+", "/", "//", "/#", "/%"}
+# Inside "...", bash 5.2 honours '...' in the word of every ${X<operator>word};
+# sh leaves it literal after these. Where such a word holds a quote, the text
+# is read both ways (_ShellLexer.quotes_differ).
+_SH_LITERAL_QUOTES = {":-", "-", ":=", "=", ":+", "+", ":?", "?"}
 _ANSI_C_ESCAPES = {
     "a": "\a",
     "b": "\b",
@@ -1645,8 +1649,12 @@ def _compound_prefix(words: list[_Word]) -> bool:
 class _ShellLexer:
     """Simple commands of a bash text, plus the texts bash may run as commands."""
 
-    def __init__(self, text: str, work: _Work | None = None) -> None:
+    def __init__(
+        self, text: str, work: _Work | None = None, bash_quotes: bool = False
+    ) -> None:
         self.s = text
+        self.bash_quotes = bash_quotes
+        self.quotes_differ = False
         self.n = len(text)
         self.has_braces = "{" in text
         self.work = _Work() if work is None else work
@@ -1933,7 +1941,7 @@ class _ShellLexer:
             operand = head_end if operator in _VALUE_OPERATORS else None
             value = _Word()
             substitution = operator.startswith("/")
-            operand_quoted = quoted and not substitution
+            operand_quoted = quoted and operator in _SH_LITERAL_QUOTES
             end = self.parameter(pos + 2, operand_quoted, value, operand, substitution)
             self.work.spend(2 * (end - pos))
             self.nested.append(s[head_end : end - 1])
@@ -1942,6 +1950,14 @@ class _ShellLexer:
                 self.work.spend(len(value.shape))
                 shape += re.sub(r"[ \t\n]+", _MARK, value.shape) + _MARK
             return self.expansion(word, pos, end, shape)
+        if following == "[":
+            # The old spelling of $((...)): its ; & | end no command.
+            end = self.bracket_end(pos + 2)
+            # A lookahead that finds no `]` is repeated for every `$[`.
+            self.work.spend((self.n if end is None else end) - pos)
+            if end is None:
+                raise _Unlexable
+            return self.expansion(word, pos, end)
         if following == "'" and not quoted:
             close = pos + 2
             while close < self.n and s[close] != "'":
@@ -1958,6 +1974,29 @@ class _ShellLexer:
         word.add("$")
         return pos + 1
 
+    def bracket_end(self, pos: int) -> int | None:
+        """The end of ``[...]`` from just after its ``[``, or None."""
+        depth, scratch = 1, _Word()
+        while pos < self.n and depth:
+            char = self.s[pos]
+            if char == "\\":
+                pos += 2
+            elif char == "$":
+                pos = self.dollar(pos, scratch, quoted=False)
+            elif char == "`":
+                pos = self.backtick(pos, scratch)
+            elif char == '"':
+                pos = self.double_quoted(pos + 1, scratch)
+            elif char == "'":
+                close = self.s.find("'", pos + 1)
+                if close < 0:
+                    return None
+                pos = close + 1
+            else:
+                depth += (char == "[") - (char == "]")
+                pos += 1
+        return None if depth else pos
+
     def parameter_head(self, pos: int) -> tuple[int, str]:
         """Read a name, balanced array subscript, then its outer operator."""
         start = pos
@@ -1966,28 +2005,10 @@ class _ShellLexer:
             return pos, ""
         pos = name.end()
         if self.s[pos : pos + 1] == "[":
-            depth, scratch = 1, _Word()
-            pos += 1
-            while pos < self.n and depth:
-                char = self.s[pos]
-                if char == "\\":
-                    pos += 2
-                elif char == "$":
-                    pos = self.dollar(pos, scratch, quoted=False)
-                elif char == "`":
-                    pos = self.backtick(pos, scratch)
-                elif char == '"':
-                    pos = self.double_quoted(pos + 1, scratch)
-                elif char == "'":
-                    close = self.s.find("'", pos + 1)
-                    if close < 0:
-                        raise _UnmodelledExpansion
-                    pos = close + 1
-                else:
-                    depth += (char == "[") - (char == "]")
-                    pos += 1
-            if depth:
+            end = self.bracket_end(pos + 1)
+            if end is None:
                 raise _UnmodelledExpansion
+            pos = end
         self.work.spend(pos - start)
         operator = _PARAMETER_OPERATOR.match(self.s, pos)
         return (operator.end(), operator[0]) if operator else (pos, "")
@@ -2018,7 +2039,7 @@ class _ShellLexer:
             elif char == "\\":
                 into.add(s[pos + 1 : pos + 2])
                 pos += 2
-            elif char == "'" and not quoted:
+            elif char == "'" and (not quoted or self.bash_quotes):
                 close = s.find("'", pos + 1)
                 if close < 0:
                     raise _Unlexable
@@ -2036,6 +2057,7 @@ class _ShellLexer:
             elif char == "`":
                 pos = self.backtick(pos, into)
             else:
+                self.quotes_differ |= char == "'"
                 into.add(char)
                 pos += 1
         raise _Unlexable
@@ -2366,13 +2388,19 @@ def _powershell_execution_option(text: str) -> bool:
     return False
 
 
+_CHILD_POWERSHELL = re.compile(r"pwsh|powershell", re.IGNORECASE)
+
+
 def _command_writes(words: list[_Word], work: _Work) -> bool:
     """A simple command with curl or wget anywhere in it (``timeout 5 curl``,
     ``env A=1 curl``) whose arguments send a method."""
     for index, word in enumerate(words):
         # The following _http_tools scan already charges every raw word.
-        # Only expansion/name candidates need additional child-shape copies.
-        if word.expanded or re.search(r"pwsh|powershell", word.text, re.IGNORECASE):
+        # Only words that can name a child PowerShell need more copies: every
+        # reading below is part of the word's text or of its unmarked shape.
+        if _CHILD_POWERSHELL.search(word.text) or (
+            word.expanded and _CHILD_POWERSHELL.search(word.shape.replace(_MARK, ""))
+        ):
             # Bash removes quotes/escapes before starting a child PowerShell.
             work.spend(len(word.text) + len(word.shape))
             child_readings = [
@@ -2566,6 +2594,14 @@ def _classify(text: str, work: _Work) -> bool:
     complete = lexer.run()
     if any(_command_writes(words, work) for words in lexer.commands):
         return True
+    if lexer.quotes_differ:
+        work.spend(len(text))
+        other = _ShellLexer(text, work, bash_quotes=True)
+        other.run()
+        if any(_command_writes(words, work) for words in other.commands):
+            return True
+        lexer.nested += other.nested
+        lexer.braced += other.braced
     unlexed = lexer.unlexed if complete else [*lexer.unlexed, text]
     if any(_unlexed_writes(chunk, work) for chunk in unlexed):
         return True
@@ -2575,6 +2611,63 @@ def _classify(text: str, work: _Work) -> bool:
     return any(
         _classify(inner, work) for inner in lexer.nested if len(inner) < len(text)
     )
+
+
+def _lexed_commands(text: str) -> str:
+    """Every command in ``text`` as bash reads it, one per line: quotes and
+    redirections removed, blanks inside a word as ``_``. The publication
+    patterns read this as well as the text (``docker "push"``)."""
+    work = _Work()
+    lines: list[str] = []
+    waiting = [text]
+    try:
+        while waiting:
+            current = waiting.pop()
+            if current in work.seen:
+                continue
+            work.seen.add(current)
+            work.spend(len(current))
+            lexer = _ShellLexer(current, work)
+            lexer.run()
+            for words in lexer.commands:
+                work.spend(sum(len(word.text) + 1 for word in words))
+                lines.append(" ".join(re.sub(r"\s", "_", word.text) for word in words))
+            waiting += lexer.braced
+            waiting += [part for part in lexer.nested if len(part) < len(current)]
+    except (_OverBudget, _UnmodelledExpansion, RecursionError):
+        # mutating_http lexes the same text on the same budget, so it refuses.
+        pass
+    return "\n".join(lines)
+
+
+# Stops at a second `${{` outside quotes, so an unclosed one is not rescanned
+# from every start.
+_WORKFLOW_EXPRESSION = re.compile(
+    r"\$\{\{((?:'[^']*'|[^'}$]|\$(?!\{\{)|\}(?!\}))*)\}\}"
+)
+_WORKFLOW_LITERAL = re.compile(r"'((?:[^']|'')*)'")
+_MAX_EXPRESSION_READINGS = 8
+
+
+def _expression_readings(text: str) -> list[str]:
+    """``text`` with each ``${{ ... }}`` replaced by a string literal in it:
+    GitHub substitutes the value before any shell reads the step. The n-th
+    reading takes each expression's n-th literal (or its last)."""
+    literals = [
+        [value.replace("''", "'") for value in _WORKFLOW_LITERAL.findall(match[1])]
+        for match in _WORKFLOW_EXPRESSION.finditer(text)
+    ]
+    readings = []
+    count = max(map(len, literals), default=0)
+    for index in range(min(count, _MAX_EXPRESSION_READINGS)):
+        found = iter(literals)
+
+        def value(match: re.Match[str]) -> str:
+            values = next(found)
+            return values[min(index, len(values) - 1)] if values else match[0]
+
+        readings.append(_WORKFLOW_EXPRESSION.sub(value, text))
+    return readings
 
 
 def _http_writes(text: str) -> bool:
@@ -2620,13 +2713,15 @@ def mutating_http(text: str) -> bool:
     and a tool name glued to an expansion (``${X}curl``, ``curl$IFS-d@f``).
     A floor token with more than ``_FLOOR_LETTERS_LIMIT`` letters after its
     ``-`` counts as a write without running the floor (its regex is
-    quadratic there). Static text only: a command assembled at runtime is out
-    of reach (AC1).
+    quadratic there). String literals in ``${{ ... }}`` are read as the text
+    GitHub may put there. Static text only: a command assembled at runtime is
+    out of reach (AC1).
     """
-    return (
-        not _floor_input_is_bounded(text)
-        or _mutating_http_5d416e4(text)
-        or _bash_writes(text)
+    return any(
+        not _floor_input_is_bounded(reading)
+        or _mutating_http_5d416e4(reading)
+        or _bash_writes(reading)
+        for reading in [text, *_expression_readings(text)]
     )
 
 
@@ -2658,6 +2753,34 @@ def _floor_input_is_bounded(text: str) -> bool:
 # whatever its shell, PowerShell's parameter names are case-insensitive and
 # may be abbreviated, and a splatted argument set (@params) counts as a write.
 MUTATING_PWSH_LABEL = "a mutating PowerShell web request"
+_PWSH_FORMAT = re.compile(r"[-–—―]f(?![a-zA-Z])", re.IGNORECASE)
+_PWSH_JOIN = re.compile(r"[-–—―]join(?![a-zA-Z])", re.IGNORECASE)
+# A literal format string with a placeholder, or a list of literals, and its
+# operator: unlike a bare `-f`, no ordinary command option looks like this.
+_PWSH_LITERAL_FORMAT = re.compile(
+    r"\{[0-9]+[^{}'\"\n]{0,64}\}[^'\"\n]{0,256}['\"][\s)`]{0,16}"
+    + _PWSH_FORMAT.pattern
+    + r"|['\"]\s{0,16},\s{0,16}['\"][^'\"\n]{0,256}['\"][\s)`]{0,16}"
+    + _PWSH_JOIN.pattern
+    + "|"
+    + _PWSH_JOIN.pattern
+    + r"[\s@(`]{0,16}['\"][^'\"\n]{0,256}['\"]\s{0,16},",
+    re.IGNORECASE,
+)
+# An option that could make a command a write; without one in the step, a name
+# built in a variable needs no reading.
+_PWSH_WRITE_HINT = re.compile(
+    r"(?<![\w-])(?:[-–—―](?i:me|cu|cm\b)|@[A-Za-z_]|-[A-Za-z]*[dFTXe]\b|"
+    r"--(?:[bdefjmpru]))"
+)
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
+# The name after an invocation operator, up to a blank outside "...".
+_PWSH_INVOKED_NAME = re.compile(r'(?:"[^"\n]*"|[^\s"\';|&(){}]|\{[^\s{}]*\})+')
+_PWSH_INVOCATION = re.compile(r"(?<![\w.&])[&.](?![&.])")
+# An option as an element of an array argument: '--request','PUT'.
+_PWSH_OPTION_ELEMENT = re.compile(r"^['\"]?-[\w-]*['\"]?\s*,|,\s*['\"]?-")
+# An expression, or a quoted string whose member is taken.
+_PWSH_COMPUTED = r"(?:[(\[]|'[^'\n]*'\s*[.\[]|\"[^\"\n]*\"\s*[.\[])"
 _PWSH_WEB = re.compile(
     r"(?<![\w.$-])(?:[\w.-]+\\)?"
     r"(?:invoke-webrequest|invoke-restmethod|iwr|irm|(?:curl|wget)(?:\.exe)?)(?![\w.-])",
@@ -2768,7 +2891,9 @@ def _pwsh_arguments(text: str, pos: int, limit: int) -> tuple[list[str], int]:
         if char in "{}();,|&.[" and token and token[0] in "-–—―":
             if all(piece.isascii() and piece.isalpha() for piece in token[1:]):
                 finish_token()  # ScanParameter terminators start a new token.
-        if char in "({[":
+        if char in "[]" and not depth and token and token[0] not in "$@([{'\"-–—―":
+            pass  # In a bare word (a URL) these are ordinary characters.
+        elif char in "({[":
             depth += 1
         elif char in ")}]":
             if not depth:
@@ -2802,6 +2927,9 @@ def _pwsh_arguments(text: str, pos: int, limit: int) -> tuple[list[str], int]:
             # Member access and indexing continue the expression itself.
             if text[pos : pos + 1] not in {".", "["}:
                 finish_token()
+    if depth and pos >= len(text) and text.find("[", start) >= 0:
+        # An unbalanced `[` took the rest of the text into one argument.
+        raise _UnmodelledExpansion
     finish_token()
     return tokens, 4 * (pos - start) + token_work
 
@@ -2872,7 +3000,7 @@ _PWSH_LITERAL_CHAIN = re.compile(
 )
 
 
-def mutating_powershell_http(text: str) -> bool:
+def _powershell_writes(text: str) -> bool:
     """Union of literal and normalized static PowerShell readings.
 
     Smart quotes belong to the ASCII quote classes. Removing backticks before
@@ -2888,10 +3016,19 @@ def mutating_powershell_http(text: str) -> bool:
         _powershell_http_reading(normalized) or mutating_http(normalized)
     ):
         return True
-    unescaped = re.sub(r"`(?=[A-Za-z-])", "", normalized)
+    unescaped = re.sub(
+        r"`u\{([0-9A-Fa-f]{1,6})\}",
+        lambda match: chr(min(int(match[1], 16), 0x10FFFF)),
+        normalized,
+    )
+    unescaped = re.sub(r"`(?=[A-Za-z-])", "", unescaped)
     if unescaped != normalized and (
         _powershell_http_reading(unescaped) or mutating_http(unescaped)
     ):
+        return True
+    # Quotes inside a bare word are removed: Invoke-Rest''Method.
+    unquoted = re.sub(r"(?<=[\w-])(['\"])([\w-]*)\1", r"\2", unescaped)
+    if unquoted != unescaped and _powershell_http_reading(unquoted):
         return True
     # Static string concatenation in a call expression: retain the original
     # readings, then join adjacent literal fragments conservatively.
@@ -2908,6 +3045,12 @@ def mutating_powershell_http(text: str) -> bool:
     )
 
 
+def mutating_powershell_http(text: str) -> bool:
+    """A PowerShell web request that writes, in ``text`` or in a reading of it
+    with the string literals of its ``${{ ... }}`` expressions put in place."""
+    return any(_powershell_writes(r) for r in [text, *_expression_readings(text)])
+
+
 def _powershell_http_reading(text: str) -> bool:
     """A PowerShell web cmdlet (or its curl/wget alias) that writes.
 
@@ -2918,16 +3061,27 @@ def _powershell_http_reading(text: str) -> bool:
     # unknown runtime value (president scope ruling, Consiliency/pmcp#476).
     # Refuse without evaluating the expression; GET forms are conservative hits.
     expression_site = re.search(
-        r"(?:(?<![\w.&])[&.](?![&.])|(?<![\w-])(?:New-Object|TypeName|GetType|GetMethod|"
+        r"(?:(?<![\w-])(?:New-Object|TypeName|GetType|GetMethod|"
         r"GetMember|InvokeMember)\b|\[\s*(?:\(|(?:System\.)?(?:type|string)\s*\])|-as\b)",
         text,
         re.IGNORECASE,
     )
+    invoked = _PWSH_INVOCATION.search(text)
     # Expression operators consume ASCII letters, not digits or punctuation.
     # Keep conservative matches even when an adjacent operand ends in a word.
-    if expression_site and re.search(r"[-–—―]f(?![a-zA-Z])", text, re.IGNORECASE):
-        return True
-    if expression_site and re.search(r"[-–—―]join(?![a-zA-Z])", text, re.IGNORECASE):
+    # Bash writes `-f`, `.` and `&` for other things, so beside an invocation
+    # alone a format counts only with a literal format string here, or with an
+    # invocation whose name it can build (the loop below).
+    formatted = False
+    if _PWSH_FORMAT.search(text):
+        if expression_site:
+            return True
+        formatted = True
+    if _PWSH_JOIN.search(text):
+        if expression_site:
+            return True
+        formatted = True
+    if invoked and _PWSH_LITERAL_FORMAT.search(text):
         return True
     if re.search(
         r"(?<![\w-])(?:scriptblock|NewScriptBlock|InvokeScript|Add-Type|"
@@ -2980,14 +3134,22 @@ def _powershell_http_reading(text: str) -> bool:
     # Literal type construction through an expression is not an external or
     # unknown object. Refuse without evaluating its type, including GET uses.
     if re.search(
-        r"(?i)(?:(?<![\w-])(?:New-Object|TypeName)\b\s*(?:-TypeName\s*)?[([]|"
-        r"\[\s*type\s*\]\s*[(]|(?<![\w])Activator\b|"
-        r"(?:GetType|GetMethod|GetMember|InvokeMember)\s*\(\s*\()",
+        r"(?i)(?:(?<![\w-])(?:New-Object|TypeName)\b\s*(?:-TypeName\s*)?"
+        + _PWSH_COMPUTED
+        + r"|(?<![\w-])New-Object\b[^\n;|]{0,256}?\s-T[a-z]*[\s:]*"
+        + _PWSH_COMPUTED
+        + r"|\[\s*type\s*\]\s*(?!\[)"
+        + _PWSH_COMPUTED
+        + r"|(?<![\w])Activator\b|"
+        r"(?:GetType|GetMethod|GetMember|InvokeMember)\s*\(\s*(?!\[)"
+        + _PWSH_COMPUTED
+        + ")",
         text,
     ):
         return True
+    write_hint = formatted and _PWSH_WRITE_HINT.search(text) is not None
     expression_spent = 0
-    for invocation in re.finditer(r"(?<![\w.&])[&.](?![&.])", text):
+    for invocation in _PWSH_INVOCATION.finditer(text):
         operand = invocation.end()
         while operand < len(text):
             expression_spent += 1
@@ -3025,13 +3187,27 @@ def _powershell_http_reading(text: str) -> bool:
         if operand >= len(text):
             continue
         candidate = text[operand : operand + 2]
+        # A format elsewhere in the step may have built a variable's value.
+        built_name = False
+        if formatted and candidate[:1] not in {"(", "'"} and candidate != "$(":
+            invoked_name = _PWSH_INVOKED_NAME.match(text, operand)
+            expression_spent += len(invoked_name[0]) if invoked_name else 0
+            built_name = (
+                invoked_name is not None
+                and "$" in invoked_name[0]
+                and _ASSIGNMENT.match(invoked_name[0]) is None
+                and write_hint
+            )
+            if candidate == "@{":
+                return True
         if not (
-            candidate.startswith("(")
+            built_name
+            or candidate.startswith("(")
             or candidate in {"$(", "@("}
             or candidate[:1] in {"'", '"'}
         ):
             continue
-        if candidate[:1] in {"'", '"'}:
+        if candidate[:1] in {"'", '"'} and not built_name:
             quote = candidate[0]
             end = text.find(quote, operand + 1)
             end = len(text) if end < 0 else end
@@ -3043,6 +3219,10 @@ def _powershell_http_reading(text: str) -> bool:
                 "[",
             }:
                 continue
+        # `.(` after a backslash is a pattern's escaped dot, not an operator.
+        escaped = text[max(invocation.start() - 1, 0)] == "\\"
+        if formatted and not (built_name or escaped or candidate == "$("):
+            return True
         try:
             expression_args, cost = _pwsh_arguments(
                 text, operand, _WORK_LIMIT - expression_spent
@@ -3052,7 +3232,9 @@ def _powershell_http_reading(text: str) -> bool:
         expression_spent += cost + 1
         if expression_spent > _WORK_LIMIT:
             return True
-        if not expression_args or not any(c in expression_args[0] for c in "(["):
+        if not expression_args or not (
+            built_name or any(c in expression_args[0] for c in "([")
+        ):
             continue
         for index, token in enumerate(expression_args[1:], 1):
             if re.fullmatch(r"@[A-Za-z_]\w*", token):
@@ -3082,7 +3264,8 @@ def _powershell_http_reading(text: str) -> bool:
     ):
         return True
     if re.search(
-        r"(?<![\w-])(?:WebClient|HttpClient|WebRequest|HttpWebRequest|Start-BitsTransfer|Invoke-Expression|iex)\b",
+        r"(?<![\w-])(?:WebClient|HttpClient|WebRequest|HttpWebRequest|Start-BitsTransfer|"
+        r"Invoke-Expression|iex|WinHttpRequest|MSXML2|(?:Server)?XMLHTTP)\b",
         text,
         re.IGNORECASE,
     ):
@@ -3114,7 +3297,10 @@ def _powershell_http_reading(text: str) -> bool:
             if spent > _WORK_LIMIT:
                 return True
             native = match[0].lower().rsplit("\\", 1)[-1].removesuffix(".exe")
-            if native in {"curl", "wget"} and any("(" in arg for arg in args):
+            # PowerShell passes each element of (...) or a,b as an argument.
+            if native in {"curl", "wget"} and any(
+                "(" in arg or _PWSH_OPTION_ELEMENT.search(arg) for arg in args
+            ):
                 spent += sum(len(arg) for arg in args)
                 if spent > _WORK_LIMIT:
                     return True
@@ -3318,6 +3504,22 @@ def _ack_regex(workflows: dict[str, Any]) -> str | None:
     return None
 
 
+def _publication_texts(texts: list[str]) -> list[str]:
+    """``texts``, each also with its expression literals and as lexed words."""
+    read = [r for text in texts for r in [text, *_expression_readings(text)]]
+    return read + [_lexed_commands(reading) for reading in read]
+
+
+def _budget_note(text: str) -> str:
+    """For a long text, the other reason (d) may have refused it."""
+    if len(text) <= _WORK_LIMIT // 10:
+        return ""
+    return (
+        f", or its {len(text)} characters exceed the scan's work budget "
+        f"({_WORK_LIMIT} units); a shorter step or a script file avoids that"
+    )
+
+
 def image_publication_invariants(
     workflows: dict[str, Any], tag_triggered: set[str] | None = None
 ) -> list[str]:
@@ -3443,7 +3645,8 @@ def image_publication_invariants(
         for where_name, shell in shells:
             if shell is None:
                 continue
-            shell_texts = [shell, shell.replace("\\\n", "")]
+            shell_texts = _publication_texts([shell])
+            note = _budget_note(shell)
             where = f"{name}:{where_name} defaults.run.shell"
             hits = [
                 label
@@ -3451,9 +3654,9 @@ def image_publication_invariants(
                 if any(pattern.search(reading) for reading in shell_texts)
             ]
             if mutating_http(shell):
-                hits.append(MUTATING_HTTP_LABEL)
+                hits.append(MUTATING_HTTP_LABEL + note)
             if mutating_powershell_http(shell):
-                hits.append(MUTATING_PWSH_LABEL)
+                hits.append(MUTATING_PWSH_LABEL + note)
             if any(
                 re.search(r"skopeo", reading, re.IGNORECASE) for reading in shell_texts
             ):
@@ -3469,7 +3672,10 @@ def image_publication_invariants(
                 # Preserve legacy scans and add Bash's empty continuation
                 # removal for publication tool names and subcommands too.
                 continued = _raw_step_text(step).replace("\\\n", "")
-                texts = [text] if continued == text else [text, continued]
+                texts = _publication_texts(
+                    [text] if continued == text else [text, continued]
+                )
+                note = _budget_note(text)
                 where = f"{name}:{job_name}"
                 if any(SKOPEO_DELETE.search(reading) for reading in texts):
                     reasons.append(f"{tag} {where} runs skopeo delete")
@@ -3490,11 +3696,15 @@ def image_publication_invariants(
                 if not http_exempt and (
                     mutating_http(text) or mutating_http(_raw_step_text(step))
                 ):
-                    reasons.append(f"{tag} {where} contains {MUTATING_HTTP_LABEL}")
+                    reasons.append(
+                        f"{tag} {where} contains {MUTATING_HTTP_LABEL}{note}"
+                    )
                 if mutating_powershell_http(text) or mutating_powershell_http(
                     _raw_step_text(step)
                 ):
-                    reasons.append(f"{tag} {where} contains {MUTATING_PWSH_LABEL}")
+                    reasons.append(
+                        f"{tag} {where} contains {MUTATING_PWSH_LABEL}{note}"
+                    )
                 remaining = "\n".join(
                     SKOPEO_SMOKE_LOAD.sub("", reading) if smoke_job else reading
                     for reading in texts

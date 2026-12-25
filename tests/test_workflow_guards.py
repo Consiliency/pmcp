@@ -2230,6 +2230,13 @@ class TestBashGrammar:
         "long-default-word": "${X:-" + "a" * 240_000 + "}",
         "open-subscripts": "${a[" * 50_000,
         "closed-subscripts": "${a[}" * 40_000,
+        # Reviews of ac3abee: workflow expressions, $[...] and both quote readings.
+        "open-expressions": "${{ " * 50_000,
+        "literal-expressions": "${{ 'a' }} " * 20_000,
+        "old-arithmetic": "$[" * 50_000,
+        "formatted-names": "-f x -Me GET\n& $a " * 10_000,
+        "formatted-unread": '-f x\n. $a "$(b)" ' * 10_000,
+        "quoted-parameter-words": "\"${U:-'x'}\" " * 15_000,
     }
     OVER_BOUND = {
         "arithmetic-lookahead",
@@ -3998,25 +4005,31 @@ ORDINARY_STEPS = [
     "grep -oE '[0-9a-f]{40}' ./x",
     "gh api graphql -f query=abc --jq '.data'",
     # Bash
-    "set -euo pipefail\nfor f in ./dist/*.whl; do [ -f \"$f\" ] || exit 1; done",
+    'set -euo pipefail\nfor f in ./dist/*.whl; do [ -f "$f" ] || exit 1; done',
     "cut -d'.' -f1 ./VERSION > out 2>&1",
     "docker build --file ./Dockerfile --tag app:dev . 2>&1 | tee build.log",
     "docker build -f Dockerfile --label rev=$(cut -c1-7 rev) .",
-    "docker run --rm -v \"$PWD\":/w app:dev ./push.sh",
+    'docker run --rm -v "$PWD":/w app:dev ./push.sh',
     "docker pull python:3.12 && docker tag python:3.12 local/python",
     "git push origin HEAD:refs/heads/topic",
-    "[ -f \"$F\" ] && . \"$F\"",
+    '[ -f "$F" ] && . "$F"',
     "source .venv/bin/activate && python -m pytest -q -f . &\nwait",
-    "curl -fsSL \"${BASE%/}/v1\" -o out.json # it's a read",
-    "curl -fsS \"${URL:-https://example.invalid}\" -o x -H \"X-It's: ok\"",
+    'curl -fsSL "${BASE%/}/v1" -o out.json # it\'s a read',
+    'curl -fsS "${URL:-https://example.invalid}" -o x -H "X-It\'s: ok"',
     "curl -fsS \"https://h.invalid/${{ matrix.os == 'linux' && 'a' || 'b' }}\" -o x",
     "sleep 30 & tail -f ./server.log",
+    'docker build -f Dockerfile .\nTAG="$(git rev-parse HEAD)"',
+    'docker build -f Dockerfile .\n$RUNNER report "$(date)"',
+    'docker build -f Dockerfile --pull .\nTAG="$(git rev-parse HEAD)"',
+    'V="${V%\'"\'}"\ncurl -fsS "$V" -o x\ngrep -d skip x ./*',
+    "sed -nE 's/.*-sha\\.([0-9a-f]{7,})\\.tgz$/\\1/p' names",
     "echo $[1 + 1]; grep -E '^x$[0-9]' ./x",
     # PowerShell
     "Get-ChildItem ./dist -Filter *.whl | ForEach-Object { $_.Name }",
     "& ./scripts/setup.ps1 -Force",
     ". ./scripts/env.ps1; Write-Output $env:PATH",
     "Write-Host ('{0} files' -f $n)",
+    "Write-Warning \"No provider. $($_.Exception.Message)\"; $p = $dirs -join ';'",
     "Invoke-RestMethod -Uri 'https://h.invalid/a' -OutFile ./a.json",
     "Test-Path ./a[0].txt; New-Item -ItemType Directory -Force ./out",
     "$v = [version]'1.2.3'; New-Object -TypeName System.Version",
@@ -4047,6 +4060,9 @@ FORMATTED_INVOCATIONS = [
     "$n = $a -f 'Rest'; & Invoke-$n -Method Put -Uri $u",
     "$n = $a -f 'rl'; & $n -d x $u",
     "$a -f 'RestMethod' | % { & $_ -Method Put -Uri $u }",
+    "$n = $a -join 'Rest'; & $n -Method Put -Uri $u",
+    "& ($a -f 'RestMethod')",
+    "$n = $a -f 'RestMethod'; . $n -Uri \"$(Get-Url)\" -Method Put",
 ]
 
 
@@ -4055,10 +4071,12 @@ def test_a_formatted_command_name_is_refused(text):
     assert cw.mutating_powershell_http(text)
 
 
-def test_a_literal_format_string_beside_an_invocation_is_refused():
-    # The name is an argument of a launcher, so only the literal-format rule
-    # sees it.
-    assert cw.mutating_powershell_http("& cmd /c ('cu{0}' -f 'rl') -d x $u")
+@pytest.mark.parametrize(
+    "expression", ["('cu{0}' -f 'rl')", "('cu','rl' -join '')", "(-join ('cu','rl'))"]
+)
+def test_a_literal_format_beside_an_invocation_is_refused(expression):
+    # The name is an argument of a launcher, so only the literal rule sees it.
+    assert cw.mutating_powershell_http(f"& cmd /c {expression} -d x $u")
 
 
 # bash honours '...' in the word of every ${X<operator>word}, also inside
@@ -4068,7 +4086,9 @@ def test_a_literal_format_string_beside_an_invocation_is_refused():
     ["%", "%%", "#", "##", "^", "^^", ",", ",,", ":-", "-", ":=", ":+", "+", ":?"],
 )
 def test_single_quotes_in_a_parameter_word(operator):
-    text = 'curl -s "${U' + operator + "'\"'}\" -d@report.json -H 'x: }\"' -A \"it's\" # \""
+    text = (
+        'curl -s "${U' + operator + '\'"\'}" -d@report.json -H \'x: }"\' -A "it\'s" # "'
+    )
     assert cw.mutating_http(text)
     assert not cw.mutating_http(text.replace(" -d@report.json", ""))
 
@@ -4112,7 +4132,9 @@ def test_publication_commands_are_read_as_words(tool, command):
     assert any(r.endswith(label) for r in _step_refusals(command.format(t=tool)))
 
 
-@pytest.mark.parametrize("text", ['sk""opeo copy a b', 'docker "login" ghcr', "cr''ane x"])
+@pytest.mark.parametrize(
+    "text", ['sk""opeo copy a b', 'docker "login" ghcr', "cr''ane x"]
+)
 def test_other_publication_tools_are_read_as_words(text):
     assert _step_refusals(text)
 
@@ -4131,6 +4153,7 @@ def test_other_publication_tools_are_read_as_words(text):
         '& "Invoke-Rest`u{4D}ethod" -Method Put -Uri $u',
         "irm http://h.invalid/a?x=[ -Method Put",
         "irm [ -Method Put -Uri $u",
+        "irm http://h.invalid/a]b -Method Put",
         "curl.exe '--request','PUT',$u",
     ],
 )
@@ -4144,6 +4167,7 @@ def test_more_static_powershell_spellings_are_refused(text):
         "Invoke-Rest''Method -Method Get -Uri $u",
         '& "Invoke-Rest`u{4D}ethod" -Method Get -Uri $u',
         "irm http://h.invalid/a?x=[1] -Method Get",
+        "irm http://h.invalid/a?x=[ -Method Get",
         "curl.exe '--request','GET',$u",
     ],
 )
