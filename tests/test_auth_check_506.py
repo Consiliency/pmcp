@@ -453,7 +453,7 @@ def test_a_refresh_that_cannot_stop_it_keeps_the_rejection(
         await _configured_rejected(host, manager, path)
         host.write_store("UNRELATED=x\n")
 
-        async def refused(_name: str, force: bool = False) -> Any:
+        async def refused(_name: str, force: bool = False, **_: Any) -> Any:
             return (False, 0, "still there")
 
         with monkeypatch.context() as patched:

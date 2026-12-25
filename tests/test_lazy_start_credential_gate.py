@@ -935,12 +935,14 @@ def test_a_cancelled_stop_still_stops_the_server(host: Host, npx: Npx) -> None:
 
 
 @pytest.mark.parametrize("args", [None, ["-y", "@brightdata/mcp", "--own"]])
-def test_a_start_that_misses_the_stop_is_stopped_once_it_is_up(
+def test_a_call_that_resolves_its_key_during_the_stop_is_refused(
     host: Host, npx: Npx, args: list[str] | None
 ) -> None:
     """Its credential is still being resolved, outside the lock, during the
-    stop: there is nothing to stop yet. Also for an entry that may run without
-    the manifest's key: this one was started with it."""
+    stop: there is nothing to stop yet. The stop was asked for later, so the
+    start is superseded: nothing runs with the deleted key, and the call is
+    told which key is missing. (Before Consiliency/pmcp#359 the server
+    came up with the old key and was then stopped.)"""
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(200)
@@ -975,7 +977,7 @@ def test_a_start_that_misses_the_stop_is_stopped_once_it_is_up(
         _assert_refused_missing(await calling)
         assert not manager.is_server_online("brightdata")
         assert "brightdata" not in manager.get_connected_configs()
-        assert npx.spawns() == [KEY]
+        assert npx.spawns() == []
         await manager.disconnect_all()
 
     _run(scenario())
