@@ -1161,6 +1161,11 @@ def test_a_gateway_url_that_cannot_be_asked_is_never_quoted_or_asked(
     ok, detail, status = _run(cli._probe_http_health(1.0))  # `pmcp doctor`
     assert (ok, status) == (False, None) and variable in detail
     assert not [part for part in quotable if part in detail], detail
+    assert "an `@` in a path must be written `%40`" in detail
+    # Nothing was asked, so doctor must not say that nothing answered.
+    text = _text(collect_gateway_secret_refs(None))
+    assert "nothing answered" not in text and "no gateway was asked" in text
+    assert not [part for part in quotable if part in text], text
     assert sent == []
 
 

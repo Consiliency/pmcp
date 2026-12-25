@@ -232,18 +232,40 @@ class NoHealthReport(dict[str, Any]):
         self.status = status
 
 
-def unusable_gateway_url() -> str:
-    """Why no gateway was asked: the variable that holds the URL, not its text."""
-    name = (
+#: How to write a gateway URL that pmcp refuses to read.
+_URL_ENCODING = (
+    "in a login, `/`, `#`, `?` and `@` must be percent-encoded, and an `@` in a "
+    "path must be written `%40`"
+)
+
+
+def _gateway_url_variable() -> str:
+    return (
         "PMCP_GATEWAY_URL"
         if "PMCP_GATEWAY_URL" in os.environ
         else "PMCP_STATUS_SSE_URL"
     )
+
+
+def unusable_gateway_url() -> str:
+    """Why no gateway was asked: the variable that holds the URL, not its text."""
     return (
-        f"{name} is not a usable http(s) URL, so no gateway was asked (in a login, "
-        "`/`, `#`, `?` and `@` must be percent-encoded; pmcp does not send the "
-        "login anyway)"
+        f"{_gateway_url_variable()} is not a usable http(s) URL, so no gateway was "
+        f"asked ({_URL_ENCODING}; pmcp does not send the login anyway)"
     )
+
+
+def shown_gateway_url() -> str:
+    """The configured gateway URL as ``pmcp status`` prints it: what
+    ``queried_gateway_url`` lets through, with the gateway's own ``/mcp`` path
+    and no other, or the variable's name when the URL is not fit to print."""
+    from pmcp.cli import _get_gateway_url
+
+    url = queried_gateway_url()
+    if url is None:
+        return f"{_gateway_url_variable()}, not shown: {_URL_ENCODING}"
+    path = "/mcp" if urlsplit(_get_gateway_url()).path == "/mcp" else ""
+    return url.removesuffix("/health") + path
 
 
 def queried_gateway_url() -> str | None:

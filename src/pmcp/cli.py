@@ -47,6 +47,7 @@ from pmcp.cli_commands.secrets import (
     run_secrets_check,
     run_secrets_set,
     run_secrets_sync,
+    shown_gateway_url,
     unusable_gateway_url,
 )
 from pmcp.config.loader import (
@@ -1627,9 +1628,7 @@ async def run_status(args: argparse.Namespace) -> None:
 
         print("PMCP Status")
         print("==================\n")
-        print(
-            f"PMCP Gateway: reachable ({_redact_url_credentials(_get_gateway_url())})"
-        )
+        print(f"PMCP Gateway: reachable ({shown_gateway_url()})")
         diagnostics = live_snapshot.get("gateway_diagnostics")
         auth_semantics = (
             diagnostics.get("auth_state_semantics")

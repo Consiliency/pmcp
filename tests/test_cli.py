@@ -1870,6 +1870,59 @@ class TestGatewayCliRemoteConfig:
         for leaked in ["s1", "s2", "j1", "a1", "saml1", "t1", "frag"]:
             assert leaked not in url
 
+    @pytest.mark.parametrize(
+        ("configured", "shown"),
+        [
+            ("http://h.invalid:3344/mcp", "http://h.invalid:3344/mcp"),
+            ("http://userpart:passpart@h.invalid:1/mcp", "http://h.invalid:1/mcp"),
+            ("http://h.invalid:1/mcp?k=querypart#fragpart", "http://h.invalid:1/mcp"),
+            # A path other than the gateway's own can hold a token.
+            ("http://h.invalid:1/pathpart/mcp", "http://h.invalid:1"),
+            # An unescaped "/", "#" or "?" in a login: what a parser takes for
+            # the host is part of the credential.
+            ("http://userpart/passpart@realhost:3344/mcp", None),
+            ("http://userpart:12#passpart@realhost:3344/mcp", None),
+            ("http://userpart:12?passpart@realhost:3344/mcp", None),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_status_prints_no_credential_from_the_gateway_url(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        configured: str,
+        shown: str | None,
+    ) -> None:
+        from pmcp import cli
+
+        monkeypatch.setenv("PMCP_GATEWAY_URL", configured)
+        monkeypatch.setattr(
+            cli, "_query_running_gateway_status", AsyncMock(return_value={})
+        )
+        monkeypatch.setattr(cli, "setup_logging", lambda *_a, **_k: None)
+        monkeypatch.setattr(cli, "resolve_env_config_and_policy", lambda _args: None)
+        await cli.run_status(
+            argparse.Namespace(
+                log_level="warn",
+                policy=None,
+                project=None,
+                server=None,
+                json=False,
+                pending=False,
+                verbose=False,
+            )
+        )
+
+        out = capsys.readouterr().out
+        (line,) = [x for x in out.splitlines() if x.startswith("PMCP Gateway:")]
+        if shown is not None:
+            assert line == f"PMCP Gateway: reachable ({shown})"
+        else:
+            assert "PMCP_GATEWAY_URL" in line and "%40" in line
+        for part in ("userpart", "pass", "querypart", "fragpart", "pathpart"):
+            assert part not in line
+        assert "realhost" not in line
+
     def test_sanitize_cli_payload_redacts_live_status_strings(self) -> None:
         from pmcp.cli import _sanitize_cli_payload
 
