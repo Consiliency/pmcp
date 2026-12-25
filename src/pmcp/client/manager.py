@@ -871,16 +871,27 @@ class _StartSuperseded(Exception):
         self.name = name
 
 
+class _ConfigReplaced(CredentialUnavailableError):
+    """A start that may not use its config any more: another request withdrew
+    the server or gave it a new one."""
+
+    def __init__(self, reason: str = CONFIG_CHANGED) -> None:
+        super().__init__(reason)
+
+
+_INTERRUPTED = (
+    "a startup request was cancelled by gateway.cancel, or by a forced "
+    "refresh or disconnect"
+)
+
+
 class _StartInterrupted(Exception):
     """A start that ended because one of its own requests to the server was
     cancelled -- by `gateway.cancel`, or by a forced refresh or disconnect
     clearing the pending requests. Nothing outranks it."""
 
     def __init__(self, name: str) -> None:
-        super().__init__(
-            "a startup request was cancelled by gateway.cancel, or by a forced "
-            "refresh or disconnect"
-        )
+        super().__init__(_INTERRUPTED)
         self.name = name
 
 
@@ -1997,6 +2008,21 @@ class StartRefusedError(Exception):
     came up, but may not run. The check has stopped it."""
 
 
+class StartOvertakenError(Exception):
+    """Raised by `ensure_connected`, for a caller that gave a ``check``: the
+    lazy start did not fail, another request ended or replaced it. Asking
+    again may start the server. ``entry`` is the error entry, by pmcp.
+
+    ``outdated``: asking again cannot. The server is registered with a config
+    that was already replaced when this call was made, and only a refresh
+    registers the current one."""
+
+    def __init__(self, entry: str, *, outdated: bool = False) -> None:
+        super().__init__(entry)
+        self.entry = entry
+        self.outdated = outdated
+
+
 class ClientManager:
     """Manages connections to downstream MCP servers."""
 
@@ -2948,11 +2974,51 @@ class ClientManager:
             ValueError: If server is not registered (neither connected nor lazy)
             StartRefusedError: What the check of the shared start raised, for
                 every caller waiting for that start
+            StartOvertakenError: Another request ended the start, also one
+                made before this call; or one had already replaced the config
+                that is registered (``outdated``). Only for a caller that gave
+                a ``check``; any other gets False
         """
         request = next_lifecycle_request()
+        was_lazy = server_name in self._lazy_configs
+        generation = self._config_generations.get(server_name, 0)
+
+        def overtaken(message: str) -> bool:
+            logger.info(message)
+            if check is not None:
+                raise StartOvertakenError(message)
+            return False
+
+        def replaced() -> bool:
+            """The start may not use the config that is registered.
+
+            A connect or restart that brought a new config and then failed, or
+            was stopped, leaves the server registered with the one it ran
+            before. No later call can start that, and none starts the new one:
+            what a tool call may start is judged by the registration."""
+            registered = self._lazy_configs.get(server_name)
+            if (
+                registered is None
+                or not self._config_replaced(registered)
+                or self._config_generations.get(server_name, 0) != generation
+            ):
+                return overtaken(
+                    f"Failed to connect to {server_name}: "
+                    "another request changed its configuration"
+                )
+            message = (
+                f"Failed to connect to {server_name}: it is registered with a "
+                "configuration that has been replaced"
+            )
+            logger.info(message)
+            if check is not None:
+                raise StartOvertakenError(message, outdated=True)
+            return False
+
         # Resolve the server's references BEFORE taking the lifecycle lock
         # (Consiliency/pmcp#487 plan 3.5); re-checked under it.
         secrets: SpawnSecrets | None = None
+        outdated = False
         for attempt in range(2):
             candidate = self._lazy_configs.get(server_name)
             if (
@@ -2970,6 +3036,8 @@ class ClientManager:
                     return True
 
                 if server_name not in self._lazy_configs:
+                    if was_lazy:
+                        return overtaken(superseded_message(server_name))
                     if server_name not in self._servers:
                         raise ValueError(f"Unknown server: {server_name}")
                     return False
@@ -2987,8 +3055,8 @@ class ClientManager:
                 ):
                     if attempt == 0:
                         continue
-                    self._record_unavailable(server_name, CONFIG_CHANGED)
-                    return False
+                    outdated = True
+                    break
                 logger.info(f"Lazy-starting server: {server_name}")
                 if task is None:
                     task = self._register_start(
@@ -3007,11 +3075,16 @@ class ClientManager:
 
         if task is None:
             # Another request took the server over while the secrets were
-            # resolved. When that is a restart, its connect was queued for the
+            # resolved, or has brought a config that is not the registered
+            # one. When that is a restart, its connect was queued for the
             # lock before this: wait behind it, and use what it started.
-            logger.info(superseded_message(server_name))
             async with self._lifecycle_lock:
-                return self.is_server_online(server_name)
+                if self.is_server_online(server_name):
+                    return True
+                if outdated:
+                    self._record_unavailable(server_name, CONFIG_CHANGED)
+                    return replaced()
+            return overtaken(superseded_message(server_name))
 
         # The start is shared by every caller waiting for this server, so no
         # caller owns it (Consiliency/pmcp#491): one that is cancelled -- at
@@ -3028,17 +3101,19 @@ class ClientManager:
             # The start itself was cancelled: its server was disconnected, or
             # the manager is shutting down. To this caller that is a start
             # that did not connect, never a `CancelledError` of its own.
-            logger.info(f"Lazy start of {server_name} was cancelled")
-            return False
+            return overtaken(superseded_message(server_name))
         # The start recorded its own outcome, under the lock. Nothing is
         # written here: by now another caller may have connected the server,
         # and a second ERROR would overwrite its ONLINE.
         failure = task.exception()
         if isinstance(failure, StartRefusedError):
             raise failure
-        if isinstance(failure, _StartSuperseded):
-            logger.info(superseded_message(server_name))
-            return False
+        if isinstance(failure, (_StartSuperseded, _ManagerAbandoned)):
+            return overtaken(superseded_message(server_name))
+        if isinstance(failure, _StartInterrupted):
+            return overtaken(f"Failed to connect to {server_name}: {_INTERRUPTED}")
+        if isinstance(failure, _ConfigReplaced):
+            return replaced()
         if failure is not None:
             logger.error(
                 f"Failed to lazy-start {server_name}: {describe_exception(failure)}"
@@ -3113,14 +3188,14 @@ class ClientManager:
                 if name not in self._lazy_configs:
                     # Whoever withdrew the registration owns the server's
                     # status (it may be gone): nothing is recorded here.
-                    raise CredentialUnavailableError(CONFIG_CHANGED)
+                    raise _ConfigReplaced()
                 if self.is_outranked(name, request):
                     raise _StartSuperseded(name)
                 if self._config_replaced(config) or (
                     secrets is not None and self._stale(config, secrets)
                 ):
                     self._record_unavailable(name, CONFIG_CHANGED)
-                    raise CredentialUnavailableError(CONFIG_CHANGED)
+                    raise _ConfigReplaced()
                 # What the name had before this start connected: anything
                 # else found afterwards is this start's own.
                 before = (self._clients.get(name), self._servers.get(name))
@@ -3131,7 +3206,7 @@ class ClientManager:
                         # this start ran again: the handler below takes the
                         # server down, and the waiter is told it did not
                         # start.
-                        raise CredentialUnavailableError(CONFIG_CHANGED)
+                        raise _ConfigReplaced()
                 except BaseException as e:
                     # Synchronous, with the lock still held: the cancelled
                     # path runs it too (Consiliency/pmcp#324).
@@ -4788,7 +4863,7 @@ class ClientManager:
             raise CredentialUnavailableError(config.credential_unavailable)
         overlay = _secret_refs.require_resolved(config, secrets)
         if overlay and secrets is not None and self._stale(config, secrets):
-            raise CredentialUnavailableError(CONFIG_CHANGED)
+            raise _ConfigReplaced()
 
         # Clean up any existing live connection before spawning a replacement
         if name in self._clients:
@@ -6868,8 +6943,9 @@ class ClientManager:
                 shutting down); the process is left to the caller, which
                 kills it on any handoff failure (`_finalize_server_ready`)
             _StartSuperseded: If a later disconnect, restart, refresh or
-                shutdown took effect while this waited for the lock; the
-                process is left to the caller as well
+                shutdown took effect while this waited for the lock, or for
+                the teardown of the client it replaces; the process is left to
+                the caller as well
             RuntimeError: If process is not running or missing pipes
             Exception: If MCP initialization fails
         """
@@ -6898,7 +6974,9 @@ class ClientManager:
         try:
             if self.is_outranked(name, request) and not self._abandoned:
                 raise _StartSuperseded(name)
-            await self._adopt_process_locked(name, process, config, evidence)
+            await self._adopt_process_locked(
+                name, process, config, evidence, request=request
+            )
         finally:
             self._lifecycle_lock.release()
 
@@ -6945,6 +7023,8 @@ class ClientManager:
         process: asyncio.subprocess.Process,
         config: ResolvedServerConfig,
         evidence: _auth_check.SpawnEvidence | None = None,
+        *,
+        request: int,
     ) -> None:
         """`adopt_process` with the lifecycle lock held."""
         # Re-checked under the lock (abandonment may have run while this
@@ -6969,6 +7049,12 @@ class ClientManager:
         existing = self._clients.get(name)
         if existing is not None:
             await self._cleanup_client(name, existing)
+            # A disconnect cancelled during that teardown outranks this
+            # adoption (Consiliency/pmcp#359). It found only the old client,
+            # and has recorded the server's state; no await from here to the
+            # registration.
+            if self.is_outranked(name, request) and not self._abandoned:
+                raise _StartSuperseded(name)
 
         # #175 item 2. Every other path into the indexers clears this server's
         # entries first. The two this one is modelled on are the connect and
