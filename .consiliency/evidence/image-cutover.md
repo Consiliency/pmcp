@@ -881,8 +881,7 @@ review remain required; no merge approval or new residual waiver is asserted.
 ### Review round 552663e: subsequent corrections
 
 All four native vendor seats returned DISAGREE at `552663e`; no panel approval
-is claimed. Reports are retained under
-`/home/viperjuice/workspace/boards/pmcp/475/t3-panel-552663e/`.
+is claimed.
 Code `a78bf3e` incorporates these dispositions (validation below is separate):
 
 - Claude CL-8 / Codex child quoting: Bash-lexed command and option shapes now
@@ -939,12 +938,54 @@ The second targeted a redundant broad refusal of every `[string]::` member;
 that redundant decision and stale control were removed. The specific
 `Format`/`Join`/`Concat` member rule required by the ruling remains, and its
 independent `NC-CL7-static-member` control is killed. At `c187800`, 1879 guard
-tests, mypy, workflow invariants and both focused controls pass; a 133-control
-full exact-head battery is running at
-`/tmp/pmcp-ai-viperjuice/475-final-c187800/`.
+tests, mypy, workflow invariants and both focused controls pass. The full
+battery at `c187800` has since completed; its result is in the next section.
 
 Coverage-only runs still exit 1 at 0% against the global 60% threshold, and
 whole-tree formatting still fails on two unchanged diagnostics files. These
 are disclosed failures, not waivers. Hosted tests succeeded at `f03f8b3`; the
 current head still requires hosted CI and a fresh complete panel. The release
 acknowledgement gate remains unmet.
+
+### Merge refresh and completed battery (2026-12-25)
+
+**Completed battery at `c187800`.** 1879 guard tests and 2180 focused tests
+passed, 338 live-oracle texts and 216 brace-oracle words had no disagreement,
+and the mutation loop gave 170/170 expected rows. The control set has 133 rows:
+one unedited baseline and 132 negative controls. All 132 were **killed**; none
+survived and none was an anchor or collection error. (`a78bf3e` had 133
+real controls plus the baseline; the redundant `NC-RULING-string` was removed.)
+
+**Main merged in at `e4a3d77`.** The battery was not re-run on the merged tree.
+What carries over was checked instead: `scripts/check_workflows.py` and
+`scripts/_mutate_workflow.sh` are byte-identical to `c187800`; all 133 edit
+files still match their anchors exactly once; `tests/test_workflow_guards.py`
+differs only by main's removal of one release-workflow test and its new count of
+remote actions; and no control was killed only by the removed test. The mutation
+loop was not repeated with main's new `sdk-qualification.yml` in the tree.
+
+**Panel texts replayed.** 103 recorded texts from the `552663e` review (24
+Claude, 24 Codex, 55 Gemini) went through the workflow entry point at `552663e`,
+`9c5eaeb` and the merged tree. Every write that `552663e` missed is refused at
+both later heads, and `9c5eaeb` and the merged tree agree on every text. The
+plain read twins stay accepted; the refused reads are the documented
+conservative ones. The Grok G-SEP texts are covered by the 72 cases of
+`test_invocation_operand_separator_classes`. The 145 cases of the twelve tests
+added for this round pass on the merged tree when called directly.
+
+**Publication scans grow linearly.** CPU time of each scanner alone, best of
+five, on `n` repetitions of its hostile unit:
+
+| Scanner | Old regex, n = 500 / 1,000 / 2,000 | Now, n = 10k / 20k / 40k / 80k |
+|---|---|---|
+| docker push | 68 / 278 / 1,133 ms | 21 / 44 / 88 / 182 ms |
+| podman push | 70 / 273 / 1,078 ms | 20 / 40 / 84 / 171 ms |
+| buildah push | 61 / 258 / 1,086 ms | 19 / 40 / 80 / 162 ms |
+| type=image output | 2.3 / 9.7 / 39.5 ms | 0.1 / 0.1 / 0.2 / 0.5 ms |
+| skopeo delete | 7.5 / 30.4 / 123.4 ms | 0.6 / 1.2 / 2.6 / 4.9 ms |
+
+Doubling the input quadruples the old time and doubles the new one. For the
+three push scanners the count of executed Python lines, which host load cannot
+change, also doubles (42,076 / 84,076 / 168,076 for docker at 1k / 2k / 4k). The
+whole entry point stayed at or under 1.1 s of CPU on 200 KB of each of 34
+hostile units, with no more than about a doubling per doubling of input.
