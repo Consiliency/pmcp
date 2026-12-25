@@ -40,6 +40,7 @@ from pmcp.config.loader import (
     _manifest_server_to_config,
     _credential_value_for,
     _merge_manifest_defaults,
+    _pin_and_read_policy_target,
     build_startup_observation_snapshot,
     config_source_unusable,
     find_project_root,
@@ -1083,3 +1084,59 @@ class TestUnsearchableConfigFolder:
         path.symlink_to(path)
         (_project, row) = load_config_sources(tmp_path, [path])
         assert row.error is not None and row.error.startswith("unreadable: ")
+
+    @pytest.mark.parametrize("target", ["source", "path"])
+    def test_a_startup_policy_change_refuses_a_link_loop(
+        self, tmp_path: Path, target: str
+    ) -> None:
+        """``Path.resolve`` raises for a loop before Python 3.13."""
+        loop, absent = tmp_path / "loop.json", tmp_path / "absent.json"
+        loop.symlink_to(loop)
+        named = {"source": "user"} if target == "source" else {"path": str(loop)}
+
+        preview = set_startup_policy(
+            StartupPolicyOperation(
+                operation="add", names=["s"], dry_run=False, apply=True, **named
+            ),
+            project_root=tmp_path,
+            user_config_paths=[loop, absent],
+        )
+
+        assert not preview.ok and not preview.changed
+        assert [item.code for item in preview.diagnostics] == ["invalid_source"]
+        assert loop.is_symlink() and not absent.exists()
+
+    def test_a_file_swapped_for_a_link_loop_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Never bound to an unresolved key, which could be approved or written."""
+        path = tmp_path / "servers.json"
+        path.write_text("{}")
+        real_read = os.read
+
+        def read_then_swap(fd: int, size: int) -> bytes:
+            data = real_read(fd, size)
+            if not path.is_symlink():
+                path.unlink()
+                path.symlink_to(path)
+            return data
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "read", read_then_swap)
+            _key, content, code, _message = _pin_and_read_policy_target(path)
+        assert (content, code) == (None, "unpinnable_config")
+
+    def test_the_key_of_a_readable_file_is_its_resolved_path(
+        self, tmp_path: Path
+    ) -> None:
+        real, link = tmp_path / "real", tmp_path / "link"
+        real.mkdir()
+        link.symlink_to(real)
+        (real / "servers.json").write_text("{}")
+        key = (real / "servers.json").resolve()
+        assert _pin_and_read_policy_target(link / "servers.json") == (
+            key,
+            b"{}",
+            None,
+            None,
+        )
