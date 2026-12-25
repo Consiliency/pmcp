@@ -218,13 +218,27 @@ for applications that embed PMCP with `create_http_app`. Set
 `resource` names it, and pick a metadata URL whose path reaches PMCP
 unchanged: PMCP serves the metadata at the URL's literal path, so
 `https://<host>/pmcp/.well-known/oauth-protected-resource` behind that proxy
-arrives as `/.well-known/oauth-protected-resource` and returns `404`
-([Consiliency/pmcp#334](https://github.com/Consiliency/pmcp/issues/334)
-tracks that case). Use the
-RFC 9728 form for a resource with a path,
+arrives as `/.well-known/oauth-protected-resource` and returns `404` by default
+([Consiliency/pmcp#334](https://github.com/Consiliency/pmcp/issues/334)).
+
+An application that embeds PMCP can declare what the proxy strips: with
+`protected_resource_metadata_strip_prefix="/pmcp"`, PMCP advertises the same
+URL and serves the metadata at `/.well-known/oauth-protected-resource`
+instead. The same option covers an application that mounts PMCP under the ASGI
+`root_path` `/pmcp`. The prefix comes only from this setting, never from a
+request header. PMCP refuses to start with one that is not whole leading
+segments of the URL's path, or that leaves `/` or a gateway route. The option
+needs an explicit `protected_resource_metadata_url`: a URL derived from the
+audience does not start with the prefix. A parent application that mounts PMCP
+must also run the mounted app's lifespan, which starts MCP sessions;
+Starlette's `Mount` does not run it. The option does not change the published
+`resource`, so set `resource_server_audience` too. The `pmcp` command has no
+flag for it.
+
+Without the option, use the RFC 9728 form for a resource with a path,
 `https://<host>/.well-known/oauth-protected-resource/pmcp/mcp`, and forward
 that path to PMCP unchanged. An application that mounts PMCP under a
-`root_path` must route that path to the mounted app as well: mounted at
+`root_path` must then route that path to the mounted app as well: mounted at
 `/pmcp`, it answers at `/pmcp/.well-known/oauth-protected-resource/pmcp/mcp`,
 not at the URL's own path. The `resource` is never taken from the request
 `Host`. A forged token, including one whose algorithm does not match the
