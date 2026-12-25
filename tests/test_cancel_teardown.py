@@ -2269,6 +2269,13 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "operation's cancellation, which can return a closed refusal to "
         "a still-live caller; peer disable still propagates cancellation",
     ),
+    ("client/manager.py", "ClientManager._run_start", "reraises"): (
+        1,
+        "a start that ended because a request of its own was cancelled "
+        "records that on its server's status, synchronously, then re-raises; "
+        "one that another request ended records nothing, whoever ended it "
+        "does (Consiliency/pmcp#233 P-02)",
+    ),
     (
         "client/manager.py",
         "ClientManager._connect_with_lifecycle_lock",

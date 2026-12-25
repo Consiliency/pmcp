@@ -17,9 +17,8 @@ from secrets import randbelow
 import signal
 import string
 import time
-import weakref
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any, Iterator, Literal, NamedTuple, TypeVar
@@ -2003,6 +2002,28 @@ def _exit_text(returncode: Any) -> str:
     return f"exit status {returncode}"
 
 
+@dataclass(eq=False)
+class _Start:
+    """One start of a server, from the moment it is begun until its task ends.
+    It owns its server's name meanwhile: nobody else writes the name's state,
+    except whoever ends it (`ClientManager._end_start_now`)."""
+
+    config: ResolvedServerConfig
+    #: Begun for a lazy registration: the shared lazy start drops that itself.
+    lazy: bool
+    task: asyncio.Task[None] = field(init=False)
+    #: What the current attempt registered, if it got that far.
+    client: ManagedClient | None = None
+    status: ServerStatus | None = None
+    #: Another request ended it. Set before it is cancelled, and asked again
+    #: at each step where a cancel that something swallowed would do harm.
+    superseded: bool = False
+
+    @property
+    def name(self) -> str:
+        return self.config.name
+
+
 class StartRefusedError(Exception):
     """Raised by the check of a lazy start (`ensure_connected`): the server
     came up, but may not run. The check has stopped it."""
@@ -2100,9 +2121,8 @@ class ClientManager:
         # them: a start requested before it is refused. Only ever raised.
         self._disconnect_floor: dict[str, int] = {}
         self._disconnect_floor_all = 0
-        # Starts that a teardown cancelled, as opposed to one that ended
-        # because a request of its own was cancelled.
-        self._stopped_starts: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+        # The start each running start task belongs to.
+        self._start_by_task: dict[asyncio.Task[Any], _Start] = {}
         # Config generation per server (Consiliency/pmcp#487 plan 3.5):
         # bumped whenever a lifecycle call brings a DIFFERENT config for the
         # name. References are resolved outside the lifecycle lock; the
@@ -2670,11 +2690,121 @@ class ClientManager:
 
         return errors
 
+    # --- Starts: one owner per server name ----------------------------------
+
+    def _live_start(self, name: str) -> _Start | None:
+        """The start in flight for ``name``, if there is one."""
+        task = _live(self._connect_tasks.get(name))
+        return None if task is None else self._start_by_task.get(task)
+
+    def _current_start(self) -> _Start | None:
+        """The start whose task is running now. ``None`` for an adoption."""
+        task = asyncio.current_task()
+        return None if task is None else self._start_by_task.get(task)
+
+    def _refuse_if_superseded(self) -> None:
+        """Stop the running start here if another request has ended it. Its
+        cancel does that already; this is for a cancel that something
+        swallowed. There is no await between this and what it guards."""
+        start = self._current_start()
+        if start is not None and start.superseded:
+            raise _StartSuperseded(start.name)
+
+    def _begin_start(
+        self,
+        config: ResolvedServerConfig,
+        secrets: SpawnSecrets | None,
+        *,
+        retry: bool = True,
+        lazy: bool = False,
+    ) -> _Start:
+        """Begin the one start of ``config``'s server. Synchronous, with the
+        lifecycle lock held and no other start of the name in flight."""
+        start = _Start(config, lazy)
+        start.task = asyncio.create_task(self._run_start(start, secrets, retry))
+        self._start_by_task[start.task] = start
+        start.task.add_done_callback(lambda t: self._start_by_task.pop(t, None))
+        self._track_background_task(start.task, start.name)
+        self._register_start(self._connect_tasks, start.name, start.task)
+        return start
+
+    async def _run_start(
+        self, start: _Start, secrets: SpawnSecrets | None, retry: bool
+    ) -> None:
+        """The task of ``start``: connect, then record the outcome, with no
+        await in between. Whoever ended the start records it instead."""
+        config = start.config
+        try:
+            # ``secrets`` only when a resolution exists: the one-argument
+            # call is unchanged for every config without references.
+            connect = self._connect_with_retry if retry else self._connect_server
+            if secrets is None:
+                await connect(config)
+            else:
+                await connect(config, secrets)
+        except asyncio.CancelledError:
+            if not start.superseded and not self._abandoned:
+                self._record_start_failure(start, _INTERRUPTED)
+            raise
+        except Exception as e:
+            if not start.superseded:
+                self._record_start_failure(start, describe_exception(e))
+            raise
+        if not start.lazy and self.is_server_online(start.name):
+            self._lazy_configs.pop(start.name, None)
+
+    def _record_start_failure(self, start: _Start, text: str) -> None:
+        status = self._servers.get(start.name)
+        if status is not None:
+            status.status = ServerStatusEnum.ERROR
+            status.last_error = text
+
+    def _publish_start_status(self, name: str, status: ServerStatus) -> None:
+        """Make ``status`` the name's, for a connect that has just cleaned up
+        what the name had before."""
+        self._refuse_if_superseded()
+        start = self._current_start()
+        if start is not None:
+            start.status = status
+        self._servers[name] = status
+
+    def _mark_superseded(self, tasks: Iterable[asyncio.Task[Any]]) -> None:
+        for task in tasks:
+            start = self._start_by_task.get(task)
+            if start is not None:
+                start.superseded = True
+
+    def _end_start_now(self, start: _Start) -> None:
+        """End ``start`` for another request, or for its cancelled requester.
+        Synchronous: its process is dead and its client gone on return, and
+        the task ends by itself. One that has finished is left alone: its
+        server is online, or it has recorded why it is not.
+
+        The registry entry stays until the task is over, so that no second
+        start of the name begins beside it."""
+        if start.task.done():
+            return
+        name, managed = start.name, start.client
+        start.superseded = True
+        start.task.cancel()
+        if managed is not None and self._clients.get(name) is managed:
+            self._abandon_client_io(name, managed)
+            self._clients.pop(name, None)
+            self._remove_server_indexes(name)
+        if (
+            start.status is not None
+            and start.status.status == ServerStatusEnum.CONNECTING
+        ):
+            start.status.status = ServerStatusEnum.ERROR
+            start.status.last_error = _handshake_error(asyncio.CancelledError())
+
     async def _connect_singleflight(
         self,
         config: ResolvedServerConfig,
         retry: bool = True,
         secrets: SpawnSecrets | None = None,
+        *,
+        lazy: bool = False,
     ) -> None:
         """Share concurrent connection attempts for the same server name.
 
@@ -2702,23 +2832,8 @@ class ClientManager:
                 raise ConnectionError(f"The connection attempt to {name} was cancelled")
             return task.result()
 
-        # ``secrets`` only when a resolution exists: the one-argument
-        # call is unchanged for every config without references.
-        if retry:
-            task = asyncio.create_task(
-                self._connect_with_retry(config)
-                if secrets is None
-                else self._connect_with_retry(config, secrets)
-            )
-        else:
-            task = asyncio.create_task(
-                self._connect_server(config)
-                if secrets is None
-                else self._connect_server(config, secrets)
-            )
-        task = self._register_start(
-            self._connect_tasks, name, self._track_background_task(task, name)
-        )
+        start = self._begin_start(config, secrets, retry=retry, lazy=lazy)
+        task = start.task
         # The caller that created the start owns it: cancelling this caller
         # (a cancelled refresh or reconnect, a disconnect) cancels the start.
         # `asyncio.wait`, not `await task`: that would raise the start's own
@@ -2731,13 +2846,14 @@ class ClientManager:
         try:
             await asyncio.wait({task})
         finally:
+            self._end_start_now(start)
             while not task.done():
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait({task})
         if not task.cancelled():
             return task.result()
-        if self._abandoned or task in self._stopped_starts:
+        if self._abandoned or start.superseded:
             raise self._ended_by_teardown(name)
         raise _StartInterrupted(name)
 
@@ -2813,7 +2929,7 @@ class ClientManager:
         # cancel a gather() containing itself (that self-cancel recurses until
         # RecursionError and leaves the server stuck in ERROR).
         tasks = self._background_tasks_for(server_name=server_name, exclude=exclude)
-        self._stopped_starts.update(tasks)
+        self._mark_superseded(tasks)
         for task in tasks:
             task.cancel()
         if tasks:
@@ -2832,7 +2948,7 @@ class ClientManager:
         """`_cancel_background_tasks` without the wait: for a cancelled
         teardown, which must not await (Consiliency/pmcp#324)."""
         tasks = self._background_tasks_for(server_name=server_name)
-        self._stopped_starts.update(tasks)
+        self._mark_superseded(tasks)
         for task in tasks:
             _cancel_without_waiting(task)
 
@@ -3200,7 +3316,9 @@ class ClientManager:
                 # else found afterwards is this start's own.
                 before = (self._clients.get(name), self._servers.get(name))
                 try:
-                    await self._connect_singleflight(config, secrets=_nonempty(secrets))
+                    await self._connect_singleflight(
+                        config, secrets=_nonempty(secrets), lazy=True
+                    )
                     if name not in self._lazy_configs:
                         # Withdrawn after the connect finished and before
                         # this start ran again: the handler below takes the
@@ -3734,8 +3852,8 @@ class ClientManager:
                 else:
                     await self._connect_server(config, secrets)
                 return  # Success
-            except _ManagerAbandoned:
-                raise  # Not a failure to retry: the gateway is shutting down.
+            except (_ManagerAbandoned, _StartSuperseded):
+                raise  # Not a failure to retry: something else ended this.
             except CredentialUnavailableError:
                 raise
             except UnsupportedProtocolVersion:
@@ -3771,6 +3889,7 @@ class ClientManager:
             raise _ManagerAbandoned(
                 f"Not connecting {config.name}: the client manager was abandoned"
             )
+        self._refuse_if_superseded()
         if _reserved_name(config.name):
             raise ValueError(RESERVED_NAME_REFUSAL)
         previous = self._servers.get(config.name)
@@ -4544,6 +4663,7 @@ class ClientManager:
             # `gateway.invoke`, which would then not start the server.
             # Nothing is awaited from here to the caller's ONLINE.
             raise SseEventLimitExceeded(managed.sse_overflow_limit)
+        self._refuse_if_superseded()
 
         indexed = self._index_tools(name, listings["tools"] or [])
 
@@ -4881,7 +5001,7 @@ class ClientManager:
             status=ServerStatusEnum.CONNECTING,
             tool_count=0,
         )
-        self._servers[name] = status
+        self._publish_start_status(name, status)
 
         if not isinstance(config.config, LocalMcpServerConfig):
             raise ValueError(f"Server {name} has unsupported local config type")
@@ -5010,7 +5130,10 @@ class ClientManager:
             # no teardown at all and leaked the process and the entry.
             status.status = ServerStatusEnum.ERROR
             status.last_error = _handshake_error(e)
-            self._abandon_client_io(name, managed)
+            # Whoever has removed the client meanwhile (`_end_start_now`, a
+            # cancelled disconnect) has abandoned it too.
+            if self._clients.get(name) is managed:
+                self._abandon_client_io(name, managed)
             self._drop_client(name, managed)
             raise
         except Exception as e:
@@ -5422,7 +5545,7 @@ class ClientManager:
             status=ServerStatusEnum.CONNECTING,
             tool_count=0,
         )
-        self._servers[name] = status
+        self._publish_start_status(name, status)
 
         logger.info(f"Connecting to remote MCP server via {transport_name}: {name}")
 
@@ -5501,9 +5624,10 @@ class ClientManager:
             # As in `_connect_stdio` (Consiliency/pmcp#324).
             status.status = ServerStatusEnum.ERROR
             status.last_error = _handshake_error(e)
-            self._abandon_client_io(name, managed)
             # With whatever was indexed for it: see the arm below.
             ours = self._clients.get(name) is managed
+            if ours:
+                self._abandon_client_io(name, managed)
             self._drop_client(name, managed)
             if ours:
                 self._remove_server_indexes(name)
@@ -7002,6 +7126,15 @@ class ClientManager:
             raise _ManagerAbandoned(
                 f"Not registering {name}: the client manager was abandoned"
             )
+        start = self._current_start()
+        if start is not None:
+            if start.superseded:
+                if managed.process is not None:
+                    _kill_process_tree_now(
+                        managed.process, group_pgid=managed.group_pgid
+                    )
+                raise _StartSuperseded(name)
+            start.client = managed
         # The name's records are dropped here too, the instant before the new
         # connection is registered (every caller dropped them before its
         # awaits; nothing has been indexed for the new one yet).

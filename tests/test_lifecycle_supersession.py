@@ -36,10 +36,8 @@ from pmcp.tools.handlers import GatewayTools
 from pmcp.types import (
     LocalMcpServerConfig,
     ResolvedServerConfig,
-    RiskHint,
     ServerStatus,
     ServerStatusEnum,
-    ToolInfo,
 )
 from tests._timing import eventually
 from tests.test_tools import patch_refresh_config_sources
@@ -291,21 +289,12 @@ class _World:
         gate.entered.set()
         await future
 
-    async def _index(self, managed: ManagedClient) -> tuple[int, int, int]:
-        if managed.config.name in self.listings:
-            await self.listings[managed.config.name]()
+    async def _list(self, managed: ManagedClient) -> dict[str, Any]:
         name = managed.config.name
-        self.manager._tools[f"{name}::tool"] = ToolInfo(
-            tool_id=f"{name}::tool",
-            server_name=name,
-            tool_name="tool",
-            description="",
-            short_description="",
-            input_schema={"type": "object"},
-            tags=[],
-            risk_hint=RiskHint.LOW,
-        )
-        return (1, 0, 0)
+        if name in self.listings:
+            await self.listings[name]()
+        tool = {"name": "tool", "inputSchema": {"type": "object"}}
+        return {"tools": [tool], "resources": None, "prompts": None}
 
     async def _terminate(self, _process: Any, name: str, **_kwargs: Any) -> None:
         if name in self.teardowns:
@@ -354,7 +343,7 @@ def _patched(world: _World) -> Iterator[None]:
             patch("asyncio.create_subprocess_exec", new=world._spawn),
             patch.object(manager, "_read_stdout", new=_park),
             patch.object(manager, "_send_initialize", new=world._initialize),
-            patch.object(manager, "_index_capabilities", new=world._index),
+            patch.object(manager, "_fetch_server_listings", new=world._list),
             patch.object(manager_mod, "_kill_process_tree_now", new=MagicMock()),
             patch.object(manager_mod, "_terminate_process_tree", new=world._terminate),
         ):
@@ -1638,7 +1627,8 @@ async def test_a_start_that_ignores_its_cancel_keeps_the_lock_until_it_ends(
         await _finish(first, second)
     assert second.result() == []
     assert world.online()
-    assert world.spawned == ["a"]
+    # The first start was ended: it does not bring the server up after all.
+    assert world.spawned == ["a", "a"]
 
 
 async def test_a_caller_cancelled_after_its_start_finished_leaves_it_running(
