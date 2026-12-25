@@ -1552,6 +1552,24 @@ class _SubexpressionString(_UnmodelledExpansion):
         self.cost = cost
 
 
+# Reaching any of these leaves the rest of a text unread, so every check that
+# reads commands must refuse the text (see _unfinished).
+_READING_ENDED = (_OverBudget, _UnmodelledExpansion, RecursionError)
+UNFINISHED_LABEL = "cannot be checked to the end"
+
+
+def _unfinished(error: BaseException) -> str:
+    """Why a text could not be read to its end, for the refusal."""
+    if isinstance(error, _OverBudget):
+        return (
+            "its length or a brace range in it is beyond the scan's work budget "
+            f"({_WORK_LIMIT} units); a shorter step or a script file avoids that"
+        )
+    if isinstance(error, _UnmodelledExpansion):
+        return "it holds a brace range or an array subscript the scan does not model"
+    return "its substitutions nest too deeply for the scan"
+
+
 class _Work:
     """The work spent on one classified text, and the texts already classified."""
 
@@ -1742,9 +1760,14 @@ class _ShellLexer:
                 # copy the command, charging all source copies first.
                 if any(candidate for _, _, candidate in raw_words):
                     self.work.spend(sum(end - start for start, end, _ in raw_words))
-                    sources = [s[start:end] for start, end, _ in raw_words]
+                    # Bash removes a continuation before it reads the braces.
+                    sources = [
+                        s[start:end].replace("\\\n", "") for start, end, _ in raw_words
+                    ]
                     expanded = [
-                        _brace_expand(raw, self.work) if candidate else [raw]
+                        _brace_expand(raw, self.work, self.bash_quotes)
+                        if candidate
+                        else [raw]
                         for raw, (_, _, candidate) in zip(sources, raw_words)
                     ]
                 else:
@@ -2150,7 +2173,7 @@ class _ShellLexer:
 
     def heredoc_expansions(self, body: str) -> None:
         """The substitutions bash runs in a body whose delimiter is unquoted."""
-        sub = _ShellLexer(body, self.work)
+        sub = _ShellLexer(body, self.work, self.bash_quotes)
         scratch = _Word()
         pos = 0
         try:
@@ -2169,6 +2192,8 @@ class _ShellLexer:
         self.commands += sub.commands
         self.nested += sub.nested
         self.unlexed += sub.unlexed
+        self.braced += sub.braced
+        self.quotes_differ |= sub.quotes_differ
 
 
 def _method_writes(method: str, expanded: bool) -> bool:
@@ -2491,7 +2516,7 @@ _BRACE_SEQUENCE = re.compile(
 )
 
 
-def _brace_expand(raw: str, work: _Work) -> list[str]:
+def _brace_expand(raw: str, work: _Work, bash_quotes: bool = False) -> list[str]:
     """Expand a shell word's unquoted brace lists/sequences before lexing it.
 
     Quoting and parameter operands are skipped as units: braces produced by
@@ -2502,7 +2527,7 @@ def _brace_expand(raw: str, work: _Work) -> list[str]:
     if "{" not in raw:
         return [raw]
     work.spend(len(raw))
-    lexer = _ShellLexer(raw, work)
+    lexer = _ShellLexer(raw, work, bash_quotes)
     stack: list[tuple[int, list[int]]] = []
     sites: list[tuple[int, int, list[int]]] = []
     pos = 0
@@ -2587,7 +2612,7 @@ def _brace_expand(raw: str, work: _Work) -> list[str]:
         for choice in choices:
             work.spend(start + len(choice) + len(raw) - end)
             replacement = raw[:start] + choice + raw[end + 1 :]
-            result.extend(_brace_expand(replacement, work))
+            result.extend(_brace_expand(replacement, work, bash_quotes))
         return result
     return [raw]
 
@@ -2605,11 +2630,12 @@ def _classify(text: str, work: _Work) -> bool:
     if lexer.quotes_differ:
         work.spend(len(text))
         other = _ShellLexer(text, work, bash_quotes=True)
-        other.run()
+        complete &= other.run()
         if any(_command_writes(words, work) for words in other.commands):
             return True
         lexer.nested += other.nested
         lexer.braced += other.braced
+        lexer.unlexed += other.unlexed
     unlexed = lexer.unlexed if complete else [*lexer.unlexed, text]
     if any(_unlexed_writes(chunk, work) for chunk in unlexed):
         return True
@@ -2621,12 +2647,31 @@ def _classify(text: str, work: _Work) -> bool:
     )
 
 
-def _lexed_commands(text: str) -> str:
+_LINE_QUOTED = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"")
+_REDIRECTION = re.compile(r"(?<![0-9])[0-9]{0,3}&?[<>]{1,3}[&|]?[ \t]*[^\s<>|;&()]*")
+
+
+def _plain_commands(text: str) -> str:
+    """``text`` with quotes, escapes and redirections removed, line by line.
+
+    Not a parser: for text Bash cannot finish reading, such as PowerShell, where
+    a backslash escapes nothing. Quotes are paired on each line, and the blanks
+    in them become ``_``."""
+    text = re.sub(r"`\r?\n", " ", text.replace("\\\n", ""))
+    paired = _LINE_QUOTED.sub(lambda m: re.sub(r"\s", "_", m[0][1:-1]), text)
+    return _REDIRECTION.sub(" ", re.sub(r"[\\'\"`^]", "", paired))
+
+
+def _lexed_commands(text: str) -> tuple[str, str]:
     """Every command in ``text`` as bash reads it, one per line: quotes and
     redirections removed, blanks inside a word as ``_``. The publication
-    patterns read this as well as the text (``docker "push"``)."""
+    patterns read this as well as the text (``docker "push"``).
+
+    Second, why the text was not read to its end, or "". The caller must refuse
+    the text then: commands after that point are missing here."""
     work = _Work()
-    lines: list[str] = []
+    # The whole text may be PowerShell that Bash happens to finish.
+    lines = [_plain_commands(text)]
     waiting = [text]
     try:
         while waiting:
@@ -2636,11 +2681,12 @@ def _lexed_commands(text: str) -> str:
             work.seen.add(current)
             work.spend(len(current))
             readings = [_ShellLexer(current, work)]
-            readings[0].run()
+            complete = readings[0].run()
             if readings[0].quotes_differ:
                 work.spend(len(current))
                 readings.append(_ShellLexer(current, work, bash_quotes=True))
-                readings[1].run()
+                complete &= readings[1].run()
+            unread = [] if complete else [current]
             for lexer in readings:
                 for words in lexer.commands:
                     lines.append(
@@ -2648,11 +2694,13 @@ def _lexed_commands(text: str) -> str:
                     )
                 waiting += lexer.braced
                 waiting += [part for part in lexer.nested if len(part) < len(current)]
-    except (_OverBudget, _UnmodelledExpansion, RecursionError):
-        # mutating_http then refuses: it lexes the same texts, on the same
-        # budget, and pays for everything charged here.
-        pass
-    return "\n".join(lines)
+                unread += lexer.unlexed
+            for part in unread:
+                work.spend(len(part))
+                lines.append(_plain_commands(part))
+    except _READING_ENDED as error:
+        return "\n".join(lines), _unfinished(error)
+    return "\n".join(lines), ""
 
 
 # Stops at a second `${{` outside quotes, so an unclosed one is not rescanned
@@ -2685,26 +2733,37 @@ def _expression_readings(text: str) -> list[str]:
     return readings
 
 
-def _http_writes(text: str) -> bool:
+def _http_reading(text: str) -> tuple[bool, str]:
     """The bash-grammar classifier behind :func:`mutating_http` (R7, R8).
 
-    Its work is bounded: past ``_WORK_LIMIT`` characters lexed or scanned, or
+    Whether it found a write; and why it could not read the text to its end, or
+    "". Its work is bounded: past ``_WORK_LIMIT`` characters lexed or scanned, or
     past Python's stack depth, the text counts as a write (R7f).
     """
     try:
-        return _classify(text, _Work())
-    except (_OverBudget, _UnmodelledExpansion, RecursionError):
-        return True
+        return _classify(text, _Work()), ""
+    except _READING_ENDED as error:
+        return False, _unfinished(error)
 
 
-def _bash_writes(text: str) -> bool:
-    try:
+def _http_writes(text: str) -> bool:
+    return any(_http_reading(text))
+
+
+def _http_finding(text: str) -> tuple[bool, str]:
+    """As :func:`_http_reading`, for the union :func:`mutating_http` describes."""
+    unread = ""
+    for reading in [text, *_expression_readings(text)]:
+        if not _floor_input_is_bounded(reading) or _mutating_http_5d416e4(reading):
+            return True, ""
         # The floor's historical join inserts spaces. Bash removes only the
         # backslash-newline, including in the middle of a word. Keep both.
-        return _http_writes(text) or ("\\\n" in text and _http_writes(_joined(text)))
-    except RecursionError:
-        # Nesting deeper than Python's stack: never fail open (R7f).
-        return True
+        for joined in dict.fromkeys([reading, _joined(reading)]):
+            writes, ended = _http_reading(joined)
+            if writes:
+                return True, ""
+            unread = unread or ended
+    return False, unread
 
 
 def mutating_http(text: str) -> bool:
@@ -2732,12 +2791,7 @@ def mutating_http(text: str) -> bool:
     GitHub may put there. Static text only: a command assembled at runtime is
     out of reach (AC1).
     """
-    return any(
-        not _floor_input_is_bounded(reading)
-        or _mutating_http_5d416e4(reading)
-        or _bash_writes(reading)
-        for reading in [text, *_expression_readings(text)]
-    )
+    return any(_http_finding(text))
 
 
 # The 5d416e4 floor runs before, and outside, the classifier's work budget.
@@ -2792,8 +2846,9 @@ _PWSH_WRITE_HINT = re.compile(
 # an option in an array. Bash options are read by mutating_http.
 _PWSH_ALIAS_WRITE_HINT = re.compile(
     r"(?<![\w-])(?:[-–—―](?i:me|cu|cm\b)|@[A-Za-z_])|[(,]\s*['\"]?-|"
-    # The lookbehind keeps this linear on a run of dashes; an option starts a word.
-    r"(?<![\w-])['\"]?-[\w-]+['\"]?\s*,"
+    # A dash in a word counts too: $x-X is an option if $x is empty. Starting
+    # only where a word does keeps this linear on a run of dashes.
+    r"(?<![\w-])\w*-[\w-]+['\"]?\s*,"
 )
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
 # The name after an invocation operator, up to a blank outside "...".
@@ -3533,10 +3588,22 @@ def _ack_regex(workflows: dict[str, Any]) -> str | None:
     return None
 
 
-def _publication_texts(texts: list[str]) -> list[str]:
-    """``texts``, each also with its expression literals and as lexed words."""
+def _publication_texts(texts: list[str]) -> tuple[list[str], list[str]]:
+    """``texts``, each also with its expression literals and as lexed words; and
+    why any of them could not be read to its end, which must refuse them all."""
     read = [r for text in texts for r in [text, *_expression_readings(text)]]
-    return read + [_lexed_commands(reading) for reading in read]
+    lexed = [_lexed_commands(reading) for reading in read]
+    unread = [ended for _, ended in lexed if ended]
+    if any(
+        len(_WORKFLOW_LITERAL.findall(match[1])) > _MAX_EXPRESSION_READINGS
+        for text in texts
+        for match in _WORKFLOW_EXPRESSION.finditer(text)
+    ):
+        unread.append(
+            f"an expression in it holds more than {_MAX_EXPRESSION_READINGS} "
+            "string literals"
+        )
+    return read + [commands for commands, _ in lexed], unread
 
 
 def _budget_note(text: str) -> str:
@@ -3674,7 +3741,7 @@ def image_publication_invariants(
         for where_name, shell in shells:
             if shell is None:
                 continue
-            shell_texts = _publication_texts([shell])
+            shell_texts, unread = _publication_texts([shell])
             note = _budget_note(shell)
             where = f"{name}:{where_name} defaults.run.shell"
             hits = [
@@ -3682,8 +3749,9 @@ def image_publication_invariants(
                 for label, pattern in PUBLICATION_PATTERNS.items()
                 if any(pattern.search(reading) for reading in shell_texts)
             ]
-            if mutating_http(shell):
-                hits.append(MUTATING_HTTP_LABEL + note)
+            writes, ended = _http_finding(shell)
+            if writes:
+                hits.append(MUTATING_HTTP_LABEL)
             if mutating_powershell_http(shell):
                 hits.append(MUTATING_PWSH_LABEL + note)
             if any(
@@ -3691,6 +3759,11 @@ def image_publication_invariants(
             ):
                 hits.append("skopeo")
             reasons.extend(f"{tag} {where} contains {label}" for label in hits)
+            reasons.extend(
+                f"{tag} {where} {UNFINISHED_LABEL}: {why}"
+                for why in dict.fromkeys([*unread, ended])
+                if why
+            )
         for job_name, job in _jobs(doc).items():
             promote = name == IMAGE_WORKFLOW and job_name == PROMOTE_JOB
             smoke_job = name == IMAGE_WORKFLOW and job_name == "build-smoke"
@@ -3701,13 +3774,24 @@ def image_publication_invariants(
                 # Preserve legacy scans and add Bash's empty continuation
                 # removal for publication tool names and subcommands too.
                 continued = _raw_step_text(step).replace("\\\n", "")
-                texts = _publication_texts(
+                texts, unread = _publication_texts(
                     [text] if continued == text else [text, continued]
                 )
                 note = _budget_note(text)
                 where = f"{name}:{job_name}"
                 if any(SKOPEO_DELETE.search(reading) for reading in texts):
                     reasons.append(f"{tag} {where} runs skopeo delete")
+                http = [
+                    _http_finding(form)
+                    for form in dict.fromkeys([text, _raw_step_text(step)])
+                    if not promote and not http_exempt
+                ]
+                # A command the scan did not reach could be any of these.
+                reasons.extend(
+                    f"{tag} {where} {UNFINISHED_LABEL}: {why}"
+                    for why in dict.fromkeys([*unread, *(ended for _, ended in http)])
+                    if why
+                )
                 if promote:
                     continue
                 uses = str(step.get("uses", ""))
@@ -3722,12 +3806,8 @@ def image_publication_invariants(
                 for label, pattern in PUBLICATION_PATTERNS.items():
                     if any(pattern.search(reading) for reading in texts):
                         reasons.append(f"{tag} {where} contains {label}")
-                if not http_exempt and (
-                    mutating_http(text) or mutating_http(_raw_step_text(step))
-                ):
-                    reasons.append(
-                        f"{tag} {where} contains {MUTATING_HTTP_LABEL}{note}"
-                    )
+                if any(writes for writes, _ in http):
+                    reasons.append(f"{tag} {where} contains {MUTATING_HTTP_LABEL}")
                 if mutating_powershell_http(text) or mutating_powershell_http(
                     _raw_step_text(step)
                 ):
