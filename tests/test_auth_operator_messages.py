@@ -56,6 +56,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
 import pytest
+from starlette.applications import Starlette
+from starlette.routing import Mount
 from starlette.testclient import TestClient
 
 from pmcp import auth as auth_mod
@@ -120,8 +122,8 @@ def test_the_registry_is_complete_and_typed() -> None:
     """The registry is the list now (no derivation to shrink): 29 members on
     the round-4 spike, each an `AuthText`, no two with the same text."""
     # +2 #341 rev 2, +1 rev 3, +6 v14 C5 (principal binding), +4 v14 C4
-    # (authorization discovery, +1 in round 1)
-    assert len(_MESSAGES) == 45, sorted(_MESSAGES)
+    # (authorization discovery, +1 in round 1), +1 #334 (strip prefix)
+    assert len(_MESSAGES) == 46, sorted(_MESSAGES)
     assert len(set(_MESSAGES.values())) == len(_MESSAGES)
     assert all(type(v) is AuthText for v in _MESSAGES.values())
     assert _MESSAGES["KEY_CANNOT_VERIFY_TOKEN"] == (
@@ -858,10 +860,11 @@ def test_the_site_check_sees_every_site() -> None:
                 counts["raise"] += 1
             if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_reject":
                 counts["_reject"] += 1
-    assert counts == {"raise": 55, "_reject": 7}, (
+    assert counts == {"raise": 56, "_reject": 7}, (
         counts
     )  # +2 #341 r2, +1 r3, +1 #297 r20 (pyjwt_text registry guard), +7 v14 C5,
-    # +4 v14 C4 (authorization discovery, +1 in round 1), +1 #350 (port 0)
+    # +4 v14 C4 (authorization discovery, +1 in round 1), +1 #350 (port 0),
+    # +1 #334 (strip prefix)
 
 
 _STATIC_SHAPES = {
@@ -1373,11 +1376,155 @@ def test_readme_prefixed_metadata_url_404s_behind_a_stripping_proxy() -> None:
     # What a proxy that strips `/pmcp` forwards:
     assert client.get("/.well-known/oauth-protected-resource").status_code == 404
     # ...and the route is still mounted, at the URL's literal path only. This
-    # is the behaviour the follow-up (Consiliency/pmcp#334) changes; its fix
-    # must invert the 404 above.
+    # is the default; `protected_resource_metadata_strip_prefix`
+    # (Consiliency/pmcp#334) is what inverts the 404 above, tested below.
     response = client.get("/pmcp/.well-known/oauth-protected-resource")
     assert response.status_code == 200
     assert response.json()["resource"] == "https://pub.example/pmcp/mcp"
+
+
+_PREFIXED_META = "https://pub.example/pmcp/.well-known/oauth-protected-resource"
+_SERVED_META = "/.well-known/oauth-protected-resource"
+
+
+def _stripping_proxy(app: Any) -> Any:
+    """What `location /pmcp/ { proxy_pass http://pmcp/; }` does: the prefix is
+    gone from the path, and nothing tells the app that it was there."""
+
+    async def proxy(scope: Any, receive: Any, send: Any) -> None:
+        assert scope["type"] == "http" and scope["path"].startswith("/pmcp/")
+        path = scope["path"][len("/pmcp") :]
+        rewritten = {**scope, "path": path, "raw_path": path.encode()}
+        await app(rewritten, receive, send)
+
+    return proxy
+
+
+#: Each way a request for `/pmcp/...` reaches PMCP, as a client of the public
+#: address. `server-root-path` is `uvicorn --root-path`: the app is not
+#: mounted, and the server puts the prefix in both `path` and `root_path`.
+_FRONTS: dict[str, Callable[[Any], TestClient]] = {
+    "stripping-proxy": lambda app: TestClient(_stripping_proxy(app)),
+    "mount": lambda app: TestClient(Starlette(routes=[Mount("/pmcp", app=app)])),
+    "server-root-path": lambda app: TestClient(app, root_path="/pmcp"),
+}
+
+
+def _behind(front: str, **overrides: Any) -> TestClient:
+    kwargs = {
+        "resource_server_audience": "https://pub.example/pmcp/mcp",
+        "protected_resource_metadata_url": _PREFIXED_META,
+        **overrides,
+    }
+    return _FRONTS[front](_client(**kwargs).app)
+
+
+@pytest.mark.parametrize("front", sorted(_FRONTS))
+def test_strip_prefix_makes_the_advertised_metadata_url_answer(front: str) -> None:
+    """Consiliency/pmcp#334, as a client does it: read the 401, then fetch the
+    URL it names through the same front."""
+    client = _behind(front, protected_resource_metadata_strip_prefix="/pmcp")
+    challenged = client.post("/pmcp/mcp", json={})
+    assert challenged.status_code == 401
+    parsed = parse_www_authenticate(challenged.headers["www-authenticate"])
+    assert parsed is not None and parsed.resource_metadata_url == _PREFIXED_META
+    response = client.get(_PREFIXED_META.removeprefix("https://pub.example"))
+    assert response.status_code == 200
+    assert response.json()["resource"] == "https://pub.example/pmcp/mcp"
+
+
+@pytest.mark.parametrize("front", sorted(_FRONTS))
+def test_without_strip_prefix_the_advertised_metadata_url_still_404s(
+    front: str,
+) -> None:
+    """The default is unchanged behind every front, and no request header
+    stands in for the option."""
+    client = _behind(front)
+    path = "/pmcp" + _SERVED_META
+    for headers in ({}, {"X-Forwarded-Prefix": "/pmcp", "Host": "pub.example"}):
+        assert client.get(path, headers=headers).status_code == 404
+    assert client.get("/pmcp" + path).status_code == 200
+
+
+def test_strip_prefix_moves_only_the_metadata_route() -> None:
+    client = _client(
+        protected_resource_metadata_url=_PREFIXED_META,
+        protected_resource_metadata_strip_prefix="/pmcp",
+    )
+    paths = [route.path for route in client.app.routes]  # type: ignore[attr-defined]
+    assert paths == [*auth_mod.GATEWAY_ROUTE_PATHS, _SERVED_META]
+    assert client.get(_SERVED_META).status_code == 200
+    assert client.get("/pmcp" + _SERVED_META).status_code == 404
+    assert client.post(_SERVED_META).status_code == 405
+    assert client.post("/mcp", json={}).status_code == 401
+    assert client.get("/mcp").status_code == 405
+    assert client.get("/health").json()["ok"] is True
+    assert "resource" not in client.get("/metrics").text
+
+
+def test_strip_prefix_may_be_several_segments() -> None:
+    client = _client(
+        protected_resource_metadata_url="https://pub.example/a/b" + _SERVED_META,
+        protected_resource_metadata_strip_prefix="/a/b",
+    )
+    assert client.get(_SERVED_META).status_code == 200
+
+
+_BAD_STRIP_PREFIXES = {
+    "empty": "",
+    "slash": "/",
+    "no-leading-slash": "pmcp",
+    "trailing-slash": "/pmcp/",
+    "part-of-a-segment": "/pm",
+    "other-prefix": "/s3cr3t",
+    "other-case": "/PMCP",
+    "query": "/pmcp?token=s3cr3t",
+    "fragment": "/pmcp#s3cr3t",
+    "dot-segment": "/./pmcp",
+    "dot-dot-segment": "/x/../pmcp",
+    "encoded-dot-segment": "/%2e/pmcp",
+    "encoded-slash": "/pmcp%2F",
+    "encoded-letter": "/%70mcp",
+    "empty-segment": "//pmcp",
+    "whole-url": "https://pub.example/pmcp",
+    "whole-path": "/pmcp" + _SERVED_META,
+}
+
+
+@pytest.mark.parametrize("auth_mode", ["none", "resource-server"])
+@pytest.mark.parametrize("case", sorted(_BAD_STRIP_PREFIXES))
+def test_a_bad_strip_prefix_refuses_to_start(case: str, auth_mode: str) -> None:
+    with pytest.raises(ValueError) as raised:
+        _client(
+            auth_mode=auth_mode,
+            protected_resource_metadata_url=_PREFIXED_META,
+            protected_resource_metadata_strip_prefix=_BAD_STRIP_PREFIXES[case],
+        )
+    # The fixed text: neither the prefix nor the URL is in it.
+    assert str(raised.value) == AuthMessage.METADATA_STRIP_PREFIX_INVALID
+
+
+@pytest.mark.parametrize(
+    "left", ["/", "/mcp", "/mcp/", "/health", "/health/", "/metrics", "/metrics/"]
+)
+def test_a_strip_prefix_that_leaves_a_gateway_route_refuses_to_start(
+    left: str,
+) -> None:
+    """Each URL is accepted without the option: only its remainder is not."""
+    url = "https://pub.example/pmcp" + left
+    _client(protected_resource_metadata_url=url)
+    with pytest.raises(ValueError) as raised:
+        _client(
+            protected_resource_metadata_url=url,
+            protected_resource_metadata_strip_prefix="/pmcp",
+        )
+    assert str(raised.value) == AuthMessage.METADATA_STRIP_PREFIX_INVALID
+
+
+def test_a_strip_prefix_without_a_metadata_url_refuses_to_start() -> None:
+    with pytest.raises(ValueError) as raised:
+        _client(auth_mode="none", protected_resource_metadata_strip_prefix="/pmcp")
+    assert str(raised.value) == AuthMessage.METADATA_STRIP_PREFIX_INVALID
 
 
 def test_readme_rfc9728_form_with_audience_serves_the_public_resource() -> None:
@@ -1779,6 +1926,14 @@ _STARTUP_REFUSALS: dict[str, tuple[Callable[[], Any], str, type[Exception]]] = {
             protected_resource_metadata_url="https://pmcp.example/mcp",
         ),
         "METADATA_URL_NOT_SERVABLE",
+        ValueError,
+    ),
+    "METADATA_STRIP_PREFIX_INVALID": (
+        lambda: _client(
+            protected_resource_metadata_url=_META,
+            protected_resource_metadata_strip_prefix="/pmcp",
+        ),
+        "METADATA_STRIP_PREFIX_INVALID",
         ValueError,
     ),
     "AUTHORIZATION_SERVER_ISSUER_INVALID": (
