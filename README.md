@@ -1914,8 +1914,9 @@ Notes:
   `server_env:` sets the variable that a local server reads its key from (its
   `env_var`), and only the manifest defines the server, a stored key takes its
   place. If that server requires a key and none it accepts is stored, only a
-  tool call or `gateway.describe` starts it with the overlay's value, and
-  neither does if it is in `autoStart`: `gateway.connect_server` and
+  tool call or `gateway.describe` starts it with the overlay's value (after a
+  crash, pmcp restarts it itself), and neither does if it is in `autoStart`:
+  `gateway.connect_server` and
   `gateway.restart_server` answer `missing_auth` and stop the server if it runs,
   and `gateway.provision` answers `missing_auth` if it is not running. For a
   server like this one, put its env in the `.mcp.json` `mcpServers` entry.
@@ -2381,9 +2382,9 @@ at the next restart of the server, without restarting the gateway.
   a stored key that is now deleted from every layer, and has no other key it
   accepts stored, `gateway.connect_server` and `gateway.restart_server` stop it
   also when the overlay's reference that would replace the key cannot be
-  resolved. `gateway.refresh` leaves it running only if that failure is known
-  without calling `op` (an unsupported form, no usable token file); otherwise it
-  stops it.
+  resolved. `gateway.refresh` leaves it running only if that failure shows before
+  pmcp looks for `op` (such as an unsupported form or no usable token file);
+  otherwise, also when `op` is missing, it stops it.
 - **Remote servers**: a reference in a remote header is refused in this
   release.
 - **Agent-registered servers** (`gateway.register_discovered_server`) never
