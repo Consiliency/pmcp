@@ -1522,7 +1522,13 @@ restart: to the tenant store, the project `.env` and `.env.pmcp`, then the
 server's legacy key (for Bright Data, `API_TOKEN` after `BRIGHTDATA_API_TOKEN`).
 If the key is gone from every layer, `gateway.restart_server` and
 `gateway.connect_server` stop a running instance of that server and report
-`missing_auth`, and `gateway.refresh` stops it too.
+`missing_auth`, and `gateway.refresh` stops it too. If your own manifest overlay
+sets the key variable of a server under `server_env`, and no config file has the
+server, `gateway.restart_server` and `gateway.connect_server` still stop an
+instance that runs with the deleted key and report `missing_auth`; the next
+`gateway.connect_server` starts it with the overlay's value. `gateway.refresh`
+stops the instance too, unless that value is a secret reference that cannot be
+resolved: it then leaves the instance running with the deleted key.
 
 In 3.1.0 through 4.0.1 only those three calls read the store again: a lazy
 server's first start (its first tool call) reuses the credential resolved at the
