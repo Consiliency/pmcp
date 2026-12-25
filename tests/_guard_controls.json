@@ -575,6 +575,42 @@
    "tests/test_workflow_guards.py::test_text_bash_cannot_finish_is_still_read_for_publication"
   ]
  },
+ "N-printed-here-document": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                self.nested.append(re.sub(r\"\\\\(\\n|([$`\\\\]))\", r\"\\2\", text))\n",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_here_document_script_is_read_after_its_escapes"
+  ]
+ },
+ "N-printed-split-tool": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                    re.sub(r\"[\\\\'\\\"]\", \"\", printed)\n",
+    "                    printed\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_what_a_substitution_prints_is_read_as_a_command"
+  ]
+ },
+ "N-printed-words": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "if any(word.quoted for word in command) and _TOOL_WORD.search(\n                    re.sub(r\"[\\\\'\\\"]\", \"\", printed)\n                ):",
+    "if False:"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_what_a_substitution_prints_is_read_as_a_command"
+  ]
+ },
  "N-publication-as-written": {
   "edits": [
    [
@@ -617,7 +653,9 @@
     "if False:"
    ]
   ],
-  "killers": []
+  "killers": [
+   "tests/test_workflow_guards.py::test_both_quote_readings_of_a_parameter_word_are_needed"
+  ]
  },
  "N-range-continuation": {
   "edits": [
