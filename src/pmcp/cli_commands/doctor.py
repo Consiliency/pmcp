@@ -835,26 +835,25 @@ def collect_gateway_secret_refs(
 
     From its ``/health`` answer (which pmcp does not authenticate): only known
     enum values are shown, whatever the answer holds. ``None``: nothing
-    answered.
+    answered, or the gateway URL is one that pmcp does not ask.
     """
-    from pmcp.cli_commands.secrets import PROXY_LOGIN
+    from pmcp.cli_commands.secrets import PROXY_LOGIN, queried_gateway_url
     from pmcp.secret_refs import SECRET_REFS_CAPABILITY
 
     diagnostics = (health or {}).get("gateway_diagnostics")
     report = diagnostics.get("secret_refs") if isinstance(diagnostics, dict) else None
     if not isinstance(diagnostics, dict) or not isinstance(report, dict):
+        if health is not None:
+            why = f"{PROXY_LOGIN}, or what answered is not a pmcp with op:// references"
+        elif queried_gateway_url() is None:
+            why = "the gateway URL is not usable, so no gateway was asked"
+        else:
+            why = "nothing answered there"
         return [
             (
                 "secret_refs",
                 "ok",
-                "Gateway: /health gave no secret_refs report ("
-                + (
-                    "nothing answered there"
-                    if health is None
-                    else f"{PROXY_LOGIN}, or what answered is not a pmcp with "
-                    "op:// references"
-                )
-                + ").",
+                f"Gateway: /health gave no secret_refs report ({why}).",
             )
         ]
     capabilities = diagnostics.get("capabilities")

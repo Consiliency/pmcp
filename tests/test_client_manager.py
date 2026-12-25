@@ -2595,8 +2595,9 @@ class TestParallelConnections:
 
     @pytest.mark.asyncio
     async def test_request_ids_are_not_reused_across_reconnects(self) -> None:
-        """So that a late cancel or answer for the old connection's request
-        cannot be taken for the new one's."""
+        """So that a late cancel or answer for the old connection's request is
+        not taken for the new one's. Ids are random, so reuse is unlikely, not
+        impossible: about 1 in 2 billion here."""
         manager = ClientManager()
         config = ResolvedServerConfig(
             name="srv",

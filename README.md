@@ -699,7 +699,13 @@ downstream server can affect other clients using the same PMCP gateway.
 MCP task IDs are downstream server identifiers and remain distinct from PMCP
 pending request IDs such as `server::local_id`. Use `gateway.cancel` only for
 PMCP request IDs from `gateway.list_pending`; use `gateway.tasks_cancel` for MCP
-task IDs. Task records are transient in-memory gateway state. PMCP can bind
+task IDs. The number in `server::local_id` is a handle of pmcp's own, not the id
+that was sent to the server. `gateway.tasks_cancel` answers `ok: true` only when
+the task is over. `ok: false` with `status: "unconfirmed"` means the server did
+not confirm the cancel and the task may still be running: check it with
+`gateway.tasks_get`, or cancel it again.
+
+Task records are transient in-memory gateway state. PMCP can bind
 visibility to the server and requestor context it observes, but unauthenticated
 local transports cannot provide cross-user authorization isolation.
 
