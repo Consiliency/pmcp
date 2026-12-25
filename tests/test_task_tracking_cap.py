@@ -424,8 +424,9 @@ async def _cancel_task_payload(m: ClientManager, r: dict[Any, Any]) -> None:
 
 async def _cancel_task_synthesized(m: ClientManager, r: dict[Any, Any]) -> None:
     _put(m._tasks, "tasks", "t", "working")
-    r[("tasks", "tasks/cancel")] = {}  # no task: pmcp records "cancelled" itself
-    await m.cancel_task("tasks", "t")
+    # no task: a teardown lets the task go, so pmcp records "cancelled" itself
+    r[("tasks", "tasks/cancel")] = {}
+    await m.cancel_active_tasks("tasks")
 
 
 async def _teardown_cancel(m: ClientManager, r: dict[Any, Any]) -> None:

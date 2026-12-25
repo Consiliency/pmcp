@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import os
@@ -41,6 +42,7 @@ from pmcp.client.manager import (
     _truncate_description,
 )
 from pmcp.env_store import write_env_file
+from pmcp.errors import StdioLineLimitExceeded
 from pmcp.remote_auth import MissingRemoteHeaderAuthError
 from pmcp.types import (
     LimitsPolicy,
@@ -1217,7 +1219,7 @@ class TestRemoteSendRequest:
         )
         await asyncio.sleep(0)
 
-        pending = managed.pending_requests[1]
+        (pending,) = managed.pending_requests.values()
         pending.future.set_result({"tools": []})
 
         result = await request_task
@@ -1488,27 +1490,28 @@ class TestRemoteConnectSseHeaders:
         ]
         mock_streamable_http_client.assert_not_called()
 
-    def test_remote_headers_passes_tenant_context_to_resolver(self) -> None:
+    def test_the_gateways_remote_headers_have_no_tenant(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No caller ever had a tenant to pass (Consiliency/pmcp#353): the
+        path takes none, and a tenant store fills no header of the gateway."""
+        assert list(inspect.signature(_remote_headers).parameters) == [
+            "server_name",
+            "config",
+            "project_root",
+        ]
+        monkeypatch.delenv("PMCP_TEST_TOKEN", raising=False)
+        store = tmp_path / ".pmcp" / "tenants" / "tenant-a" / "pmcp.env"
+        store.parent.mkdir(parents=True)
+        store.write_text("PMCP_TEST_TOKEN=tenant-secret\n", encoding="utf-8")
         config = RemoteMcpServerConfig(
             type="streamable-http",
             url="https://example.com/mcp",
             headers={"Authorization": "Bearer ${PMCP_TEST_TOKEN}"},
         )
 
-        with patch("pmcp.client.manager.resolve_remote_headers_for_tenant") as resolver:
-            resolver.return_value.resolved_headers = {
-                "Authorization": "Bearer tenant-secret"
-            }
-            resolver.return_value.missing_env_vars = []
-            headers = _remote_headers("remote-http", config, tenant_id="tenant-a")
-
-        assert headers == {"Authorization": "Bearer tenant-secret"}
-        resolver.assert_called_once_with(
-            config.headers,
-            server_name="remote-http",
-            tenant_id="tenant-a",
-            project_root=None,
-        )
+        with pytest.raises(MissingRemoteHeaderAuthError):
+            _remote_headers("remote-http", config, project_root=tmp_path)
 
 
 class TestRemoteConnectTransportDispatch:
@@ -2582,7 +2585,9 @@ class TestParallelConnections:
         assert manager._background_tasks == set()
 
     @pytest.mark.asyncio
-    async def test_request_ids_are_monotonic_across_reconnects(self) -> None:
+    async def test_request_ids_are_not_reused_across_reconnects(self) -> None:
+        """So that a late cancel or answer for the old connection's request
+        cannot be taken for the new one's."""
         manager = ClientManager()
         config = ResolvedServerConfig(
             name="srv",
@@ -2608,7 +2613,7 @@ class TestParallelConnections:
                 name="srv", status=ServerStatusEnum.ONLINE, tool_count=0
             ),
         )
-        assert await send_and_leave_pending(first) == 1
+        earlier = await send_and_leave_pending(first)
 
         second = ManagedClient(
             config=config,
@@ -2618,7 +2623,7 @@ class TestParallelConnections:
                 name="srv", status=ServerStatusEnum.ONLINE, tool_count=0
             ),
         )
-        assert await send_and_leave_pending(second) == 2
+        assert await send_and_leave_pending(second) != earlier
 
     @pytest.mark.asyncio
     async def test_stale_cancel_does_not_cancel_replacement_request(self) -> None:
@@ -2646,7 +2651,6 @@ class TestParallelConnections:
             timeout_ms=30000,
             future=old_future,
         )
-        manager._request_counters["srv"] = 1
 
         new_future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         new = ManagedClient(
@@ -4091,6 +4095,7 @@ class TestReadStdoutFailureSurfacing:
         err = f1.exception()
         assert err is not None and "stdout line limit" in str(err)
         assert not isinstance(err, ConnectionError)
+        assert type(err) is StdioLineLimitExceeded and err.limit_bytes == 50
         # Request 2 arrived AFTER the oversized line and was processed normally —
         # proving the stream stayed aligned and the server was not torn down.
         assert f2.done() and f2.result() == {"ok": True}
@@ -7092,8 +7097,10 @@ async def test_c04_gateway_cancel_sends_exactly_one_notification() -> None:
         interval=0.005,
         message="request never registered",
     )
-    req_id = next(iter(managed.pending_requests))
-    status, _m, _s, _e = await mgr.cancel_request(f"srv::{req_id}", force=True)
+    ((wire_id, pending),) = managed.pending_requests.items()
+    status, _m, _s, _e = await mgr.cancel_request(
+        f"srv::{pending.request_id}", force=True
+    )
     assert status == "cancelled"
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -7102,6 +7109,7 @@ async def test_c04_gateway_cancel_sends_exactly_one_notification() -> None:
         f for f in _sent_frames(managed) if f.get("method") == "notifications/cancelled"
     ]
     assert len(notifs) == 1, f"expected exactly one cancelled notification: {notifs}"
+    assert notifs[0]["params"]["requestId"] == wire_id
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,9 @@ import copy
 import importlib.util
 import json
 import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -144,3 +147,140 @@ def test_stale_attempt_names_full_rerun_recovery(
 ) -> None:
     with pytest.raises(AssertionError, match="re-run all jobs"):
         evaluate(binding, monkeypatch, {"identity": {}})
+
+
+# --- the embedded scripts as the runner starts them (Consiliency/pmcp#435) ----
+#
+# A step fails on any nonzero exit, whatever the exception was, so these run
+# each script in its own interpreter instead of catching one exception type.
+
+IDENTITY_REASON = "scope identity mismatch; re-run all jobs in a new attempt"
+READS_NEEDS = "json.loads(os.environ['NEEDS_JSON'])"
+READS_DECISION = "json.loads(os.environ['SCOPE_DECISION'])"
+CHECKS_JOB_SET = "assert set(needs) == set(jobs)"
+CHECKS_RESULT = "assert needs[job]['result'] == expected"
+CHECKS_REASON = "assert decision['reason'] =="
+
+
+def run_embedded(job: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", "-B", "-"],
+        input=embedded(job),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def scope_decision() -> str:
+    result = run_embedded("ci-scope")
+    assert result.returncode == 0, result.stderr
+    output = Path(os.environ["GITHUB_OUTPUT"]).read_text()
+    return output.split("decision=")[-1].strip()
+
+
+def assert_gate_refuses_at(control: str) -> str:
+    """The gate exits nonzero, and at the line holding ``control``."""
+    result = run_embedded("ci-required")
+    assert result.returncode != 0, result.stdout
+    assert "FULL gate satisfied" not in result.stdout
+    line = int(re.findall(r'File "<stdin>", line (\d+)', result.stderr)[-1])
+    # A statement may span lines; the traceback names its first or its last.
+    source = "\n".join(embedded("ci-required").splitlines()[line - 1 : line + 2])
+    assert control in source, result.stderr
+    return result.stderr
+
+
+@pytest.fixture
+def gate_env(binding: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> str:
+    """A satisfied gate: each test below changes exactly one input of it."""
+    decision = scope_decision()
+    monkeypatch.setenv("SCOPE_DECISION", decision)
+    monkeypatch.setenv("NEEDS_JSON", json.dumps(binding))
+    result = run_embedded("ci-required")
+    assert result.returncode == 0, result.stderr
+    assert "FULL gate satisfied" in result.stdout
+    return decision
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("GITHUB_RUN_ATTEMPT", "2"),
+        ("GITHUB_SHA", "b" * 40),
+        ("GITHUB_RUN_ID", "124"),
+        ("GITHUB_REPOSITORY_ID", "457"),
+    ],
+)
+def test_one_mismatched_identity_field_asks_for_a_full_rerun(
+    gate_env: str, monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    # The decision was made by this run except for one field: a re-run of only
+    # the failed jobs (attempt), or another commit (SHA).
+    assert json.loads(gate_env)["identity"][field] != value
+    monkeypatch.setenv(field, value)
+    assert IDENTITY_REASON in assert_gate_refuses_at(IDENTITY_REASON)
+
+
+def test_force_full_set_only_at_the_gate_is_refused(
+    gate_env: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FORCE_FULL", "1")
+    assert_gate_refuses_at(CHECKS_REASON)
+    # The same restriction seen by both jobs is a satisfied gate.
+    monkeypatch.setenv("SCOPE_DECISION", scope_decision())
+    assert run_embedded("ci-required").returncode == 0
+
+
+@pytest.mark.parametrize("output", ["", None], ids=["empty", "absent"])
+def test_missing_scope_output_is_refused(
+    gate_env: str, monkeypatch: pytest.MonkeyPatch, output: str | None
+) -> None:
+    if output is None:
+        monkeypatch.delenv("SCOPE_DECISION")
+    else:
+        monkeypatch.setenv("SCOPE_DECISION", output)
+    assert_gate_refuses_at(READS_DECISION)
+
+
+ALL_GREEN = {job: {"result": "success"} for job in contract.FULL_JOBS}
+MALFORMED_NEEDS: dict[str, tuple[Any, str]] = {
+    "empty-text": ("", READS_NEEDS),
+    "not-json": ("{", READS_NEEDS),
+    "null": (None, CHECKS_JOB_SET),
+    "empty-map": ({}, CHECKS_JOB_SET),
+    "extra-job": ({**ALL_GREEN, "surprise": {"result": "success"}}, CHECKS_JOB_SET),
+    # A list of the job names equals the expected set, so only the entry lookup
+    # stands between it and a green gate.
+    "list-of-names": (list(contract.FULL_JOBS), CHECKS_RESULT),
+    "entry-without-result": ({**ALL_GREEN, "test": {"outputs": {}}}, CHECKS_RESULT),
+    "entry-null": ({**ALL_GREEN, "test": None}, CHECKS_RESULT),
+    "entry-is-text": ({**ALL_GREEN, "test": "success"}, CHECKS_RESULT),
+    "result-is-a-list": ({**ALL_GREEN, "test": {"result": ["success"]}}, CHECKS_RESULT),
+    "result-is-true": ({**ALL_GREEN, "test": {"result": True}}, CHECKS_RESULT),
+}
+
+
+@pytest.mark.parametrize("case", MALFORMED_NEEDS)
+def test_malformed_needs_are_refused(
+    gate_env: str, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    needs, control = MALFORMED_NEEDS[case]
+    text = needs if isinstance(needs, str) else json.dumps(needs)
+    monkeypatch.setenv("NEEDS_JSON", text)
+    assert_gate_refuses_at(control)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [c for c, (needs, _) in MALFORMED_NEEDS.items() if not isinstance(needs, str)],
+)
+def test_the_reference_never_accepts_what_the_embedded_gate_refuses(case: str) -> None:
+    # The embedded script is the authority. The reference may answer False or
+    # raise on a malformed entry, but must not say yes.
+    accepted = False
+    try:
+        accepted = contract.validate_results("pull_request", MALFORMED_NEEDS[case][0])
+    except (AttributeError, TypeError):
+        pass
+    assert accepted is False

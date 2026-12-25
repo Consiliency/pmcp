@@ -358,13 +358,14 @@ def test_a_rule_reads_the_text_exactly_as_it_was(
     [
         ("sid\nabc", "\nsid%5Cnabc"),
         ("https://User:Pw77@b.test/x", "%5Cnhttps%3A//User%3APw77%40b.test/x"),
-        ("token\nzz", "%5Cntoken%5Cnzz"),
+        ("token\nzz", "%5Cntoken%5Cn[REDACTED]"),
         ("code:abc", "%5Cncode%3Aabc"),
     ],
     ids=["base", "additive", "default pattern", "any"],
 )
 def test_each_kind_of_rule_is_asked(secret: str, shown: str) -> None:
-    """In a key, where one kind of rule alone sees each of the first three."""
+    """In a key, where one kind of rule alone sees each of the first three. The
+    default pattern also withholds its word (Consiliency/pmcp#482)."""
     out = _result({f"https://a.test/w?v=1\n{secret}": 1})
     assert out == {f"https://a.test/w?v=1{shown}": 1}
 
