@@ -31,7 +31,7 @@ execute the reporting step. A hard runner kill may prevent that step too.
 
 The suite selection, default non-live/non-slow exclusions, loadfile scheduling,
 and combined 60% coverage threshold remain intact. `-n auto` is not a fixed
-worker-count guarantee. Environment selection is Python 3.12 and uv 0.13.1 for
+worker-count guarantee. Environment selection is Python 3.12 and uv 0.13.12 for
 this lane; fresh/floor installation probes keep their independent resolution.
 The reports do not establish the cause of an intermittent failure. Compare the
 same source and environment and predeclare bounded experiments before changing

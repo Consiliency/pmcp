@@ -2,7 +2,7 @@
 
 Environment alignment retains the v* tag-only trigger, full history/tags, build
 before OIDC publish before GitHub release, and the 45-minute build limit. It
-selects Python 3.12, Node 22 and uv 0.13.1, runs the complete default suite with
+selects Python 3.12, Node 22 and uv 0.13.12, runs the complete default suite with
 loadfile xdist and combined coverage >=60%, and audits the locked dependency
 export excluding the unpublished project. A tag audit failure blocks every later
 job, including a future image call, regardless of PR advisory policy.

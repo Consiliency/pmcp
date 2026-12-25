@@ -400,3 +400,64 @@ def test_the_summary_adds_nothing_to_complete_or_refused_evidence(
 def test_the_probe_docstring_does_not_describe_the_removed_startup_scan() -> None:
     text = (REPO_ROOT / ".github" / "probe" / "p1_probe_server.py").read_text()
     assert "SIGKILL" not in text and "orphan" not in text
+
+
+# --- one uv version everywhere ------------------------------------------------
+
+
+def _uv_docs() -> dict[str, Any]:
+    return {
+        path.name: yaml.safe_load(path.read_text())
+        for path in sorted(_WORKFLOWS.glob("*.y*ml"))
+    }
+
+
+_DOCKERFILE = (REPO_ROOT / "Dockerfile").read_text()
+
+
+def test_every_committed_uv_pin_is_the_expected_version() -> None:
+    assert cw.uv_pin_invariants(_uv_docs(), _DOCKERFILE) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "job"),
+    [
+        (name, job)
+        for name, doc in _uv_docs().items()
+        for job, body in doc["jobs"].items()
+        if any("setup-uv@" in str(s.get("uses", "")) for s in body.get("steps", []))
+    ],
+)
+@pytest.mark.parametrize("version", [None, "latest", "0.13.1"])
+def test_a_moved_or_missing_uv_version_is_rejected(
+    name: str, job: str, version: str | None
+) -> None:
+    docs = _uv_docs()
+    (step,) = [
+        s
+        for s in docs[name]["jobs"][job]["steps"]
+        if "setup-uv@" in str(s.get("uses", ""))
+    ]
+    if version is None:
+        step["with"].pop("version")
+    else:
+        step["with"]["version"] = version
+    (reason,) = cw.uv_pin_invariants(docs, _DOCKERFILE)
+    assert reason.startswith("[uv]") and f"{name}:{job}" in reason
+
+
+@pytest.mark.parametrize(
+    "dockerfile",
+    [
+        "FROM python\n",
+        "RUN pip install uv\n",
+        "RUN pip install uv==0.13.1\n",
+        f"{_DOCKERFILE}RUN pip install uv==0.13.1\n",
+        f"{_DOCKERFILE}RUN pip install --upgrade uv\n",
+    ],
+)
+def test_a_moved_or_missing_dockerfile_uv_pin_is_rejected(
+    dockerfile: str,
+) -> None:
+    (reason,) = cw.uv_pin_invariants(_uv_docs(), dockerfile)
+    assert reason.startswith("[uv]") and "Dockerfile" in reason

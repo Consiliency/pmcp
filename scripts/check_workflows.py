@@ -7,7 +7,7 @@ breaks, and the worst mutants are silent — changing the tag filter ``v*`` to
 ``V*`` leaves a valid workflow that simply never runs, so there is no red X
 anywhere and a version sits tagged-but-unshipped.
 
-Four independent checks run here:
+These independent checks run here:
 
 ``all_uses_are_sha_pinned``
     Every remote ``uses:`` in every workflow *and* in every local composite
@@ -19,6 +19,8 @@ Four independent checks run here:
 ``timeout_invariants``
     Asserts every job in every workflow carries a sane ``timeout-minutes``
     (Consiliency/pmcp#187: the GitHub default is six hours).
+``uv_pin_invariants``
+    Every ``setup-uv`` step and the Dockerfile install the same, exact uv.
 ``job_set_drift``
     Compares the job set of each changed workflow against its base revision
     and fails on any job that disappeared. This is the only guard against a
@@ -109,6 +111,12 @@ EXPECTED_USES = {
         "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
     ],
 }
+# The one uv version, for every setup-uv step and the Dockerfile. Any re-pin must
+# stay >= 0.13.10: GHSA-hq85-5cpj-mr62 affects < 0.13.4, and its release notes
+# say 0.13.10 fixes GHSA-vjvj-3m3f-fgmm. Prefer a version whose checksum the
+# pinned setup-uv commit already holds: for any other, setup-uv takes the
+# checksum from the version manifest it downloads, and fails if there is none.
+EXPECTED_UV_VERSION = "0.13.12"
 # Jobs whose execution must not be made conditional or best-effort, at job
 # level *or* step level. `build` is in the set: an `if:` that skips it skips
 # `publish` through `needs`, and the tag push concludes **green** — the same
@@ -323,10 +331,10 @@ def release_invariants(doc: Any) -> list[str]:
         for step in build.get("steps", [])
         if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
     ]
-    # Any re-pin must stay >= 0.13.10: GHSA-hq85-5cpj-mr62 affects < 0.13.4, and
-    # its release notes say 0.13.10 fixes GHSA-vjvj-3m3f-fgmm. The setup-uv pin
-    # must know the checksum of the version, or it is not verified.
-    if len(uv_steps) != 1 or uv_steps[0].get("with", {}).get("version") != "0.13.12":
+    if (
+        len(uv_steps) != 1
+        or uv_steps[0].get("with", {}).get("version") != EXPECTED_UV_VERSION
+    ):
         reasons.append("[release] uv tool version must remain pinned")
 
     if build.get("outputs") != {"bundle_id": "${{ steps.upload.outputs.artifact-id }}"}:
@@ -1103,6 +1111,43 @@ def validation_concurrency_invariants(doc: Any, path: Path) -> list[str]:
             + str(path)
         ]
     return []
+
+
+def uv_pin_invariants(workflows: dict[str, Any], dockerfile: str | None) -> list[str]:
+    """Every setup-uv step and the Dockerfile install ``EXPECTED_UV_VERSION``.
+
+    Without a ``version:``, setup-uv installs the latest uv, so a job's tool
+    would change with no commit here. ``dockerfile`` is ``None`` for a tree
+    without one: a deleted Dockerfile fails its own image build.
+    """
+    reasons = []
+    for name, doc in sorted(workflows.items()):
+        for job_name, job in _jobs(doc).items():
+            for step in _steps(job):
+                if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                    continue
+                version = _with(step).get("version")
+                if version != EXPECTED_UV_VERSION:
+                    reasons.append(
+                        f"[uv] {name}:{job_name} sets uv version {version!r}, "
+                        f"expected {EXPECTED_UV_VERSION!r}"
+                    )
+    if dockerfile is None:
+        return reasons
+    # `pip install` arguments that name uv itself; `uv pip install` uses it.
+    commands = re.findall(r"(?<!uv )\bpip3? install\b([^&|;\n]*)", _joined(dockerfile))
+    installs = [
+        word
+        for command in commands
+        for word in command.replace('"', "").replace("'", "").split()
+        if re.match(r"uv(?![\w-])", word)
+    ]
+    if installs != [f"uv=={EXPECTED_UV_VERSION}"]:
+        reasons.append(
+            f"[uv] the Dockerfile installs {installs or 'no uv'}, expected exactly "
+            f"uv=={EXPECTED_UV_VERSION}"
+        )
+    return reasons
 
 
 def diagnostic_invariants(doc: Any) -> list[str]:
@@ -1972,6 +2017,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2a. guarded image publication — across every workflow at once.
     failures.extend(image_publication_invariants(docs))
+
+    # The uv version, in every workflow and the Dockerfile.
+    dockerfile = Path("Dockerfile")
+    failures.extend(
+        uv_pin_invariants(
+            docs, dockerfile.read_text() if dockerfile.is_file() else None
+        )
+    )
 
     # 2b. SHA pinning — raw text, every workflow AND every local action. Wired
     # here, not only into pytest: the evidence loop runs this CLI.
