@@ -491,8 +491,9 @@ def _names_a_tool(node: ast.AST) -> bool:
 _TEXTS_BY_FIELD = {
     ("manager", "_CANCEL_NOT_CONFIRMED"): "message",
     ("manager", "return"): "message",
-    # `_StartInterrupted`: `gateway.health` shows it as the server's error.
-    ("manager", "super().__init__"): "error",
+    # `gateway.health` shows it as the server's error; a call whose start it
+    # ended gets it in `message` and `errors`.
+    ("manager", "_INTERRUPTED"): "error",
     # Sent to the downstream server, not to the caller, so it stays dotted.
     ("manager", "self._schedule_cancelled_notification"): None,
     ("auth", "follow_up"): "next_step",
