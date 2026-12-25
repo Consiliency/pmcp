@@ -1923,6 +1923,9 @@ class ManagedClient:
     # this connection (`_fail_sse_overflow`). The connection is finished from
     # then on: its reader has stopped.
     sse_overflow_limit: int | None = None
+    # Set once this connection's reader has stopped, for whatever reason:
+    # nothing can answer on it any more.
+    reader_ended: bool = False
     status: ServerStatus = field(
         default_factory=lambda: ServerStatus(
             name="",
@@ -4795,6 +4798,16 @@ class ClientManager:
             # Nothing is awaited from here to the caller's ONLINE.
             raise SseEventLimitExceeded(managed.sse_overflow_limit)
         self._refuse_if_superseded()
+        if managed.reader_ended:
+            # The connection closed after `tools/list` was answered. What it
+            # left unanswered reads as "not supported" above, and the reader
+            # saw a connection that was not ONLINE yet, so nothing else
+            # reports it. After the two causes above, which also stop the
+            # reader and say more.
+            raise ConnectionError(
+                f"Server {name} closed its connection while it was listing its "
+                "tools, resources and prompts"
+            )
 
         indexed = self._index_tools(name, listings["tools"] or [])
 
@@ -6023,6 +6036,7 @@ class ClientManager:
             read_failure_reason = f"stdout read error: {describe_exception(e)}"
             logger.warning(f"[{name}] {read_failure_reason}")
         finally:
+            managed.reader_ended = True
             # Mark server as offline when stdout closes
             # Only warn if status was ONLINE (unexpected disconnect)
             # If status is already OFFLINE, it's a graceful shutdown
@@ -6265,6 +6279,7 @@ class ClientManager:
             else:
                 logger.debug(f"[{name}] SSE read error: {describe_exception(e)}")
         finally:
+            managed.reader_ended = True
             if managed.status.status == ServerStatusEnum.ONLINE:
                 logger.warning(f"Server {name} disconnected unexpectedly")
                 managed.status.status = ServerStatusEnum.ERROR
