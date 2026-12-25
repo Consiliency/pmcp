@@ -967,14 +967,19 @@ def test_the_rewrite_refuses(data: bytes, reason: str) -> None:
 
 @pytest.fixture
 def gateway(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
-    state: dict[str, Any] = {"payload": _health(), "paths": [], "headers": []}
+    state: dict[str, Any] = {
+        "payload": _health(),
+        "status": 200,
+        "paths": [],
+        "headers": [],
+    }
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             state["paths"].append(self.path)
             state["headers"].append(dict(self.headers))
             body = json.dumps(state["payload"]).encode()
-            self.send_response(200)
+            self.send_response(state["status"])
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1032,6 +1037,207 @@ def test_the_command_end_to_end(
     assert host.store.read_bytes() == MIGRATED.encode()
     assert set(gateway["paths"]) == {"/health"}
     assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+# --- which gateway answered (Consiliency/pmcp#501) ----------------------------------
+
+#: Every part of a gateway URL that can carry a credential.
+_URL_SECRETS = ("userpart", "passpart", "pathpart", "querypart", "fragpart")
+
+
+def _credentialed_gateway(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Put a credential in every part of the gateway URL that can hold one;
+    the URL pmcp asks, which holds none."""
+    base = os.environ["PMCP_GATEWAY_URL"].removesuffix("/mcp")
+    netloc = base.removeprefix("http://")
+    monkeypatch.setenv(
+        "PMCP_GATEWAY_URL",
+        f"http://userpart:passpart@{netloc}/pathpart?token=querypart#fragpart",
+    )
+    return f"{base}/health"
+
+
+def _names_only(out: dict[str, Any], url: str) -> None:
+    text = json.dumps(out)
+    assert out["gateway_url"] == url
+    assert not [part for part in _URL_SECRETS if part in text], text
+    if not out["ok"]:
+        assert url in out["error"], out
+
+
+def _set(h: Host, scope: str = "user", value: str = REF) -> dict[str, Any]:
+    args = argparse.Namespace(key=NAMESPACED, value=value, scope=scope, project=h.root)
+    return _run(secrets.run_secrets_set(args))
+
+
+@pytest.mark.parametrize("command", ["set", "migrate-op"])
+@pytest.mark.parametrize(
+    ("report", "refused"),
+    [
+        ({}, False),
+        ({"capable": False}, True),
+        ({"shadowed_names": None}, True),
+        ({"shadowed_names": [NAMESPACED]}, True),
+    ],
+)
+def test_a_result_and_a_refusal_name_the_gateway_that_was_asked(
+    ready: Host,
+    gateway: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    report: dict[str, Any],
+    refused: bool,
+) -> None:
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    url = _credentialed_gateway(monkeypatch)
+    gateway["payload"] = _health(**report)
+    out = _set(ready) if command == "set" else _migrate(ready, MAPS)
+    assert out["ok"] is not refused, out
+    _names_only(out, url)
+    # The gateway is not authenticated, so it is sent no credential -- also
+    # not the URL's own userinfo, which httpx would send as Basic auth.
+    assert set(gateway["paths"]) == {"/health"}
+    assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+def test_migrate_op_names_the_gateway_in_its_own_refusals(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PMCP_GATEWAY_URL", "http://userpart:passpart@h.invalid:1/mcp")
+    url = "http://h.invalid:1/health"
+    for names in (None, ["EXA_API_KEY"]):
+        _patch_health(monkeypatch, _health(remote_header_names=names))
+        _names_only(_migrate(ready, MAPS), url)
+
+    async def never(timeout_s: float = 5.0) -> Any:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(secrets, "fetch_gateway_health", never)
+    monkeypatch.setattr(migrate_op, "GATEWAY_DEADLINE_SECONDS", 0.01)
+    out = _migrate(ready, MAPS)
+    assert out["reason"] == "gateway_unreachable"
+    _names_only(out, url)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "",
+        "userpart:passpart@h.invalid/mcp",
+        "http://userpart:pass/part@h.invalid/mcp",
+        "http://[passpart/mcp",
+        "ftp://userpart:passpart@h.invalid/mcp",
+        "http:///passpart",
+        # An unescaped "/", "#" or "?" in a login: what a parser takes for the
+        # host and port is part of the credential.
+        "http://ghp_tok/en@realhost:3344/mcp",
+        "http://user:12#34@realhost:3344/mcp",
+        "http://userpart:12?passpart@h.invalid/mcp",
+    ],
+)
+@pytest.mark.parametrize("variable", ["PMCP_GATEWAY_URL", "PMCP_STATUS_SSE_URL"])
+def test_a_gateway_url_that_cannot_be_asked_is_never_quoted_or_asked(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, variable: str, configured: str
+) -> None:
+    import httpx
+
+    sent: list[str] = []
+
+    async def send(_client: Any, request: Any, **_kwargs: Any) -> Any:
+        sent.append(str(request.url))
+        raise httpx.ConnectError("no")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    monkeypatch.delenv("PMCP_GATEWAY_URL", raising=False)
+    monkeypatch.setenv(variable, configured)
+    quotable = ("userpart", "pass", "h.invalid", "ghp_tok", "realhost", "user:12")
+    for out in (_set(ready), _migrate(ready, MAPS)):
+        assert out["ok"] is False and out["gateway_url"] is None, out
+        assert f"{variable} is not a usable http(s) URL" in out["error"]
+        assert "percent-encoded" in out["error"]
+        text = json.dumps(out)
+        assert not [part for part in quotable if part in text], text
+    ok, detail, status = _run(cli._probe_http_health(1.0))  # `pmcp doctor`
+    assert (ok, status) == (False, None) and variable in detail
+    assert not [part for part in quotable if part in detail], detail
+    assert sent == []
+
+
+def _real_doctor(h: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`pmcp doctor` with its own two questions to /health."""
+    monkeypatch.setattr(cli, "_is_pmcp_system_service_active", lambda: False)
+    try:
+        _run(
+            cli.run_doctor(
+                argparse.Namespace(
+                    command="doctor",
+                    project=h.root,
+                    timeout=3.0,
+                    log_level="warn",
+                    config=None,
+                )
+            )
+        )
+    except SystemExit:
+        pass
+
+
+@pytest.mark.parametrize("status", [401, 403, 407, 302, 200])
+def test_a_proxy_that_wants_a_login_is_named_and_sent_none(
+    ready: Host,
+    gateway: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+) -> None:
+    """A login in the gateway URL is not sent, so a proxy that wants it
+    refuses: the diagnosis is that, not the gateway's version or token."""
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    url = _credentialed_gateway(monkeypatch)
+    gateway["status"] = status
+    gateway["payload"] = "please log in"
+    for out in (_set(ready), _migrate(ready, MAPS)):
+        assert out.get("reason", "gateway_not_capable") == "gateway_not_capable"
+        _names_only(out, url)
+        assert f"HTTP {status}" in out["error"]
+        assert secrets.PROXY_LOGIN in out["error"]
+        assert "service-account" not in out["error"]
+    capsys.readouterr()
+    _real_doctor(ready, monkeypatch)
+    text = capsys.readouterr().out
+    (line,) = [x for x in text.splitlines() if "gave no secret_refs report" in x]
+    assert secrets.PROXY_LOGIN in line and "nothing answered" not in line
+    if status in (401, 403, 407):
+        (line,) = [x for x in text.splitlines() if "requires authentication" in x]
+        assert secrets.PROXY_LOGIN in line and "PMCP_AUTH_TOKEN" not in line
+    assert not [part for part in _URL_SECRETS if part in text], text
+    assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+def test_a_refused_connection_says_that_nothing_answered(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    monkeypatch.setenv("PMCP_GATEWAY_URL", f"http://127.0.0.1:{port}/mcp")
+    for out in (_set(ready), _migrate(ready, MAPS)):
+        assert f"nothing answered at http://127.0.0.1:{port}/health" in out["error"]
+        assert "service-account" not in out["error"]
+    _real_doctor(ready, monkeypatch)
+    assert "report (nothing answered there)" in capsys.readouterr().out
+
+
+def test_a_command_that_asked_no_gateway_names_none(ready: Host) -> None:
+    for out in (
+        _set(ready, value="a-plain-value"),
+        _set(ready, scope="project"),
+        _migrate(ready, ["OP_CONNECT_TOKEN=" + REF]),
+    ):
+        assert "gateway_url" not in out, out
 
 
 # --- doctor -------------------------------------------------------------------------

@@ -161,11 +161,11 @@ not covered here.
 
 What stays out, by design:
 
-- the context-free shapes (`_shape_spans`), which read the base output;
-- the default and operator policy patterns: they are not matched against the
-  decoded views (owner decision; Consiliency/pmcp#482). As at depth 0, the
-  URL query rule still asks them about a percent-decoded query value of a
-  URL found in a view, which can only add redaction;
+- runs that only look random (the scored part of `_shape_spans`), which are read
+  in the base output. The policy patterns and the tokens with a fixed form were
+  left out too, until Consiliency/pmcp#482 (see "Patterns on escaped text"
+  below). As at depth 0, the URL query rule also asks the patterns about a
+  percent-decoded query value of a URL found in a view;
 - escape depth 5 and more, counted from the raw input of a public entry
   point, and non-JSON escape dialects (`\'`, `\xNN`, `\U0001F600`, `\u{…}`).
 
@@ -425,9 +425,9 @@ stays a document too. After a value (`password=x"`) only one backslash is put
 back: the others can be the value's own. The result is then an object, but a
 document inside it that quoted the value does not parse.
 
-A key with no space between it and a URL before it is not covered
+A key with no space between it and a URL with a query before it is not covered
 (`?v=1\npassword="x"`): the URL pass takes the backslash with the line, and the
-result is a string, as before. The result is also still a string when something
+result is a string, as before. After a URL without a query it is an object. The result is also still a string when something
 else in it breaks the document, such as a URL with a query right before a quote
 (Consiliency/pmcp#483), wherever that stands.
 
@@ -437,6 +437,77 @@ random, for example. Not covered: a bare number or a nested object under a
 secret key (`{"password": 12345678}`, `{"password": {"nested": "x"}}`), which are
 left visible, and `Authorization: Bearer x` at the end of a string, where the
 base pass takes the closing quote.
+
+## Patterns on escaped text (Consiliency/pmcp#482)
+
+A policy pattern used to read serialized text only as it stands, where a quote is
+`\"` and a line break is `\n`. So a pattern such as `"pin": "\w+"` did not match
+in JSON text, although it did in the same text on its own. The default patterns
+had a gap of the same kind.
+
+The patterns now also read each decoded view of the raw input, up to four layers.
+So do the tokens with a fixed form (`fixed_shape_spans`: JWTs, vendor tokens,
+prefixed tokens), which are all that `sanitize_auth_diagnostic` has of this kind.
+In a view:
+
+- the value after the match's separator is withheld, or the whole match if it has
+  none, as `_additive_spans` does. The quotes around a value stay. Of the default
+  pattern for `bearer x` and `token x` only the word after the keyword goes, and
+  a list bullet does not count as a word;
+- a character escaped as a surrogate pair is one character;
+- a configured pattern with an anchor or a lookaround (`^`, `$`, `\A`, `\Z`,
+  `(?=`, `(?!`, `(?<=`, `(?<!`) also reads each string of a JSON document on its
+  own, because in a view a quote stands where the string begins and ends.
+
+**This step comes last.** Everything else decides, restores and prints exactly what
+it did. Then the matches are carried through every recorded edit, the ones that
+put a spelling back included, and withheld in the finished text. So it can only
+write markers over text that would have been returned, and:
+
+- it does not cancel the restore of a URL tail (Consiliency/pmcp#483, whose hold is
+  unchanged: any other redaction still cancels it). A result that was an object
+  stays one;
+- in a JSON document only the contents of strings are replaced. The patterns read
+  keys too, as they do unescaped, and equal keys are numbered. A token with a
+  fixed form stays in a key, as it does unescaped;
+- a marker is never cut or replaced. Beside one, punctuation is left.
+
+`redact_configured_patterns` (resource text) reads the views in the same way, with
+the configured patterns alone.
+
+**More is withheld in JSON text**, namely what plain text already lost: the word
+after `token` or `bearer` on the next line, for example. Decoding replaces an
+escape by its character and never removes one, so it joins no words. But it does
+not know how deep a text is nested. In plain text or JSON that holds literal
+backslashes (`C:\new`, a regular expression), a `\n` or `\t` that is no escape is
+decoded as well, and a pattern can match there.
+
+**Cost.** One pattern used to read a text twice. It now also reads each view: one
+for each layer of escapes the text has, at most four. A pattern with an anchor or
+a lookaround reads the strings once more for each level of nesting, and the
+number of levels grows only with the logarithm of the size. Text without
+a backslash costs what it did, except for such a pattern on a JSON document. CPU
+grows linearly for the default patterns: from 32 KiB to 128 KiB each shape tried
+took 3.8 to 4.2 times as long. Against the version before, `redact_secrets` took
+8 to 14% longer on ordinary JSON text at 128 KiB, and up to about 45% on text
+made of nothing but matches or backslashes. An anchored pattern on text escaped
+three times added about 30%. Peak memory was 11 bytes per character on ordinary
+JSON text, and up to about 120 with an anchored pattern. **pmcp does not limit how long an
+operator's own pattern backtracks**: one that is slow on a text is slow on each of
+its views.
+
+Not covered:
+
+- a run that only looks random, when an escape hides its beginning or splits it
+  (base64 with `\/`);
+- the built-in rule for a keyword, white space and a plain word (`token`, an escaped
+  tab, `word`) in `sanitize_auth_diagnostic`. The default pattern covers it on
+  the policy surfaces;
+- a number or a structure outside strings that only a view's reading of a pattern
+  would take: replacing it would break the document;
+- an anchored pattern at the edge of a string, in text that is not one whole JSON
+  document (a cut result, or JSON inside a log line);
+- escape depth 5 and more, and escapes that JSON does not have.
 
 ## Keys that redaction makes equal (Consiliency/pmcp#409, #502)
 

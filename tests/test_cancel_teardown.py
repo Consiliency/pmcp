@@ -2207,6 +2207,11 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "cancel during the handshake; cancel during the graceful teardown",
     ),
+    ("client/manager.py", "ClientManager._start_failure", "reraises"): (
+        1,
+        "Consiliency/pmcp#302: a cancel while a failed start's exit status is "
+        "awaited abandons synchronously, then re-raises",
+    ),
     ("client/manager.py", "ClientManager._connect_remote_stream", "reraises"): (
         3,
         "pre-handoff BaseException; the two handshake handlers",
@@ -2431,6 +2436,7 @@ _TEARDOWN_ENTRIES = {
     "ClientManager._connect_with_lifecycle_lock": "_forget_withdrawn_start",
     "ClientManager._disconnect_all_unlocked._shutdown_one": "_abandon_client_io",
     "ClientManager._disconnect_all_unlocked": "_abandon_client_io",
+    "ClientManager._start_failure": "_abandon_client_io",
     "_terminate_process_tree": "_kill_process_tree_now",
 }
 

@@ -759,6 +759,10 @@ class PromptInfo(BaseModel):
     raw_metadata: dict[str, Any] | None = None
 
 
+#: The steps of starting a local server.
+StartupPhase = Literal["spawn", "initialize", "list"]
+
+
 class ServerStatus(BaseModel):
     """Status of a connected server."""
 
@@ -770,6 +774,9 @@ class ServerStatus(BaseModel):
     protocol_version: str | None = None
     server_capabilities: dict[str, Any] | None = None
     last_error: str | None = None
+    #: Where the last start of a local server failed; None when it did not, or
+    #: was refused before it began (Consiliency/pmcp#302).
+    startup_phase: StartupPhase | None = None
     last_connected_at: float | None = None
     # Health monitoring fields
     pending_request_count: int = 0  # Number of in-flight requests

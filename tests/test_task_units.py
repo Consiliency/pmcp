@@ -374,7 +374,9 @@ async def test_every_reply_path_reports_and_records_seconds(
         else {"server_name": SERVER, "task_id": "t1"}
     )
     output = await getattr(gateway, tool)(args)
-    assert output.ok, output
+    # a cancel the server did not confirm is not reported as one
+    unconfirmed = tool == "tasks_cancel" and "no-task" in shapes.values()
+    assert output.ok is not unconfirmed, output
     returned = list(getattr(output, "tasks", None) or [])
     if getattr(output, "task", None) is not None:
         returned.append(output.task)
@@ -1171,8 +1173,13 @@ async def test_the_cancel_fallback_never_reports_a_wire_duration_as_seconds() ->
         connection=None,
     )
     ok, task, _ = await manager.cancel_task(SERVER, "t1")
-    assert ok and task is not None
+    assert not ok and task is not None
     assert task.ttl in (None, 300.0) and task.poll_interval in (None, 2.5), task
+    # the fallback itself: a teardown records a task it lets go of
+    assert await manager.cancel_active_tasks(SERVER) == (1, [])
+    record = manager.get_task_record(SERVER, "t1")
+    assert record is not None and record.status == "cancelled"
+    assert (record.ttl, record.poll_interval) == (None, None), record
 
 
 @pytest.mark.asyncio

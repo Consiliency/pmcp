@@ -1143,6 +1143,87 @@ def test_every_project_scoped_input_comes_from_the_served_project(
     )
 
 
+@pytest.mark.parametrize("mode", ["served", "explicit"])
+def test_serving_b_from_a_moves_no_operator_server_into_b(
+    mode: str, roots: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Consiliency/pmcp#381: a user-scope or manifest server without ``cwd``
+    starts in the gateway's own working directory, not in the served project.
+
+    Such a server can hold the operator's credentials; started in B, it would
+    read B's ``.env``, ``.npmrc`` and ``node_modules``. ``cwd`` still moves it.
+    """
+    import json
+    from unittest.mock import AsyncMock
+
+    from pmcp.client.manager import ClientManager
+    from pmcp.config.loader import load_configs, resolve_startup_configs
+    from pmcp.manifest.loader import load_manifest
+
+    monkeypatch.delenv("PMCP_MANIFEST_PATH", raising=False)
+    home, a, b = roots["home"], roots["a"], roots["b"]
+    (home / "tools").mkdir()
+    (home / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "user-server": {"command": "true"},
+                    "user-relative": {"command": "true", "cwd": "tools"},
+                    "user-moved": {"command": "true", "cwd": str(b)},
+                }
+            }
+        )
+    )
+    overlay = home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    overlay.write_text(
+        json.dumps(
+            {
+                "servers": {
+                    "manifest-server": {
+                        "description": "An operator's local server",
+                        "keywords": ["operator"],
+                        "command": "true",
+                    }
+                }
+            }
+        )
+    )
+    _startup(roots)  # in a
+    project = b
+    if mode == "served":
+        cli.serve_project(b)
+        project = None
+
+    resolution = resolve_startup_configs(
+        load_configs(project_root=project),
+        manifest_servers=load_manifest(project_root=project).servers,
+        enabled_auto_start={"manifest-server"},
+        project_root=project,
+    )
+    configs = {c.name: c for c in resolution.eager_configs + resolution.lazy_configs}
+    spawn = AsyncMock(side_effect=RuntimeError("abort"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    def started_in(name: str) -> Path:
+        with pytest.raises(RuntimeError, match="abort"):
+            asyncio.run(
+                ClientManager(project_root=project)._connect_stdio(configs[name])
+            )
+        # None: the child inherits the gateway's own working directory.
+        return Path(spawn.call_args.kwargs["cwd"] or os.getcwd())
+
+    assert {
+        name: started_in(name)
+        for name in ("user-server", "manifest-server", "user-relative", "user-moved")
+    } == {
+        "user-server": a,
+        "manifest-server": a,
+        "user-relative": home / "tools",
+        "user-moved": b,
+    }
+
+
 def test_codex_r11_f001_manifest_and_credentials_stay_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

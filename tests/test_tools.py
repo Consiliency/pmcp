@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from pmcp.env_store import read_env_file
+from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.manifest.environment import CLIInfo
 from pmcp.manifest.loader import CLIAlternative, Manifest, ServerConfig
 from pmcp.manifest.package_identity import NPM_REGISTRY, PackageIdentity
@@ -26,7 +27,7 @@ from pmcp.manifest.registry import (
 )
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.loader import StartupObservation, manifest_server_to_config
-from pmcp.errors import GatewayException
+from pmcp.errors import GatewayException, StdioLineLimitExceeded
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import (
     GatewayTools,
@@ -6290,6 +6291,27 @@ class TestInvokeErrorPaths:
         assert "E302" in (result.errors or [""])[0]
         # Message must not contain raw traceback — just the short error text
         assert len((result.errors or [""])[0]) < 2000
+
+    @pytest.mark.asyncio
+    async def test_invoke_over_a_size_limit_suggests_what_to_do(self) -> None:
+        """Consiliency/pmcp#357: not "check tool arguments and server status".
+        Each transport's error names the setting that transport reads."""
+        settings = {"PMCP_STDIO_READ_LIMIT", "PMCP_MAX_SSE_EVENT_SIZE_BYTES"}
+        cases = (
+            (StdioLineLimitExceeded(4096), "PMCP_STDIO_READ_LIMIT"),
+            (SseEventLimitExceeded(4096), "PMCP_MAX_SSE_EVENT_SIZE_BYTES"),
+        )
+        for raised, setting in cases:
+            gt = self._make_gateway_tools(call_tool_side_effect=raised)
+            result = await gt.invoke({"tool_id": "svc::do_thing", "arguments": {}})
+            assert result.ok is False
+            error = json.loads((result.errors or [""])[0])
+            assert error["code"] == "E302"
+            assert error["message"] == str(raised)
+            assert "less at a time" in error["suggestion"]
+            assert {name for name in settings if name in error["suggestion"]} == {
+                setting
+            }
 
     @pytest.mark.asyncio
     async def test_invoke_missing_required_arg(self) -> None:

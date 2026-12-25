@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -27,14 +27,17 @@ from pmcp.types import (
 )
 from pmcp.auth import (
     _URL_TAIL_RECORD,
+    _UrlTailRecord,
     _UrlTailSpan,
     _carry_respelled,
     _is_json_document,
     _json_views,
+    _put_back,
     _registered_then_encodable,
     _respell,
     _restore_url_tails,
     _sanitize_base,
+    _span_edits,
     _spelled_out,
     _url_tail_restore,
     _usable_edits,
@@ -45,16 +48,22 @@ from pmcp.redaction_additive import (
     URL_RE,
     Edit,
     Span,
+    additive_spans,
     _clip_to_json_strings,
     apply_redaction_spans,
     _context_spans,
     carried_view_spans,
+    carry_escaped_spans,
     collect_redaction_spans,
+    escaped_spans,
+    fixed_shape_spans,
     make_edit,
+    may_hold_escaped_text,
     merge_redaction_spans,
     redact_additive,
     transport_spans,
     widen_over_escapes,
+    withhold_spans,
     work,
 )
 
@@ -215,6 +224,40 @@ def _value_separator(full_match: str) -> int:
         if char in ":=":
             return i
     return -1
+
+
+#: `bearer x` and `token x`: a keyword and a word with no separator between.
+_KEYWORD_AND_WORD = DEFAULT_REDACTION_PATTERNS[2]
+
+#: What a pattern holds that can ask what stands before or after its match: an
+#: anchor or a lookaround. A `^` that only negates a character class counts too,
+#: which costs time and changes nothing.
+_ASKS_ABOUT_THE_EDGE_RE = re.compile(r"[$^]|\\[AZ]|\(\?<?[=!]")
+
+
+def _withheld_in_view(match: re.Match[str]) -> tuple[int, int]:
+    """What to withhold of ``match``, a pattern's match in decoded text: the
+    value after its separator (`_value_separator`) or keyword, or all of it.
+    The quotes around the value and the backslash that escapes the quote after
+    it stay, so a document in the text stays one."""
+    text, (start, end) = match.string, match.span()
+    full_match = match.group()
+    work(2 * len(full_match) + 1)
+    end -= len(_swallowed_quote_escape(match))
+    split = _value_separator(full_match)
+    if match.re.pattern == _KEYWORD_AND_WORD:
+        split = match.end(1) - 1 - start
+        if not any(map(str.isalnum, text[match.end(1) : end])):
+            return end, end  # a list item: `token`, a line break, `- x`
+    if split >= 0:
+        start += split + 1
+        while start < end and text[start].isspace():
+            start += 1
+        if start < end and text[start] in "\"'":
+            start += 1
+            if start < end and text[end - 1] == text[start - 1]:
+                end -= 1
+    return start, end
 
 
 # Search order for an auto-discovered policy. The project-local entries are kept
@@ -1010,20 +1053,109 @@ class PolicyManager:
         returned as `?v=1%5CnTitle%3A x` (Consiliency/pmcp#410; see
         `pmcp.auth._respelled_url_parts`). So does the backslash before a
         quote that a pattern took with a value (`_swallowed_quote_escape`).
+
+        After all that, what the patterns and the fixed token shapes match in
+        the decoded views of ``output`` is withheld too (Consiliency/pmcp#482;
+        `_withhold_escaped`). That step only writes markers over the finished
+        text, so it decides nothing about what the steps before it put back.
         """
         output = encodable(output)
         with _url_tail_restore(json_text=json_text) as record:
             redacted = self._redact_secrets_main(output)
             if record.poisoned or not record.respelled:
-                return _restore_url_tails(redacted, record)
-            # `_restore_url_tails`, under its own condition. No overlap: a URL
-            # with an escape in it has no restorable tail.
-            tails = record.spans if record.snapshot == redacted else []
-            pieces = [s for s in record.respelled if not s.raw.endswith('"')]
-            quotes = [s for s in record.respelled if s.raw.endswith('"')]
-            others = sorted([*quotes, *tails])
-            harmless = self._harmless_respellings(redacted, pieces, others)
-            return _respell(redacted, sorted([*harmless, *others]))[0]
+                result = _restore_url_tails(redacted, record)
+                put_back = _put_back(redacted, result, record)
+            else:
+                back = self._respellings(redacted, record)
+                result = _respell(redacted, back)[0]
+                put_back = [
+                    make_edit(start, end, shown, raw)
+                    for start, end, shown, raw in back
+                    if redacted[start:end] == shown
+                ]
+            if not any(record.escaped):
+                return result
+            base_edits = _usable_edits(record)
+            if base_edits is None:  # no way to carry them: read the result
+                escaped = self._escaped_spans(result)
+                return self._withhold_escaped(result, escaped, [[]], result)
+            edits = [*base_edits, *record.policy_edits, put_back]
+            return self._withhold_escaped(output, record.escaped, edits, result)
+
+    def _escaped_spans(
+        self, raw: str, *, configured_only: bool = False
+    ) -> list[list[tuple[int, int]]]:
+        """What the patterns match in the decoded views of ``raw``, and the
+        tokens with a fixed form there (Consiliency/pmcp#482); with
+        ``configured_only``, the configured patterns' matches alone.
+
+        A pattern reads serialized text as it stands: `"pin": "` is spelled
+        `\\"pin\\": \\"` there, and in `\\nsk-…` no word begins at the `s`."""
+        if not may_hold_escaped_text(raw):
+            return []
+
+        def matches(view: str, regexes: list[re.Pattern[str]]) -> list[Span]:
+            spans: list[Span] = []
+            for regex in regexes:
+                work(len(view))  # the pattern's scan
+                for match in regex.finditer(view):
+                    start, end = _withheld_in_view(match)
+                    if start < end:
+                        spans.append((start, end, REDACTED))
+            return spans
+
+        regexes = (
+            self._configured_redaction_regexes
+            if configured_only
+            else self._redaction_regexes
+        )
+        rules: list[Callable[[str], list[Span]]] = [lambda v: matches(v, regexes)]
+        if not configured_only:
+            rules.append(fixed_shape_spans)
+        escaped = escaped_spans(raw, rules) if regexes or not configured_only else []
+        # A quote stands where a string begins and ends, and `^PIN` does not
+        # match behind it. So such a pattern also reads each string alone.
+        edged = [
+            regex
+            for regex in regexes
+            if regex.pattern not in _ADDITIVE_FOR_DEFAULT
+            and _ASKS_ABOUT_THE_EDGE_RE.search(regex.pattern)
+        ]
+        if edged and _is_json_document(raw):
+            alone = {
+                (string.at[start], string.at[end])
+                for string in _json_views(raw, range(len(raw)))[0][1:]
+                for start, end, _ in matches(string.text, edged)
+            }
+            escaped[0] = sorted(alone.union(escaped[0]))
+        return escaped
+
+    def _withhold_escaped(
+        self,
+        raw: str,
+        escaped: list[list[tuple[int, int]]],
+        edits: list[list[Edit]],
+        text: str,
+    ) -> str:
+        """``text`` without ``escaped``, the `_escaped_spans` of ``raw``.
+        ``edits`` are those of every pass that made ``text`` of ``raw``, the URL
+        pass first. In a JSON document only string contents are replaced, so
+        it stays one. The patterns read keys too, as they do unescaped."""
+        spans: list[Span] = []
+        for number, found in enumerate(escaped):
+            spans += carry_escaped_spans(raw, found, edits, text, keys=number == 0)
+        return withhold_spans(text, spans)
+
+    def _respellings(self, redacted: str, record: _UrlTailRecord) -> list[_UrlTailSpan]:
+        """What to put back into ``redacted``, a structured result."""
+        # `_restore_url_tails`, under its own condition. No overlap: a URL
+        # with an escape in it has no restorable tail.
+        tails = record.spans if record.snapshot == redacted else []
+        pieces = [s for s in record.respelled if not s.raw.endswith('"')]
+        quotes = [s for s in record.respelled if s.raw.endswith('"')]
+        others = sorted([*quotes, *tails])
+        harmless = self._harmless_respellings(redacted, pieces, others)
+        return sorted([*harmless, *others])
 
     def _harmless_respellings(
         self,
@@ -1149,13 +1281,25 @@ class PolicyManager:
         A match is replaced exactly as `redact_secrets`' pattern pass replaces
         it (`_pattern_replacement`). For text the built-in rules would
         rewrite: resource text, which has no per-request option to turn them
-        off.
+        off. As there, the patterns also read the decoded views of JSON-escaped
+        text (`_withhold_escaped`).
         """
+        result = output
+        passes: list[list[Edit]] = [[]]  # there is no URL pass
         for regex in self._configured_redaction_regexes:
-            output = regex.sub(
-                lambda match: _pattern_replacement(match.group(0)), output
-            )
-        return output
+            edits: list[Edit] = []
+
+            def replace(match: re.Match[str], edits: list[Edit] = edits) -> str:
+                old = match.group(0)
+                new = _pattern_replacement(old)
+                if new != old:
+                    edits.append(make_edit(match.start(), match.end(), old, new))
+                return new
+
+            result = regex.sub(replace, result)
+            passes.append(edits)
+        escaped = self._escaped_spans(output, configured_only=True)
+        return self._withhold_escaped(output, escaped, passes, result)
 
     def _redact_secrets_main(self, output: str) -> str:
         """`redact_secrets` without the #401 restore: the redactor's own
@@ -1212,14 +1356,18 @@ class PolicyManager:
             # edits instead (review A-S5), with the escape views'.
             carried = carried + _context_spans(base, self._pattern_matches)
             carried = transport_spans(carried, pattern_edits, result)
-        if record is not None and record.respelled:
+        if record is not None:
+            record.escaped = self._escaped_spans(output)
+        if record is not None and (record.respelled or any(record.escaped)):
             # `redact_additive`, one step at a time: the spans it applies are
-            # needed to carry the respelled parts through it.
-            spans = collect_redaction_spans(result, covers=self._pattern_matches)
-            spans += self._additive_spans(result) + carried
-            merged = merge_redaction_spans(result, _clip_to_json_strings(result, spans))
+            # needed to carry the respelled parts, and what the patterns match
+            # in decoded text, through it.
+            merged = additive_spans(
+                result, self._pattern_matches, self._additive_spans(result) + carried
+            )
             replaced = [Edit(a, b, len(new), 0, 0, 0) for a, b, new in merged]
             record.respelled = _carry_respelled(record.respelled, replaced)
+            record.policy_edits = [*pattern_edits, _span_edits(result, merged)]
             return apply_redaction_spans(result, merged)
         return self._redact_additive(result, carried)
 

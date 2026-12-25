@@ -94,6 +94,8 @@ guard-self-disabled-nonconstant|1|[ci-gate]|selected workflows job cannot be con
 guard-step-gutted|0|-|NOT COVERED by the checker: the checker step's command replaced by a no-op, since the script runs from the PR branch. Caught by the test job
 bootstrap-suite-decoy|1|[ci-gate]|rename actual suite into a conditional diagnostic and add decoy
 bootstrap-selected-shell|1|[ci-gate]|override the coverage verification shell
+bootstrap-suite-second-copy|1|[ci-gate]|test.yml: a second, uniquely named step runs the exact suite command; only the suite binding sees it
+bootstrap-step-name-duplicate|1|[ci-gate]|test.yml: a second "Install dependencies" step in the test job; only the step-name uniqueness check sees it
 release-suite-removed|1|[release]|remove full release validation
 release-coverage-drift|1|[release]|replace the full coverage command with a narrower invocation
 release-audit-removed|1|[release]|remove blocking tag dependency audit
@@ -599,6 +601,15 @@ bootstrap-suite-decoy)
 	;;
 bootstrap-selected-shell)
 	replace "$TEST_WF" '      - name: Check coverage threshold' $'      - name: Check coverage threshold\n        shell: true {0}'
+	;;
+bootstrap-suite-second-copy)
+	replace "$TEST_WF" '      - name: Check coverage threshold' "      - name: Run the suite again
+$(sed -n '/      - name: Run tests with coverage/{n;p}' "$TEST_WF")
+
+      - name: Check coverage threshold"
+	;;
+bootstrap-step-name-duplicate)
+	replace "$TEST_WF" '      - name: Check coverage threshold' $'      - name: Install dependencies\n        run: echo duplicate\n\n      - name: Check coverage threshold'
 	;;
 release-suite-removed)
 	replace "$RELEASE" "$(sed -n '/      - name: Run tests with coverage/,+1p' "$RELEASE")" ''

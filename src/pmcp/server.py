@@ -9,7 +9,6 @@ import json
 import logging
 import math
 import os
-import re
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -101,7 +100,7 @@ from pmcp.identity import (
     acquire_singleton_lock,
     release_singleton_lock,
 )
-from pmcp.errors import ErrorCode, GatewayException
+from pmcp.errors import ErrorCode, GatewayException, StdioLineLimitExceeded
 from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import (
     DEFAULT_CACHE_DIR,
@@ -300,6 +299,7 @@ _REVIEWED_REASONS: tuple[type[Exception], ...] = (
     ResourceReadRefused,
     ScopedAdvisorAuditError,
     SseEventLimitExceeded,
+    StdioLineLimitExceeded,
     UnknownResource,
     UnsupportedResult,
 )
@@ -310,14 +310,8 @@ _FAILURE_LEVELS: dict[type[Exception], int] = {
     _GatewayFault: logging.ERROR,
     ScopedAdvisorAuditError: logging.ERROR,
     SseEventLimitExceeded: logging.WARNING,
+    StdioLineLimitExceeded: logging.WARNING,
 }
-
-#: `ClientManager._fail_oversized_line`'s text.
-_OVERSIZED_LINE = re.compile(
-    r"Downstream response exceeded the [0-9]+-byte stdout line limit and was "
-    r"dropped; the server stays connected\. Raise PMCP_STDIO_READ_LIMIT or "
-    r"reduce the tool's output size\."
-)
 
 
 def _is_manager_failure(
@@ -330,13 +324,11 @@ def _is_manager_failure(
     """Whether an exception of class ``kind`` and text ``text`` is one of the
     failures `ClientManager` reports as a builtin exception for a request to
     ``server_name``: the exact class and the whole text, whose only parts are
-    the server's name, the method, a status word, a byte count and the prompt
-    the caller named. A builtin exception raised by anything else (an
+    the server's name, the method, a status word and the prompt the caller
+    named. A builtin exception raised by anything else (an
     `OSError` naming a path, say) is not one."""
     if kind is ValueError:
         return prompt_id is not None and text == f"Unknown prompt: {prompt_id}"
-    if kind is Exception:
-        return _OVERSIZED_LINE.fullmatch(text) is not None
     if kind is ConnectionError:
         return text == f"Server {server_name} disconnected"
     if kind is TimeoutError:
