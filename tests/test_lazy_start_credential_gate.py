@@ -58,6 +58,8 @@ from tests.test_auth_check_487 import (  # noqa: F401 - fixtures
 from tests.test_secret_refs_487 import (  # noqa: F401 - fixtures
     LEGACY,
     NAMESPACED,
+    REF,
+    VALUE,
     Host,
     _start,
     host,
@@ -1718,7 +1720,7 @@ def test_an_overlay_placeholder_leaves_the_key_to_the_store(
 _OWN = "overlay-value-4c1d7e90b2"
 
 
-def _own_value(host: Host, *, opted: bool = False) -> None:
+def _own_value(host: Host, *, opted: bool = False, value: str = _OWN) -> None:
     """The operator's overlay sets the variable the server reads."""
     overlay = host.home / ".pmcp" / "manifest.yaml"
     overlay.parent.mkdir()
@@ -1726,7 +1728,7 @@ def _own_value(host: Host, *, opted: bool = False) -> None:
     overlay.write_text(
         _overlay(
             servers={"brightdata": entry} if opted else {},
-            server_env={"brightdata": {LEGACY: _OWN}},
+            server_env={"brightdata": {LEGACY: value}},
         )
     )
 
@@ -1851,6 +1853,76 @@ def test_an_overlay_value_does_not_keep_a_server_with_the_deleted_key(
         assert (await tools.refresh({"reason": "test"})).ok
         assert (await _invoke(tools)).ok
         assert npx.spawns() == [KEY, _OWN]
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+#: An overlay's reference, and why it cannot be resolved (``None``: it can).
+_REFERENCES = [
+    pytest.param(REF, "op_not_configured", id="no token"),
+    pytest.param("op://bad", "reference_unsupported", id="malformed"),
+    pytest.param(REF, None, id="resolvable"),
+]
+
+
+@pytest.mark.parametrize(("reference", "reason"), _REFERENCES)
+def test_an_overlay_reference_does_not_keep_a_server_with_the_deleted_key(
+    host: Host, npx: Npx, reference: str, reason: str | None
+) -> None:
+    """As for a plain value: whether the reference can be resolved says
+    nothing about the server that is running with the deleted key."""
+    if reason is None:
+        host.write_token()
+    _own_value(host, opted=True, value=reference)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200, 200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        (call,), release = await _calls_in_one_start(host, manager, tools, 1)
+        release.set()
+        out = await call
+        assert npx.spawns() == [KEY]
+        assert not manager.is_server_online("brightdata")
+        assert "brightdata" not in manager.get_connected_configs()
+        _assert_refused_missing(out)
+
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert (await _invoke(tools)).ok is (reason is None)
+        assert npx.spawns() == ([KEY, VALUE] if reason is None else [KEY])
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(("reference", "reason"), _REFERENCES)
+def test_a_server_that_is_not_running_answers_for_the_overlays_reference(
+    host: Host, npx: Npx, reference: str, reason: str | None
+) -> None:
+    if reason is None:
+        host.write_token()
+    _own_value(host, opted=True, value=reference)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        host.write_store("UNRELATED=x\n")
+        out = await _invoke(tools)
+        if reason is None:
+            assert out.ok, out
+            assert npx.spawns() == [VALUE]
+        else:
+            assert not out.ok and out.auth_state == "credential_unavailable"
+            assert reason in " ".join(out.errors or [])
+            assert npx.spawns() == []
         await manager.disconnect_all()
 
     _run(scenario())
