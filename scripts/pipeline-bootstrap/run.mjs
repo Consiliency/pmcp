@@ -17,7 +17,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { emitEvent } from "./emit-event.mjs";
@@ -34,6 +34,10 @@ export const PHASE_ORDER = [
   "ingest",
   "complete",
 ];
+
+// State of the current run. run() resets both.
+let secretList = null;
+const refusedPaths = new Set();
 
 function signBody(body, secret) {
   return "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
@@ -250,6 +254,8 @@ function buildSynthesisArtifacts(bundle) {
  */
 export async function run(deps = {}) {
   const { emitFn = emitEvent, fetchFn = fetch, execFn = execFileAsync, markFailedFn = markBootstrapFailure } = deps;
+  secretList = secretTexts();
+  refusedPaths.clear();
 
   const args = parseArgs(process.argv.slice(2));
   const payload = getPayload();
@@ -372,7 +378,10 @@ export async function run(deps = {}) {
       const summary = summarizeSynthesisBundle(bundle);
       await emit("synthesis", "Synthesis artifacts inspected", summary);
       if (summary.pipeline_phase_count === 0) {
-        throw new Error("pipeline-init did not produce canonical roadmap phases");
+        const refused = [...refusedPaths].slice(0, 10).map((name) => JSON.stringify(name)).join(", ");
+        throw new Error(
+          `pipeline-init did not produce canonical roadmap phases${refused && `; not read because of a link: ${refused}`}`,
+        );
       }
     }
     await emit("synthesis", "Synthesis complete");
@@ -615,22 +624,28 @@ function summarizeProcessError(error) {
   return tail || redactLogLine(error?.message ?? "unknown failure");
 }
 
-/** Every text a secret of this job could appear as, longest first. */
+/** Every text a secret of this job could appear as, longest first. Listed once per run: logs can be long. */
 function secretTexts() {
   const texts = new Set();
   for (const [name, raw] of Object.entries(process.env)) {
     // The workflow also keeps these two addresses as secrets.
-    const secret = /TOKEN|SECRET|PASSW|CREDENTIAL|KEY$/i.test(name) || ["SUPABASE_URL", "WORKER_BASE_URL"].includes(name);
-    const value = raw?.trim() ?? "";
+    const address = ["SUPABASE_URL", "WORKER_BASE_URL"].includes(name);
+    const trimmed = raw?.trim() ?? "";
+    const value = address ? trimmed.replace(/\/+$/, "") : trimmed;
     // A very short value would blank out ordinary text.
-    if (!secret || value.length < 8) continue;
-    texts.add(value).add(encodeURIComponent(value)).add(basicCredential(value));
+    if (!(address || /TOKEN|SECRET|PASSW|CREDENTIAL|KEY$/i.test(name)) || value.length < 8) continue;
+    texts
+      .add(value)
+      .add(encodeURIComponent(value))
+      .add(JSON.stringify(value).slice(1, -1))
+      .add(basicCredential(value));
   }
   return [...texts].sort((a, b) => b.length - a.length);
 }
 
 function redactSecrets(text) {
-  return secretTexts().reduce((result, secret) => result.replaceAll(secret, "[redacted]"), text);
+  secretList ??= secretTexts();
+  return secretList.reduce((result, secret) => result.replaceAll(secret, "[redacted]"), text);
 }
 
 function redactSecretsDeep(value) {
@@ -644,7 +659,8 @@ function redactSecretsDeep(value) {
 
 /** A copy that is safe to print and store: no secrets and no fields a failed command adds. */
 function reportableError(err, notes) {
-  const message = redactSecrets([err?.message ?? String(err), ...notes].join("; "));
+  const cause = err?.cause?.message ? ` (cause: ${err.cause.message})` : "";
+  const message = redactSecrets([`${err?.message ?? String(err)}${cause}`, ...notes].join("; "));
   const frames = String(err?.stack ?? "").split("\n").filter((line) => /^\s+at /.test(line));
   const error = new Error(message);
   error.stack = redactSecrets([`Error: ${message}`, ...frames].join("\n"));
@@ -822,8 +838,10 @@ async function hasLegacyMarkdownPair(workDir, candidatePath) {
   if (!candidatePath.endsWith(".json") && !candidatePath.endsWith(".jsonl")) return false;
   const markdownPath = candidatePath.replace(/\.(json|jsonl)$/i, ".md");
   try {
-    await stat(path.join(workDir, markdownPath));
-    return true;
+    const entry = await lstat(path.join(workDir, markdownPath));
+    // A link is not read, so it must not hide the plain file beside it either.
+    if (entry.isSymbolicLink()) noteRefused(markdownPath);
+    return entry.isFile();
   } catch {
     return false;
   }
@@ -892,6 +910,12 @@ function sha256Bytes(raw) {
   return createHash("sha256").update(raw).digest("hex");
 }
 
+function noteRefused(relative) {
+  if (refusedPaths.has(relative)) return;
+  refusedPaths.add(relative);
+  console.error(`bootstrap: did not read ${redactSecrets(JSON.stringify(relative))}: it is or passes through a link`);
+}
+
 /**
  * The real path of an entry in the checkout. The repository decides what is in
  * there, so a link anywhere below the checkout is refused, wherever it points.
@@ -900,7 +924,7 @@ async function checkoutPath(workDir, relative) {
   const root = await realpath(workDir);
   const target = path.join(root, relative);
   if (!target.startsWith(root + path.sep) || (await realpath(target)) !== target) {
-    console.error(`bootstrap: did not read ${JSON.stringify(relative)}: it is or passes through a link`);
+    noteRefused(relative);
     throw new Error("not a plain path inside the checkout");
   }
   return target;
