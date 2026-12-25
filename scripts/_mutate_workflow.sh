@@ -720,7 +720,7 @@ audit-step-best-effort)
         continue-on-error: true'
 	;;
 audit-command-omitted)
-	replace "$TEST_WF" 'uv run --locked --with pip-audit==2.9.0 pip-audit' 'true # omitted audit'
+	replace "$TEST_WF" '"$RUNNER_TEMP/pip-audit/bin/pip-audit"' 'true # omitted audit'
 	;;
 test-path-filtered)
 	replace "$TEST_WF" '  pull_request:

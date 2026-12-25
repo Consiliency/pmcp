@@ -113,14 +113,14 @@ jobs:
       # resolver refuses an `npx-cli.js` it does not recognise, so an image that
       # silently moved to a different npm major would turn that half of the
       # suite from covering production into skipping.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.1"
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python ${{ matrix.python-version }}
@@ -168,6 +168,13 @@ jobs:
           else
             echo 'Sanitized diagnostics prepared; see upload step for transfer status. Hard termination can prevent reporting.' >> "$GITHUB_STEP_SUMMARY"
           fi
+          # Prepared is not complete: only the controller report says whether
+          # every worker's records arrived. Anything but `complete: true` in
+          # it, an unreadable report included, is stated as incomplete.
+          REPORT=".ci-reports/safe/timings-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-controller.json"
+          if [ "$REPORT_STATUS" = success ] && ! python3 -I -B -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["complete"] is not True)' "$REPORT" 2>/dev/null; then
+            echo 'Timing evidence is incomplete: records from some workers or test phases are missing, so these reports do not show that every test ran. Use the job result, not the reports, to judge the suite.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Every other job installs via `uv sync`, which uses uv.lock — so they only
   # ever exercise the PINNED dependency versions. That hid a shipped break: an
@@ -191,13 +198,14 @@ jobs:
       # resolver refuses an `npx-cli.js` it does not recognise, so an image that
       # silently moved to a different npm major would turn that half of the
       # suite from covering production into skipping.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python 3.12
@@ -260,7 +268,10 @@ jobs:
   # allowed version. A declared lower bound that was never installed is a guess,
   # and this repo shipped one: `mcp>=1.0.0` while mcp.client.streamable_http —
   # imported by client/manager.py at module scope — first exists in mcp 1.8.0.
-  # This job installs pinned at exactly the declared floor and proves it works.
+  # This job installs every runtime and `http` dependency at its declared floor
+  # and proves the set works. Several of those floors are security boundaries
+  # (mcp, aiohttp, pyjwt, python-dotenv, starlette, certifi), and a fresh
+  # resolve never installs them (Consiliency/pmcp#442).
   min-version-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -268,42 +279,95 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python 3.12
         run: uv python install 3.12
 
-      - name: Resolve the declared minimum mcp from pyproject
-        id: floor
+      # uv resolves the lowest version of each direct dependency that can be
+      # installed with the others; the script then requires that version to BE
+      # the declared floor. A floor no install can reach is not a floor anyone
+      # can run: it is allowed only by name, and reported on every run.
+      - name: Resolve the declared floors from pyproject
         run: |
-          FLOOR=$(python3 <<'PY'
+          uv pip compile pyproject.toml --extra http --python-version 3.12 \
+            --resolution lowest-direct --only-binary :all: \
+            --no-header --no-annotate --quiet -o /tmp/lowest.txt
+          python3 - /tmp/lowest.txt /tmp/floors.txt <<'PY'
           import pathlib
           import re
+          import sys
+          import tomllib
 
-          text = pathlib.Path("pyproject.toml").read_text()
-          match = re.search(r'"mcp>=([0-9.]+),<', text)
-          assert match, "could not parse the mcp lower bound from pyproject.toml"
-          print(match.group(1))
-          PY
+          # Declared floors that cannot be installed here, and why. An entry
+          # that stops being true fails, like a floor missing from this set.
+          UNREACHABLE = {
+              "pydantic",  # mcp 2.2.0 requires pydantic>=2.12.0
+              "pyyaml",  # 6.0 has no wheel for Python 3.12; 6.0.1 is the first
+              "sse-starlette",  # mcp 2.2.0 requires sse-starlette>=3.0.0
+              "uvicorn",  # mcp 2.2.0 requires uvicorn>=0.31.1
+          }
+
+
+          def release(version):
+              parts = [int(part) for part in version.split(".")]
+              while parts and parts[-1] == 0:
+                  parts.pop()
+              return parts
+
+
+          project = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]
+          declared = {}
+          for line in project["dependencies"] + project["optional-dependencies"]["http"]:
+              match = re.fullmatch(
+                  r"([a-z0-9-]+)(?:\[[a-z0-9,-]+\])?>=([0-9]+(?:\.[0-9]+)*)(?:,<[0-9.]+)?",
+                  line,
+              )
+              assert match, f"no testable lower bound in {line!r}"
+              assert match[1] not in declared, f"{match[1]} is declared twice"
+              declared[match[1]] = match[2]
+          lowest = dict(
+              line.split("==") for line in pathlib.Path(sys.argv[1]).read_text().split()
           )
-          echo "floor=$FLOOR" >> "$GITHUB_OUTPUT"
-          echo "declared mcp floor: $FLOOR"
+          missing = sorted(set(declared) - set(lowest))
+          assert not missing, f"not resolved: {missing}"
+          moved = {n for n in declared if release(declared[n]) != release(lowest[n])}
+          for name in sorted(moved):
+              print(
+                  f"::warning::declared floor {name}>={declared[name]} cannot be "
+                  f"installed here (reasons in this step); testing {lowest[name]}"
+              )
+          assert moved == UNREACHABLE, (
+              f"unreachable floors are {sorted(moved)}, expected {sorted(UNREACHABLE)}"
+          )
+          pathlib.Path(sys.argv[2]).write_text(
+              "".join(sorted(f"{name}=={lowest[name]}\n" for name in declared))
+          )
+          PY
+          cat /tmp/floors.txt
 
       - name: Install at the floor and import the startup modules
-        env:
-          FLOOR: ${{ steps.floor.outputs.floor }}
         run: |
           uv build --wheel --out-dir dist
-          uv venv /tmp/floor
+          uv venv --python 3.12 /tmp/floor
           for wheel in dist/*.whl; do
-            VIRTUAL_ENV=/tmp/floor uv pip install "${wheel}[dev,http]" "mcp==${FLOOR}"
+            VIRTUAL_ENV=/tmp/floor uv pip install "${wheel}[dev,http]" --constraint /tmp/floors.txt
           done
           VIRTUAL_ENV=/tmp/floor uv pip list
+          VIRTUAL_ENV=/tmp/floor uv pip freeze | LC_ALL=C sort > /tmp/installed.txt
+          NOT_AT_FLOOR=$(LC_ALL=C comm -23 /tmp/floors.txt /tmp/installed.txt)
+          if [ -n "$NOT_AT_FLOOR" ]; then
+            echo "::error::not installed at the floor: ${NOT_AT_FLOOR//$'\n'/ }"
+            exit 1
+          fi
           /tmp/floor/bin/pmcp --version
           /tmp/floor/bin/python -c "import pmcp.client.manager, pmcp.server, pmcp.config.loader"
 
+      # Includes aiohttp requests to a local server: aiohttp fetches the JWKS on
+      # the auth path, and no other step here sends an aiohttp request.
       - name: SDK rejection security checks from the installed floor wheel
         run: |
           unset PYTHONPATH
@@ -314,10 +378,8 @@ jobs:
       # Only a real downstream tool call exercises session init, discovery,
       # and invocation, which is where an mcp break actually lands.
       - name: Serve a real downstream tool call at the floor
-        env:
-          FLOOR: ${{ steps.floor.outputs.floor }}
         run: |
-          VIRTUAL_ENV=/tmp/floor uv pip install "$(ls dist/*.whl)[http]" "mcp==${FLOOR}"
+          VIRTUAL_ENV=/tmp/floor uv pip install "$(ls dist/*.whl)[http]" --constraint /tmp/floors.txt
           mkdir -p /tmp/floorhome/lock /tmp/floorhome/xdg
           cp .github/probe/p1_probe_server.py .github/probe/p1_probe_client.py /tmp/floorhome/
           printf '{"mcpServers": {"p1probe": {"command": "/tmp/floor/bin/python", "args": ["/tmp/floorhome/p1_probe_server.py"]}}}\n' > /tmp/floorhome/mcp.json
@@ -351,8 +413,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python
@@ -385,8 +448,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python
@@ -404,10 +468,13 @@ jobs:
       - name: Install dependencies (fail closed on lock drift)
         run: uv sync --locked --all-extras --dev
 
-      # pip-audit itself is pinned, like every action SHA in this repo: an
-      # unpinned tool fetched at run time is the same supply-chain shape #217
-      # closed for actions. The advisory DATA is still fetched fresh, which is
-      # the part that must not be pinned.
+      # pip-audit and its own dependencies are pinned by hash, like every action
+      # SHA in this repo: an unpinned tool fetched at run time is the same
+      # supply-chain shape #217 closed for actions, and in release.yml it runs
+      # in the job that builds the distribution. --require-hashes refuses an
+      # unhashed or altered package, and --no-build refuses a source build,
+      # whose backend no hash here covers. The advisory DATA is still fetched
+      # fresh, which is the part that must not be pinned.
       # Audit the locked dependency set, not the project itself: with --strict,
       # pip-audit fails on any package it cannot find on PyPI, and on a release
       # PR the project's new version is not published yet (3.0.0 hit this;
@@ -417,7 +484,9 @@ jobs:
       - name: pip-audit (locked dependencies)
         run: |
           uv export --locked --all-extras --dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
-          uv run --locked --with pip-audit==2.9.0 pip-audit --progress-spinner off --strict --disable-pip -r "$RUNNER_TEMP/requirements.txt"
+          uv venv --python 3.12 "$RUNNER_TEMP/pip-audit"
+          uv pip install --python "$RUNNER_TEMP/pip-audit" --no-build --require-hashes -r scripts/pip-audit-requirements.txt
+          "$RUNNER_TEMP/pip-audit/bin/pip-audit" --progress-spinner off --strict --disable-pip -r "$RUNNER_TEMP/requirements.txt"
 
   # 2.0.1 and 2.1.0 both merged feature PRs against an empty [Unreleased]
   # block, so the maintainer had to hand-backfill CHANGELOG.md at release
@@ -509,8 +578,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python
@@ -552,8 +622,9 @@ jobs:
       # image. Without a Python setup the guard dies with ModuleNotFoundError
       # while `uv run` still passes locally — a guard that guards nothing.
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python
@@ -628,7 +699,9 @@ jobs:
   # name. It cannot catch the mutants nobody has thought of — a workflow-level
   # `concurrency` with cancel-in-progress, an added step, a rewritten awk
   # extraction. This job is the tripwire for that remainder: any PR touching
-  # release.yml must carry an explicit acknowledgement label. It covers by
+  # release.yml, or another file that builds, publishes, checks or guards a
+  # release or image (`needs_ack` below is the one list), must carry an
+  # explicit acknowledgement label. It covers by
   # ACKNOWLEDGEMENT what an allowlist cannot cover by enumeration, and mirrors
   # the changelog/skip-changelog pattern above.
   release-diff-ack:
@@ -647,7 +720,7 @@ jobs:
           # Needed for the three-dot diff against the PR base.
           fetch-depth: 0
 
-      - name: Require an acknowledgement label for release.yml changes
+      - name: Require an acknowledgement label for release and image changes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Frozen at trigger time — the fallback below, not the primary
@@ -655,11 +728,22 @@ jobs:
           # so a label's text can never be parsed as shell.
           PAYLOAD_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          CHANGED=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")
+          CHANGED=$(git -c core.quotePath=false diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")
           echo "Changed files:"
           echo "$CHANGED"
 
-          if ! echo "$CHANGED" | grep -Eq '^(\.github/workflows/(release|test|docker|image|image-watch)\.yml|Dockerfile|\.consiliency/evidence/image-baselines/.+|scripts/(release_artifacts\.py|verify_release_bundle\.py|ci_environment\.py|release-build-constraints\.txt|check_workflows\.py|image_(publish|registry_readback|cutover_inventory)\.py)|\.github/probe/(release_installed\.py|p1_probe_server\.py))$'; then
+          # The one list of files that need the label. The refusal below prints
+          # what it matched and the pattern itself, never a second list.
+          needs_ack() {
+            printf '%s\n' "$1" | grep -Eq '^(\.github/workflows/(release|test|docker|image|image-watch)\.yml|Dockerfile|\.consiliency/evidence/image-baselines/.+|scripts/(release_artifacts\.py|verify_release_bundle\.py|ci_environment\.py|release-build-constraints\.txt|pip-audit-requirements\.txt|check_workflows\.py|image_(publish|registry_readback|cutover_inventory)\.py)|\.github/probe/(release_installed\.py|p1_probe_server\.py))$'
+          }
+          ACK_FILES=""
+          while IFS= read -r path; do
+            if needs_ack "$path"; then
+              ACK_FILES="${ACK_FILES:+$ACK_FILES, }$path"
+            fi
+          done <<< "$CHANGED"
+          if [ -z "$ACK_FILES" ]; then
             echo "No release publication files changed; no acknowledgement required."
             exit 0
           fi
@@ -692,5 +776,7 @@ jobs:
             exit 0
           fi
 
-          echo "::error::This PR changes .github/workflows/release.yml, which triggers only on tag push and therefore never appears in PR checks — a mistake in it is invisible until a release breaks. Review the diff, then apply the 'release-change-approved' label and re-run this check."
+          echo "The files that need the acknowledgement are those this pattern matches:"
+          declare -f needs_ack
+          echo "::error::This PR changes files that need the owner's acknowledgement: ${ACK_FILES}. They build, publish, check or guard a release or container image, and PR checks cannot exercise all of that, so a mistake can stay invisible until a release or image breaks. Review their diff, then apply the 'release-change-approved' label and re-run this check."
           exit 1

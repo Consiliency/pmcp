@@ -7,7 +7,7 @@ breaks, and the worst mutants are silent — changing the tag filter ``v*`` to
 ``V*`` leaves a valid workflow that simply never runs, so there is no red X
 anywhere and a version sits tagged-but-unshipped.
 
-Four independent checks run here:
+These independent checks run here:
 
 ``all_uses_are_sha_pinned``
     Every remote ``uses:`` in every workflow *and* in every local composite
@@ -19,6 +19,8 @@ Four independent checks run here:
 ``timeout_invariants``
     Asserts every job in every workflow carries a sane ``timeout-minutes``
     (Consiliency/pmcp#187: the GitHub default is six hours).
+``uv_pin_invariants``
+    Every ``setup-uv`` step and the Dockerfile install the same, exact uv.
 ``job_set_drift``
     Compares the job set of each changed workflow against its base revision
     and fails on any job that disappeared. This is the only guard against a
@@ -71,7 +73,7 @@ EXPECTED_RELEASE_COMMANDS = {
     "Install dependencies": "uv sync --locked --all-extras --python 3.12",
     "Record environment identity": 'uv run --locked python scripts/ci_environment.py "$RUNNER_TEMP/release-environment.json"\ncat "$RUNNER_TEMP/release-environment.json"\n',
     "Build and verify exact archives": "uv run --locked python scripts/release_artifacts.py --bundle .release-bundle",
-    "Audit locked dependencies before publication": 'uv export --locked --all-extras --dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"\nuv run --locked --with pip-audit==2.9.0 pip-audit --progress-spinner off --strict --disable-pip -r "$RUNNER_TEMP/requirements.txt"\n',
+    "Audit locked dependencies before publication": 'uv export --locked --all-extras --dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"\nuv venv --python 3.12 "$RUNNER_TEMP/pip-audit"\nuv pip install --python "$RUNNER_TEMP/pip-audit" --no-build --require-hashes -r scripts/pip-audit-requirements.txt\n"$RUNNER_TEMP/pip-audit/bin/pip-audit" --progress-spinner off --strict --disable-pip -r "$RUNNER_TEMP/requirements.txt"\n',
     "Run tests with coverage": 'uv run --locked python -m pytest tests/ -v --tb=short -n auto --dist loadfile --cov --cov-report=xml:"$RUNNER_TEMP/release-coverage.xml" --cov-report=term-missing --cov-fail-under=60',
 }
 EXPECTED_RELEASE_NOTES_COMMAND = 'tag="${GITHUB_REF_NAME}"\nversion="${tag#v}"\nawk -v version="$version" \'\n  $0 ~ "^## \\\\[" version "\\\\]([ -]|$)" {\n    in_section = 1\n    next\n  }\n  in_section && /^## \\[/ {\n    exit\n  }\n  in_section {\n    print\n  }\n\' CHANGELOG.md > release-notes.md\n\nif [ ! -s release-notes.md ]; then\n  printf \'Release %s\\n\' "$tag" > release-notes.md\nfi\n'
@@ -92,23 +94,29 @@ EXPECTED_JOB_PERMISSIONS: dict[str, dict[str, str] | None] = {
 EXPECTED_USES = {
     "build": [
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-        "astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2",
+        "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+        "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
         "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     ],
     "publish": [
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-        # v1.14.2 == the release/v1 head on the day of pinning. Any re-pin must
-        # stay >= 1.13.0: GHSA-vxmw-7h4f-hqxh (injectable expression expansions)
-        # affects every earlier release.
-        "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33",
+        # v1.14.3 (re-pinned 2026-12-05 to the upstream v1.14.3 tag). Any re-pin must
+        # stay >= 1.14.3: GHSA-5xjx-3w67-w9x9 (bundled root CA with compromised
+        # intermediates) affects every earlier release.
+        "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086",
     ],
     "github-release": [
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
     ],
 }
+# The one uv version, for every setup-uv step and the Dockerfile. Any re-pin must
+# stay >= 0.13.10: GHSA-hq85-5cpj-mr62 affects < 0.13.4, and its release notes
+# say 0.13.10 fixes GHSA-vjvj-3m3f-fgmm. Prefer a version whose checksum the
+# pinned setup-uv commit already holds: for any other, setup-uv takes the
+# checksum from the version manifest it downloads, and fails if there is none.
+EXPECTED_UV_VERSION = "0.13.12"
 # Jobs whose execution must not be made conditional or best-effort, at job
 # level *or* step level. `build` is in the set: an `if:` that skips it skips
 # `publish` through `needs`, and the tag push concludes **green** — the same
@@ -147,7 +155,7 @@ BOOTSTRAP_STEPS_SHA256 = {
     "ci-required": "c57d62f18b78fadcc688c48e7a40e4c0d56db8296bf96ae79fa202ce8ebf332d",
 }
 
-AUDIT_VERIFY_SHA256 = "d8be7aa4ed92d83495fb7a003c7c082090e8cc9740863a782f5a3cba5737cb4e"
+AUDIT_VERIFY_SHA256 = "3f1fcafe6590bd1e67942a2fe1362703c43ad418ec748b56ecf623ef40c7f996"
 
 
 def get_on(doc: Any) -> Any:
@@ -323,7 +331,10 @@ def release_invariants(doc: Any) -> list[str]:
         for step in build.get("steps", [])
         if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
     ]
-    if len(uv_steps) != 1 or uv_steps[0].get("with", {}).get("version") != "0.13.1":
+    if (
+        len(uv_steps) != 1
+        or uv_steps[0].get("with", {}).get("version") != EXPECTED_UV_VERSION
+    ):
         reasons.append("[release] uv tool version must remain pinned")
 
     if build.get("outputs") != {"bundle_id": "${{ steps.upload.outputs.artifact-id }}"}:
@@ -1100,6 +1111,43 @@ def validation_concurrency_invariants(doc: Any, path: Path) -> list[str]:
             + str(path)
         ]
     return []
+
+
+def uv_pin_invariants(workflows: dict[str, Any], dockerfile: str | None) -> list[str]:
+    """Every setup-uv step and the Dockerfile install ``EXPECTED_UV_VERSION``.
+
+    Without a ``version:``, setup-uv installs the latest uv, so a job's tool
+    would change with no commit here. ``dockerfile`` is ``None`` for a tree
+    without one: a deleted Dockerfile fails its own image build.
+    """
+    reasons = []
+    for name, doc in sorted(workflows.items()):
+        for job_name, job in _jobs(doc).items():
+            for step in _steps(job):
+                if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                    continue
+                version = _with(step).get("version")
+                if version != EXPECTED_UV_VERSION:
+                    reasons.append(
+                        f"[uv] {name}:{job_name} sets uv version {version!r}, "
+                        f"expected {EXPECTED_UV_VERSION!r}"
+                    )
+    if dockerfile is None:
+        return reasons
+    # `pip install` arguments that name uv itself; `uv pip install` uses it.
+    commands = re.findall(r"(?<!uv )\bpip3? install\b([^&|;\n]*)", _joined(dockerfile))
+    installs = [
+        word
+        for command in commands
+        for word in command.replace('"', "").replace("'", "").split()
+        if re.match(r"uv(?![\w-])", word)
+    ]
+    if installs != [f"uv=={EXPECTED_UV_VERSION}"]:
+        reasons.append(
+            f"[uv] the Dockerfile installs {installs or 'no uv'}, expected exactly "
+            f"uv=={EXPECTED_UV_VERSION}"
+        )
+    return reasons
 
 
 def diagnostic_invariants(doc: Any) -> list[str]:
@@ -1969,6 +2017,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2a. guarded image publication — across every workflow at once.
     failures.extend(image_publication_invariants(docs))
+
+    # The uv version, in every workflow and the Dockerfile.
+    dockerfile = Path("Dockerfile")
+    failures.extend(
+        uv_pin_invariants(
+            docs, dockerfile.read_text() if dockerfile.is_file() else None
+        )
+    )
 
     # 2b. SHA pinning — raw text, every workflow AND every local action. Wired
     # here, not only into pytest: the evidence loop runs this CLI.
