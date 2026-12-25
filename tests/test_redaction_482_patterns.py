@@ -14,6 +14,7 @@ import pytest
 
 from pmcp import auth, redaction_additive
 from pmcp.auth import sanitize_auth_diagnostic
+from pmcp.policy import policy as policy_module
 from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS, PolicyManager
 from tests._matcher_growth_probe import grew_nonlinearly
 
@@ -444,3 +445,76 @@ def test_a_fixed_shape_needs_no_usable_operator_pattern() -> None:
     assert policy._redaction_regexes == []
     text = json.dumps({"t": "id\nAKIAIOSFODNN7EXAMPLZ"})
     assert "AKIAIOSFODNN7EXAMPLZ" not in policy.redact_secrets(text)
+
+
+# ============================================= what a match leaves in place = #
+
+
+def test_the_backslash_of_a_quote_after_a_match_stays() -> None:
+    """The match in the decoded text ends with the backslash that escapes the
+    quote after it. Without that backslash the inner document does not parse."""
+    inner = json.dumps({"t": 'a "cl\u00e9 quokka" b'}, ensure_ascii=False)
+    out = _policy(r"cl\u00e9 [^\s\"]+").redact_secrets(json.dumps({"t": inner}))
+    assert json.loads(json.loads(out)["t"]) == {"t": 'a "[REDACTED]" b'}
+
+
+def test_an_escape_beside_a_marker_is_no_value() -> None:
+    """The `t` of `\\t` is not a letter of a value."""
+    text = json.dumps({"t": "note:\n[REDACTED]\t "})
+    assert _policy(r"\[REDACTED\]\s+").redact_secrets(text) == text
+
+
+def test_an_escape_that_the_url_rule_encoded_is_no_value() -> None:
+    """Nor are the characters of `%5Cn`, which the URL rule printed for `\\n`."""
+    text = json.dumps({"t": "see https://a.test/?a=1&PIN12\n&b=2 ok"})
+    out = _policy(r"PIN\d+", r"PIN\d+\n").redact_secrets(text)
+    assert json.loads(out) == {"t": "see https://a.test/?a=1&[REDACTED]%5Cn=&b=2 ok"}
+
+
+@pytest.mark.parametrize(
+    ("patterns", "text", "want"),
+    [
+        # The input is a document. The first pattern's marker breaks it, so the
+        # strings can only be told apart in the input.
+        (
+            (r'"n": \d+', r'\nPIN", "\w+'),
+            r'{"n": 1, "t": ["a\nPIN", "quokka b"]}',
+            '{"n": [REDACTED], "t": ["a[REDACTED]", "[REDACTED] b"]}',
+        ),
+        # The input is no document: JSON has no `\q`. The URL rule drops the
+        # fragment, so the strings can only be told apart in the output.
+        (
+            (r'\nPIN", "\w+',),
+            r'{"u": "https://a.test/#\q", "t": ["a\nPIN", "quokka b"]}',
+            '{"u": "https://a.test/", "t": ["a[REDACTED]", "[REDACTED] b"]}',
+        ),
+    ],
+    ids=["document before", "document after"],
+)
+def test_a_match_over_two_strings_leaves_what_is_between_them(
+    patterns: tuple[str, ...], text: str, want: str
+) -> None:
+    assert _policy(*patterns).redact_secrets(text) == want
+
+
+def test_without_recorded_edits_the_result_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The matches in the input cannot be carried to the output then, so the
+    output is read for them. The password moves everything after it."""
+    real = policy_module._sanitize_base
+
+    def unrecorded(text: str) -> str:
+        out = real(text)
+        record = auth._URL_TAIL_RECORD.get()
+        assert record is not None and record.base_edits is not None
+        record.base_edits = None
+        return out
+
+    monkeypatch.setattr(policy_module, "_sanitize_base", unrecorded)
+    text = json.dumps({"p": "password=hunter22-hunter22", "t": 'a "pin": "quokka" b'})
+    out = _policy(r'"pin": "\w+"').redact_secrets(text)
+    assert json.loads(out) == {
+        "p": "password= [REDACTED]",
+        "t": 'a "pin": "[REDACTED]" b',
+    }

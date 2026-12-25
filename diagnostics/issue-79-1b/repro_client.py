@@ -56,7 +56,7 @@ async def main() -> int:
                         {
                             "tool_id": tool_id,
                             "arguments": arguments,
-                            "timeout_ms": timeout_ms,
+                            "options": {"timeout_ms": timeout_ms},
                         },
                         read_timeout_seconds=READ_TIMEOUT,
                     )

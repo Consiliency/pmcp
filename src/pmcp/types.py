@@ -15,6 +15,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    SecretStr,
     field_validator,
     model_validator,
 )
@@ -185,7 +186,14 @@ class GatewayArguments(BaseModel):
     this base marks which models are agent-facing argument contracts. Models
     that parse *downstream* data (McpTaskInfo, registry results, .mcp.json)
     must NOT use this base.
+
+    An argument no field declares is refused, not dropped: a misspelled
+    ``redact_secrets`` must not return unredacted output as a success. The
+    advertised schemas say so too (``additionalProperties: false``). Arguments
+    for a downstream tool are a free-form ``dict`` field and are not checked.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     @model_validator(mode="before")
     @classmethod
@@ -602,6 +610,19 @@ class CredentialLookup:
     auth_check: AuthCheck | None = None
 
 
+@dataclass(frozen=True)
+class CredentialFallback:
+    """The operator's own overlay value for the variable a credential lookup
+    fills: what the server gets once the lookup finds nothing.
+
+    It may be a secret, so it is masked wherever it could be shown.
+    """
+
+    value: SecretStr
+    #: The overlay that set it (``secret_refs.SOURCE_KINDS``).
+    source: str
+
+
 class ResolvedServerConfig(BaseModel):
     """A server config resolved from a config file."""
 
@@ -630,6 +651,10 @@ class ResolvedServerConfig(BaseModel):
     #: The lookup behind the credential, also when it found nothing. ``None``
     #: when pmcp looks up none for this server. Not serialized.
     credential_lookup: CredentialLookup | None = Field(default=None, exclude=True)
+    #: What a stored credential took the place of. Not serialized or shown.
+    credential_fallback: CredentialFallback | None = Field(
+        default=None, exclude=True, repr=False
+    )
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)
@@ -1311,9 +1336,13 @@ class InvokeOptions(GatewayArguments):
 
 
 class InvokeInput(GatewayArguments):
-    """Input for gateway.invoke."""
+    """Input for gateway.invoke.
 
-    model_config = ConfigDict(populate_by_name=True)
+    Trace context is read from four spellings, together, by
+    ``GatewayTools._extract_trace_context``: ``_meta``, ``meta``,
+    ``trace_context`` and ``traceContext``. Each is a field, so each is
+    accepted here and advertised.
+    """
 
     tool_id: str = Field(
         min_length=1, description='The tool ID in format "server_name::tool_name"'
@@ -1331,10 +1360,18 @@ class InvokeInput(GatewayArguments):
     trace_context: TraceContextInfo | None = Field(
         default=None, description="Trace context forwarded to the downstream server"
     )
-    meta: dict[str, Any] | None = Field(
+    request_meta: dict[str, Any] | None = Field(
         default=None,
         alias="_meta",
         description="Request metadata; trace context keys are forwarded downstream",
+    )
+    meta: dict[str, Any] | None = Field(
+        default=None, description="Another spelling of _meta"
+    )
+    trace_context_camel: dict[str, Any] | None = Field(
+        default=None,
+        alias="traceContext",
+        description="Another spelling of trace_context",
     )
     run_correlation_id: str | None = Field(
         default=None,

@@ -9,15 +9,15 @@ code:
   node rejects (wrong type, pattern, length, enum);
 - every custom validator on every argument model the tool parses with, found
   by introspection (a new validator without a recipe fails the sweep);
-- every field an argument model also accepts by name under
-  ``populate_by_name`` (``InvokeInput.meta``), which the gate never sees;
+- an undeclared key in every object that declares its keys -- top level,
+  nested and in list items -- which the gate refuses (Consiliency/pmcp#236);
 - every validation-error type (pydantic and jsonschema) raised from inside a
   handler.
 
 Each case carries one sentinel in every position the caller controls around
-the invalid value -- the value itself, dict keys, list items, extra keys on
-every object on the path, and every open container (``invoke.arguments``,
-``_meta``, ``task.metadata``, ``requestor_context``). The sweep asserts that
+the invalid value -- the value itself, dict keys, list items, and every open
+container (``invoke.arguments``, ``_meta``, ``task.metadata``,
+``requestor_context``). The sweep asserts that
 each case was rejected by argument validation (no vacuous pass), that the
 rejection names the failing field, and that the sentinel -- and its hashes --
 reaches neither the response, the log (every record at DEBUG, rendered by
@@ -291,8 +291,8 @@ def _checked_baseline(name: str) -> dict[str, Any]:
 def _set(
     arguments: dict[str, Any], path: tuple[str | int, ...], value: Any, s: str
 ) -> None:
-    """Put `value` at `path`, creating containers, and give every object on
-    the way an extra key carrying `s`."""
+    """Put `value` at `path`, creating containers. (No extra keys on the way:
+    an object that declares its keys refuses them, which is its own case.)"""
     node: Any = arguments
     for segment, following in zip(path, path[1:]):
         existing = node[segment] if isinstance(node, dict) and segment in node else None
@@ -302,7 +302,6 @@ def _set(
                 child.append(None)
         else:
             child = existing if isinstance(existing, dict) else {}
-            child[f"extra_{s}"] = s
         if isinstance(node, list):
             node[segment] = child  # type: ignore[index]
         else:
@@ -312,10 +311,8 @@ def _set(
 
 
 def _decorated(tool: Any, s: str) -> dict[str, Any]:
-    """The baseline with `s` in an extra top-level key and in every open
-    container the schema declares."""
+    """The baseline with `s` in every open container the schema declares."""
     arguments = copy.deepcopy(_baseline(tool))
-    arguments[f"extra_{s}"] = {s: [s]}
     for path in _open_containers(tool.input_schema):
         _set(arguments, path, _open_content(s), s)
     return arguments
@@ -379,11 +376,13 @@ _VALIDATOR_RECIPES: dict[tuple[str, str, str], Any] = {
     ),
 }
 #: The refusal every argument model inherits from ``GatewayArguments``
-#: (Consiliency/pmcp#487 plan 3.8): one recipe, whatever the model.
+#: (Consiliency/pmcp#487 plan 3.8): one recipe, whatever the model. Through
+#: the server the gate refuses the undeclared key first; the model's own
+#: refusal is `test_every_tool_argument_model_refuses_an_auth_check`'s.
 _INHERITED_RECIPES: dict[str, Any] = {
     "_refuse_auth_check": (
         lambda s: {"auth_check": {"host": s}},
-        "$: auth_check is accepted only from pmcp's shipped manifest",
+        "$: has an argument that ",
     ),
 }
 
@@ -436,8 +435,35 @@ def _cases() -> list[_Case]:
                         _expected_path(path) + ": ",
                     )
                 )
-        # A missing required key, beside the caller's own extra keys: the
-        # description must name the schema's key, never one of the caller's.
+        # An undeclared key, its name and its value the caller's, in every
+        # object that declares its keys.
+        closed = [
+            path
+            for path, node in _positions(tool.input_schema)
+            if node.get("additionalProperties") is False
+        ]
+        for path in [(), *closed]:
+
+            def build(s: str, tool=tool, path=path) -> dict:
+                arguments = _decorated(tool, s)
+                extra = {f"extra_{s}": {s: [s]}}
+                if path:
+                    _set(arguments, path, extra, s)
+                else:
+                    arguments.update(extra)
+                return arguments
+
+            cases.append(
+                _Case(
+                    name,
+                    f"undeclared:{_expected_path(path)}",
+                    build,
+                    "gate",
+                    f"{_expected_path(path)}: has an argument that {name} "
+                    "does not accept",
+                )
+            )
+        # A missing required key: the description must name the schema's key.
         assert not [p for p, n in _positions(tool.input_schema) if n.get("required")], (
             "a nested `required` needs this axis extended",
             name,
@@ -460,6 +486,7 @@ def _cases() -> list[_Case]:
             )
         for model in _reachable_models(models[name]):
             for key in _validators(model):
+                layer = "gate" if key[1] in _INHERITED_RECIPES else "model"
                 if key[1] in _INHERITED_RECIPES:
                     recipe, expected = _INHERITED_RECIPES[key[1]]
                 else:
@@ -469,40 +496,7 @@ def _cases() -> list[_Case]:
                 def build(s: str, tool=tool, recipe=recipe) -> dict:
                     return {**_decorated(tool, s), **recipe(s)}
 
-                cases.append(_Case(name, f"validator:{key}", build, "model", expected))
-            if model.model_config.get("populate_by_name") and model is models[name]:
-                for field_name, field in model.model_fields.items():
-                    if not isinstance(field.alias, str) or field.alias == field_name:
-                        continue
-                    node = tool.input_schema["properties"][field.alias]
-                    for label, _ in _invalid_values(node, _SENTINELS[0]):
-
-                        def build(
-                            s: str,
-                            tool=tool,
-                            node=node,
-                            label=label,
-                            field_name=field_name,
-                            alias=field.alias,
-                        ) -> dict:
-                            arguments = _decorated(tool, s)
-                            # By name only: with the alias present too,
-                            # pydantic reads the alias.
-                            assert arguments.pop(alias, None) is not None
-                            arguments[field_name] = dict(_candidate_values(node, s))[
-                                label
-                            ]
-                            return arguments
-
-                        cases.append(
-                            _Case(
-                                name,
-                                f"by-name:{field_name}:{label}",
-                                build,
-                                "model",
-                                f"$.{field_name}: ",
-                            )
-                        )
+                cases.append(_Case(name, f"validator:{key}", build, layer, expected))
     assert discovered == set(_VALIDATOR_RECIPES), (
         "every custom validator on an argument model needs a recipe, and "
         "every recipe a validator",
@@ -515,15 +509,15 @@ _CASES = _cases()
 
 
 def test_the_sweep_covers_every_tool_that_can_reject_an_argument() -> None:
-    """No vacuous pass: every registered tool that declares an argument
-    contributes cases, and the ones that do not declare none at all."""
+    """No vacuous pass: every registered tool contributes cases, and one that
+    declares no argument only the undeclared key."""
     tools = _tools()
-    covered = {case.tool for case in _CASES}
     for name, tool in tools.items():
-        if tool.input_schema.get("properties"):
-            assert name in covered, name
-        else:
-            assert name not in covered, name
+        labels = {case.label for case in _CASES if case.tool == name}
+        assert "undeclared:$" in labels, name
+        if not tool.input_schema.get("properties"):
+            assert labels == {"undeclared:$"}, name
+    assert "undeclared:$.options" in {case.label for case in _CASES}
     assert {case.layer for case in _CASES} == {"gate", "model"}
     assert len(_CASES) > 100, len(_CASES)
 
@@ -803,8 +797,8 @@ async def test_every_handler_rejects_what_the_gate_rejects_without_logging_it(
     tools = server._gateway_tools
     checked = 0
     for case in _CASES:
-        if case.layer != "gate":
-            continue
+        if case.layer != "gate" or _models()[case.tool] is None:
+            continue  # (a handler with no model is given no arguments)
         handler = getattr(tools, case.tool.removeprefix("gateway."))
         for s in _SENTINELS:
             start = len(caplog.records)

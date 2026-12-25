@@ -26,7 +26,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any, Callable, Literal
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
@@ -43,6 +43,7 @@ from pmcp.auth import (
     ResourceServerJWKSUnavailable,
     advertised_scopes,
     check_auth_config,
+    metadata_url_servable,
     normalize_auth_metadata,
     render_auth_message,
     resolve_authorization_server_issuers,
@@ -504,6 +505,33 @@ def _modern_marker(raw_headers: Any) -> bool:
     return len(values) == 1 and values[0] == _MODERN_MARKER
 
 
+def _served_metadata_path(metadata_url: str | None, strip_prefix: str | None) -> str:
+    """The path the metadata route answers at (Consiliency/pmcp#334).
+
+    The advertised URL's own path, less the operator's ``strip_prefix``.
+    `metadata_url_servable` has already refused a ``%``, a dot segment and an
+    empty segment in that path, and `urlsplit` ends it at ``?`` or ``#``, so
+    a prefix with any of these, or with a trailing slash, never matches it.
+    What is left is held to the same rule as an unstripped path and may not
+    be ``/``. The message never carries either value."""
+    # `urlsplit`: a `;params` suffix is part of the path, so the route is
+    # exactly the advertised URL's path (v14 C4 r1).
+    parts = urlsplit(metadata_url or "")
+    if strip_prefix is None:
+        return parts.path
+    # A non-string (bytes, a list) gets the same refusal, not a `TypeError`.
+    usable = isinstance(strip_prefix, str) and bool(strip_prefix)
+    served = parts.path[len(strip_prefix) :] if usable else ""
+    if (
+        not usable
+        or not parts.path.startswith(strip_prefix + "/")
+        or served == "/"
+        or not metadata_url_servable(urlunsplit(parts._replace(path=served)))
+    ):
+        raise ValueError(render_auth_message(AuthMessage.METADATA_STRIP_PREFIX_INVALID))
+    return served
+
+
 def _declared_over_cap(content_length: str | None, chunked: bool) -> bool:
     """A declared ``Content-Length`` over the body cap. Only plain decimal
     digits count, leading zeros stripped before a bounded comparison (no
@@ -542,6 +570,8 @@ def create_http_app(
     remote_header_names: Callable[[], list[str] | None] | None = None,
     principal_claim: str = DEFAULT_PRINCIPAL_CLAIM,
     authorization_server_issuers: list[str] | None = None,
+    *,
+    protected_resource_metadata_strip_prefix: str | None = None,
 ) -> Starlette:
     """Create Starlette ASGI app with streamable-HTTP transport for MCP server.
 
@@ -560,6 +590,14 @@ def create_http_app(
             derived from ``resource_server_audience`` (RFC 9728 section 3.1)
             when the public-URL rule accepts the result; an opaque audience
             requires it. An explicit invalid URL refuses to start.
+        protected_resource_metadata_strip_prefix: The leading path segments of
+            that URL (such as ``/pmcp``) which a reverse proxy strips, or an
+            ASGI ``root_path`` mount consumes, before a request reaches this
+            app. The advertised URL is unchanged and the metadata is served at
+            its path without the prefix, instead of at its literal path. Never
+            read from a request. A prefix that is not whole leading segments
+            of the URL's path, or that leaves ``/`` or a gateway route,
+            refuses to start. Unset, the literal path is served.
         authorization_server_metadata_url: Deprecated metadata-document hint;
             it no longer populates ``authorization_servers``.
         authorization_server_issuers: Issuer identities for
@@ -761,8 +799,8 @@ def create_http_app(
                 if default_port is not None and parsed_metadata.port == default_port:
                     netloc = netloc.rsplit(":", 1)[0]
                 # `/mcp` with no path prefix: this app routes MCP at `/mcp`
-                # and the metadata route at the URL's literal path, so a
-                # prefix in the metadata URL is not a prefix of `/mcp`.
+                # whatever path the metadata URL has, so a prefix in that URL
+                # (stripped on the way here or not) is not a prefix of `/mcp`.
                 return f"{parsed_metadata.scheme}://{netloc}/mcp"
         return ""
 
@@ -1288,10 +1326,11 @@ def create_http_app(
         Route("/health", endpoint=handle_health, methods=["GET"]),
         Route("/metrics", endpoint=handle_metrics, methods=["GET"]),
     ]
+    metadata_path = _served_metadata_path(
+        auth_metadata.protected_resource_metadata_url,
+        protected_resource_metadata_strip_prefix,
+    )
     if auth_metadata.protected_resource_metadata_url:
-        # `urlsplit`: a `;params` suffix is part of the path, so the route is
-        # exactly the advertised URL's path (v14 C4 r1).
-        metadata_path = urlsplit(auth_metadata.protected_resource_metadata_url).path
         if metadata_path:
             # RFC 9728 makes `resource` REQUIRED, so never serve the route with
             # an empty one. Unreachable today -- a normalized metadata URL is

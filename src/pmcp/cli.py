@@ -47,6 +47,7 @@ from pmcp.cli_commands.secrets import (
     run_secrets_check,
     run_secrets_set,
     run_secrets_sync,
+    shown_gateway_url,
     unusable_gateway_url,
 )
 from pmcp.config.loader import (
@@ -1256,7 +1257,7 @@ async def run_update(args: argparse.Namespace) -> None:
 
     async def _call(tool_name: str, arguments: dict[str, object]) -> dict[str, object]:
         raw = await client_manager.call_tool(
-            f"pmcp-gateway::{tool_name}", arguments, timeout_ms=60000
+            _gateway_tool_id(client_manager, tool_name), arguments, timeout_ms=60000
         )
         return _extract_tool_payload(raw) or {}
 
@@ -1441,6 +1442,23 @@ def _extract_tool_payload(result: dict[str, object]) -> dict[str, object] | None
     return None
 
 
+def _gateway_tool_id(client_manager: Any, tool_name: str) -> str:
+    """The id of the running gateway's own tool ``tool_name`` in
+    ``client_manager``, as that gateway advertises it: ``gateway.health``, or
+    ``gateway_health`` under ``PMCP_HOST_SAFE_TOOL_NAMES`` (Consiliency/pmcp#368).
+    The answer is in its tool list; this process's environment says nothing
+    about it."""
+    from pmcp.tools.names import host_safe_name
+
+    tool_id = f"pmcp-gateway::{tool_name}"
+    host_safe_id = f"pmcp-gateway::{host_safe_name(tool_name)}"
+    if client_manager.get_tool(tool_id) is None and (
+        client_manager.get_tool(host_safe_id) is not None
+    ):
+        return host_safe_id
+    return tool_id
+
+
 async def _query_running_gateway_status(
     args: argparse.Namespace, policy_manager: object
 ) -> dict[str, object] | None:
@@ -1468,7 +1486,7 @@ async def _query_running_gateway_status(
             return None
 
         health_raw = await probe_manager.call_tool(
-            "pmcp-gateway::gateway.health", {}, timeout_ms=3000
+            _gateway_tool_id(probe_manager, "gateway.health"), {}, timeout_ms=3000
         )
         health_payload = _extract_tool_payload(health_raw)
         if not health_payload:
@@ -1501,7 +1519,7 @@ async def _query_running_gateway_status(
 
         if args.pending:
             pending_raw = await probe_manager.call_tool(
-                "pmcp-gateway::gateway.list_pending",
+                _gateway_tool_id(probe_manager, "gateway.list_pending"),
                 {"server": args.server} if args.server else {},
                 timeout_ms=3000,
             )
@@ -1627,9 +1645,7 @@ async def run_status(args: argparse.Namespace) -> None:
 
         print("PMCP Status")
         print("==================\n")
-        print(
-            f"PMCP Gateway: reachable ({_redact_url_credentials(_get_gateway_url())})"
-        )
+        print(f"PMCP Gateway: reachable ({shown_gateway_url()})")
         diagnostics = live_snapshot.get("gateway_diagnostics")
         auth_semantics = (
             diagnostics.get("auth_state_semantics")
@@ -3016,6 +3032,19 @@ def _authorization_server_issuers_from_env(raw: str) -> list[str]:
     return list(value)
 
 
+def _int_setting(name: str, raw: str | None, kind: str) -> int | None:
+    """``raw``, the environment variable ``name``, as a whole number; ``None``
+    when unset or empty. Anything else refuses to start, without the value."""
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        pass  # its text holds the value: the exit below must not carry it
+    print(f"error: {name} must be {kind}.", file=sys.stderr)
+    sys.exit(1)
+
+
 async def run_server(args: argparse.Namespace) -> None:
     """Run the MCP gateway server."""
     from pmcp.server import GatewayServer
@@ -3047,8 +3076,9 @@ async def run_server(args: argparse.Namespace) -> None:
         args.transport = os.environ["PMCP_TRANSPORT"]
     if os.environ.get("PMCP_HOST"):
         args.host = os.environ["PMCP_HOST"]
-    if os.environ.get("PMCP_PORT"):
-        args.port = int(os.environ["PMCP_PORT"])
+    env_port = _int_setting("PMCP_PORT", os.environ.get("PMCP_PORT"), "a port number")
+    if env_port is not None:
+        args.port = env_port
     # Resolve auth token: --auth-token-file > --auth-token > PMCP_AUTH_TOKEN
     auth_token_from_cli = bool(args.auth_token)
     auth_token_file = getattr(args, "auth_token_file", None)
@@ -3078,14 +3108,26 @@ async def run_server(args: argparse.Namespace) -> None:
     # default value means an explicit flag equal to the default (e.g.
     # --request-timeout 60) still wins over the environment.
     if getattr(args, "max_concurrent_spawns", None) is None:
-        env_spawns = os.environ.get("PMCP_MAX_SPAWNS")
-        args.max_concurrent_spawns = int(env_spawns) if env_spawns else 8
+        env_spawns = _int_setting(
+            "PMCP_MAX_SPAWNS",
+            os.environ.get("PMCP_MAX_SPAWNS"),
+            "a whole number of servers",
+        )
+        args.max_concurrent_spawns = 8 if env_spawns is None else env_spawns
     if getattr(args, "rate_limit", None) is None:
-        env_rate = os.environ.get("PMCP_RATE_LIMIT")
-        args.rate_limit = int(env_rate) if env_rate else 0
+        env_rate = _int_setting(
+            "PMCP_RATE_LIMIT",
+            os.environ.get("PMCP_RATE_LIMIT"),
+            "a whole number of requests per minute",
+        )
+        args.rate_limit = 0 if env_rate is None else env_rate
     if getattr(args, "request_timeout", None) is None:
-        env_timeout = os.environ.get("PMCP_REQUEST_TIMEOUT")
-        args.request_timeout = int(env_timeout) if env_timeout else 60
+        env_timeout = _int_setting(
+            "PMCP_REQUEST_TIMEOUT",
+            os.environ.get("PMCP_REQUEST_TIMEOUT"),
+            "a whole number of seconds",
+        )
+        args.request_timeout = 60 if env_timeout is None else env_timeout
 
     # Auth / Origin env fallbacks (CLI flags take precedence).
     if not getattr(args, "auth_mode", None) and os.environ.get("PMCP_AUTH_MODE"):
@@ -3518,7 +3560,7 @@ async def _call_gateway_tool(
     client_manager: Any, tool_name: str, arguments: dict[str, object]
 ) -> dict[str, object]:
     raw = await client_manager.call_tool(
-        f"pmcp-gateway::{tool_name}", arguments, timeout_ms=30000
+        _gateway_tool_id(client_manager, tool_name), arguments, timeout_ms=30000
     )
     payload = _extract_tool_payload(raw)
     return payload or {}

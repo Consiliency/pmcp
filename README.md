@@ -218,13 +218,27 @@ for applications that embed PMCP with `create_http_app`. Set
 `resource` names it, and pick a metadata URL whose path reaches PMCP
 unchanged: PMCP serves the metadata at the URL's literal path, so
 `https://<host>/pmcp/.well-known/oauth-protected-resource` behind that proxy
-arrives as `/.well-known/oauth-protected-resource` and returns `404`
-([Consiliency/pmcp#334](https://github.com/Consiliency/pmcp/issues/334)
-tracks that case). Use the
-RFC 9728 form for a resource with a path,
+arrives as `/.well-known/oauth-protected-resource` and returns `404` by default
+([Consiliency/pmcp#334](https://github.com/Consiliency/pmcp/issues/334)).
+
+An application that embeds PMCP can declare what the proxy strips: with
+`protected_resource_metadata_strip_prefix="/pmcp"`, PMCP advertises the same
+URL and serves the metadata at `/.well-known/oauth-protected-resource`
+instead. The same option covers an application that mounts PMCP under the ASGI
+`root_path` `/pmcp`. The prefix comes only from this setting, never from a
+request header. PMCP refuses to start with one that is not whole leading
+segments of the URL's path, or that leaves `/` or a gateway route. The option
+needs an explicit `protected_resource_metadata_url`: a URL derived from the
+audience does not start with the prefix. A parent application that mounts PMCP
+must also run the mounted app's lifespan, which starts MCP sessions;
+Starlette's `Mount` does not run it. The option does not change the published
+`resource`, so set `resource_server_audience` too. The `pmcp` command has no
+flag for it.
+
+Without the option, use the RFC 9728 form for a resource with a path,
 `https://<host>/.well-known/oauth-protected-resource/pmcp/mcp`, and forward
 that path to PMCP unchanged. An application that mounts PMCP under a
-`root_path` must route that path to the mounted app as well: mounted at
+`root_path` must then route that path to the mounted app as well: mounted at
 `/pmcp`, it answers at `/pmcp/.well-known/oauth-protected-resource/pmcp/mcp`,
 not at the URL's own path. The `resource` is never taken from the request
 `Host`. A forged token, including one whose algorithm does not match the
@@ -549,6 +563,8 @@ Add to `~/.gemini/settings.json` (verify in the Gemini CLI documentation):
 
 > **Note**: Configuration paths and formats vary by client. Verify the exact location and format in each client's official documentation.
 
+If a client refuses the gateway's tools because their names contain a dot, see [Tool Names Without Dots](#tool-names-without-dots).
+
 ### Your First Interaction
 
 ```
@@ -608,6 +624,50 @@ reports the JSON Schema dialect as `https://json-schema.org/draft/2020-12/schema
 See [SPEC_COMPLIANCE.md](SPEC_COMPLIANCE.md) for the current MCP specification
 compliance matrix and next-revision tracking checklist.
 
+### Tool Names Without Dots
+
+Some hosts refuse or rewrite a tool name that contains a dot. For such a host,
+export `PMCP_HOST_SAFE_TOOL_NAMES=1` in the gateway's environment, for example
+in the `env` of the host's own entry for pmcp:
+
+```json
+{
+  "mcpServers": {
+    "pmcp": {
+      "command": "pmcp",
+      "args": [],
+      "env": { "PMCP_HOST_SAFE_TOOL_NAMES": "1" }
+    }
+  }
+}
+```
+
+The gateway then lists `gateway_invoke` instead of `gateway.invoke`, and so on
+for every tool below. Only one set is listed.
+
+- The default stays dotted, and pmcp does not detect the host. The dotted names
+  stay through 4.x; no removal is planned.
+- A call may use either spelling, whichever is listed.
+- Tool descriptions, startup instructions, error texts, next steps and the code
+  execution guide use the listed names. This README, the command line, the
+  first-party Skills files, `/health`, and text that is not pmcp's (your
+  `custom_instructions`, downstream descriptions and results) do not change. The
+  exception is an error that quotes a downstream server: a gateway tool named in
+  the quote is respelled too.
+- pmcp decides and records with the dotted name only. Write
+  [policy](#policy-file) rules for `gateway.invoke`; they also cover
+  `gateway_invoke`. Audit records, audit events and logs say `gateway.invoke`.
+- **Permission rules in your host name the tools as listed.** Update them when
+  you turn this on: a rule against `gateway.provision` does not match
+  `gateway_provision` there.
+- The value is `0` (default) or `1`, read when the gateway starts. Like
+  `PMCP_STRICT_TOOL_HINTS`, it is ignored when it comes from a dotenv file or a
+  pmcp store. A shared HTTP gateway lists the same names to every client.
+- Upgrade the `pmcp` command line together with the gateway. An older one looks
+  for the dotted names: against a gateway with this setting on, its `pmcp status`
+  shows no live data and its `pmcp update` and `pmcp auth connect` fail with
+  `Unknown tool`.
+
 ### Core Tools
 
 | Tool | Purpose |
@@ -624,7 +684,11 @@ compliance matrix and next-revision tracking checklist.
 PMCP checks that required downstream argument keys are present; it does not
 fully validate downstream argument or output schemas. Type mismatches are
 forwarded to the downstream tool. Gateway-owned arguments (such as `tool_id`
-and `options`) still pass the gateway's schema validation. Gateway schema
+and `options`) still pass the gateway's schema validation. An argument that a
+gateway tool does not declare is refused, at the top level and inside objects
+such as `options`: the error names the tool and the arguments accepted there,
+and does not repeat what was sent. A downstream tool's own arguments, inside
+`arguments`, are not checked this way. Gateway schema
 derivation only inlines local `#/$defs/` references and rejects other `$ref`
 values locally. Downstream schemas containing external references remain data;
 PMCP does not fetch them.
@@ -681,7 +745,13 @@ downstream server can affect other clients using the same PMCP gateway.
 MCP task IDs are downstream server identifiers and remain distinct from PMCP
 pending request IDs such as `server::local_id`. Use `gateway.cancel` only for
 PMCP request IDs from `gateway.list_pending`; use `gateway.tasks_cancel` for MCP
-task IDs. Task records are transient in-memory gateway state. PMCP can bind
+task IDs. The number in `server::local_id` is a handle of pmcp's own, not the id
+that was sent to the server. `gateway.tasks_cancel` answers `ok: true` only when
+the task is over. `ok: false` with `status: "unconfirmed"` means the server did
+not confirm the cancel and the task may still be running: check it with
+`gateway.tasks_get`, or cancel it again.
+
+Task records are transient in-memory gateway state. PMCP can bind
 visibility to the server and requestor context it observes, but unauthenticated
 local transports cannot provide cross-user authorization isolation.
 
@@ -1151,6 +1221,7 @@ companion tenant server remains the execution authority.
 Gateway observability is local and structured. `gateway.invoke` accepts trace
 context through `_meta.traceparent`, `_meta.tracestate`, and `_meta.baggage` and
 preserves those string values on PMCP-owned downstream request metadata. The
+spellings `meta`, `trace_context` and `traceContext` are accepted too. The
 same keys are tolerated on HTTP requests. PMCP does not require or configure an
 OpenTelemetry exporter.
 
@@ -1279,22 +1350,31 @@ even when the `resources` policy alone would allow it, and every resource the
 server lists it. A resource being absent from `resources/list` does not stop
 it being read; the server decides what it returns for the URI. To restrict
 resource reads, deny the server in `servers`, or give `resources` an allowlist
-of exact `server::uri` IDs.
+of exact `server::uri` IDs. A `resources` deny pattern also closes unlisted
+reads, as described next.
 
 Resource allow and deny patterns are globs matched against the `server::uri`
 text exactly as the read spells the URI. The gateway does not normalize a URI
 before matching it. So:
 
-- a denylist entry for one spelling does not cover another spelling the
-  server treats as the same resource. With `A::file:///secret.txt` denied,
-  `file:///./secret.txt`, `file:////secret.txt`, `file://localhost/secret.txt`
-  and `file:///%73ecret.txt` can still be read from `A` through a qualified
-  URI;
+- a deny pattern in the operator's or the project's policy also refuses every
+  read of a resource the server does **not** list, on each server the pattern
+  could match. With `A::file:///secret.txt` denied, `file:///./secret.txt`,
+  `file:////secret.txt`, `file://localhost/secret.txt` and
+  `file:///%73ecret.txt` are refused with `Resource blocked by policy`, and so
+  is any other URI that `A` does not list. What `A` lists and no pattern
+  matches still reads. A pattern whose server part is not literal text
+  (`*::*.env`, `git*::file:///x`) or is missing (`file:///x`, `file:///x::y`)
+  counts for every server. Text with a `:` before the first `::` is read as a
+  URI, so a pattern for a server whose name has a colon counts for every server
+  too;
+- if the server itself *lists* a second spelling of a denied resource, that
+  spelling needs its own deny pattern;
 - a `*` in an allowlist entry also matches `..` segments:
   `A::file:///public/*` admits `file:///public/../private.txt`.
 
 Denying the server, or allowlisting exact IDs without a wildcard, are the
-reliable controls.
+strictest controls.
 
 **What is preserved.** A listed resource keeps its `title`, `mimeType`,
 declared `size`, `icons`, `annotations` and `_meta`; a returned content item
@@ -2490,7 +2570,11 @@ Besides `servers`, `tools` (`server::tool`), `packages`, `limits` and
 
 - `gateway_tools` — which `gateway.*` tools are advertised and callable (for
   example, allowlist only `gateway.health`, `gateway.catalog_search`,
-  `gateway.describe` and `gateway.invoke`).
+  `gateway.describe` and `gateway.invoke`). Use the dotted names, also with
+  `PMCP_HOST_SAFE_TOOL_NAMES=1`. A denylist entry that starts with `gateway_`
+  is honored too; such an allowlist entry admits nothing. pmcp warns when it
+  loads a policy whose `gateway_tools` denylist has an entry that matches no
+  tool, such as `*_provision`.
 - `resources` — downstream resources, matched as `server::uri`.
 - `prompts` — downstream prompts, matched as `server::name`.
 
@@ -2799,6 +2883,7 @@ Other environment variables:
 | `PMCP_MANIFEST_PATH` | Explicit manifest overlay ([Private manifest overlay](#private-manifest-overlay)). |
 | `PMCP_SKILLS_FIRST_PARTY`, `PMCP_SKILLS_FIRST_PARTY_SHA256` | Operator-exported switch (`0` default, `1`) and manifest pin for [First-party Skills](#first-party-skills-opt-in). |
 | `PMCP_STRICT_TOOL_HINTS` | Operator-exported `0` (default) or `1`; `1` floors untrusted LOW discovery hints to MEDIUM. Effective user/custom definitions with `trust_tool_hints: true` may retain LOW; destructive hints still escalate to HIGH. |
+| `PMCP_HOST_SAFE_TOOL_NAMES` | Operator-exported `0` (default) or `1`; `1` lists the gateway's tools as `gateway_invoke` instead of `gateway.invoke` ([Tool Names Without Dots](#tool-names-without-dots)). |
 | `PMCP_MAX_LISTEN_STREAMS` | Concurrent `subscriptions/listen` streams (default `64`). |
 | `PMCP_STDIO_READ_LIMIT`, `PMCP_REQUEST_CEILING_MS`, `PMCP_MAX_SSE_EVENT_SIZE_BYTES` | [Downstream call tunables](#downstream-call-tunables). |
 | `PMCP_REGISTRY_ALLOW_PRIVATE`, `PMCP_REGISTRY_PRIVATE_ENDPOINT` | [Private registry](#private-registry-debugging-opt-in). |
