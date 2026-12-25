@@ -2635,15 +2635,22 @@ def _lexed_commands(text: str) -> str:
                 continue
             work.seen.add(current)
             work.spend(len(current))
-            lexer = _ShellLexer(current, work)
-            lexer.run()
-            for words in lexer.commands:
-                work.spend(sum(len(word.text) + 1 for word in words))
-                lines.append(" ".join(re.sub(r"\s", "_", word.text) for word in words))
-            waiting += lexer.braced
-            waiting += [part for part in lexer.nested if len(part) < len(current)]
+            readings = [_ShellLexer(current, work)]
+            readings[0].run()
+            if readings[0].quotes_differ:
+                work.spend(len(current))
+                readings.append(_ShellLexer(current, work, bash_quotes=True))
+                readings[1].run()
+            for lexer in readings:
+                for words in lexer.commands:
+                    lines.append(
+                        " ".join(re.sub(r"\s", "_", word.text) for word in words)
+                    )
+                waiting += lexer.braced
+                waiting += [part for part in lexer.nested if len(part) < len(current)]
     except (_OverBudget, _UnmodelledExpansion, RecursionError):
-        # mutating_http lexes the same text on the same budget, so it refuses.
+        # mutating_http then refuses: it lexes the same texts, on the same
+        # budget, and pays for everything charged here.
         pass
     return "\n".join(lines)
 
