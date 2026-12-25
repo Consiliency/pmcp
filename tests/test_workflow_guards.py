@@ -4775,6 +4775,29 @@ def test_an_escaped_backslash_before_a_newline_is_no_continuation(tool, words):
     assert not _step_refusals(f'{tool} {words.replace("-d", "-s")} "$U"')
 
 
+@pytest.mark.parametrize(
+    "words",
+    [
+        "{-d,$(true # a \\\n)}$(true # b\n) f",
+        "{-d,$(cat <<'E'\na\\\nE\n)}$(cat <<'E'\nE\n) f",
+        "$(true # a \\\n)-{c\\\n..d}$(true # b\n) f",
+    ],
+    ids=["comment", "here-document", "range"],
+)
+def test_a_brace_word_is_also_read_as_written(words):
+    # A backslash-newline that ends a comment does not continue the line.
+    refused = _step_refusals(f'curl {words} "$U"')
+    assert any(cw.MUTATING_HTTP_LABEL in reason for reason in refused)
+    harmless = words.replace("-d", "-s").replace("..d", "..b")
+    assert not _step_refusals(f'curl {harmless} "$U"')
+
+
+def test_a_brace_word_is_also_read_joined():
+    # Only the joined form shows the unfinished parameter.
+    refused = _step_refusals('curl {x,$\\\n{ "$U"')
+    assert any(UNFINISHED in reason for reason in refused)
+
+
 @pytest.mark.parametrize("word", ["{a,'b}", '{a,"b}', "{a,<(b}"])
 def test_a_brace_list_that_cannot_be_read_is_not_dropped(word):
     with pytest.raises(cw._UnmodelledExpansion):
