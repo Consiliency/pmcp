@@ -489,6 +489,12 @@ def _names_a_tool(node: ast.AST) -> bool:
 #: Where the modules below, which build no output model field by keyword, keep
 #: a text that names a gateway tool, and the output field it ends up in.
 _TEXTS_BY_FIELD = {
+    ("manager", "_CANCEL_NOT_CONFIRMED"): "message",
+    ("manager", "return"): "message",
+    # `_StartInterrupted`: `gateway.health` shows it as the server's error.
+    ("manager", "super().__init__"): "error",
+    # Sent to the downstream server, not to the caller, so it stays dotted.
+    ("manager", "self._schedule_cancelled_notification"): None,
     ("auth", "follow_up"): "next_step",
     ("credential_state", "_NEXT_STEPS"): "next_step",
     ("errors", "ERROR_SUGGESTIONS"): "errors",
@@ -499,10 +505,11 @@ _TEXTS_BY_FIELD = {
 def test_every_shared_text_that_names_a_tool_has_a_respelled_field() -> None:
     """A new text in these modules must be traced to its output field here."""
     from pmcp import auth, credential_state, errors, provision_gate
+    from pmcp.client import manager
     from pmcp.tools.names import _GUIDANCE_FIELDS
 
     found: set[tuple[str, str]] = set()
-    for module in (auth, credential_state, errors, provision_gate):
+    for module in (auth, credential_state, errors, provision_gate, manager):
         short = module.__name__.rpartition(".")[2]
         tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -521,7 +528,7 @@ def test_every_shared_text_that_names_a_tool_has_a_respelled_field() -> None:
             if value is not None and _names_a_tool(value):
                 found.update((short, sink) for sink in sinks)
     assert found == set(_TEXTS_BY_FIELD)
-    assert set(_TEXTS_BY_FIELD.values()) <= _GUIDANCE_FIELDS
+    assert set(_TEXTS_BY_FIELD.values()) - {None} <= _GUIDANCE_FIELDS
 
 
 def test_every_output_field_given_a_tool_name_is_respelled() -> None:
@@ -555,6 +562,39 @@ async def test_a_real_answer_names_the_tools_as_advertised(
         _, text = await _call(_server(), "gateway_health", {})
         assert advertised in text
         assert other not in text
+
+
+@pytest.mark.asyncio
+async def test_health_respells_the_reason_a_start_was_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pmcp.client.manager import _StartInterrupted
+    from pmcp.types import ServerStatus, ServerStatusEnum
+
+    status = ServerStatus(
+        name="srv",
+        status=ServerStatusEnum.ERROR,
+        tool_count=0,
+        last_error=str(_StartInterrupted("srv")),
+    )
+    for value, advertised in (("0", "gateway.cancel"), ("1", "gateway_cancel")):
+        monkeypatch.setenv(SETTING, value)
+        server = _server()
+        manager = server._client_manager
+        monkeypatch.setattr(manager, "get_all_server_statuses", lambda: [status])
+        _, text = await _call(server, "gateway_health", {})
+        (row,) = json.loads(text)["servers"]
+        assert f"cancelled by {advertised}, or" in row["error"]
+
+
+def test_an_auth_challenge_keeps_the_servers_own_error() -> None:
+    from pmcp.tools.names import respell_result
+    from pmcp.types import AuthChallengeInfo
+
+    challenge = AuthChallengeInfo(scheme="Bearer", error="gateway.invoke")
+    dumped = challenge.model_dump()
+    respell_result(challenge, dumped)
+    assert dumped == challenge.model_dump()
 
 
 @pytest.mark.asyncio

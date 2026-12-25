@@ -28,7 +28,7 @@ from mcp.types import Tool
 from pydantic import BaseModel
 
 from pmcp.tools.handlers import GATEWAY_TOOL_INPUT_MODELS
-from pmcp.types import GatewayAuditEvent, UrlElicitationInfo
+from pmcp.types import AuthChallengeInfo, GatewayAuditEvent, UrlElicitationInfo
 
 
 def host_safe_name(name: str) -> str:
@@ -53,13 +53,14 @@ _NAME_IN_TEXT = re.compile(
 #: The output fields that hold pmcp's own words to the caller, where a tool is
 #: named as the caller must call it. Everything else is data and is left alone:
 #: results, tasks, schemas, tool cards, downstream descriptions, issue bodies.
-#: ``errors`` and ``message`` can also quote a downstream's error inside pmcp's
+#: ``error``, ``errors`` and ``message`` can also quote a downstream's error inside pmcp's
 #: sentence; a bare gateway tool name in that quote is respelled with the rest.
 _GUIDANCE_FIELDS = frozenset(
     {
         "auth_tool",
         "code_snippet",
         "env_instructions",
+        "error",
         "errors",
         "feedback_hint",
         "invoke_as",
@@ -125,8 +126,11 @@ def respell_result(output: Any, dumped: Any) -> None:
     for field in type(output).model_fields:
         if field not in dumped:
             continue
-        # The one `message` that is the downstream server's own text.
-        relayed = field == "message" and isinstance(output, UrlElicitationInfo)
+        # The one `message` and the one `error` that are the downstream
+        # server's own text.
+        relayed = (field == "message" and isinstance(output, UrlElicitationInfo)) or (
+            field == "error" and isinstance(output, AuthChallengeInfo)
+        )
         if field in _GUIDANCE_FIELDS and not relayed:
             dumped[field] = _host_safe_strings(dumped[field])
             continue
