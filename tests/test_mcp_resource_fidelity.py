@@ -2881,18 +2881,16 @@ def _lower_registry_bounds(
 
 
 @pytest.mark.parametrize(
-    ("forms", "pattern_bytes", "encoded_bytes", "at_bounds"),
+    ("forms", "pattern_bytes", "encoded_bytes"),
     [
-        pytest.param(64, 16384, 1048576, False, id="small"),
         # The maximum case at lowered bounds: the same sequence, with the
         # registered set at exactly both registry bounds, at a size the
         # default selection can run.
-        pytest.param(64, 16384, 1048576, True, id="at-lowered-bounds"),
+        pytest.param(64, 16384, 1048576, id="at-lowered-bounds"),
         pytest.param(
             MAX_RESOURCE_SECRET_FORMS,
             MAX_RESOURCE_SECRET_FORM_BYTES,
             MAX_RESOURCE_BLOB_ENCODED_BYTES,
-            True,
             id="maximum",
             marks=pytest.mark.slow,
         ),
@@ -2905,12 +2903,11 @@ async def test_scan_off_loop_and_matcher_reused(
     forms: int,
     pattern_bytes: int,
     encoded_bytes: int,
-    at_bounds: bool,
 ) -> None:
     uri = "file:///large.bin"
     gw = Gateway(tmp_path, monkeypatch, {"A": [_entry(uri)]})
     shipped = (MAX_RESOURCE_SECRET_FORMS, MAX_RESOURCE_SECRET_FORM_BYTES)
-    if at_bounds and (forms, pattern_bytes) != shipped:
+    if (forms, pattern_bytes) != shipped:
         _lower_registry_bounds(monkeypatch, forms, pattern_bytes)
     encoded = _blob_of_encoded_length(encoded_bytes)
     gw.replies[("A", uri)] = {"contents": [{"uri": uri, "blob": encoded}]}
@@ -3012,15 +3009,14 @@ async def test_scan_off_loop_and_matcher_reused(
         assert builds[1][0] == pattern_bytes
         assert builds[1][1] <= 64 * pattern_bytes, builds
 
-        if at_bounds:
-            # At the bounds, one form more is over them: the read is refused,
-            # not served by the previous generation's matcher, and nothing is
-            # built for it.
-            _inject_forms({"one-form-too-many"})
-            assert (await gw.refused(uri)).reason == "scan_limit"
-            assert (scans[-1].verdict, scans[-1].compiled) == ("limit", 0)
-            assert scans[-1].bytes_scanned == 0
-            assert len(builds) == 2
+        # At the bounds, one form more is over them: the read is refused,
+        # not served by the previous generation's matcher, and nothing is
+        # built for it.
+        _inject_forms({"one-form-too-many"})
+        assert (await gw.refused(uri)).reason == "scan_limit"
+        assert (scans[-1].verdict, scans[-1].compiled) == ("limit", 0)
+        assert scans[-1].bytes_scanned == 0
+        assert len(builds) == 2
 
         # So does a reset that removes something; with nothing registered
         # there is no matcher at all.

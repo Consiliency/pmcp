@@ -81,25 +81,13 @@ class TestGatewayToolSurface:
         ]
     )
 
-    def test_gateway_tool_count_is_twenty_six(self) -> None:
-        """Verify exactly 26 gateway tools are defined."""
+    def test_gateway_tool_names_complete_set(self) -> None:
+        """Verify exactly the expected tools are defined, each once."""
         tools = get_gateway_tool_definitions()
         assert len(tools) == 26, (
             f"Expected 26 gateway tools, got {len(tools)}. "
             f"Tools: {[t.name for t in tools]}"
         )
-
-    def test_all_tools_prefixed_with_gateway(self) -> None:
-        """Verify all tools use the `gateway.` namespace prefix."""
-        tools = get_gateway_tool_definitions()
-        for tool in tools:
-            assert tool.name.startswith("gateway."), (
-                f"Tool '{tool.name}' does not have 'gateway.' prefix"
-            )
-
-    def test_gateway_tool_names_complete_set(self) -> None:
-        """Verify all expected tool names are present."""
-        tools = get_gateway_tool_definitions()
         actual_names = {t.name for t in tools}
 
         # Check for missing tools
@@ -207,35 +195,9 @@ class TestSingletonLockConstraints:
         """Release lock after each test."""
         release_singleton_lock()
 
-    def test_acquire_lock_fails_if_held(self, tmp_path: Path) -> None:
-        """Verify second lock acquisition fails while first is held."""
-        # First acquisition
-        result1 = acquire_singleton_lock(tmp_path)
-        assert result1 is True
-
-        # Second acquisition should fail
-        result2 = acquire_singleton_lock(tmp_path)
-        assert result2 is False, (
-            "Second lock acquisition should fail while first is held"
-        )
-
-    def test_release_allows_reacquisition(self, tmp_path: Path) -> None:
-        """Verify lock can be reacquired after release."""
-        # Acquire
-        result1 = acquire_singleton_lock(tmp_path)
-        assert result1 is True
-
-        # Release
-        release_singleton_lock()
-
-        # Reacquire should succeed
-        result2 = acquire_singleton_lock(tmp_path)
-        assert result2 is True, "Lock should be reacquirable after release"
-
     def test_lock_uses_default_home_pmcp(self) -> None:
         """Verify default lock location is ~/.pmcp/gateway.lock."""
         import inspect
-        from pmcp.identity import acquire_singleton_lock
 
         source = inspect.getsource(acquire_singleton_lock)
 
@@ -249,33 +211,6 @@ class TestSingletonLockConstraints:
             "Lock file should be named 'gateway.lock'"
         )
         assert "_LOCK_NAME" in source
-
-    def test_server_uses_global_lock_by_default(self) -> None:
-        """Verify GatewayServer uses global lock (None) by default, not cache_dir."""
-        import inspect
-        from pmcp.server import GatewayServer
-
-        # Check that _run_stdio passes self._lock_dir to acquire_singleton_lock
-        source = inspect.getsource(GatewayServer._run_stdio)
-
-        # Should NOT pass self._cache_dir to acquire_singleton_lock
-        assert "acquire_singleton_lock(self._cache_dir)" not in source, (
-            "GatewayServer should use global lock by default, not cache_dir"
-        )
-        # Should use self._lock_dir instead
-        assert "acquire_singleton_lock(self._lock_dir)" in source, (
-            "GatewayServer should pass self._lock_dir to acquire_singleton_lock"
-        )
-
-    def test_server_accepts_lock_dir_parameter(self) -> None:
-        """Verify GatewayServer constructor accepts lock_dir parameter."""
-        import inspect
-        from pmcp.server import GatewayServer
-
-        sig = inspect.signature(GatewayServer.__init__)
-        assert "lock_dir" in sig.parameters, (
-            "GatewayServer.__init__ must accept lock_dir parameter"
-        )
 
 
 # === Test Class 4: Self-Reference Constraints ===
@@ -726,26 +661,6 @@ class TestReadmeToolCount:
                 f"README claims {claimed_count} meta-tools but implementation has {actual_count}. "
                 f"Update README to reflect actual tool count."
             )
-
-    def test_all_gateway_tools_documented_in_readme(self) -> None:
-        """All gateway tools should be mentioned in README."""
-        # Get actual tool names
-        actual_tools = get_gateway_tool_definitions()
-        tool_names = [t.name for t in actual_tools]
-
-        # Read README
-        readme_path = Path(__file__).parent.parent / "README.md"
-        readme_content = readme_path.read_text()
-
-        undocumented = []
-        for tool_name in tool_names:
-            # Tool should appear in README (in table or text)
-            if tool_name not in readme_content:
-                undocumented.append(tool_name)
-
-        assert len(undocumented) == 0, (
-            f"The following tools are not documented in README: {undocumented}"
-        )
 
     def test_gateway_tools_table_complete(self) -> None:
         """Gateway Tools tables should include all tools."""

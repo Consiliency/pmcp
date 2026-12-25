@@ -22,13 +22,17 @@ from tests.runtime.harness import (
 
 
 def test_boot_never_binds_the_live_gateway_port() -> None:
+    """One default boot, checked for its port, isolation controls and log.
+
+    `booted_gateway()` itself snapshots the live gateway's pid and child set
+    before entry and re-asserts both are unchanged on exit, so leaving the
+    block proves that too. With no live gateway, as on CI, both are empty and
+    the boot must still succeed.
+    """
     with booted_gateway() as gw:
         assert gw.port != LIVE_GATEWAY_PORT
         assert gw.port > 0
 
-
-def test_boot_command_carries_all_six_isolation_controls() -> None:
-    with booted_gateway() as gw:
         command = gw.command
         assert "--config" in command
         assert "--project" in command
@@ -41,23 +45,13 @@ def test_boot_command_carries_all_six_isolation_controls() -> None:
         # `Path.cwd()`).
         assert gw.cwd == gw.work_dir
         assert str(gw.cwd).startswith("/tmp") or "pmcp-rt-" in str(gw.cwd)
+        # No `request_timeout` given -> no flag added; `pmcp` falls back to
+        # its own default (60s).
+        assert "--request-timeout" not in command
 
-
-def test_boot_log_reports_initialized_count() -> None:
-    with booted_gateway() as gw:
         log_text = gw.boot_log.read_text()
         assert INITIALIZED_RE.search(log_text), log_text
         assert "Fatal error" not in log_text
-
-
-def test_live_gateway_pid_and_children_are_unchanged_across_a_full_cycle() -> None:
-    """`booted_gateway()` itself snapshots the live gateway's pid and child
-    set before entry and re-asserts both are unchanged on exit (Execution
-    Notes > Runtime-step safety); a completed setup/teardown cycle here is
-    the proof that assertion held for a real boot+shutdown, not just an
-    import."""
-    with booted_gateway():
-        pass
 
 
 # --- SL-5.1: listen_stream() — an incremental SSE reader --------------------
@@ -103,27 +97,3 @@ def test_booted_gateway_request_timeout_kwarg_reaches_the_command() -> None:
         assert "--request-timeout" in gw.command
         idx = gw.command.index("--request-timeout")
         assert gw.command[idx + 1] == "5"
-
-
-def test_booted_gateway_default_omits_request_timeout_flag() -> None:
-    """No `request_timeout` given -> no flag added; `pmcp` falls back to
-    its own default (60s) rather than the harness silently picking one."""
-    with booted_gateway() as gw:
-        assert "--request-timeout" not in gw.command
-
-
-def test_booted_gateway_tolerates_no_live_gateway() -> None:
-    """`booted_gateway()`'s `live_pid is None` tolerance must hold on a
-    runner with no `:3344` unit -- a hard live-gateway requirement here
-    would fail this whole module on CI (Execution Notes > "Everything in
-    tests/runtime/ must pass on a CI runner with no live gateway")."""
-    from tests.runtime.harness import _live_gateway_pid
-
-    live_pid = _live_gateway_pid()
-    with booted_gateway() as gw:
-        # Either there genuinely is no live gateway (CI), or there is one
-        # and the boot still succeeded without touching it -- both are
-        # this fixture working as designed.
-        assert gw.port != LIVE_GATEWAY_PORT
-    if live_pid is None:
-        assert _live_gateway_pid() is None

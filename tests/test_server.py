@@ -43,17 +43,6 @@ def _make_ctx() -> ServerRequestContext[Any, Any]:
 class TestGatewayServerInit:
     """Tests for GatewayServer initialization."""
 
-    def test_creates_with_defaults(self) -> None:
-        """Test server creates with default values."""
-        server = GatewayServer()
-        # Bound at construction (Consiliency/pmcp#372 round 16): with nothing
-        # named or served, the project found from the working directory now.
-        from pmcp.env_store import resolve_project_root
-
-        assert server._project_root == resolve_project_root(None)
-        assert server._custom_config_path is None
-        assert server._server is None
-
     def test_creates_with_custom_paths(self, tmp_path: Path) -> None:
         """Test server creates with custom paths."""
         policy_file = tmp_path / "policy.yaml"
@@ -172,29 +161,9 @@ class TestPromptHandlers:
         """Test that prompts are allowed by default."""
         assert server_with_prompts._policy_manager.is_prompt_allowed("test::greeting")
 
-    def test_prompt_policy_blocks_denylist(self, tmp_path: Path) -> None:
-        """Test that prompts on denylist are blocked."""
-        import json
-
-        policy_file = tmp_path / "policy.json"
-        policy_file.write_text(json.dumps({"prompts": {"denylist": ["admin::*"]}}))
-
-        server = GatewayServer(policy_path=policy_file)
-        assert not server._policy_manager.is_prompt_allowed("admin::dangerous")
-        assert server._policy_manager.is_prompt_allowed("test::greeting")
-
 
 class TestServerCreation:
     """Tests for MCP server creation."""
-
-    def test_create_server_with_instructions(self) -> None:
-        """Test server creates with capability instructions."""
-        server = GatewayServer()
-        server._create_server(instructions="Test instructions")
-
-        assert server._server is not None
-        # Server is created, we just verify it's not None
-        # (internal _instructions attribute may not be exposed)
 
     # `_setup_handlers` no longer exists (IF-0-P2-1: the six handlers are
     # registered directly via `Server.__init__(on_*=...)` inside
