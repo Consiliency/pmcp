@@ -465,6 +465,12 @@ def _identifiers() -> str:
     return "\n".join(p.read_text(encoding="utf-8") for p in files)
 
 
+@functools.lru_cache(maxsize=None)
+def _in_identifiers(pattern: str) -> bool:
+    """Cached because every seeded guide asks about the same names."""
+    return re.search(pattern, _identifiers()) is not None
+
+
 def _wild_quote(quote: str) -> str:
     quote = quote.replace("…", _STAR)
     return _PLACEHOLDER.sub(_STAR, quote)
@@ -584,11 +590,11 @@ def _check_quotes(text: str) -> list[str]:
         old, new = _norm(old), _norm(new)
         name_like = re.fullmatch(r"[\w:.]+", new) is not None
         if name_like:
-            if not re.search(rf"(?<![\w:]){re.escape(new)}(?![\w])", _identifiers()):
+            if not _in_identifiers(rf"(?<![\w:]){re.escape(new)}(?![\w])"):
                 problems.append(
                     f"renamed-to name {new!r} is not in the source or shipped data"
                 )
-            if re.search(rf"(?<![\w:]){re.escape(old)}(?![\w])", _identifiers()):
+            if _in_identifiers(rf"(?<![\w:]){re.escape(old)}(?![\w])"):
                 problems.append(
                     f"renamed-from name {old!r} is still in the source or shipped data"
                 )
@@ -603,10 +609,10 @@ def _check_quotes(text: str) -> list[str]:
             continue  # renames are judged above; gate messages by the gate cases
         body, codes = _strip_prefixes(quote)
         for code in codes:
-            if not re.search(rf"\b{re.escape(code)}\b", _identifiers()):
+            if not _in_identifiers(rf"\b{re.escape(code)}\b"):
                 problems.append(f"quoted code {code!r} is not in the source")
         if _CODE_IDENTIFIER.match(body):
-            if not re.search(rf"\b{re.escape(body)}\b", _identifiers()):
+            if not _in_identifiers(rf"\b{re.escape(body)}\b"):
                 problems.append(f"quoted identifier {body!r} is not in the source")
         elif (
             _is_message(body) or (codes and len(body.split()) >= 3)
