@@ -1791,6 +1791,39 @@ def test_the_kept_overlay_value_is_not_shown(host: Host) -> None:
         ClientManager._fingerprint(config),
     ):
         assert _OWN not in shown
+    # Not even that there is one.
+    assert config.credential_fallback is not None
+    assert "credential_fallback" not in repr(config)
+    assert "credential_fallback" not in config.model_dump()
+
+
+def test_an_overlay_placeholder_is_not_put_back_for_a_deleted_key(
+    host: Host, npx: Npx
+) -> None:
+    """It is no value: a server that may run without the key gets none."""
+    overlay = host.home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    entry = {**_PRIVATE, "secret_key": NAMESPACED, "requires_api_key": False}
+    overlay.write_text(
+        _overlay(
+            servers={"brightdata": entry},
+            server_env={"brightdata": {LEGACY: "${X}"}},
+        )
+    )
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        assert _env(manager.lazy_configs()["brightdata"]) == {LEGACY: KEY}
+        host.write_store("UNRELATED=x\n")
+        assert (await _invoke(tools)).ok
+        assert npx.spawns() == [None]
+        await manager.disconnect_all()
+
+    _run(scenario())
 
 
 @pytest.mark.parametrize(
