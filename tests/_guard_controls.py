@@ -34,6 +34,9 @@ FIRST = [
         "test_more_static_powershell_spellings_are_refused",
         "test_the_read_twins_of_those_spellings_are_accepted",
         "test_a_refusal_of_a_very_long_script_names_the_work_budget",
+        "test_a_doubled_quote_in_a_workflow_literal_is_one_quote",
+        "test_publication_commands_are_read_with_both_quote_readings",
+        "test_the_publication_reading_never_ends_before_the_http_one",
     )
 ]
 
@@ -75,13 +78,13 @@ def run_guards(tree: Path, selection: list[str], stop: bool) -> tuple[set[str], 
             set(),
             f"exit {done.returncode}: {done.stdout[-600:]}{done.stderr[-600:]}",
         )
-    failed = set()
+    failed, reason = set(), ""
     for case in ET.parse(report).getroot().iter("testcase"):
         if case.find("error") is not None:
-            return set(), f"error in {case.get('name')}"
+            reason = f"error in {case.get('name')}"
         if case.find("failure") is not None:
             failed.add(f"{case.get('classname')}::{case.get('name')}")
-    return failed, ""
+    return failed, reason
 
 
 def verdict(tree: Path, baseline: set[str], name: str) -> str:

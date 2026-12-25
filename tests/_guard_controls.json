@@ -135,6 +135,18 @@
   ],
   "killers": []
  },
+ "N-com-msxml2": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "|MSXML2|",
+    "|"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_more_static_powershell_spellings_are_refused"
+  ]
+ },
  "N-com-names": {
   "edits": [
    [
@@ -144,6 +156,42 @@
    ]
   ],
   "killers": []
+ },
+ "N-com-server-xmlhttp": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "(?:Server)?XMLHTTP",
+    "XMLHTTP"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_more_static_powershell_spellings_are_refused"
+  ]
+ },
+ "N-com-winhttp": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "|WinHttpRequest|",
+    "|"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_more_static_powershell_spellings_are_refused"
+  ]
+ },
+ "N-com-xmlhttp": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "|(?:Server)?XMLHTTP",
+    ""
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_more_static_powershell_spellings_are_refused"
+  ]
  },
  "N-computed-strings": {
   "edits": [
@@ -164,6 +212,30 @@
    ]
   ],
   "killers": []
+ },
+ "N-dash-run-linear": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "    r\"(?<![\\w-])['\\\"]?-[\\w-]+['\\\"]?\\s*,\"\n",
+    "    r\"['\\\"]?-[\\w-]+['\\\"]?\\s*,\"\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::TestBashGrammar::test_dash_runs_are_read_in_linear_time"
+  ]
+ },
+ "N-doubled-quote": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "value.replace(\"''\", \"'\") for value",
+    "value for value"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_doubled_quote_in_a_workflow_literal_is_one_quote"
+  ]
  },
  "N-expression-each-literal": {
   "edits": [
@@ -335,6 +407,30 @@
   ],
   "killers": []
  },
+ "N-publication-both-quotes": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            if readings[0].quotes_differ:\n",
+    "            if False:\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_publication_commands_are_read_with_both_quote_readings"
+  ]
+ },
+ "N-publication-budget": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                for words in lexer.commands:\n                    lines.append(",
+    "                for words in lexer.commands:\n                    work.spend(sum(len(word.text) + 1 for word in words))\n                    lines.append("
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_the_publication_reading_never_ends_before_the_http_one"
+  ]
+ },
  "N-quote-operators": {
   "edits": [
    [
@@ -443,7 +539,7 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "[-–—―]f(?![a-zA-Z])",
+    "[-\u2013\u2014\u2015]f(?![a-zA-Z])",
     "(?<![\\w-])-f(?=\\s|[()])"
    ]
   ],
@@ -457,7 +553,7 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "[-–—―]join(?![a-zA-Z])",
+    "[-\u2013\u2014\u2015]join(?![a-zA-Z])",
     "(?<![\\w-])-join(?=\\s|[()])"
    ]
   ],
@@ -485,8 +581,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "[-–—―]f(?![a-zA-Z])",
-    "(?<![\\w-])[-–—―]f(?![\\w-])"
+    "[-\u2013\u2014\u2015]f(?![a-zA-Z])",
+    "(?<![\\w-])[-\u2013\u2014\u2015]f(?![\\w-])"
    ]
   ],
   "killers": [
@@ -499,8 +595,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "[-–—―]join(?![a-zA-Z])",
-    "(?<![\\w-])[-–—―]join(?![\\w-])"
+    "[-\u2013\u2014\u2015]join(?![a-zA-Z])",
+    "(?<![\\w-])[-\u2013\u2014\u2015]join(?![\\w-])"
    ]
   ],
   "killers": [
@@ -611,8 +707,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "(?:/|[-–—―]{1,2})([A-Za-z]+)(:.*)?",
-    "[-–—―]([A-Za-z]+)(:.*)?"
+    "(?:/|[-\u2013\u2014\u2015]{1,2})([A-Za-z]+)(:.*)?",
+    "[-\u2013\u2014\u2015]([A-Za-z]+)(:.*)?"
    ]
   ],
   "killers": [
@@ -625,7 +721,7 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "if char in \"{}();,|&.[\" and token and token[0] in \"-–—―\":\n            if all(piece.isascii() and piece.isalpha() for piece in token[1:]):\n                finish_token()",
+    "if char in \"{}();,|&.[\" and token and token[0] in \"-\u2013\u2014\u2015\":\n            if all(piece.isascii() and piece.isalpha() for piece in token[1:]):\n                finish_token()",
     "pass"
    ]
   ],
@@ -975,7 +1071,7 @@
    ]
   ],
   "killers": [
-   "tests/test_workflow_guards.py::TestParameterQuotesAndBraces::test_write_and_read[${X:-${Y:-'cu'rl}}]"
+   "tests/test_workflow_guards.py::test_an_ordinary_step_is_accepted"
   ]
  },
  "NC-F4-substitution-quotes-literal": {
@@ -1802,9 +1898,7 @@
    ]
   ],
   "killers": [
-   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[\"x\";skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t]",
-   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[$(skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t)]",
-   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[`skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t`]"
+   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused"
   ]
  },
  "NC-R6-old-detector-dropped-r475": {
@@ -2008,9 +2102,7 @@
    ]
   ],
   "killers": [
-   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[$(skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t)]",
-   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused[`skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t`]",
-   "tests/test_workflow_guards.py::TestImagePublicationInvariants::test_mutant_is_rejected_with_the_image_tag[image-skopeo-smoke-cmdsubst]"
+   "tests/test_workflow_guards.py::TestBashGrammar::test_anything_glued_to_the_smoke_load_leaves_skopeo_refused"
   ]
  },
  "NC-RULING-child": {
