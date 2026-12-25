@@ -378,7 +378,7 @@ export async function run(deps = {}) {
       const summary = summarizeSynthesisBundle(bundle);
       await emit("synthesis", "Synthesis artifacts inspected", summary);
       if (summary.pipeline_phase_count === 0) {
-        const refused = [...refusedPaths].slice(0, 10).map((name) => JSON.stringify(name)).join(", ");
+        const refused = [...refusedPaths].slice(0, 10).map(printableName).join(", ");
         throw new Error(
           `pipeline-init did not produce canonical roadmap phases${refused && `; not read because of a link: ${refused}`}`,
         );
@@ -910,10 +910,14 @@ function sha256Bytes(raw) {
   return createHash("sha256").update(raw).digest("hex");
 }
 
+function printableName(name) {
+  return JSON.stringify(name).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 function noteRefused(relative) {
   if (refusedPaths.has(relative)) return;
   refusedPaths.add(relative);
-  console.error(`bootstrap: did not read ${redactSecrets(JSON.stringify(relative))}: it is or passes through a link`);
+  console.error(`bootstrap: did not read ${redactSecrets(printableName(relative))}: it is or passes through a link`);
 }
 
 /**
@@ -923,7 +927,9 @@ function noteRefused(relative) {
 async function checkoutPath(workDir, relative) {
   const root = await realpath(workDir);
   const target = path.join(root, relative);
-  if (!target.startsWith(root + path.sep) || (await realpath(target)) !== target) {
+  // A dangling link has no real path but is still a link; a missing file stays an error.
+  const real = await realpath(target).catch(async () => ((await lstat(target)).isSymbolicLink() ? null : target));
+  if (!target.startsWith(root + path.sep) || real !== target) {
     noteRefused(relative);
     throw new Error("not a plain path inside the checkout");
   }
