@@ -1758,6 +1758,13 @@ class _ShellLexer:
             redirect = None
             if command:
                 self.commands.append(command)
+                # What echo or a here-document prints may run in turn (bash -c
+                # "$(echo ...)", eval): its words, one quoting level down.
+                printed = " ".join(word.text for word in command)
+                if any(word.quoted for word in command) and _TOOL_WORD.search(
+                    re.sub(r"[\\'\"]", "", printed)
+                ):
+                    self.nested.append(printed)
                 # Most braces are quoted data or parameter expansions. Keep
                 # source spans until an unquoted brace can expand; only then
                 # copy the command, charging all source copies first.
@@ -2172,6 +2179,8 @@ class _ShellLexer:
             # The body may be a script (bash <<EOF): classify it as commands.
             self.nested.append(text)
             if expands:
+                # A script in the body reaches its shell without these escapes.
+                self.nested.append(re.sub(r"\\(\n|([$`\\]))", r"\2", text))
                 self.heredoc_expansions(text)
         return pos
 

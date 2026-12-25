@@ -4793,10 +4793,10 @@ def test_an_escaped_backslash_before_a_newline_is_no_continuation(tool, words):
 )
 def test_a_brace_word_is_also_read_as_written(words):
     # A backslash-newline that ends a comment does not continue the line.
-    refused = _step_refusals(f'curl {words} "$U"')
+    refused = _step_refusals(f"curl {words} $U")
     assert any(cw.MUTATING_HTTP_LABEL in reason for reason in refused)
     harmless = words.replace("-d", "-s").replace("..d", "..b")
-    assert not _step_refusals(f'curl {harmless} "$U"')
+    assert not _step_refusals(f"curl {harmless} $U")
 
 
 def test_a_brace_word_is_also_read_joined():
