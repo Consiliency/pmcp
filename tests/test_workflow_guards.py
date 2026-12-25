@@ -2334,7 +2334,7 @@ class TestBashGrammar:
             for name, job in cw._jobs(doc).items():
                 for index, step in enumerate(cw._steps(job)):
                     texts[f"{path.name}:{name}#{index}"] = cw._step_text(step)
-        assert len(texts) == 117
+        assert len(texts) == 125
         assert [w for w, t in texts.items() if not cw._ShellLexer(t).run()] == []
         assert [w for w, t in texts.items() if cw.mutating_http(t)] == [
             "maintenance.yml:notify-worker#0"
@@ -3981,3 +3981,178 @@ def test_command_object_tail_conservative_reading():
     # the separate expression-name invocation rule; no live execution claimed.
     assert cw.mutating_powershell_http("(Get-Command iwr) -Method Put")
     assert not cw.mutating_powershell_http("(Get-Command iwr) -Method Get")
+
+
+# --- PR Consiliency/pmcp#475, reviews of ac3abee ----------------------------
+
+# Ordinary steps the guard must accept. The first eight were refused at ac3abee:
+# any `-f` with a stray `.`, `./` or the `&` of `2>&1` read as a PowerShell
+# format expression at an invocation.
+ORDINARY_STEPS = [
+    "docker build -f Dockerfile .",
+    "rm -f ./build.log",
+    "test -f ./dist/a.whl",
+    "[ -f .env ] && . ./.env",
+    "pkill -f server >/dev/null 2>&1 || true",
+    "docker compose -f c.yml up -d 2>&1",
+    "grep -oE '[0-9a-f]{40}' ./x",
+    "gh api graphql -f query=abc --jq '.data'",
+    # Bash
+    "set -euo pipefail\nfor f in ./dist/*.whl; do [ -f \"$f\" ] || exit 1; done",
+    "cut -d'.' -f1 ./VERSION > out 2>&1",
+    "docker build --file ./Dockerfile --tag app:dev . 2>&1 | tee build.log",
+    "docker build -f Dockerfile --label rev=$(cut -c1-7 rev) .",
+    "docker run --rm -v \"$PWD\":/w app:dev ./push.sh",
+    "docker pull python:3.12 && docker tag python:3.12 local/python",
+    "git push origin HEAD:refs/heads/topic",
+    "[ -f \"$F\" ] && . \"$F\"",
+    "source .venv/bin/activate && python -m pytest -q -f . &\nwait",
+    "curl -fsSL \"${BASE%/}/v1\" -o out.json # it's a read",
+    "curl -fsS \"${URL:-https://example.invalid}\" -o x -H \"X-It's: ok\"",
+    "curl -fsS \"https://h.invalid/${{ matrix.os == 'linux' && 'a' || 'b' }}\" -o x",
+    "sleep 30 & tail -f ./server.log",
+    "echo $[1 + 1]; grep -E '^x$[0-9]' ./x",
+    # PowerShell
+    "Get-ChildItem ./dist -Filter *.whl | ForEach-Object { $_.Name }",
+    "& ./scripts/setup.ps1 -Force",
+    ". ./scripts/env.ps1; Write-Output $env:PATH",
+    "Write-Host ('{0} files' -f $n)",
+    "Invoke-RestMethod -Uri 'https://h.invalid/a' -OutFile ./a.json",
+    "Test-Path ./a[0].txt; New-Item -ItemType Directory -Force ./out",
+    "$v = [version]'1.2.3'; New-Object -TypeName System.Version",
+]
+
+
+def _step_refusals(text: str, shell: str = "bash") -> list[str]:
+    step = {"run": text, "shell": shell}
+    docs = {"probe.yml": {"jobs": {"probe": {"steps": [step]}}}}
+    return [r for r in cw.image_publication_invariants(docs) if "probe.yml" in r]
+
+
+@pytest.mark.parametrize("text", ORDINARY_STEPS)
+def test_an_ordinary_step_is_accepted(text):
+    assert _step_refusals(text) == []
+
+
+# A format expression that can name the command stays refused, wherever the
+# invocation takes its name from (each was refused at ac3abee).
+FORMATTED_INVOCATIONS = [
+    "& ('Invoke-{0}' -f 'RestMethod') -Method Put -Uri $u",
+    # `>` before `&` is a comment's end here, not a redirection.
+    "<#c#>& ('Invoke-{0}' -f 'RestMethod') -Method Put -Uri $u",
+    "& @{n=($a -f 'RestMethod')}.n -Method Put -Uri $u",
+    "$n = $a -f 'RestMethod'; & $n -Method Put -Uri $u",
+    "$n = $a -f 'RestMethod'; . \"$n\" -Method Put -Uri $u",
+    "$n = $a -f 'RestMethod'; & $n @p",
+    "$n = $a -f 'Rest'; & Invoke-$n -Method Put -Uri $u",
+    "$n = $a -f 'rl'; & $n -d x $u",
+    "$a -f 'RestMethod' | % { & $_ -Method Put -Uri $u }",
+]
+
+
+@pytest.mark.parametrize("text", FORMATTED_INVOCATIONS)
+def test_a_formatted_command_name_is_refused(text):
+    assert cw.mutating_powershell_http(text)
+
+
+def test_a_literal_format_string_beside_an_invocation_is_refused():
+    # The name is an argument of a launcher, so only the literal-format rule
+    # sees it.
+    assert cw.mutating_powershell_http("& cmd /c ('cu{0}' -f 'rl') -d x $u")
+
+
+# bash honours '...' in the word of every ${X<operator>word}, also inside
+# "..."; sh does not for the value operators. Both readings are classified.
+@pytest.mark.parametrize(
+    "operator",
+    ["%", "%%", "#", "##", "^", "^^", ",", ",,", ":-", "-", ":=", ":+", "+", ":?"],
+)
+def test_single_quotes_in_a_parameter_word(operator):
+    text = 'curl -s "${U' + operator + "'\"'}\" -d@report.json -H 'x: }\"' -A \"it's\" # \""
+    assert cw.mutating_http(text)
+    assert not cw.mutating_http(text.replace(" -d@report.json", ""))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "curl -s ${{ '-d@report.json' }} \"$U\"",
+        "curl -s ${{ inputs.x && '-I' || '-d@report.json' }} \"$U\"",
+        "curl -s -${{ 'd' }}@report.json \"$U\"",
+        "curl -s ${{ '-H ''a: b'' -d x' }} \"$U\"",
+        "irm ${{ '-Method Put' }} -Uri $u",
+        "docker ${{ 'push' }} \"$I\"",
+    ],
+)
+def test_a_literal_in_a_workflow_expression_is_read(text):
+    assert _step_refusals(text)
+
+
+@pytest.mark.parametrize("value", ["$[8|1]", "$[a[0]|1]", '"$[8|1]"'])
+def test_old_arithmetic_does_not_end_the_command(value):
+    assert cw.mutating_http(f'curl -s -m {value} -X PUT "$U"')
+    assert not cw.mutating_http(f'curl -s -m {value} -o out "$U"')
+
+
+@pytest.mark.parametrize("tool", ["docker", "podman", "buildah"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        '{t} "push" "$I"',
+        '"{t}" push "$I"',
+        '{t} 2>/dev/null push "$I"',
+        '{t}.exe push "$I"',
+        '{t} pu\\sh "$I"',
+        "bash -c \"{t} 'push' x\"",
+        '{t} --config "a b" \'push\' "$I"',
+    ],
+)
+def test_publication_commands_are_read_as_words(tool, command):
+    label = f"contains {tool} push"
+    assert any(r.endswith(label) for r in _step_refusals(command.format(t=tool)))
+
+
+@pytest.mark.parametrize("text", ['sk""opeo copy a b', 'docker "login" ghcr', "cr''ane x"])
+def test_other_publication_tools_are_read_as_words(text):
+    assert _step_refusals(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$h = New-Object -ComObject WinHttp.WinHttpRequest.5.1",
+        "$h = New-Object -ComObject MSXML2.XMLHTTP",
+        "[type]'System.Net.WebXlient'.Replace('X','C')",
+        "[type]::GetType('System.Net.WebXlient'.Replace('X','C'))",
+        "New-Object -Type ('System.Net.WebXlient'.Replace('X','C'))",
+        "New-Object 'System.Net.WebXlient'.Replace('X','C')",
+        "Invoke-Rest''Method -Method Put -Uri $u",
+        "Invoke-'Rest'Method -Method Put -Uri $u",
+        '& "Invoke-Rest`u{4D}ethod" -Method Put -Uri $u',
+        "irm http://h.invalid/a?x=[ -Method Put",
+        "irm [ -Method Put -Uri $u",
+        "curl.exe '--request','PUT',$u",
+    ],
+)
+def test_more_static_powershell_spellings_are_refused(text):
+    assert cw.mutating_powershell_http(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Invoke-Rest''Method -Method Get -Uri $u",
+        '& "Invoke-Rest`u{4D}ethod" -Method Get -Uri $u',
+        "irm http://h.invalid/a?x=[1] -Method Get",
+        "curl.exe '--request','GET',$u",
+    ],
+)
+def test_the_read_twins_of_those_spellings_are_accepted(text):
+    assert not cw.mutating_powershell_http(text)
+
+
+def test_a_refusal_of_a_very_long_script_names_the_work_budget():
+    long = _step_refusals("echo a b c d\n" * 20_000)
+    assert long and all("work budget" in reason for reason in long)
+    short = _step_refusals('curl -d x "$U"')
+    assert short and not any("work budget" in reason for reason in short)
