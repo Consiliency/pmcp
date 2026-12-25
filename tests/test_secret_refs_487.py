@@ -648,7 +648,10 @@ def test_doctor_and_the_loader_agree_on_an_unknown_op_path(
         assert "op://PMCP" not in message
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root searches any folder")
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs a folder that this user may not search",
+)
 def test_op_path_is_unknown_when_the_config_folder_cannot_be_searched(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:

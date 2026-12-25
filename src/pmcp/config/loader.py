@@ -590,8 +590,7 @@ def _parse_config_or_warn(path: Path) -> McpConfigFile | None:
     fail-soft while logging the path and reason at WARNING so ``pmcp status``
     and operators can see that the file's servers were dropped.
     """
-    present, unreadable = _config_presence(path)
-    if not present and unreadable is None:
+    if not path.exists():
         return None
     config = parse_json_file(path)
     if config is None:
@@ -941,6 +940,18 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> bytes:
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+def _refused_policy_path(path: Path) -> Path:
+    """The path that goes with a refusal: resolved, or only made absolute when it
+    cannot be (``resolve`` raises for a link loop before Python 3.13).
+
+    For refusals alone. A key to approve or write is always a resolved path.
+    """
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path.absolute()
+
+
 def _pin_and_read_policy_target(
     path: Path,
 ) -> tuple[Path, bytes | None, str | None, str | None]:
@@ -960,29 +971,38 @@ def _pin_and_read_policy_target(
       different file), and re-following it reopens the very race this closes.
     - **file absent** (first-time create) -> ``(path.resolve(), None, None, None)``:
       nothing to approve; the caller will create the file.
-    - **refused** -> ``(path.resolve(), None, code, message)``: a symlinked final
+    - **refused** -> ``(a path to show, None, code, message)``: a symlinked final
       component (``invalid_source``, POSIX only), an unreadable file
       (``invalid_source``), or a descriptor whose path no longer canonicalises to
       the opened file -- swapped or unlinked mid-operation (``unpinnable_config``).
       The identity check is what turns the between-syscall open->resolve window
-      from a mis-binding into a refusal.
+      from a mis-binding into a refusal. The path is for display
+      (``_refused_policy_path``), never a key.
     """
     try:
         fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             # No file yet: a first-time create. Nothing was approved.
-            return path.resolve(), None, None, None
+            try:
+                return path.resolve(), None, None, None
+            except (OSError, RuntimeError) as unresolved:
+                return (
+                    _refused_policy_path(path),
+                    None,
+                    "unpinnable_config",
+                    f"the target path cannot be resolved: {exception_text(unresolved)}",
+                )
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             # O_NOFOLLOW refuses a symlinked final component with ELOOP.
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "invalid_source",
                 f"symlinked_config: refusing to edit a symlinked .mcp.json at {path}",
             )
         return (
-            path.resolve(),
+            _refused_policy_path(path),
             None,
             "invalid_source",
             f"unreadable_config: {exception_text(exc)}",
@@ -994,7 +1014,7 @@ def _pin_and_read_policy_target(
             fd_stat = os.fstat(fd)
         except OSError as exc:
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "unpinnable_config",
                 f"cannot stat the opened descriptor: {exception_text(exc)}",
@@ -1012,12 +1032,13 @@ def _pin_and_read_policy_target(
         # `(st_dev, st_ino)` identity check against the descriptor is what makes
         # that re-follow safe -- a swap or unlink is detected and refused rather
         # than binding the key, the write, and the approval to another file.
-        candidate = Path(path).resolve()
+        # A path that no longer resolves gives no key at all, so it is refused.
         try:
+            candidate = Path(path).resolve()
             candidate_stat = os.stat(candidate)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "unpinnable_config",
                 f"the target path no longer resolves to a live file: {exception_text(exc)}",
@@ -1027,7 +1048,7 @@ def _pin_and_read_policy_target(
             fd_stat.st_ino,
         ):
             return (
-                path.resolve(),
+                _refused_policy_path(path),
                 None,
                 "unpinnable_config",
                 "the target path no longer names the opened file "
