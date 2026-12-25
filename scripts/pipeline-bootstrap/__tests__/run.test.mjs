@@ -669,11 +669,11 @@ test("missing roadmap phases name the documents that were refused", async () => 
     phases: false,
     init: async ({ cwd }) => {
       await mkdir(path.join(cwd, ".pipeline", "events"), { recursive: true });
-      await symlink("nowhere", path.join(cwd, ".pipeline", "events", "a\u202e\u0085.jsonl"));
+      await symlink("nowhere", path.join(cwd, ".pipeline", "events", "a##[error]\u202e\u0085.jsonl"));
     },
   });
   const oddName = (await bootstrap({ onExec: odd })).error.message;
-  assert.ok(oddName.includes('".pipeline/events/a\\u202e\\u0085.jsonl"'), oddName);
+  assert.ok(oddName.includes('".pipeline/events/a\\u0023\\u0023[error]\\u202e\\u0085.jsonl"'), oddName);
   const { error } = await bootstrap({ onExec: link });
   assert.match(error.message, /did not produce canonical roadmap phases; not read because of a link: /);
   assert.ok(error.message.includes('".pipeline/artifacts/roadmap/PIPELINE-README.json"'));

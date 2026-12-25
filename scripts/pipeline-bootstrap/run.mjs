@@ -910,14 +910,16 @@ function sha256Bytes(raw) {
   return createHash("sha256").update(raw).digest("hex");
 }
 
+// Redacted before it is escaped, so that a value is still found. `#` is escaped
+// because the runner reads `##[` anywhere in a line as a command.
 function printableName(name) {
-  return JSON.stringify(name).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return JSON.stringify(redactSecrets(name)).replace(/[^ -~]|#/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 function noteRefused(relative) {
   if (refusedPaths.has(relative)) return;
   refusedPaths.add(relative);
-  console.error(`bootstrap: did not read ${redactSecrets(printableName(relative))}: it is or passes through a link`);
+  console.error(`bootstrap: did not read ${printableName(relative)}: it is or passes through a link`);
 }
 
 /**
