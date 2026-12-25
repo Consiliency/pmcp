@@ -2403,6 +2403,10 @@ class TestBashGrammar:
             "`skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t`",
             '"x";skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t',
             "|skopeo copy docker://example.invalid/a:t docker://example.invalid/b:t",
+            # Only the operands' own characters refuse these.
+            "$X",
+            '"$X"',
+            "{a,b}",
         ],
     )
     def test_anything_glued_to_the_smoke_load_leaves_skopeo_refused(
@@ -4009,6 +4013,8 @@ def test_command_object_tail_conservative_reading():
 # any `-f` with a stray `.`, `./` or the `&` of `2>&1` read as a PowerShell
 # format expression at an invocation.
 ORDINARY_STEPS = [
+    # A quote in single quotes, two parameter words deep and unquoted.
+    """curl -s -o ${X:-${Y:-'a"b'}} "$U"; grep -d skip "x" y""",
     "docker build -f Dockerfile .",
     "rm -f ./build.log",
     "test -f ./dist/a.whl",
@@ -4162,6 +4168,30 @@ def test_old_arithmetic_does_not_end_the_command(value):
 def test_publication_commands_are_read_as_words(tool, command):
     label = f"contains {tool} push"
     assert any(r.endswith(label) for r in _step_refusals(command.format(t=tool)))
+
+
+@pytest.mark.parametrize("operator", [":-", "-", ":+"])
+def test_publication_commands_are_read_with_both_quote_readings(operator):
+    # Bash honours the '...' here; read as sh, the " in it hides the command.
+    text = 'echo "${X' + operator + """'"'}"; docker "VERB" x"""
+    refused = _step_refusals(text.replace("VERB", "push"))
+    assert any(r.endswith("contains docker push") for r in refused)
+    assert not _step_refusals(text.replace("VERB", "pull"))
+
+
+@pytest.mark.parametrize(
+    "unit", ["echo x; >f ", "docker x {a,b} ", "aaaaaaaa a ", "\"${X:-'a'}\" "]
+)
+def test_the_publication_reading_never_ends_before_the_http_one(
+    unit, monkeypatch: pytest.MonkeyPatch
+):
+    # Out of budget, the lexed reading drops commands without a word, so
+    # mutating_http must refuse the same text at every such budget.
+    text = unit * 12 + '\ndocker "push" x'
+    for limit in range(1, 3_000):
+        monkeypatch.setattr(cw, "_WORK_LIMIT", limit)
+        assert cw.mutating_http(text) or "docker push x" in cw._lexed_commands(text)
+    assert not cw.mutating_http(text)
 
 
 @pytest.mark.parametrize(
