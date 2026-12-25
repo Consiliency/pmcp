@@ -12,10 +12,9 @@ version bump actually lands on.
 Deliberately not under `tests/`: it must stay out of the shipped wheel and out
 of the pytest collection path.
 
-The gateway SIGKILLs orphaned downstream processes at startup, matching on
-`(Path(command).name, tuple(args))`. This file is therefore always launched as
-`<venv>/bin/python <absolute path under a throwaway temp dir>`, a pair no
-unrelated process on the runner can collide with.
+It is always launched as `<venv>/bin/python <absolute path under a throwaway
+temp dir>`, so the boot is isolated: nothing in it comes from the checkout, and
+no other process on the runner has the same command line.
 """
 
 from mcp.server import MCPServer

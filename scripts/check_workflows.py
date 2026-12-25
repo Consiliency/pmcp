@@ -71,7 +71,7 @@ EXPECTED_RELEASE_COMMANDS = {
     "Install dependencies": "uv sync --locked --all-extras --python 3.12",
     "Record environment identity": 'uv run --locked python scripts/ci_environment.py "$RUNNER_TEMP/release-environment.json"\ncat "$RUNNER_TEMP/release-environment.json"\n',
     "Build and verify exact archives": "uv run --locked python scripts/release_artifacts.py --bundle .release-bundle",
-    "Audit locked dependencies before publication": 'uv export --locked --all-extras --dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"\nuv run --locked --with pip-audit==2.9.0 pip-audit --progress-spinner off --strict --disable-pip -r "$RUNNER_TEMP/requirements.txt"\n',
+    "Audit locked dependencies before publication": 'uv export --locked --all-extras --dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"\nuv venv --python 3.12 "$RUNNER_TEMP/pip-audit"\nuv pip install --python "$RUNNER_TEMP/pip-audit" --no-build --require-hashes -r scripts/pip-audit-requirements.txt\n"$RUNNER_TEMP/pip-audit/bin/pip-audit" --progress-spinner off --strict --disable-pip -r "$RUNNER_TEMP/requirements.txt"\n',
     "Run tests with coverage": 'uv run --locked python -m pytest tests/ -v --tb=short -n auto --dist loadfile --cov --cov-report=xml:"$RUNNER_TEMP/release-coverage.xml" --cov-report=term-missing --cov-fail-under=60',
 }
 EXPECTED_RELEASE_NOTES_COMMAND = 'tag="${GITHUB_REF_NAME}"\nversion="${tag#v}"\nawk -v version="$version" \'\n  $0 ~ "^## \\\\[" version "\\\\]([ -]|$)" {\n    in_section = 1\n    next\n  }\n  in_section && /^## \\[/ {\n    exit\n  }\n  in_section {\n    print\n  }\n\' CHANGELOG.md > release-notes.md\n\nif [ ! -s release-notes.md ]; then\n  printf \'Release %s\\n\' "$tag" > release-notes.md\nfi\n'
@@ -147,7 +147,7 @@ BOOTSTRAP_STEPS_SHA256 = {
     "ci-required": "c57d62f18b78fadcc688c48e7a40e4c0d56db8296bf96ae79fa202ce8ebf332d",
 }
 
-AUDIT_VERIFY_SHA256 = "d8be7aa4ed92d83495fb7a003c7c082090e8cc9740863a782f5a3cba5737cb4e"
+AUDIT_VERIFY_SHA256 = "3f1fcafe6590bd1e67942a2fe1362703c43ad418ec748b56ecf623ef40c7f996"
 
 
 def get_on(doc: Any) -> Any:

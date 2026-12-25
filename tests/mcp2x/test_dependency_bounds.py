@@ -21,10 +21,9 @@ from packaging.version import Version
 
 PYPROJECT_PATH = Path(__file__).resolve().parents[2] / "pyproject.toml"
 
-# Same regex `.github/workflows/test.yml`'s `min-version-smoke` job uses to
-# parse the declared `mcp` floor. Duplicated here (rather than imported) on
-# purpose: it is a text-file contract between this repo and that workflow
-# step, not a Python symbol either side exports.
+# The declared `mcp` floor. `.github/workflows/test.yml`'s `min-version-smoke`
+# job reads every declared floor itself, with `tomllib`
+# (`tests/test_label_gated_ci.py` runs that step's script).
 FLOOR_REGEX = r'"mcp>=([0-9.]+),<'
 
 DIRECT_DEPENDENCIES = ("mcp", "httpx", "httpx2", "jsonschema")
@@ -33,8 +32,7 @@ DIRECT_DEPENDENCIES = ("mcp", "httpx", "httpx2", "jsonschema")
 # 3.11+, and this package still supports 3.10. Reaching for `tomli` as a
 # fallback would just re-create the undeclared-transitive-dependency problem
 # this lane exists to close. A plain regex over the quoted specifier strings
-# in the `dependencies = [...]` block is the same text-file contract
-# `min-version-smoke`'s own floor regex already relies on.
+# in the `dependencies = [...]` block is enough here.
 DEPENDENCY_SPECIFIER_RE = re.compile(r'"([A-Za-z0-9_.\[\]-]+(?:[<>=!~][^"]*)?)"')
 
 
@@ -79,7 +77,7 @@ def test_p1_floor_regex_still_matches_and_yields_2_2_0() -> None:
     text = PYPROJECT_PATH.read_text()
     match = re.search(FLOOR_REGEX, text)
     assert match, (
-        f"the min-version-smoke floor regex {FLOOR_REGEX!r} no longer "
+        f"the floor regex {FLOOR_REGEX!r} no longer "
         "matches pyproject.toml's mcp specifier"
     )
     assert match.group(1) == "2.2.0"
