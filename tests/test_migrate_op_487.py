@@ -1034,6 +1034,118 @@ def test_the_command_end_to_end(
     assert not any("authorization" in str(h).lower() for h in gateway["headers"])
 
 
+# --- which gateway answered (Consiliency/pmcp#501) ----------------------------------
+
+#: Every part of a gateway URL that can carry a credential.
+_URL_SECRETS = ("userpart", "passpart", "pathpart", "querypart", "fragpart")
+
+
+def _credentialed_gateway(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Put a credential in every part of the gateway URL that can hold one;
+    the URL pmcp asks, which holds none."""
+    base = os.environ["PMCP_GATEWAY_URL"].removesuffix("/mcp")
+    netloc = base.removeprefix("http://")
+    monkeypatch.setenv(
+        "PMCP_GATEWAY_URL",
+        f"http://userpart:passpart@{netloc}/pathpart?token=querypart#fragpart",
+    )
+    return f"{base}/health"
+
+
+def _names_only(out: dict[str, Any], url: str) -> None:
+    text = json.dumps(out)
+    assert out["gateway_url"] == url
+    assert not [part for part in _URL_SECRETS if part in text], text
+    if not out["ok"]:
+        assert url in out["error"], out
+
+
+def _set(h: Host, scope: str = "user", value: str = REF) -> dict[str, Any]:
+    args = argparse.Namespace(key=NAMESPACED, value=value, scope=scope, project=h.root)
+    return _run(secrets.run_secrets_set(args))
+
+
+@pytest.mark.parametrize("command", ["set", "migrate-op"])
+@pytest.mark.parametrize(
+    ("report", "refused"),
+    [
+        ({}, False),
+        ({"capable": False}, True),
+        ({"shadowed_names": None}, True),
+        ({"shadowed_names": [NAMESPACED]}, True),
+    ],
+)
+def test_a_result_and_a_refusal_name_the_gateway_that_was_asked(
+    ready: Host,
+    gateway: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    report: dict[str, Any],
+    refused: bool,
+) -> None:
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    url = _credentialed_gateway(monkeypatch)
+    gateway["payload"] = _health(**report)
+    out = _set(ready) if command == "set" else _migrate(ready, MAPS)
+    assert out["ok"] is not refused, out
+    _names_only(out, url)
+    # The gateway is not authenticated, so it is sent no credential -- also
+    # not the URL's own userinfo, which httpx would send as Basic auth.
+    assert set(gateway["paths"]) == {"/health"}
+    assert not any("authorization" in str(h).lower() for h in gateway["headers"])
+
+
+def test_migrate_op_names_the_gateway_in_its_own_refusals(
+    ready: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PMCP_GATEWAY_URL", "http://userpart:passpart@h.invalid:1/mcp")
+    url = "http://h.invalid:1/health"
+    for names in (None, ["EXA_API_KEY"]):
+        _patch_health(monkeypatch, _health(remote_header_names=names))
+        _names_only(_migrate(ready, MAPS), url)
+
+    async def never(timeout_s: float = 5.0) -> Any:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(secrets, "fetch_gateway_health", never)
+    monkeypatch.setattr(migrate_op, "GATEWAY_DEADLINE_SECONDS", 0.01)
+    out = _migrate(ready, MAPS)
+    assert out["reason"] == "gateway_unreachable"
+    _names_only(out, url)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "",
+        "userpart:passpart@h.invalid/mcp",
+        "http://userpart:pass/part@h.invalid/mcp",
+        "http://[passpart/mcp",
+        "ftp://userpart:passpart@h.invalid/mcp",
+        "http:///passpart",
+    ],
+)
+def test_a_gateway_url_that_cannot_be_asked_is_never_quoted(
+    ready: Host, monkeypatch: pytest.MonkeyPatch, configured: str
+) -> None:
+    monkeypatch.setattr(secrets, "fetch_gateway_health", _FETCH_GATEWAY_HEALTH)
+    monkeypatch.setenv("PMCP_GATEWAY_URL", configured)
+    for out in (_set(ready), _migrate(ready, MAPS)):
+        assert out["ok"] is False and out["gateway_url"] is None, out
+        assert "not a usable http(s) URL" in out["error"]
+        text = json.dumps(out)
+        assert not [part for part in ("userpart", "pass", "h.invalid") if part in text]
+
+
+def test_a_command_that_asked_no_gateway_names_none(ready: Host) -> None:
+    for out in (
+        _set(ready, value="a-plain-value"),
+        _set(ready, scope="project"),
+        _migrate(ready, ["OP_CONNECT_TOKEN=" + REF]),
+    ):
+        assert "gateway_url" not in out, out
+
+
 # --- doctor -------------------------------------------------------------------------
 
 

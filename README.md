@@ -2279,7 +2279,8 @@ at the next restart of the server, without restarting the gateway.
   once the serving HTTP gateway's `/health` reports the `secret_refs`
   capability (a token is usable and the gateway does not load `pmcp.env`
   into its environment) and does not answer `NAME` from its environment or
-  `~/.env`. `gateway.health` and `/health` report the token's state and
+  `~/.env`. The answer names the gateway it asked (`gateway_url`), and so does
+  a refusal. `gateway.health` and `/health` report the token's state and
   source, never its value.
 - `pmcp doctor` also lists, per server, the layer its credential comes from and
   what it is (a plain value, an id-based or name-based reference, a refusal),
@@ -2314,7 +2315,11 @@ pmcp secrets migrate-op --backup \
   it restarts; `migrate-op` refuses in both cases. `/health` lists names
   only while HTTP auth is off. The gate believes whatever answers `/health` at
   the gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
-  authenticate that answer (Consiliency/pmcp#501).
+  authenticate that answer (Consiliency/pmcp#501). On a shared host that can be
+  another user's gateway, so check the URL that both commands report as
+  `gateway_url` and in a refusal: scheme, host, port and `/health`, never a user
+  name, password, query or token. They send it no credential, not even one
+  written into `PMCP_GATEWAY_URL`.
 - Refused: a name the gateway answers from its environment or `~/.env`, or that
   `~/.env` sets now; a name a remote server's headers use, by the gateway's own
   report and by the configs and manifest this command reads (also pass the
