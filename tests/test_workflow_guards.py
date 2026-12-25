@@ -319,7 +319,12 @@ HTTP_MUTANTS = (
 # evidence matrix is generated from that TSV: a phantom row there would
 # otherwise appear in the matrix with nothing exercising it.
 TESTED_MUTANTS = (
-    {"bootstrap-suite-decoy", "bootstrap-selected-shell"}
+    {
+        "bootstrap-suite-decoy",
+        "bootstrap-selected-shell",
+        "bootstrap-suite-second-copy",
+        "bootstrap-step-name-duplicate",
+    }
     | {
         "release-xml-root",
         "release-bundle-hidden",
@@ -504,6 +509,8 @@ ROW_REASONS: dict[str, tuple[str, ...]] = {
     "guard-self-disabled-nonconstant": (JOB_SKIP_REASON,),
     "bootstrap-suite-decoy": (STEP_NAMES_REASON,),
     "bootstrap-selected-shell": (STEP_SHELL_REASON,),
+    "bootstrap-suite-second-copy": (SUITE_BINDING_REASON,),
+    "bootstrap-step-name-duplicate": (STEP_NAMES_REASON,),
     "release-suite-removed": (_SUITE_STEP,),
     "release-coverage-drift": (_SUITE_STEP,),
     "release-xml-root": (_SUITE_STEP,),
@@ -730,9 +737,11 @@ def _scratch_git(root: Path, *args: str) -> str:
     # Without the caller's GIT_*: under a git hook, GIT_DIR would point these
     # commands at the real checkout.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # hooksPath: nor may a global hook run in the scratch repository.
     identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    isolated = ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
     return subprocess.run(
-        ["git", *identity, "-c", "commit.gpgsign=false", *args],
+        ["git", *identity, *isolated, *args],
         cwd=root,
         env=env,
         capture_output=True,
@@ -1909,6 +1918,8 @@ def _suite_step(steps: list[dict[str, Any]]) -> dict[str, Any]:
     [
         ("bootstrap-suite-decoy", STEP_NAMES_REASON),
         ("bootstrap-selected-shell", STEP_SHELL_REASON),
+        ("bootstrap-suite-second-copy", SUITE_BINDING_REASON),
+        ("bootstrap-step-name-duplicate", STEP_NAMES_REASON),
     ],
 )
 def test_bootstrap_selected_execution_binds_actual_command(
@@ -2139,12 +2150,13 @@ def _image_reasons(root: Path) -> tuple[list[str], list[str]]:
 
 
 def _mutate(root: Path, mutant: str) -> None:
-    subprocess.run(
+    result = subprocess.run(
         [str(root / "scripts" / "_mutate_workflow.sh"), mutant],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    assert result.returncode == 0, f"{mutant} did not apply: {result.stderr}"
 
 
 class TestImagePublicationInvariants:
