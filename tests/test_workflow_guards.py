@@ -2517,7 +2517,7 @@ class TestNeverWeakerThan5d416e4:
     ) -> None:
         # Consiliency/pmcp#472 item 1: the classifier now flags A1-A23 by
         # itself, so only a stubbed classifier shows that the OR is still there.
-        monkeypatch.setattr(cw, "_http_writes", lambda *a: False)
+        monkeypatch.setattr(cw, "_http_reading", lambda *a: (False, ""))
         missed = [
             case
             for case, text in sorted(REGRESSION_CASES_5D416E4.items())
@@ -2763,10 +2763,10 @@ class TestBashGrammar:
     def test_a_stack_overflow_counts_as_a_write(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def overflow(text: str) -> bool:
+        def overflow(*args: object) -> bool:
             raise RecursionError
 
-        monkeypatch.setattr(cw, "_http_writes", overflow)
+        monkeypatch.setattr(cw, "_classify", overflow)
         assert cw.mutating_http('curl -s "$URL"')
 
     @pytest.mark.parametrize(
@@ -4617,27 +4617,155 @@ def test_publication_commands_are_read_as_words(tool, command):
 
 
 @pytest.mark.parametrize("operator", [":-", "-", ":+"])
-def test_publication_commands_are_read_with_both_quote_readings(operator):
+@pytest.mark.parametrize("command", ['docker "VERB" x', "docker {VERB,x}"])
+def test_publication_commands_are_read_with_both_quote_readings(operator, command):
     # Bash honours the '...' here; read as sh, the " in it hides the command.
-    text = 'echo "${X' + operator + """'"'}"; docker "VERB" x"""
+    text = 'echo "${X' + operator + """'"'}"; """ + command
     refused = _step_refusals(text.replace("VERB", "push"))
     assert any(r.endswith("contains docker push") for r in refused)
     assert not _step_refusals(text.replace("VERB", "pull"))
 
 
+UNFINISHED = "cannot be checked to the end"
+
+
+def _promote_refusals(text: str) -> list[str]:
+    docs = {"image.yml": {"jobs": {"promote-main": {"steps": [{"run": text}]}}}}
+    where = "image.yml:promote-main "
+    checks = ("runs skopeo delete", UNFINISHED)
+    return [
+        reason
+        for reason in cw.image_publication_invariants(docs)
+        if where in reason and any(check in reason for check in checks)
+    ]
+
+
+@pytest.mark.parametrize("last", ["A..\\\nz", "1..\\\n90000"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        'doc\\\nker "push" x',
+        'cra\\\nn"e" x',
+        'sko\\\np"eo" copy a b',
+        'doc\\\nker "login" x',
+        "true",
+    ],
+)
+def test_a_step_with_a_split_unread_range_is_refused(last, command):
+    assert any(UNFINISHED in r for r in _step_refusals(f": {{{last}}}\n{command}"))
+
+
+@pytest.mark.parametrize(
+    "before",
+    ["", ": {A..z}\n", "true a a a a\n" * 4_000, "$(" * 400 + ")" * 400 + "\n"],
+    ids=["alone", "range", "long", "nested"],
+)
+@pytest.mark.parametrize("verb", ['de"lete"', "de{le,x}te"])
+def test_the_promote_job_reads_every_command_or_refuses(before, verb):
+    assert _promote_refusals(before + f"skopeo {verb} docker://h.invalid/x")
+    assert not _promote_refusals('skopeo "copy" a docker://h.invalid/x')
+
+
 @pytest.mark.parametrize(
     "unit", ["echo x; >f ", "docker x {a,b} ", "aaaaaaaa a ", "\"${X:-'a'}\" "]
 )
-def test_the_publication_reading_never_ends_before_the_http_one(
-    unit, monkeypatch: pytest.MonkeyPatch
-):
-    # Out of budget, the lexed reading drops commands without a word, so
-    # mutating_http must refuse the same text at every such budget.
-    text = unit * 12 + '\ndocker "push" x'
-    for limit in range(1, 3_000):
+def test_no_budget_hides_a_command_of_a_step(unit, monkeypatch: pytest.MonkeyPatch):
+    publish = unit * 6 + "\ndocker p{us,x}h x"
+    delete = unit * 6 + "\nskopeo de{le,x}te x"
+    for limit in [*range(1, 1_500, 3), cw._WORK_LIMIT]:
         monkeypatch.setattr(cw, "_WORK_LIMIT", limit)
-        assert cw.mutating_http(text) or "docker push x" in cw._lexed_commands(text)
-    assert not cw.mutating_http(text)
+        assert _step_refusals(publish), limit
+        assert _promote_refusals(delete), limit
+
+
+@pytest.mark.parametrize("count", range(100, 321, 20))
+def test_filler_of_any_length_hides_no_split_command(count):
+    # The step's own text costs less to read than its form with every
+    # continuation removed, which is where the split command shows.
+    text = "echo \\\\\n\"a\"\ndock\\\ner pu''sh x\n: ${X:-'a'}\n"
+    text += (": " + "a" * 400 + "\n") * count + ': "z" #"\n'
+    assert _step_refusals(text)
+
+
+@pytest.mark.parametrize("text", ["echo {1..50000}", ": {A..z}", "echo a b\n" * 9_000])
+def test_an_unfinished_reading_has_its_own_message(text):
+    refused = _step_refusals(text)
+    assert any(UNFINISHED in reason for reason in refused)
+    assert not any("mutating" in reason for reason in refused)
+    # A write is still called one.
+    named = _step_refusals(text + '\ncurl -X PUT "$U"')
+    assert any(cw.MUTATING_HTTP_LABEL in reason for reason in named)
+
+
+def test_an_unfinished_default_shell_has_its_own_message():
+    docs = {"probe.yml": {"defaults": {"run": {"shell": "x {A..z} {0}"}}, "jobs": {}}}
+    refused = [r for r in cw.image_publication_invariants(docs) if "probe.yml" in r]
+    assert any(UNFINISHED in reason for reason in refused)
+    assert not any("mutating" in reason for reason in refused)
+
+
+@pytest.mark.parametrize(
+    "inner",
+    ["""echo "${X:-'"'}"; docker "VERB" x""", "docker {VERB,x}"],
+    ids=["quotes", "braces"],
+)
+def test_substitutions_in_a_here_document_are_read_in_full(inner):
+    text = f"cat <<E\ndon't $({inner})\nE"
+    refused = _step_refusals(text.replace("VERB", "push"))
+    assert any(r.endswith("contains docker push") for r in refused)
+    assert not _step_refusals(text.replace("VERB", "pull"))
+
+
+def test_a_brace_list_is_read_with_both_quote_readings():
+    text = """{docker,VERB,"${X:-'"'}"}"""
+    refused = _step_refusals(text.replace("VERB", "push"))
+    assert any(r.endswith("contains docker push") for r in refused)
+    assert not _step_refusals(text.replace("VERB", "pull"))
+
+
+@pytest.mark.parametrize("shell", ["pwsh", "powershell", "bash"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        'echo "C:\\"\ndocker "VERB" x',
+        'echo "C:\\"\ndocker "VERB" x\necho "D:\\"',
+        'echo "C:\\"\ndocker --config "a b" 2>$null "VERB" x',
+        'echo "C:\\"\ndocker `\n  "VERB" x',
+        "echo it's\ndocker 'VERB' x",
+    ],
+)
+def test_text_bash_cannot_finish_is_still_read_for_publication(shell, text):
+    refused = _step_refusals(text.replace("VERB", "push"), shell)
+    assert any(r.endswith("contains docker push") for r in refused)
+    assert not _step_refusals(text.replace("VERB", "pull"), shell)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Decoded by $'...', and then a text of its own with an open quote.
+        """bash -c $'echo it\\'s\\ndocker "VERB" x'""",
+        # cmd: an apostrophe quotes nothing.
+        """echo it's & docker "VERB" x & echo it's""",
+    ],
+)
+def test_an_apostrophe_hides_no_publication_command(text):
+    refused = _step_refusals(text.replace("VERB", "push"))
+    assert any(r.endswith("contains docker push") for r in refused)
+    assert not _step_refusals(text.replace("VERB", "pull"))
+
+
+def test_a_continuation_in_a_brace_range_is_removed_first():
+    assert cw.mutating_http('curl -{c..\\\ne} x "$U"')
+    assert not cw.mutating_http('curl -{a..\\\nb} x "$U"')
+
+
+def test_an_expression_with_more_literals_than_are_read_is_refused():
+    literals = [f"'{n}'" for n in range(8)]
+    text = "docker ${{ " + " || ".join(literals) + " }} x"
+    assert not _step_refusals(text)
+    refused = _step_refusals(text.replace(" }}", " || 'push' }}"))
+    assert any(UNFINISHED in reason for reason in refused)
 
 
 @pytest.mark.parametrize(
@@ -4666,6 +4794,8 @@ def test_other_publication_tools_are_read_as_words(text):
         "irm http://h.invalid/a?x=[ -Method Put",
         "irm [ -Method Put -Uri $u",
         "irm http://h.invalid/a]b -Method Put",
+        # The value of $x may be empty.
+        "curl.exe (Get-Url) $x-X,'PUT' \"$(Get-Date)\"",
         "curl.exe '--request','PUT',$u",
     ],
 )

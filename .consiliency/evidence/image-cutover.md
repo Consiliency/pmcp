@@ -102,7 +102,7 @@ The curl/wget clause is the union of two detectors: the 5d416e4 detector, kept b
 - **Publication spellings (R8f, R9).** `docker`, `podman` and `buildah` are refused when global options (each an option word, optionally followed by one value word) come before `push` or `image push`. As one backtracking regex this search was quadratic on a single hostile line (about 35 s for 160 KB of `docker -x `, below the work bound and then accepted; PR Consiliency/pmcp#475 F3), and so were the older `SKOPEO_DELETE` and `type=image ... push=true` patterns (on `main` too). The replacements avoid quadratic backtracking (`_ToolPush`, a right-to-left pass with binary searches, O(n log n); `_LinePair`, a linear pass per line) and checked against the old regexes on about 55,000 bounded generated texts each. The `build-smoke` load's two operands may contain only `[A-Za-z0-9_./:@+-]` and must each end at a blank or at the end of the text, so anything glued on (`;`, `&`, `|`, `$(`, a backtick or a quote) leaves `skopeo` in the remainder.
 - **PowerShell web cmdlets.** `Invoke-WebRequest`, `Invoke-RestMethod`, `iwr`, `irm`, and `curl`/`wget` as Windows PowerShell 5.1 aliases, are refused (`contains a mutating PowerShell web request`) with any `-Method` but GET or HEAD, with `-CustomMethod`/`-CM`, or with a splatted argument set (`@params`). Parameter names are case-insensitive and may be abbreviated (`-Me`, `-Cu`), and an expression for the method counts as a write. The clause scans statically named commands in every step and `defaults.run.shell` text, whatever its shell. It recognizes ASCII, en, em and horizontal-bar parameter dashes, quoted/module-qualified command names, and the tail after command-object expressions such as `& (gcm iwr)`. Only the runtime-dependent name classes accepted in the scope ruling below remain outside static analysis; literal format/join is refused. The closing-parenthesis handling conservatively associates a following method even without an invocation operator. That covers `windows-latest`'s default `pwsh`, `shell: pwsh` and `shell: powershell` without resolving the effective shell. The reported static forms are covered; this is not a complete PowerShell evaluator. Unknown runtime state and command construction remain within the AC1 limits below.
 - **Bounded work (2026-11-03 dev0 incident).** All lexing, nested classification, rescans and lookaheads of the bash-grammar classifier for one text are charged to `_WORK_LIMIT` (250,000 characters). That budget does not cover the regex scans that run outside the classifier: the publication scans have the bounds described above, and the 5d416e4 floor, which is quadratic in a token's run of letters after its `-` (`-[A-Za-z]*X[A-Za-z]+`, about 1.5 s for 32,000 letters), is not run when such a run is longer than `_FLOOR_LETTERS_LIMIT` (1,024): the text counts as a write instead. The floor itself stays byte-identical. Each PowerShell reading has a scan budget of the same size and stops when it reaches it; at most four static readings are considered, with an input-length check before normalization. Exceeding a budget, or Python's stack depth, counts as a write. Memoisation is per call. The committed-tree regression requires every step to use less than 10% of the budget. Tests run 12 hostile, linear-size inputs (each quadratic or worse without the bound) under a 60 s timeout, with CPU-time and `tracemalloc` peak assertions. CPU time excludes time descheduled on a loaded host; wall-time timeouts are hang guards.
-- **Out of reach (AC1 and follow-ups).** Commands assembled at runtime (`eval "$X"`, an unquoted `$OPTS` that word-splits into options, aliases and functions), `-K`/`--config`, `.curlrc`/`wgetrc` files and `gh api` writes (F-F, Consiliency/pmcp#468).
+- **Out of reach (AC1 and follow-ups).** Three classes: commands or options put together only at runtime, options a tool reads from a configuration file, and registry writes through tools or API clients the clause does not list (Consiliency/pmcp#468).
 
 The committed tree's classification is unchanged. All 117 step and `defaults.run.shell` texts lex completely, only `maintenance.yml:notify-worker` is flagged (and exempt by its unchanged pin), and the PowerShell clause flags none of them.
 
@@ -1069,6 +1069,8 @@ rest of a run of dashes from every dash. It runs before the work budget applies:
 40,000 dashes took about 25 s. The option alternative may now start only at the
 start of a word, and the same input takes 0.04 s. Eight dash-run shapes have a
 cost test; each took 6.5 to 26 s on the old code and must stay under 2 s of CPU.
+(The review of `308af53` below found that this first form also dropped a refusal.
+The final form does not, and is as fast.)
 
 **The rest of the change was searched for the same fault.**
 
@@ -1082,10 +1084,9 @@ cost test; each took 6.5 to 26 s on the old code and must stay under 2 s of CPU.
 
 This is a measurement of those shapes, not a proof for every input.
 
-**Verdicts.** The fix changes no verdict on the recorded texts. On about 37,900
-generated texts it accepts 777 more, all with the dash inside a word (`a-b,`),
-where it starts no option. 648,328 generated PowerShell writes that build the
-command name are still all refused.
+**Verdicts.** The final form gives the verdict of `7bd6483` on all 40,423 texts
+compared, recorded and generated. 648,328 generated PowerShell writes that build
+the command name were still all refused at `308af53`.
 
 **Tests added for existing behaviour:** the doubled quote in a workflow string
 literal, and the MSXML2 and XMLHTTP names one at a time.
@@ -1103,9 +1104,10 @@ publication reading:**
 
 - It took only one of the two quote readings of `"${X<operator>word}"`, so a quoted
   publication command after such a word was missed. It now takes both.
-- It charged more work than `mutating_http`, so in a narrow band of step sizes it
-  could run out of budget and drop commands while the step was still accepted. The
-  extra charge is gone; a test tries every budget up to 3,000 units.
+- In a narrow band of step sizes it could run out of budget and drop commands while
+  the step was still accepted. This was first closed by making it charge less than
+  `mutating_http`, on the claim that it could then never end first. **That claim was
+  wrong**; see the next section for the cases and the real fix.
 
 After these fixes, 1,905 guard-test cases that need no fixture pass when called
 directly, the comparison with main on the 2,527 texts gives the same single
@@ -1118,3 +1120,60 @@ and adds two mutation rows, so more was run this time than for the first merge: 
 1,853 cases that still need no fixture, the 67 that only need main's new
 mutation-helper fixture, and all 171 rows with their stated verdicts. All pass. The
 full suite is left to hosted CI.
+
+### Review of 308af53: an unfinished reading must refuse by itself (2026-12-25)
+
+Two reviewers of `308af53` found the same cause independently. The publication
+reading caught its own failure, dropped the commands it had not reached, and relied
+on `mutating_http` to refuse the same text. That does not hold in two places:
+
+- A step is read for publication in one more form than for HTTP, with every line
+  continuation removed. That form can need more work, or hold an expansion the scan
+  does not model, when the others do not.
+- The `promote-main` job is checked only for deletion, and never reaches the HTTP
+  check.
+
+**Fix.** `_lexed_commands` now reports why it could not finish, and each caller
+(steps, the promote job and `defaults.run.shell`) refuses with its own message:
+"cannot be checked to the end", and the reason. `mutating_http` still counts such a
+text as a write, but the step's refusal no longer calls it one. No check relies on
+another to notice an unread text.
+
+**Also closed:**
+
+- Text that Bash cannot finish, such as some PowerShell, was not read for quoted
+  publication commands after that point. A second, line-based reading with quotes,
+  escapes and redirections removed now covers the whole text and every part of it
+  the lexer could not finish.
+- Substitutions in a here-document pass on their brace expansions and their second
+  quote reading. Brace lists are read with both quote readings, and after line
+  continuations are removed.
+- An expression with more than eight string literals is refused: only eight are
+  read.
+- The faster dash search had dropped one refusal; it is back at the same cost.
+
+**Tests.** The budget test now checks the step clause and the promote job, not two
+functions against each other, at 500 budgets. Each class above has a step-level
+case, and those for the two reviewers' findings fail at `308af53`. The second quote
+reading inside here-documents has no control of its own: in about 39,000 generated
+bodies another reading always covered it.
+
+**Checks on this code** (light processes calling the guard directly):
+
+- The workflows and actions of `origin/main`, Consiliency/pmcp#560 and
+  Consiliency/pmcp#606 (11 files, 127 steps each) give no refusal.
+- No verdict differs from `308af53` on the 2,533 recorded texts, and of 1,434
+  distinct real steps main refuses 28 and this code 30, as before.
+- 1,229 generated steps ending in a publication command, after filler of up to about
+  80,000 characters, were all refused, in an ordinary job and in the promote job.
+- 80,781 generated Bash commands were classified, and 10,594 of those this code
+  accepts were run in live bash with a harmless stub `curl`: no write among them.
+  The same check finds 889 in 7,157 texts at `ac3abee`.
+- 28 hostile shapes at 30, 60 and 120 KB grow no faster than about linearly, at
+  about the cost of `308af53`; so do 1,176 random units.
+- 1,913 guard-test cases that need no fixture pass, as do the 67 that need only the
+  mutation helper and all 171 mutation rows. The full suite is left to hosted CI.
+
+The control set now has 183 rows. All but two were killed here by direct call,
+some just before a last simplification of the line-based reading; those two need
+pytest itself. The hosted result at this code belongs in the pull request.
