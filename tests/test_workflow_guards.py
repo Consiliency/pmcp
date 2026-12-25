@@ -4760,12 +4760,50 @@ def test_a_continuation_in_a_brace_range_is_removed_first():
     assert not cw.mutating_http('curl -{a..\\\nb} x "$U"')
 
 
+@pytest.mark.parametrize(
+    "words",
+    [
+        '{-d,"a\\\\\n"} f',
+        # Cut wrongly twice, the quotes would pair again around the option.
+        '{"a\\\\\n",-d,"b\\\\\n"} f',
+    ],
+)
+@pytest.mark.parametrize("tool", ["curl", "cu\\\nrl"])
+def test_an_escaped_backslash_before_a_newline_is_no_continuation(tool, words):
+    refused = _step_refusals(f'{tool} {words} "$U"')
+    assert any(cw.MUTATING_HTTP_LABEL in reason for reason in refused)
+    assert not _step_refusals(f'{tool} {words.replace("-d", "-s")} "$U"')
+
+
+@pytest.mark.parametrize("word", ["{a,'b}", '{a,"b}', "{a,<(b}"])
+def test_a_brace_list_that_cannot_be_read_is_not_dropped(word):
+    with pytest.raises(cw._UnmodelledExpansion):
+        cw._brace_expand(word, cw._Work())
+
+
+@pytest.mark.parametrize(
+    "docker, skopeo",
+    [
+        ("echo a\\\\\ndocker $'VERB' h", "echo a\\\\\nskopeo de$'VERB' h"),
+        ('dock\\\ner VERB "a\\\\\n"', 'skop\\\neo de{VERB,x} "a\\\\\n"'),
+    ],
+    ids=["ansi-c", "braces"],
+)
+def test_a_step_is_read_for_publication_as_written(docker, skopeo):
+    # Joining lines first would cut the escaped backslash at a line's end.
+    verb = "pu{sh,x}" if "$" not in docker else "push"
+    assert _step_refusals(docker.replace("VERB", verb))
+    assert not _step_refusals(docker.replace("VERB", "pull"))
+    assert _promote_refusals(skopeo.replace("VERB", "lete"))
+    assert not _promote_refusals(skopeo.replace("VERB", "tail"))
+
+
 def test_an_expression_with_more_literals_than_are_read_is_refused():
     literals = [f"'{n}'" for n in range(8)]
     text = "docker ${{ " + " || ".join(literals) + " }} x"
     assert not _step_refusals(text)
     refused = _step_refusals(text.replace(" }}", " || 'push' }}"))
-    assert any(UNFINISHED in reason for reason in refused)
+    assert any(UNFINISHED in r and "split the expression" in r for r in refused)
 
 
 @pytest.mark.parametrize(
