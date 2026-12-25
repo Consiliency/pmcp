@@ -1112,3 +1112,9 @@ directly, the comparison with main on the 2,527 texts gives the same single
 difference, and of 1,434 distinct real steps main refuses 28 and this code 30. The
 random timing search was repeated on 1,644 units with the same result. The control
 set has 170 rows; its hosted result at this code belongs in the pull request.
+
+**Main merged again at `eacbd7a`,** without conflicts. It changes the guard's tests
+and adds two mutation rows, so more was run this time than for the first merge: the
+1,853 cases that still need no fixture, the 67 that only need main's new
+mutation-helper fixture, and all 171 rows with their stated verdicts. All pass. The
+full suite is left to hosted CI.
