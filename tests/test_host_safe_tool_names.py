@@ -12,7 +12,9 @@ import ast
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
@@ -226,6 +228,42 @@ def test_a_denial_in_the_advertised_spelling_does_not_fail_open(
     assert PolicyManager(path).is_gateway_tool_allowed("gateway.invoke") is allowed
 
 
+@pytest.mark.parametrize(
+    ("entry", "dead"),
+    [
+        ("*_provision", True),
+        ("[g]ateway_provision", True),
+        ("gateway.provison", True),
+        ("gateway.provision", False),
+        ("gateway_provision", False),
+        ("*provision", False),
+    ],
+)
+def test_a_denial_that_matches_no_tool_is_named_at_load(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, entry: str, dead: bool
+) -> None:
+    path = tmp_path / "policy.yaml"
+    path.write_text(yaml.safe_dump({"gateway_tools": {"denylist": [entry]}}))
+    policy = PolicyManager(path)
+    assert ("deny nothing" in caplog.text) is dead
+    assert policy.is_gateway_tool_allowed("gateway.provision") is dead
+    if dead:
+        assert entry in caplog.text
+
+
+def test_a_dead_denial_is_named_safely(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "policy.yaml"
+    entries = ["x\n\x1b[31mFAKE $(id)", *(f"{'y' * 200}{n}" for n in range(9))]
+    path.write_text(yaml.safe_dump({"gateway_tools": {"denylist": entries}}))
+    PolicyManager(path)
+    (message,) = [r.getMessage() for r in caplog.records if "deny nothing" in r.message]
+    assert "\n" not in message and "\x1b" not in message
+    assert "y" * 81 not in message
+    assert "and 5 more" in message
+
+
 # --- names that are not the gateway's --------------------------------------------
 
 
@@ -271,6 +309,7 @@ async def test_a_downstream_tool_that_looks_like_ours_is_left_alone(
     assert output["tool_id"] == f"srv::{tool}"
     assert output["result"] == said
     assert output["summary"] == "gateway.invoke"
+    # Its id is safe inside pmcp's own sentence too.
     assert output["errors"] == [f"Tool srv::{tool} failed. Use gateway_describe."]
     assert output["next_step"] == "gateway_auth_connect(server_name='srv')"
 
@@ -361,22 +400,108 @@ async def test_guidance_is_respelled_and_audit_events_are_not(
     assert shared.primary_next_action == "gateway.refresh"
 
 
+def test_a_server_named_like_a_tool_keeps_its_name() -> None:
+    from pmcp.tools.names import host_safe_text
+
+    hint = "Call gateway.provision(server_name='gateway.health')"
+    assert host_safe_text(hint) == (
+        "Call gateway_provision(server_name='gateway.health')"
+    )
+    assert host_safe_text("Server 'gateway.health' is offline") == (
+        "Server 'gateway.health' is offline"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_error_quoting_a_downstream_is_respelled_with_the_sentence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The documented exception (README, "Tool Names Without Dots")."""
+    from pmcp.errors import ErrorCode, make_error
+
+    monkeypatch.setenv(SETTING, "1")
+    server = _server()
+    error = make_error(
+        ErrorCode.E302_TOOL_EXECUTION_FAILED, message="no gateway.invoke"
+    )
+
+    async def invoke(arguments: dict[str, Any]) -> InvokeOutput:
+        return InvokeOutput(
+            tool_id="srv::t",
+            ok=False,
+            truncated=False,
+            raw_size_estimate=0,
+            errors=[error.model_dump_json()],
+        )
+
+    server._gateway_tools.invoke = invoke
+    _, text = await _call(server, "gateway_invoke", {"tool_id": "srv::t"})
+    assert json.loads(json.loads(text)["errors"][0])["message"] == "no gateway_invoke"
+
+
+def _names_a_tool(node: ast.AST) -> bool:
+    from pmcp.tools.names import host_safe_text
+
+    return any(
+        isinstance(part, ast.Constant)
+        and isinstance(part.value, str)
+        and host_safe_text(part.value) != part.value
+        for part in ast.walk(node)
+    )
+
+
+#: Where the modules below, which build no output model field by keyword, keep
+#: a text that names a gateway tool, and the output field it ends up in.
+_TEXTS_BY_FIELD = {
+    ("auth", "follow_up"): "next_step",
+    ("credential_state", "_NEXT_STEPS"): "next_step",
+    ("errors", "ERROR_SUGGESTIONS"): "errors",
+    ("provision_gate", "return"): "message",
+}
+
+
+def test_every_shared_text_that_names_a_tool_has_a_respelled_field() -> None:
+    """A new text in these modules must be traced to its output field here."""
+    from pmcp import auth, credential_state, errors, provision_gate
+    from pmcp.tools.names import _GUIDANCE_FIELDS
+
+    found: set[tuple[str, str]] = set()
+    for module in (auth, credential_state, errors, provision_gate):
+        short = module.__name__.rpartition(".")[2]
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Return) and node.value is not None:
+                sinks = ["return"]
+            elif isinstance(node, ast.Assign):
+                sinks = [ast.unparse(target) for target in node.targets]
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value:
+                sinks = [ast.unparse(node.target)]
+            elif isinstance(node, ast.Call):
+                sinks = [ast.unparse(node.func)]
+            else:
+                continue
+            assert node is not None
+            value = node if isinstance(node, ast.Call) else node.value
+            if value is not None and _names_a_tool(value):
+                found.update((short, sink) for sink in sinks)
+    assert found == set(_TEXTS_BY_FIELD)
+    assert set(_TEXTS_BY_FIELD.values()) <= _GUIDANCE_FIELDS
+
+
 def test_every_output_field_given_a_tool_name_is_respelled() -> None:
     """A new field whose text names a gateway tool must join the guidance
     fields, or it would tell the caller to use a name that is not listed."""
     from pmcp.config import loader
     from pmcp.tools import handlers
-    from pmcp.tools.names import _GUIDANCE_FIELDS, host_safe_text
+    from pmcp.tools.names import _GUIDANCE_FIELDS
 
     given: set[str] = set()
     for module in (handlers, loader):
         tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg is not None:
-                for part in ast.walk(node.value):
-                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                        if host_safe_text(part.value) != part.value:
-                            given.add(node.arg)
+                if _names_a_tool(node.value):
+                    given.add(node.arg)
     # `method` is the audit's; `name` and `description` are the tool registry's.
     assert given - {"method", "name", "description"} <= _GUIDANCE_FIELDS
     assert {"message", "next_step", "errors"} <= given
@@ -458,6 +583,38 @@ async def test_the_code_guide_names_the_advertised_tools(
     assert bool(names) is (value == "0")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("value", ["0", "1"])
+async def test_the_setting_reaches_the_startup_instructions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str, scoped: bool
+) -> None:
+    monkeypatch.setenv(SETTING, value)
+    manifest = MagicMock(servers={})
+    manifest.get_category_summary.return_value = "none"
+    monkeypatch.setattr("pmcp.server.load_manifest", lambda **_: manifest)
+    monkeypatch.setattr("pmcp.server.load_configs", lambda *_, **__: [])
+    monkeypatch.setattr("pmcp.server.load_enabled_auto_start", lambda *_, **__: set())
+    monkeypatch.setattr("pmcp.server.load_disabled_auto_start", lambda *_, **__: set())
+    monkeypatch.setattr("pmcp.server.load_descriptions_cache", lambda *_, **__: None)
+    server = _scoped_server(tmp_path)[0] if scoped else GatewayServer()
+    try:
+        await server.initialize()
+        assert server._server is not None
+        instructions = server._server.instructions or ""
+    finally:
+        await server.shutdown()
+    named = {name for name in GATEWAY_TOOL_INPUT_MODELS if name in instructions}
+    safe = {
+        name
+        for name in GATEWAY_TOOL_INPUT_MODELS
+        if name.replace(".", "_") in instructions
+    }
+    expected = {"gateway.catalog_search", "gateway.describe", "gateway.invoke"}
+    assert expected <= (safe if value == "1" else named)
+    assert (named if value == "1" else safe) == set()
+
+
 # --- the setting -------------------------------------------------------------------
 
 
@@ -478,6 +635,14 @@ def test_a_file_pmcp_loaded_cannot_choose_the_spelling(
     env_store.record_dotenv_keys({SETTING})
     assert GatewayServer()._host_safe_tool_names is False
     assert SETTING in env_store.PROVENANCE_GATED_ENV_VARS
+
+
+def test_the_notice_names_only_a_place_that_works() -> None:
+    """The user store is ignored for this variable, so it is not suggested."""
+    said = env_store.describe_ignored_store_env_var
+    assert "pmcp.env" not in said(SETTING, "a file")
+    assert "export it in the shell that starts pmcp." in said(SETTING, "a file")
+    assert "~/.config/pmcp/pmcp.env" in said("PMCP_LOG_LEVEL", "a file")
 
 
 @pytest.mark.asyncio
@@ -513,3 +678,52 @@ def test_the_cli_calls_the_name_the_running_gateway_lists(
             return object() if tool_id in known else None
 
     assert _gateway_tool_id(Manager(), "gateway.health") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("safe", [False, True])
+async def test_every_cli_call_uses_the_listed_name(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], safe: bool
+) -> None:
+    from pmcp import cli
+    from pmcp.client.manager import ClientManager
+
+    def listed(name: str) -> str:
+        return f"pmcp-gateway::{name.replace('.', '_') if safe else name}"
+
+    known = {listed(name) for name in GATEWAY_TOOL_INPUT_MODELS}
+    called: list[str] = []
+    payload = {
+        "ok": True,
+        "servers": [{"name": "srv", "tool_count": 1}],
+        "requests": [],
+    }
+
+    async def call_tool(self: Any, tool_id: str, *_: Any, **__: Any) -> dict[str, Any]:
+        assert tool_id in known, f"Unknown tool: {tool_id}"
+        called.append(tool_id)
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+    monkeypatch.setattr(ClientManager, "connect_all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ClientManager, "disconnect_all", AsyncMock())
+    monkeypatch.setattr(ClientManager, "call_tool", call_tool)
+    monkeypatch.setattr(
+        ClientManager,
+        "get_tool",
+        lambda self, tool_id: object() if tool_id in known else None,
+    )
+
+    args = SimpleNamespace(
+        server=None, all=True, json=True, log_level="warn", pending=True
+    )
+    await cli.run_update(args)  # type: ignore[arg-type]
+    assert called == [listed("gateway.health"), listed("gateway.update_server")]
+
+    called.clear()
+    snapshot = await cli._query_running_gateway_status(args, PolicyManager())  # type: ignore[arg-type]
+    assert snapshot is not None
+    assert called == [listed("gateway.health"), listed("gateway.list_pending")]
+
+    called.clear()
+    await cli._call_gateway_tool(ClientManager(), "gateway.provision", {})
+    assert called == [listed("gateway.provision")]

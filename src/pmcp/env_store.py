@@ -1524,11 +1524,16 @@ def describe_ignored_store_env_var(variable: str, store_name: str) -> str:
     (:func:`repository_may_supply`), named only when it is a plain identifier."""
     from pmcp.argument_errors import plain_name
 
+    # A provenance-gated variable is refused from the user store as well.
+    or_store = (
+        ""
+        if variable.upper() in PROVENANCE_GATED_ENV_VARS
+        else " (or set it in ~/.config/pmcp/pmcp.env)"
+    )
     return (
         f"Ignoring {plain_name(variable)} in {store_name}: a project file supplies credentials "
         "only, and this variable decides what pmcp or a program it starts loads, "
-        "trusts or connects to, so export it in the shell that starts pmcp (or set "
-        "it in ~/.config/pmcp/pmcp.env)."
+        f"trusts or connects to, so export it in the shell that starts pmcp{or_store}."
     )
 
 

@@ -41,9 +41,11 @@ _DOTTED_NAMES: dict[str, str] = {
 }
 
 #: A registered name standing alone. Not one inside a longer name, a path or a
-#: tool id (``server::gateway.invoke`` is a downstream's tool).
+#: tool id (``server::gateway.invoke`` is a downstream's tool), and not one after
+#: a single quote: pmcp's texts quote server names that way
+#: (``server_name='gateway.health'``), never its own tools.
 _NAME_IN_TEXT = re.compile(
-    r"(?<![\w.:/@-])(?:"
+    r"(?<![\w.:/@'-])(?:"
     + "|".join(re.escape(name) for name in GATEWAY_TOOL_INPUT_MODELS)
     + r")(?![\w-])"
 )
@@ -51,6 +53,8 @@ _NAME_IN_TEXT = re.compile(
 #: The output fields that hold pmcp's own words to the caller, where a tool is
 #: named as the caller must call it. Everything else is data and is left alone:
 #: results, tasks, schemas, tool cards, downstream descriptions, issue bodies.
+#: ``errors`` and ``message`` can also quote a downstream's error inside pmcp's
+#: sentence; a bare gateway tool name in that quote is respelled with the rest.
 _GUIDANCE_FIELDS = frozenset(
     {
         "auth_tool",
