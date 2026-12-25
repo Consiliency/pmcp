@@ -2404,6 +2404,11 @@ def _join_surrogates(view: str) -> tuple[str, _EscapeLayer] | None:
     return "".join(parts), _EscapeLayer(positions, deltas)
 
 
+def may_hold_escaped_text(raw: str) -> bool:
+    """Can a decoded view of ``raw`` differ from it, or is it perhaps JSON?"""
+    return "\\" in raw or raw.lstrip().startswith(("{", "[", '"'))
+
+
 def escaped_spans(
     raw: str, rules: list[Callable[[str], list[Span]]]
 ) -> list[list[tuple[int, int]]]:

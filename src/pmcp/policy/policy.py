@@ -58,6 +58,7 @@ from pmcp.redaction_additive import (
     escaped_spans,
     fixed_shape_spans,
     make_edit,
+    may_hold_escaped_text,
     merge_redaction_spans,
     redact_additive,
     transport_spans,
@@ -1039,7 +1040,7 @@ class PolicyManager:
 
         A pattern reads serialized text as it stands: `"pin": "` is spelled
         `\\"pin\\": \\"` there, and in `\\nsk-…` no word begins at the `s`."""
-        if "\\" not in raw and not raw.lstrip().startswith(("{", "[", '"')):
+        if not may_hold_escaped_text(raw):
             return []
 
         def matches(view: str, regexes: list[re.Pattern[str]]) -> list[Span]:
