@@ -617,7 +617,7 @@ class TestShaPinning:
                 )
 
     def test_the_pypa_pin_is_at_or_above_the_advisory_floor(self) -> None:
-        # GHSA-vxmw-7h4f-hqxh: < 1.13.0 is vulnerable. Compared NUMERICALLY —
+        # GHSA-5xjx-3w67-w9x9: <= 1.14.2 is vulnerable. Compared NUMERICALLY —
         # a lexical comparison is how v1.9.0 once looked newer than v1.14.2.
         line = next(
             ln
@@ -627,7 +627,7 @@ class TestShaPinning:
         comment = line.split("#", 1)[1].strip()
         assert comment.startswith("v")
         version = tuple(int(part) for part in comment[1:].split("."))
-        assert version >= (1, 13, 0), comment
+        assert version >= (1, 14, 3), comment
 
     @pytest.mark.parametrize("mutant", sorted(PIN_MUTANTS))
     def test_mutant_is_rejected(self, mutant: str, tmp_path: Path) -> None:
