@@ -200,6 +200,42 @@ class TestCliHttpArguments:
         assert type(gs.call_args.kwargs["port"]) is int
         gs.return_value.run.assert_awaited_once_with(transport="stdio")
 
+    @pytest.mark.parametrize(
+        ("variable", "setting", "kind"),
+        [
+            ("PMCP_PORT", "port", "a port number"),
+            ("PMCP_MAX_SPAWNS", "max_concurrent_spawns", "a whole number of servers"),
+            (
+                "PMCP_RATE_LIMIT",
+                "rate_limit_rpm",
+                "a whole number of requests per minute",
+            ),
+            ("PMCP_REQUEST_TIMEOUT", "request_timeout", "a whole number of seconds"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_env_number_is_refused_without_its_value(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        variable: str,
+        setting: str,
+        kind: str,
+    ) -> None:
+        """A bad number ends the start with a message, not a traceback, and the
+        value is not shown (Consiliency/pmcp#315). What int() reads is kept."""
+        gs = await self._run_server_with_env(monkeypatch, variable, " 1_0 ")
+        assert gs.call_args.kwargs[setting] == 10
+
+        for bad in ("s3cret-value", "2.5"):
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as stopped:
+                await self._run_server_with_env(monkeypatch, variable, bad)
+            assert stopped.value.code == 1
+            err = capsys.readouterr().err
+            assert f"error: {variable} must be {kind}" in err
+            assert bad not in err
+
 
 class TestHttpTransportRoutes:
     """Test HTTP transport route creation."""
