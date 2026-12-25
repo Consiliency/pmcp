@@ -2234,6 +2234,7 @@ class TestBashGrammar:
         "open-expressions": "${{ " * 50_000,
         "literal-expressions": "${{ 'a' }} " * 20_000,
         "old-arithmetic": "$[" * 50_000,
+        "alias-subexpressions": "curl ( " * 20_000 + '"$(x)"',
         "formatted-names": "-f x -Me GET\n& $a " * 10_000,
         "formatted-unread": '-f x\n. $a "$(b)" ' * 10_000,
         "quoted-parameter-words": "\"${U:-'x'}\" " * 15_000,
@@ -4018,6 +4019,8 @@ ORDINARY_STEPS = [
     'curl -fsS "${URL:-https://example.invalid}" -o x -H "X-It\'s: ok"',
     "curl -fsS \"https://h.invalid/${{ matrix.os == 'linux' && 'a' || 'b' }}\" -o x",
     "sleep 30 & tail -f ./server.log",
+    'curl -fsS "https://h.invalid/$(uname -m).tgz" -o tool.tgz',
+    'wget -q "https://h.invalid/$(cat VERSION)" -O tool',
     'docker build -f Dockerfile .\nTAG="$(git rev-parse HEAD)"',
     'docker build -f Dockerfile .\n$RUNNER report "$(date)"',
     'docker build -f Dockerfile --pull .\nTAG="$(git rev-parse HEAD)"',
@@ -4077,6 +4080,17 @@ def test_a_formatted_command_name_is_refused(text):
 def test_a_literal_format_beside_an_invocation_is_refused(expression):
     # The name is an argument of a launcher, so only the literal rule sees it.
     assert cw.mutating_powershell_http(f"& cmd /c {expression} -d x $u")
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["-Method Put", "-CustomMethod X", "@p", "'--request','PUT'", "('-d','x')", "-d x"],
+)
+@pytest.mark.parametrize("tool", ["curl", "wget"])
+def test_an_alias_write_beside_a_subexpression_string_is_refused(tool, tail):
+    if tool == "wget":
+        tail = tail.replace("--request", "--method").replace("-d", "--post-data")
+    assert _step_refusals(f'{tool} "https://h.invalid/$(Get-Name)" {tail}')
 
 
 # bash honours '...' in the word of every ${X<operator>word}, also inside

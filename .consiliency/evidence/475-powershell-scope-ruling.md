@@ -6,7 +6,7 @@
 
 - **President:** Anthropic Claude Opus 5.5 (`claude-opus-5-5`), native in the T3 Claude Code harness. The owner authorized this president ruling (memory `president-adjudicates-long-boards`; HANDOFF 2026-10-14 §4).
 - **No subagents and no model substitution.**
-- **Checkout:** prepared T3 worktree `/home/viperjuice/.t3/worktrees/pmcp/t3-5aad3181`.
+- **Checkout:** a prepared worktree.
   - It was clean before and after (`git status --porcelain` was empty).
   - I fetched `origin wip/475-f4-f5-root` and `origin fix/472-guard-d-bash-grammar`, then detached at the implementation.
 - **Implementation ruled against:** `b324cee56843bbca2e5f81ef78c5ec4423bcb1cb`. That is `origin/wip/475-f4-f5-root`, and `7af323e` is its ancestor.

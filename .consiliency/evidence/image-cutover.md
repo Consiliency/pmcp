@@ -268,18 +268,15 @@ The six new negative controls are all killed by non-baseline assertions:
 | refusal of generated quoting syntax | 3 |
 | sequence expansion | 11 |
 
-The complete battery receipt, commands, JUnit, live tables and control edits are
-retained under `/home/viperjuice/workspace/tmp/pmcp-475-f4-f5-root/` and on `ai`
-under `/tmp/pmcp-ai-viperjuice/475-f45-aeb02d5/`.
+The battery receipt, commands, JUnit, live tables and control edits were
+retained outside the repository.
 Three superseded batteries (`1b3e2a2`, `432e719`, `88297c7`) were stopped by the
 coordinator while revising code or oracle inputs: **interrupted, no result**.
-Their logs and printed scratch paths remain at the corresponding ai run paths,
-with `INVALID-SUPERSEDED.txt`; none is final validation evidence.
+None is final validation evidence.
 
 The cross-vendor panel has **not** approved this change. The approved 0.7.27
 attempt at `31b31a9` refused composition before any seat launched because the
-vendor wrapper dependencies were not mounted. Its receipt is at
-`/home/viperjuice/workspace/boards/pmcp/475/board1-jenner-31b31a9/RECEIPT.md`;
+vendor wrapper dependencies were not mounted;
 agent-harness issue 1774 tracks the dependency-admission problem. F4/F5 still
 need independent review at the new head. No publication activation is authorized.
 
@@ -539,8 +536,7 @@ same root cause: expansion boundaries in the tool word's remainder were lost.
 Gemini additionally confirmed raw-line continuation, compound `case` and nested
 arithmetic accept gaps (GM-2 through GM-4). PowerShell quote classes, escaped
 static names and block comments were specification-supported findings; no live
-PowerShell runtime was available. Full reports and probes are retained under
-`/home/viperjuice/workspace/boards/pmcp/475/t3-panel-c9f7634/`.
+PowerShell runtime was available.
 
 The completed `748fad0` battery killed **53/54** negative controls. The survivor
 was `NC-G1-substitution-boundary`, whose original pattern began with a dash and
@@ -591,14 +587,13 @@ comparisons and 17 explicit refusals), and 170/170 mutation rows. Negative
 controls killed 67/68; `NC-F2b-word-arguments-dropped` survived. The coverage
 command exited 1 at 0% below 60 despite passing assertions. Whole-repository
 formatting flagged two unchanged diagnostics scripts. This was not a wholly
-passing battery. The completed archive is under
-`/home/viperjuice/workspace/tmp/pmcp-475-grammar-fixes/validation/475-grammar-c50af77/`.
+passing battery.
 
 ### 775d55f panel findings and prefix/PowerShell corrections
 
 Claude, Codex and Grok returned **DISAGREE** at `775d55f`; Gemini failed before
 review because its requested model had no capacity. This was an incomplete
-panel. Reports are under `/home/viperjuice/workspace/boards/pmcp/475/t3-panel-775d55f/`.
+panel.
 
 Code `c9a8908` addresses the consolidated findings:
 
@@ -650,27 +645,22 @@ The initial `fd27262` guard run had 1275 passed and two failed read controls;
 The first expanded live oracle used case names containing spaces in URL paths,
 causing four invalid URLs. The corrected harness uses opaque URL keys and
 completed 288 texts with no disagreements. The failed first log is retained;
-only the corrected run is cited. Evidence is at
-`/tmp/pmcp-ai-viperjuice/475-prefix-c9a8908/` (targeted and live-v2 logs).
+only the corrected run is cited.
 
-The full battery at code `c9a8908` is running in
-`/tmp/pmcp-ai-viperjuice/475-prefix-c9a8908-full/`, detached on ai under 4 GiB,
-with isolated HOME and the prepared interpreter. Its 75 negative controls are
-pending, not passing evidence. The previous surviving F2b control now removes
+The full battery at code `c9a8908` ran detached under a 4 GiB cap, with isolated
+HOME and the prepared interpreter; its result is below. The previous surviving F2b control now removes
 both the old split and new remainder argument paths, preserving its intent to
 disable tool-word argument detection. The independent N1 control still removes
 only the new remainder path. New controls remove comment-boundary handling,
 here-string/subexpression refusal, native quote normalization, and each compound
-prefix class. Scripts and archives are under
-`/home/viperjuice/workspace/tmp/pmcp-475-prefix-fixes/`.
+prefix class.
 
 A new complete four-vendor review, explicit residual adjudication, completed
 validation and exact-head CI remain required. No panel approval is asserted.
 
-The `c9a8908` full battery subsequently completed: 170/170 mutation rows,
+The `c9a8908` full battery completed: 170/170 mutation rows,
 75/75 negative controls killed (plus the unchanged baseline), no surviving
-control. The archived final log and JSONL are in the local validation directory
-above. This completion does not certify later code or substitute for review.
+control. This completion does not certify later code or substitute for review.
 
 At `7af323e`, Claude returned an incomplete review without a new reproducible
 finding; it cannot count as a usable seat. Codex reported C12: a literal
@@ -685,9 +675,9 @@ invoker and handler types. It applies to every normalized reading. References
 to GET methods, response types and construction without a send are deliberate
 false positives. Tests cover C12 at the workflow entry and qualified,
 unqualified, escaped and concatenated references. A new negative control
-removes this API-family check. Validation is pending in
-`/tmp/pmcp-ai-viperjuice/475-http-api-1c69b1c/` under the same isolated/capped
-conditions. Consiliency/pmcp#476 now explicitly excludes omitted fixed literal
+removes this API-family check. No result of a separate run at `1c69b1c` was
+kept; the control (`NC-C12-http-api`) was killed in the later `c187800` battery.
+Consiliency/pmcp#476 now explicitly excludes omitted fixed literal
 request primitives from automatic residual treatment; each needs a fix or an
 individual ruling. The later president ruling below narrows and disposes of the evaluation boundary.
 
@@ -733,10 +723,10 @@ driver had malformed paths and ran no controls; it is not control evidence.
 `1a3cb00` had 1406 guard passes and clean mypy/workflows. Its live launch lacked
 `cases.py`, exited 1 without an oracle result, and is not passing evidence.
 
-The complete code `5bdfdf4` battery is running at
-`/tmp/pmcp-ai-viperjuice/475-final-5bdfdf4/` under the same detached 4 GiB cap,
-isolated HOME and prepared interpreter. It includes the complete live harness
-and 93 negative controls; completion is pending. Prior completed counts do not
+The complete `5bdfdf4` battery finished under the same 4 GiB cap, isolated HOME
+and prepared interpreter: 1430 guard tests, 1731 focused tests, 297 live-oracle
+texts with no disagreement, 170/170 mutation rows and 93/93 negative controls
+killed (plus the unchanged baseline). Earlier counts do not
 certify this new head. The standalone guard coverage command and whole-tree
 format command retain their disclosed failures; no waiver is asserted.
 
@@ -766,8 +756,7 @@ Hosted Python 3.12 testing at `7e42288` failed two CPU-budget assertions:
 `many-curl-words` took 37.9 seconds and `pwsh-many-words` 41.1 seconds, against
 the unchanged 30-second ceiling. The run reported 2 failed, 14701 passed,
 60 skipped and 1 xfailed. This is a failed resource check, not a wall-time
-flake. The failed log is retained at
-`/home/viperjuice/workspace/tmp/pmcp-475-prefix-fixes/ci-7e42288-failed.log`.
+flake.
 
 The corrected scanners charge 16 work units before each completed lexical
 token allocation/dispatch. PowerShell returns and accumulates that work across
@@ -781,11 +770,9 @@ An isolated Python 3.12 measurement at intermediate code `4508d8b` used
 Both hostile inputs refused: curl took 0.311 seconds with 2,353,686 traced
 peak bytes, and PowerShell took 0.203 seconds with 1,288,790 bytes. These
 measurements do not certify hosted CI or the later accounting adjustment.
-Artifacts are in `/tmp/pmcp-ai-viperjuice/475-perf-4508d8b/` on ai.
 
-The complete `ea5252a` run is at
-`/tmp/pmcp-ai-viperjuice/475-final-ea5252a/` on ai, detached under 4 GiB with
-isolated HOME and the prepared Python 3.10 interpreter. Completed stages:
+The complete `ea5252a` run finished under a 4 GiB cap with isolated HOME and the
+prepared Python 3.10 interpreter:
 1543 guard tests, 1844 focused tests, 300 live-oracle texts with no
 disagreements, and 216 brace-oracle words (199 comparisons and 17 explicit
 refusals). Ruff, CI-form formatting, single-file mypy, workflow checks and the
@@ -793,10 +780,9 @@ old detector identity check pass. The standalone guard coverage invocation
 still exits 1 at 0% against 60%, despite 1543 passing assertions; whole-tree
 formatting retains its two disclosed diagnostics-file failures.
 
-The mutation loop and 103 negative controls are still running, not passing
-evidence. Durable driver/control sources are at
-`/home/viperjuice/workspace/tmp/pmcp-475-review-7e-fixes/`.
-Completed validation, reconciliation of the outstanding review, a complete
+Its mutation loop gave 170/170 expected rows and all 103 negative controls were
+killed (plus the unchanged baseline).
+Reconciliation of the outstanding review, a complete
 usable panel and exact-head hosted CI remain required before merge.
 
 ### Consolidated b42f1f9 review and validation
@@ -841,8 +827,7 @@ has explicit read controls.
 Hosted `b42f1f9` testing passed the former many-curl/many-iwr CPU cases, but
 failed `split-tool-words` at 30.6 seconds against the unchanged 30-second ceiling:
 1 failed, 14815 passed, 60 skipped, 1 xfailed. The aggregate failed its test
-dependency. The release acknowledgement label is also absent. Logs are retained
-under `/home/viperjuice/workspace/tmp/pmcp-475-review-7e-fixes/`.
+dependency. The release acknowledgement label is also absent.
 
 The long-word case also traverses the PowerShell reader, even after Bash refuses.
 In addition to charging each Bash expansion's allocation, the PowerShell scanner
@@ -868,13 +853,10 @@ only additional failing test nodes count as kills. The historical `5bdfdf4`
 run finished 170/170 mutation rows and 93 controls with additional failures,
 with exactly those two baseline failures. It does not certify later heads.
 
-The full `bd4babb` battery is running at
-`/tmp/pmcp-ai-viperjuice/475-final-bd4babb/`, with durable driver/control sources
-at `/home/viperjuice/workspace/tmp/pmcp-475-final-bd4/`. It retains the original
-selectors and oracles, adds the Claude adjacent-keyword live texts, and includes
-115 negative controls. The targeted `bd4babb` guard run passed 1733 tests;
-its controls and the full battery are pending, not passing evidence. The older
-`ea5252a` run remains separate. Whole-tree formatting retains its two unchanged
+The targeted `bd4babb` guard run passed 1733 tests. A full battery with 115
+negative controls was started at `bd4babb`, but **no result of it was found**, so
+none is claimed; the `a78bf3e` and `c187800` batteries below supersede it.
+Whole-tree formatting retains its two unchanged
 diagnostics failures. Final-head hosted CI and a complete usable four-vendor
 review remain required; no merge approval or new residual waiver is asserted.
 
@@ -915,11 +897,11 @@ margin assertion measures the Bash work counter only, not total PowerShell
 work. PowerShell has its own accumulated fail-closed budget; the assertion is
 not evidence of a 10% margin for that separate reader.
 
-Additional conservative false positives remain: expression-site plus format
-operator detection may refuse Bash `docker build -f Dockerfile .`,
-`[ -f ./x ] && ...`, or `[0-9a-f]` patterns. The earlier correction for
-`[ -f x ] && ...` covers that specific form, not all filesystem tests or regex
-ranges. These refusals do not widen the accepted residual.
+At this head the format-operator rule refused much ordinary Bash, more than this
+section first said: any `-f` in a step that also held a separate `.`, a `./` or
+the `&` of `2>&1` (`docker build -f Dockerfile .`, `rm -f ./build.log`,
+`[ -f .env ] && . ./.env`, `docker compose -f c.yml up -d 2>&1`, a `[0-9a-f]`
+pattern). The section on the reviews of `ac3abee` below removes those refusals.
 
 Targeted validation on ai: `d1949fd` passed 1768 guard tests and eight new
 negative controls (including both C15 controls). `b45f3ac` passed 1840 guard
@@ -989,3 +971,86 @@ three push scanners the count of executed Python lines, which host load cannot
 change, also doubles (42,076 / 84,076 / 168,076 for docker at 1k / 2k / 4k). The
 whole entry point stayed at or under 1.1 s of CPU on 200 KB of each of 34
 hostile units, with no more than about a doubling per doubling of input.
+
+### Reviews of ac3abee: regressions, false refusals and lexed publication (2026-12-25)
+
+Two reviews of `ac3abee` requested changes. The guard and its tests changed after
+the `c187800` battery, so **that battery no longer covers this code**. A hosted
+run of the full control set at the new head is the replacement; its result
+belongs in the pull request.
+
+**The merged tree had failed two tests.** The merge refresh above did not run the
+committed-tree tests, and they failed: main's `sdk-qualification.yml` raised the
+text count from 117 to 125, and one of its steps cost 31,791 work units against
+the 25,000 margin. The count is updated. The margin is unchanged: the classifier
+now copies a word's shape for the child-PowerShell check only when the word can
+name one, and the same step costs 23,884.
+
+**Closed, each with a failing-first test and its own control:**
+
+- A quote in the word of `${X<operator>word}` inside `"..."` could desynchronise
+  the lexer, so a write main refused was accepted. Bash 5.2 honours `'...'` there
+  for every operator (checked against live bash); `sh` does not for `:-`, `-`,
+  `:=`, `=`, `:+`, `+`, `:?` and `?`. Such texts are read both ways.
+- String literals inside `${{ ... }}` are read as the text GitHub may put there,
+  up to eight literals per expression, by all three clauses.
+- `$[...]`, bash's old arithmetic, is one expansion; its `|`, `;` and `&` end no
+  command.
+- The publication patterns also read each command as lexed words, with quotes and
+  redirections removed, and accept `docker.exe`, `podman.exe` and `buildah.exe`.
+  Main has this gap too.
+- PowerShell: the WinHTTP and MSXML COM names; types computed from a string's
+  member in `[type]`, `GetType(...)`, `New-Object` and its `-T...` parameter;
+  quotes inside a bare word; `` `u{...} ``; brackets inside a bare word, and an
+  unbalanced one; option arrays passed to native curl or wget.
+
+**The format rule.** A PowerShell `-f` or `-join` beside an invocation operator is
+now judged by the name that invocation can take: an expression, a hash literal,
+or a word holding a variable whose arguments could write. A literal format string
+or literal list next to its operator still refuses anywhere in such a step. The
+other expression sites (`New-Object`, `[type]`, `GetMethod` and so on) are
+unchanged. `>` was not added to the operator's lookbehind: a block comment ends
+in `>`, so that would accept `<#c#>& (...)`.
+
+**What still refuses ordinary text.** `[[ ( -f a ) ]]`, `gpg -as` or `[string]` in
+a step that also has `-f` or `-join`; `&` or `.` before a parenthesis in a step
+with either operator, including across a line end (`docker build -f D .` followed
+by a line starting with `(`); a trailing `.` followed by a line that runs a
+variable with write-shaped options; `"$(...)"` as an argument of a PowerShell web
+cmdlet; and every child `pwsh -Command`. The same string after `curl` or `wget`
+(`curl "https://host/$(uname -m)"`) was refused too, although main accepts it; it
+is now refused only if the step also holds something that could make PowerShell's
+alias of that name write.
+
+**Checks on this code** (single light processes calling the guard directly):
+
+- The 2,527 texts in the guard tests, the oracle tables and the panel records went
+  through main's guard, `ac3abee` and this code. Main refuses one that this
+  accepts: a plain `curl` read followed by `grep -d skip` on another line, where
+  main read grep's option as curl's. `ac3abee` refused 23 that this accepts: the
+  ordinary steps now listed in `ORDINARY_STEPS`, and two size probes that send
+  nothing.
+- 28,334 generated Bash commands were compared with live bash through a harmless
+  stub `curl`. No real write was accepted. The same check finds about 1,750
+  accepted writes in 14,700 texts at `ac3abee`, so it does detect them.
+- 260,614 generated PowerShell writes that build the command name with `-f` or
+  `-join` were refused before and still are.
+- 1,432 distinct `run:` steps from real workflows: main refuses 28, `ac3abee`
+  refused 90, this code refuses 30.
+- 31 hostile inputs at 30, 60 and 120 KB grow no faster than about linearly. This
+  check caught two quadratic paths in the new code before it was committed.
+- The 1,882 guard-test cases that need no pytest fixture pass when called
+  directly. The cases that need fixtures, and the full suite, are left to hosted CI.
+
+**Outside this guard.** These shapes pass clause (d) today, and passed it before:
+
+- text that is not a step's own string: `run:` given as a list, `steps:` given as
+  a mapping, job- or workflow-level `env`, matrix values, the steps of a
+  composite action, and the arguments of a `uses: docker://` step;
+- actions other than the exact lower-case `docker/build-push-action`, such as
+  `docker/bake-action` or a different letter case of the same name;
+- a build output that puts `push=true` before `type=image`;
+- names built by another program: `cmd` carets, `xargs`, and globs.
+
+They belong with the residuals of Consiliency/pmcp#468 and Consiliency/pmcp#476.
+Guard (c), which withholds the registry credentials, is what covers them.

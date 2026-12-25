@@ -1544,6 +1544,14 @@ class _UnmodelledExpansion(Exception):
     """An expansion generates shell quoting syntax; refuse conservatively."""
 
 
+class _SubexpressionString(_UnmodelledExpansion):
+    """A PowerShell ``"...$(...)..."``, which the argument reader cannot split."""
+
+    def __init__(self, cost: int) -> None:
+        super().__init__()
+        self.cost = cost
+
+
 class _Work:
     """The work spent on one classified text, and the texts already classified."""
 
@@ -2773,6 +2781,11 @@ _PWSH_WRITE_HINT = re.compile(
     r"(?<![\w-])(?:[-–—―](?i:me|cu|cm\b)|@[A-Za-z_]|-[A-Za-z]*[dFTXe]\b|"
     r"--(?:[bdefjmpru]))"
 )
+# What could make PowerShell's curl or wget alias write: a parameter, a splat or
+# an option in an array. Bash options are read by mutating_http.
+_PWSH_ALIAS_WRITE_HINT = re.compile(
+    r"(?<![\w-])(?:[-–—―](?i:me|cu|cm\b)|@[A-Za-z_])|[(,]\s*['\"]?-|['\"]?-[\w-]+['\"]?\s*,"
+)
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*\+?=")
 # The name after an invocation operator, up to a blank outside "...".
 _PWSH_INVOKED_NAME = re.compile(r'(?:"[^"\n]*"|[^\s"\';|&(){}]|\{[^\s{}]*\})+')
@@ -2877,7 +2890,7 @@ def _pwsh_arguments(text: str, pos: int, limit: int) -> tuple[list[str], int]:
                     end = _pwsh_variable_end(text, end, n)
                     continue
                 if char == '"' and text.startswith("$(", end):
-                    raise _UnmodelledExpansion
+                    raise _SubexpressionString(4 * (end - start) + token_work)
                 if text[end] == char:
                     if text.startswith(char * 2, end):
                         end += 2
@@ -3281,8 +3294,10 @@ def _powershell_http_reading(text: str) -> bool:
         re.IGNORECASE,
     ):
         return True
+    alias_write_hint = _PWSH_ALIAS_WRITE_HINT.search(text) is not None
     spent = 0
     for match in _PWSH_WEB.finditer(text):
+        native = match[0].lower().rsplit("\\", 1)[-1].removesuffix(".exe")
         starts = [match.end()]
         if text[match.end() : match.end() + 1] in {"'", '"'}:
             # Could close a qualified command token or open its first argument.
@@ -3291,12 +3306,17 @@ def _powershell_http_reading(text: str) -> bool:
         for start in starts:
             try:
                 args, argument_cost = _pwsh_arguments(text, start, _WORK_LIMIT - spent)
+            except _SubexpressionString as unread:
+                # Ordinary in bash: curl "https://host/$(uname -m)".
+                if native not in {"curl", "wget"} or alias_write_hint:
+                    return True
+                spent += unread.cost + 1
+                continue
             except _UnmodelledExpansion:
                 return True
             spent += argument_cost + 1
             if spent > _WORK_LIMIT:
                 return True
-            native = match[0].lower().rsplit("\\", 1)[-1].removesuffix(".exe")
             # PowerShell passes each element of (...) or a,b as an argument.
             if native in {"curl", "wget"} and any(
                 "(" in arg or _PWSH_OPTION_ELEMENT.search(arg) for arg in args
