@@ -1484,7 +1484,7 @@ saying another gateway instance is running.
 
   How to verify: `ls -l .mcp-gateway/descriptions.yaml` shows a fresh
   timestamp.
-- **Tenant-aware header resolution for remote servers is not wired yet**
+- **The gateway has no tenants when it fills a remote server's headers**
   ([Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)).
   pmcp never reads per-tenant credentials from `.pmcp/tenants/<id>/pmcp.env`,
   in 2.7.3 or in 3.0. Every remote server's headers come from the gateway's

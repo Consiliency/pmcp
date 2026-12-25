@@ -708,12 +708,16 @@ Supported flows:
   process env, project env-store, and user env-store values, but status, doctor,
   health, and feedback output only show required or missing env var names, not
   the resolved header value.
-- A tenant-scoped header resolver exists for applications that embed PMCP: it
-  reads only `<project>/.pmcp/tenants/<tenant_id>/pmcp.env` and reports missing
-  env var names without printing header values. The gateway's own remote
-  connections never select a tenant, and no config key, flag or env var turns
-  tenant mode on (see
-  [Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)).
+- The gateway itself has no tenants: its remote connections never read a tenant
+  file, and no config key, flag or env var changes that (see
+  [Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)). For
+  applications that embed PMCP there is
+  `pmcp.remote_auth.resolve_remote_headers_for_tenant`, which reads
+  `<project>/.pmcp/tenants/<tenant_id>/pmcp.env` and reports missing env var
+  names without header values. **By default it also reads the operator's
+  credentials**: the process environment and the user store, which both win over
+  the tenant's file, then the project's credentials loaded at startup. Pass
+  `include_process_env=False` to read the tenant's file alone.
 - Remote authorization discovery is diagnostic-only. PMCP can preserve and report
   OAuth Protected Resource Metadata, Authorization Server Metadata, OpenID
   Connect discovery, Client ID Metadata Document URLs, and declared scopes when a
@@ -2628,13 +2632,13 @@ redaction:
     - "artifact_token=[^\\s]+"
 ```
 
-For hosted tenant auth, keep credentials in PMCP env storage or tenant-scoped
-project storage and reference only placeholders from config:
+For hosted tenant auth, keep credentials in PMCP's user or project env store
+and reference only placeholders from config:
 `${TENANT_CODE_MODE_MCP_TOKEN}` and `${TENANT_CODE_MODE_TENANT_ID}`. Use
 `pmcp secrets set ... --scope project` or `gateway.auth_connect` to populate
 env-store values (a key also in your user store wins over the project's; see
 [the 2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md#a-project-file-supplies-credentials-only)); the
-gateway does not select a per-tenant env file itself
+gateway itself has no tenants and never reads a per-tenant env file
 (see [Auth And Elicitation](#auth-and-elicitation)). PMCP diagnostics report missing
 field or env-var names such as
 `TENANT_CODE_MODE_MCP_TOKEN`; they must not print token values.
