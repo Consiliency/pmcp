@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1252,6 +1254,229 @@ class TestRunLogs:
         assert "Line 8" in captured.out
         assert "Line 9" in captured.out
         assert "Line 0" not in captured.out
+
+    @staticmethod
+    async def _logs(
+        log_file: Path, *, tail: int = 50, level: str | None = None
+    ) -> None:
+        from pmcp.cli import run_logs
+
+        args = argparse.Namespace(
+            command="logs", follow=False, tail=tail, level=level, server=None
+        )
+        with patch("pmcp.cli.LOG_FILE", log_file):
+            await run_logs(args)
+
+    @pytest.mark.asyncio
+    async def test_logs_reads_the_rotated_files_oldest_first(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """Just after a rotation the current file holds almost nothing."""
+        log_file = tmp_path / "gateway.log"
+        for number in range(1, 6):
+            (tmp_path / f"gateway.log.{number}").write_text(f"rotated {number}\n")
+        log_file.write_text("current\n")
+
+        await self._logs(log_file)
+        assert capsys.readouterr().out.splitlines() == [
+            "rotated 5",
+            "rotated 4",
+            "rotated 3",
+            "rotated 2",
+            "rotated 1",
+            "current",
+        ]
+
+        await self._logs(log_file, tail=2)
+        assert capsys.readouterr().out.splitlines() == ["rotated 1", "current"]
+
+    @pytest.mark.asyncio
+    async def test_logs_level_follows_a_record_across_a_rotation(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        log_file = tmp_path / "gateway.log"
+        (tmp_path / "gateway.log.1").write_text(
+            "[2024-01-01T00:00:00] [ERROR] loud\n[2024-01-01T00:00:01] [INFO] quiet\n"
+        )
+        log_file.write_text("continuation of quiet\n")
+
+        await self._logs(log_file, level="error")
+
+        assert capsys.readouterr().out.splitlines() == [
+            "[2024-01-01T00:00:00] [ERROR] loud"
+        ]
+
+    @pytest.mark.parametrize("vanished", ["gateway.log.1", "gateway.log"])
+    @pytest.mark.asyncio
+    async def test_logs_skips_a_file_that_a_rotation_takes_away(
+        self,
+        vanished: str,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """The file goes while the one before it is being opened."""
+        from pmcp import cli
+
+        names = ["gateway.log.2", "gateway.log.1", "gateway.log"]
+        for name in names:
+            (tmp_path / name).write_text(f"in {name}\n")
+
+        def rotating_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if Path(path).name == "gateway.log.2":
+                (tmp_path / vanished).unlink()
+            return open(path, *args, **kwargs)
+
+        monkeypatch.setattr(cli, "open", rotating_open, raising=False)
+
+        await self._logs(tmp_path / "gateway.log")
+
+        assert capsys.readouterr().out.splitlines() == [
+            f"in {name}" for name in names if name != vanished
+        ]
+
+    @pytest.mark.asyncio
+    async def test_logs_names_a_rotated_file_it_cannot_read(
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        """One unreadable old file does not hide the current log."""
+        log_file = tmp_path / "gateway.log"
+        (tmp_path / "gateway.log.1").mkdir()
+        log_file.write_text("current\n")
+
+        await self._logs(log_file)
+
+        out, err = capsys.readouterr()
+        assert out.splitlines() == ["current"]
+        assert "gateway.log.1" in err
+
+    @pytest.mark.parametrize(
+        ("tail", "shown"),
+        [(0, []), (1, ["c"]), (-1, ["b", "c"]), (-5, [])],
+    )
+    @pytest.mark.asyncio
+    async def test_logs_tail_zero_and_negative(
+        self,
+        tail: int,
+        shown: list[str],
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """Zero shows nothing; a negative number leaves out that many of the
+        first lines, as it always did."""
+        log_file = tmp_path / "gateway.log"
+        log_file.write_text("a\nb\nc\n")
+
+        await self._logs(log_file, tail=tail)
+
+        assert capsys.readouterr().out.splitlines() == shown
+
+    @pytest.mark.parametrize("follow", [False, True], ids=["plain", "follow"])
+    @pytest.mark.asyncio
+    async def test_logs_shows_a_character_the_console_lacks(
+        self, follow: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """An undecodable byte is read as U+FFFD, which cp1252 cannot encode."""
+        from pmcp import cli
+
+        log_file = tmp_path / "gateway.log"
+        log_file.write_bytes(b"before\nbroken \xff byte\nafter\n")
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding="cp1252", newline="\n")
+        monkeypatch.setattr("sys.stdout", console)
+        monkeypatch.setattr(cli, "LOG_FILE", log_file)
+        # The file is read as UTF-8 whatever this host's locale is.
+        monkeypatch.setattr(
+            cli,
+            "open",
+            lambda path, **kwargs: open(path, **{"encoding": "utf-8", **kwargs}),
+            raising=False,
+        )
+        sleeps = 0
+
+        async def sleep(_seconds: float) -> None:
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > 1:
+                raise KeyboardInterrupt
+            with log_file.open("ab") as handle:
+                handle.write(b"later \xff byte\nlast\n")
+
+        monkeypatch.setattr(cli.asyncio, "sleep", sleep)
+
+        await cli.run_logs(
+            argparse.Namespace(
+                command="logs", follow=follow, tail=50, level=None, server=None
+            )
+        )
+
+        console.flush()
+        lines = raw.getvalue().decode("cp1252").splitlines()
+        assert lines[:3] == ["before", "broken \\ufffd byte", "after"]
+        if follow:
+            assert "later \\ufffd byte" in lines
+            assert "last" in lines
+
+
+class TestLogLevelVariable:
+    """`PMCP_LOG_LEVEL` that names no level is reported, not silently `info`."""
+
+    @staticmethod
+    async def _start(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str, *argv: str
+    ) -> str:
+        """The log file after `run_server` set up its logging."""
+        from pmcp import cli
+
+        def stop(_args: argparse.Namespace) -> None:
+            raise SystemExit(0)
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PMCP_LOG_LEVEL", value)
+        monkeypatch.setattr(cli, "resolve_env_config_and_policy", stop)
+        with patch("sys.argv", ["pmcp", *argv]):
+            args = parse_args()
+        with pytest.raises(SystemExit):
+            await cli.run_server(args)
+        return (tmp_path / ".pmcp/logs/gateway.log").read_text()
+
+    @pytest.mark.parametrize(
+        ("argv", "level"), [([], "INFO"), (["--debug"], "DEBUG")], ids=["env", "debug"]
+    )
+    @pytest.mark.asyncio
+    async def test_an_unknown_level_is_warned_about_without_its_value(
+        self,
+        argv: list[str],
+        level: str,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        log = await self._start(monkeypatch, tmp_path, "trace", *argv)
+
+        out, err = capsys.readouterr()
+        for text in (log, err):
+            (line,) = [x for x in text.splitlines() if "PMCP_LOG_LEVEL" in x]
+            assert "[WARNING]" in line
+            for name in ("debug", "info", "warn", "warning", "error", "critical"):
+                assert name in line
+            assert line.endswith(f"Logging at {level}.")
+        assert "trace" not in (log + out + err).lower()
+
+    @pytest.mark.parametrize(
+        "value", ["debug", "info", "warn", "warning", "error", "critical", "WaRn", ""]
+    )
+    @pytest.mark.asyncio
+    async def test_a_known_or_empty_level_is_not_warned_about(
+        self,
+        value: str,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        log = await self._start(monkeypatch, tmp_path, value)
+
+        assert "PMCP_LOG_LEVEL" not in log + capsys.readouterr().err
 
 
 class TestRunInit:
