@@ -417,10 +417,12 @@ class _LazyStartRefused(StartRefusedError):
     caller sent, and an exception's text is logged where nothing handles it.
     """
 
-    def __init__(self, output: LifecycleServerOutput) -> None:
+    def __init__(
+        self, output: LifecycleServerOutput, code: ErrorCode | None = None
+    ) -> None:
         super().__init__(f"Lazy start refused: {output.auth_state}")
         self.output = output
-        self.code = (
+        self.code = code or (
             ErrorCode.E401_SERVER_DENIED
             if output.auth_state == "policy_denied"
             else ErrorCode.E201_SERVER_OFFLINE
@@ -1589,12 +1591,14 @@ class GatewayTools:
             await self._recheck_lazy_start(name)
 
         overtaken: str | None = None
+        outdated = False
         try:
             connected = await self._client_manager.ensure_connected(
                 server_name, check=check
             )
         except StartOvertakenError as ended:
             connected, overtaken = False, ended.entry
+            outdated = ended.outdated
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
@@ -1607,22 +1611,45 @@ class GatewayTools:
                 if failure is not None and failure.auth_state == "missing_auth":
                     raise _LazyStartRefused(failure)
         if overtaken is not None:
-            # Not a missing tool: the call can be made again.
-            raise _LazyStartRefused(self._overtaken_start(server_name, overtaken))
+            output = self._overtaken_start(server_name, overtaken, outdated=outdated)
+            # Not a missing tool, so not that code: the call can be made again.
+            # Unless the answer would stay the same: then a code that is not
+            # retryable.
+            raise _LazyStartRefused(
+                output,
+                ErrorCode.E301_TOOL_NOT_FOUND if outdated else None,
+            )
         return connected
 
-    def _overtaken_start(self, server_name: str, message: str) -> LifecycleServerOutput:
-        """The answer to a tool call whose lazy start another request ended."""
+    def _overtaken_start(
+        self, server_name: str, message: str, *, outdated: bool
+    ) -> LifecycleServerOutput:
+        """The answer to a tool call whose lazy start another request ended,
+        with advice that works for the server as it is now."""
+        status = self._status_value(server_name)
+        if outdated:
+            next_step = "Run gateway.refresh, then retry the call."
+        elif self._client_manager.is_lazy_server(server_name) or status in {
+            ServerStatusEnum.ONLINE.value,
+            ServerStatusEnum.CONNECTING.value,
+        }:
+            next_step = "Retry the call: it starts the server if it is not running."
+        else:
+            next_step = (
+                "Another request stopped or removed the server. If it is still "
+                f"configured, gateway.connect_server(server_name='{server_name}') "
+                "starts it."
+            )
         gating = _GATING_TOOL_CALL.set(True)
         try:
             return self._lifecycle_output(
                 ok=False,
                 server=server_name,
                 action="connect",
-                prior_status=self._status_value(server_name),
+                prior_status=status,
                 message=message,
                 errors=[message],
-                next_step="Retry the call: it starts the server if it is not running.",
+                next_step=next_step,
             )
         finally:
             _GATING_TOOL_CALL.reset(gating)
@@ -2537,6 +2564,10 @@ class GatewayTools:
                         error = make_error(
                             refused.code,
                             message=refusal.message,
+                            # That code's own advice is to look for the tool.
+                            suggestion=refusal.next_step
+                            if refused.code == ErrorCode.E301_TOOL_NOT_FOUND
+                            else None,
                             tool_id=parsed.tool_id,
                         )
                         self._audit(

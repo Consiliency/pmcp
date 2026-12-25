@@ -875,8 +875,8 @@ class _ConfigReplaced(CredentialUnavailableError):
     """A start that may not use its config any more: another request withdrew
     the server or gave it a new one."""
 
-    def __init__(self) -> None:
-        super().__init__(CONFIG_CHANGED)
+    def __init__(self, reason: str = CONFIG_CHANGED) -> None:
+        super().__init__(reason)
 
 
 _INTERRUPTED = (
@@ -2011,11 +2011,16 @@ class StartRefusedError(Exception):
 class StartOvertakenError(Exception):
     """Raised by `ensure_connected`, for a caller that gave a ``check``: the
     lazy start did not fail, another request ended or replaced it. Asking
-    again may start the server. ``entry`` is the error entry, by pmcp."""
+    again may start the server. ``entry`` is the error entry, by pmcp.
 
-    def __init__(self, entry: str) -> None:
+    ``outdated``: asking again cannot. The server is registered with a config
+    that was already replaced when this call was made, and only a refresh
+    registers the current one."""
+
+    def __init__(self, entry: str, *, outdated: bool = False) -> None:
         super().__init__(entry)
         self.entry = entry
+        self.outdated = outdated
 
 
 class ClientManager:
@@ -2969,12 +2974,14 @@ class ClientManager:
             ValueError: If server is not registered (neither connected nor lazy)
             StartRefusedError: What the check of the shared start raised, for
                 every caller waiting for that start
-            StartOvertakenError: Another request ended the start, whichever of
-                the two was made first. Only for a caller that gave a
-                ``check``; any other gets False
+            StartOvertakenError: Another request ended the start, also one
+                made before this call; or one had already replaced the config
+                that is registered (``outdated``). Only for a caller that gave
+                a ``check``; any other gets False
         """
         request = next_lifecycle_request()
         was_lazy = server_name in self._lazy_configs
+        generation = self._config_generations.get(server_name, 0)
 
         def overtaken(message: str) -> bool:
             logger.info(message)
@@ -2982,13 +2989,36 @@ class ClientManager:
                 raise StartOvertakenError(message)
             return False
 
-        replaced = (
-            f"Failed to connect to {server_name}: "
-            "another request changed its configuration"
-        )
+        def replaced() -> bool:
+            """The start may not use the config that is registered.
+
+            A connect or restart that brought a new config and then failed, or
+            was stopped, leaves the server registered with the one it ran
+            before. No later call can start that, and none starts the new one:
+            what a tool call may start is judged by the registration."""
+            registered = self._lazy_configs.get(server_name)
+            if (
+                registered is None
+                or not self._config_replaced(registered)
+                or self._config_generations.get(server_name, 0) != generation
+            ):
+                return overtaken(
+                    f"Failed to connect to {server_name}: "
+                    "another request changed its configuration"
+                )
+            message = (
+                f"Failed to connect to {server_name}: it is registered with a "
+                "configuration that has been replaced"
+            )
+            logger.info(message)
+            if check is not None:
+                raise StartOvertakenError(message, outdated=True)
+            return False
+
         # Resolve the server's references BEFORE taking the lifecycle lock
         # (Consiliency/pmcp#487 plan 3.5); re-checked under it.
         secrets: SpawnSecrets | None = None
+        outdated = False
         for attempt in range(2):
             candidate = self._lazy_configs.get(server_name)
             if (
@@ -3006,10 +3036,10 @@ class ClientManager:
                     return True
 
                 if server_name not in self._lazy_configs:
-                    if server_name not in self._servers:
-                        raise ValueError(f"Unknown server: {server_name}")
                     if was_lazy:
                         return overtaken(superseded_message(server_name))
+                    if server_name not in self._servers:
+                        raise ValueError(f"Unknown server: {server_name}")
                     return False
 
                 config = self._lazy_configs[server_name]
@@ -3025,8 +3055,8 @@ class ClientManager:
                 ):
                     if attempt == 0:
                         continue
-                    self._record_unavailable(server_name, CONFIG_CHANGED)
-                    return overtaken(replaced)
+                    outdated = True
+                    break
                 logger.info(f"Lazy-starting server: {server_name}")
                 if task is None:
                     task = self._register_start(
@@ -3045,11 +3075,15 @@ class ClientManager:
 
         if task is None:
             # Another request took the server over while the secrets were
-            # resolved. When that is a restart, its connect was queued for the
+            # resolved, or has brought a config that is not the registered
+            # one. When that is a restart, its connect was queued for the
             # lock before this: wait behind it, and use what it started.
             async with self._lifecycle_lock:
                 if self.is_server_online(server_name):
                     return True
+                if outdated:
+                    self._record_unavailable(server_name, CONFIG_CHANGED)
+                    return replaced()
             return overtaken(superseded_message(server_name))
 
         # The start is shared by every caller waiting for this server, so no
@@ -3079,7 +3113,7 @@ class ClientManager:
         if isinstance(failure, _StartInterrupted):
             return overtaken(f"Failed to connect to {server_name}: {_INTERRUPTED}")
         if isinstance(failure, _ConfigReplaced):
-            return overtaken(replaced)
+            return replaced()
         if failure is not None:
             logger.error(
                 f"Failed to lazy-start {server_name}: {describe_exception(failure)}"
@@ -6911,7 +6945,7 @@ class ClientManager:
             _StartSuperseded: If a later disconnect, restart, refresh or
                 shutdown took effect while this waited for the lock, or for
                 the teardown of the client it replaces; the process is left to
-                the caller as well (killed already in the second case)
+                the caller as well
             RuntimeError: If process is not running or missing pipes
             Exception: If MCP initialization fails
         """
@@ -7020,7 +7054,6 @@ class ClientManager:
             # and has recorded the server's state; no await from here to the
             # registration.
             if self.is_outranked(name, request) and not self._abandoned:
-                _kill_process_tree_now(process, group_pgid=_own_group_pgid(process))
                 raise _StartSuperseded(name)
 
         # #175 item 2. Every other path into the indexers clears this server's
