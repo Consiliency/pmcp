@@ -131,8 +131,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "s[start:end].replace(\"\\\\\\n\", \"\") for start, end, _ in raw_words",
-    "s[start:end] for start, end, _ in raw_words"
+    "_without_continuations(s[start:end])",
+    "s[start:end]"
    ]
   ],
   "killers": [
@@ -149,6 +149,42 @@
   ],
   "killers": [
    "tests/test_workflow_guards.py::test_a_brace_list_is_read_with_both_quote_readings"
+  ]
+ },
+ "N-brace-unread-part": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                    pos = lexer.backtick(pos, scratch)\n            except _Unlexable:\n                raise _UnmodelledExpansion from None",
+    "                    pos = lexer.backtick(pos, scratch)\n            except _Unlexable:\n                return [raw]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_brace_list_that_cannot_be_read_is_not_dropped"
+  ]
+ },
+ "N-brace-unread-process": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "                pos = lexer.parse(pos + 2, closer=True)\n            except _Unlexable:\n                raise _UnmodelledExpansion from None",
+    "                pos = lexer.parse(pos + 2, closer=True)\n            except _Unlexable:\n                return [raw]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_brace_list_that_cannot_be_read_is_not_dropped"
+  ]
+ },
+ "N-brace-unread-quote": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "            if close < 0:\n                raise _UnmodelledExpansion\n",
+    "            if close < 0:\n                return [raw]\n"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_brace_list_that_cannot_be_read_is_not_dropped"
   ]
  },
  "N-budget-note": {
@@ -248,6 +284,18 @@
    ]
   ],
   "killers": []
+ },
+ "N-continuation-escaped": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "_without_continuations(s[start:end])",
+    "s[start:end].replace(\"\\\\\\n\", \"\")"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_an_escaped_backslash_before_a_newline_is_no_continuation"
+  ]
  },
  "N-dash-run-linear": {
   "edits": [
@@ -513,6 +561,18 @@
   ],
   "killers": [
    "tests/test_workflow_guards.py::test_text_bash_cannot_finish_is_still_read_for_publication"
+  ]
+ },
+ "N-publication-as-written": {
+  "edits": [
+   [
+    "scripts/check_workflows.py",
+    "raw.replace(\"\\\\\\n\", \"\"), raw]",
+    "raw.replace(\"\\\\\\n\", \"\")]"
+   ]
+  ],
+  "killers": [
+   "tests/test_workflow_guards.py::test_a_step_is_read_for_publication_as_written"
   ]
  },
  "N-publication-both-quotes": {
@@ -1464,7 +1524,7 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "[text] if continued == text else [text, continued]",
+    "list(dict.fromkeys([text, raw.replace(\"\\\\\\n\", \"\"), raw]))",
     "[text]"
    ]
   ],
@@ -1492,7 +1552,7 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "dict.fromkeys([text, _raw_step_text(step)])",
+    "dict.fromkeys([text, raw])",
     "[text]"
    ]
   ],
@@ -1652,8 +1712,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "                if mutating_powershell_http(text) or mutating_powershell_http(\n                    _raw_step_text(step)\n                ):",
-    "                if mutating_powershell_http(text):"
+    "                if mutating_powershell_http(text) or mutating_powershell_http(raw):\n",
+    "                if mutating_powershell_http(text):\n"
    ]
   ],
   "killers": [
@@ -1952,8 +2012,8 @@
   "edits": [
    [
     "scripts/check_workflows.py",
-    "                if mutating_powershell_http(text) or mutating_powershell_http(\n                    _raw_step_text(step)\n                ):\n                    reasons.append(\n                        f\"{tag} {where} contains {MUTATING_PWSH_LABEL}{note}\"\n                    )\n",
-    ""
+    "                if mutating_powershell_http(text) or mutating_powershell_http(raw):\n",
+    "                if False:\n"
    ]
   ],
   "killers": [
