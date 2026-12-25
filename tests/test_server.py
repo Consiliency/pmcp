@@ -280,18 +280,16 @@ class TestServerCreation:
         entry = server._server.get_request_handler("tools/call")
         assert entry is not None
 
-        for tool_name in [
-            "gateway.tasks_list",
-            "gateway.tasks_get",
-            "gateway.tasks_result",
-            "gateway.tasks_cancel",
+        one_task = {"server_name": "test", "task_id": "task-1"}
+        for tool_name, arguments in [
+            ("gateway.tasks_list", {"server_name": "test"}),
+            ("gateway.tasks_get", one_task),
+            ("gateway.tasks_result", one_task),
+            ("gateway.tasks_cancel", one_task),
         ]:
             result = await entry.handler(
                 _make_ctx(),
-                CallToolRequestParams(
-                    name=tool_name,
-                    arguments={"server_name": "test", "task_id": "task-1"},
-                ),
+                CallToolRequestParams(name=tool_name, arguments=arguments),
             )
             payload = json.loads(result.content[0].text)
             assert payload["ok"] is True
@@ -364,17 +362,14 @@ class TestServerCreation:
         entry = server._server.get_request_handler("tools/call")
         assert entry is not None
         routed: dict[str, str] = {}
-        for tool_name in [
-            "gateway.config_status",
-            "gateway.get_startup_policy",
-            "gateway.set_startup_policy",
+        for tool_name, arguments in [
+            ("gateway.config_status", {}),
+            ("gateway.get_startup_policy", {}),
+            ("gateway.set_startup_policy", {"operation": "add", "names": ["svc"]}),
         ]:
             result = await entry.handler(
                 _make_ctx(),
-                CallToolRequestParams(
-                    name=tool_name,
-                    arguments={"operation": "add", "names": ["svc"]},
-                ),
+                CallToolRequestParams(name=tool_name, arguments=arguments),
             )
             payload = json.loads(result.content[0].text)
             routed[tool_name] = payload["surface"]

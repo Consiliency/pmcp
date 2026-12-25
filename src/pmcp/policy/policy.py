@@ -156,8 +156,8 @@ def _deny_pattern_may_cover(pattern: str, server_name: str) -> bool:
     server_part, separator, _ = literal.partition("::")
     if not separator or not server_part or ":" in server_part:
         return True
-    prefix = f"{server_name}::"
-    return literal.startswith(prefix) or prefix.startswith(literal)
+    # `zip` stops at the shorter text: one is a prefix of the other.
+    return all(a == b for a, b in zip(literal, f"{server_name}::", strict=False))
 
 
 def _pattern_replacement(full_match: str) -> str:
