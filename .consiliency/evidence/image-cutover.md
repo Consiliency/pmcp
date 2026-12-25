@@ -1061,7 +1061,12 @@ outside it, as they were before this change:
 - registry writers and tool plugin subcommands the patterns do not list;
 - typographic quotes around a publication command's words in PowerShell;
 - a brace list split by a comment or a here-document inside a command substitution:
-  the publication reading does not always model it.
+  the publication reading does not always model it;
+- what a command prints, when that is more than its own words or its here-document
+  (a format string, a filter, the output of several commands) and it then runs as a
+  command;
+- a string whose opening `$` and quote are separated by a line continuation: the HTTP
+  reading does not decode it.
 
 They belong with the residuals of Consiliency/pmcp#468 and Consiliency/pmcp#476.
 Accepting them depends on guard (c), the token defaults and the repository secrets
@@ -1239,3 +1244,34 @@ while `2c989e4` accepted 33 writes among 1,242. The earlier generator found none
 8,952. 30 hostile shapes cost the same as before. 1,926 guard-test cases that need no
 fixture pass, as do all 171 mutation rows. The control set has 190 rows; its hosted
 result at this code belongs in the pull request.
+
+### Review of 279c01b: commands that a substitution prints (2026-12-25)
+
+One reviewer found a step that main refuses and this change accepted, since at least
+`308af53`: a substitution or here-document whose output runs as a command, with an
+escaped option. Bash removes one level of escapes when it prints the text and another
+when it runs it; this change read the substitution's source only. A check in live bash
+with a harmless stub confirmed it. The first version of the fix, which removed one
+level of backslashes from the whole quoted text, was dropped: it refused ordinary
+reads that main accepts.
+
+- When a command has a quoted word and names `curl` or `wget`, its words are now also
+  classified one quoting level down, as `echo` would print them. This covers quoted
+  options, split tool names and more than one level.
+- A here-document with an unquoted delimiter is also classified without the escapes
+  Bash removes from it. This closes a smaller case that main accepts too.
+- Every earlier reading is kept, so the change can only add refusals.
+
+The new reading also hid two older rules from their tests (the second quote reading
+and brace ranges split by a continuation). Each now has a test that isolates it.
+
+**Checks on this code:** the workflows and actions of `origin/main`,
+Consiliency/pmcp#560 and Consiliency/pmcp#606 give no refusal, no verdict changes on
+the 2,533 recorded texts, and of the 1,434 real steps this code refuses 30, as before.
+A generator of printed commands (`bash -c`, `eval`, `ssh`, a variable, a here-string,
+a here-document) ran 5,413 accepted steps in live bash with a harmless stub and none
+wrote; `279c01b` accepted 370 writes among 2,341, and main refuses 211 of those. The
+two earlier generators found none in 2,190 and 5,563. 35 hostile shapes at 30, 60 and
+120 KB cost about the same as before. 1,969 guard-test cases that need no fixture
+pass. The control set has 193 rows; its hosted result at this code belongs in the
+pull request.
