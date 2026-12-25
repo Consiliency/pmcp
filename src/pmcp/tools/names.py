@@ -97,14 +97,17 @@ def _host_safe_strings(value: Any) -> Any:
 
 
 def host_safe_tool(tool: Tool) -> Tool:
-    """A copy of a gateway tool's definition in the dot-free spelling."""
-    return tool.model_copy(
-        update={
-            "name": host_safe_name(tool.name),
-            "description": _host_safe_strings(tool.description),
-            "input_schema": _host_safe_strings(tool.input_schema),
-        }
-    )
+    """A copy of a gateway tool's definition in the dot-free spelling.
+
+    Rebuilt from its own dump, so the copy is validated like the original and
+    every other field, set or unset, stays as it was.
+    """
+    fields = tool.model_dump(by_alias=True, exclude_unset=True)
+    fields["name"] = host_safe_name(tool.name)
+    for key in ("description", "inputSchema"):
+        if key in fields:
+            fields[key] = _host_safe_strings(fields[key])
+    return Tool.model_validate(fields)
 
 
 def respell_result(output: Any, dumped: Any) -> None:

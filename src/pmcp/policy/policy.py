@@ -852,7 +852,7 @@ class PolicyManager:
         return self._section_allows(section, tool_name)
 
     def _denies_gateway_tool(self, denylist: list[str], tool_name: str) -> bool:
-        advertised = [p for p in denylist if p.startswith("gateway_")]
+        advertised = [p for p in denylist if self._matches_any(p, ["gateway_*"])]
         return self._matches_any(tool_name, denylist) or self._matches_any(
             tool_name.replace(".", "_"), advertised
         )

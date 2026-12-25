@@ -439,6 +439,42 @@ async def test_an_error_quoting_a_downstream_is_respelled_with_the_sentence(
     assert json.loads(json.loads(text)["errors"][0])["message"] == "no gateway_invoke"
 
 
+def test_respelling_a_definition_keeps_every_other_field() -> None:
+    from mcp.types import Tool
+
+    from pmcp.tools.handlers import get_gateway_tool_definitions
+    from pmcp.tools.names import host_safe_tool
+
+    full = Tool.model_validate(
+        {
+            "name": "gateway.invoke",
+            "title": "Invoke",
+            "description": "See gateway.describe.",
+            "inputSchema": {"type": "object", "description": "gateway.describe"},
+            "outputSchema": {"type": "object", "description": "gateway.describe"},
+            "icons": [{"src": "https://example.com/i.png", "sizes": ["48x48"]}],
+            "annotations": {"title": "T", "readOnlyHint": False},
+            "execution": {"taskSupport": "optional"},
+            "_meta": {"example.com/key": {"note": "gateway.describe", "n": None}},
+        }
+    )
+    # A field the SDK adds later must be put in the example above.
+    assert full.model_fields_set == set(Tool.model_fields)
+    respelled = {"name", "description", "input_schema"}
+    for tool in (full, *get_gateway_tool_definitions()):
+        before = tool.model_dump_json()
+        safe = host_safe_tool(tool)
+        assert safe.name == tool.name.replace(".", "_")
+        assert safe.model_fields_set == tool.model_fields_set
+        for field in set(Tool.model_fields) - respelled:
+            assert getattr(safe, field) == getattr(tool, field), field
+        kept = {"exclude": respelled, "by_alias": True, "exclude_unset": True}
+        assert safe.model_dump_json(**kept) == tool.model_dump_json(**kept)  # type: ignore[arg-type]
+        assert tool.model_dump_json() == before
+    assert host_safe_tool(full).description == "See gateway_describe."
+    assert host_safe_tool(full).input_schema["description"] == "gateway_describe"
+
+
 def _names_a_tool(node: ast.AST) -> bool:
     from pmcp.tools.names import host_safe_text
 
