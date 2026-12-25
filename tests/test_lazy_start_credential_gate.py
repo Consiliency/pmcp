@@ -667,9 +667,11 @@ def test_a_start_in_flight_keeps_its_registration(host: Host, npx: Npx) -> None:
         await connecting.wait()
         published = manager.published_configs()["brightdata"]
         host.write_store(f"{NAMESPACED}={KEY2}\n")
+        # It has passed the gate once it asks for the server. It then waits for
+        # the start, which holds no lock.
+        asked = _announce(manager, "ensure_connected")
         second = asyncio.create_task(_invoke(tools))
-        # It has passed the gate once it waits for the lock.
-        await eventually(lambda: len(manager._lifecycle_lock._waiters or ()) == 1)
+        await asked.wait()
         assert manager.published_configs()["brightdata"] is published
         status = manager.get_server_status("brightdata")
         assert status is not None and status.status == ServerStatusEnum.CONNECTING
@@ -683,7 +685,7 @@ def test_a_start_in_flight_keeps_its_registration(host: Host, npx: Npx) -> None:
 
 def test_a_refusal_does_not_wait_for_the_lifecycle_lock(host: Host, npx: Npx) -> None:
     """The gate takes no lock (the deadlock fixed in Consiliency/pmcp#515):
-    another caller may hold it for as long as its own server takes to start."""
+    another caller may hold it for as long as a teardown or a take-over takes."""
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
 
@@ -1089,8 +1091,8 @@ def test_every_caller_of_a_start_that_is_stopped_gets_the_refusal(
 def test_a_start_that_another_stop_reaches_first_is_still_refused(
     host: Host, npx: Npx
 ) -> None:
-    """The other stop is ahead of the start's own check in the lock's queue,
-    and cancels what runs for the server."""
+    """The other stop does not wait for the start: it ends it, here before the
+    server was spawned with the deleted key."""
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(200)
@@ -1111,7 +1113,194 @@ def test_a_start_that_another_stop_reaches_first_is_still_refused(
             _assert_refused_missing(out)
         assert not manager.is_server_online("brightdata")
         assert "brightdata" not in manager.get_connected_configs()
-        assert npx.spawns() == [KEY]
+        assert npx.spawns() == []
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("called", [False, True])
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("action", ["connect", "restart", "update"])
+def test_a_start_whose_key_is_deleted_meanwhile_is_stopped_whoever_asked_for_it(
+    host: Host, npx: Npx, action: str, own: bool, called: bool
+) -> None:
+    """The key is there when the request reads it, and deleted while the server
+    starts. A tool call's start (``called``) was checked afterwards, but a
+    restart ends that start and begins its own, which nobody checked. ``own``:
+    the operator's overlay has a value too, which this process was not given."""
+    if own:
+        _own_value(host)
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        connecting, release = asyncio.Event(), asyncio.Event()
+        connect = manager._connect_with_retry
+
+        async def held(*args: Any, **kwargs: Any) -> None:
+            connecting.set()
+            await release.wait()
+            await connect(*args, **kwargs)
+
+        manager._connect_with_retry = held  # type: ignore[method-assign]
+        if called:
+            call = asyncio.create_task(_invoke(tools))
+            await connecting.wait()
+        asked = _announce(
+            manager, "connect_server" if action == "connect" else "restart_server"
+        )
+        if action == "update":
+            config, failure = tools._resolve_lifecycle_config(
+                "brightdata", action="restart", prior_status="lazy"
+            )
+            assert config is not None and failure is None
+            request = tools._restart_resolved_server(
+                "brightdata", config, force=False, prior_status="lazy"
+            )
+        else:
+            request = getattr(tools, f"{action}_server")({"server_name": "brightdata"})
+        started = asyncio.create_task(request)
+        await asked.wait()
+        host.write_store("UNRELATED=x\n")
+        release.set()
+        out = await started
+        assert not out.ok
+        if called:
+            assert not (await call).ok
+        else:
+            _assert_refused_missing(out)
+            assert out.action == ("connect" if action == "connect" else "restart")
+            assert "running instance was stopped" in out.message
+        # It did come up. The child of a start that was ended may have got as
+        # far as recording its key too, before it was killed.
+        assert set(npx.spawns()) == {KEY}
+        assert not manager.is_server_online("brightdata")
+        assert "brightdata" not in manager.get_connected_configs()
+        assert not manager.is_lazy_server("brightdata")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("again", ["connect", "restart"])
+@pytest.mark.parametrize("action", ["connect", "restart"])
+def test_a_server_that_can_do_without_the_deleted_key_starts_when_asked_again(
+    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch, action: str, again: str
+) -> None:
+    """context7's key is optional. The start that began with it is refused as
+    for a tool call, since the key is gone; the next request starts the server
+    without one."""
+    monkeypatch.delenv("CONTEXT7_API_KEY", raising=False)
+    host.write_store(f"CONTEXT7_API_KEY={KEY}\n")
+    _start(host)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        assert (await tools.refresh({"reason": "test"})).ok
+        asked = _announce(manager, f"{action}_server")
+        started = asyncio.create_task(
+            getattr(tools, f"{action}_server")({"server_name": "context7"})
+        )
+        await asked.wait()
+        host.write_store("UNRELATED=x\n")
+        out = await started
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert not manager.is_server_online("context7")
+        out = await getattr(tools, f"{again}_server")({"server_name": "context7"})
+        assert out.ok, out.errors
+        assert manager.is_server_online("context7")
+        config = manager.get_connected_configs()["context7"].config
+        assert isinstance(config, LocalMcpServerConfig)
+        assert not (config.env or {}).get("CONTEXT7_API_KEY")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("called", [False, True])
+def test_a_refresh_that_brings_a_deleted_key_back_stops_the_server(
+    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch, called: bool
+) -> None:
+    """The refresh read the key before it was deleted, and connects last."""
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_enabled_auto_start", lambda **_: {"brightdata"}
+    )
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        manager.register_lazy_configs([_brightdata(host)])
+        handshaking, release = asyncio.Event(), asyncio.Event()
+        listings = manager._fetch_server_listings
+
+        async def held(managed: Any) -> Any:
+            handshaking.set()
+            await release.wait()
+            return await listings(managed)
+
+        manager._fetch_server_listings = held  # type: ignore[method-assign]
+        if called:
+            call = asyncio.create_task(_invoke(tools))
+            await handshaking.wait()
+        asked = _announce(manager, "connect_all")
+        refreshing = asyncio.create_task(tools.refresh({"reason": "test"}))
+        await asked.wait()
+        host.write_store("UNRELATED=x\n")
+        release.set()
+        out = await refreshing
+        assert not out.ok
+        assert "requires authentication" in " ".join(out.errors or [])
+        if called:
+            assert not (await call).ok
+        assert set(npx.spawns()) == {KEY}
+        assert not manager.is_server_online("brightdata")
+        assert "brightdata" not in manager.get_connected_configs()
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_refresh_says_that_a_busy_server_still_runs_with_a_deleted_key(
+    host: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server is already busy when the refresh finds its key gone. It is
+    not stopped then, and the refresh says so and how to stop it."""
+    monkeypatch.setattr(
+        "pmcp.tools.handlers.load_enabled_auto_start", lambda **_: {"brightdata"}
+    )
+    host.write_store(f"{NAMESPACED}={KEY}\n")
+    _start(host)
+    _transport(200)
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=host.root)
+        tools = _tools(manager, host)
+        connect_all = manager.connect_all
+
+        async def then_busy(*args: Any, **kwargs: Any) -> list[str]:
+            errors = await connect_all(*args, **kwargs)
+            host.write_store("UNRELATED=x\n")
+            patched.setattr(manager, "get_pending_requests", lambda *_: [object()])
+            return errors
+
+        with monkeypatch.context() as patched:
+            patched.setattr(manager, "connect_all", then_busy)
+            out = await tools.refresh({"reason": "test"})
+        assert manager.is_server_online("brightdata")
+        assert not out.ok
+        (error,) = out.errors or []
+        assert "requires authentication" in error
+        assert "still uses the removed credential" in error
+        assert "force=true" in error
         await manager.disconnect_all()
 
     _run(scenario())

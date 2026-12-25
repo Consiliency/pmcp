@@ -2194,9 +2194,10 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "awaits or the lock wait abandons synchronously, then re-raises",
     ),
     ("client/manager.py", "ClientManager._disconnect_server_locked", "reraises"): (
-        1,
-        "abandons synchronously, then re-raises (the plan's handler, moved "
-        "with the locked body)",
+        2,
+        "cancel while a start it ended unwinds: forgets the server; cancel "
+        "during the teardown: abandons synchronously; then re-raises (the "
+        "plan's handler, moved with the locked body)",
     ),
     ("client/manager.py", "ClientManager.disconnect_all", "reraises"): (
         1,
@@ -2234,8 +2235,9 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "handed-over process synchronously, then re-raises",
     ),
     ("client/manager.py", "ClientManager._adopt_process_locked", "reraises"): (
-        1,
-        "cancel during the handshake",
+        2,
+        "cancel while it ends a start or replaces a client: kills the "
+        "handed-over process; cancel during the handshake",
     ),
     (
         "client/manager.py",
@@ -2269,9 +2271,16 @@ _CANCEL_HANDLERS: dict[tuple[str, str, str], tuple[int, str]] = {
         "operation's cancellation, which can return a closed refusal to "
         "a still-live caller; peer disable still propagates cancellation",
     ),
+    ("client/manager.py", "ClientManager._run_start", "reraises"): (
+        1,
+        "a start that ended because a request of its own was cancelled "
+        "records that on its server's status, synchronously, then re-raises; "
+        "one that another request ended records nothing, whoever ended it "
+        "does (Consiliency/pmcp#233 P-02)",
+    ),
     (
         "client/manager.py",
-        "ClientManager._connect_with_lifecycle_lock",
+        "ClientManager._connect_lazy",
         "reraises",
     ): (
         1,
@@ -2433,7 +2442,7 @@ _TEARDOWN_ENTRIES = {
     "ClientManager._cleanup_client": "_abandon_client_io",
     # Consiliency/pmcp#491 (PR 515 round 5 I1): the helper abandons the
     # client the withdrawn start registered (`_abandon_client_io`).
-    "ClientManager._connect_with_lifecycle_lock": "_forget_withdrawn_start",
+    "ClientManager._connect_lazy": "_forget_withdrawn_start",
     "ClientManager._disconnect_all_unlocked._shutdown_one": "_abandon_client_io",
     "ClientManager._disconnect_all_unlocked": "_abandon_client_io",
     "ClientManager._start_failure": "_abandon_client_io",
@@ -2504,9 +2513,10 @@ def _spawns(path: Path) -> int:
 async def test_a_cancelled_disconnect_stops_a_connect_in_its_retry_backoff(
     tmp_path: Path,
 ) -> None:
-    """Codex F045-F047: `connect_server` is in its retry backoff -- holding
-    the lifecycle lock, with no client registered -- when a forced
-    `disconnect_server` waiting for that lock is cancelled. The pre-lock
+    """Codex F045-F047: `connect_server` is in its retry backoff -- with no
+    client registered -- when a forced `disconnect_server` waiting for the
+    lifecycle lock is cancelled. The backoff does not hold that lock any more
+    (Consiliency/pmcp#233 P-02), so the test does. The pre-lock
     handler cancelled the connect task only inside `if client registered`,
     so `_connect_tasks['srv']` survived and attempt 2 spawned the server
     after the disconnect. Now: the entry is gone at once, attempt 2 never
@@ -2537,15 +2547,16 @@ async def test_a_cancelled_disconnect_stops_a_connect_in_its_retry_backoff(
             await asyncio.wait_for(in_backoff.wait(), _HANG_GUARD_S)
             assert _spawns(counter) == 1
             assert "srv" not in mgr._clients and "srv" in mgr._connect_tasks
-            assert mgr._lifecycle_lock.locked()
-            disconnecting = asyncio.create_task(
-                mgr.disconnect_server("srv", force=True)
-            )
-            for _ in range(3):
-                await asyncio.sleep(0)
-            disconnecting.cancel()
-            kind, detail = await _outcome(disconnecting)
-            assert kind == "cancelled", f"{kind} {detail!r}"
+            assert not mgr._lifecycle_lock.locked()
+            async with mgr._lifecycle_lock:
+                disconnecting = asyncio.create_task(
+                    mgr.disconnect_server("srv", force=True)
+                )
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                disconnecting.cancel()
+                kind, detail = await _outcome(disconnecting)
+                assert kind == "cancelled", f"{kind} {detail!r}"
             assert mgr._connect_tasks == {}, list(mgr._connect_tasks)
             await asyncio.wait({connecting}, timeout=_HANG_GUARD_S)
             await asyncio.sleep(1.0)  # past the shortened backoff

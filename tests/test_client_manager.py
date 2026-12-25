@@ -3204,49 +3204,40 @@ class TestReconnectStormGuard:
         assert managed.reconnecting is False
 
     @pytest.mark.asyncio
-    async def test_reconnect_loop_serializes_connect_attempt_with_refresh(
-        self,
-    ) -> None:
+    async def test_a_refresh_ends_a_reconnect_that_is_connecting(self) -> None:
+        """A reconnect's start holds no lock, so the refresh does not wait for
+        it (Consiliency/pmcp#233). It must not go on beside the refresh."""
         manager = ClientManager()
         config = MagicMock()
         status = ServerStatus(name="s", status=ServerStatusEnum.ERROR, tool_count=0)
         managed = ManagedClient(config=config, status=status)
         managed.reconnecting = True
+        manager._servers["s"] = status
         manager._clients["s"] = managed
         events: list[str] = []
         connect_entered = asyncio.Event()
-        release_connect = asyncio.Event()
 
-        async def connect(cfg: object, retry: bool = True) -> None:
-            events.append("reconnect:start")
+        async def connect(cfg: object, **_kwargs: object) -> None:
             connect_entered.set()
-            await release_connect.wait()
-            events.append("reconnect:end")
-
-        async def refresh_during_reconnect() -> list[str]:
-            await connect_entered.wait()
-            events.append("refresh:waiting")
-            result = await manager.refresh([])
-            events.append("refresh:done")
-            return result
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("reconnect:ended")
 
         manager._connect_singleflight = connect  # type: ignore[method-assign]
 
         with patch("asyncio.sleep", new=AsyncMock()):
-            reconnect_task = asyncio.create_task(manager._reconnect_loop("s", config))
-            refresh_task = asyncio.create_task(refresh_during_reconnect())
-            await connect_entered.wait()
-            await asyncio.sleep(0)
-            assert events == ["reconnect:start", "refresh:waiting"]
-            release_connect.set()
-            await asyncio.gather(reconnect_task, refresh_task)
+            manager._schedule_reconnect("s", config)
+            reconnect_task = manager._reconnect_tasks["s"]
+            await asyncio.wait_for(connect_entered.wait(), timeout=30)
+            # The connect never returns by itself; the timeout is a hang guard.
+            assert await asyncio.wait_for(manager.refresh([]), timeout=30) == []
+            events.append("refresh:done")
 
-        assert events == [
-            "reconnect:start",
-            "refresh:waiting",
-            "reconnect:end",
-            "refresh:done",
-        ]
+        assert events == ["reconnect:ended", "refresh:done"]
+        assert reconnect_task.done()
+        assert manager._reconnect_tasks == {}
+        assert manager._clients == {}
         assert managed.reconnecting is False
 
     @pytest.mark.asyncio
@@ -3267,7 +3258,7 @@ class TestReconnectStormGuard:
             sleep_entered.set()
             await release_sleep.wait()
 
-        async def connect(cfg: object, retry: bool = True) -> None:
+        async def connect(cfg: object, **_kwargs: object) -> None:
             managed.status.status = ServerStatusEnum.ONLINE
 
         manager._connect_singleflight = connect  # type: ignore[method-assign]

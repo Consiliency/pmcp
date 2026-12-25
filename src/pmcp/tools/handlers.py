@@ -1839,6 +1839,22 @@ class GatewayTools:
                 await self._stop_without_credential(server_name, failure, force=False)
             )
 
+    async def _recheck_start(
+        self, server_name: str, action: Literal["connect", "restart"]
+    ) -> LifecycleServerOutput | None:
+        """`_recheck_lazy_start` for a start that a connect, restart or refresh
+        asked for: the refusal, if the server was stopped.
+
+        Such a start can end a tool call's, which is then not checked: whoever
+        begins a start checks it.
+        """
+        try:
+            await self._recheck_lazy_start(server_name)
+        except _LazyStartRefused as refused:
+            refused.output.action = action
+            return refused.output
+        return None
+
     def _update_lazy_registration(self, config: ResolvedServerConfig) -> None:
         """Have the lazy start of ``config``'s server use ``config``.
 
@@ -3268,6 +3284,19 @@ class GatewayTools:
                     and self._client_manager.is_server_online(name)
                 )
             ]
+            # A server that is starting may have no client yet. Left alone, its
+            # start would bring up what was removed, or the old config.
+            starting = getattr(self._client_manager, "get_starting_configs", None)
+            to_disconnect += [
+                name
+                for name, config in (starting() if callable(starting) else {}).items()
+                if name not in current_configs
+                and name not in typed_unavailable
+                and not (
+                    name in keep_by_name
+                    and _refresh_config_unchanged(config, keep_by_name[name])
+                )
+            ]
             to_connect = [
                 config
                 for name, config in eager_by_name.items()
@@ -3342,8 +3371,10 @@ class GatewayTools:
                 # reported, not dropped: the server is still connected, though
                 # it may be removed from config or denied by policy
                 # (Consiliency/pmcp#338). A server connected again below is
-                # left running if a later restart brought it up meanwhile; one
+                # left running if a later restart brought it up meanwhile, and
+                # so is one that was only starting, unless it was removed: one
                 # that is only removed is always stopped.
+                starting_only = name in keep_by_name and name not in current_configs
                 (
                     disconnected,
                     _cancelled,
@@ -3352,11 +3383,15 @@ class GatewayTools:
                     name,
                     force=True,
                     request=request,
-                    replacing=name in reconnected,
+                    replacing=name in reconnected or starting_only,
                 )
                 if isinstance(error, SupersededEntry):
-                    disconnect_errors.append(error)
                     superseded.add(name)
+                    # One that is to start on first use need not be running.
+                    if name in reconnected or self._client_manager.is_server_online(
+                        name
+                    ):
+                        disconnect_errors.append(error)
                 elif not disconnected:
                     disconnect_errors.append(
                         f"Server '{name}' could not be disconnected: "
@@ -3390,6 +3425,16 @@ class GatewayTools:
                         to_connect, request=request
                     )
                 )
+                # The keys were read before the disconnects and the starts.
+                for config in to_connect:
+                    refusal = await self._recheck_start(config.name, "connect")
+                    if refusal is not None:
+                        running = self._client_manager.is_server_online(config.name)
+                        errors.append(
+                            f"{refusal.message}. {refusal.next_step}"
+                            if running
+                            else refusal.message
+                        )
             errors = await self._without_reached(
                 errors, request, keep_by_name, header_env_lookup
             )
@@ -3933,6 +3978,11 @@ class GatewayTools:
             )
 
         errors = await self._client_manager.connect_server(config)
+        if not errors:
+            refusal = await self._recheck_start(server_name, "connect")
+            if refusal is not None:
+                refusal.prior_status = prior_status
+                return refusal
         url_elicitations = parse_url_elicitation_error("; ".join(errors))
         if url_elicitations:
             return self._lifecycle_output(
@@ -4161,6 +4211,14 @@ class GatewayTools:
         ok, cancelled, errors = await self._client_manager.restart_server(
             config, force=force, task_counts=tasks
         )
+        if ok:
+            refusal = await self._recheck_start(server_name, "restart")
+            if refusal is not None:
+                refusal.prior_status = prior_status
+                refusal.cancelled_request_count += cancelled
+                refusal.cancelled_task_count += tasks.cancelled
+                refusal.skipped_task_count += tasks.skipped
+                return refusal
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
         failed = None if ok else self._failed_start(server_name)
         return self._lifecycle_output(

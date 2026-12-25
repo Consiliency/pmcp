@@ -996,6 +996,11 @@ SNAPSHOT_SITES: dict[str, str] = {
     "client/manager.py:_connect_stdio": "drops the server's records, holds none",
     "client/manager.py:_connect_remote_stream": "drops the server's records",
     "client/manager.py:_adopt_process_locked": "drops the server's records, holds none",
+    # Consiliency/pmcp#233 P-02: ends unfinished starts (`_end_start_now`)
+    "client/manager.py:_stop_starts": "drops the servers' records, holds none",
+    "client/manager.py:_disconnect_server_locked": (
+        "drops the ended start's records, holds none"
+    ),
     # rev 9: the pin decorator. It pins (a write to the registry's pin
     # counts) and then awaits the request it wraps; it holds no record.
     "client/manager.py:_pins_task": "pins, then awaits; holds no record",
@@ -1119,6 +1124,10 @@ def test_the_inline_readers_in_src_are_the_expected_six() -> None:
         # Consiliency/pmcp#388 round 12: the one registration site drops the
         # name's records the instant before it registers
         "_register_or_kill",
+        # Consiliency/pmcp#233 P-02: drops what an ended start had registered
+        "_end_start_now",
+        # ... and what is left of its server, through `_forget_disconnected`
+        "_forget_ended_start",
         # v14 MODERN M1: withdraws the modern peer's catalog through
         # `_remove_server_indexes(..., drop_tasks=False)`
         "_retire_modern_now",
@@ -1900,6 +1909,8 @@ CLIENT_WRITES = {
     ("_drop_client", "pop"),  # a failed connect forgets its own client only
     ("_forget_client", "pop"),  # `_cleanup_client`'s bookkeeping
     ("_forget_disconnected", "pop"),  # `disconnect_server`'s bookkeeping
+    # Consiliency/pmcp#233 P-02: the client that an ended start had registered
+    ("_end_start_now", "pop"),
     ("_disconnect_all_unlocked", "clear"),
     ("abandon_all_now", "clear"),  # the process is exiting (pmcp#324)
 }
@@ -2151,12 +2162,15 @@ READ_AFTER_AWAIT: dict[str, str] = {
     # Consiliency/pmcp#324's split of disconnect_server and adopt_process
     "client/manager.py:_disconnect_server_locked": "drops the server's records",
     "client/manager.py:_adopt_process_locked": "drops the name's records",
+    # Consiliency/pmcp#233 P-02: `_end_start_now`, by identity: only while the
+    # name's client is the one that the start it ends has registered
+    "client/manager.py:_await_started": "drops the ended starts' records",
     # Consiliency/pmcp#491 (PR 515 round 5 I1): a lazy start whose
     # registration was withdrawn while it connected. Same kind as the
     # entries above: a drop (`_forget_client`), never a lookup. It cannot
     # be taken before the await, because what it drops is what the awaited
     # connect registered.
-    "client/manager.py:_connect_with_lifecycle_lock": (
+    "client/manager.py:_connect_lazy": (
         "drops the name's records, and only after `_forget_withdrawn_start` "
         "found, by identity, that the name's client is the one this start "
         "registered: so the records under the name are that connection's "
