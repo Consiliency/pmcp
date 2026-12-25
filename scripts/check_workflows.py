@@ -1566,7 +1566,10 @@ def _unfinished(error: BaseException) -> str:
             f"({_WORK_LIMIT} units); a shorter step or a script file avoids that"
         )
     if isinstance(error, _UnmodelledExpansion):
-        return "it holds a brace range or an array subscript the scan does not model"
+        return (
+            "it holds a brace range, a brace list or an array subscript the scan "
+            "cannot read; write its words or its index out"
+        )
     return "its substitutions nest too deeply for the scan"
 
 
@@ -1762,7 +1765,8 @@ class _ShellLexer:
                     self.work.spend(sum(end - start for start, end, _ in raw_words))
                     # Bash removes a continuation before it reads the braces.
                     sources = [
-                        s[start:end].replace("\\\n", "") for start, end, _ in raw_words
+                        _without_continuations(s[start:end])
+                        for start, end, _ in raw_words
                     ]
                     expanded = [
                         _brace_expand(raw, self.work, self.bash_quotes)
@@ -2516,6 +2520,17 @@ _BRACE_SEQUENCE = re.compile(
 )
 
 
+def _without_continuations(source: str) -> str:
+    """``source`` without its backslash-newlines. An escaped backslash before a
+    newline is not one, so the text is read in pairs from every backslash."""
+    return re.sub(
+        r"\\(.)",
+        lambda match: "" if match[1] == "\n" else match[0],
+        source,
+        flags=re.DOTALL,
+    )
+
+
 def _brace_expand(raw: str, work: _Work, bash_quotes: bool = False) -> list[str]:
     """Expand a shell word's unquoted brace lists/sequences before lexing it.
 
@@ -2523,6 +2538,7 @@ def _brace_expand(raw: str, work: _Work, bash_quotes: bool = False) -> list[str]
     parameter expansion do not undergo brace expansion. Every scan and every
     output allocation is charged, including Cartesian products and ranges.
     The original command is classified separately, so this only adds refusals.
+    A word that cannot be read refuses the text: its lists would be lost.
     """
     if "{" not in raw:
         return [raw]
@@ -2540,12 +2556,12 @@ def _brace_expand(raw: str, work: _Work, bash_quotes: bool = False) -> list[str]
             try:
                 pos = lexer.parse(pos + 2, closer=True)
             except _Unlexable:
-                return [raw]
+                raise _UnmodelledExpansion from None
             continue
         if char == "'":
             close = raw.find("'", pos + 1)
             if close < 0:
-                return [raw]
+                raise _UnmodelledExpansion
             pos = close + 1
             continue
         if char in ('"', "$", "`"):
@@ -2558,7 +2574,7 @@ def _brace_expand(raw: str, work: _Work, bash_quotes: bool = False) -> list[str]
                 else:
                     pos = lexer.backtick(pos, scratch)
             except _Unlexable:
-                return [raw]
+                raise _UnmodelledExpansion from None
             continue
         if char == "{":
             stack.append((pos, []))
@@ -2738,7 +2754,8 @@ def _http_reading(text: str) -> tuple[bool, str]:
 
     Whether it found a write; and why it could not read the text to its end, or
     "". Its work is bounded: past ``_WORK_LIMIT`` characters lexed or scanned, or
-    past Python's stack depth, the text counts as a write (R7f).
+    past Python's stack depth, it stops and says so, and every caller counts the
+    text as a write or refuses it (R7f).
     """
     try:
         return _classify(text, _Work()), ""
@@ -3601,7 +3618,7 @@ def _publication_texts(texts: list[str]) -> tuple[list[str], list[str]]:
     ):
         unread.append(
             f"an expression in it holds more than {_MAX_EXPRESSION_READINGS} "
-            "string literals"
+            "string literals; split the expression"
         )
     return read + [commands for commands, _ in lexed], unread
 
@@ -3772,10 +3789,11 @@ def image_publication_invariants(
             for step in _steps(job):
                 text = _step_text(step)
                 # Preserve legacy scans and add Bash's empty continuation
-                # removal for publication tool names and subcommands too.
-                continued = _raw_step_text(step).replace("\\\n", "")
+                # removal for publication tool names and subcommands too. Only
+                # the text as written keeps an escaped backslash at a line's end.
+                raw = _raw_step_text(step)
                 texts, unread = _publication_texts(
-                    [text] if continued == text else [text, continued]
+                    list(dict.fromkeys([text, raw.replace("\\\n", ""), raw]))
                 )
                 note = _budget_note(text)
                 where = f"{name}:{job_name}"
@@ -3783,7 +3801,7 @@ def image_publication_invariants(
                     reasons.append(f"{tag} {where} runs skopeo delete")
                 http = [
                     _http_finding(form)
-                    for form in dict.fromkeys([text, _raw_step_text(step)])
+                    for form in dict.fromkeys([text, raw])
                     if not promote and not http_exempt
                 ]
                 # A command the scan did not reach could be any of these.
@@ -3808,9 +3826,7 @@ def image_publication_invariants(
                         reasons.append(f"{tag} {where} contains {label}")
                 if any(writes for writes, _ in http):
                     reasons.append(f"{tag} {where} contains {MUTATING_HTTP_LABEL}")
-                if mutating_powershell_http(text) or mutating_powershell_http(
-                    _raw_step_text(step)
-                ):
+                if mutating_powershell_http(text) or mutating_powershell_http(raw):
                     reasons.append(
                         f"{tag} {where} contains {MUTATING_PWSH_LABEL}{note}"
                     )
