@@ -235,12 +235,8 @@ class NoHealthReport(dict[str, Any]):
 #: How to write a gateway URL that pmcp refuses to read.
 _URL_ENCODING = (
     "in a login, `/`, `#`, `?` and `@` must be percent-encoded, but not the `@` "
-    "before the host; after the host, `@` must be written `%40`, and the host must "
-    "then be `localhost`, an IP address or a name with a dot"
+    "before the host; after the host, `@` must be written `%40`"
 )
-
-#: An `@` that was percent-encoded, once or more often.
-_ENCODED_AT_RE = re.compile(r"%(?:25)*40")
 
 
 def _gateway_url_variable() -> str:
@@ -279,24 +275,16 @@ def _may_be_a_piece_of_a_login(configured: SplitResult) -> bool:
     """Is the host of ``configured`` perhaps not a host?
 
     An unescaped ``/``, ``#`` or ``?`` in a login ends the netloc early: the
-    ``@`` before the real host then stands after the netloc. Where that ``@``
-    is percent-encoded, it can also be an ordinary one (``?user=a%40b.c``), so
-    it counts only after a host that a login could begin with: a name without a
-    dot, not ``localhost``. And with no ``/``, ``#`` or ``?`` in the login, an
-    encoded ``@`` or ``:`` makes all of it the host, where no ``%`` belongs
-    outside an IPv6 address."""
+    ``@`` before the real host then stands after the netloc. And with that
+    ``@`` percent-encoded, a login without any of the three is all taken for
+    the host, where no ``%`` belongs outside an IPv6 address."""
     host = configured.netloc.rpartition("@")[2]
     if "%" in host and not host.startswith("["):
         return True
-    after = configured.path + configured.query + configured.fragment
-    if "@" in after:
-        return True
-    name = configured.hostname or ""
-    return bool(
-        _ENCODED_AT_RE.search(after)
-        and name != "localhost"
-        and not any(mark in name for mark in ".:")
-    )
+    # Known limit: a login cut that way whose own ``@`` is percent-encoded too
+    # still shows its first part. An encoded ``@`` after the host is ordinary
+    # (an e-mail address in a path or a query), so it refuses nothing.
+    return "@" in configured.path + configured.query + configured.fragment
 
 
 def queried_gateway_url() -> str | None:
