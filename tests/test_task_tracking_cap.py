@@ -996,8 +996,11 @@ SNAPSHOT_SITES: dict[str, str] = {
     "client/manager.py:_connect_stdio": "drops the server's records, holds none",
     "client/manager.py:_connect_remote_stream": "drops the server's records",
     "client/manager.py:_adopt_process_locked": "drops the server's records, holds none",
-    # Consiliency/pmcp#233 P-02: ends an unfinished start (`_end_start_now`)
-    "client/manager.py:_connect_singleflight": "drops the server's records, holds none",
+    # Consiliency/pmcp#233 P-02: ends unfinished starts (`_end_start_now`)
+    "client/manager.py:_stop_starts": "drops the servers' records, holds none",
+    "client/manager.py:_disconnect_server_locked": (
+        "drops the ended start's records, holds none"
+    ),
     # rev 9: the pin decorator. It pins (a write to the registry's pin
     # counts) and then awaits the request it wraps; it holds no record.
     "client/manager.py:_pins_task": "pins, then awaits; holds no record",
@@ -1123,6 +1126,8 @@ def test_the_inline_readers_in_src_are_the_expected_six() -> None:
         "_register_or_kill",
         # Consiliency/pmcp#233 P-02: drops what an ended start had registered
         "_end_start_now",
+        # ... and what is left of its server, through `_forget_disconnected`
+        "_forget_ended_start",
         # v14 MODERN M1: withdraws the modern peer's catalog through
         # `_remove_server_indexes(..., drop_tasks=False)`
         "_retire_modern_now",
@@ -2159,7 +2164,7 @@ READ_AFTER_AWAIT: dict[str, str] = {
     "client/manager.py:_adopt_process_locked": "drops the name's records",
     # Consiliency/pmcp#233 P-02: `_end_start_now`, by identity: only while the
     # name's client is the one that the start it ends has registered
-    "client/manager.py:_connect_singleflight": "drops the ended start's records",
+    "client/manager.py:_await_started": "drops the ended starts' records",
     # Consiliency/pmcp#491 (PR 515 round 5 I1): a lazy start whose
     # registration was withdrawn while it connected. Same kind as the
     # entries above: a drop (`_forget_client`), never a lookup. It cannot

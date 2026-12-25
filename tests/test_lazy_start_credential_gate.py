@@ -667,9 +667,11 @@ def test_a_start_in_flight_keeps_its_registration(host: Host, npx: Npx) -> None:
         await connecting.wait()
         published = manager.published_configs()["brightdata"]
         host.write_store(f"{NAMESPACED}={KEY2}\n")
+        # It has passed the gate once it asks for the server. It then waits for
+        # the start, which holds no lock.
+        asked = _announce(manager, "ensure_connected")
         second = asyncio.create_task(_invoke(tools))
-        # It has passed the gate once it waits for the lock.
-        await eventually(lambda: len(manager._lifecycle_lock._waiters or ()) == 1)
+        await asked.wait()
         assert manager.published_configs()["brightdata"] is published
         status = manager.get_server_status("brightdata")
         assert status is not None and status.status == ServerStatusEnum.CONNECTING
@@ -1089,8 +1091,8 @@ def test_every_caller_of_a_start_that_is_stopped_gets_the_refusal(
 def test_a_start_that_another_stop_reaches_first_is_still_refused(
     host: Host, npx: Npx
 ) -> None:
-    """The other stop is ahead of the start's own check in the lock's queue,
-    and cancels what runs for the server."""
+    """The other stop does not wait for the start: it ends it, here before the
+    server was spawned with the deleted key."""
     host.write_store(f"{NAMESPACED}={KEY}\n")
     _start(host)
     _transport(200)
@@ -1111,7 +1113,7 @@ def test_a_start_that_another_stop_reaches_first_is_still_refused(
             _assert_refused_missing(out)
         assert not manager.is_server_online("brightdata")
         assert "brightdata" not in manager.get_connected_configs()
-        assert npx.spawns() == [KEY]
+        assert npx.spawns() == []
         await manager.disconnect_all()
 
     _run(scenario())

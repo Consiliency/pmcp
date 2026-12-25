@@ -3217,7 +3217,7 @@ class TestReconnectStormGuard:
         connect_entered = asyncio.Event()
         release_connect = asyncio.Event()
 
-        async def connect(cfg: object, retry: bool = True) -> None:
+        async def connect(cfg: object, **_kwargs: object) -> None:
             events.append("reconnect:start")
             connect_entered.set()
             await release_connect.wait()
@@ -3267,7 +3267,7 @@ class TestReconnectStormGuard:
             sleep_entered.set()
             await release_sleep.wait()
 
-        async def connect(cfg: object, retry: bool = True) -> None:
+        async def connect(cfg: object, **_kwargs: object) -> None:
             managed.status.status = ServerStatusEnum.ONLINE
 
         manager._connect_singleflight = connect  # type: ignore[method-assign]
