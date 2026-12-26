@@ -238,8 +238,8 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   `X-<vendor>-Signature` (AWS, Google Cloud Storage, Alibaba OSS, Volcengine
   TOS), `q-signature`, `sig`, `hdnea`, `hdnts`, `hdntl` and `__gda__` are
   withheld in a URL query, in any case, percent-encoded or after an HTML `&amp;`.
-  Most are also read with other joiners (`X_Amz_Signature`, `__hdnea__`) or an
-  index (`sig[]`).
+  All are read with an index too (`sig[]`), and most with other joiners
+  (`X_Amz_Signature`, `__hdnea__`).
   Whatever the value is, it is withheld: `sig=1` too. A name ending in `hmac`
   or `sign`, or in `signature` after any other word, counts only over a hex
   digest (32 digits or more), so `hmac=sha256` and `sign=leo` are kept.

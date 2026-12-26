@@ -1022,8 +1022,8 @@ def _decoded_name(key: str) -> str:
 
 
 def _joined_name(name: str) -> str:
-    """A decoded query name without its index, and with one `_` for each run
-    of joiners: `user[api.key]` is `user_api_key`."""
+    """A decoded query name with one `_` for each run of joiners:
+    `user[api.key]` is `user_api_key`. The caller has dropped its index."""
     return _QUERY_NAME_JOINER_RE.sub("_", name).strip("_")
 
 
