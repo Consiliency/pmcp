@@ -483,9 +483,9 @@ the later rules still read the text without the backslash, they can withhold
 more beside such a value than in a result without one: a key that looks random,
 for example. Not covered: a bare number or a nested object under a secret key
 (`{"password": 12345678}`, `{"password": {"nested": "x"}}`), which are left
-visible, and a `Bearer` or `Authorization` value at the end of a string or key
-(`Authorization: Bearer x`), where the base pass takes the closing quote and the
-result comes back as a string.
+visible, and a `Bearer` value, or an `Authorization` value without a scheme, at
+the end of a string or key (`Authorization: Bearer x`), where the base pass takes
+the closing quote and the result comes back as a string.
 
 ## Patterns on escaped text (Consiliency/pmcp#482)
 
@@ -517,9 +517,11 @@ write markers over text that would have been returned, and:
   unchanged: any other redaction still cancels it). A result that was an object
   stays one;
 - in a JSON document only the contents of strings are replaced. The patterns
-  read keys too, as they do unescaped, and equal keys are numbered. A token with
-  a fixed form stays in a key of the result itself, as it does unescaped. In a
-  key of a document inside a string it is withheld;
+  read keys too, as they do unescaped, and equal keys are numbered. This step
+  leaves a token with a fixed form in a key of the result itself, as the additive
+  rules do unescaped; the base pass still withholds a JWT there, and the default
+  patterns `sk-`, `ghp_` and `github_pat_` tokens. In a key of a document inside
+  a string it is withheld;
 - a marker is never cut or replaced. Beside one, punctuation is left.
 
 `redact_configured_patterns` (resource text) reads the views in the same way, with

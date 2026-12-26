@@ -106,8 +106,9 @@ are skipped. `gateway.tasks_get`, `gateway.tasks_result` and
 PMCP request ID. `gateway.tasks_cancel` acts only on a task PMCP has already
 recorded: an unknown task ID is reported as not found without a downstream call,
 and a task already recorded as terminal is answered locally without a downstream
-call. If the tenant server does not confirm a cancel, the call returns `ok: false`
-with status `unconfirmed` and PMCP keeps tracking the task.
+call. If the tenant server answers without confirming the cancel, the call returns
+`ok: false` with status `unconfirmed`; if it answers with a JSON-RPC error, or the
+request fails, the status is `error`. In both cases PMCP keeps tracking the task.
 
 PMCP keeps at most 100 task records per server and 1000 in total, counting
 finished and unfinished tasks. Over a server's cap it drops that server's oldest

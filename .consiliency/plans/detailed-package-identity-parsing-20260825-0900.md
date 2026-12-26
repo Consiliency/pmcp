@@ -1,7 +1,7 @@
 # Detailed plan: fix detect_package_type's package-identity collisions
 
-> **Status (2026-12-26):** done (Consiliency/pmcp#184, Consiliency/pmcp#185).
-> Unticked boxes below were never updated.
+> **Status (2026-12-26):** done (Consiliency/pmcp#184). Consiliency/pmcp#185
+> later closed Consiliency/pmcp#183, which this plan left out of scope. Unticked boxes below were never updated.
 
 ## Task
 

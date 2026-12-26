@@ -28,7 +28,7 @@ documented in the MCP specification:
 | A downstream server's `ping` request is answered with an empty result, and any other server→client request gets a `-32601` (Method not found) error rather than going unanswered; PMCP advertises no client capabilities to downstream servers. | Compliant | `src/pmcp/client/manager.py` | `tests/test_client_manager.py::test_c01_stdio_ping_gets_empty_result_reply`; `tests/test_client_manager.py::test_c01_unsupported_request_gets_method_not_found` |
 | A request PMCP abandons (`gateway.cancel`, an idle or ceiling timeout, or the caller's cancellation) is cancelled downstream with `notifications/cancelled`, and `initialize` is never cancelled. For the opted-in `2026-07-28` peer, PMCP closes that request's HTTP response instead and sends no notification. | Compliant | `src/pmcp/client/manager.py` | `tests/test_client_manager.py::test_c04_gateway_cancel_notifies_downstream`; `tests/test_client_manager.py::test_c04_initialize_request_is_never_cancelled_downstream` |
 | A task's `ttl` and `pollInterval` are milliseconds on the wire (`TaskMetadata.ttl`, `Task.ttl`, `Task.pollInterval`). PMCP's own `task.ttl`/`task.poll_interval` and reported task fields are seconds, converted at one point in each direction ([Consiliency/pmcp#330](https://github.com/Consiliency/pmcp/issues/330)). | Compliant | `src/pmcp/types.py`, `src/pmcp/client/manager.py`, `src/pmcp/tools/handlers.py` | `tests/test_task_units.py::test_outbound_ttl_and_poll_interval_are_sent_in_milliseconds`; `tests/test_task_units.py::test_every_reply_path_reports_and_records_seconds`; `tests/test_task_units.py::test_a_ttl_of_300_lasts_300_seconds_on_a_spec_downstream` |
-| Resource templates, resource subscriptions, argument completion and logging-level requests from clients. | Not supported | `src/pmcp/server.py` | PMCP registers no handler for them and declares no such capability. |
+| Resource templates, resource subscriptions, argument completion and logging-level requests from clients. | Not supported | `src/pmcp/server.py` | PMCP registers no handler for them and declares no such capability to handshake-era clients. For resource subscriptions at `2026-07-28`, see below. |
 
 ### Known deviations
 
@@ -93,6 +93,9 @@ Status of each `2026-07-28` change:
   self-schedules its own drain rather than relying on enumerated call sites.
   `GET /health` and `GET /metrics` are unaffected. No existing client loses
   delivered data — PMCP never published anything on the retired GET stream.
+  Only the three `list_changed` notifications are published. The SDK also
+  declares `resources.subscribe` in `server/discover` and accepts
+  `resourceSubscriptions`, but PMCP never sends `notifications/resources/updated`.
   Covered by `tests/mcp2x/test_listen_registration.py`,
   `tests/mcp2x/test_catalog_publishers.py`, `tests/mcp2x/test_get_retirement.py`,
   `tests/mcp2x/test_listen_over_http.py`, `tests/runtime/test_get_retired.py`,
