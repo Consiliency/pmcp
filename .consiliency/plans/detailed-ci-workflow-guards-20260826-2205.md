@@ -1,5 +1,8 @@
 # Detailed plan: run #187's workflow guards in CI
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#198). Unticked boxes below
+> were never updated.
+
 > **Revision 5 (2026-08-27).** Rev 4 boarded 2 DISAGREE / 1 AGREE. Three real
 > defects: the `continue-on-error` invariant was job-level only while the same
 > mutant works at **step** level; deleted-file drift **crashes** instead of

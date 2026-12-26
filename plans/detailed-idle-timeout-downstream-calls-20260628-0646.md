@@ -1,5 +1,8 @@
 # Detailed plan: convert downstream-call timeout to an inactivity (idle) timeout (#79 symptom 1a)
 
+> **Status (2026-12-26):** shipped in 1.17.0 (Consiliency/pmcp#80). Unticked
+> boxes below were never updated.
+
 > **Plan Mode was NOT active when this was produced.** This is a planning artifact only — no implementation has begun.
 
 ## Task

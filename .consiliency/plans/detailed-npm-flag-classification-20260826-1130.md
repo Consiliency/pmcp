@@ -1,5 +1,8 @@
 # Detailed plan: convert npm to fail-closed flag classification
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#192); Consiliency/pmcp#199
+> later replaced the npm part. Unticked boxes below were never updated.
+
 ## Task
 
 Close Consiliency/pmcp#180's remaining residual. `_npm_package_arg` is the one

@@ -7,6 +7,9 @@ roadmap_sha256: 663a49e8c6cce4b7bcfb50206a5a3d1ffbbe743926320a3d74df02711fbd9159
 
 # SPECCURRENCY: MCP Spec Currency
 
+> **Status (2026-12-26):** shipped in 1.15.0 (`e55c561`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase SPECCURRENCY implements Phase 1 of `specs/phase-plans-v9.md`: fold in the cheap unmet MCP 2025-11-25 MUST/SHOULD items and add a tracked `SPEC_COMPLIANCE.md` covering current compliance plus the draft revision migration impact.

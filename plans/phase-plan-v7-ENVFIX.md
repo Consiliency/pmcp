@@ -7,6 +7,9 @@ roadmap_sha256: f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5
 
 # ENVFIX: Config & Env-Store Footguns
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`30406c3`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase ENVFIX implements Phase 4 of `specs/phase-plans-v7.md`: remove the credential-file permission window in PMCP's scoped env store and bound project-root discovery so project-scope secret writes land in the intended repository rather than an unrelated ancestor marker such as `/tmp/.git`.

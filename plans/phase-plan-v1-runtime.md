@@ -1,5 +1,7 @@
 # RUNTIME: Runtime Startup Policy Migration
 
+> **Status (2026-12-26):** shipped in 1.10.0 (`fffc87d`).
+
 **Status**: Completed in current working tree.
 
 ## Context

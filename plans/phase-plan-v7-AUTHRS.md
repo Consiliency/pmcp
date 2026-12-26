@@ -7,6 +7,9 @@ roadmap_sha256: f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5
 
 # AUTHRS: OAuth 2.1 Resource Server
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`3c2ad0b`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase AUTHRS implements Phase 5 of `specs/phase-plans-v7.md`: turn PMCP's HTTP transport from an optional static bearer guard into an OAuth 2.1 Resource Server with RFC 8707 audience binding, while preserving the existing shared-secret behavior as an explicit single-tenant mode and isolating downstream remote-server credentials per tenant.

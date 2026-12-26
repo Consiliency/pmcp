@@ -7,6 +7,9 @@ roadmap_sha256: 3e07c3a7e8ca6399747a99b81f7575b58dc48ed79af11ef428715a78784342b7
 
 # COMPLETE: Complete the Half-Done Sweeps
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`c0cc0f4`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase COMPLETE implements Phase 1 of `specs/phase-plans-v8.md`: finish the REDACT and CONCURR gaps found after v7 by routing the remaining task-emitting endpoints through the existing task sanitizer and by putting the reconnect connect path under `_lifecycle_lock` without holding the lock across retry backoff sleeps.

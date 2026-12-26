@@ -7,6 +7,9 @@ roadmap_sha256: f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5
 
 # REGISTRY: MCP Registry Consumption & Server Expansion
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`b257d41`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase REGISTRY implements Phase 6 of `specs/phase-plans-v7.md`: consume the official MCP Registry as discovery metadata, reconcile that metadata against PMCP's local manifest without auto-installing servers, surface registry-backed candidates through `gateway.request_capability` and `gateway.catalog_search`, and add the high-value remote vendor-official servers called out by the roadmap.

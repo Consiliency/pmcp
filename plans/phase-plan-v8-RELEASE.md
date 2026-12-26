@@ -7,6 +7,9 @@ roadmap_sha256: 3e07c3a7e8ca6399747a99b81f7575b58dc48ed79af11ef428715a78784342b7
 
 # RELEASE: Release Gate v1.14.0
 
+> **Status (2026-12-26):** 1.14.0 was released (`8d7d475`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase RELEASE implements Phase 5 of `specs/phase-plans-v8.md`: cut v1.14.0 by bumping package version metadata, writing the release changelog, reconciling the v7/v8 issue trackers, checking README operator docs, and passing the full release gate.

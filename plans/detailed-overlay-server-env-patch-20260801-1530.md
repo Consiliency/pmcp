@@ -1,5 +1,8 @@
 # Detailed plan: per-host overlay override of a shipped server's environment
 
+> **Status (2026-12-26):** shipped in 1.21.0 (Consiliency/pmcp#109). Unticked
+> boxes below were never updated.
+
 > **Plan Mode was NOT active when this was produced.** Planning artifact only — no implementation has begun.
 
 ## Task
