@@ -1,5 +1,8 @@
 # Detailed plan: make the intermittent runtime-test hang fail fast with a traceback
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#223). Unticked boxes below
+> were never updated.
+
 > **Revision 2 (2026-09-02).** Rev 1 boarded 2 DISAGREE / 1 AGREE. Five real
 > defects, fixed below; one seat claim checked and **rejected**.
 > (1) **`asyncio.wait_for` does not bound a cancellation-resistant task** — it

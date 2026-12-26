@@ -1,5 +1,9 @@
 # Detailed plan: unify update_server config resolution across notice paths and the probe window
 
+> **Status (2026-12-26):** superseded. Consiliency/pmcp#159 removed the notices
+> and Consiliency/pmcp#161 fixed the check after the probe. Unticked boxes below
+> were never updated.
+
 ## Task
 
 Close pmcp issues #150 and #151, the two residuals filed during the PR #147 board review.

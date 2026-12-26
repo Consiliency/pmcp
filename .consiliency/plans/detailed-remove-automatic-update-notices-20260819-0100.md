@@ -1,5 +1,8 @@
 # Detailed plan: remove the automatic update notices
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#159). Unticked boxes below
+> were never updated.
+
 ## Task
 
 Close Consiliency/pmcp#150 by removing the feature that produces the defect, rather than attempting a ninth fix.

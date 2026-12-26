@@ -1,5 +1,13 @@
 # PMCP Codebase Review — 2026-09-01
 
+> **Status (2026-12-26):** most findings are fixed, by roadmap v13
+> (Consiliency/pmcp#240, Consiliency/pmcp#242, Consiliency/pmcp#246,
+> Consiliency/pmcp#249, Consiliency/pmcp#254) and by later pull requests such as
+> Consiliency/pmcp#228, Consiliency/pmcp#237, Consiliency/pmcp#256,
+> Consiliency/pmcp#281, Consiliency/pmcp#286, Consiliency/pmcp#300,
+> Consiliency/pmcp#310, Consiliency/pmcp#325 and Consiliency/pmcp#339. This file
+> has no status per finding: check the current code before you act on one.
+
 Reviewer: Claude (Claude Code, remote session). Read-only audit of `Consiliency/pmcp` at
 `d743bc4` (v2.7.3 + unreleased CI pins). No production code was changed; this document is
 the only artifact. Every CRITICAL/HIGH/MEDIUM finding below was either reproduced with a

@@ -2,6 +2,8 @@
 
 This is the E1/E2 contract for C14, EC-ELICIT-1–3 and EC-DESIGN-4. The owner's OQ4 decision is authenticated HTTP form elicitation with a verified principal, visible verified origin, review/edit/submit/decline/cancel, and receipt-only output. ELICIT depends on MODERN and R3/C5; noninteractive Tasks does not depend on ELICIT. This document enables no runtime route.
 
+**Status:** design only. PMCP has no continuation handles, no form elicitation route and no `-31002` error.
+
 ## Pinned binding and admission
 
 Use base revision `2026-07-28` at modelcontextprotocol/modelcontextprotocol commit `a9a45238191648195b4ebff61afe88d9dfdc0a8b`: [elicitation](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/a9a45238191648195b4ebff61afe88d9dfdc0a8b/docs/specification/2026-07-28/client/elicitation.mdx) and [MRTR](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/a9a45238191648195b4ebff61afe88d9dfdc0a8b/docs/specification/2026-07-28/basic/patterns/mrtr.mdx). Elicitation/MRTR are core capabilities here, not an invented extension identifier. Unknown revisions stay disabled under the [adapter ledger](mcp-downstream-adapter.md#extension-ledger-and-unconditional-files-threat-note).

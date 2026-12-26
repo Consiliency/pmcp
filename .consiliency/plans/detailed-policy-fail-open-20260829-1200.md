@@ -1,5 +1,8 @@
 # Detailed plan: an auto-discovered policy that is a policy must not fail open
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#205). Unticked boxes below
+> were never updated.
+
 > **Revision 2 (2026-08-29).** Boarded 2 AGREE / 1 DISAGREE. The DISAGREE was
 > right and the two AGREEs endorsed the error: rev 1 classified a non-mapping
 > root as a *parse* failure, but a list, a scalar and an empty file all **parse

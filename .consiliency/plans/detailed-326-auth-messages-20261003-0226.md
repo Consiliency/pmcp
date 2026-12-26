@@ -1,5 +1,8 @@
 # Detailed plan: auth operator messages that survive pmcp's own sanitiser, the README `/mcp` rule behind a prefix-stripping proxy, and no empty `resource`
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#340). Unticked boxes below
+> were never updated.
+
 > Written on main `89559db` (dev0, a team host), worktree `pmcp-326`, branch
 > `plan/326-auth-messages`; since round 8 re-measured on main `199ee7c`
 > (merged into the branch; the patches below apply to it unchanged). Every

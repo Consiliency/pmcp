@@ -1,5 +1,8 @@
 # OBSERVE: Startup Observability and Polish
 
+> **Status (2026-12-26):** shipped in 1.10.0 (`c003c4d`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase 5 improves visibility into the startup policy decisions introduced by the config, resolver, runtime, and migration phases. The current runtime already classifies servers with `resolve_startup_configs(...)`, logs eager/lazy/skipped counts during startup and refresh, registers lazy servers in `ClientManager`, and exposes basic `online`, `lazy`, `offline`, and `error` status through `gateway.health` and `pmcp status`.

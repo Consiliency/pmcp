@@ -1,5 +1,8 @@
 # Detailed plan: key the stale-update caches on package identity
 
+> **Status (2026-12-26):** superseded. Consiliency/pmcp#159 removed the
+> automatic update notices. Unticked boxes below were never updated.
+
 ## Task
 
 Fix Consiliency/pmcp#150 structurally, after three board rounds rejected three successive patch-level attempts (PR #154, closed). The narrow #151 fix from that PR is carried forward here unchanged in intent.

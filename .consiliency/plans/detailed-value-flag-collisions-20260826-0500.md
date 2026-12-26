@@ -1,5 +1,8 @@
 # Detailed plan: stop reading a flag's value as the package name
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#190). Unticked boxes below
+> were never updated.
+
 ## Task
 
 Close Consiliency/pmcp#182. `detect_package_type` skips **flags** but not the

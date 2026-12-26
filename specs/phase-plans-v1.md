@@ -1,5 +1,8 @@
 # Phase roadmap v1
 
+> **Status (2026-12-26):** phases 2 to 5, marked "Completed in current working
+> tree" below, shipped in 1.10.0.
+
 ## Context
 
 PMCP currently uses a packaged manifest as both a server catalog and a startup policy. A small developer-selected subset of manifest servers has `auto_start: true`, while user/project `.mcp.json` servers are registered lazily and started only when `gateway.describe`, `gateway.invoke`, or `gateway.provision` needs them. Users can disable packaged auto-start entries with `disableAutoStart`, but cannot explicitly opt selected servers into eager startup.

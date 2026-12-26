@@ -1,5 +1,8 @@
 # Detailed plan: fix the IP-literal classification, and stop the docs overclaiming
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#212). Unticked boxes below
+> were never updated.
+
 > **Revision 6 (2026-08-30).** The rev-4 board found a defect of a **different
 > class** than the five rounds before it: legacy numeric IPv4 forms
 > (`2852039166`, `0xA9FEA9FE`, `0177.0.0.1`) fail `ip_address()`, fall into the

@@ -7,6 +7,9 @@ roadmap_sha256: 3e07c3a7e8ca6399747a99b81f7575b58dc48ed79af11ef428715a78784342b7
 
 # REGFIX: Registry & Discovery Correctness
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`c68ba26`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase REGFIX implements Phase 4 of `specs/phase-plans-v8.md`: make MCP Registry discovery remote-aware, latest-only, paginated, async, bounded, cached on a stable path, and aligned with project-scoped remote-header credentials.

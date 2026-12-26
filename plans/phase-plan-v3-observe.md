@@ -1,5 +1,8 @@
 # OBSERVE: Gateway Observability and Transport Semantics
 
+> **Status (2026-12-26):** shipped in 1.11.0 (`032721d`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase 4 of `specs/phase-plans-v3.md` makes PMCP's gateway and proxy behavior auditable while preserving the protocol, task, and auth contracts already completed in Phases 1 through 3. The working tree already records negotiated protocol versions on server status, exposes task IDs through invoke/pending/task surfaces, redacts auth diagnostics, and reports startup/auth status through `gateway.health` and `pmcp status --verbose`.

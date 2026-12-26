@@ -7,6 +7,9 @@ roadmap_sha256: 2f03c6f3c01d903e55b87bdbe4ca8b9b25fcbb318a48a30161d35cd6b76b3be0
 
 # P5: Manifest credential optionality
 
+> **Status (2026-12-26):** shipped in 1.22.0 (Consiliency/pmcp#124). Unticked
+> boxes below were never updated.
+
 ## Context
 
 A manifest entry declares `requires_api_key: true` unconditionally

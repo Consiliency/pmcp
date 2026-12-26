@@ -7,6 +7,9 @@ roadmap_sha256: f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5
 
 # REDACT: Redaction Hardening
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`6c21b5f`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase REDACT implements Phase 1 of `specs/phase-plans-v7.md`: make secret redaction a single, truncation-independent chokepoint for outbound result, summary, task, and log/error surfaces. The roadmap hash was verified from `specs/phase-plans-v7.md` as `f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5`, and the canonical `.phase-loop/` state marks REDACT as the current unplanned phase.

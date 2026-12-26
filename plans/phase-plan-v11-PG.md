@@ -7,6 +7,10 @@ roadmap_sha256: 2f03c6f3c01d903e55b87bdbe4ca8b9b25fcbb318a48a30161d35cd6b76b3be0
 
 # PG: pangram-mcp onto mcp 2.x
 
+> **Status (2026-12-26):** done outside this repository: `pangram-mcp` 0.1.4,
+> with `mcp>=2.0.0,<3.0.0`, is on PyPI since 2026-08-07. Unticked boxes below
+> were never updated.
+
 > **This plan document lives in `pmcp`. Every lane executes in `Consiliency/pangram-mcp`.**
 > Paths under `## Lanes` are relative to the *pangram-mcp* repo root, not this one.
 > The only pmcp-repo artifacts this phase writes are this plan and its manifest entry.

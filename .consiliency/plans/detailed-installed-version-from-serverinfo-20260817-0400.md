@@ -1,5 +1,8 @@
 # Detailed plan: probe the installed version directly from `initialize`
 
+> **Status (2026-12-26):** superseded. Consiliency/pmcp#159 removed the
+> automatic update notices. Unticked boxes below were never updated.
+
 ## Task
 
 Fix Consiliency/pmcp#150 at its root, after four rejected attempts (PR #154 closed; the re-keying plan boarded 3/3 DISAGREE).

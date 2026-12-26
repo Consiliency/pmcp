@@ -1,5 +1,11 @@
 # PMCP Phase Plans v12 — Close v11's deferrals; make the update contract structural
 
+> **Status (2026-12-26):** shipped in 2.3.0 and 2.4.0 (Consiliency/pmcp#170,
+> Consiliency/pmcp#172, Consiliency/pmcp#179). Consiliency/pmcp#180, listed
+> below as a known limitation, is fixed (Consiliency/pmcp#184,
+> Consiliency/pmcp#192, Consiliency/pmcp#199). Unticked boxes below were never
+> updated.
+
 ## Context
 
 v11 shipped the mcp 2.x migration and the client-facing subscription surface. It closed deliberately, with two things named as future work in its own Non-Goals and TODOs:

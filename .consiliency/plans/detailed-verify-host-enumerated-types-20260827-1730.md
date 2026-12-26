@@ -1,5 +1,8 @@
 # Detailed plan: stop `--verify` reporting host-enumerated types as drift
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#203). Unticked boxes below
+> were never updated.
+
 > **Revision 2 (2026-08-27).** Rev 1 boarded **3 DISAGREE** and they were right on
 > all three counts. Rev 1's detector could never have fired, its normalization
 > produced UNINTERPRETABLE on the very host that filed the bug, its headline test

@@ -7,6 +7,9 @@ roadmap_sha256: f91921d76188ed0617760861380a48ee907bd53db51fe25f8d6c71ad91dff4d5
 
 # MANIFEST: Manifest & Matcher Correctness
 
+> **Status (2026-12-26):** shipped in 1.14.0 (`7d3d841`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase MANIFEST implements Phase 3 of `specs/phase-plans-v7.md`: close the manifest cache YAML injection path, fix matcher ranking bias, repoint or label archived reference-server entries, and land the low-severity manifest/versioning cleanups that do not require live registry consumption.

@@ -1,5 +1,8 @@
 # Detailed plan: task `ttl` and `poll_interval` stay in seconds in pmcp, and are converted to and from MCP's milliseconds at one choke point per direction
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#363). Unticked boxes below
+> were never updated.
+
 > Written on main `2adcd9a` (dev0, a team host), worktree `pmcp-330`, branch
 > `plan/330-task-units`. Every number below was measured on that tree, or on
 > the spike of this plan applied to it. The spike was then removed, and this PR

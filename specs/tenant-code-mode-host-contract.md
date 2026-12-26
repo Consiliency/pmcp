@@ -96,18 +96,28 @@ preserves unknown future-compatible values in raw task metadata:
 - `cancelled`
 
 PMCP records downstream tasks in transient gateway memory. `gateway.tasks_list`
-proxies downstream `tasks/list` (for one `server_name`, or every connected
-server) and `gateway.tasks_get` proxies `tasks/get`; both refresh the transient
-records. Task results are fetched through `gateway.tasks_result`, and
-cancellation is requested through `gateway.tasks_cancel`. Every `gateway.tasks_*`
-call takes a `server_name` (optional for `tasks_list`) and the downstream MCP
-task ID, not a PMCP request ID. `gateway.tasks_cancel` acts only on a task PMCP
-has already recorded: an unknown task ID is reported as not found without a
-downstream call, and a task already recorded as terminal is answered locally
-without a downstream call. Active records are never evicted; at most 100
-terminal records are retained, oldest pruned first. `gateway.list_pending` and
-`gateway.cancel` remain PMCP request controls and must not be confused with
-tenant run/task IDs.
+proxies downstream `tasks/list` (for one `server_name`, or every connected server)
+and `gateway.tasks_get` proxies `tasks/get`; both refresh the transient records.
+Task results are fetched through `gateway.tasks_result`, and cancellation is
+requested through `gateway.tasks_cancel`. `gateway.tasks_list` takes an optional
+`server_name`; without it, servers that are not connected or do not support tasks
+are skipped. `gateway.tasks_get`, `gateway.tasks_result` and
+`gateway.tasks_cancel` take a `server_name` and the downstream MCP task ID, not a
+PMCP request ID. `gateway.tasks_cancel` acts only on a task PMCP has already
+recorded: an unknown task ID is reported as not found without a downstream call,
+and a task already recorded as terminal is answered locally without a downstream
+call. If the tenant server answers without confirming the cancel, the call returns
+`ok: false` with status `unconfirmed`; if it answers with a JSON-RPC error, or the
+request fails, the status is `error`. In both cases PMCP keeps tracking the task.
+
+PMCP keeps at most 100 task records per server and 1000 in total, counting
+finished and unfinished tasks. Over a server's cap it drops that server's oldest
+finished record first, then its oldest unfinished one; over the total, the server
+holding the most records gives one up. A record that a request in flight is using
+is kept. `gateway.tasks_get` tracks a dropped task again. Disconnecting a server
+drops its records, and PMCP refuses a task request built on a record of an earlier
+connection. `gateway.list_pending` and `gateway.cancel` remain PMCP request
+controls and must not be confused with tenant run/task IDs.
 
 The tenant server should treat `pollInterval` and `ttl` as hints and lifecycle
 metadata. PMCP converts a caller's values to milliseconds and forwards them
@@ -134,7 +144,8 @@ seconds, and PMCP converts at the boundary in both directions:
   `1.5`. A `ttl` of `null` stays `null`, which means unlimited. A
   `pollInterval` so small that it divides to 0 seconds is unusable.
 - The task's `raw` object, and any result PMCP relays as sent, keep the tenant
-  server's own values and units.
+  server's own values and units. A value PMCP cannot use is left out of `raw` too,
+  and secrets found in `raw` are redacted.
 
 **Changed in Consiliency/pmcp#330.** Earlier versions of this contract described
 `ttl` in seconds and PMCP passed the number through unchanged. A tenant server
@@ -144,16 +155,18 @@ seconds it returns are reported 1000× too small (`ttl: 300` shows as `0.3`).
 
 ## Metadata Forwarding Contract
 
-PMCP can forward OpenTelemetry-style trace context through
-`_meta.traceparent`, `_meta.tracestate`, and `_meta.baggage` on downstream
-requests. The same trace keys are accepted from HTTP request metadata where
-documented. These values are strings only and are metadata, not authentication.
+PMCP can forward OpenTelemetry-style trace context through `_meta.traceparent`,
+`_meta.tracestate`, and `_meta.baggage` on downstream requests. The trace keys are
+read only from the `gateway.invoke` arguments; the same names sent as HTTP headers
+are tolerated but not forwarded. These values are strings only and are metadata,
+not authentication. PMCP silently drops a value longer than 1024 characters or one
+that looks like a credential.
 
 Task metadata supplied to `gateway.invoke` may include:
 
 - `metadata`: a bounded object for tenant-server execution context.
-- `ttl`: requested task retention in seconds, at most 9,007,199,254,740. It is
-  sent to the tenant server as `ttl` in milliseconds, which is the MCP
+- `ttl`: requested task retention in whole seconds, from 1 to 9,007,199,254,740.
+  It is sent to the tenant server as `ttl` in milliseconds, which is the MCP
   `TaskMetadata.ttl`.
 - `poll_interval`: polling hint in seconds, at most 9,007,199,254,740. It is
   forwarded on the wire as `pollInterval` in milliseconds. MCP 2025-11-25's
@@ -179,25 +192,30 @@ PMCP applies gateway output truncation (`options.max_output_chars`) and secret
 redaction to `gateway.invoke` and `gateway.tasks_result` responses. Redaction is
 on by default for task results when the caller passes no `options` at all; when
 `options` is passed, `options.redact_secrets` (default `false`) decides it. A
-plain non-task `gateway.invoke` with no `options` is not redacted. That processing is a
-host-side safety layer, not a substitute for tenant-server output hygiene. The
-tenant server should avoid secret-bearing telemetry, secret-bearing artifact
-names, and unbounded diagnostic fields.
+plain non-task `gateway.invoke` with no `options` gets no pattern-based redaction.
+Whatever `options` says, exact values (8 characters or longer) of secrets PMCP
+itself has resolved are always redacted. That processing is a host-side safety
+layer, not a substitute for tenant-server output hygiene. The tenant server should
+avoid secret-bearing telemetry, secret-bearing artifact names, and unbounded
+diagnostic fields.
 
 PMCP does not provide durable sandbox-log storage. Large or durable execution
-artifacts belong to the tenant server and should be exposed through MCP
-resources or tenant-owned storage references. PMCP proxies the MCP
-`resources/read` request (there is no `gateway.read_resource` tool) for
-resources it discovered from downstream servers, subject to normal gateway
-configuration and resource policy.
+artifacts belong to the tenant server and should be exposed through MCP resources
+or tenant-owned storage references. PMCP proxies the MCP `resources/read` request
+(there is no `gateway.read_resource` tool) for a resource a downstream server
+lists, or for an unlisted one named by its server-qualified `pmcp://resource/...`
+URI, subject to the server and resource policies. The server must already be
+connected: a resource read never starts it.
 
 ## Compatibility Assumptions
 
 Streamable HTTP is the primary hosted transport path for a tenant code-mode MCP
 server. Local `stdio` remains acceptable for development, mock fixtures, and
-operator testing. PMCP supports lazy downstream configuration: a tenant server
-can be registered without eager startup unless a future registration phase
-explicitly configures eager startup.
+operator testing. A tenant server is registered lazily by default and starts on
+first use; to connect it at gateway startup, the operator adds its name to
+top-level `autoStart`. Register it as an ordinary entry, without a `modern` block:
+on a modern entry PMCP refuses task requests, does not forward trace context, and
+sends only the `credential_ref` bearer token, not the entry's `headers`.
 
 Remote server headers may use PMCP's existing environment-placeholder behavior
 so secrets stay in env stores or process environment instead of manifests. This

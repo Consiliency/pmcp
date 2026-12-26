@@ -1,5 +1,8 @@
 # Detailed plan: convert the wall-clock-window tests (slice C2c of #235)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#280). Unticked boxes below
+> were never updated.
+
 ## Task
 
 Slice C2c of Consiliency/pmcp#235 — the last slice. Remove the residual timing

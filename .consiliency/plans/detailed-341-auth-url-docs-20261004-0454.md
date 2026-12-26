@@ -1,5 +1,8 @@
 # Detailed plan: state the accepted auth-URL rule, classify an auth URL's host as the fetcher reads it, and a plain-http refusal that is true for every URL it refuses
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#348). Unticked boxes below
+> were never updated.
+
 > Written on main `31c1357` (dev0, a team host), worktree `pmcp-341`, branch
 > `plan/341-auth-url-docs`, CPython 3.10.21. Every result below was measured
 > on that tree, or on the spike of this plan applied to it. The spike lived

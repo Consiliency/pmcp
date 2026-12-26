@@ -1,5 +1,8 @@
 # Detailed plan: resolve the operator policy home at call time, keeping the allowlist seam (see #262)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#277). Unticked boxes below
+> were never updated.
+
 ## Task
 
 Consiliency/pmcp#262 (see #262; sibling of #261, under the #235 hermeticity

@@ -1,5 +1,8 @@
 # Detailed plan: an overlay never hides another server from discovery — weights from the base manifest, and one entry never takes down the others (Consiliency/pmcp#342)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#375). Unticked boxes below
+> were never updated.
+
 > Written on main `c9206a9` (dev0, a team host), worktree `pmcp-342`, branch
 > `plan/342-catalog-overlay`. For revision 7, `origin/main` was re-fetched and is
 > `b8e4305` (Consiliency/pmcp#351's migration guide, which adds `MIGRATING.md` and

@@ -24,10 +24,12 @@ credential.
 
 `ci-reports-<run>-<attempt>-linux` expires after 14 days. Only `.ci-reports/safe/`
 is uploaded, after successful sanitization. Raw files stay on the ephemeral
-runner. Set `PMCP_CI_DISABLE_REPORTS` to any nonempty repository variable to stop
-uploads. This does not change tests or coverage. A sanitizer failure fails the
-job and suppresses upload; missing reports are visible when the runner can still
-execute the reporting step. A hard runner kill may prevent that step too.
+runner. Set the repository variable `PMCP_CI_DISABLE_REPORTS` to any nonempty
+value to stop uploads. It also stops the report uploads of `published-wheel.yml`
+and `sdk-qualification.yml`. This does not change tests or coverage. A sanitizer
+failure fails the job and suppresses upload; missing reports are visible when the
+runner can still execute the reporting step. A hard runner kill may prevent that
+step too.
 
 The suite selection, default non-live/non-slow exclusions, loadfile scheduling,
 and combined 60% coverage threshold remain intact. `-n auto` is not a fixed
@@ -44,11 +46,13 @@ Substantive review cap: three rounds; no missing seat is approval. Hosted
 observation and later scope/protection/publication activation are separate work.
 
 Source binding: accepted plan SHA-256
-`eaed8eee0b5c38cc62fd27e41e04034056cb810e9ad401a2e2bf1a66309e65f7`;
-original source `1e0b0b0dc98c5a94b869058d85ba9c1db9c3c94c`; integration base
-`446afb18a67efcedb46c71136c9d966c2441d772` is the separate advisory dependency/floor patch, which still requires independent review. Exact implementation heads and review dispositions are
-recorded in PR #425 and the durable implementation status, avoiding a
-self-referential commit identifier in this document.
+`eaed8eee0b5c38cc62fd27e41e04034056cb810e9ad401a2e2bf1a66309e65f7`; original
+source `1e0b0b0dc98c5a94b869058d85ba9c1db9c3c94c`; integration base
+`446afb18a67efcedb46c71136c9d966c2441d772` was the separate advisory
+dependency/floor patch. It landed on `main` as `d107716` (Consiliency/pmcp#429)
+after review. Exact implementation heads and review dispositions are recorded in
+PR #425 and the durable implementation status, avoiding a self-referential commit
+identifier in this document.
 
 Sanitized report filenames include the run, attempt and worker: per-worker
 `timings-<run>-<attempt>-gwN.json` files hold phases, while the `controller`

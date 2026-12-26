@@ -1,5 +1,10 @@
 # Detailed plan: 1Password secret references for downstream servers (Consiliency/pmcp#487)
 
+> **Status (2026-12-26):** P1 to P4 are merged (Consiliency/pmcp#489,
+> Consiliency/pmcp#499, Consiliency/pmcp#506, Consiliency/pmcp#510) and released
+> in 3.1.0 (Consiliency/pmcp#512), the release step of P5. The host cutover, P6a
+> and P6b, is still open; Consiliency/pmcp#487 tracks it.
+
 Status: PLAN revision 5 (final). Revisions 1 (fce5598), 2 (17b25d9), 3 (a8ced55)
 and 4 (7be474a) were reviewed by Gemini, Astra, Claude and Grok; section
 10 maps every finding to the change below. Owner direction 2026-11-08 (not

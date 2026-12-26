@@ -8,6 +8,10 @@ roadmap_sha256: ed74b0e81b694c843ed0a4fe469f7b9e626f8b3b2f6ec04d53e784f5a95fc73a
 ---
 # SKILLS: Qualified Skills delivery
 
+> **Status (2026-12-26):** S0 (first-party content) shipped in 4.0.0, off by
+> default (Consiliency/pmcp#534, hardened in Consiliency/pmcp#563). S1, S2 and
+> the H0 and H1 host checks are still open.
+
 ## Context
 
 OQ1b admits S0 now. [R8](https://github.com/Consiliency/pmcp/pull/520) and [P2](https://github.com/Consiliency/pmcp/pull/524) are merged. The independently ratified [Skills contract](../specs/mcp-skills.md) has receipt SHA-256 `fa2970939887b6f99ee74e2f30c4b7cf1fbd4d37d98193ba81e54569badd995f`. S0 needs neither P3, full DESIGN nor downstream MODERN. OQ1c admits S2 and S1 only after S0 and MODERN. OQ11 limits delivery to approved static content naming existing gateway tools. Activation grants no execution permissions. S0 alone leaves EC-SKILLS-2 through EC-SKILLS-4 open.
