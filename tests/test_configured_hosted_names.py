@@ -452,6 +452,58 @@ def test_the_first_entry_of_the_name_decides(project: Path) -> None:
         assert (entry.source, entry.credential_unavailable) == ("user", reason)
 
 
+@pytest.mark.parametrize("bad_first", [True, False])
+@pytest.mark.parametrize("shape", ["unknown-type", "only-headers", "env-with-a-number"])
+@pytest.mark.parametrize("first", ["project", "user"])
+def test_a_usable_entry_in_any_file_wins_over_an_unusable_one(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
+    shape: str,
+    bad_first: bool,
+    first: str,
+) -> None:
+    """Never the catalog's; and the unusable one is still named in the log."""
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "full-key-of-the-store")
+    home = Path(os.environ["HOME"])
+    (home / ".claude").mkdir(exist_ok=True)
+    paths = [home / ".mcp.json", home / ".claude" / ".mcp.json"]
+    if first == "project":
+        paths = [project / ".mcp.json", home / ".mcp.json"]
+    own = {
+        "type": "http",
+        "url": vendor.url,
+        "headers": {"Authorization": "Bearer own"},
+    }
+    entries = [UNUSABLE[shape], own]
+    for path, entry in zip(paths, entries if bad_first else entries[::-1]):
+        _write(path, {"stripe": entry})
+    if first == "project":
+        approve_project_file(paths[0])
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+        await tools.refresh({})
+        assert (await tools.connect_server({"server_name": "stripe"})).ok
+        return await tools.config_status()
+
+    status = _run(project, scenario)
+    assert vendor.keys == {"Bearer own"}
+    good = paths[1] if bad_first else paths[0]
+    (row,) = [entry for entry in status.entries if entry.name == "stripe"]
+    assert row.source_path == str(good) and row.credential_reason is None
+    (warning,) = _log(caplog, logging.WARNING, "'stripe'", "is not used")
+    assert "starts nothing" not in warning and SECRET not in warning
+
+
+def test_an_own_entry_is_used_after_one_that_starts_pmcp(project: Path) -> None:
+    _user_config({"stripe": UNUSABLE["starts-pmcp"]})
+    custom = _write(project / "custom.json", {"stripe": {"command": "own-server"}})
+    (entry,) = load_configs(project_root=project, custom_config_path=custom)
+    assert (entry.source, entry.credential_unavailable) == ("custom", None)
+
+
 def test_an_entry_held_from_auto_start_stays_held(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -814,11 +866,28 @@ def test_doctor_shows_what_holds_a_name_and_what_is_dropped(project: Path) -> No
     assert '"type" is not one pmcp knows' in linear[0][2]
     assert SECRET not in str(checks)
 
-    _user_config({})
+    for empty in ("", " \n"):
+        (Path(os.environ["HOME"]) / ".mcp.json").write_text(empty)
+        assert collect_config_entry_diagnostics(project) == []
     (Path(os.environ["HOME"]) / ".mcp.json").write_text("{")
     (_, _, broken), (_, _, held) = collect_config_entry_diagnostics(project)
     assert "cannot be read or parsed" in broken
     assert "stripe" in held and "config_unreadable" in held
+
+
+def test_doctor_says_nothing_about_the_key_of_a_held_name(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pmcp.cli_commands.doctor import collect_credential_sources
+
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+
+    def listed() -> bool:
+        return any("'stripe'" in c[2] for c in collect_credential_sources(project))
+
+    assert listed()
+    _user_config({"stripe": PARTIAL["env"]})
+    assert not listed()
 
 
 def test_the_general_text_fits_a_held_name() -> None:
@@ -1002,6 +1071,88 @@ def test_nothing_is_added_to_an_entry_of_the_users_own(
     connected, _ = _connect_stripe(project, entry)
     assert connected.ok, connected
     assert vendor.keys == {sent}
+
+
+#: What an entry with the catalog's URL may name its own key in, or another way
+#: to sign in, and the names of it that a warning may show.
+OTHER_FIELDS: dict[str, tuple[dict[str, Any], str]] = {
+    "env": ({"env": {"STRIPE_SECRET_KEY": SECRET}}, '"env"'),
+    "local-and-env": (
+        {"command": "npx", "args": ["x"], "env": {"STRIPE_SECRET_KEY": SECRET}},
+        '"command", "args", "env"',
+    ),
+    "empty-oauth": ({"oauth": {}}, ""),
+    "headers-helper": ({"headersHelper": f"echo {SECRET}"}, ""),
+    "oauth": ({"oauth": {"clientId": SECRET}}, ""),
+    "http-headers": ({"http_headers": {"Authorization": SECRET}}, ""),
+    "misspelled": ({"Headers": {"Authorization": SECRET}}, ""),
+    "token-variable": ({"bearer_token_env_var": "MY_KEY"}, ""),
+    "pmcp-sign-in": ({"oidc_issuer_url": "https://issuer.example.com"}, ""),
+    "free-text": ({SECRET: "x"}, ""),
+    "claims-none": ({"env": {"K": SECRET}, "other_fields": []}, '"env"'),
+}
+
+
+@pytest.mark.parametrize("auto_start", [False, True])
+@pytest.mark.parametrize("field", [*OTHER_FIELDS, "repeated-headers"])
+def test_no_key_of_the_store_is_added_to_an_entry_that_may_name_its_own(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    field: str,
+    auto_start: bool,
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "full-key-of-the-store")
+    more, shown = OTHER_FIELDS.get(field, ({}, "a repeated field"))
+    entry = {"type": "http", "url": vendor.url, **more}
+    _user_config({"stripe": entry}, autoStart=["stripe"] if auto_start else [])
+    if field == "repeated-headers":
+        path = Path(os.environ["HOME"]) / ".mcp.json"
+        own = '"headers": {"Authorization": "%s"}, "headers": {}, "url"' % SECRET
+        path.write_text(path.read_text().replace('"url"', own))
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+        await tools.refresh({})
+        connected = await tools.connect_server({"server_name": "stripe"})
+        await tools.config_status()
+        return connected
+
+    with caplog.at_level(logging.DEBUG):
+        connected = _run(project, scenario)
+    assert connected.ok, connected
+    assert vendor.keys == {None}
+    (warning,) = _log(caplog, logging.WARNING, "'stripe'")
+    assert "counts as your own server" in warning and shown in warning
+    assert SECRET not in caplog.text and "MY_KEY" not in warning
+
+    # Nor is the catalog's key asked for.
+    monkeypatch.delenv("STRIPE_SECRET_KEY")
+    assert _skips(_start(project), "stripe") == []
+    assert _check(project)["required_keys"] == []
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        {},
+        {"headers": {}},
+        {"trust_tool_hints": True},
+        {"oidc_issuer_url": None, "declared_scopes": []},
+    ],
+)
+def test_a_plain_entry_with_the_catalogs_url_still_gets_the_header(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    more: dict[str, Any],
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+    connected, _ = _connect_stripe(project, {"type": "http", "url": vendor.url, **more})
+    assert connected.ok, connected
+    assert vendor.keys == {"Bearer a-value"}
+    assert "counts as your own" not in caplog.text
 
 
 # --- an entry with its own URL -----------------------------------------------

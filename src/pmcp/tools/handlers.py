@@ -3976,14 +3976,18 @@ class GatewayTools:
     def _config_source_paths_by_server(self) -> dict[tuple[str, str], str]:
         """The file of each configured server, by name and config source."""
         paths: dict[tuple[str, str], str] = {}
+        unusable: dict[tuple[str, str], str] = {}
         for source in load_config_sources(
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         ):
             if not source.config:
                 continue
-            for name in (*source.config.mcpServers, *source.config.unusable_entries):
+            for name in source.config.mcpServers:
                 paths.setdefault((name, source.source), str(source.path))
+            for name in source.config.unusable_entries:
+                unusable.setdefault((name, source.source), str(source.path))
+        paths = {**unusable, **paths}
         return paths
 
     async def config_status(self) -> ConfigStatusOutput:

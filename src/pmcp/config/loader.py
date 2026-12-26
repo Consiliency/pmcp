@@ -326,18 +326,47 @@ def _coerce_server_entry(config: object) -> dict[str, Any] | str:
     return 'it has neither a "command" nor a "url"'
 
 
-def _read_server_entry(config: object) -> McpServerConfig | str:
-    """One entry of ``mcpServers``, or what is wrong with it, in fixed words."""
+#: The fields of a remote entry that neither are a key nor another way to sign
+#: in. ``headers`` may hold a key, and are judged by themselves.
+_PLAIN_REMOTE_FIELDS = frozenset({"type", "url", "headers", "trust_tool_hints"})
+
+
+def _other_remote_fields(entry: Mapping[str, Any], repeated: bool) -> list[str]:
+    """What else a remote entry has (``RemoteMcpServerConfig.other_fields``).
+
+    Named only when it is a word of pmcp's own: a key of the file is free text.
+    """
+    known = RemoteMcpServerConfig.model_fields
+    others = {
+        key
+        for key, value in entry.items()
+        if key not in _PLAIN_REMOTE_FIELDS
+        # Written out with its default, a field of pmcp's own says nothing.
+        and not (
+            key in known and value == known[key].get_default(call_default_factory=True)
+        )
+    }
+    named = [
+        f'"{field}"' for field in LocalMcpServerConfig.model_fields if field in others
+    ]
+    if len(named) < len(others):
+        named.append("fields that pmcp does not name here")
+    if repeated:
+        named.append("a repeated field")
+    return named
+
+
+def _read_server_entry(config: object, repeated: bool = False) -> McpServerConfig | str:
+    """One entry of ``mcpServers``, or what is wrong with it, in fixed words.
+    ``repeated``: the file has one of its fields more than once."""
     coerced = _coerce_server_entry(config)
     if isinstance(coerced, str):
         return coerced
-    local = coerced["type"] == "local"
     try:
-        return (
-            LocalMcpServerConfig.model_validate(coerced)
-            if local
-            else RemoteMcpServerConfig.model_validate(coerced)
-        )
+        if coerced["type"] == "local":
+            return LocalMcpServerConfig.model_validate(coerced)
+        others = _other_remote_fields(coerced, repeated)
+        return RemoteMcpServerConfig.model_validate({**coerced, "other_fields": others})
     except ValidationError as exc:
         kinds = validation_error_kinds(exc) or []
     fields = {field for field, _kind in kinds} - {"entry"}
@@ -345,8 +374,9 @@ def _read_server_entry(config: object) -> McpServerConfig | str:
     return f"{wrong or 'one of its fields'} {_WRONG_TYPE}"
 
 
-def _load_config_document(content: bytes) -> tuple[Any, set[str]]:
-    """A config file's JSON, and the names that a repeated key hides in it.
+def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
+    """A config file's JSON, the names that a repeated key hides in it, and
+    those of the entries that have a field more than once.
 
     JSON keeps the last of two equal keys, so an entry before it is gone
     without a trace: one under its own name, or in a repeated ``mcpServers``.
@@ -368,6 +398,7 @@ def _load_config_document(content: bytes) -> tuple[Any, set[str]]:
     kept: list[dict[str, Any]] = []
     data = load_json(content, source="config file", object_pairs_hook=pairs)
     hidden: set[str] = set()
+    repeats: set[str] = set()
     if isinstance(data, dict):
         sections = [data.get("mcpServers")]
         for key, value in earlier.get(id(data), ()):
@@ -376,7 +407,9 @@ def _load_config_document(content: bytes) -> tuple[Any, set[str]]:
                 hidden.update(value if isinstance(value, dict) else ())
         for section in sections:
             hidden.update(name for name, _ in earlier.get(id(section), ()))
-    return data, hidden
+        if isinstance(sections[0], dict):
+            repeats = {n for n, entry in sections[0].items() if id(entry) in earlier}
+    return data, hidden, repeats
 
 
 def _names_in_unusable_config(content: bytes, hosted: Mapping[str, bool]) -> set[str]:
@@ -390,7 +423,7 @@ def _names_in_unusable_config(content: bytes, hosted: Mapping[str, bool]) -> set
     if not content.strip():
         return set()
     try:
-        data, hidden = _load_config_document(content)
+        data, hidden, _ = _load_config_document(content)
     except Exception:  # noqa: BLE001 - not JSON: what it names is unknown
         return any_of_them
     servers = data.get("mcpServers") if isinstance(data, dict) else None
@@ -475,14 +508,14 @@ def parse_config_bytes(content: bytes, file_path: Path) -> McpConfigFile | None:
     for diagnostics only; nothing here touches the filesystem.
     """
     try:
-        data, hidden = _load_config_document(content)
+        data, hidden, repeats = _load_config_document(content)
 
         raw_servers = data.get("mcpServers")
         unusable: dict[str, str] = {}
         if isinstance(raw_servers, dict):
             servers: dict[str, McpServerConfig] = {}
             for name, raw in raw_servers.items():
-                entry = _read_server_entry(raw)
+                entry = _read_server_entry(raw, name in repeats)
                 if isinstance(entry, str):
                     unusable[name] = entry
                 else:
@@ -947,6 +980,16 @@ def config_source_unusable(source: LoadedConfigSource) -> bool:
     except OSError:
         return True
     return source.error not in (None, PROJECT_SOURCE_NOT_APPROVED)
+
+
+def config_file_says_nothing(path: Path) -> bool:
+    """Is it absent or empty? Then it names no server that is missing."""
+    try:
+        return not path.read_bytes().strip()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def config_sources_usable(
@@ -1552,6 +1595,8 @@ def load_configs(
     manifest_servers: dict[str, ManifestServerConfig] | None = None
     #: Names in config files that cannot be used, with the file's source.
     lost: dict[str, ConfigSourceName] = {}
+    #: Entries that cannot be used: name, source, file, and what is wrong.
+    unused: list[tuple[str, ConfigSourceName, Path, str]] = []
 
     try:
         from pmcp.manifest.loader import load_manifest
@@ -1587,18 +1632,6 @@ def load_configs(
             credential_unavailable=reason,
         )
 
-    def not_used(
-        name: str, source: ConfigSourceName, path: Path, problem: str
-    ) -> ResolvedServerConfig | None:
-        """Say that an entry is not used, and hold its name if a hosted server
-        of the manifest would take it. ``{}`` leaves it to that server."""
-        holds = name in hosted and problem != _EMPTY_ENTRY
-        text = f"The entry '{display_safe(name)}' in {path} is not used: {problem}"
-        if holds:
-            text = with_next_step(f"{text}; {ENTRY_UNUSABLE}", ENTRY_UNUSABLE)
-        _report_unusable(text, str(path), name, problem)
-        return held(name, source, ENTRY_UNUSABLE) if holds else None
-
     def note_unusable(
         source: ConfigSourceName,
         path: Path,
@@ -1608,10 +1641,7 @@ def load_configs(
         """After a file's own entries: those in it that cannot be used, and the
         ``names`` that a file which cannot be used may hold."""
         for name, problem in (config.unusable_entries if config else {}).items():
-            entry = not_used(name, source, path, problem)
-            if entry is not None and name not in seen_servers:
-                configs.append(entry)
-                seen_servers.add(name)
+            unused.append((name, source, path, problem))
         for name in names:
             lost.setdefault(name, source)
 
@@ -1629,7 +1659,8 @@ def load_configs(
             try:
                 normalized = normalize_server_config(config, base_path)
             except (OSError, RuntimeError, ValueError):
-                return not_used(name, source, path, _UNUSABLE_PATH)
+                unused.append((name, source, path, _UNUSABLE_PATH))
+                return None
             if name in hosted:
                 if not config.command:
                     # Startup and refresh log it (`startup_skip_message`).
@@ -1640,7 +1671,8 @@ def load_configs(
                     ResolvedServerConfig(name=name, source=source, config=normalized)
                 ):
                     # Dropped later, to prevent recursion.
-                    return not_used(name, source, path, _STARTS_PMCP)
+                    unused.append((name, source, path, _STARTS_PMCP))
+                    return None
             # One manifest entry must never abort loading every other config
             # (Consiliency/pmcp#342 rev 4). If inheriting its defaults fails,
             # this configured entry loads without them, exactly as when the
@@ -1721,6 +1753,8 @@ def load_configs(
         listed = manifest_servers.get(name) if manifest_servers else None
         if listed is not None:
             _add_manifest_headers(listed, entry)
+            if config.other_fields and config.url == listed.url:
+                _report_unusable(_own_server_text(name, path, config), str(path), name)
         entry.credential_lookup = _configured_credential_lookup(listed, config, entry)
         return entry
 
@@ -1839,7 +1873,18 @@ def load_configs(
         hidden = _names_hidden_by(resolved_custom_path, custom_config, hosted)
         note_unusable("custom", resolved_custom_path, custom_config, hidden)
 
-    # Last: an entry in a file that can be used decides about its name.
+    # Last: an entry that can be used, in any file, decides about its name.
+    # Without one, an entry that cannot holds it, so that no hosted server of
+    # the manifest takes it. ``{}`` leaves the name to that server.
+    usable = frozenset(seen_servers)
+    for name, source, path, problem in unused:
+        text = f"The entry '{display_safe(name)}' in {path} is not used: {problem}"
+        if name in hosted and problem != _EMPTY_ENTRY and name not in usable:
+            text = with_next_step(f"{text}; {ENTRY_UNUSABLE}", ENTRY_UNUSABLE)
+            if name not in seen_servers:
+                configs.append(held(name, source, ENTRY_UNUSABLE))
+                seen_servers.add(name)
+        _report_unusable(text, str(path), name, problem)
     unsure = sorted(lost.keys() - seen_servers)
     configs.extend(held(n, lost[n], CONFIG_UNREADABLE) for n in unsure)
     seen_servers.update(unsure)
@@ -2464,6 +2509,8 @@ def _runs_the_manifests_server(
     entry = configured.config
     if isinstance(entry, RemoteMcpServerConfig):
         declared = manifest_server.headers or {}
+        if entry.other_fields:  # one of them may be its own key
+            return False
         return entry.url == manifest_server.url and all(
             declared.get(name) == value for name, value in (entry.headers or {}).items()
         )
@@ -2479,6 +2526,17 @@ def _runs_the_manifests_server(
         is_usable_credential_value(value)
         for key, value in (entry.env or {}).items()
         if key not in known and manifest_server.extra_env.get(key) != value
+    )
+
+
+def _own_server_text(name: str, path: Path, entry: RemoteMcpServerConfig) -> str:
+    """Why an entry with the manifest's URL gets no header of the manifest."""
+    return (
+        f"The entry '{display_safe(name)}' in {path} has more than a "
+        f'"type", "url" and "headers": {", ".join(entry.other_fields)}. So it '
+        "counts as your own server, and pmcp adds no key from your store to it. "
+        'A key for a remote server belongs in "headers"; pmcp does not use its '
+        '"env" or "command"'
     )
 
 

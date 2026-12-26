@@ -433,6 +433,11 @@ class RemoteMcpServerConfig(_RefusesAuthCheck):
     client_id_metadata_document_url: str | None = None
     declared_scopes: list[str] = Field(default_factory=list)
     supports_url_elicitation: bool = False
+    #: What else than ``type``, ``url``, ``headers`` and ``trust_tool_hints``
+    #: the entry in the config file has, in words that can be shown. It may be
+    #: a key or another way to sign in, also where pmcp does not use it. Set by
+    #: the loader. Not serialized.
+    other_fields: list[str] = Field(default_factory=list, exclude=True)
 
 
 McpServerConfig = Annotated[
