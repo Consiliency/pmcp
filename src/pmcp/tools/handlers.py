@@ -197,6 +197,7 @@ from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
     evaluate_provision,
+    manifest_refusal,
     operator_safe,
 )
 from pmcp.remote_auth import (
@@ -3029,6 +3030,15 @@ class GatewayTools:
                 feedback_hint=self._feedback_hint(),
             )
 
+    def _manifest_refusal(self, server: ServerConfig) -> str | None:
+        """`manifest_refusal` under this gateway's policy."""
+        return manifest_refusal(server, self._policy_manager)
+
+    def _starting_configs(self) -> dict[str, ResolvedServerConfig]:
+        """The config of each server start in flight, by server name."""
+        starting = getattr(self._client_manager, "get_starting_configs", None)
+        return starting() if callable(starting) else {}
+
     async def refresh(self, input_data: dict[str, Any]) -> RefreshOutput:
         """gateway.refresh - Reload backend configs and reconnect."""
         audit_started_at = time.monotonic()
@@ -3112,6 +3122,11 @@ class GatewayTools:
                 is_auth_available=self._credential_present,
                 legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
                 project_root=self._project_root,
+                package_refusal=self._manifest_refusal,
+                running={
+                    *self._client_manager.get_connected_configs(),
+                    *self._starting_configs(),
+                },
             )
 
             counts = summarize_startup_resolution(resolution)
@@ -3286,10 +3301,9 @@ class GatewayTools:
             ]
             # A server that is starting may have no client yet. Left alone, its
             # start would bring up what was removed, or the old config.
-            starting = getattr(self._client_manager, "get_starting_configs", None)
             to_disconnect += [
                 name
-                for name, config in (starting() if callable(starting) else {}).items()
+                for name, config in self._starting_configs().items()
                 if name not in current_configs
                 and name not in typed_unavailable
                 and not (
@@ -3754,6 +3768,11 @@ class GatewayTools:
                 )
             )
 
+        for info in servers:
+            observation = self._startup_observations.get(info.name)
+            if observation is not None and observation.remedy is not None:
+                info.next_step = info.next_step or observation.remedy
+
         diagnostics = self._transport_diagnostics.model_copy()
         diagnostics.audit_buffer_size = self._audit_events.maxlen or len(
             self._audit_events
@@ -3815,6 +3834,7 @@ class GatewayTools:
             is_auth_available=self._credential_present,
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
+            package_refusal=self._manifest_refusal,
         )
         observations = build_startup_observation_snapshot(resolution)
         source_paths = self._config_source_paths_by_server()

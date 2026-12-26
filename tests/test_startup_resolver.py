@@ -170,6 +170,33 @@ def test_policy_denied_server_is_excluded_with_skip_reason() -> None:
     assert result.skipped[0].reason == StartupSkipReason.POLICY_DENIED
 
 
+def test_a_package_check_that_raises_skips_only_the_entry_it_was_asked_about() -> None:
+    asked: list[str] = []
+
+    def package_refusal(server: ServerConfig) -> str | None:
+        asked.append(server.name)
+        if server.name == "broken":
+            raise RuntimeError("unreadable")
+        return "not allowed" if server.name == "refused" else None
+
+    names = ("broken", "refused", "running", "eager", "lazy")
+    result = resolve_startup_configs(
+        [],
+        manifest_servers={name: manifest_server(name) for name in names},
+        enabled_auto_start={"broken", "refused", "eager"},
+        package_refusal=package_refusal,
+        running={"running"},
+    )
+
+    assert [skip.name for skip in result.skipped] == ["broken", "refused"]
+    assert {skip.reason for skip in result.skipped} == {StartupSkipReason.POLICY_DENIED}
+    assert all(skip.remedy for skip in result.skipped)
+    assert [config.name for config in result.eager_configs] == ["eager"]
+    # A lazy entry is judged when it starts, unless it is running already.
+    assert [config.name for config in result.lazy_configs] == ["running", "lazy"]
+    assert "lazy" not in asked
+
+
 def test_missing_auth_eager_manifest_server_is_skipped() -> None:
     manifest = {
         "needs-key": manifest_server(

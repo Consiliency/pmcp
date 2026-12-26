@@ -479,6 +479,13 @@ Environment overrides:
         help=f"Cache directory (default: {DEFAULT_CACHE_DIR}, which the gateway reads)",
     )
     refresh_parser.add_argument(
+        "--policy",
+        type=Path,
+        # Only when given: a top-level --policy then stands.
+        default=argparse.SUPPRESS,
+        help="Policy file path (YAML or JSON); servers it refuses are not started",
+    )
+    refresh_parser.add_argument(
         "-l",
         "--log-level",
         choices=["debug", "info", "warn", "error"],
@@ -1144,8 +1151,12 @@ async def run_refresh(args: argparse.Namespace) -> None:
     from pmcp.manifest.refresher import (
         check_staleness,
         get_cache_path,
+        load_manifest,
         refresh_all,
+        refused_targets,
     )
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.provision_gate import operator_safe
 
     setup_logging(args.log_level)
     logger = logging.getLogger(__name__)
@@ -1204,8 +1215,22 @@ async def run_refresh(args: argparse.Namespace) -> None:
             print("'pmcp refresh'.")
         return
 
+    # The operator's policy, resolved as `serve` and `status` resolve it: a
+    # refresh starts each server to read its tools.
+    resolve_env_config_and_policy(args)
+    policy = PolicyManager(args.policy, project_root=args.project)
+    manifest = load_manifest()
+
     # Refresh descriptions
     servers = [args.server] if args.server else None
+    refused = refused_targets(manifest, servers or list(manifest.servers), policy)
+    if args.server in refused:
+        print(
+            f"Error: refused to refresh {operator_safe(args.server)}: "
+            f"{refused[args.server]}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     logger.info("Refreshing capability descriptions...")
     if servers:
@@ -1215,14 +1240,21 @@ async def run_refresh(args: argparse.Namespace) -> None:
 
     try:
         cache = await refresh_all(
+            manifest=manifest,
             cache_path=cache_path,
             force=args.force,
             servers=servers,
+            policy=policy,
         )
 
-        print(f"\nRefreshed {len(cache.servers)} servers:")
-        for name, desc in cache.servers.items():
+        # A refused server's cached entry is kept, but was not refreshed.
+        shown = {n: desc for n, desc in cache.servers.items() if n not in refused}
+        print(f"\nRefreshed {len(shown)} servers:")
+        for name, desc in shown.items():
             print(f"  {name}: {len(desc.tools)} tools (v{desc.version})")
+        if refused:
+            print(f"\nNot refreshed, refused by policy: {', '.join(refused)}")
+            print("Run 'pmcp refresh --server <name>' to see why.")
 
         print(f"\nCache saved to: {cache_path}")
 

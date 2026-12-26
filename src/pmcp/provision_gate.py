@@ -478,3 +478,16 @@ def evaluate_provision(
         return _deny(
             "not_approved", _fallback_remedy(server_config, identity), identity
         )
+
+
+def manifest_refusal(server_config: ServerConfig, policy: PolicyManager) -> str | None:
+    """Why a manifest server may not start, or ``None`` if it may.
+
+    `evaluate_provision` for the starts no caller names -- at launch, at
+    ``gateway.refresh`` and for a description refresh. The answer is the
+    decision's remedy.
+    """
+    decision = evaluate_provision(server_config, None, source="manifest", policy=policy)
+    if decision.allowed:
+        return None
+    return decision.remedy or "The provisioning gate refused this server."

@@ -387,12 +387,8 @@ def test_gateway_startup_refresh_child_stderr_reaches_no_terminal(
     config.write_text(
         json.dumps(
             {
-                "mcpServers": {
-                    "hostile": {
-                        "command": sys.executable,
-                        "args": [str(tmp_path / "server.py")],
-                    }
-                },
+                # Started from the manifest: only such a server is described.
+                "mcpServers": {},
                 "autoStart": ["hostile"],
             }
         )
