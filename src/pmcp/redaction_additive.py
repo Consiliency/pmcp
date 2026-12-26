@@ -88,8 +88,8 @@ QUERY_SECRET_KEYS = {
 }
 
 #: Query names that carry a signed URL's signature or token: whoever holds the
-#: URL holds the access (Consiliency/pmcp#411). Read with `_` for its joiners
-#: and without an index (`_joined_name`), so `X-Amz-Signature`,
+#: URL holds the access (Consiliency/pmcp#411). Read without an index and with
+#: `_` for its joiners (`_names_a_secret`), so `X-Amz-Signature`,
 #: `X_Amz_Signature`, `sig[]` and `__hdnea__` are all here. AWS SigV4, and the
 #: services that copy its `X-<vendor>-Signature` (Google Cloud Storage,
 #: Alibaba OSS, Volcengine TOS); AWS SigV2 and CloudFront (`Signature`); Azure
@@ -101,7 +101,8 @@ QUERY_SECRET_KEYS = {
 _SIGNED_URL_NAME_RE = re.compile(
     r"(?:q_|x_(?:[a-z0-9]+_)?)?signature|sig|hdnea|hdnts|hdntl", re.IGNORECASE
 )
-#: Akamai's older token. Only with its underscores: `gda` alone is any word.
+#: Akamai's older token, read without an index too. Only with its underscores:
+#: `gda` alone is any word.
 _AKAMAI_GDA_NAME = "__gda__"
 #: Where a word of a joined name starts: at the start, after a `_`, or at a
 #: camelCase capital.
@@ -1021,9 +1022,8 @@ def _decoded_name(key: str) -> str:
 
 
 def _joined_name(name: str) -> str:
-    """A decoded query name with one `_` for each run of joiners and no
-    index: `user[api.key][0]` is `user_api_key`."""
-    name = _QUERY_NAME_INDEX_RE.sub("", name)
+    """A decoded query name with one `_` for each run of joiners:
+    `user[api.key]` is `user_api_key`. The caller has dropped its index."""
     return _QUERY_NAME_JOINER_RE.sub("_", name).strip("_")
 
 
@@ -1038,6 +1038,7 @@ def _names_a_secret(key: str, value: str) -> bool:
     `token.x=quokka` and `token.type=bearer` are kept, although the base pass
     withholds `token_x=quokka`. A leading `amp;` is an HTML-escaped `&`."""
     decoded = _decoded_name(key).removeprefix("amp;")
+    decoded = _QUERY_NAME_INDEX_RE.sub("", decoded)  # for every rule below
     name = _joined_name(decoded)
     if (
         _SIGNED_URL_NAME_RE.fullmatch(name) is not None
