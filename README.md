@@ -1597,7 +1597,6 @@ These examples illustrate the servers available through the manifest.
 | `jira` | Issue tracking | `ATLASSIAN_API_TOKEN` (also set `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL`) |
 | `airtable` | Spreadsheet database | `AIRTABLE_API_KEY` |
 | `hubspot` | CRM and marketing | `HUBSPOT_ACCESS_TOKEN` |
-| `twilio` | SMS and voice | `TWILIO_ACCOUNT_SID` |
 
 `.env.example` shows common keys; each server's own variable is its `env_var` in
 `src/pmcp/manifest/manifest.yaml`. Export any extra variables in the shell that

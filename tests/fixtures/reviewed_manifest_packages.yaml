@@ -205,7 +205,7 @@ packages:
     publisher: "npm scope @openbnb"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@paypal/agent-toolkit"
+  - package: "@paypal/mcp"
     registry: npm
     publisher: "npm scope @paypal"
     reviewed: "2026-12-26"
@@ -258,11 +258,6 @@ packages:
   - package: "@shopify/dev-mcp"
     registry: npm
     publisher: "npm scope @shopify"
-    reviewed: "2026-12-26"
-    status: ok
-  - package: "@storybook/mcp"
-    registry: npm
-    publisher: "npm scope @storybook"
     reviewed: "2026-12-26"
     status: ok
   - package: "@supabase/mcp-server-supabase"
@@ -358,11 +353,6 @@ packages:
   - package: "mongodb-mcp-server"
     registry: npm
     publisher: "npm accounts dbx-node, devtools-npm-user, devtoolsbot, jarjee, kristina.stefano, mcasimir, mongo-j, nbbeeken, satyasinha"
-    reviewed: "2026-12-26"
-    status: ok
-  - package: "neonctl"
-    registry: npm
-    publisher: "npm accounts amitdahan, atilaz, jawj, neonteam, pffigueiredo, shridharneon"
     reviewed: "2026-12-26"
     status: ok
   - package: "square-mcp-server"

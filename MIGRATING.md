@@ -563,6 +563,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or store a key for one | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
+| use `neon`, `storybook`, `paypal`, `azure` or `twilio` from the catalog, name their packages in a policy, or have a server of that name in an MCP config | [five more entries](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
@@ -703,7 +704,8 @@ had set the old one up, the startup log says that the catalog no longer has it.
 A hosted server runs at the vendor, and pmcp starts no program for it.
 
 **What changed.** Up to 4.0.1 pmcp never sent a key to a hosted server of its catalog. Now
-it sends the key to the vendor, in the header the vendor documents.
+it sends the key to the vendor, in the header the vendor documents. Two entries send none:
+`vercel`, and the catalog's `databricks`, which connects only through an entry of your own.
 
 | Server | After 4.0.1 | Key |
 |---|---|---|
@@ -814,8 +816,12 @@ details, such as the permissions a key needs.
 - **`packages.denylist`:** these names still stop a catalog server: `@stripe/mcp` (`stripe`),
   `@cloudflare/mcp-server-cloudflare` (`cloudflare`), `@sentry/mcp-server` (`sentry` and
   `sentry-remote`) and `zapier-mcp` (`zapier`). To use the hosted server, remove such a line
-  **after** the upgrade: until then it is what stops the local package.
-  These no longer match anything in the catalog, so deny the server under `servers` instead:
+  **after** the upgrade: until then it is what stops the local package. Without the line for
+  `@sentry/mcp-server`, the local `sentry` can run that package too. If you want only the
+  hosted one, add `sentry` to `servers.denylist` first.
+
+  The following names no longer match anything in the catalog, so deny the server under
+  `servers` instead:
   `@github/github-mcp-server` (`github-remote`), `@vercel/mcp-server` (`vercel`),
   `@atlassian/rovo-mcp` (`atlassian-rovo`), `@huggingface/mcp-server` (`hugging-face`),
   `gitlab-duo-mcp` (`gitlab-duo`) and `databricks-managed-mcp` (`databricks`).
@@ -829,8 +835,150 @@ details, such as the permissions a key needs.
   than the local ones. Check the patterns that name them.
 
 **How to verify.** After the upgrade, `gateway.connect_server` for each server you use answers
-`ok: true`, except for `vercel`, which cannot connect. `pmcp secrets check` lists a missing key
-only for a server that is in `autoStart`, was provisioned or has an entry that needs it.
+`ok: true`, except for `vercel`, which cannot connect. `pmcp secrets check` lists the missing
+key of a hosted server that is in `autoStart`, was provisioned or has an entry that needs it, and
+of one you added in a manifest overlay. It also lists the missing key of each local server in your
+MCP config, even if nothing has started that server yet.
+
+### The `neon`, `storybook`, `paypal`, `azure` and `twilio` catalog entries changed
+
+**Am I affected?** You are if you use one of these servers from pmcp's catalog (its
+manifest), have one in `autoStart`, or name one of their packages in a policy. You are too if
+an MCP config file has an entry with one of these names.
+
+**What changed.** None of these entries could work as listed in 4.0.1.
+
+| Server | Up to 4.0.1 | After 4.0.1 | Key |
+|---|---|---|---|
+| `neon` | `neonctl mcp`, which only writes the configuration of other clients | Neon's hosted server, `https://mcp.neon.tech/mcp` | `NEON_API_KEY`, as before, but sent to Neon |
+| `storybook` | `@storybook/mcp`, which has no command | Your own running Storybook, `http://localhost:6006/mcp` | none |
+| `paypal` | `@paypal/agent-toolkit`, which has no command | `@paypal/mcp` | `PAYPAL_ACCESS_TOKEN`, was `PAYPAL_CLIENT_ID` |
+| `azure` | `@azure/mcp`, which only printed its help | `@azure/mcp@latest server start`, needs Node.js 22 or later | none required; `AZURE_SUBSCRIPTION_ID` is optional |
+| `twilio` | `@twilio-alpha/mcp`, without the argument it needs | The same: it still cannot start as listed | none asked for, was `TWILIO_ACCOUNT_SID` |
+
+**`azure` can now change your cloud.** It uses the Azure login it finds on your computer, and
+its tools can create, change and delete resources with the rights of that login. It starts at
+the first tool call without any setup in pmcp. If it is in `autoStart`, it also starts at
+launch; 4.0.1 skipped it there when `AZURE_SUBSCRIPTION_ID` was missing.
+
+**What to do before you install.**
+
+- **`azure`, if you do not want it:** deny it in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys
+  this too:
+
+  <!-- snippet: policy -->
+  ```yaml
+  servers:
+    denylist: ["azure"]
+  ```
+
+- **`azure`, if you want it:** sign in with `az login`. If you have an `azure` entry without a
+  `command` that adds `server` and `start` in `args`, write the whole command. This form works
+  in both versions, and the short one would add the two words twice after the upgrade.
+  `--read-only` keeps the server from changing anything; leave it out if it may. 4.0.1 still
+  wants `AZURE_SUBSCRIPTION_ID` for `autoStart` and `gateway.connect_server`:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "azure": {
+        "command": "npx",
+        "args": ["-y", "@azure/mcp@latest", "server", "start", "--read-only"]
+      }
+    }
+  }
+  ```
+
+  After the upgrade, an entry with only `"args": ["--read-only"]` does the same. `@latest`, which
+  Microsoft documents, can be a pre-release.
+- **`neon`:** if the store holds `NEON_API_KEY` as an `op://` reference, store the key itself
+  with `pmcp secrets set NEON_API_KEY --scope user`. pmcp puts no reference into a remote
+  server's header, so the hosted server would not start (`remote_reference_unsupported`). A
+  personal key reaches every project you can access. For read-only access, write an entry of
+  your own:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "neon": {
+        "type": "http",
+        "url": "https://mcp.neon.tech/mcp?readonly=true",
+        "headers": {"Authorization": "Bearer ${NEON_API_KEY}"}
+      }
+    }
+  }
+  ```
+
+- **`storybook`:** run `npx storybook add @storybook/addon-mcp` in your project, and start
+  Storybook before you use the server. For another port, write an entry named `storybook` with
+  `"type": "http"` and that URL. TensorBoard uses port 6006 too. pmcp sends no key there, but
+  your agent sees the tools of whatever server answers.
+- **A `neon` or `storybook` entry without a `command` or `url`** no longer starts. Complete or
+  remove it, as [below](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting).
+- **`paypal`:** store an access token, not a client ID or secret, with
+  `pmcp secrets set PAYPAL_ACCESS_TOKEN --scope user`. It expires after some hours; then store a
+  new one and restart the server. The server uses PayPal's sandbox. For live data, set this in
+  `~/.pmcp/manifest.yaml`:
+
+  <!-- snippet: manifest-overlay -->
+  ```yaml
+  server_env:
+    paypal:
+      PAYPAL_ENVIRONMENT: "PRODUCTION"
+  ```
+
+- **`twilio`:** take it out of `autoStart`. Twilio's server takes its key only as an argument,
+  which other users of the computer can see in the process list. If you accept that, add a
+  `twilio` entry to `~/.mcp.json`, not to a project's `.mcp.json`, whose `args` hold only
+  `ACCOUNT_SID/API_KEY:API_SECRET`.
+- **Your own `paypal` or `twilio` server that runs another package:** pmcp passes it the
+  variable the catalog names. That is now `PAYPAL_ACCESS_TOKEN` for `paypal` and nothing for
+  `twilio`. If it needs the old variable, write its value in the entry's own `env`. A `${NAME}`
+  there is no longer filled in from your store: the server would get that text. For `paypal`,
+  also give the entry another name, because `autoStart` and `gateway.connect_server` ask for
+  `PAYPAL_ACCESS_TOKEN` under that one. Change the old name in `autoStart` and in your policy
+  too:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "my-paypal": {
+        "command": "npx",
+        "args": ["-y", "my-paypal-server"],
+        "env": {"PAYPAL_CLIENT_ID": "replace-with-your-client-id"}
+      }
+    }
+  }
+  ```
+
+- **`packages.denylist`:** if your policy denies `@paypal/agent-toolkit`, add `@paypal/mcp` and
+  keep the old name, which 4.0.1 still needs:
+
+  <!-- snippet: policy -->
+  ```yaml
+  packages:
+    denylist: ["@paypal/agent-toolkit", "@paypal/mcp"]
+  ```
+
+**What to do after the upgrade.** 4.0.1 still uses these, so change them only when the new
+version is installed, and before you use the server:
+
+- `packages.denylist`: a line for `neonctl` or `@storybook/mcp` also stops the hosted server.
+  Remove it if you want to use that.
+- `~/.pmcp/manifest.yaml`: remove a `server_version` for `paypal`, or write a version of
+  `@paypal/mcp`. pmcp would use the old number for the new package. `server_env` and
+  `server_version` lines for `neon` and `storybook` have no effect now, and pmcp logs a
+  warning, so remove them.
+- Remove `PAYPAL_CLIENT_ID` and `TWILIO_ACCOUNT_SID` from your store if nothing else uses them.
+
+**How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you
+use, except the catalog's `twilio`, which still cannot start as listed. For `storybook`, your
+Storybook must be running. As before, `pmcp secrets check` lists a
+variable that you set in an entry's own `env` as missing if your store does not have it. The
+server gets it all the same.
 
 ### An entry pmcp cannot use keeps a hosted server from starting
 
@@ -838,14 +986,14 @@ only for a server that is in `autoStart`, was provisioned or has an entry that n
 hosted catalog server that has no `command` and no `url`, or that pmcp cannot use for another
 reason. You are too if such a file cannot be read or parsed. The hosted names are
 `atlassian-rovo`, `cloudflare`, `databricks`, `excalidraw`, `github-remote`, `gitlab-duo`,
-`hugging-face`, `linear`, `sentry-remote`, `stripe`, `vercel` and `zapier`. The files are
-`~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and the one from `-c` or
-`PMCP_CONFIG`.
+`hugging-face`, `linear`, `neon`, `sentry-remote`, `storybook`, `stripe`, `vercel` and
+`zapier`. The files are `~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and
+the one from `-c` or `PMCP_CONFIG`.
 
-**What changed.** Up to 4.0.1 a `stripe`, `cloudflare` or `linear` entry with only `env` or
-`args` was added to the command the catalog had. The catalog has no command for them now. pmcp
-does not start the hosted server in place of your entry either, because that would use the key
-from your store, not the one in `env`. So nothing starts under that name:
+**What changed.** Up to 4.0.1 a `stripe`, `cloudflare`, `linear`, `neon` or `storybook` entry
+with only `env` or `args` was added to the command the catalog had. The catalog has no command
+for them now. pmcp does not start the hosted server in place of your entry either, because that
+would use the key from your store, not the one in `env`. So nothing starts under that name:
 
 | Reason | When | What to write |
 |---|---|---|
@@ -909,9 +1057,10 @@ With this form, 4.0.1 still wants a `STRIPE_SECRET_KEY` in your store for
 entry after the upgrade.
 
 The package for a local `cloudflare` server is `@cloudflare/mcp-server-cloudflare`. For
-`linear`, use the hosted server. After the upgrade, run `gateway.refresh` when you have changed
-an entry. If a hosted server already runs, a refresh stops it when it finds
-`command_required` or `entry_unusable`, and leaves it running for `config_unreadable`.
+`linear`, `neon` and `storybook`, use the hosted server. After the upgrade, run
+`gateway.refresh` when you have changed an entry. If a hosted server already runs, a refresh
+stops it when it finds `command_required` or `entry_unusable`, and leaves it running for
+`config_unreadable`.
 
 **How to verify.** `pmcp secrets check` answers with an empty `unavailable_servers`, and
 `pmcp doctor` prints no `[FAIL] config` line. Neither reads a file you pass with `-c`. For that
@@ -960,8 +1109,8 @@ denies. `gateway.health` shows a denied one as `offline`, with `policy_denied`.
 ### The key from your store is added to an entry with only the catalog's URL
 
 **Am I affected?** You are if an MCP config file has an entry with the name and exactly the
-URL of a hosted catalog server. `excalidraw` and `vercel` are not affected: the catalog
-has no key for them.
+URL of a hosted catalog server. `excalidraw`, `storybook` and `vercel` are not affected: the
+catalog has no key for them.
 
 **What changed.** Up to 4.0.1 pmcp sent only the headers the entry had. Now it adds the
 catalog's header, with the key from your store, if the entry has:
@@ -1242,7 +1391,9 @@ in an error.
 - **`pmcp secrets check` can answer `ok: false` where it said `true`.** The new
   `unavailable_servers` names each server that cannot start because of a config
   entry or file, with `reason` and `next_step`. `missing_keys` now also has the key of a
-  hosted catalog server that is in `autoStart` or that you provisioned. The exit
+  hosted catalog server that is in `autoStart` or that you provisioned. As before, it has
+  the header key of a server you added in a manifest overlay, and the key of a local
+  server in your MCP config that has not started yet. The exit
   status stays 0, so read `ok`.
 - **`pmcp secrets migrate-op` refuses the key of a hosted catalog server you use**, with
   `remote_reference_unsupported`: one that is in `autoStart`, provisioned or
@@ -1356,6 +1507,15 @@ limit from this section work there too. These things do not:
 - `stripe` runs `npx -y @stripe/mcp` again, with `STRIPE_SECRET_KEY`. If you had that package,
   or `@cloudflare/mcp-server-cloudflare`, in `packages.denylist` and removed it, put the line
   back first. Restore `server_env` and `server_version` lines that you removed.
+- `neon`, `storybook`, `paypal`, `azure` and `twilio` run their old commands again. `neon` then
+  runs `neonctl mcp`, which writes the configuration of other clients. None of these commands
+  works as a server, so add the names you have no entry of your own for to `servers.denylist`
+  before you restart.
+  - `gateway.connect_server` and `autoStart` ask for `PAYPAL_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`
+    and `TWILIO_ACCOUNT_SID` again, also for your own `paypal`, `azure` and `twilio` entries.
+  - An `azure` entry without a `command` needs `server` and `start` in its `args` there. One with
+    the whole command works in both versions.
+  - Put back the `packages.denylist` and `server_version` lines that you removed.
 - 4.0.1 sends no key to the other hosted servers. `zapier` asks for `ZAPIER_MCP_URL` and
   `databricks` for `DATABRICKS_MCP_URL`, also when you have your own entry with that name:
   `gateway.connect_server` and `autoStart` then need the variable, a tool call does not. The
