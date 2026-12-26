@@ -352,13 +352,13 @@ def _other_remote_fields(entry: Mapping[str, Any], repeated: bool) -> list[str]:
     if len(named) < len(others):
         named.append("fields that pmcp does not name here")
     if repeated:
-        named.append("a repeated field")
+        named.append("a repeated entry or field")
     return named
 
 
 def _read_server_entry(config: object, repeated: bool = False) -> McpServerConfig | str:
     """One entry of ``mcpServers``, or what is wrong with it, in fixed words.
-    ``repeated``: the file has one of its fields more than once."""
+    ``repeated``: the file has it, or one of its fields, more than once."""
     coerced = _coerce_server_entry(config)
     if isinstance(coerced, str):
         return coerced
@@ -376,7 +376,7 @@ def _read_server_entry(config: object, repeated: bool = False) -> McpServerConfi
 
 def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
     """A config file's JSON, the names that a repeated key hides in it, and
-    those of the entries that have a field more than once.
+    those of the entries that the file has more than once, whole or in a field.
 
     JSON keeps the last of two equal keys, so an entry before it is gone
     without a trace: one under its own name, or in a repeated ``mcpServers``.
@@ -409,7 +409,7 @@ def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
             hidden.update(name for name, _ in earlier.get(id(section), ()))
         if isinstance(sections[0], dict):
             repeats = {n for n, entry in sections[0].items() if id(entry) in earlier}
-    return data, hidden, repeats
+    return data, hidden, repeats | hidden
 
 
 def _names_in_unusable_config(content: bytes, hosted: Mapping[str, bool]) -> set[str]:
@@ -1753,7 +1753,12 @@ def load_configs(
         listed = manifest_servers.get(name) if manifest_servers else None
         if listed is not None:
             _add_manifest_headers(listed, entry)
-            if config.other_fields and config.url == listed.url:
+            env_is_ignored = '"env"' in config.other_fields and any(
+                "${" in value for value in (config.headers or {}).values()
+            )
+            if config.url == listed.url and (
+                env_is_ignored if config.headers else config.other_fields
+            ):
                 _report_unusable(_own_server_text(name, path, config), str(path), name)
         entry.credential_lookup = _configured_credential_lookup(listed, config, entry)
         return entry
@@ -2530,7 +2535,14 @@ def _runs_the_manifests_server(
 
 
 def _own_server_text(name: str, path: Path, entry: RemoteMcpServerConfig) -> str:
-    """Why an entry with the manifest's URL gets no header of the manifest."""
+    """Why an entry with the manifest's URL gets no header of the manifest, or
+    that the ``env`` beside its own header does not fill that header."""
+    if entry.headers:
+        return (
+            f"The entry '{display_safe(name)}' in {path} has \"headers\" and "
+            '"env". pmcp does not use "env" for a remote server: a ${NAME} in '
+            '"headers" gets its value from pmcp\'s environment or stores'
+        )
     return (
         f"The entry '{display_safe(name)}' in {path} has more than a "
         f'"type", "url" and "headers": {", ".join(entry.other_fields)}. So it '

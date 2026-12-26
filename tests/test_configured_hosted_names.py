@@ -1094,7 +1094,10 @@ OTHER_FIELDS: dict[str, tuple[dict[str, Any], str]] = {
 
 
 @pytest.mark.parametrize("auto_start", [False, True])
-@pytest.mark.parametrize("field", [*OTHER_FIELDS, "repeated-headers"])
+@pytest.mark.parametrize(
+    "field",
+    [*OTHER_FIELDS, "repeated-headers", "repeated-entry", "repeated-mcpServers"],
+)
 def test_no_key_of_the_store_is_added_to_an_entry_that_may_name_its_own(
     project: Path,
     vendor: Vendor,
@@ -1104,13 +1107,20 @@ def test_no_key_of_the_store_is_added_to_an_entry_that_may_name_its_own(
     auto_start: bool,
 ) -> None:
     monkeypatch.setenv("STRIPE_SECRET_KEY", "full-key-of-the-store")
-    more, shown = OTHER_FIELDS.get(field, ({}, "a repeated field"))
+    more, shown = OTHER_FIELDS.get(field, ({}, "a repeated entry or field"))
     entry = {"type": "http", "url": vendor.url, **more}
     _user_config({"stripe": entry}, autoStart=["stripe"] if auto_start else [])
     if field == "repeated-headers":
         path = Path(os.environ["HOME"]) / ".mcp.json"
         own = '"headers": {"Authorization": "%s"}, "headers": {}, "url"' % SECRET
         path.write_text(path.read_text().replace('"url"', own))
+    elif field.startswith("repeated-"):
+        path = Path(os.environ["HOME"]) / ".mcp.json"
+        first = json.dumps({**entry, "headers": {"Authorization": SECRET}})
+        own, at = f'"stripe": {first}, ', '"stripe"'
+        if field == "repeated-mcpServers":
+            own, at = f'"mcpServers": {{"stripe": {first}}}, ', '"mcpServers"'
+        path.write_text(path.read_text().replace(at, own + at, 1))
 
     async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
         await tools.refresh({})
@@ -1153,6 +1163,37 @@ def test_a_plain_entry_with_the_catalogs_url_still_gets_the_header(
     assert connected.ok, connected
     assert vendor.keys == {"Bearer a-value"}
     assert "counts as your own" not in caplog.text
+
+
+def test_env_beside_an_own_header_is_said_to_be_unused(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+    entry = {
+        "type": "http",
+        "url": vendor.url,
+        "headers": {"Authorization": "Bearer ${STRIPE_SECRET_KEY}"},
+        "env": {"STRIPE_SECRET_KEY": SECRET},
+    }
+    connected, _ = _connect_stripe(project, entry)
+    assert connected.ok, connected
+    assert vendor.keys == {"Bearer a-value"}
+    (warning,) = _log(caplog, logging.WARNING, "'stripe'")
+    assert 'does not use "env"' in warning and "adds no key" not in warning
+    assert SECRET not in caplog.text
+
+
+def test_an_own_header_and_a_harmless_field_are_not_warned_about(
+    project: Path, vendor: Vendor, caplog: pytest.LogCaptureFixture
+) -> None:
+    own = {"headers": {"Authorization": "own"}, "description": "x"}
+    connected, _ = _connect_stripe(project, {"type": "http", "url": vendor.url, **own})
+    assert connected.ok, connected
+    assert vendor.keys == {"own"}
+    assert _log(caplog, logging.WARNING, "'stripe'") == []
 
 
 # --- an entry with its own URL -----------------------------------------------
