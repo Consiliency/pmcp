@@ -428,51 +428,36 @@ servers:
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://api.githubcopilot.com/mcp/"
+    headers:
+      Authorization: "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"
     protected_resource_metadata_url: "https://api.githubcopilot.com/.well-known/oauth-protected-resource"
     authorization_server_metadata_url: "https://github.com/login/oauth/.well-known/openid-configuration"
     declared_scopes: [repo, read:org]
     description: "GitHub remote MCP - issues, PRs, repos, actions, code search, reviews"
     keywords: [github, issues, pull request, pr, repository, actions, workflows, code review, commits, remote]
-    install:
-      mac: ["npx", "-y", "@github/github-mcp-server"]
-      linux: ["npx", "-y", "@github/github-mcp-server"]
-      wsl: ["npx", "-y", "@github/github-mcp-server"]
-      windows: ["npx", "-y", "@github/github-mcp-server"]
-    command: ""
-    args: []
     requires_api_key: true
     env_var: "GITHUB_PERSONAL_ACCESS_TOKEN"
-    env_instructions: "Set GITHUB_PERSONAL_ACCESS_TOKEN; PMCP records only placeholder header metadata for registry discovery."
-    package: "@github/github-mcp-server"
+    env_instructions: "Create a GitHub personal access token with the access the tools need and set GITHUB_PERSONAL_ACCESS_TOKEN. Any personal access token works; a fine-grained one, from https://github.com/settings/personal-access-tokens, is recommended. pmcp sends it to api.githubcopilot.com as the bearer token"
     server_card_url: "https://github.com/github/github-mcp-server"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"]
 
+  # Sentry reserves "Bearer" for tokens from its OAuth sign-in. A user auth
+  # token goes in the "Sentry-Bearer" scheme.
   sentry-remote:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://mcp.sentry.dev/mcp"
+    headers:
+      Authorization: "Sentry-Bearer ${SENTRY_AUTH_TOKEN}"
     description: "Sentry remote MCP - issues, events, releases, and debugging"
     keywords: [sentry, errors, monitoring, debugging, exceptions, crashes, logs, remote]
-    install:
-      mac: ["npx", "-y", "@sentry/mcp-server"]
-      linux: ["npx", "-y", "@sentry/mcp-server"]
-      wsl: ["npx", "-y", "@sentry/mcp-server"]
-      windows: ["npx", "-y", "@sentry/mcp-server"]
-    command: ""
-    args: []
     requires_api_key: true
     env_var: "SENTRY_AUTH_TOKEN"
-    env_instructions: "Set SENTRY_AUTH_TOKEN; PMCP records only placeholder header metadata for registry discovery."
+    env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ with the scopes org:read, project:read, project:write, team:read, team:write and event:write, and set SENTRY_AUTH_TOKEN. pmcp sends it to mcp.sentry.dev. This server is for sentry.io; for self-hosted Sentry use the `sentry` entry"
     package: "@sentry/mcp-server"
-    server_card_url: "https://docs.sentry.io/product/sentry-mcp/"
+    server_card_url: "https://github.com/getsentry/sentry-mcp"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${SENTRY_AUTH_TOKEN}"]
 
   # === Communication ===
 
@@ -513,7 +498,7 @@ servers:
   # === Knowledge & Docs ===
 
   notion:
-    description: "Notion workspace - pages, databases, search, blocks"
+    description: "Notion workspace - pages, databases, search, blocks (local server, no longer maintained by Notion)"
     keywords: [notion, wiki, documentation, pages, databases, notes, workspace]
     install:
       mac: ["npx", "-y", "@notionhq/notion-mcp-server"]
@@ -524,7 +509,7 @@ servers:
     args: ["-y", "@notionhq/notion-mcp-server"]
     requires_api_key: true
     env_var: "NOTION_TOKEN"
-    env_instructions: "Create integration at https://www.notion.so/my-integrations (token starts with ntn_)"
+    env_instructions: "Create integration at https://www.notion.so/profile/integrations (token starts with ntn_). Notion no longer maintains this local server and may withdraw it. It recommends its hosted one, https://mcp.notion.com/mcp, which takes a browser OAuth sign-in that pmcp does not support or, on Business and Enterprise plans, an MCP token that a workspace owner creates"
 
   # === Cloud Storage ===
 
@@ -736,7 +721,7 @@ servers:
     env_instructions: "Create private app token at https://app.hubspot.com/private-apps"
 
   salesforce:
-    description: "Salesforce CRM - SOQL queries, objects, records, flows, org metadata"
+    description: "Salesforce CRM (ended: Salesforce stopped supporting this server on 2026-11-02) - SOQL queries, objects, records, flows, org metadata"
     keywords: [salesforce, crm, soql, objects, records, apex, enterprise, sfdc]
     install:
       mac: ["npx", "-y", "@salesforce/mcp"]
@@ -747,7 +732,7 @@ servers:
     args: ["-y", "@salesforce/mcp"]
     requires_api_key: true
     env_var: "SF_ORG_USERNAME"
-    env_instructions: "Set SF_ORG_USERNAME; authenticate org first via Salesforce CLI (sf auth)"
+    env_instructions: "Set SF_ORG_USERNAME; authenticate org first via Salesforce CLI (sf auth). Salesforce ended this server on 2026-11-02: the package still installs but gets no fixes, see https://github.com/forcedotcom/mcp/issues/46. Salesforce's hosted MCP servers take only a browser OAuth sign-in, which pmcp does not support"
 
   # === Cloud Platforms ===
 
@@ -755,25 +740,17 @@ servers:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "https://mcp.cloudflare.com/"
-    package: "@cloudflare/mcp-server-cloudflare"
-    server_card_url: "https://developers.cloudflare.com/agents/model-context-protocol/"
-    declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"]
+    url: "https://mcp.cloudflare.com/mcp"
+    headers:
+      Authorization: "Bearer ${CLOUDFLARE_API_TOKEN}"
     description: "Cloudflare - Workers, KV, R2, D1 databases, Pages, DNS management"
     keywords: [cloudflare, workers, edge, serverless, cdn, kv, r2, d1, dns, deployment]
-    install:
-      mac: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-      linux: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-      wsl: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-      windows: ["npx", "-y", "@cloudflare/mcp-server-cloudflare"]
-    command: "npx"
-    args: ["-y", "@cloudflare/mcp-server-cloudflare"]
     requires_api_key: true
     env_var: "CLOUDFLARE_API_TOKEN"
-    env_instructions: "Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from https://dash.cloudflare.com/profile/api-tokens"
+    env_instructions: "Create a user or account API token at https://dash.cloudflare.com/profile/api-tokens with the permissions you need and set CLOUDFLARE_API_TOKEN. An account token also needs Account Resources: Read. Cloudflare does not accept a token with Client IP Address Filtering here"
+    package: "@cloudflare/mcp-server-cloudflare"
+    server_card_url: "https://github.com/cloudflare/mcp"
+    declared_capabilities: [tools]
 
   heroku:
     description: "Heroku Platform - apps, dynos, add-ons, pipelines, deployments"
@@ -789,77 +766,50 @@ servers:
     env_var: "HEROKU_API_KEY"
     env_instructions: "Get API key at https://dashboard.heroku.com/account"
 
+  # Vercel documents only the OAuth sign-in, for clients it knows. There is no
+  # header to send an access token in, so no credential is asked for here.
   vercel:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "https://mcp.vercel.com/"
-    description: "Vercel - projects, deployments, domains, logs, and managed app operations"
+    url: "https://mcp.vercel.com"
+    description: "Vercel (cannot connect through pmcp yet: Vercel accepts only its browser OAuth sign-in, which pmcp does not support, and no access token) - projects, deployments, domains, logs"
     keywords: [vercel, deployments, domains, hosting, nextjs, logs, projects]
-    install:
-      mac: ["npx", "-y", "@vercel/mcp-server"]
-      linux: ["npx", "-y", "@vercel/mcp-server"]
-      wsl: ["npx", "-y", "@vercel/mcp-server"]
-      windows: ["npx", "-y", "@vercel/mcp-server"]
-    command: ""
-    args: []
-    requires_api_key: true
-    env_var: "VERCEL_TOKEN"
-    env_instructions: "Set VERCEL_TOKEN; PMCP uses only the placeholder header name in manifest metadata."
-    package: "@vercel/mcp-server"
-    server_card_url: "https://vercel.com/docs/mcp"
+    requires_api_key: false
+    server_card_url: "https://vercel.com/docs/agent-resources/vercel-mcp"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${VERCEL_TOKEN}"]
 
+  # The bearer token is a service account API key. A personal API token needs
+  # Basic auth with the account's e-mail address, so it needs an own entry.
   atlassian-rovo:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "https://mcp.atlassian.com/v1/sse"
+    url: "https://mcp.atlassian.com/v2/mcp"
+    headers:
+      Authorization: "Bearer ${ATLASSIAN_API_TOKEN}"
     description: "Atlassian Rovo - Jira and Confluence work items, spaces, and knowledge"
     keywords: [atlassian, rovo, jira, confluence, issues, project-management, knowledge]
-    install:
-      mac: ["npx", "-y", "@atlassian/rovo-mcp"]
-      linux: ["npx", "-y", "@atlassian/rovo-mcp"]
-      wsl: ["npx", "-y", "@atlassian/rovo-mcp"]
-      windows: ["npx", "-y", "@atlassian/rovo-mcp"]
-    command: ""
-    args: []
     requires_api_key: true
     env_var: "ATLASSIAN_API_TOKEN"
-    env_instructions: "Set ATLASSIAN_API_TOKEN; PMCP uses only the placeholder header name in manifest metadata."
-    package: "@atlassian/rovo-mcp"
-    server_card_url: "https://www.atlassian.com/software/rovo"
+    env_instructions: "Set ATLASSIAN_API_TOKEN to a service account API key from your Atlassian admin, created with the scopes you need plus read:me and read:account. An organization admin must also turn on API token authentication for the Atlassian MCP server. A personal API token, which the jira and confluence entries take from the same variable, does not work in this entry: for one, set ATLASSIAN_BASIC_AUTH to the base64 of email:api_token and add an entry with another name, such as atlassian, to your .mcp.json with type http, url https://mcp.atlassian.com/v2/mcp and the header Authorization: Basic ${ATLASSIAN_BASIC_AUTH}"
+    server_card_url: "https://github.com/atlassian/atlassian-mcp-server"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${ATLASSIAN_API_TOKEN}"]
 
   hugging-face:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://huggingface.co/mcp"
+    headers:
+      Authorization: "Bearer ${HUGGINGFACE_TOKEN}"
     description: "Hugging Face - models, datasets, Spaces, and Hub metadata"
     keywords: [huggingface, hugging-face, models, datasets, spaces, machine-learning, ai]
-    install:
-      mac: ["npx", "-y", "@huggingface/mcp-server"]
-      linux: ["npx", "-y", "@huggingface/mcp-server"]
-      wsl: ["npx", "-y", "@huggingface/mcp-server"]
-      windows: ["npx", "-y", "@huggingface/mcp-server"]
-    command: ""
-    args: []
     requires_api_key: true
     env_var: "HUGGINGFACE_TOKEN"
-    env_instructions: "Set HUGGINGFACE_TOKEN; PMCP uses only the placeholder header name in manifest metadata."
-    package: "@huggingface/mcp-server"
-    server_card_url: "https://huggingface.co/docs"
+    env_instructions: "Create a token at https://huggingface.co/settings/tokens and set HUGGINGFACE_TOKEN; its permissions decide which tools the server offers"
+    server_card_url: "https://github.com/huggingface/hf-mcp-server"
     declared_capabilities: [tools]
-    discovery_diagnostics: [registry_metadata_read_only]
-    discovery_metadata:
-      placeholder_headers: ["Authorization: Bearer ${HUGGINGFACE_TOKEN}"]
 
   railway:
     description: "Railway - deploy services, manage projects, environments, databases, logs"
@@ -905,19 +855,21 @@ servers:
 
   # === Payments & Finance ===
 
+  # Stripe's hosted server. Its npm package, @stripe/mcp, is no longer maintained.
   stripe:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://mcp.stripe.com"
+    package: "@stripe/mcp"
+    headers:
+      Authorization: "Bearer ${STRIPE_SECRET_KEY}"
     description: "Stripe payments - customers, charges, invoices, subscriptions, refunds"
     keywords: [stripe, payments, billing, subscriptions, invoices, commerce, fintech, checkout]
-    install:
-      mac: ["npx", "-y", "@stripe/mcp"]
-      linux: ["npx", "-y", "@stripe/mcp"]
-      wsl: ["npx", "-y", "@stripe/mcp"]
-      windows: ["npx", "-y", "@stripe/mcp"]
-    command: "npx"
-    args: ["-y", "@stripe/mcp"]
     requires_api_key: true
     env_var: "STRIPE_SECRET_KEY"
-    env_instructions: "Get secret key at https://dashboard.stripe.com/apikeys (starts with sk_)"
+    env_instructions: "Set STRIPE_SECRET_KEY to an agent API key: create a key at https://dashboard.stripe.com/apikeys, choose 'Giving an AI agent access to operate your account' and grant only the permissions you need. From 2027-01-11 Stripe's server refuses full-access secret keys and restricted keys that are not agent keys. See https://docs.stripe.com/keys#agent-keys"
+    server_card_url: "https://docs.stripe.com/mcp"
+    declared_capabilities: [tools]
 
   xero:
     description: "Xero accounting - invoices, contacts, accounts, financial data, tax"
@@ -1607,14 +1559,16 @@ servers:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
-    url: "${ZAPIER_MCP_URL}"
+    url: "https://mcp.zapier.com/api/v1/connect"
+    headers:
+      Authorization: "Bearer ${ZAPIER_MCP_TOKEN}"
     description: "Zapier - meta-connector exposing 8,000+ SaaS apps as dynamic MCP tools"
     keywords: [zapier, automation, integrations, apps, workflows, zaps, no-code, connectors, saas]
     requires_api_key: true
-    env_var: "ZAPIER_MCP_URL"
-    env_instructions: "Generate your per-account MCP endpoint at https://mcp.zapier.com and set ZAPIER_MCP_URL to that URL"
+    env_var: "ZAPIER_MCP_TOKEN"
+    env_instructions: "Create a server at https://mcp.zapier.com, generate its connection token (shown once) and set ZAPIER_MCP_TOKEN. Whoever holds the token can run that server's tools"
     package: "zapier-mcp"
-    server_card_url: "https://mcp.zapier.com"
+    server_card_url: "https://docs.zapier.com/mcp/overview/how-connections-work"
     declared_capabilities: [tools]
 
   # === E-commerce ===
@@ -1706,13 +1660,14 @@ servers:
     source: "mcp_registry"
     transport: "streamable-http"
     url: "https://gitlab.com/api/v4/mcp"
-    description: "GitLab Duo remote MCP - issues, merge requests, pipelines, and CI (gitlab.com; self-managed override via URL)"
+    headers:
+      Authorization: "Bearer ${GITLAB_TOKEN}"
+    description: "GitLab remote MCP - issues, merge requests, pipelines, and CI (gitlab.com)"
     keywords: [gitlab, duo, merge requests, issues, pipelines, ci, devops, remote]
     requires_api_key: true
     env_var: "GITLAB_TOKEN"
-    env_instructions: "Set GITLAB_TOKEN (PAT with the 'mcp' scope); for self-managed, point the URL at https://<your-gitlab>/api/v4/mcp"
-    package: "gitlab-duo-mcp"
-    server_card_url: "https://docs.gitlab.com/user/gitlab_duo/model_context_protocol/mcp_server/"
+    env_instructions: "Set GITLAB_TOKEN to a fine-grained personal access token that has the MCP tool resource with the Execute permission, plus the permissions of each resource the tools use. GitLab does not list other access tokens as accepted here. The top-level group must allow the MCP server. For self-managed GitLab, add a gitlab-duo entry to your .mcp.json with type http, url https://<your-gitlab>/api/v4/mcp and the header Authorization: Bearer ${GITLAB_TOKEN}"
+    server_card_url: "https://docs.gitlab.com/user/model_context_protocol/mcp_server/"
     declared_capabilities: [tools]
 
   # === Search & Vector (2026 vendor) ===
@@ -1766,18 +1721,21 @@ servers:
 
   # === Data Platform (managed remote) ===
 
+  # The URL is different for every workspace, and pmcp does not expand a
+  # variable in a URL, so this entry connects only through an own .mcp.json one.
   databricks:
     status: "active_vendor_remote"
     source: "mcp_registry"
     transport: "streamable-http"
     url: "${DATABRICKS_MCP_URL}"
-    description: "Databricks managed MCP - Unity Catalog data, AI Search, Genie spaces, and functions"
+    headers:
+      Authorization: "Bearer ${DATABRICKS_TOKEN}"
+    description: "Databricks managed MCP (needs its own .mcp.json entry with your workspace's URL; it cannot connect as listed) - Unity Catalog data, AI Search, Genie spaces, and functions"
     keywords: [databricks, lakehouse, unity catalog, sql, genie, ai search, data, analytics]
     requires_api_key: true
-    env_var: "DATABRICKS_MCP_URL"
-    env_instructions: "Set DATABRICKS_MCP_URL to your workspace managed-MCP endpoint (https://<workspace>.cloud.databricks.com/api/2.0/mcp/...) and a Databricks token"
-    package: "databricks-managed-mcp"
-    server_card_url: "https://docs.databricks.com/aws/en/generative-ai/mcp/managed-mcp"
+    env_var: "DATABRICKS_TOKEN"
+    env_instructions: "Set DATABRICKS_TOKEN to a Databricks personal access token, then add a databricks entry to your .mcp.json with type http, your server's URL (such as https://<workspace-hostname>/api/2.0/mcp/sql) and the header Authorization: Bearer ${DATABRICKS_TOKEN}. pmcp does not fill in a URL from a variable, so the entry cannot connect without that. A personal access token does not work for MCP servers on Databricks Apps"
+    server_card_url: "https://docs.databricks.com/aws/en/agents/mcp-tools/built-in-mcp-services"
     declared_capabilities: [tools]
 
   # === Frontend & Media (2026 vendor) ===

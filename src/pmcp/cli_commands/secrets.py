@@ -9,14 +9,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
-from pmcp.config.loader import (
-    is_legacy_manifest_auto_start_enabled,
-    load_configs,
-    load_disabled_auto_start,
-    load_enabled_auto_start,
-    load_provisioned_registry,
-    manifest_headers_in_use,
-)
+from pmcp.config.loader import load_configs, manifest_servers_in_use
+from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
     check_store_write,
@@ -104,16 +98,10 @@ def _extract_required_keys(
     credential stored under either the namespaced secret_key or the legacy key.
 
     The variables in a shipped manifest entry's headers are required only while
-    the operator uses that server (``manifest_headers_in_use``): pmcp ships
+    the operator uses that server (``manifest_servers_in_use``): pmcp ships
     many, and a key for one nobody uses is not missing.
     """
     configs = load_configs(project_root=project_root)
-    # The first of a name wins, as at startup.
-    configured_by_name = {cfg.name: cfg for cfg in reversed(configs)}
-    disabled = load_disabled_auto_start(project_root=project_root)
-    auto_started = load_enabled_auto_start(project_root=project_root) - disabled
-    provisioned = load_provisioned_registry()
-    legacy_auto_start = is_legacy_manifest_auto_start_enabled()
 
     try:
         manifest_by_name = _manifest_for(project_root).servers
@@ -125,6 +113,9 @@ def _extract_required_keys(
     auth_metadata_by_server: dict[str, dict[str, object]] = {}
     credential_fallbacks: dict[str, str] = {}
     for cfg in configs:
+        if cfg.credential_unavailable in HELD_NAME_REASONS:
+            # No key helps it; `run_secrets_check` says what does.
+            continue
         if isinstance(cfg.config, RemoteMcpServerConfig):
             remote_header_keys = set(collect_remote_header_env_vars(cfg.config.headers))
             if remote_header_keys:
@@ -212,6 +203,9 @@ def _extract_required_keys(
         manifest_servers = list(_manifest_for(project_root).servers.values())
     except Exception:
         manifest_servers = []
+    in_use = manifest_servers_in_use(
+        manifest_servers, configs, project_root=project_root
+    )
     for server in manifest_servers:
         # Per server: one entry must not drop every later server's metadata
         # (Consiliency/pmcp#342 rev 4; the overlay check normally skips it first).
@@ -221,13 +215,7 @@ def _extract_required_keys(
             continue
         if manifest_metadata:
             auth_metadata_by_server.setdefault(server.name, manifest_metadata)
-        if header_keys and manifest_headers_in_use(
-            server,
-            configured_by_name.get(server.name),
-            auto_started=auto_started,
-            provisioned=provisioned,
-            legacy_auto_start=legacy_auto_start and server.name not in disabled,
-        ):
+        if header_keys and server.name in in_use:
             per_server.setdefault(server.name, set()).update(header_keys)
             all_keys.update(header_keys)
 
@@ -716,6 +704,12 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         auth_metadata_by_server,
         credential_fallbacks,
     ) = _extract_required_keys(project_root)
+    # Entries that start nothing, whatever keys there are.
+    held = {
+        config.name: config.credential_unavailable
+        for config in load_configs(project_root=project_root)
+        if config.credential_unavailable in HELD_NAME_REASONS
+    }
 
     def _satisfied(key: str) -> bool:
         if _available(key):
@@ -735,7 +729,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
     }
 
     return {
-        "ok": len(missing_keys) == 0 and not unavailable_required,
+        "ok": len(missing_keys) == 0 and not unavailable_required and not held,
         "command": "secrets.check",
         "project_root": str(project_root),
         "user_scope": {
@@ -761,4 +755,9 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "missing_keys": missing_keys,
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).
         "unavailable_keys": dict(sorted(unavailable_required.items())),
+        # Why, and what to write.
+        "unavailable_servers": {
+            name: {"reason": reason, "next_step": next_step_for(reason or "")}
+            for name, reason in sorted(held.items())
+        },
     }

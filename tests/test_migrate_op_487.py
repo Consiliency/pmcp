@@ -506,6 +506,224 @@ def test_a_name_a_remote_header_uses_is_refused(ready: Host, where: str) -> None
     _unchanged(ready, before)
 
 
+# --- catalog servers nobody uses -------------------------------------------------
+
+GITHUB = "GITHUB_PERSONAL_ACCESS_TOKEN"
+GITHUB_MAP = [f"{GITHUB}={REF}"]
+
+
+@pytest.fixture
+def github(ready: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """The store also holds the key that ``github`` and ``github-remote`` share."""
+    monkeypatch.setitem(os.environ, GITHUB, "")
+    monkeypatch.delenv(GITHUB)
+    ready.store.write_text(f"{GITHUB}={PLAIN}\n")
+    env_store.reset_startup_load()
+    _start(ready)
+    return ready
+
+
+def _user_config(h: Host, **document: Any) -> None:
+    (h.home / ".mcp.json").write_text(json.dumps({"mcpServers": {}, **document}))
+
+
+@pytest.mark.parametrize("mode", ["check", "backup"])
+def test_a_key_only_an_unused_catalog_server_would_send_moves(
+    github: Host, mode: str
+) -> None:
+    _user_config(github, mcpServers={"github": {}})
+    out = _migrate(github, GITHUB_MAP, mode)
+    assert out["ok"] is True, out
+    assert out["written"] is (mode == "backup")
+    (note,) = [
+        n for n in out["mappings"][0]["notes"] if n.startswith("unused_catalog_servers")
+    ]
+    assert "github-remote" in note and GITHUB in note
+    assert "linear" not in note
+    _value_free(json.dumps(out))
+
+
+@pytest.mark.parametrize(
+    "use",
+    ["auto-start", "provisioned", "configured", "custom-config", "overlay"],
+)
+def test_a_key_a_used_catalog_server_sends_is_refused(github: Host, use: str) -> None:
+    extra: dict[str, Any] = {}
+    if use == "auto-start":
+        _user_config(github, autoStart=["github-remote"])
+    elif use == "custom-config":
+        extra["config"] = github.home / "custom.json"
+        extra["config"].write_text(
+            json.dumps({"mcpServers": {}, "autoStart": ["github-remote"]})
+        )
+    elif use == "configured":
+        url = "https://api.githubcopilot.com/mcp/"
+        entry = {"type": "http", "url": url}
+        _user_config(github, mcpServers={"github-remote": entry})
+    elif use == "overlay":
+        # Added on this machine, so it counts without anything that starts it.
+        overlay = github.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        entry = {
+            "description": "d",
+            "keywords": ["x"],
+            "transport": "streamable-http",
+            "url": "https://hosted.example.invalid/mcp",
+            "headers": {"Authorization": f"Bearer ${{{GITHUB}}}"},
+        }
+        overlay.write_text(json.dumps({"servers": {"mine": entry}}))
+    else:
+        registry = github.home / ".config" / "pmcp" / "provisioned.json"
+        registry.write_text(json.dumps({"github-remote": GITHUB}))
+    before = _tree(github.store.parent)
+    out = _migrate(github, GITHUB_MAP, **extra)
+    assert out["reason"] == "remote_reference_unsupported", out
+    assert _reasons(out) == {GITHUB: "remote_reference_unsupported"}
+    assert github.op.calls() == []
+    _unchanged(github, before)
+
+
+@pytest.mark.parametrize(
+    "entry", [{"env": {"OTHER": PLAIN}}, {"type": "other", "env": {"OTHER": PLAIN}}]
+)
+def test_a_catalog_server_whose_entry_cannot_be_started_is_not_called_unused(
+    github: Host, entry: dict[str, Any]
+) -> None:
+    _user_config(github, mcpServers={"github-remote": entry})
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is True, out
+    notes = [n for n in out["mappings"][0]["notes"] if "github-remote" in n]
+    assert len(notes) == 1 and notes[0].startswith("blocked_catalog_servers: ")
+    assert "cannot be started" in notes[0] and GITHUB in notes[0]
+    _value_free(json.dumps(out))
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"github-remote": "GITHUB_PERS', '["github-remote"]', "null", '{"servers": []}'],
+    ids=["cut-off", "list", "null", "other-values"],
+)
+def test_an_unusable_list_of_provisioned_servers_refuses(
+    github: Host, content: str
+) -> None:
+    """Whether a catalog server that sends the key was provisioned is unknown."""
+    registry = github.home / ".config" / "pmcp" / "provisioned.json"
+    registry.write_text(content)
+    before = _tree(github.store.parent)
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is False and out["reason"] == "provisioned_unreadable", out
+    assert "provisioned.json" in json.dumps(out)
+    assert github.op.calls() == []
+    _unchanged(github, before)
+
+
+def test_a_list_of_provisioned_servers_that_cannot_be_opened_refuses(
+    github: Host,
+) -> None:
+    (github.home / ".config" / "pmcp" / "provisioned.json").mkdir()
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is False and out["reason"] == "provisioned_unreadable", out
+
+
+@pytest.mark.parametrize("content", [None, "{}", '{"sqlite": null}'])
+def test_a_list_that_names_no_such_server_refuses_nothing(
+    github: Host, content: str | None
+) -> None:
+    registry = github.home / ".config" / "pmcp" / "provisioned.json"
+    if content is not None:
+        registry.write_text(content)
+    assert registry.exists() is (content is not None)
+    assert _migrate(github, GITHUB_MAP)["ok"] is True
+
+
+def test_the_gateway_lists_a_catalog_servers_key_only_while_it_is_used(
+    github: Host,
+) -> None:
+    """As a real start registers it: every catalog entry lazily."""
+    from unittest.mock import MagicMock
+
+    from pmcp.config.loader import manifest_server_to_config
+    from pmcp.manifest.loader import load_manifest
+
+    server = load_manifest().servers["github-remote"]
+    config = manifest_server_to_config(server, github.root)
+    manager, tools = _gateway_tools(github)
+    _run(tools.refresh({}))
+    assert "github-remote" in manager.lazy_configs()
+    assert tools.remote_header_names() == []
+
+    manager._clients["github-remote"] = MagicMock(config=config)
+    assert tools.remote_header_names() == [GITHUB]
+    del manager._clients["github-remote"]
+    assert tools.remote_header_names() == []
+
+    tools._register_provisioned_server("github-remote", GITHUB)
+    assert tools.remote_header_names() == [GITHUB]
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_the_gateway_lists_the_key_of_an_auto_started_catalog_server(
+    github: Host, disabled: bool
+) -> None:
+    held = ["github-remote"] if disabled else []
+    _user_config(github, autoStart=["github-remote"], disableAutoStart=held)
+    _manager, tools = _gateway_tools(github)
+    tools.begin_config_generation()
+    tools._read_manifest()
+    tools._read_configs()
+    assert tools.remote_header_names() == ([] if disabled else [GITHUB])
+
+
+@pytest.mark.parametrize("how", ["provision", "connect", "restart", "invoke", "start"])
+def test_a_catalog_server_started_with_a_reference_sends_nothing(
+    github: Host, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """After the migration, the server the note names is started after all."""
+    from pmcp.client import manager as manager_module
+    from pmcp.config.loader import manifest_server_to_config
+    from pmcp.manifest.loader import load_manifest
+
+    assert _migrate(github, GITHUB_MAP)["ok"] is True
+    env_store.reset_startup_load()
+    os.environ.pop(GITHUB, None)
+    _start(github)
+    opened: list[Any] = []
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        opened.append((args, kwargs))
+        raise AssertionError("a connection was opened")
+
+    monkeypatch.setattr(manager_module, "streamable_http_client", record)
+    monkeypatch.setattr(manager_module.httpx2, "AsyncClient", record)
+    monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
+
+    async def scenario() -> tuple[Any, str]:
+        manager, tools = _gateway_tools(github)
+        await tools.refresh({})
+        name = {"server_name": "github-remote"}
+        if how == "start":
+            # Past every check of the tools: the manager's own.
+            server = load_manifest().servers["github-remote"]
+            config = manifest_server_to_config(server, github.root)
+            errors = await manager.connect_all([config])
+            return None, " ".join(errors)
+        if how == "invoke":
+            out = await tools.invoke({"tool_id": "github-remote::x", "arguments": {}})
+        else:
+            method = how if how == "provision" else f"{how}_server"
+            out = await getattr(tools, method)(name)
+        return out, out.model_dump_json()
+
+    out, text = _run(scenario())
+    assert opened == []
+    assert "remote_reference_unsupported" in text
+    _value_free(text)
+    if out is not None:
+        assert out.ok is False
+        assert out.auth_state == "credential_unavailable"
+        assert "does not resolve one for a remote server" in text
+
+
 def test_an_unreadable_config_refuses(ready: Host) -> None:
     (ready.home / ".mcp.json").write_text("{not json")
     before = _tree(ready.store.parent)

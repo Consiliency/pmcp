@@ -166,8 +166,8 @@ def _configured_elsewhere_and_auto_started(_: pytest.MonkeyPatch) -> None:
         (_configured_as_the_manifest_has_it, [KEY]),
         (_configured_with_its_own_key, ["MY_OWN_KEY"]),
         (_configured_elsewhere, []),
-        # The gateway asks for the manifest's key by name before it auto-starts.
-        (_configured_elsewhere_and_auto_started, [KEY]),
+        # Another server that shares the name: the gateway starts it without.
+        (_configured_elsewhere_and_auto_started, []),
     ],
 )
 def test_secrets_check_needs_the_key_of_a_used_entry_only(

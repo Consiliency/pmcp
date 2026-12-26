@@ -400,7 +400,8 @@ class TestLoadConfigs:
             project_root=tmp_path,
             user_config_paths=[],
         )
-        assert len(configs) == 0
+        # It may hold the operator's own entry for a hosted server.
+        assert {c.credential_unavailable for c in configs} == {"config_unreadable"}
 
     def test_malformed_config_is_surfaced_but_startup_proceeds(
         self,
@@ -424,7 +425,7 @@ class TestLoadConfigs:
             )
 
         # Startup still proceeds: the valid user server loads.
-        assert [c.name for c in configs] == ["good"]
+        assert [c.name for c in configs if not c.credential_unavailable] == ["good"]
         # The malformed file's failure is surfaced (path + disabled note).
         assert any(
             "malformed config" in record.message.lower()

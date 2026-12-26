@@ -2203,6 +2203,16 @@ def _with_auth_check(entry: ServerConfig, data: Any) -> ServerConfig:
     return replace(entry, auth_check=check)
 
 
+def _warn_patch_without_effect(overlay: _OverlaySource, name: str) -> None:
+    """The variables are not named: an overlay's keys are free text."""
+    logger.warning(
+        f"Manifest overlay ({overlay.label}) from {overlay.path} has a 'server_env' "
+        f"patch for {_server_label(name)}, which is a hosted server: pmcp runs no "
+        "program for it, so the patch has no effect. For a local server, define it "
+        "under 'servers' with its full command and args"
+    )
+
+
 def _build_manifest(
     manifest_path: Path,
     base: bytes,
@@ -2239,6 +2249,7 @@ def _build_manifest(
     base_weights = keyword_weights(servers.values())
     base_categories = category_keyword_index(servers)
     overlay_cli_names: set[str] = set()
+    env_patched: dict[str, _OverlaySource] = {}
 
     # Merge private/custom overlays over the shipped manifest (default path only).
     if apply_overlays:
@@ -2311,6 +2322,7 @@ def _build_manifest(
                         f"({_server_label(name)}): skipped"
                     )
                     continue
+                env_patched[name] = source
                 servers[name] = replace(
                     existing,
                     extra_env={**existing.extra_env, **patch},
@@ -2332,6 +2344,11 @@ def _build_manifest(
                     )
                     continue
                 servers[name] = replace(existing, version=version)
+
+    # Judged after all overlays: a later one may give the server a command.
+    for patched in env_patched:
+        if servers[patched].url and not servers[patched].command:
+            _warn_patch_without_effect(env_patched[patched], patched)
 
     # Materialise every pin once, after all overlays: a later source's
     # whole-entry replace or server_version patch must be what gets written

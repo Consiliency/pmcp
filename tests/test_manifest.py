@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import shutil
 import time
@@ -17,7 +18,11 @@ import yaml
 
 from pmcp.child_output import kill_tree, release
 from pmcp.client.manager import _remote_headers
-from pmcp.config.loader import manifest_server_to_config
+from pmcp.config.loader import (
+    load_configs,
+    manifest_server_to_config,
+    resolve_startup_configs,
+)
 from pmcp.manifest import installer
 from pmcp.manifest.environment import (
     CLIInfo,
@@ -54,6 +59,7 @@ from pmcp.manifest.registry import (
     RegistryServerEntry,
 )
 from pmcp.manifest.sync import sync_registry_to_manifest
+from pmcp.policy.policy import PolicyManager
 from pmcp.secret_registry import register_secret_value
 from pmcp.types import RemoteMcpServerConfig
 from tests._timing import eventually
@@ -314,25 +320,184 @@ def test_registry_sync_classifies_without_mutating_manifest() -> None:
     assert "added" not in manifest.servers
 
 
-def test_manifest_contains_registry_curated_remote_entries() -> None:
-    manifest = load_manifest()
-    for name, env_var in {
-        "github-remote": "GITHUB_PERSONAL_ACCESS_TOKEN",
-        "sentry-remote": "SENTRY_AUTH_TOKEN",
-        "cloudflare": "CLOUDFLARE_API_TOKEN",
-        "vercel": "VERCEL_TOKEN",
-        "atlassian-rovo": "ATLASSIAN_API_TOKEN",
-        "hugging-face": "HUGGINGFACE_TOKEN",
-    }.items():
-        server = manifest.servers[name]
-        assert server.source == "mcp_registry"
-        assert server.transport in {"streamable-http", "http", "sse"}
-        assert server.headers is None
-        assert server.raw_discovery_metadata["placeholder_headers"] == [
-            f"Authorization: Bearer ${{{env_var}}}"
-        ]
-        assert server.package
-        assert "registry_metadata_read_only" in server.discovery_diagnostics
+#: What each vendor documents for a client that sends a key itself: the URL,
+#: the Authorization scheme and, with it, the variable pmcp takes the key from.
+HOSTED_ENTRIES = {
+    "github-remote": (
+        "https://api.githubcopilot.com/mcp/",
+        "Bearer",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+    ),
+    "sentry-remote": (
+        "https://mcp.sentry.dev/mcp",
+        "Sentry-Bearer",
+        "SENTRY_AUTH_TOKEN",
+    ),
+    "linear": ("https://mcp.linear.app/mcp", "Bearer", "LINEAR_API_KEY"),
+    "cloudflare": (
+        "https://mcp.cloudflare.com/mcp",
+        "Bearer",
+        "CLOUDFLARE_API_TOKEN",
+    ),
+    "atlassian-rovo": (
+        "https://mcp.atlassian.com/v2/mcp",
+        "Bearer",
+        "ATLASSIAN_API_TOKEN",
+    ),
+    "hugging-face": ("https://huggingface.co/mcp", "Bearer", "HUGGINGFACE_TOKEN"),
+    "stripe": ("https://mcp.stripe.com", "Bearer", "STRIPE_SECRET_KEY"),
+    "zapier": (
+        "https://mcp.zapier.com/api/v1/connect",
+        "Bearer",
+        "ZAPIER_MCP_TOKEN",
+    ),
+    "gitlab-duo": ("https://gitlab.com/api/v4/mcp", "Bearer", "GITLAB_TOKEN"),
+    # A URL per workspace, which pmcp cannot fill in; the entry says so.
+    "databricks": ("${DATABRICKS_MCP_URL}", "Bearer", "DATABRICKS_TOKEN"),
+}
+
+
+def test_every_keyed_hosted_entry_is_listed_above() -> None:
+    keyed = {
+        name
+        for name, server in load_manifest().servers.items()
+        if server.url and server.requires_api_key
+    }
+    assert keyed == set(HOSTED_ENTRIES)
+
+
+@pytest.mark.parametrize("name", HOSTED_ENTRIES)
+def test_a_hosted_entry_sends_its_key_as_the_vendor_documents(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, scheme, env_var = HOSTED_ENTRIES[name]
+    server = load_manifest().servers[name]
+    assert (server.url, server.env_var) == (url, env_var)
+    assert server.transport == "streamable-http"
+    assert server.headers == {"Authorization": f"{scheme} ${{{env_var}}}"}
+    # Connected to, never installed or run.
+    assert not server.command and not server.args and not server.install
+
+    monkeypatch.setenv(env_var, "not-a-real-key")
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, RemoteMcpServerConfig)
+    assert _remote_headers(name, config) == {
+        "Authorization": f"{scheme} not-a-real-key"
+    }
+
+
+def test_a_remote_entry_names_no_package_that_npm_does_not_have() -> None:
+    """All of these answered 404 on 2026-12-26."""
+    absent = {
+        "@github/github-mcp-server",
+        "@vercel/mcp-server",
+        "@atlassian/rovo-mcp",
+        "@huggingface/mcp-server",
+        "gitlab-duo-mcp",
+        "databricks-managed-mcp",
+    }
+    assert not absent & {server.package for server in load_manifest().servers.values()}
+
+
+def test_a_denylist_line_for_the_package_stripe_ran_still_refuses_it(
+    tmp_path: Path,
+) -> None:
+    from pmcp.provision_gate import manifest_refusal
+
+    path = tmp_path / "policy.yaml"
+    stripe = load_manifest().servers["stripe"]
+    path.write_text("packages:\n  denylist: ['@stripe/mcp']\n")
+    assert "@stripe/mcp" in (manifest_refusal(stripe, PolicyManager(path)) or "")
+    path.write_text("packages:\n  denylist: ['@other/mcp']\n")
+    assert manifest_refusal(stripe, PolicyManager(path)) is None
+
+
+def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
+    """Vercel takes only its OAuth sign-in: a token would be asked for in vain."""
+    server = load_manifest().servers["vercel"]
+    assert not server.requires_api_key and server.env_var is None
+    assert server.headers is None
+    assert "cannot connect through pmcp" in server.description
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "text"),
+    [
+        ("stripe", "env_instructions", "2027-01-11"),
+        ("stripe", "env_instructions", "agent API key"),
+        ("salesforce", "description", "ended"),
+        ("salesforce", "env_instructions", "OAuth sign-in, which pmcp does not"),
+        ("notion", "description", "no longer maintained"),
+        ("notion", "env_instructions", "https://www.notion.so/profile/integrations"),
+        ("github-remote", "env_instructions", "Any personal access token works"),
+        ("github-remote", "env_instructions", "fine-grained one"),
+        ("databricks", "description", "cannot connect as listed"),
+        ("databricks", "env_instructions", ".mcp.json"),
+        ("gitlab-duo", "env_instructions", "fine-grained"),
+        ("atlassian-rovo", "env_instructions", "service account API key"),
+    ],
+)
+def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) -> None:
+    assert text in getattr(load_manifest().servers[name], field)
+
+
+@pytest.mark.parametrize(
+    ("name", "own_name", "url", "scheme", "env_var"),
+    [
+        (
+            "databricks",
+            "databricks",
+            "https://ws.example/api/2.0/mcp/sql",
+            "Bearer",
+            "DATABRICKS_TOKEN",
+        ),
+        (
+            "atlassian-rovo",
+            "atlassian",
+            "https://mcp.atlassian.com/v2/mcp",
+            "Basic",
+            "ATLASSIAN_BASIC_AUTH",
+        ),
+        (
+            "gitlab-duo",
+            "gitlab-duo",
+            "https://gitlab.example/api/v4/mcp",
+            "Bearer",
+            "GITLAB_TOKEN",
+        ),
+    ],
+)
+def test_the_own_entry_the_instructions_describe_starts(
+    name: str,
+    own_name: str,
+    url: str,
+    scheme: str,
+    env_var: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header = f"Authorization: {scheme} ${{{env_var}}}"
+    assert header in (load_manifest().servers[name].env_instructions or "")
+    path = tmp_path / "own.json"
+    headers = {"Authorization": f"{scheme} ${{{env_var}}}"}
+    entry = {"type": "http", "url": url, "headers": headers}
+    path.write_text(json.dumps({"mcpServers": {own_name: entry}}))
+    monkeypatch.setenv(env_var, "not-a-real-key")
+
+    resolution = resolve_startup_configs(
+        load_configs(project_root=tmp_path, custom_config_path=path),
+        manifest_servers=load_manifest(project_root=tmp_path).servers,
+        enabled_auto_start=[own_name],
+        is_auth_available=lambda key: key == env_var,
+        project_root=tmp_path,
+    )
+    assert resolution.skipped == []
+    (started,) = resolution.eager_configs
+    assert isinstance(started.config, RemoteMcpServerConfig)
+    assert started.config.url == url
+    assert _remote_headers(own_name, started.config) == {
+        "Authorization": f"{scheme} not-a-real-key"
+    }
 
 
 @pytest.mark.parametrize(

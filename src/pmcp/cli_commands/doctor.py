@@ -15,6 +15,7 @@ from pmcp.auth import (
     sanitize_public_auth_url,
 )
 from pmcp.argument_errors import plain_name
+from pmcp.credential_state import CONFIG_UNREADABLE, HELD_NAME_REASONS, next_step_for
 from pmcp.provision_gate import operator_safe
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
 
@@ -390,6 +391,66 @@ def _overlay_opts_in(server: object) -> bool:
     return bool(getattr(server, "resolve_secret_refs", False)) and (
         getattr(server, "entry_origin", None) in _OPERATOR_MANIFEST_ORIGINS
     )
+
+
+def collect_config_entry_diagnostics(
+    project_root: Path | None = None, custom_config_path: Path | None = None
+) -> list[tuple[str, str, str]]:
+    """The entries of the MCP config files that pmcp cannot use, with what is
+    wrong, and the names that start nothing until a file is edited.
+
+    Fixed words about each, never a value (``McpConfigFile.unusable_entries``).
+    """
+    from pmcp.config.loader import (
+        config_file_says_nothing,
+        config_source_unusable,
+        load_config_sources,
+        load_configs,
+    )
+
+    checks: list[tuple[str, str, str]] = []
+    for source in load_config_sources(
+        project_root=project_root, custom_config_path=custom_config_path
+    ):
+        if config_source_unusable(source) and not config_file_says_nothing(source.path):
+            checks.append(
+                (
+                    "config",
+                    "fail",
+                    f"The {source.source} config {operator_safe(str(source.path))} "
+                    "cannot be read or parsed, so none of its servers are loaded.",
+                )
+            )
+        for name, problem in sorted(
+            (source.config.unusable_entries if source.config else {}).items()
+        ):
+            checks.append(
+                (
+                    "config",
+                    "warn",
+                    f"{operator_safe(name)}: the entry in the {source.source} config "
+                    f"{operator_safe(str(source.path))} is not used: {problem}.",
+                )
+            )
+    held: dict[str, list[str]] = {}
+    for config in load_configs(
+        project_root=project_root, custom_config_path=custom_config_path
+    ):
+        reason = config.credential_unavailable
+        if reason in HELD_NAME_REASONS:
+            # One unreadable file holds many names, for one reason.
+            group = reason if reason == CONFIG_UNREADABLE else config.name
+            held.setdefault(group, [reason]).append(operator_safe(config.name))
+    for reason, *names in held.values():
+        checks.append(
+            (
+                "config",
+                "fail",
+                f"{', '.join(names)}: not started (credential_unavailable: "
+                f"{reason}). {next_step_for(reason)}",
+            )
+        )
+    return checks
 
 
 def collect_credential_diagnostics(
@@ -778,6 +839,7 @@ def collect_credential_sources(
     reference's text. Servers whose credential is nowhere are not listed.
     """
     from pmcp.cli_commands.migrate_op import reference_is_id_based
+    from pmcp.config.loader import load_configs
     from pmcp.env_store import (
         CredentialUnavailableError,
         TenantStoreNames,
@@ -788,7 +850,15 @@ def collect_credential_sources(
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
     checks: list[tuple[str, str, str]] = []
+    # Nothing starts under these, whatever the credential is.
+    held = {
+        config.name
+        for config in load_configs(project_root=project_root)
+        if config.credential_unavailable in HELD_NAME_REASONS
+    }
     for name, server in sorted(_manifest_servers(project_root).items()):
+        if name in held:
+            continue
         for key in credential_lookup_keys(server):
             try:
                 value = credential_value_sourced(key, root=project_root)

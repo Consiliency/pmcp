@@ -1201,6 +1201,8 @@ def test_resolved_server_config_constructors_inventory() -> None:
         # Remote configs (references refused in headers, plan 3.2.7).
         ("config/loader.py", "_manifest_server_to_config", False),
         ("config/loader.py", "build_resolved_config", False),
+        # An entry that only holds its name: never started (HELD_NAME_REASONS).
+        ("config/loader.py", "held", False),
         # The gateway's own endpoint and its probes: no downstream credential.
         ("cli.py", "run_update", False),
         ("cli.py", "_query_running_gateway_status", False),

@@ -60,6 +60,7 @@ from typing import Any
 import pytest
 import yaml
 
+from pmcp import credential_state
 from pmcp.client.manager import ClientManager
 from pmcp.manifest import installer
 from pmcp.manifest import loader as manifest_loader
@@ -163,11 +164,21 @@ class Run:
         diagnostics = health.pop("gateway_diagnostics")
         diagnostics["auth_state_semantics"].pop("credential_rejected", None)
         diagnostics.pop("npm_identity", None)  # the host's npm, not pmcp's
+        # Its general text also covers a config entry that has to be edited now
+        # (tests/test_configured_hosted_names.py); this was main's.
         unavailable = diagnostics["auth_state_semantics"]["credential_unavailable"]
-        action, retry = unavailable["primary_next_action"].split(", then ")
+        assert "command_required" in unavailable["meaning"]
+        unavailable["meaning"] = (
+            "PMCP could not determine the server's credential (for example its user "
+            "store exists but cannot be read), so it refuses to start the server "
+            "rather than start it without the credential or with a fallback value."
+        )
+        _, retry = unavailable["primary_next_action"].split(", then ")
         assert retry == "retry gateway.connect_server or gateway.restart_server."
         unavailable["primary_next_action"] = (
-            f"{action}, then retry connect_server or restart_server."
+            "Fix the condition named by credential_reason (for store_unreadable: "
+            "make ~/.config/pmcp/pmcp.env a readable regular file), then retry "
+            "connect_server or restart_server."
         )
         health.pop("audit_events", None)
         status = self.dump(await self.tools.config_status())
@@ -429,6 +440,11 @@ def npx(host: Host, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     # This differential pins default behavior; the opt-in floor has its own
     # live/cached/provisioning matrix in test_mcp_annotation_trust.py.
     monkeypatch.delenv("PMCP_STRICT_TOOL_HINTS", raising=False)
+    # Added since: a next step for a reference in a remote header. It has its
+    # own test in test_migrate_op_487.py.
+    monkeypatch.delitem(
+        credential_state._NEXT_STEPS, credential_state.REMOTE_REFERENCE_UNSUPPORTED
+    )
     monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
     yield directory
 
