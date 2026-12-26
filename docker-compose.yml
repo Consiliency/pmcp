@@ -4,13 +4,22 @@ services:
       context: .
       dockerfile: Dockerfile
 
+    # Before the first start:
+    #   cp config/.mcp.json.example config/.mcp.json
+    #   touch .env
+    # Docker creates a directory in place of a missing file.
+    #
+    # The image has no Node or uv, so npx and uvx servers cannot start in it.
+    # Use remote (url) servers, or extend the image.
+
     # Mount configuration files
     volumes:
       # MCP server configuration (required)
       - ./config/.mcp.json:/home/appuser/.mcp.json:ro
-      # Environment variables for API keys (optional)
+      # Server credentials (may be empty; PMCP_* settings in it are ignored)
       - ./.env:/app/.env:ro
-      # Cache directory for capability summaries (optional, for persistence)
+      # pmcp's log directory. Capability summaries are not kept here: they are
+      # in /app/.mcp-gateway.
       - pmcp-cache:/app/.pmcp
 
     environment:

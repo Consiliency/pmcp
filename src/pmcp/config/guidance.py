@@ -27,11 +27,11 @@ class GuidanceLayers(BaseModel):
 
     mcp_instructions: bool = Field(
         default=True,
-        description="L0: Philosophy in MCP server instructions (~60-90 tokens)",
+        description="L0: Workflow guidance in MCP server instructions (~120-350 tokens)",
     )
     code_hints: bool = Field(
         default=True,
-        description="L1: Single-word hints in capability cards (~8-12 tokens/card)",
+        description="L1: Short code hints in capability cards (~8-12 tokens/card)",
     )
     code_snippets: bool = Field(
         default=False,
@@ -54,9 +54,8 @@ class GuidanceConfig(BaseModel):
         default="minimal",
         description=(
             "Guidance level: "
-            "'off' = no guidance, "
-            "'minimal' = L0+L1 (~230 tokens for a 15-card search), "
-            "'standard' = L0+L1+L2 (~290 tokens with one describe)"
+            "'off' = none of L0-L3, 'minimal' = L0+L1, 'standard' = L0+L1+L2; "
+            "both offer L3, which costs nothing until it is read"
         ),
     )
     layers: GuidanceLayers = Field(
@@ -117,7 +116,7 @@ class GuidanceConfig(BaseModel):
 
     @property
     def include_mcp_instructions(self) -> bool:
-        """Whether to include L0 philosophy in MCP server instructions."""
+        """Whether to include L0 workflow guidance in MCP server instructions."""
         return self.layers.mcp_instructions
 
     @property
@@ -150,7 +149,7 @@ class GuidanceConfig(BaseModel):
         total = 0
 
         if self.include_mcp_instructions:
-            total += 80  # ~60-90 tokens for L0 philosophy
+            total += 80  # L0 workflow guidance; low, the text is ~120-350
 
         if self.include_code_hints:
             total += num_search_results * 10  # ~8-12 tokens per card

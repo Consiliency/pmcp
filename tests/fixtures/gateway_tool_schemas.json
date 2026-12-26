@@ -59,7 +59,7 @@
       "type": "null"
      }
     ],
-    "description": "Optional explicit environment variable key"
+    "description": "Environment variable to store it under. Needed only when the server declares none; a different name is refused"
    },
    "scope": {
     "default": "user",
@@ -122,7 +122,7 @@
           "type": "null"
          }
         ],
-        "description": "Maximum risk level to include"
+        "description": "Maximum risk level to include; tools of unknown risk are left out whenever this is set"
        },
        "server": {
         "anyOf": [
@@ -222,7 +222,7 @@
   "properties": {
    "force": {
     "default": false,
-    "description": "Cancel this server's pending requests before disconnecting",
+    "description": "Cancel this server's pending requests and active MCP tasks before disconnecting",
     "type": "boolean"
    },
    "server_name": {
@@ -278,7 +278,7 @@
       "type": "null"
      }
     ],
-    "description": "SHA-256 digest of the caller evidence label"
+    "description": "SHA-256 digest of the caller evidence label; required with the two correlation IDs"
    },
    "meta": {
     "anyOf": [
@@ -312,12 +312,12 @@
        },
        "redact_secrets": {
         "default": false,
-        "description": "Redact detected secrets from output. Without options, task results are redacted and plain results are not",
+        "description": "Redact text that looks like a secret. Values pmcp resolved from 1Password references are always redacted; other keys are not. Without options, task results are redacted and plain results are not; with options, only this flag decides",
         "type": "boolean"
        },
        "timeout_ms": {
         "default": 30000,
-        "description": "Timeout in milliseconds",
+        "description": "How long the server may stay silent, in milliseconds; not a limit on the whole call",
         "maximum": 300000,
         "minimum": 1000,
         "type": "integer"
@@ -342,7 +342,7 @@
       "type": "null"
      }
     ],
-    "description": "Scoped-advisor run correlation ID"
+    "description": "Scoped-advisor run correlation ID; send all three correlation fields or none (letters, digits and ._:- only)"
    },
    "seat_correlation_id": {
     "anyOf": [
@@ -355,7 +355,7 @@
       "type": "null"
      }
     ],
-    "description": "Scoped-advisor seat correlation ID"
+    "description": "Scoped-advisor seat correlation ID; same rules as run_correlation_id"
    },
    "task": {
     "anyOf": [
@@ -364,7 +364,7 @@
       "properties": {
        "enabled": {
         "default": true,
-        "description": "Run as an MCP task when the server supports it",
+        "description": "Run as an MCP task. The call fails if the tool or server does not support tasks; leave out `task` for a normal call",
         "type": "boolean"
        },
        "metadata": {
@@ -517,7 +517,7 @@
   "additionalProperties": false,
   "properties": {
    "server_name": {
-    "description": "Name of the server to provision (from manifest)",
+    "description": "Name of the server to provision (from the manifest or your config)",
     "minLength": 1,
     "type": "string"
    }
@@ -546,7 +546,7 @@
   "properties": {
    "force": {
     "default": false,
-    "description": "Cancel pending downstream requests before refreshing",
+    "description": "Cancel pending requests and active MCP tasks before refreshing",
     "type": "boolean"
    },
    "reason": {
@@ -573,7 +573,7 @@
       "type": "null"
      }
     ],
-    "description": "Config source to reload from"
+    "description": "Ignored; every config source is always reloaded"
    }
   },
   "type": "object"
@@ -587,7 +587,7 @@
     "type": "string"
    },
    "env_vars": {
-    "description": "Required environment variable names (e.g. ['GITHUB_TOKEN'])",
+    "description": "Required credential variable names (e.g. ['GITHUB_PERSONAL_ACCESS_TOKEN']). Each must end in _TOKEN, _KEY, _SECRET(S), _PASSWORD, _CREDENTIAL(S), _PAT, _DSN or _AUTH; any other name refuses the registration. Names starting with NODE_, NPM_CONFIG_, YARN_, PNPM_, BUN_ or COREPACK_ are refused too. pmcp stores and passes only the first",
     "items": {
      "type": "string"
     },
@@ -599,7 +599,7 @@
     "type": "string"
    },
    "server_name": {
-    "description": "Logical name for this server (e.g. 'github') used with gateway.provision",
+    "description": "Logical name for this server (e.g. 'github') used with gateway.connect_server",
     "minLength": 1,
     "type": "string"
    }
@@ -643,7 +643,7 @@
   "properties": {
    "force": {
     "default": false,
-    "description": "Cancel this server's pending requests before restarting",
+    "description": "Cancel this server's pending requests and active MCP tasks before restarting",
     "type": "boolean"
    },
    "server_name": {
@@ -915,7 +915,7 @@
       "type": "null"
      }
     ],
-    "description": "Optional downstream pagination cursor"
+    "description": "Downstream pagination cursor; use it together with server_name"
    },
    "requestor_context": {
     "anyOf": [
@@ -966,12 +966,12 @@
        },
        "redact_secrets": {
         "default": false,
-        "description": "Redact detected secrets from output. Without options, task results are redacted and plain results are not",
+        "description": "Redact text that looks like a secret. Values pmcp resolved from 1Password references are always redacted; other keys are not. Without options, task results are redacted and plain results are not; with options, only this flag decides",
         "type": "boolean"
        },
        "timeout_ms": {
         "default": 30000,
-        "description": "Timeout in milliseconds",
+        "description": "How long the server may stay silent, in milliseconds; not a limit on the whole call",
         "maximum": 300000,
         "minimum": 1000,
         "type": "integer"
@@ -983,7 +983,7 @@
       "type": "null"
      }
     ],
-    "description": "Output redaction and truncation options"
+    "description": "Output redaction and truncation options; timeout_ms is ignored here"
    },
    "requestor_context": {
     "anyOf": [
