@@ -83,7 +83,7 @@ log is `~/.pmcp/logs/gateway.log`.
 2. **Read [Breaking changes](#breaking-changes) before you install.** Some
    settings that 2.7.3 accepts stop 3.0 from starting, such as an
    [auth URL](#auth-urls-must-be-canonical) that is not canonical. Change now what
-   2.7.3 accepts too. Approving project files needs 3.x, so that is step 6.
+   2.7.3 accepts too. Approving project files needs 3.x, so that is step 4.
 
 3. **Stop every running gateway, then upgrade**
    ([why](#stop-every-running-gateway-before-upgrading)). Use whichever matches how you installed pmcp:
@@ -102,12 +102,17 @@ log is `~/.pmcp/logs/gateway.log`.
    or `pip install 'pmcp<3'`, and pin `pmcp<3` in any requirements file or
    lockfile that installs pmcp.
 
-4. **Start the gateway again**, for example with `systemctl --user start pmcp`,
+4. **Approve the project files you trust, before you start the gateway.** Read
+   them first, then approve them; see
+   [Project files need approval](#project-files-need-approval). Until then the
+   gateway ignores them, the denials in a project policy included.
+
+5. **Start the gateway again**, for example with `systemctl --user start pmcp`,
    and check that `pmcp --version` prints `pmcp 3.0.1` or later. `pmcp status`
    and `pmcp update` ask the gateway that is already running, so one you did not
    stop still shows you 2.7.3.
 
-5. **Check the configuration.** In each checkout you run pmcp from:
+6. **Check the configuration.** In each checkout you run pmcp from:
 
    ```bash
    cd /path/to/repo
@@ -115,9 +120,6 @@ log is `~/.pmcp/logs/gateway.log`.
    pmcp doctor
    pmcp status
    ```
-
-6. **Approve the project files you trust.** Read them first, then approve
-   them; see [Project files need approval](#project-files-need-approval).
 
 7. **Check the gateway log for the new WARNINGs**:
 

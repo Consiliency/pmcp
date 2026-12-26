@@ -659,9 +659,10 @@ keeps its command.
   `env` of the server's entry in your MCP config. They do not reach the server from
   pmcp's secret store, `~/.env` or a project's `.env` files. Do not put them in the
   secret store: a name in there is held back even when it is also exported.
-- **Policy:** in `packages.denylist`, add the new package names from the table. A
-  pattern such as `@modelcontextprotocol/*` no longer covers `sentry` or `linear`.
-  `linear` runs no package now, so deny it by server:
+- **Policy:** if your policy denies one of the old packages, add its new name from
+  the table to `packages.denylist`. A pattern such as `@modelcontextprotocol/*` no
+  longer covers `sentry` or `linear`. `linear` runs no package now, so deny it by
+  server. Copy only the lines for servers you want to deny:
 
   <!-- snippet: policy -->
   ```yaml
@@ -692,20 +693,21 @@ had set the old one up, the startup log says that the catalog no longer has it.
 ### Package lists in the policy apply to every start
 
 **Am I affected?** You are if your policy, or an approved project policy, has a
-`packages.denylist`, and pmcp starts servers from its manifest or your overlay by
-itself: they are in `autoStart`, or you export `PMCP_LEGACY_MANIFEST_AUTOSTART=1`.
+`packages.denylist`, and you use servers from pmcp's manifest or your overlay,
+whether they are in `autoStart` or start at the first tool call.
 
 **What changed.** Up to 4.0.1 the denylist was checked when a server was
 provisioned, connected, restarted or updated on request, but not when pmcp started
-it at launch or in `gateway.refresh`. Now every start is checked, an automatic
-reconnect included. A refused server is skipped with `policy_denied`, and
-`gateway.refresh` stops one that is already running. While any `packages.denylist`
+it at launch, in `gateway.refresh`, at a first tool call or in an automatic
+reconnect. Now every start is checked. A refused server does not start and is
+reported as `policy_denied`, and `gateway.refresh` stops one that is already running. While any `packages.denylist`
 is in force, the same happens to an entry whose npx package pmcp cannot determine:
 one with an option such as `--registry` or `-c`, or a package given as
 `github:owner/repo` or `./dir`. No entry that pmcp ships is like that; one in your
 overlay can be. Servers in an MCP config are not checked against the package lists.
 
-**What to do before you install.** Compare the denylist with your `autoStart` servers.
+**What to do before you install.** Compare the denylist with every manifest and
+overlay server you use, not only those in `autoStart`.
 Remove a pattern that names a package you want to run. For an entry pmcp cannot
 determine, take the argument out, or move the server to your user MCP config
 (`~/.mcp.json`).
@@ -950,7 +952,9 @@ in an error.
   take a new `request` keyword; `disconnect_server` takes `task_counts`, `request`
   and `replacing`; `restart_server` takes `task_counts`; and `ensure_connected`
   takes `check`. `prepare_validated` no longer takes `publish`. A fake also needs
-  `is_outranked(name, request)` and `can_list_tasks(server_name)`.
+  `is_outranked(name, request)`, `can_list_tasks(server_name)` and
+  `set_start_check(check)`, and the `ValidatedSpawns` it returns from
+  `prepare_validated` needs `refused`.
 - `ensure_connected` with a `check` raises `StartOvertakenError` when another
   request ended the start.
 - `_lifecycle_lock` is no longer held while `connect_all`, `connect_server` or
@@ -984,14 +988,16 @@ limit from this section work there too. These things do not:
   `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in your denylist. If
   you do not want those packages to run, add the five servers to `servers.denylist`
   before you restart.
-- `packages.denylist` does not stop a server that pmcp starts at launch or in
-  `gateway.refresh`, and `pmcp refresh` reads no policy. Take such a server out of
-  `autoStart`, or deny it under `servers`; do not run `pmcp refresh`.
+- `packages.denylist` does not stop a server that pmcp starts by itself: at launch,
+  in `gateway.refresh`, at a first tool call or in an automatic reconnect. Deny such
+  a server under `servers` before you restart. Taking it out of `autoStart` is not
+  enough.
 - A `gateway_tools` denylist entry that starts with `gateway_` denies nothing
   there. Write it with the dot.
 - A `resources` deny pattern stops only the spelling it matches there.
-- `pmcp refresh` writes to `.pmcp/` there, which the gateway does not read. Pass
-  `--cache-dir .mcp-gateway`.
+- `pmcp refresh` reads no policy there and starts every manifest server it can, so do
+  not run it if you rely on a policy. Otherwise pass `--cache-dir .mcp-gateway`: it
+  writes to `.pmcp/`, which the gateway does not read.
 
 ## Rolling back to 3.1.0
 
