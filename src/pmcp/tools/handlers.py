@@ -66,6 +66,7 @@ from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
     StartOvertakenError,
+    StartRefusal,
     StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
@@ -1601,6 +1602,16 @@ class GatewayTools:
         except StartOvertakenError as ended:
             connected, overtaken = False, ended.entry
             outdated = ended.outdated
+        if isinstance(overtaken, StartRefusal):
+            # The start would have used a config that took the place of the
+            # one judged above.
+            gating = _GATING_TOOL_CALL.set(True)
+            try:
+                raise _LazyStartRefused(
+                    self._start_refused_output(server_name, "connect", overtaken)
+                )
+            finally:
+                _GATING_TOOL_CALL.reset(gating)
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
@@ -1622,6 +1633,33 @@ class GatewayTools:
                 ErrorCode.E301_TOOL_NOT_FOUND if outdated else None,
             )
         return connected
+
+    def _start_refused_output(
+        self,
+        server_name: str,
+        action: Literal["connect", "restart"],
+        refusal: StartRefusal,
+        *,
+        prior_status: str | None = None,
+        tasks: TaskCancelCounts | None = None,
+        cancelled: int = 0,
+    ) -> LifecycleServerOutput:
+        """The answer for a start that `start_refusal` stopped: the policy's
+        reason, as the gate of the same call would have given it."""
+        tasks = tasks or TaskCancelCounts()
+        return self._lifecycle_output(
+            ok=False,
+            server=server_name,
+            action=action,
+            prior_status=prior_status or self._status_value(server_name),
+            cancelled_request_count=cancelled,
+            active_task_count=len(self._client_manager.get_active_tasks(server_name)),
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
+            message=str(refusal),
+            errors=[str(refusal)],
+            auth_state=refusal.auth_state,
+        )
 
     def _overtaken_start(
         self, server_name: str, message: str, *, outdated: bool
@@ -1730,12 +1768,19 @@ class GatewayTools:
         )
         return None if decision.allowed else _package_refusal("connect", name, decision)
 
-    def replacement_refusal(self, config: ResolvedServerConfig) -> str | None:
-        """`ClientManager.set_replacement_check`: the message of a refusal."""
+    def start_refusal(self, config: ResolvedServerConfig) -> StartRefusal | None:
+        """`ClientManager.set_start_check`: why the policy forbids a start."""
+        found: tuple[str, AuthState] | None = None
         if not self._policy_manager.is_server_allowed(config.name):
-            return f"Server '{config.name}' is blocked by policy."
-        refusal = self._registered_package_refusal(config, self._entry_of(config))
-        return None if refusal is None else refusal[0]
+            found = f"Server '{config.name}' is blocked by policy.", "policy_denied"
+        elif config.source == "manifest":
+            found = self._registered_package_refusal(config, self._entry_of(config))
+        if found is None:
+            return None
+        refusal = StartRefusal(found[0])
+        if found[1] == "policy_denied":
+            refusal.auth_state = "policy_denied"
+        return refusal
 
     def _check_registered_now(
         self, config: ResolvedServerConfig, running: bool
@@ -3859,6 +3904,21 @@ class GatewayTools:
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
+        remedies = {
+            name: observation.remedy
+            for name, observation in self._startup_observations.items()
+            if observation.remedy is not None
+        }
+        judged = {*self._startup_observations, *self._running_names()}
+
+        def package_refusal(server: ServerConfig) -> str | None:
+            # What `health` reports: the last start or refresh decided it, and
+            # the next one decides again. Only a server neither of them saw is
+            # judged now.
+            if server.name in judged:
+                return remedies.get(server.name)
+            return self._manifest_refusal(server)
+
         resolution = resolve_startup_configs(
             configured,
             manifest_servers={**manifest, **discovered},
@@ -3869,15 +3929,8 @@ class GatewayTools:
             is_auth_available=self._credential_present,
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
-            package_refusal=self._manifest_refusal,
-            # Also what the last refresh refused and stopped, which `health`
-            # reports as refused.
-            running=self._running_names()
-            | {
-                name
-                for name, observation in self._startup_observations.items()
-                if observation.remedy is not None
-            },
+            package_refusal=package_refusal,
+            running=set(remedies),
         )
         observations = build_startup_observation_snapshot(resolution)
         source_paths = self._config_source_paths_by_server()
@@ -4041,6 +4094,10 @@ class GatewayTools:
             )
 
         errors = await self._client_manager.connect_server(config)
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name, "connect", errors[0], prior_status=prior_status
+            )
         if not errors:
             refusal = await self._recheck_start(server_name, "connect")
             if refusal is not None:
@@ -4274,6 +4331,15 @@ class GatewayTools:
         ok, cancelled, errors = await self._client_manager.restart_server(
             config, force=force, task_counts=tasks
         )
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name,
+                "restart",
+                errors[0],
+                prior_status=prior_status,
+                tasks=tasks,
+                cancelled=cancelled,
+            )
         if ok:
             refusal = await self._recheck_start(server_name, "restart")
             if refusal is not None:

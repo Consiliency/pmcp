@@ -363,6 +363,8 @@ _WITHHELD = "<redacted>"
 _PLAIN_SPEC = re.compile(
     r"(?:(?:github|gitlab|bitbucket|gist|file):)?[\w.~/\\-]+", re.ASCII
 )
+#: ``--registry``, or one short option: in ``-pvalue`` the value has no separator.
+_OPTION_NAME = re.compile(r"--[\w.-]+|-\w", re.ASCII)
 _SPEC_SCHEME = re.compile(
     r"(?:git\+)?(?:https?|ssh|file|git)://|(?:github|gitlab|bitbucket|gist|file|npm):"
 )
@@ -374,20 +376,18 @@ def _argument_without_values(argument: str) -> str:
     It comes from the manifest or an overlay and may carry a credential
     (``--registry=https://user:password@host``, ``git+https://token@host/x``),
     so only what cannot is kept: an option's name, a spec without a URL, or
-    else the scheme.
+    else the scheme. An option's name is kept by what a name consists of, not
+    cut at a known separator, so nothing that follows it is ever shown.
     """
     if argument.startswith("-"):
-        kept = re.split(r"[=\s]", argument, maxsplit=1)[0]
-        if "://" in kept or re.search(r":[^@]*@", kept):
-            kept = kept[:2]
-        end = argument[len(kept) : len(kept) + 1]
-        end = end if end in ("=", " ") else ""
+        option = _OPTION_NAME.match(argument)
+        kept = option.group() if option else ""
     else:
-        kept, end = re.split(r"[?#\s]", argument, maxsplit=1)[0], ""
+        kept = re.split(r"[?#\s]", argument, maxsplit=1)[0]
         if not _PLAIN_SPEC.fullmatch(kept):
             scheme = _SPEC_SCHEME.match(argument)
             kept = scheme.group() if scheme else ""
-    return argument if kept == argument else f"{kept}{end}{_WITHHELD}"
+    return argument if kept == argument else f"{kept}{_WITHHELD}"
 
 
 def _undetermined_remedy(argument: str) -> str:

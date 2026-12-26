@@ -24,6 +24,7 @@ import pytest
 
 from pmcp import cli, trust_store
 from pmcp import server as server_module
+from pmcp.client.manager import StartRefusal
 from pmcp.config.loader import manifest_server_to_config
 from pmcp.manifest import refresher
 from pmcp.manifest.loader import Manifest, ServerConfig
@@ -42,6 +43,8 @@ from pmcp.types import (
 from tests._timing import eventually
 from tests.test_lifecycle_supersession import (
     _HANG_GUARD_S,
+    _finish,
+    _Gate,
     _held_resolution,
     _patched,
     _World,
@@ -414,6 +417,52 @@ async def test_refresh_judges_a_server_that_starts_while_it_works(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auto_start", [set(ALL), set[str]()])
+@pytest.mark.parametrize("pending", [False, True])
+async def test_health_and_config_status_agree_on_a_newly_denied_running_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auto_start: set[str],
+    pending: bool,
+) -> None:
+    """Both say what the last start or refresh decided, which a refresh that is
+    itself refused does not change."""
+    manifest = _manifest(playwright="@allowed/browser")
+    gateway, manager = _refreshing(
+        tmp_path, monkeypatch, PACKAGE_DENY, manifest, auto_start=auto_start
+    )
+    if not auto_start:
+        monkeypatch.setattr(
+            gateway, "_load_provisioned_registry", lambda: {"playwright": None}
+        )
+    assert (await gateway.refresh({"reason": "first"})).ok is True
+    manager.add_connected_server(
+        manifest_server_to_config(manifest.servers["playwright"])
+    )
+    manifest.servers["playwright"] = _manifest().servers["playwright"]
+
+    async def seen() -> list[tuple[Any, ...]]:
+        entries = (await gateway.config_status()).entries
+        servers = (await gateway.health()).servers
+        return [
+            (s.startup_policy, s.startup_skip_reason, s.auth_state)
+            for s in (*entries, *servers)
+            if s.name == "playwright"
+        ]
+
+    if pending:
+        monkeypatch.setattr(manager, "get_pending_requests", lambda *_: [object()])
+        assert (await gateway.refresh({"reason": "x"})).ok is False
+    running, same = await seen()
+    assert running == same
+    assert running == ("eager" if auto_start else "lazy", None, "none")
+
+    monkeypatch.setattr(manager, "get_pending_requests", lambda *_: [])
+    assert (await gateway.refresh({"reason": "second"})).ok is True
+    assert await seen() == [("skipped", "policy_denied", "policy_denied")] * 2
+
+
+@pytest.mark.asyncio
 async def test_health_keeps_a_more_specific_next_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -457,7 +506,7 @@ def _real_refreshing(
         client_manager=world.manager, policy_manager=_policy(tmp_path, body)
     )
     monkeypatch.setattr(gateway, "_load_provisioned_registry", lambda: {})
-    world.manager.set_replacement_check(gateway.replacement_refusal)
+    world.manager.set_start_check(gateway.start_refusal)
     return gateway
 
 
@@ -494,22 +543,151 @@ async def test_a_config_swapped_in_while_a_refresh_works_is_judged(
     assert "@playwright/mcp" in " ".join(result.errors or [])
 
 
-async def test_a_replacement_check_that_raises_refuses(world: _World) -> None:
+@pytest.mark.parametrize("package", ["@playwright/mcp@latest", "@allowed/other"])
+async def test_a_first_use_during_a_refresh_starts_no_denied_replacement(
+    world: _World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package: str
+) -> None:
+    """A tool call waits while the refresh stops another server. The refresh
+    then registers the edited entry, which nobody has judged."""
+    manifest = _manifest(playwright="@allowed/browser")
+    gateway = _real_refreshing(world, tmp_path, monkeypatch, manifest, auto_start=set())
+    await world.start(manifest_server_to_config(manifest.servers["control"]))
+    world.manager.register_lazy_configs(
+        [manifest_server_to_config(manifest.servers["playwright"])]
+    )
+    manifest.servers["playwright"] = _manifest(playwright=package).servers["playwright"]
+    del manifest.servers["control"]
+    gate = world.teardowns["control"] = _Gate()
+
+    refresh = asyncio.create_task(gateway.refresh({"reason": "x"}))
+    await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+    first_use = await world.queued(lambda: gateway._start_registered("playwright"))
+    gate.open.set()
+    await _finish(refresh, first_use)
+
+    assert refresh.result().ok is True
+    if package == "@allowed/other":
+        assert first_use.result() is True and world.spawned == ["npx"]
+        return
+    assert world.spawned == []
+    refused = first_use.exception()
+    assert isinstance(refused, handlers_module._LazyStartRefused)
+    assert refused.output.auth_state == "policy_denied"
+    assert "@playwright/mcp" in (refused.output.message or "")
+
+
+@pytest.mark.parametrize("change", ["package", "command", "none"])
+@pytest.mark.parametrize("door", ["first use", "connect", "restart"])
+async def test_an_entry_denied_while_a_start_is_prepared_is_refused_by_policy(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    door: str,
+    change: str,
+) -> None:
+    """The start still resolves its secrets, so a refresh does not see it."""
+    manager = world.manager
+    manifest = _manifest(playwright="@allowed/browser")
+    gateway = _real_refreshing(world, tmp_path, monkeypatch, manifest, auto_start=set())
+    config = manifest_server_to_config(manifest.servers["playwright"])
+    if door == "restart":
+        await world.start(config)
+    else:
+        manager.register_lazy_configs([config])
+
+    async def start() -> Any:
+        if door == "connect":
+            return await gateway.connect_server({"server_name": "playwright"})
+        if door == "restart":
+            return await gateway.restart_server({"server_name": "playwright"})
+        try:
+            return await gateway._start_registered("playwright")
+        except handlers_module._LazyStartRefused as refused:
+            return refused.output
+
+    gate, held = await _held_resolution(world, "playwright")
+    with held:
+        started = asyncio.create_task(start())
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        entry = manifest.servers["playwright"]
+        if change == "package":
+            entry = dataclasses.replace(entry, package="@playwright/mcp")
+        elif change == "command":
+            entry = _manifest().servers["playwright"]
+        manifest.servers["playwright"] = entry
+        if door == "restart":
+            manager.publish_config(manifest_server_to_config(entry))
+        else:
+            assert (await gateway.refresh({"reason": "x"})).ok is True
+        gate.open.set()
+        answer = await asyncio.wait_for(started, _HANG_GUARD_S)
+
+    if change == "none":
+        assert world.spawned == ["npx"]
+        return
+    assert world.spawned == []
+    assert answer.ok is False and answer.auth_state == "policy_denied"
+    assert answer.action == ("restart" if door == "restart" else "connect")
+    assert "@playwright/mcp" in answer.message
+    assert "config_changed" not in str(answer)
+    if door == "restart":
+        # Refused before the teardown, the running instance stays up.
+        assert manager.is_server_online("playwright") is (change == "command")
+
+
+@pytest.mark.parametrize("denied", [True, False])
+async def test_every_other_start_asks_the_policy_too(
+    world: _World, monkeypatch: pytest.MonkeyPatch, denied: bool
+) -> None:
+    """A reconnect, `ClientManager.refresh` and the handover of a process."""
+    manager = world.manager
+    config = manifest_server_to_config(_manifest().servers["control"])
+    refusal = StartRefusal("Refused: a policy.")
+    manager.set_start_check(lambda _config: refusal if denied else None)
+
+    async def no_wait(*_: Any) -> None: ...
+
+    manager._servers["control"] = ServerStatus(
+        name="control", status=ServerStatusEnum.OFFLINE, tool_count=0
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr("pmcp.client.manager.asyncio.sleep", no_wait)
+        await asyncio.wait_for(
+            manager._reconnect_loop("control", config), _HANG_GUARD_S
+        )
+    assert world.spawned == ([] if denied else ["npx"])
+    if denied:
+        assert manager._servers["control"].last_error == refusal
+
+    world.spawned.clear()
+    assert await manager.refresh([config]) == ([refusal] if denied else [])
+    assert world.spawned == ([] if denied else ["npx"])
+
+    process = await world._spawn("handed over")
+    if denied:
+        with pytest.raises(Exception, match="a policy"):
+            await manager.adopt_process("control", process, config)
+    else:
+        await manager.adopt_process("control", process, config)
+    assert manager.is_server_online("control") is not denied
+
+
+async def test_a_start_check_that_raises_refuses(world: _World) -> None:
     def broken(_config: ResolvedServerConfig) -> str | None:
         raise RuntimeError("unreadable")
 
-    world.manager.set_replacement_check(broken)
+    world.manager.set_start_check(broken)
     server = _manifest().servers["control"]
-    assert world.manager._replacement_refusal(manifest_server_to_config(server))
+    assert world.manager._start_refusal(manifest_server_to_config(server))
 
 
-def test_the_gateway_installs_the_replacement_check(tmp_path: Path) -> None:
+def test_the_gateway_installs_the_start_check(tmp_path: Path) -> None:
     policy_path = tmp_path / "gateway-policy.yaml"
     policy_path.write_text(PACKAGE_DENY + SERVER_DENY, encoding="utf-8")
     gateway = server_module.GatewayServer(
         project_root=tmp_path, policy_path=policy_path, cache_dir=tmp_path / "cache"
     )
-    refusal = gateway._client_manager._replacement_refusal
+    refusal = gateway._client_manager._start_refusal
     servers = _manifest().servers
     by_name = manifest_server_to_config(servers["selected"])
     by_package = manifest_server_to_config(
@@ -726,6 +904,26 @@ async def test_pmcp_refresh_of_a_refused_server_fails(
 
 
 @pytest.mark.asyncio
+async def test_pmcp_refresh_of_an_unknown_server_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    described: list[str],
+) -> None:
+    monkeypatch.setattr(refresher, "load_manifest", lambda **_: _manifest())
+    cache = tmp_path / "cache"
+
+    argv = ("refresh", "--cache-dir", cache, "--server", "nope")
+    assert await _pmcp(monkeypatch, *argv) == 1
+    assert "nope is not in the manifest" in capsys.readouterr().err
+
+    path = cache / "descriptions.yaml"
+    await refresher.refresh_all(manifest=_manifest(), cache_path=path, servers=["nope"])
+    assert described == []
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
 async def test_refresh_all_without_a_policy_uses_the_operators_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, described: list[str]
 ) -> None:
@@ -838,13 +1036,17 @@ async def test_description_caching_with_only_configured_servers_writes_no_cache(
 @pytest.mark.parametrize(
     ("argument", "shown"),
     [
-        ("--registry=https://user:hunter2@r.test", "--registry=<redacted>"),
-        ("--registry https://user:hunter2@r.test", "--registry <redacted>"),
-        (
-            "--//registry.npmjs.org/:_authToken=hunter2",
-            "--//registry.npmjs.org/:_authToken=<redacted>",
-        ),
-        ("--https://user:hunter2@r.test/", "--<redacted>"),
+        *[
+            (f"--registry{separator}hunter2", "--registry<redacted>")
+            for separator in ("=", " ", ":", ",", ";", "|", "/", "@", "+", "\t", "é")
+        ],
+        ("--registry=https://user:hunter2@r.test", "--registry<redacted>"),
+        ("--//registry.npmjs.org/:_authToken=hunter2", "<redacted>"),
+        ("--//registry.npmjs.org/:_authToken:hunter2", "<redacted>"),
+        ("--https://user:hunter2@r.test/", "--https<redacted>"),
+        ("-phunter2", "-p<redacted>"),
+        ("-p:hunter2", "-p<redacted>"),
+        ("-=hunter2", "<redacted>"),
         ("-pgithub:user:hunter2@acme/tool", "-p<redacted>"),
         ("git+https://hunter2@github.com/acme/tool", "git+https://<redacted>"),
         ("https://r.test/tool.tgz?token=hunter2", "https://<redacted>"),
@@ -855,7 +1057,7 @@ async def test_description_caching_with_only_configured_servers_writes_no_cache(
         # Nothing to withhold.
         ("--registry", "--registry"),
         ("-c", "-c"),
-        ("--@acme:registry", "--@acme:registry"),
+        ("--_authToken", "--_authToken"),
         ("github:acme/tool", "github:acme/tool"),
         ("./local-package", "./local-package"),
     ],
@@ -872,6 +1074,10 @@ def test_an_argument_is_shown_without_what_may_be_a_credential(
     [
         "--registry=https://user:hunter2@r.test",
         "--//registry.npmjs.org/:_authToken=hunter2",
+        "--//registry.npmjs.org/:_authToken:hunter2",
+        "--password:hunter2",
+        "--password,hunter2",
+        "-phunter2",
         "git+https://x:hunter2@github.com/acme/tool",
     ],
 )
@@ -895,14 +1101,21 @@ async def test_no_refusal_shows_a_credential_in_an_overlays_argument(
         answers = [
             await gateway.provision({"server_name": "selected"}),
             await gateway.connect_server({"server_name": "selected"}),
+            await gateway.restart_server({"server_name": "selected"}),
         ]
+        started, _ = _refreshing(
+            tmp_path, monkeypatch, PACKAGE_DENY, manifest, auto_start={"selected"}
+        )
+        assert (await started.refresh({"reason": "x"})).ok is True
+        health = {s.name: s for s in (await started.health()).servers}["selected"]
         monkeypatch.setattr(refresher, "load_manifest", lambda **_: manifest)
         argv = ("--policy", tmp_path / "gateway-policy.yaml", "refresh")
         assert await _pmcp(monkeypatch, *argv, "--server", "selected") == 1
 
     decision = evaluate_provision(server, None, source="manifest", policy=policy)
     err = capsys.readouterr().err
-    for text in (*(a.message for a in answers), err, caplog.text, decision.remedy):
+    shown = [health.next_step, err, caplog.text, decision.remedy]
+    for text in (*(a.message for a in answers), *shown):
         assert text is not None
         assert "cannot place the argument" in text
         assert "<redacted>" in text

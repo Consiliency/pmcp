@@ -596,6 +596,8 @@ async def refresh_all(
         logger.info(f"Not refreshing {len(refused)} servers refused by policy")
         target_servers = [name for name in target_servers if name not in refused]
 
+    known = [name for name in target_servers if name in manifest.servers]
+
     # Refresh each server with bounded concurrency
     new_servers: dict[str, GeneratedServerDescriptions] = {}
     semaphore = asyncio.Semaphore(REFRESH_VERSION_LOOKUP_CONCURRENCY)
@@ -673,7 +675,7 @@ async def refresh_all(
 
     # Save cache. Not when there was nothing to describe and no cache: an empty
     # one would end the gateway's first-launch caching.
-    if target_servers or existing_cache is not None:
+    if known or existing_cache is not None:
         save_descriptions_cache(cache, cache_path)
 
     return cache

@@ -1224,6 +1224,12 @@ async def run_refresh(args: argparse.Namespace) -> None:
     # Refresh descriptions
     manifest = load_manifest()
     servers = [args.server] if args.server else None
+    if servers and manifest.get_server(args.server) is None:
+        print(
+            f"Error: {operator_safe(args.server)} is not in the manifest",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     refused = refused_targets(manifest, servers or list(manifest.servers), policy)
     if args.server in refused:
         print(
