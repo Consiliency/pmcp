@@ -2405,7 +2405,8 @@ def manifest_headers_in_use(
     used when it is auto-started or was provisioned. A configured entry of the
     same name replaces the manifest's and sends its own headers: the manifest's
     key counts only where the gateway refuses to start that entry without it.
-    ``auto_started`` is without the names ``disableAutoStart`` holds.
+    A name that ``disableAutoStart`` holds is not in ``auto_started``, and has
+    no ``legacy_auto_start``.
 
     Only for the entries pmcp ships. One from an overlay is there because
     somebody added it for this machine or project, so it always counts.

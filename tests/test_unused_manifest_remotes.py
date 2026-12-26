@@ -183,9 +183,16 @@ def test_secrets_check_needs_the_key_of_a_used_entry_only(
         assert _check(project)["ok"] is True
 
 
-@pytest.mark.parametrize("switch", [None, "1"])
-def test_a_legacy_auto_start_entry_counts_only_with_its_switch(
-    project: Path, monkeypatch: pytest.MonkeyPatch, switch: str | None
+@pytest.mark.parametrize(
+    ("switch", "disabled", "required"),
+    [(None, False, []), ("1", False, [KEY]), ("1", True, [])],
+)
+def test_a_legacy_auto_start_entry_counts_only_while_it_would_start(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str | None,
+    disabled: bool,
+    required: list[str],
 ) -> None:
     shipped = loader._SHIPPED_MANIFEST_PATH
     document = yaml.safe_load(shipped.read_text())
@@ -193,7 +200,9 @@ def test_a_legacy_auto_start_entry_counts_only_with_its_switch(
     shipped.write_text(yaml.safe_dump(document))
     if switch:
         monkeypatch.setenv("PMCP_LEGACY_MANIFEST_AUTOSTART", switch)
-    assert _check(project)["required_keys"] == ([KEY] if switch else [])
+    if disabled:
+        _user_config(mcpServers={}, disableAutoStart=[NAME])
+    assert _check(project)["required_keys"] == required
 
 
 def test_an_entry_the_operator_added_in_an_overlay_always_counts(

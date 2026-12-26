@@ -110,9 +110,8 @@ def _extract_required_keys(
     configs = load_configs(project_root=project_root)
     # The first of a name wins, as at startup.
     configured_by_name = {cfg.name: cfg for cfg in reversed(configs)}
-    auto_started = load_enabled_auto_start(
-        project_root=project_root
-    ) - load_disabled_auto_start(project_root=project_root)
+    disabled = load_disabled_auto_start(project_root=project_root)
+    auto_started = load_enabled_auto_start(project_root=project_root) - disabled
     provisioned = load_provisioned_registry()
     legacy_auto_start = is_legacy_manifest_auto_start_enabled()
 
@@ -227,7 +226,7 @@ def _extract_required_keys(
             configured_by_name.get(server.name),
             auto_started=auto_started,
             provisioned=provisioned,
-            legacy_auto_start=legacy_auto_start,
+            legacy_auto_start=legacy_auto_start and server.name not in disabled,
         ):
             per_server.setdefault(server.name, set()).update(header_keys)
             all_keys.update(header_keys)
