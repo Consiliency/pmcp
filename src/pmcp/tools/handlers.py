@@ -1745,6 +1745,7 @@ class GatewayTools:
         self,
         config: ResolvedServerConfig,
         found: tuple[ServerConfig | None, bool, ProvisionSource],
+        verb: str,
     ) -> tuple[str, AuthState] | None:
         """Why the package gate forbids starting a registered config: the
         message and auth_state, or ``None``. ``found``: its `_entry_of`."""
@@ -1766,7 +1767,7 @@ class GatewayTools:
             source=source,
             policy=self._policy_manager,
         )
-        return None if decision.allowed else _package_refusal("connect", name, decision)
+        return None if decision.allowed else _package_refusal(verb, name, decision)
 
     def start_refusal(self, config: ResolvedServerConfig) -> StartRefusal | None:
         """`ClientManager.set_start_check`: why the policy forbids a start."""
@@ -1774,7 +1775,9 @@ class GatewayTools:
         if not self._policy_manager.is_server_allowed(config.name):
             found = f"Server '{config.name}' is blocked by policy.", "policy_denied"
         elif config.source == "manifest":
-            found = self._registered_package_refusal(config, self._entry_of(config))
+            # "start": it stands for a connect, a restart and a reconnect.
+            entry = self._entry_of(config)
+            found = self._registered_package_refusal(config, entry, "start")
         if found is None:
             return None
         refusal = StartRefusal(found[0])
@@ -1809,7 +1812,7 @@ class GatewayTools:
             return config, denied(message, "policy_denied")
         found_entry = self._entry_of(config)
         entry = found_entry[0]
-        refusal = self._registered_package_refusal(config, found_entry)
+        refusal = self._registered_package_refusal(config, found_entry, "connect")
         if refusal is not None:
             return config, denied(*refusal)
 

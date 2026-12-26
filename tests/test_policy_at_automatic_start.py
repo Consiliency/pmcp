@@ -628,6 +628,7 @@ async def test_an_entry_denied_while_a_start_is_prepared_is_refused_by_policy(
     assert world.spawned == []
     assert answer.ok is False and answer.auth_state == "policy_denied"
     assert answer.action == ("restart" if door == "restart" else "connect")
+    assert "Refused to start" in answer.message
     assert "@playwright/mcp" in answer.message
     assert "config_changed" not in str(answer)
     if door == "restart":
@@ -1054,12 +1055,15 @@ async def test_description_caching_with_only_configured_servers_writes_no_cache(
         ("user:hunter2@r.test:acme/tool", "<redacted>"),
         ("tool@https://user:hunter2@r.test/", "<redacted>"),
         ("acme/tool#hunter2", "acme/tool<redacted>"),
+        ("file:///tmp/hunter2", "file://<redacted>"),
+        ("hunter2//r.test", "<redacted>"),
         # Nothing to withhold.
         ("--registry", "--registry"),
         ("-c", "-c"),
         ("--_authToken", "--_authToken"),
         ("github:acme/tool", "github:acme/tool"),
         ("./local-package", "./local-package"),
+        ("file:./local-package", "file:./local-package"),
     ],
 )
 def test_an_argument_is_shown_without_what_may_be_a_credential(

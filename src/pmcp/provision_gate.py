@@ -361,7 +361,7 @@ def _denied_remedy(name: str) -> str:
 _WITHHELD = "<redacted>"
 #: A spec with nowhere to hold a credential: ``owner/repo``, ``./dir``.
 _PLAIN_SPEC = re.compile(
-    r"(?:(?:github|gitlab|bitbucket|gist|file):)?[\w.~/\\-]+", re.ASCII
+    r"(?!.*//)(?:(?:github|gitlab|bitbucket|gist|file):)?[\w.~/\\-]+", re.ASCII
 )
 #: ``--registry``, or one short option: in ``-pvalue`` the value has no separator.
 _OPTION_NAME = re.compile(r"--[\w.-]+|-\w", re.ASCII)
