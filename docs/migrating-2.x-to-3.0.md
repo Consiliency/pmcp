@@ -1600,8 +1600,9 @@ start only if the entry runs the manifest's server of that name: the same
 command and arguments apart from a version pin, or the same URL, and no `env`
 value or header of its own that could be a credential. So `linear` through
 `npx mcp-remote`, or `postgres` with its URL in `args`, starts without it.
-`gateway.connect_server`, `gateway.restart_server` and `gateway.provision` ask
-for the key by name alone, as before: `gateway.connect_server` or
+For an entry with a `command`, `gateway.connect_server`, `gateway.restart_server`
+and `gateway.provision` ask for the key by name alone, as before (for one with a
+`url`, up to 4.0.1 only): `gateway.connect_server` or
 `gateway.restart_server` on a running `linear` of that kind stops it and answers
 `missing_auth` when the manifest's key is absent. If the manifest's server works
 without its key, say so in `~/.pmcp/manifest.yaml` and run `gateway.refresh`; see

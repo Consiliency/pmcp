@@ -562,6 +562,10 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 |---|---|
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
+| use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or store a key for one | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
+| have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
+| have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
+| have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
 | have a `packages.denylist` | [package lists](#package-lists-in-the-policy-apply-to-every-start) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
 | have a `resources` deny pattern (4.0.x only) | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
@@ -622,7 +626,8 @@ answer does not say `missing_auth`.
 **Am I affected?** You are if you use one of these servers from pmcp's catalog
 (its manifest), or if a policy names one of their packages. A server you define
 yourself, in your MCP config or as a whole entry in `~/.pmcp/manifest.yaml`,
-keeps its command.
+keeps its command. A `linear` entry without a `command` or `url`
+[no longer starts](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting).
 
 **What changed.**
 
@@ -689,6 +694,296 @@ upgrade: `command` is `uvx`, `args` is `["okta-mcp-server"]`, and the `env` valu
 had set the old one up, the startup log says that the catalog no longer has it.
 
 **How to verify.** `gateway.connect_server` for the server answers `ok: true`.
+
+### Hosted catalog servers use another address, header or key
+
+**Am I affected?** You are if you use one of the servers below from pmcp's catalog
+(its manifest), store one of these keys, or name one of the old packages in a policy.
+A hosted server runs at the vendor, and pmcp starts no program for it.
+
+**What changed.** Up to 4.0.1 pmcp never sent a key to a hosted server of its catalog. Now
+it sends the key to the vendor, in the header the vendor documents.
+
+| Server | After 4.0.1 | Key |
+|---|---|---|
+| `stripe` | Hosted, `https://mcp.stripe.com`. Was `npx -y @stripe/mcp`, which Stripe no longer maintains | `STRIPE_SECRET_KEY`, as before. Put an agent API key in it: from 2027-01-11 Stripe's server refuses full-access secret keys, and restricted keys that are not agent keys |
+| `zapier` | `https://mcp.zapier.com/api/v1/connect` | `ZAPIER_MCP_TOKEN`, a connection token. Was `ZAPIER_MCP_URL` |
+| `databricks` | Connects only through an entry of your own | `DATABRICKS_TOKEN`. Was `DATABRICKS_MCP_URL` |
+| `atlassian-rovo` | `https://mcp.atlassian.com/v2/mcp` | `ATLASSIAN_API_TOKEN` must be a service account API key |
+| `gitlab-duo` | Same address | `GITLAB_TOKEN` must be a fine-grained personal access token with the MCP tool Execute permission |
+| `cloudflare` | `https://mcp.cloudflare.com/mcp` | `CLOUDFLARE_API_TOKEN`, without client IP filtering. `CLOUDFLARE_ACCOUNT_ID` is no longer asked for |
+| `github-remote`, `sentry-remote`, `hugging-face` | Same address | Same variable |
+| `vercel` | Cannot connect: Vercel accepts only a browser sign-in, which pmcp does not support | `VERCEL_TOKEN` is no longer asked for |
+| `salesforce` | Still starts, but Salesforce ended this server on 2026-11-02 | As before |
+| `notion` | Still starts, but Notion no longer maintains this local server | As before |
+
+`linear` is hosted now too; see [the section above](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed).
+Each server's `env_instructions`, which `gateway.request_capability` shows, have the vendor's
+details, such as the permissions a key needs.
+
+**What to do before you install.**
+
+- **`stripe`:** create an agent API key at `https://dashboard.stripe.com/apikeys` and store
+  it with `pmcp secrets set STRIPE_SECRET_KEY --scope user`. That replaces the stored key,
+  so keep the old one if you may go back to 4.0.1.
+- **`stripe` with an `op://` key:** pmcp puts no reference into a remote server's header, so
+  the hosted server does not start (`remote_reference_unsupported`). There are two ways out:
+  store the key itself with the command above, or keep the local server with an entry of your
+  own. The local server can still use the reference, but its package gets no more fixes:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "stripe": {
+        "command": "npx",
+        "args": ["-y", "@stripe/mcp"]
+      }
+    }
+  }
+  ```
+
+- **`zapier`:** create a server at `https://mcp.zapier.com`, generate its token, and store it
+  with `pmcp secrets set ZAPIER_MCP_TOKEN --scope user`. An own entry with your personal
+  Zapier URL keeps working and needs no token.
+- **`databricks`:** store `DATABRICKS_TOKEN` the same way, and add an entry with your
+  workspace's URL to `~/.mcp.json`:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "databricks": {
+        "type": "http",
+        "url": "https://my-workspace.cloud.databricks.com/api/2.0/mcp/sql",
+        "headers": {"Authorization": "Bearer ${DATABRICKS_TOKEN}"}
+      }
+    }
+  }
+  ```
+
+- **`atlassian-rovo`:** `jira` and `confluence` read a personal API token from the same
+  variable, and that token does not work here. To keep it, leave the variable as it is, add
+  `atlassian-rovo` to `servers.denylist` so that it does not send the personal token, and add
+  an entry with another name. Store the base64 text of `email:api_token` as
+  `ATLASSIAN_BASIC_AUTH`:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "atlassian": {
+        "type": "http",
+        "url": "https://mcp.atlassian.com/v2/mcp",
+        "headers": {"Authorization": "Basic ${ATLASSIAN_BASIC_AUTH}"}
+      }
+    }
+  }
+  ```
+
+- **Keys for a self-hosted GitHub, Sentry or GitLab:** when `github-remote`,
+  `sentry-remote` or `gitlab-duo` starts, it sends `GITHUB_PERSONAL_ACCESS_TOKEN`,
+  `SENTRY_AUTH_TOKEN` or `GITLAB_TOKEN` to the vendor's cloud: `api.githubcopilot.com`,
+  `mcp.sentry.dev` or `gitlab.com`. If the variable holds a key for your own server, deny the
+  name in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys this too, so do it first. Leave out a
+  name that an MCP config entry of yours uses: the denylist would stop your entry too, and
+  your entry already takes the catalog server's place:
+
+  <!-- snippet: policy -->
+  ```yaml
+  servers:
+    denylist: ["github-remote", "sentry-remote", "gitlab-duo"]
+  ```
+
+  For a self-managed GitLab, use an entry named `gitlab-duo` instead of the deny:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "gitlab-duo": {
+        "type": "http",
+        "url": "https://gitlab.example.com/api/v4/mcp",
+        "headers": {"Authorization": "Bearer ${GITLAB_TOKEN}"}
+      }
+    }
+  }
+  ```
+
+- **`packages.denylist`:** these names still stop a catalog server: `@stripe/mcp` (`stripe`),
+  `@cloudflare/mcp-server-cloudflare` (`cloudflare`), `@sentry/mcp-server` (`sentry` and
+  `sentry-remote`) and `zapier-mcp` (`zapier`). To use the hosted server, remove such a line
+  **after** the upgrade: until then it is what stops the local package.
+  These no longer match anything in the catalog, so deny the server under `servers` instead:
+  `@github/github-mcp-server` (`github-remote`), `@vercel/mcp-server` (`vercel`),
+  `@atlassian/rovo-mcp` (`atlassian-rovo`), `@huggingface/mcp-server` (`hugging-face`),
+  `gitlab-duo-mcp` (`gitlab-duo`) and `databricks-managed-mcp` (`databricks`).
+- **`~/.pmcp/manifest.yaml`:** `server_env` and `server_version` lines have no effect on a
+  hosted server, and pmcp logs a warning. If you use the hosted `stripe`, `cloudflare` or
+  `linear`, remove them **after** the upgrade, because 4.0.1 still uses them. If you keep a local
+  server with an entry of your own, keep `server_env`, which still reaches it, and write the
+  version in the entry's `args`.
+- **`vercel`:** take it out of `autoStart`.
+- **`tools` patterns:** the hosted `stripe` and `cloudflare` servers can have other tool names
+  than the local ones. Check the patterns that name them.
+
+**How to verify.** After the upgrade, `gateway.connect_server` for each server you use answers
+`ok: true`, except for `vercel`, which cannot connect. `pmcp secrets check` lists a missing key
+only for a server that is in `autoStart`, was provisioned or has an entry that needs it.
+
+### An entry pmcp cannot use keeps a hosted server from starting
+
+**Am I affected?** You are if one of your MCP config files has an entry with the name of a
+hosted catalog server that has no `command` and no `url`, or that pmcp cannot use for another
+reason. You are too if such a file cannot be read or parsed. The hosted names are
+`atlassian-rovo`, `cloudflare`, `databricks`, `excalidraw`, `github-remote`, `gitlab-duo`,
+`hugging-face`, `linear`, `sentry-remote`, `stripe`, `vercel` and `zapier`. The files are
+`~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and the one from `-c` or
+`PMCP_CONFIG`.
+
+**What changed.** Up to 4.0.1 a `stripe`, `cloudflare` or `linear` entry with only `env` or
+`args` was added to the command the catalog had. The catalog has no command for them now. pmcp
+does not start the hosted server in place of your entry either, because that would use the key
+from your store, not the one in `env`. So nothing starts under that name:
+
+| Reason | When | What to write |
+|---|---|---|
+| `command_required` | The entry has `env`, `args`, `cwd` or a local `type`, and no `command` | The full `command` and `args`, or remove the entry to use the hosted server |
+| `entry_unusable` | pmcp cannot use the entry: for example only `headers`, an unknown `type`, a remote `type` without `url`, or a number in `env` | `command` and `args`, or `"type": "http"` and `url`, or remove the entry |
+| `config_unreadable` | The file cannot be read or is not valid JSON, for example because it has comments. This holds every hosted server that sends a key | A valid file |
+
+An empty entry (`{}`) leaves the name to the hosted server. So does an empty or missing file.
+If another config file has an entry of that name that pmcp can use, pmcp uses that one, except
+after a `command_required` entry in an earlier file: the project's comes first, then yours, then
+the one from `-c`. A project file you have not approved is ignored, so approve it
+again after an edit: until then, the hosted server can start under the name of one of its
+entries.
+
+These answers show the reason and what to write:
+
+- A call that would start the server fails with `auth_state: "credential_unavailable"`.
+  `gateway.connect_server`, for example, gives `credential_reason` and `next_step`.
+- `gateway.health`, `gateway.config_status` and `pmcp status` show the server as not started,
+  and `pmcp config status` as `skipped`.
+- `pmcp secrets check` lists it under `unavailable_servers`, with `ok: false`.
+- `pmcp doctor` prints a `[FAIL]` line and exits 1. For `entry_unusable` it also says what is
+  wrong with the entry.
+
+**What to do before you install.** Complete each such entry. 4.0.1 accepts both forms below
+too, with one exception for the second. For a restricted key with the local server, write the whole command. If your entry had
+`args`, put them after the package name:
+
+<!-- snippet: mcp-json -->
+```json
+{
+  "mcpServers": {
+    "stripe": {
+      "command": "npx",
+      "args": ["-y", "@stripe/mcp"],
+      "env": {"STRIPE_SECRET_KEY": "rk_replace-with-your-restricted-key"}
+    }
+  }
+}
+```
+
+For a restricted key with the hosted server, name a variable of your own in `headers`, and
+store the key with `pmcp secrets set STRIPE_AGENT_KEY --scope user`. pmcp does not use the
+`env` of a remote entry:
+
+<!-- snippet: mcp-json -->
+```json
+{
+  "mcpServers": {
+    "stripe": {
+      "type": "http",
+      "url": "https://mcp.stripe.com",
+      "headers": {"Authorization": "Bearer ${STRIPE_AGENT_KEY}"}
+    }
+  }
+}
+```
+
+With this form, 4.0.1 still wants a `STRIPE_SECRET_KEY` in your store for
+`gateway.connect_server` and `autoStart`, though it does not send it. If you have none, add the
+entry after the upgrade.
+
+The package for a local `cloudflare` server is `@cloudflare/mcp-server-cloudflare`. For
+`linear`, use the hosted server. After the upgrade, run `gateway.refresh` when you have changed
+an entry. If a hosted server already runs, a refresh stops it when it finds
+`command_required` or `entry_unusable`, and leaves it running for `config_unreadable`.
+
+**How to verify.** `pmcp secrets check` answers with an empty `unavailable_servers`, and
+`pmcp doctor` prints no `[FAIL] config` line. Neither reads a file you pass with `-c`. For that
+one, run `pmcp -c FILE config status`, which shows such an entry as `skipped`.
+
+### Entries with `"type": "stdio"` load
+
+**Am I affected?** You are if an MCP config file that pmcp reads has an entry with
+`"type": "stdio"`, as `claude mcp add` writes it, or one with a value of the wrong type, such as
+a number in `env`.
+
+**What changed.** Up to 4.0.1 pmcp ignored an entry with `"type": "stdio"`, and used the
+catalog's server if it had one of that name. Now it reads the entry as a local server, so
+servers you have not seen in pmcp before can appear, and your own entry takes the place of a
+catalog server with its name. One value of the wrong type used to disable every server in its
+file. Now it disables only its own entry, and the others load.
+
+The new servers follow the rules for every local server. They start at their first use, or at
+launch if they are in `autoStart`. A project's `.mcp.json` still needs your approval, but one
+that you approved before and have not changed since stays approved.
+
+**What to do before you install.** Look for such entries:
+
+```bash
+grep -n '"stdio"' ~/.mcp.json ~/.claude/.mcp.json .mcp.json
+```
+
+Search the file from `-c` or `PMCP_CONFIG` too, if you use one. The search does not find a file
+that 4.0.1 rejects for a value of the wrong type. Its log names such a file:
+`grep -E 'Failed to parse config|Ignoring malformed config' ~/.pmcp/logs/gateway.log`.
+
+To keep one out of pmcp, remove it from the file, or deny its name if another program needs
+the file:
+
+<!-- snippet: policy -->
+```yaml
+servers:
+  denylist: ["my-other-server"]
+```
+
+Also remove an entry that starts pmcp itself.
+
+**How to verify.** `pmcp config status` lists the configured servers, also those your policy
+denies. `gateway.health` shows a denied one as `offline`, with `policy_denied`.
+
+### The key from your store is added to an entry with only the catalog's URL
+
+**Am I affected?** You are if an MCP config file has an entry with the name and exactly the
+URL of a hosted catalog server. `excalidraw` and `vercel` are not affected: the catalog
+has no key for them.
+
+**What changed.** Up to 4.0.1 pmcp sent only the headers the entry had. Now it adds the
+catalog's header, with the key from your store, if the entry has:
+
+- the catalog's URL, character for character;
+- no header that the catalog does not have, and none with another value; and
+- no other field than `type`, `url`, `headers` and `trust_tool_hints`.
+
+Such an entry needs the key: without it, nothing starts and the answer is `missing_auth`. An
+`op://` reference is refused, as for the catalog's own entry.
+
+Otherwise pmcp adds nothing and does not ask for the catalog's key. That is so for another URL,
+a header of its own, any other field, such as `env` or `oauth`, or an entry that the file has
+more than once. If the entry has the catalog's URL and no header, and one of the last two is
+the reason, the log says so.
+
+**What to do before you install.** To send another key than the one in your store, write the
+header yourself, as in the hosted `stripe` example
+[above](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting). To send no key, give the
+entry another name.
+
+**How to verify.** `gateway.connect_server` answers `ok: true`. `pmcp secrets check` lists the
+catalog's variable under the server's name only if the entry needs it.
 
 ### Package lists in the policy apply to every start
 
@@ -885,10 +1180,27 @@ in an error.
 
   With nothing to describe and no cache yet, it writes no file. Fix the server name or
   the policy that your script passes before you upgrade.
-- **`pmcp doctor` exits 1 when your user config, or the file `PMCP_CONFIG`
-  names, cannot be read or is not valid JSON**, unless a config read before it
-  sets `op_path`. Until you fix the file and run `gateway.refresh`, every `op://`
-  reference is refused with `op_path_unknown`.
+- **`pmcp doctor` exits 1 when a config file cannot be read or is not valid JSON**:
+  your user config, the file `PMCP_CONFIG` names, or a project's file you approved.
+  An empty or missing file does not count. Until you fix your user config or that
+  `PMCP_CONFIG` file and run `gateway.refresh`, every `op://` reference is refused with
+  `op_path_unknown`, unless a config read before it sets `op_path`. It also exits 1
+  when [an entry keeps a hosted server from starting](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting).
+- **`pmcp secrets check` can answer `ok: false` where it said `true`.** The new
+  `unavailable_servers` names each server that cannot start because of a config
+  entry or file, with `reason` and `next_step`. `missing_keys` now also has the key of a
+  hosted catalog server that is in `autoStart` or that you provisioned. The exit
+  status stays 0, so read `ok`.
+- **`pmcp secrets migrate-op` refuses the key of a hosted catalog server you use**, with
+  `remote_reference_unsupported`: one that is in `autoStart`, provisioned or
+  running, or that has an entry with only the catalog's URL. In 4.0.1 the catalog
+  named no header, so the key could move. A hosted server you do not use does not stop the move. The key's `notes` name it
+  under `unused_catalog_servers`, or under `blocked_catalog_servers` if an entry of
+  yours keeps it from starting: to use that server later, store the plain value again. The
+  command also refuses everything, with `provisioned_unreadable`, when
+  `~/.config/pmcp/provisioned.json` cannot be read or is not valid. Restart the
+  gateway on the new version first: the command also asks the running gateway which
+  keys its remote servers send, and an older one answers for its own catalog.
 - **A login in `PMCP_GATEWAY_URL` is no longer sent to `/health`** by
   `pmcp doctor`, `pmcp secrets migrate-op` and `pmcp secrets set` with an
   `op://` value. If a proxy asks for it, set `PMCP_GATEWAY_URL` to the gateway's
@@ -988,6 +1300,21 @@ limit from this section work there too. These things do not:
   `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in your denylist. If
   you do not want those packages to run, add the five servers to `servers.denylist`
   before you restart.
+- `stripe` runs `npx -y @stripe/mcp` again, with `STRIPE_SECRET_KEY`. If you had that package,
+  or `@cloudflare/mcp-server-cloudflare`, in `packages.denylist` and removed it, put the line
+  back first. Restore `server_env` and `server_version` lines that you removed.
+- 4.0.1 sends no key to the other hosted servers. `zapier` asks for `ZAPIER_MCP_URL` and
+  `databricks` for `DATABRICKS_MCP_URL`, also when you have your own entry with that name:
+  `gateway.connect_server` and `autoStart` then need the variable, a tool call does not. The
+  same holds for `STRIPE_SECRET_KEY` and your own `stripe` entry with a `url`. Give your entry
+  another name to avoid that.
+- An entry with only the catalog's URL sends no key there. Write its `headers` yourself.
+- Entries with `"type": "stdio"` are ignored again, and a catalog server of the same name
+  starts instead. Take the `type` out: an entry with a `command` works without it in every
+  version.
+- An entry pmcp cannot use, or a file it cannot read, no longer keeps the catalog's
+  server of that name from starting, and one value of the wrong type disables every
+  server in its file. Entries with their full `command` and `args` work in both versions.
 - `packages.denylist` does not stop a server that pmcp starts by itself: at launch,
   in `gateway.refresh`, at a first tool call or in an automatic reconnect. Deny such
   a server under `servers` before you restart. Taking it out of `autoStart` is not
