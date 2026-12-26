@@ -518,7 +518,7 @@ def _matches_source(quote: str) -> bool:
 
 
 _PREFIXES = re.compile(
-    r"^(?:\[(?:WARNING|ERROR|INFO|PINNED|FAILED)\] |\[[0-9T:-]+\] \[[A-Z]+\] |Error: |Fatal error: |(?:WARN )?[a-z]+(?:_[a-z]+)+: )"
+    r"^(?:\[(?:WARNING|ERROR|INFO|PINNED|FAILED)\] |\[[0-9T:-]+\] \[[A-Z]+\] |[Ee]rror: |Fatal error: |(?:WARN )?[a-z]+(?:_[a-z]+)+: )"
 )
 _MESSAGE_START = re.compile(r"^[A-Z\[][A-Za-z\[]")
 _CODE_IDENTIFIER = re.compile(
