@@ -3422,7 +3422,10 @@ class ClientManager:
         if isinstance(failure, _StartInterrupted):
             return overtaken(f"Failed to connect to {server_name}: {_INTERRUPTED}")
         if isinstance(failure, _StartDenied):
-            return overtaken(failure.refusal)
+            try:
+                raise failure
+            except _StartDenied as denied:
+                return overtaken(denied.refusal)
         if isinstance(failure, _ConfigReplaced):
             return replaced()
         if failure is not None:
