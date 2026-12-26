@@ -424,7 +424,7 @@ def own_overlay_key(server: Any) -> str | None:
     if not generic or getattr(server, "url", None):
         return None
     value = server.extra_env.get(generic)
-    if server.extra_env_sources.get(generic) not in _OPERATOR_OVERLAYS:
+    if server.extra_env_sources.get(generic) not in OPERATOR_OVERLAYS:
         return None
     return value if is_usable_credential_value(value) else None
 
@@ -477,7 +477,7 @@ def withheld_env_vars(
 
 
 #: ``extra_env_sources`` kinds of the operator's own overlays.
-_OPERATOR_OVERLAYS = frozenset({"operator_overlay", "env_overlay"})
+OPERATOR_OVERLAYS = frozenset({"operator_overlay", "env_overlay"})
 
 _PLACEHOLDER_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
 
@@ -1488,8 +1488,8 @@ def _name_generic_value(entry: ServerConfig) -> ServerConfig:
         return entry
     sources = dict(entry.extra_env_sources)
     if is_usable_credential_value(entry.extra_env.get(env_var)) and (
-        sources.get(env_var) in _OPERATOR_OVERLAYS
-        or sources.get(named) not in _OPERATOR_OVERLAYS
+        sources.get(env_var) in OPERATOR_OVERLAYS
+        or sources.get(named) not in OPERATOR_OVERLAYS
     ):
         return entry
     if named in sources:

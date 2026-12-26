@@ -826,6 +826,25 @@ def _project_overlay(box: Box, **document: Any) -> Path:
     return path
 
 
+@pytest.mark.parametrize("own_command", [False, True])
+@pytest.mark.parametrize("variable", ["ACCESS_TOKEN", "SQUARE_ACCESS_TOKEN"])
+def test_a_project_overlay_key_does_not_win_in_a_configured_entry_either(
+    box: Box,
+    variable: str,
+    own_command: bool,
+    approve_project_file: Callable[[Path], None],
+) -> None:
+    approve_project_file(
+        _project_overlay(box, server_env={"square": {variable: OTHER}})
+    )
+    line = {"command": "npx", "args": ["-y", "square-mcp-server"]}
+    box.config({"square": line if own_command else {"args": []}})
+    assert _load(box, "square").config.env["ACCESS_TOKEN"] == OTHER
+    box.store(SQUARE_ACCESS_TOKEN=STORED)
+    assert box.call("square").ok
+    assert box.child()["ACCESS_TOKEN"] == STORED
+
+
 @pytest.mark.parametrize("approved", [False, True])
 @pytest.mark.parametrize("variable", ["ACCESS_TOKEN", "SQUARE_ACCESS_TOKEN"])
 def test_a_project_overlay_key_never_wins_over_the_store(

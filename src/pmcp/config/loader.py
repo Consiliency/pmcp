@@ -1512,20 +1512,29 @@ def _missing_manifest_env(
 
 
 def _credential_variables(
-    manifest_server: "ManifestServerConfig",
-    own: LocalMcpServerConfig,
-    env: Mapping[str, str],
+    manifest_server: "ManifestServerConfig", own: LocalMcpServerConfig
 ) -> tuple[str, ...]:
-    """The variables a configured entry gets its looked-up key under. ``env`` is
-    what it has without one; none are left if it has a key of its own.
+    """The variables a configured entry gets its looked-up key under: none if
+    the entry, or the manifest for it, sets a key.
 
     For a server with a generic variable, an entry with its own command may
     read the specific name (the only one pmcp passed up to 4.0.1), so it gets
     both. If it runs another program, each is filled only where it has no value.
     """
-    from pmcp.manifest.loader import generic_env_var, is_usable_credential_value
+    from pmcp.manifest.loader import (
+        OPERATOR_OVERLAYS,
+        generic_env_var,
+        is_usable_credential_value,
+    )
 
     env_var, specific = manifest_server.env_var or "", manifest_server.secret_key or ""
+    env = {**_missing_manifest_env(manifest_server, own), **(own.env or {})}
+    if generic_env_var(manifest_server):
+        # A key in a project overlay does not win over the store
+        # (``own_overlay_key``).
+        for name in {env_var, specific} - set(own.env or {}):
+            if manifest_server.extra_env_sources.get(name) not in OPERATOR_OVERLAYS:
+                env.pop(name, None)
     if generic_env_var(manifest_server) and not _runs_the_catalogs_program(
         manifest_server, own
     ):
@@ -1599,7 +1608,7 @@ def _merge_manifest_defaults(
     if manifest_server and manifest_server.env_var:
         from pmcp.manifest.loader import credential_lookup_keys
 
-        filled = _credential_variables(manifest_server, config, merged.env or {})
+        filled = _credential_variables(manifest_server, config)
         # A local stdio server's env is passed verbatim — ${VAR}/$VAR placeholders
         # are NOT expanded (only remote headers are). So a pmcp-init-style
         # {"API_TOKEN": "${API_TOKEN}"} (or a hand-authored "$API_TOKEN") is a
@@ -2548,15 +2557,17 @@ def _configured_credential_lookup(
     own_env = (own.env if isinstance(own, LocalMcpServerConfig) else None) or {}
     filled: tuple[str, ...] = ()
     if isinstance(own, LocalMcpServerConfig):
-        # What the entry sets, and what is merged from the manifest (an
-        # overlay's ``server_env``), as for the merge.
-        definition = {**_missing_manifest_env(manifest_server, own), **own_env}
-        filled = _credential_variables(manifest_server, own, definition)
+        filled = _credential_variables(manifest_server, own)
         if not filled:
             return None
+        # Not needed next to a project overlay's key, as for the manifest's own
+        # server (`_manifest_server_to_config`).
+        own_env = {**_missing_manifest_env(manifest_server, own), **own_env}
     required = (
         configured_requires_credential(manifest_server, entry)
-        and not any(is_usable_credential_value(own_env.get(key)) for key in keys)
+        and not any(
+            is_usable_credential_value(own_env.get(key)) for key in (*keys, env_var)
+        )
         and _runs_the_manifests_server(manifest_server, entry)
     )
     if not isinstance(entry.config, LocalMcpServerConfig):

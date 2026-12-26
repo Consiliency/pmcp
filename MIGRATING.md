@@ -1177,7 +1177,8 @@ send a message to every follower of your account.
   `pmcp secrets set LINE_CHANNEL_ACCESS_TOKEN --scope user`.
 - **A key that you write yourself,** in the `env` of an MCP config entry or in `server_env` in
   `~/.pmcp/manifest.yaml`, is used under either name and wins over the store. If both names are
-  set, the one the server reads counts. Up to 4.0.1 a stored key replaced `SQUARE_ACCESS_TOKEN`
+  set, the one the server reads counts. A project's own `.pmcp/manifest.yaml` cannot replace a
+  stored key that way. Up to 4.0.1 a stored key replaced `SQUARE_ACCESS_TOKEN`
   or `LINE_CHANNEL_ACCESS_TOKEN` in `server_env`, so delete an old key there.
 - **Your own entry that runs another program:** it still gets the old name from your store, and
   now the key under the other name too. If you export that other name, or set it in the entry's
