@@ -258,6 +258,10 @@ def _remote_header_names(
     """Every ``${NAME}`` a remote server's headers use, in every config
     source and in the manifest. Names only.
 
+    The manifest's count whether or not the operator uses the server: an agent
+    may provision any of them later, and it could not be started with a
+    reference in its header.
+
     A source that exists and cannot be read refuses the run: what its remote
     servers use is unknown. (A project file that is not approved is not
     served, and not read.)

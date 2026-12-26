@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
-from pmcp.config.loader import load_configs
+from pmcp.config.loader import (
+    is_legacy_manifest_auto_start_enabled,
+    load_configs,
+    load_disabled_auto_start,
+    load_enabled_auto_start,
+    load_provisioned_registry,
+    manifest_headers_in_use,
+)
 from pmcp.env_store import (
     CredentialUnavailableError,
     check_store_write,
@@ -95,8 +102,18 @@ def _extract_required_keys(
     credential_fallbacks maps a required namespaced storage key to the legacy
     runtime env_var that also satisfies it — so `pmcp secrets check` accepts a
     credential stored under either the namespaced secret_key or the legacy key.
+
+    The variables in a shipped manifest entry's headers are required only while
+    the operator uses that server (``manifest_headers_in_use``): pmcp ships
+    many, and a key for one nobody uses is not missing.
     """
     configs = load_configs(project_root=project_root)
+    # The first of a name wins, as at startup.
+    configured_by_name = {cfg.name: cfg for cfg in reversed(configs)}
+    disabled = load_disabled_auto_start(project_root=project_root)
+    auto_started = load_enabled_auto_start(project_root=project_root) - disabled
+    provisioned = load_provisioned_registry()
+    legacy_auto_start = is_legacy_manifest_auto_start_enabled()
 
     try:
         manifest_by_name = _manifest_for(project_root).servers
@@ -204,7 +221,13 @@ def _extract_required_keys(
             continue
         if manifest_metadata:
             auth_metadata_by_server.setdefault(server.name, manifest_metadata)
-        if header_keys:
+        if header_keys and manifest_headers_in_use(
+            server,
+            configured_by_name.get(server.name),
+            auto_started=auto_started,
+            provisioned=provisioned,
+            legacy_auto_start=legacy_auto_start and server.name not in disabled,
+        ):
             per_server.setdefault(server.name, set()).update(header_keys)
             all_keys.update(header_keys)
 

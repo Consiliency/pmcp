@@ -138,14 +138,21 @@ def shipped_env_var(name: object, env_var: object) -> str | None:
     return env_var if entry.get("env_var") == env_var else None
 
 
+#: Names pmcp shipped an entry for and has removed. They are pmcp's own words,
+#: so a log line may show them, as it shows a shipped name.
+REMOVED_ENTRY_NAMES = frozenset({"okta"})
+
+
 def _server_label(name: object) -> str:
     """How a version-pin log line names a server (Consiliency/pmcp#294 piece 1).
 
-    A name pmcp's SHIPPED manifest defines is shown; any other name is an
+    A name pmcp's SHIPPED manifest defines, or once did, is shown; any other is an
     overlay's own key, which could be anything an operator pasted (a token),
     so it is never shown. No grammar decides this: only the shipped list does.
     """
-    if isinstance(name, str) and name in _shipped_manifest_entries():
+    if isinstance(name, str) and (
+        name in _shipped_manifest_entries() or name in REMOVED_ENTRY_NAMES
+    ):
         return f"server '{name}'"
     return "an overlay server (name not shown)"
 

@@ -1,0 +1,522 @@
+# npm and PyPI packages that src/pmcp/manifest/manifest.yaml may name in an npx
+# or uvx command. tests/test_manifest_packages.py fails when an entry names a
+# package that is not here, so a new or renamed package needs a review first.
+#
+# Before adding one, check the registry and the vendor's own docs or repository:
+# - the package exists, and is the one the vendor (or, where there is no vendor
+#   server, the project's author) tells people to run;
+# - `publisher` is who can publish it: the npm scope, or for an unscoped npm
+#   package or a PyPI project the registry accounts;
+# - `reviewed` is the day you checked.
+#
+# status:
+#   ok          the registry serves it
+#   deprecated  the registry serves it, marked deprecated by its publisher
+#   missing     the registry has no such package. Allowed only in the `install`
+#               lines of an entry with a `url`: pmcp connects to that URL and
+#               does not run the lines.
+#
+# The first list was made from a registry check of every entry. It records that
+# a package existed and who published it that day. It does not say that a
+# package is the vendor's own: several entries use a community server.
+packages:
+  - package: "@aashari/mcp-server-atlassian-confluence"
+    registry: npm
+    publisher: "npm scope @aashari"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@aashari/mcp-server-atlassian-jira"
+    registry: npm
+    publisher: "npm scope @aashari"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@apify/actors-mcp-server"
+    registry: npm
+    publisher: "npm scope @apify"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@atlassian/rovo-mcp"
+    registry: npm
+    publisher: null
+    reviewed: "2026-12-26"
+    status: missing
+  - package: "@azure-devops/mcp"
+    registry: npm
+    publisher: "npm scope @azure-devops"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@azure/mcp"
+    registry: npm
+    publisher: "npm scope @azure"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@benborla29/mcp-server-mysql"
+    registry: npm
+    publisher: "npm scope @benborla29"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@brightdata/mcp"
+    registry: npm
+    publisher: "npm scope @brightdata"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@browserbasehq/mcp-server-browserbase"
+    registry: npm
+    publisher: "npm scope @browserbasehq"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@circleci/mcp-server-circleci"
+    registry: npm
+    publisher: "npm scope @circleci"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@cloudflare/mcp-server-cloudflare"
+    registry: npm
+    publisher: "npm scope @cloudflare"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@dynatrace-oss/dynatrace-mcp-server"
+    registry: npm
+    publisher: "npm scope @dynatrace-oss"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@elastic/mcp-server-elasticsearch"
+    registry: npm
+    publisher: "npm scope @elastic"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@eslint/mcp"
+    registry: npm
+    publisher: "npm scope @eslint"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@github/github-mcp-server"
+    registry: npm
+    publisher: null
+    reviewed: "2026-12-26"
+    status: missing
+  - package: "@heroku/mcp-server"
+    registry: npm
+    publisher: "npm scope @heroku"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@hexsleeves/tailscale-mcp-server"
+    registry: npm
+    publisher: "npm scope @hexsleeves"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@hubspot/mcp-server"
+    registry: npm
+    publisher: "npm scope @hubspot"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@huggingface/mcp-server"
+    registry: npm
+    publisher: null
+    reviewed: "2026-12-26"
+    status: missing
+  - package: "@ivotoby/contentful-management-mcp-server"
+    registry: npm
+    publisher: "npm scope @ivotoby"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@k-jarzyna/mcp-miro"
+    registry: npm
+    publisher: "npm scope @k-jarzyna"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@line/line-bot-mcp-server"
+    registry: npm
+    publisher: "npm scope @line"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@mailgun/mcp-server"
+    registry: npm
+    publisher: "npm scope @mailgun"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@mapbox/mcp-server"
+    registry: npm
+    publisher: "npm scope @mapbox"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@mauricio.wolff/mcp-obsidian"
+    registry: npm
+    publisher: "npm scope @mauricio.wolff"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-aws-kb-retrieval"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-brave-search"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-everart"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-filesystem"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@modelcontextprotocol/server-gdrive"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-github"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-gitlab"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-google-maps"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-memory"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@modelcontextprotocol/server-postgres"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-puppeteer"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@modelcontextprotocol/server-sequential-thinking"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@modelcontextprotocol/server-slack"
+    registry: npm
+    publisher: "npm scope @modelcontextprotocol"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@mux/mcp"
+    registry: npm
+    publisher: "npm scope @mux"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@notionhq/notion-mcp-server"
+    registry: npm
+    publisher: "npm scope @notionhq"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@openbnb/mcp-server-airbnb"
+    registry: npm
+    publisher: "npm scope @openbnb"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@paypal/agent-toolkit"
+    registry: npm
+    publisher: "npm scope @paypal"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@perplexity-ai/mcp-server"
+    registry: npm
+    publisher: "npm scope @perplexity-ai"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@pinecone-database/mcp"
+    registry: npm
+    publisher: "npm scope @pinecone-database"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@playwright/mcp"
+    registry: npm
+    publisher: "npm scope @playwright"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@postman/postman-mcp-server"
+    registry: npm
+    publisher: "npm scope @postman"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@railway/mcp-server"
+    registry: npm
+    publisher: "npm scope @railway"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@roychri/mcp-server-asana"
+    registry: npm
+    publisher: "npm scope @roychri"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@salesforce/mcp"
+    registry: npm
+    publisher: "npm scope @salesforce"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@sentry/mcp-server"
+    registry: npm
+    publisher: "npm scope @sentry"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@shinzolabs/coinmarketcap-mcp"
+    registry: npm
+    publisher: "npm scope @shinzolabs"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@shopify/dev-mcp"
+    registry: npm
+    publisher: "npm scope @shopify"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@storybook/mcp"
+    registry: npm
+    publisher: "npm scope @storybook"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@stripe/mcp"
+    registry: npm
+    publisher: "npm scope @stripe"
+    reviewed: "2026-12-26"
+    status: deprecated
+  - package: "@supabase/mcp-server-supabase"
+    registry: npm
+    publisher: "npm scope @supabase"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@taazkareem/clickup-mcp-server"
+    registry: npm
+    publisher: "npm scope @taazkareem"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@todoist/mcp"
+    registry: npm
+    publisher: "npm scope @todoist"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@twilio-alpha/mcp"
+    registry: npm
+    publisher: "npm scope @twilio-alpha"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@upstash/context7-mcp"
+    registry: npm
+    publisher: "npm scope @upstash"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@vercel/mcp-server"
+    registry: npm
+    publisher: null
+    reviewed: "2026-12-26"
+    status: missing
+  - package: "@winor30/mcp-server-datadog"
+    registry: npm
+    publisher: "npm scope @winor30"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "@xeroapi/xero-mcp-server"
+    registry: npm
+    publisher: "npm scope @xeroapi"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "airtable-mcp-server"
+    registry: npm
+    publisher: "npm accounts domdomegg"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "argocd-mcp"
+    registry: npm
+    publisher: "npm accounts akuitybot, alexander-akuity, jessesuen, jiachengxu, ken-akuity"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "chrome-devtools-mcp"
+    registry: npm
+    publisher: "npm accounts google-wombot, mathias, orkon"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "cloudinary-mcp-server"
+    registry: npm
+    publisher: "npm accounts yoavniran"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "exa-mcp-server"
+    registry: npm
+    publisher: "npm accounts kesku, theishangoswami, wlue"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "figma-mcp"
+    registry: npm
+    publisher: "npm accounts mjd"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "firecrawl-mcp"
+    registry: npm
+    publisher: "npm accounts hello_sideguide, mogery"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "hyperbrowser-mcp"
+    registry: npm
+    publisher: "npm accounts a_harmless_pyro, leoscope, shrisukhani"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "jina-mcp-tools"
+    registry: npm
+    publisher: "npm accounts psycharch"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "langfuse-mcp"
+    registry: npm
+    publisher: "npm accounts hugoles"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-server-kubernetes"
+    registry: npm
+    publisher: "npm accounts flux159"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mongodb-mcp-server"
+    registry: npm
+    publisher: "npm accounts dbx-node, devtools-npm-user, devtoolsbot, jarjee, kristina.stefano, mcasimir, mongo-j, nbbeeken, satyasinha"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "neonctl"
+    registry: npm
+    publisher: "npm accounts amitdahan, atilaz, jawj, neonteam, pffigueiredo, shridharneon"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "square-mcp-server"
+    registry: npm
+    publisher: "npm accounts block-oss-releases"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "tavily-mcp"
+    registry: npm
+    publisher: "npm accounts dustinpulver, guyhartstein, konstantintzt, lakshyaag-tavily, manisrinivasan2k1, mayramati, parakhjaggi, tomer-yaacoby, yashbtavily, yashwanth-alapati"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "telnyx-mcp"
+    registry: npm
+    publisher: "npm accounts team-telnyx"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "webflow-mcp-server"
+    registry: npm
+    publisher: "npm accounts webflow-bot"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "wordpress-mcp-server"
+    registry: npm
+    publisher: "npm accounts horosheff"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "browser-use"
+    registry: pypi
+    publisher: "PyPI accounts gregpr07"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "chroma-mcp"
+    registry: pypi
+    publisher: "PyPI accounts jeff_chroma"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "dbt-mcp"
+    registry: pypi
+    publisher: "PyPI accounts fishtown-analytics"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "elevenlabs-mcp"
+    registry: pypi
+    publisher: "PyPI accounts JacekDuszenko2, elevenlabs-paulasjes, louisjjordan"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "excel-mcp-server"
+    registry: pypi
+    publisher: "PyPI accounts harismusa"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "hass-mcp"
+    registry: pypi
+    publisher: "PyPI accounts voska"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "index-it-mcp"
+    registry: pypi
+    publisher: "PyPI accounts ViperJuice"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-clickhouse"
+    registry: pypi
+    publisher: "PyPI accounts mshustov, peerdb"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-grafana"
+    registry: pypi
+    publisher: "PyPI accounts grafana-machine-learning"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-neo4j-cypher"
+    registry: pypi
+    publisher: "PyPI accounts neo4j-labs"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-server-fetch"
+    registry: pypi
+    publisher: "PyPI accounts cliffhall, dsp, jspahrsummers, olaservo"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-server-git"
+    registry: pypi
+    publisher: "PyPI accounts cliffhall, dsp, jspahrsummers, olaservo"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-server-qdrant"
+    registry: pypi
+    publisher: "PyPI accounts generall, lukawski.kacper"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-server-sqlite"
+    registry: pypi
+    publisher: "PyPI accounts dsp, jspahrsummers"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "mcp-server-time"
+    registry: pypi
+    publisher: "PyPI accounts cliffhall, dsp, jspahrsummers, olaservo"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "meilisearch-mcp"
+    registry: pypi
+    publisher: "PyPI accounts meili-bot"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "pangram-mcp"
+    registry: pypi
+    publisher: "PyPI accounts ViperJuice"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "plane-mcp-server"
+    registry: pypi
+    publisher: "PyPI accounts makeplane"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "redis-mcp-server"
+    registry: pypi
+    publisher: "PyPI accounts RedisLabs, dmaier-redislabs"
+    reviewed: "2026-12-26"
+    status: ok
+  - package: "snowflake-labs-mcp"
+    registry: pypi
+    publisher: "PyPI accounts sfc-gh-jsummer"
+    reviewed: "2026-12-26"
+    status: ok
