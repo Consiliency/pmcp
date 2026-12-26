@@ -889,6 +889,73 @@ async def test_update_server_still_probes_an_unpinned_manifest_server(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "probe"),
+    [
+        (
+            ["-y", "-p", "@todoist/mcp", "todoist-mcp"],
+            ["-p", "@todoist/mcp@latest", "todoist-mcp"],
+        ),
+        (["-p", "@x/mcp", "-y", "x-bin", "stdio"], ["-p", "@x/mcp@latest", "x-bin"]),
+        (["--package", "@x/mcp@latest", "x-bin"], ["-p", "@x/mcp@latest", "x-bin"]),
+        (["--package=@x/mcp", "--", "x-bin"], ["-p", "@x/mcp@latest", "x-bin"]),
+        # After the package slot, `-p` is the server's own option.
+        (["-y", "@x/mcp", "-p", "8080"], ["@x/mcp@latest"]),
+    ],
+)
+async def test_the_update_probe_runs_the_command_the_entry_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    npm_tables: None,
+    args: list[str],
+    probe: list[str],
+) -> None:
+    """A package with several executables, or one under another name, has no
+    command npx could choose for itself."""
+    gateway, _manager, _jobs = _gateway(
+        monkeypatch,
+        _policy(tmp_path, "servers: {}\n"),
+        manifest_servers={"shipped": _manifest_server("shipped", args=list(args))},
+    )
+    probes: list[list[str]] = []
+
+    async def failing_probe(command: list[str], env: Any = None) -> tuple[bool, str]:
+        probes.append(list(command))
+        return (False, "probe output")
+
+    monkeypatch.setattr(gateway, "_run_update_probe_command", failing_probe)
+
+    await gateway.update_server({"server_name": "shipped"})
+
+    assert probes == [["npx", "-y", *probe, "--help"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-y", "-p", "@x/mcp@1.2.3", "x-bin"],
+        ["-y", "-p", "@x/mcp", "-p", "@y/other", "x-bin"],
+    ],
+)
+async def test_a_selected_package_that_is_pinned_or_one_of_several_is_not_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, npm_tables: None, args: list[str]
+) -> None:
+    gateway, _manager, _jobs = _gateway(
+        monkeypatch,
+        _policy(tmp_path, "servers: {}\n"),
+        manifest_servers={"shipped": _manifest_server("shipped", args=args)},
+    )
+
+    async def no_probe(*_args: Any, **_kwargs: Any) -> tuple[bool, str]:
+        raise AssertionError("probed")
+
+    monkeypatch.setattr(gateway, "_run_update_probe_command", no_probe)
+
+    assert (await gateway.update_server({"server_name": "shipped"})).ok is False
+
+
+@pytest.mark.asyncio
 async def test_update_server_still_refuses_a_pinned_manifest_server_as_before(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, npm_tables: None
 ) -> None:

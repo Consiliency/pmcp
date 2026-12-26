@@ -1,10 +1,10 @@
 {
   "mcpServers": {
     "gateway": {
-      "command": "python3",
-      "args": ["-m", "mcp_gateway"],
+      "command": "pmcp",
+      "args": [],
       "env": {
-        "MCP_GATEWAY_LOG_LEVEL": "info"
+        "PMCP_LOG_LEVEL": "info"
       }
     }
   }

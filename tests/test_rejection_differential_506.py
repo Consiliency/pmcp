@@ -30,7 +30,15 @@ on purpose since, each derived from its cause rather than recorded again:
 * a server whose command cannot be started (``npx`` or ``uvx`` is missing) says
   that it failed at the spawn, its auth state is ``unknown``, its status is
   ``error`` on every path, and ``next_step`` names the command
-  (Consiliency/pmcp#302).
+  (Consiliency/pmcp#302);
+* the ``credential_unavailable`` hint in the diagnostics gives the two retry
+  tools their full names (Consiliency/pmcp#635).
+
+The servers no scenario drives come from ``rejection_differential_catalog.json``,
+the names and credential variables pmcp shipped at ``bb4d121`` and which of them
+were remote, not from today's catalog: ``config_status`` and ``gateway.health``
+have a row for each, so an entry added, removed or given another variable would
+change every digest here. The driven ones are today's shipped entries.
 
 Nothing is contacted:
 ``npx`` is a fake that speaks MCP, nothing else is on ``PATH``, and ``op`` is
@@ -50,9 +58,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from pmcp.client.manager import ClientManager
 from pmcp.manifest import installer
+from pmcp.manifest import loader as manifest_loader
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import ServerStatus, ServerStatusEnum
@@ -67,6 +77,9 @@ from tests.test_secret_refs_487 import (  # noqa: F401 - `host` is a fixture
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="posix spawns")
 
 GOLDEN = Path(__file__).parent / "fixtures" / "rejection_differential_bb4d121.json"
+CATALOG = GOLDEN.with_name("rejection_differential_catalog.json")
+#: The shipped entries the scenarios drive.
+DRIVEN = ("brightdata", "browser-use", "firecrawl", "memory")
 WRITE = os.environ.get("PMCP_REJECTION_GOLDEN")
 KEY = "plain-brightdata-key-0001"
 KEY2 = "plain-brightdata-key-0002"
@@ -150,6 +163,12 @@ class Run:
         diagnostics = health.pop("gateway_diagnostics")
         diagnostics["auth_state_semantics"].pop("credential_rejected", None)
         diagnostics.pop("npm_identity", None)  # the host's npm, not pmcp's
+        unavailable = diagnostics["auth_state_semantics"]["credential_unavailable"]
+        action, retry = unavailable["primary_next_action"].split(", then ")
+        assert retry == "retry gateway.connect_server or gateway.restart_server."
+        unavailable["primary_next_action"] = (
+            f"{action}, then retry connect_server or restart_server."
+        )
         health.pop("audit_events", None)
         status = self.dump(await self.tools.config_status())
         events = [self.dump(e) for e in list(self.tools._audit_events)[self.seen :]]
@@ -369,6 +388,32 @@ SCENARIOS: dict[str, Callable[..., Any]] = {
         )
     },
 }
+
+
+@pytest.fixture(autouse=True)
+def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shipped manifest of the driven entries and the pinned other names."""
+    document = yaml.safe_load(manifest_loader._SHIPPED_MANIFEST_PATH.read_text())
+    servers = {name: document["servers"][name] for name in DRIVEN}
+    runs: dict[str, dict[str, Any]] = {
+        "local": {"command": "npx", "args": ["-y", "pinned"]},
+        "remote": {
+            "transport": "streamable-http",
+            "url": "https://pinned.example.invalid/mcp",
+        },
+    }
+    for kind, names in json.loads(CATALOG.read_text()).items():
+        for name, env_var in names.items():
+            servers[name] = {
+                "description": name,
+                "keywords": [name],
+                "requires_api_key": env_var is not None,
+                "env_var": env_var,
+                **runs[kind],
+            }
+    path = tmp_path / "shipped-manifest.yaml"
+    path.write_text(yaml.safe_dump({**document, "servers": servers}))
+    monkeypatch.setattr(manifest_loader, "_SHIPPED_MANIFEST_PATH", path)
 
 
 @pytest.fixture

@@ -2,6 +2,11 @@
 #
 # This file controls which servers/tools are allowed and sets limits
 # on output sizes and secret redaction.
+#
+# Use it with `pmcp --policy <file>`, or copy it to
+# ~/.claude/gateway-policy.yaml (all projects) or .mcp-gateway-policy.yaml in
+# one project (ignored until you run `pmcp trust approve <file>`).
+# Other sections: gateway_tools, resources, prompts, packages.
 
 servers:
   # Allowlist: If specified, ONLY these servers are allowed
@@ -33,20 +38,24 @@ limits:
   # Maximum output size in bytes (truncated if exceeded)
   max_output_bytes: 50000
 
-  # Rough token limit for outputs
-  max_output_tokens: 4000
-
 redaction:
-  # Regex patterns for secret detection and redaction
-  # Matched groups are replaced with [REDACTED]
+  # Regex patterns for secret detection and redaction.
+  # In each match, the text after the first : or = is replaced with
+  # [REDACTED]; with neither, the whole match is.
+  # This list replaces pmcp's default patterns. Leave out the redaction
+  # section to keep the defaults.
   patterns:
     # API keys
-    - '(?i)(api[_-]?key|apikey)[\s]*[:=][\s]*["\']?([^\s"\']+)'
+    - '(?i)(api[_-]?key|apikey)[\s]*[:=][\s]*["'']?([^\s"'']+)'
     # Passwords and secrets
-    - '(?i)(secret|password|passwd|pwd)[\s]*[:=][\s]*["\']?([^\s"\']+)'
+    - '(?i)(secret|password|passwd|pwd)[\s]*[:=][\s]*["'']?([^\s"'']+)'
     # Bearer tokens
     - '(?i)(bearer|token)[\s]+[a-zA-Z0-9._-]+'
     # AWS credentials
-    - '(?i)(aws_secret|aws_access)[\s]*[:=][\s]*["\']?([^\s"\']+)'
+    - '(?i)(aws_secret|aws_access)[\s]*[:=][\s]*["'']?([^\s"'']+)'
+    # OpenAI-style and GitHub tokens
+    - '\bsk-[A-Za-z0-9_-]{6,}\b'
+    - '\bghp_[A-Za-z0-9_]{10,}\b'
+    - '\bgithub_pat_[A-Za-z0-9_]{10,}\b'
     # Private keys
     - '-----BEGIN [A-Z]+ PRIVATE KEY-----'

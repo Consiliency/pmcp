@@ -1715,6 +1715,8 @@ def test_a_failed_load_omits_the_field_with_one_warning(
 
     if what == "config":
         (ready.home / ".mcp.json").write_text("{not json")
+        # Not the shipped manifest: its remote entries' names would stay listed.
+        monkeypatch.setattr(handlers, "load_manifest", lambda **_: _fake_manifest())
     else:
         monkeypatch.setattr(handlers, "load_manifest", broken)
     _run(tools.refresh({}))

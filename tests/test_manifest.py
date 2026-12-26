@@ -16,6 +16,8 @@ import pytest
 import yaml
 
 from pmcp.child_output import kill_tree, release
+from pmcp.client.manager import _remote_headers
+from pmcp.config.loader import manifest_server_to_config
 from pmcp.manifest import installer
 from pmcp.manifest.environment import (
     CLIInfo,
@@ -53,6 +55,7 @@ from pmcp.manifest.registry import (
 )
 from pmcp.manifest.sync import sync_registry_to_manifest
 from pmcp.secret_registry import register_secret_value
+from pmcp.types import RemoteMcpServerConfig
 from tests._timing import eventually
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -332,6 +335,53 @@ def test_manifest_contains_registry_curated_remote_entries() -> None:
         assert "registry_metadata_read_only" in server.discovery_diagnostics
 
 
+@pytest.mark.parametrize(
+    ("name", "argv", "env_var"),
+    [
+        ("sentry", ["npx", "-y", "@sentry/mcp-server"], "SENTRY_AUTH_TOKEN"),
+        (
+            "todoist",
+            ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"],
+            "TODOIST_API_KEY",
+        ),
+        ("excel", ["uvx", "excel-mcp-server", "stdio"], None),
+    ],
+)
+def test_entry_runs_its_publishers_package(
+    name: str, argv: list[str], env_var: str | None
+) -> None:
+    server = load_manifest().servers[name]
+    assert [server.command, *server.args] == argv
+    assert server.install == {
+        platform: argv for platform in ("mac", "linux", "wsl", "windows")
+    }
+    assert server.env_var == env_var
+    assert server.requires_api_key is (env_var is not None)
+    assert server.status is None
+
+
+def test_linear_is_the_hosted_server_and_is_sent_the_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LINEAR_API_KEY", "not-a-real-key")
+    server = load_manifest().servers["linear"]
+    assert server.requires_api_key and server.env_var == "LINEAR_API_KEY"
+    assert not server.command and not server.install
+
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, RemoteMcpServerConfig)
+    assert config.url == "https://mcp.linear.app/mcp"
+    assert _remote_headers("linear", config) == {
+        "Authorization": "Bearer not-a-real-key"
+    }
+
+
+def test_manifest_has_no_okta_entry() -> None:
+    """Okta's own server needs a client id, a key pair and scopes, or a browser
+    sign-in. An entry holds one credential, so it cannot declare that."""
+    assert "okta" not in load_manifest().servers
+
+
 def test_manifest_has_expected_servers():
     """Test that manifest has expected servers."""
     manifest = load_manifest()
@@ -380,8 +430,6 @@ def test_archived_reference_server_entries_are_explicitly_labeled() -> None:
     audited_entries = {
         "github": "@modelcontextprotocol/server-github",
         "brave-search": "@modelcontextprotocol/server-brave-search",
-        "linear": "@modelcontextprotocol/server-linear",
-        "sentry": "@modelcontextprotocol/server-sentry",
         "filesystem": "@modelcontextprotocol/server-filesystem",
         "memory": "@modelcontextprotocol/server-memory",
         "sequential-thinking": "@modelcontextprotocol/server-sequential-thinking",
@@ -2568,7 +2616,6 @@ class TestVendorAdditions2026:
 
     NEW_SERVERS = {
         # name: (transport, requires_api_key)
-        "okta": ("local", True),
         "zapier": ("streamable-http", True),
         "shopify-dev": ("local", False),
         "square": ("local", True),
@@ -2615,7 +2662,6 @@ class TestVendorAdditions2026:
         manifest = load_manifest()
         cases = {
             "pinecone embeddings index": "pinecone",
-            "okta identity access management": "okta",
             "snowflake data warehouse cortex": "snowflake",
             "zapier automation integrations": "zapier",
             "azure devops boards and pipelines": "azure-devops",

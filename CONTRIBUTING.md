@@ -9,11 +9,14 @@ Thank you for your interest in contributing to PMCP (Progressive MCP)!
 git clone https://github.com/Consiliency/pmcp
 cd pmcp
 
-# Install with uv (recommended; CI tests Python 3.12)
+# Install with uv (recommended; CI runs the full suite on Python 3.12, and pmcp
+# supports 3.10 and later)
 uv sync --all-extras -p 3.12
 
 # Or with pip (the tests need the http extra as well as dev)
 pip install -e ".[all]"
+
+# Install Node.js too (CI uses 22): without it the npm identity tests are skipped
 ```
 
 ## Running Tests
@@ -21,10 +24,10 @@ pip install -e ".[all]"
 Use the scratch-owning runner below in new plans and local runs. It invokes
 pytest with the same Python interpreter, so use the prepared project environment.
 Each invocation creates a private `pmcp-pytest-*` directory under `$TMPDIR`
-(default `/var/tmp`), owns pytest's `--basetemp` and child temp variables, and
-removes that directory after success, failure or interruption once pytest and
-the processes it left behind have exited (see `plans/verification-template.md`
-for platform coverage).
+(default `/var/tmp`, or the system temp directory on Windows), owns pytest's
+`--basetemp` and child temp variables, and removes that directory
+after success, failure or interruption once pytest and the processes it left
+behind have exited (see `plans/verification-template.md` for platform coverage).
 Do not supply a fixed `--basetemp`, including through `PYTEST_ADDOPTS`.
 
 ```bash
@@ -34,9 +37,10 @@ Do not supply a fixed `--basetemp`, including through `PYTEST_ADDOPTS`.
 # Run all tests (live and slow tests are deselected by default)
 uv run --locked python scripts/pytest_temp.py --
 
-# Full suite locally, parallel with coverage (coverage must stay at or above 60%).
+# Full suite, parallel with coverage (coverage must stay at or above 60%).
 # Hosted CI's exact commands, including its extra reporting flags, live in
-# .github/workflows/test.yml, release.yml and windows.yml.
+# .github/workflows/test.yml and release.yml; windows.yml and
+# sdk-qualification.yml run selected tests only.
 uv run --locked python scripts/pytest_temp.py -- tests/ -v --tb=short -n auto --dist loadfile --cov --cov-report=xml --cov-report=term-missing
 
 # Run with coverage
@@ -45,11 +49,14 @@ uv run --locked python scripts/pytest_temp.py -- --cov=pmcp --cov-report=term-mi
 # Run specific test file
 uv run --locked python scripts/pytest_temp.py -- tests/test_policy.py -v
 
-# Run integration tests (need MCP servers available via config or manifest)
-uv run --locked python scripts/pytest_temp.py -- tests/test_integration.py -v
+# Run the live integration tests (deselected by default). They need network and
+# a config file named by absolute path: each test gets its own HOME and
+# working directory, so ~/.mcp.json and the project's .mcp.json are not read.
+PMCP_CONFIG=/abs/path/mcp.json uv run --locked python scripts/pytest_temp.py -- tests/test_integration.py -m live -v
 
-# Run the slow tier (excluded by default: the redactor's large
-# differentials and regex sweeps)
+# Run the slow tier (excluded by default: the redactor's large differentials
+# and regex sweeps, and production-limit tests for Skills, resources and the
+# modern adapter)
 uv run --locked python scripts/pytest_temp.py -- -m 'slow and not live'
 ```
 
@@ -71,8 +78,8 @@ The local runner remains sequential unless you supply `-n`.
 ### Timing in tests
 
 Never assert an upper bound on elapsed wall time (`assert elapsed < 0.2`) — it
-fails on a loaded runner even when the code is correct, and it is the whole of
-this suite's historical flake. Wait for the property instead: `eventually` from
+fails on a loaded runner even when the code is correct, and it has repeatedly
+made this suite flaky. Wait for the property instead: `eventually` from
 `tests/_timing.py` polls until it holds, and `Rendezvous` proves that several
 coroutines were in flight together. A `timeout=` on either is a hang guard so a
 broken test fails loudly, never a measurement to tighten. Lower bounds on a real
@@ -96,24 +103,32 @@ my-server:
   install:
     mac: ["npx", "-y", "@scope/server-name"]
     linux: ["npx", "-y", "@scope/server-name"]
-    windows: ["npx.cmd", "-y", "@scope/server-name"]
+    windows: ["npx", "-y", "@scope/server-name"]
   command: "npx"
   args: ["-y", "@scope/server-name"]
   requires_api_key: true          # Set to false if no API key needed
   env_var: "MY_SERVER_API_KEY"    # Required if requires_api_key is true
+  # If env_var is a generic name such as API_TOKEN, also set a store key of its
+  # own, so two servers do not share one stored credential:
+  # secret_key: "MY_SERVER_API_TOKEN"
   env_instructions: "Get your API key from https://..."
   # Optional: names of extra_env variables whose presence (e.g. a self-hosted
   # base URL) makes the credential above unnecessary. Both parties must act —
   # you declare the field here, and an operator must separately supply the
   # named variable via extra_env or an overlay server_env patch — so the field
   # alone never relaxes anything. An unset, self-referencing, or placeholder
-  # value fails closed and the credential stays required.
+  # value fails closed and the credential stays required. It never applies
+  # to a remote entry (one with a url).
   api_key_optional_when: ["MY_SERVER_BASE_URL"]
   auto_start: false               # Leave false; see Auto-Start below
 ```
 
-3. Add tests in `tests/test_manifest.py`
-4. Run tests and submit a PR
+3. Check that the package is the one the vendor (or the project's author) tells
+   people to run, then add it to
+   `tests/fixtures/reviewed_manifest_packages.yaml`. The steps are at the top of
+   that file, and `tests/test_manifest_packages.py` fails until it is listed.
+4. Add tests in `tests/test_manifest.py`
+5. Run tests and submit a PR
 
 ### Auto-Start Servers
 
@@ -121,29 +136,32 @@ No shipped manifest entry sets `auto_start: true`, and new entries should not:
 servers start lazily, on first use. The manifest's `auto_start` field is a
 legacy switch that is honoured only when `PMCP_LEGACY_MANIFEST_AUTOSTART=1` is
 set. An operator who wants a server started eagerly lists it under `autoStart`
-in their `.mcp.json` (or uses `pmcp config set-startup-policy`).
+in their `.mcp.json` (or runs
+`pmcp config set-startup-policy add <server> --source user --apply`).
 
 ## Code Style
 
 - **Formatting**: Use `ruff format` for consistent formatting
 - **Linting**: Use `ruff check` for linting
-- **Type hints**: Required for all public functions (mypy checked in CI)
+- **Type hints**: Required for all public functions. CI runs mypy, but it does
+  not reject a missing annotation
 - **Tests**: Required for new features
 - **Dependency bounds**: Set them by installing, not by reading source. `uv.lock`
   pins development checkouts, so the full suite can pass while a declared bound
   is wrong in both directions. Two CI jobs cover this: `install-smoke` resolves
-  fresh with no lockfile (the ceiling), and `min-version-smoke` installs pinned
-  at exactly the declared floor and serves a real downstream tool call through
-  the booted gateway (the floor). If you change a bound in `pyproject.toml`, run
+  fresh with no lockfile (the ceiling), and `min-version-smoke` installs `mcp`
+  at exactly its declared floor and serves a real downstream tool call through
+  the booted gateway. No job tests the floor of any other dependency, so install
+  that floor yourself. If you change a bound in `pyproject.toml`, run
   `uv lock` in the same commit.
 
 ```bash
 # Format code
-uv run ruff format src/ tests/
+uv run ruff format src/ tests/ scripts/image_*.py
 
 # Check formatting and linting (as CI does)
-uv run ruff format --check src/ tests/
-uv run ruff check src/ tests/
+uv run ruff format --check src/ tests/ scripts/image_*.py
+uv run ruff check src/ tests/ scripts/image_*.py
 
 # Check types (as CI does)
 uv run mypy src/pmcp --exclude baml_client
@@ -157,13 +175,13 @@ See the [README Architecture section](README.md#architecture) for a visual overv
 
 | Module | Purpose |
 |--------|---------|
-| `server.py` | MCP server implementation, tool handlers |
+| `server.py` | MCP server: receives client requests and passes tool calls to the gateway tools |
 | `client/manager.py` | Downstream server connections (parallel, retry) |
 | `config/loader.py` | Config discovery from `.mcp.json` files |
 | `manifest/loader.py` | Server manifest loading |
 | `manifest/installer.py` | On-demand server provisioning |
-| `manifest/matcher.py` | Natural language capability matching |
-| `policy/policy.py` | Allow/deny lists for servers, tools, resources, prompts |
+| `manifest/matcher.py` | Keyword matching of capability requests |
+| `policy/policy.py` | Allow/deny lists (servers, tools, gateway tools, resources, prompts, packages), output limits, redaction |
 | `tools/handlers.py` | Gateway tool implementations |
 
 ### Request Flow
@@ -171,26 +189,31 @@ See the [README Architecture section](README.md#architecture) for a visual overv
 1. Claude Code calls `gateway.invoke({ tool_id, arguments })`
 2. Gateway parses tool_id to extract server name and tool name
 3. Gateway checks policy for tool access
-4. Gateway forwards request to downstream server
-5. Response is truncated/redacted per policy
-6. Result returned to Claude Code
+4. Gateway starts the server if it is not running yet, and checks that required arguments are present
+5. Gateway forwards the request to the downstream server
+6. Known secret values are removed and the response is cut to the policy's size limit. Pattern redaction runs only with `options.redact_secrets`, or by default for a task's result when no `options` are sent
+7. Result returned to Claude Code
 
 ## Pull Request Guidelines
 
 1. **Create a branch** from `main`
 2. **Write tests** for new functionality
-3. **Run the full test suite** before submitting
+3. **Run the full test suite** before submitting, but never on dev0 (see [AGENTS.md](AGENTS.md))
 4. **Update documentation** if adding features
 5. **Keep PRs focused** - one feature or fix per PR
+6. **Update `CHANGELOG.md`** under `## [Unreleased]` when you change anything in `src/`. If users will not notice the change, ask a maintainer for the `skip-changelog` label, then re-run the check
+7. **Release files**: a change to the release, test, Docker or image workflows, the `Dockerfile`, or the release and image scripts needs a maintainer's `release-change-approved` label (exact list: job `release-diff-ack` in `.github/workflows/test.yml`)
 
 ## Reporting Issues
 
-Please include:
+Do not open a public issue for a security vulnerability: follow [SECURITY.md](SECURITY.md#reporting-a-vulnerability).
+
+For other issues, please include:
 - Python version
 - OS and version
 - Steps to reproduce
 - Expected vs actual behavior
-- Relevant logs (`pmcp logs --level debug`)
+- Relevant logs (`pmcp logs --tail 200`, run in the directory the gateway was started in). For more detail, reproduce the problem with `pmcp --debug` first
 
 ## License
 

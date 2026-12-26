@@ -27,15 +27,17 @@ data shapes are illustrative. Check permission and the tool's contract first.
 }
 ```
 
-- **Check both outcomes.** Gateway errors can arrive as `ok: false` with error strings (JSON or plain text). Even gateway and audit success can accompany a downstream tool failure (`result.isError: true`).
+- **Check both outcomes.** Gateway errors can arrive as `ok: false` with error strings (JSON or plain text). `auth_state`, `missing_env_vars` and `next_step` can then say what is needed. Even gateway and audit success can accompany a downstream tool failure (`result.isError: true`).
+- **Expect replies without an envelope.** Any gateway tool can answer `{"error": true, "message": "..."}` with no `ok`, for example when policy blocks it. Arguments its schema does not allow are refused with an outer `isError: true`.
 - **Check coverage.** For `gateway.invoke` and `gateway.tasks_result`, the effective
   policy caps the result at `max_output_bytes` (50,000 bytes by default).
   `options.max_output_chars` can lower this ceiling to four bytes per
-  requested character. A cut result can be a text preview or empty.
+  requested character (100 to 100000). A cut result can be a text preview or empty.
   The marker counts toward the limit. Summaries, separate task metadata
   and response framing are outside it. Never use a preview or summary
   as evidence. Even an uncut string has unknown origin. Leave it opaque.
-- **Stop at task creation.** A required legacy task can start even if you omit `task`. This example has no collection rights, so pass `task_required=True` for a known required task to decline it before sending. Keep a well-formed task reply with its request, even if already completed. Treat conflicting fields as an unknown outcome. Only a separately authorized collector with verified continuity can obtain the outcome.
+- **Set the time limit.** `options.timeout_ms` (1000 to 300000, default 30000) is how long the server may stay silent, not a limit on the whole call. PMCP ends any call after 10 minutes unless the operator changes that.
+- **Stop at task creation.** A required legacy task can start even if you omit `task`. This example has no collection rights, so pass `task_required=True` for a known required task to decline it before sending. Keep a well-formed task reply with its request, even if already completed. Treat conflicting fields as an unknown outcome. Only a separately authorized collector with verified continuity can obtain the outcome, with `gateway.tasks_get` and `gateway.tasks_result`.
 
 ### Read a synchronous result
 
@@ -182,7 +184,9 @@ print(f"Received {len(customers)} update replies")
 ```
 
 To request pattern redaction, pass `"options": {"redact_secrets": true}`
-to `gateway.invoke`. Review results before sharing them.
+to `gateway.invoke`. Pass it with any `options` for `gateway.tasks_result` too:
+that tool redacts by default only when `options` is left out. Review results
+before sharing them.
 
 ## Progressive Disclosure Methodology
 
@@ -205,7 +209,7 @@ found = mcp.call_tool("gateway.catalog_search", {
 })
 ```
 
-It returns compact capability cards in `results`, plus `total_available`, `truncated`, and any `cli_hints`, `registry_candidates` and (with `include_offline: true`) `manifest_candidates`. Each card can carry a **code hint**:
+It returns compact capability cards in `results`, plus `total_available` (tools before your query and filters are applied) and `truncated` (more matches than `limit`, which is 20 by default). A query can also return `cli_hints`, `registry_candidates` and, with `include_offline: true`, `manifest_candidates`. Without `include_offline: true` only online servers are searched, so an empty result does not mean the tool is missing. Each card can carry a **code hint**:
 ```json
 {
   "results": [
@@ -342,28 +346,31 @@ print(f"{len(citations)} of {len(sources)} reads supported the claim")
 **When**: Waiting for async operations
 **Code hint**: "poll"
 
-`gateway.provision` returns at once. Its `status` is `already_running`, `complete`, `failed`, or `started` with a `job_id` to poll:
+`gateway.provision` returns `started` with a `job_id` when it has a package to install. It connects a configured or remote server before it returns `complete` or `failed`. `already_running` means the server was online. Keep polling a started job: the poll that finds it ready also connects the server.
 
 ```python
 import time
 
 job = mcp.call_tool("gateway.provision", {"server_name": "github"})
 
-if job["status"] == "started":
+if job.get("status") == "started":
     max_attempts = 30
     for attempt in range(max_attempts):
         status = mcp.call_tool("gateway.provision_status", {"job_id": job["job_id"]})
+        state = status.get("status")
 
-        if status["status"] == "complete":
-            print("Provisioning complete!")
+        if state == "complete":
+            print("Install finished. Check gateway.health for the server's status.")
             break
-        if status["status"] in ("failed", "timeout", "not_found"):
+        if state not in ("pending", "installing", "server_ready"):
             print("Provisioning stopped")
             break
 
         print(f"Waiting... {status['progress']}% ({attempt + 1}/{max_attempts})")
         time.sleep(2)
-elif not job["ok"]:
+    else:
+        print("Not finished yet. Poll again: a ready server left for 10 minutes is stopped.")
+elif not job.get("ok"):
     print("Provisioning unavailable")
 ```
 
@@ -419,6 +426,9 @@ The operator controls guidance in `~/.claude/gateway-guidance.yaml`:
 guidance:
   level: "minimal"  # Options: "off", "minimal", "standard"
 ```
+
+Keep the quotes: YAML reads a bare `off` as `false`, and PMCP then falls back
+to `minimal`. Restart the gateway after a change.
 
 The level decides which layers are on, and it overrides any per-layer `layers:` settings in the file:
 
