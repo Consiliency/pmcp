@@ -16,13 +16,17 @@ Things 4.0.1 accepted that this release refuses, and defaults or output that cha
 - **A `resources` deny pattern also refuses reads of unlisted resources.** Name the server literally in each deny pattern to limit it to that server. [Steps](MIGRATING.md#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources)
 - **`gateway_tools` denylist entries that start with `gateway_` take effect.** `gateway_*` now denies every gateway tool. [Steps](MIGRATING.md#gateway_tools-denylist-entries-that-start-with-gateway_-take-effect)
 - **A tool call does not start a server without its required key.** Store the key, or declare `requires_api_key: false` for a server that works without it. [Steps](MIGRATING.md#a-tool-call-does-not-start-a-server-without-its-required-key)
+- **Five catalog servers run something else, or are gone.** `todoist` reads `TODOIST_API_KEY`; `linear` is remote and takes no `op://` key; `sentry` and `excel` run other packages; `okta` is removed. Name the new packages in your policy. [Steps](MIGRATING.md#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed)
+- **`packages.denylist` applies to every start of a manifest server,** at launch and by `gateway.refresh` too. While one is in force, an `autoStart` entry whose npx package pmcp cannot determine does not start. [Steps](MIGRATING.md#package-lists-in-the-policy-apply-to-every-start)
 - **Auth URLs with port 0 or a loopback name are refused.** A resource-server gateway whose JWKS URL is `https://app.localhost/...` does not start. [Steps](MIGRATING.md#auth-urls-with-port-0-or-a-loopback-name-are-refused)
 - **`max_output_chars` cannot raise the output limit.** Raise `limits.max_output_bytes` in your policy if you need longer results. [Steps](MIGRATING.md#max_output_chars-cannot-raise-the-output-limit)
+- **Copied example files.** If you copied `examples/gateway-policy.yaml` or `.env.example`, copy it again or correct it: the policy did not parse, and the placeholders count as real keys. [Steps](MIGRATING.md#copied-example-files-may-need-a-new-copy)
 - **Commands that scripts may depend on** ([steps](MIGRATING.md#commands-that-scripts-may-depend-on)):
   - A user or `-c` config that cannot be read stops `op://` references until you fix it. A broken user config also makes `pmcp doctor` exit 1.
   - `pmcp secrets set NAME op://...`, `pmcp secrets migrate-op` and `pmcp doctor` no longer send a login in `PMCP_GATEWAY_URL` to `/health`. Behind a proxy that wants one, the first two refuse.
   - `pmcp config set-startup-policy --apply` exits 1 when it refuses the change. It used to exit 0.
   - `pmcp refresh` writes to `.mcp-gateway/`, not `.pmcp/`.
+  - `pmcp refresh` obeys your policy. It exits 1 for a `--server` that is refused or unknown, and for a named policy file it cannot load.
   - `pmcp status` prints only the scheme, host, port and `/mcp` path of the gateway URL.
   - `pmcp logs --tail N --level LEVEL` prints the last N matching lines, and `--tail 0` prints none.
 - **Answers that clients may depend on** ([steps](MIGRATING.md#answers-that-clients-may-depend-on)):

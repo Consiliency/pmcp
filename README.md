@@ -2683,8 +2683,9 @@ package an agent chose, so it does not start until an operator opts that package
 in. Registration resolves the package in the npm registry and pins the resolved
 version into the server's install command and its `args` (`npx -y
 name@version`); a package that does not resolve to one exact version is refused
-at registration. After that, `gateway.provision`, `gateway.connect_server` and
-`gateway.restart_server` refuse the server until one of these holds:
+at registration. After that, pmcp refuses every start of the server
+(`gateway.provision`, `gateway.connect_server`, `gateway.restart_server`, a tool call
+or an automatic reconnect) until one of these holds:
 
 - **The exact version is approved.** The refusal message prints the command to
   run, for example:
@@ -2719,10 +2720,14 @@ a server that needs any other variable in `.mcp.json` instead.
 
 Manifest-backed and `.mcp.json` servers need no approval and keep their env var
 rules. The one exception is the denylist: a `packages.denylist` entry also refuses
-a **manifest-backed** server whose npm package it names (its `package` field, or a
+a **manifest-backed** server whose package it names (its `package` field, or a
 package its `npx` command or install command runs, including one chosen with `-p` or
-`--package`), at `gateway.provision`,
-`gateway.connect_server`, `gateway.restart_server` and `gateway.update_server`.
+`--package`). This is checked at `gateway.update_server`, in `pmcp refresh` and at
+every start: at launch, `gateway.refresh`, `gateway.provision`,
+`gateway.connect_server`, `gateway.restart_server`, a tool call that starts the
+server, and an automatic reconnect. A server refused at launch or by
+`gateway.refresh` is skipped with `policy_denied`, `gateway.health` shows the
+remedy, and `gateway.refresh` stops one that is already running.
 While any `packages.denylist` is in force, a manifest entry whose npx packages pmcp
 cannot determine (an unrecognised npx option such as `--registry` or `-c`, or a
 package selected as `github:owner/repo` or `./dir`) is refused too, and the refusal

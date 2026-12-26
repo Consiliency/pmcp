@@ -737,8 +737,11 @@ run, or if you share one policy file between 2.7.3 and 3.0 gateways. 2.7.3
 - A denylist match refuses it even when it is approved. It also refuses a
   manifest server whose npm package it names, in `provision`,
   `connect_server`, `restart_server` and `update_server`, with
-  `auth_state: "policy_denied"`. After 4.0.1, it also stops `gateway.invoke` and
-  `gateway.describe` from starting such a server.
+  `auth_state: "policy_denied"`. Through 4.0.1, it does not stop a manifest server
+  that pmcp starts by itself: at launch, in `gateway.refresh`, at a first tool call
+  or in an automatic reconnect. Deny such a server under `servers` too. After
+  4.0.1, every start is checked, and `gateway.refresh` stops a running server that
+  is refused.
 - While any denylist is in force, a manifest entry whose npx packages pmcp
   cannot determine is refused the same way. Such an entry has an npx option
   pmcp cannot interpret (for example `--registry`) or a selected package that

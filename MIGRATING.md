@@ -62,7 +62,8 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
 2. **Change your settings first.** Go through the sections that the
    [table above](#which-steps-apply-to-you) names for your version, and change
    what your present version accepts too: policy entries, stored keys, package
-   pins, scripts and clients.
+   pins, scripts and clients. Add new keys and package names beside the old ones,
+   and remove the old ones only when you will not roll back.
 
    The new resource-server flags are the exception, because 3.1.0 refuses to start
    with them. Do one of these:
@@ -560,11 +561,14 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | If you… | Read |
 |---|---|
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
+| use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
+| have a `packages.denylist` | [package lists](#package-lists-in-the-policy-apply-to-every-start) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
 | have a `resources` deny pattern (4.0.x only) | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
 | use a host or script that adds arguments of its own | [undeclared arguments](#gateway-tools-refuse-arguments-they-do-not-declare) |
 | have a `gateway_tools` denylist | [`gateway_` entries](#gateway_tools-denylist-entries-that-start-with-gateway_-take-effect) |
 | set `max_output_chars` | [output limit](#max_output_chars-cannot-raise-the-output-limit) |
+| copied a file from `examples/` or `config/`, or `.env.example` | [example files](#copied-example-files-may-need-a-new-copy) |
 | run `pmcp` commands from scripts | [commands](#commands-that-scripts-may-depend-on) |
 | read gateway answers, error codes, logs or audit records in code | [answers](#answers-that-clients-may-depend-on) |
 | embed pmcp in your own program | [embedding](#code-that-embeds-pmcp) |
@@ -612,6 +616,102 @@ server works without it, say so in `~/.pmcp/manifest.yaml` and run
 
 **How to verify.** Call one of the server's tools with `gateway.invoke`. The
 answer does not say `missing_auth`.
+
+### The `sentry`, `linear`, `todoist`, `excel` and `okta` catalog entries changed
+
+**Am I affected?** You are if you use one of these servers from pmcp's catalog
+(its manifest), or if a policy names one of their packages. A server you define
+yourself, in your MCP config or as a whole entry in `~/.pmcp/manifest.yaml`,
+keeps its command.
+
+**What changed.**
+
+| Server | Up to 4.0.1 | After 4.0.1 | Key |
+|---|---|---|---|
+| `sentry` | `@modelcontextprotocol/server-sentry` | `@sentry/mcp-server`, needs Node.js 22.15 or later | `SENTRY_AUTH_TOKEN`, as before |
+| `linear` | `@modelcontextprotocol/server-linear` | Linear's hosted server, `https://mcp.linear.app/mcp` | `LINEAR_API_KEY`, as before |
+| `todoist` | `mcp-server-todoist` | `@todoist/mcp`, needs Node.js 24 or later | `TODOIST_API_KEY`, was `TODOIST_API_TOKEN` |
+| `excel` | `@haris-musa/excel-mcp-server` | `excel-mcp-server` from PyPI, needs `uvx` | none |
+| `okta` | `okta-mcp-server` from npm | removed | |
+
+**What to do before you install.**
+
+- `todoist`: store the token under its new name too, with
+  `pmcp secrets set TODOIST_API_KEY --scope user`. Otherwise a tool call answers
+  `missing_auth`.
+- `linear`: if the store holds `LINEAR_API_KEY` as an `op://` reference, store the
+  key itself. pmcp does not resolve references for a remote server.
+- `sentry`, self-hosted: set `SENTRY_HOST`, or the package uses sentry.io.
+- `excel`: set `EXCEL_FILES_PATH` to the folders it may use, separated by `:` (`;`
+  on Windows). Without it, the server opens any Excel file you can.
+- Set these two in `~/.pmcp/manifest.yaml`:
+
+  <!-- snippet: manifest-overlay -->
+  ```yaml
+  server_env:
+    sentry:
+      SENTRY_HOST: "sentry.example.com"
+    excel:
+      EXCEL_FILES_PATH: "/home/me/reports:/home/me/budgets"
+  ```
+
+  You can also export them in the environment pmcp starts from, or set them in the
+  `env` of the server's entry in your MCP config. They do not reach the server from
+  pmcp's secret store, `~/.env` or a project's `.env` files. Do not put them in the
+  secret store: a name in there is held back even when it is also exported.
+- **Policy:** in `packages.denylist`, add the new package names from the table. A
+  pattern such as `@modelcontextprotocol/*` no longer covers `sentry` or `linear`.
+  `linear` runs no package now, so deny it by server:
+
+  <!-- snippet: policy -->
+  ```yaml
+  servers:
+    denylist: ["linear"]
+  packages:
+    denylist: ["@sentry/mcp-server", "@todoist/mcp", "excel-mcp-server"]
+  ```
+
+  The new servers can have other tool names. Check the `tools` patterns that name
+  one of these servers.
+- **Version pins:** remove a `server_version` for these servers from your overlay. The
+  one for `sentry` would pin the new package; pmcp ignores the others with a
+  warning.
+- **Your own entry named `todoist` or `okta`** in an MCP config: pmcp passes it the
+  key the catalog names. That is now `TODOIST_API_KEY` for `todoist` and nothing for
+  `okta`. If it needs the old variable, set it in that entry's own `env`.
+
+**`okta`.** The package it ran is not published by Okta. If you used it, revoke the
+`OKTA_API_TOKEN` you gave it, delete the token where you stored it, and take `okta`
+out of `autoStart`. To use Okta's own server, add it to your MCP config after the
+upgrade: `command` is `uvx`, `args` is `["okta-mcp-server"]`, and the `env` values are in
+[Okta's instructions](https://github.com/okta/okta-mcp-server). If `gateway.provision`
+had set the old one up, the startup log says that the catalog no longer has it.
+
+**How to verify.** `gateway.connect_server` for the server answers `ok: true`.
+
+### Package lists in the policy apply to every start
+
+**Am I affected?** You are if your policy, or an approved project policy, has a
+`packages.denylist`, and pmcp starts servers from its manifest or your overlay by
+itself: they are in `autoStart`, or you export `PMCP_LEGACY_MANIFEST_AUTOSTART=1`.
+
+**What changed.** Up to 4.0.1 the denylist was checked when a server was
+provisioned, connected, restarted or updated on request, but not when pmcp started
+it at launch or in `gateway.refresh`. Now every start is checked, an automatic
+reconnect included. A refused server is skipped with `policy_denied`, and
+`gateway.refresh` stops one that is already running. While any `packages.denylist`
+is in force, the same happens to an entry whose npx package pmcp cannot determine:
+one with an option such as `--registry` or `-c`, or a package given as
+`github:owner/repo` or `./dir`. No entry that pmcp ships is like that; one in your
+overlay can be. Servers in an MCP config are not checked against the package lists.
+
+**What to do before you install.** Compare the denylist with your `autoStart` servers.
+Remove a pattern that names a package you want to run. For an entry pmcp cannot
+determine, take the argument out, or move the server to your user MCP config
+(`~/.mcp.json`).
+
+**How to verify.** `gateway.health` lists the servers you expect as online. For a
+refused one, it shows why and what to change.
 
 ### Auth URLs with port 0 or a loopback name are refused
 
@@ -744,6 +844,27 @@ truncated.
 
 **How to verify.** The same call answers with `truncated: false`.
 
+### Copied example files may need a new copy
+
+**Am I affected?** You are if you copied one of these files from the repository
+before this change, whatever version you run:
+
+- **`examples/gateway-policy.yaml`** did not parse. pmcp refused it with `--policy`,
+  but ran **without a policy** when it was `~/.claude/gateway-policy.yaml`. Copy it
+  again, or write `''` for each `\'` in its patterns. Its deny rules then take effect,
+  so read them first.
+- **`.env.example`** set placeholders, and a placeholder counts as a real key. Delete
+  the keys you did not fill in.
+- **`examples/gateway-only.mcp.json`** started a module that does not exist. Set
+  `command` to `pmcp` and `args` to `[]`.
+- **`config/.mcp.json.example`** passed the text `${GITHUB_PERSONAL_ACCESS_TOKEN}` as
+  the key. Use the `github-remote` entry from the new file.
+
+You can do this before or after the upgrade.
+
+**How to verify.** `pmcp status --policy ~/.claude/gateway-policy.yaml` does not end
+in an error.
+
 ### Commands that scripts may depend on
 
 - **`pmcp config set-startup-policy --apply` exits 1 when it refuses the
@@ -753,6 +874,15 @@ truncated.
 - **`pmcp refresh` writes `.mcp-gateway/descriptions.yaml`**, the file the
   gateway reads, not `.pmcp/descriptions.yaml`. If something else reads the old
   file, pass `--cache-dir .pmcp`; otherwise delete it.
+- **`pmcp refresh` obeys your policy**, from `--policy` (also accepted after
+  `refresh`), an exported `PMCP_POLICY` or the default files. It starts no server that
+  the `servers` or `packages` lists refuse, and names those it left out. It exits 1:
+  - when the server given with `--server` is refused, or is not in the manifest;
+  - when the policy file that `--policy` or `PMCP_POLICY` names cannot be loaded, also
+    with `--check-versions`.
+
+  With nothing to describe and no cache yet, it writes no file. Fix the server name or
+  the policy that your script passes before you upgrade.
 - **`pmcp doctor` exits 1 when your user config, or the file `PMCP_CONFIG`
   names, cannot be read or is not valid JSON**, unless a config read before it
   sets `op_path`. Until you fix the file and run `gateway.refresh`, every `op://`
@@ -809,9 +939,10 @@ truncated.
   `run_correlation_id` to `gateway.invoke`.
 - **More text is redacted**, and your own `redaction.patterns` now also match
   JSON-escaped text. The [CHANGELOG](CHANGELOG.md) lists harmless values that are
-  now withheld. There is no switch for the built-in rules. If an
-  agent needs a harmless value that is now withheld, have the downstream tool
-  return it in another form.
+  now withheld. A signed URL in a result loses its signature or token in more
+  spellings, `sig[0]=…` included, so that link does not open. There is no switch for
+  the built-in rules. If an agent needs a harmless value that is now withheld, have
+  the downstream tool return it in another form.
 
 ### Code that embeds pmcp
 
@@ -845,10 +976,17 @@ Policy, audit records and logs keep the dotted names.
 
 Install 4.0.1 by its exact version, as shown for 3.1.0 under
 [Rolling back](#rolling-back-to-310). The manifest entries and the higher output
-limit from this section work there too. Four things do not:
+limit from this section work there too. These things do not:
 
 - 4.0.1 ignores `PMCP_HOST_SAFE_TOOL_NAMES` and lists the dotted names, so change
   your host's permission rules back first.
+- `sentry`, `linear`, `todoist`, `excel` and `okta` run their old packages again, and
+  `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in your denylist. If
+  you do not want those packages to run, add the five servers to `servers.denylist`
+  before you restart.
+- `packages.denylist` does not stop a server that pmcp starts at launch or in
+  `gateway.refresh`, and `pmcp refresh` reads no policy. Take such a server out of
+  `autoStart`, or deny it under `servers`; do not run `pmcp refresh`.
 - A `gateway_tools` denylist entry that starts with `gateway_` denies nothing
   there. Write it with the dot.
 - A `resources` deny pattern stops only the spelling it matches there.
