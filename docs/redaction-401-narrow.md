@@ -8,14 +8,18 @@ additive rules.
 These rules run on a tool result only when redaction is on. `gateway.invoke`
 redacts when `options.redact_secrets` is true, or when no `options` are given
 and the call returned a task. `gateway.tasks_result` redacts unless `options`
-are given without `redact_secrets: true`. Resource text gets only the patterns a
-policy file configures. Auth diagnostics are always redacted, by
+are given without `redact_secrets: true`. Resource text gets the exact-value step,
+the output budget and the patterns a policy file configures, and none of the
+built-in rules. Auth diagnostics are always redacted, by
 `sanitize_auth_diagnostic`.
 
 ## Order of the steps
 
-1. `process_output` and `sanitize_auth_diagnostic` withhold the exact values of
-   resolved secrets, whether redaction is on or not.
+1. `process_output` and `sanitize_auth_diagnostic` withhold the exact values (8
+   characters or longer) of registered secrets, whether redaction is on or not:
+   values resolved from 1Password references, the 1Password service-account token
+   and a modern peer's `credential_ref`. Other keys, such as one from the user
+   store or `${ENV_VAR}`, are not registered.
 2. `process_output` cuts the text to the output budget.
 3. The base pass: URLs, Authorization, Bearer, keywords, JWTs.
 4. The policy patterns (`redact_secrets` only).
@@ -27,7 +31,9 @@ policy file configures. Auth diagnostics are always redacted, by
    (Consiliency/pmcp#482).
 8. `sanitize_auth_diagnostic` cuts to `max_length`. `process_output` returns
    only a truncation notice if the markers made the text longer than the budget.
-   Otherwise it parses a structured result again, unless the text was cut.
+   Otherwise it parses a structured result again, unless the text was cut. If
+   that result, measured as indented JSON, no longer fits the budget, the result
+   is an empty string marked as truncated.
 
 ## The problem
 
@@ -52,9 +58,11 @@ in the two public entry points only: `sanitize_auth_diagnostic` and
 withholding what decoded text shows (Consiliency/pmcp#482, below). Each call
 uses a fresh per-call record held in a `ContextVar` that is reset in a
 `finally`. `_sanitize_base` returns exactly main's text. While it runs, it
-records two things:
+records:
 
 - the exact text after the URL pass (the snapshot);
+- the edits the base pass makes, and in a structured result the URL parts it
+  spells differently;
 - for each eligible URL match, its span in that snapshot, the bytes the URL pass
   emitted there, and the original matched text.
 
@@ -232,11 +240,11 @@ noted, so a fix has to flip it on purpose. Main keeps every kept value too:
 - over-redaction: a token68-shaped word after the scheme is redacted even in
   prose (`Authorization: denied user_id`), and so are two or more
   comma-joined `name=value` fields after it
-  (`authorization=none user=bob, retry=2`), one quoted field with a known
+  (`authorization=none user=bob, retry=2`), one double-quoted field with a known
   auth-param name (`authorization=none realm="internal"`), one bare
   credential-named field with a credential-shaped value
   (`authorization=ok signature=ab12cd34ef`), and the known-name fields
-  space-joined after a field that counts
+  space-joined with a field that counts, before or after it
   (`authorization=denied username=bob response=ab12cd34ef` withholds `bob`);
 - inside the depth cap, two contrived shapes are withheld at depth 0 but not
   at depth 1, as on main (`test_disclosed_escaped_residuals`): a second
@@ -288,7 +296,7 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   or start its word, so `ready?sig=1` is prose, and it must not follow a bracket
   or quantifier, as in a regular expression (`/v1/(?:token)=`). A known limit: a
   value runs to the next `&`, `#`, white space, quote, `<`, `>` or backtick,
-  less any `).,;` at its end, so in `path=/a?sig=1,status=500` and
+  less any `).,;\` at its end, so in `path=/a?sig=1,status=500` and
   `|/a?sig=1|200|` the text after the `,` or `|` goes with it. Neither can end a
   value: a password or an Akamai token can hold both, and the rest of it would
   show.
@@ -300,8 +308,10 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
     `user_password=`, whose values are withheld whatever they are. A name with
     a suffix (`token.x=`, `secret.name=`) counts only when its value looks like
     a credential: `secret.name=prod-database` is withheld and `token.x=quokka`
-    is kept. That is narrower than the `_` spelling, which the base pass always
-    withholds (`token_x=quokka`);
+    is kept. After an `id` or `key` suffix and for a plural (`token.id=`,
+    `tokens=`) any value is withheld. That is narrower than the `_` spelling,
+    which the base pass withholds for any value of three characters or more
+    (`token_x=quokka`);
   - `pwd`, `jwt` and `private_key` as the last word: any value.
     `private.key.path=` and `jwt.issuer=` are kept;
   - `access_key`, `session_id` and `credential` as the last word: a value that
@@ -335,8 +345,9 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   - the digits of `%20` can make the shape rule take one piece of a secret it
     does not take whole (`tI+OIyy9DwcB` came out as `tI%[REDACTED]`). The value
     then goes whole, unless it is not base64 (`version=1.2.3.dev4+g3f9ab12c`) or
-    a piece of it is a word of three letters or more (`q=order+A1b2C3d4` keeps
-    `order`) or a commit id, or every piece reads as a search word. In these
+    a piece of it is a lowercase word of three letters or more
+    (`q=order+A1b2C3d4` keeps `order`), a capitalized one of four or more, or a
+    commit id, or every piece reads as a search word. In these
     cases the shape rule can still withhold one piece: `q=my+iPhone15` keeps
     only `my`. This applies only to the `http(s)://` URLs the base pass
     rewrites. A `+` does not split a value in `GET /a?version=...`, but an
@@ -392,7 +403,8 @@ over the `\u00e9` of a query. The URL pass printed `?v=1\nTitle: foo` as
 Every pass still reads and replaces exactly what it did. Afterwards, for a
 structured result only, the original spelling is put back for:
 
-- each JSON escape in a URL's query, and the `=` after an escaped `&`
+- each JSON escape of a control character or a `\uXXXX` in a URL's query (not
+  `\\`, `\/` or `\"`), and the `=` after an escaped `&`
   (`\u0026`, as Go writes it);
 - everything in the query from the first escaped white space, `<`, `>` or `'` on
   (it ends the URL), and a run of `).,;` just before it.
@@ -554,7 +566,7 @@ Not covered:
   (base64 with `\/`);
 - the built-in rule for a keyword, white space and a plain word (`token`, an
   escaped tab, `word`) in `sanitize_auth_diagnostic`. On the policy surfaces the
-  default pattern covers it, unless the user policy sets its own
+  default pattern covers it for some keywords only, and not at all if the user policy sets its own
   `redaction.patterns`: they replace the defaults, unless a project policy
   without patterns of its own brings them back;
 - a number or a structure outside strings that only a view's reading of a pattern
@@ -564,7 +576,9 @@ Not covered:
 - a configured pattern whose match takes in the quotes of a field of the result
   itself (`"pin": "\w+"`): the value is withheld, but the marker replaces its
   quotes, so the result comes back as a string;
-- escape depth 5 and more, and escapes that JSON does not have.
+- escape depth 5 and more, except for a pattern with an anchor or a lookaround in
+  a whole JSON document, which reads every level; and escapes that JSON does not
+  have.
 
 ## Keys that redaction makes equal (Consiliency/pmcp#409, #502)
 

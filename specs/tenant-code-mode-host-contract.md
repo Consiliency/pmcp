@@ -168,7 +168,7 @@ Task metadata supplied to `gateway.invoke` may include:
 - `ttl`: requested task retention in whole seconds, from 1 to 9,007,199,254,740.
   It is sent to the tenant server as `ttl` in milliseconds, which is the MCP
   `TaskMetadata.ttl`.
-- `poll_interval`: polling hint in seconds, at most 9,007,199,254,740. It is
+- `poll_interval`: polling hint in seconds, more than 0 and at most 9,007,199,254,740. It is
   forwarded on the wire as `pollInterval` in milliseconds. MCP 2025-11-25's
   `TaskMetadata` defines only `ttl`, so a tenant server may ignore this one.
 - `requestor_context` or downstream `requestorContext`: non-secret context for
@@ -193,8 +193,10 @@ redaction to `gateway.invoke` and `gateway.tasks_result` responses. Redaction is
 on by default for task results when the caller passes no `options` at all; when
 `options` is passed, `options.redact_secrets` (default `false`) decides it. A
 plain non-task `gateway.invoke` with no `options` gets no pattern-based redaction.
-Whatever `options` says, exact values (8 characters or longer) of secrets PMCP
-itself has resolved are always redacted. That processing is a host-side safety
+Whatever `options` says, exact values (8 characters or longer) that PMCP resolved
+from 1Password references are always redacted, and so are the 1Password
+service-account token and a modern peer's `credential_ref`. Other keys are not,
+such as one that a remote header takes from the environment. That processing is a host-side safety
 layer, not a substitute for tenant-server output hygiene. The tenant server should
 avoid secret-bearing telemetry, secret-bearing artifact names, and unbounded
 diagnostic fields.
