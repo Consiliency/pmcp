@@ -55,6 +55,7 @@ from pmcp.config.loader import (
     load_configs,
     set_startup_policy,
 )
+from pmcp.credential_state import COMMAND_REQUIRED, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
     credential_value,
@@ -1470,7 +1471,9 @@ def _format_auth_evidence(
         info = semantics.get(str(auth_state))
         if isinstance(info, dict):
             next_step = info.get("primary_next_action")
-    if verbose and next_step:
+    # An entry that must be edited says so without --verbose: no other command
+    # or key helps it.
+    if next_step and (verbose or credential_reason == COMMAND_REQUIRED):
         parts.append(f"next={sanitize_auth_diagnostic(str(next_step))}")
 
     return " ".join(parts)
@@ -1865,7 +1868,9 @@ async def run_status(args: argparse.Namespace) -> None:
             statuses = [
                 ServerStatus(
                     name=config.name,
-                    status=ServerStatusEnum.LAZY,
+                    status=ServerStatusEnum.OFFLINE
+                    if config.credential_unavailable == COMMAND_REQUIRED
+                    else ServerStatusEnum.LAZY,
                     tool_count=0,
                 )
                 for config in allowed_configs
@@ -1899,6 +1904,9 @@ async def run_status(args: argparse.Namespace) -> None:
                         "missing_env_vars": missing_env_vars_by_server.get(s.name, []),
                         "auth_state": _auth_state(s.name),
                         "credential_reason": unavailable_reason_by_server.get(s.name),
+                        "next_step": next_step_for(
+                            unavailable_reason_by_server.get(s.name, "")
+                        ),
                         "pending_requests": s.pending_request_count,
                         "avg_response_time_ms": s.avg_response_time_ms,
                     }
@@ -1957,7 +1965,9 @@ async def run_status(args: argparse.Namespace) -> None:
                             "missing_env_vars": missing_env_vars,
                             "next_step": f"gateway.auth_connect(server_name='{s.name}')"
                             if missing_env_vars
-                            else None,
+                            else next_step_for(
+                                unavailable_reason_by_server.get(s.name, "")
+                            ),
                         },
                         verbose=args.verbose,
                     )

@@ -49,6 +49,11 @@ CONFIG_CHANGED = "config_changed"
 #: A spawn reached without its references resolved first: a pmcp bug, failed
 #: closed rather than spawning with the literal reference.
 RESOLUTION_REQUIRED = "resolution_required"
+#: A configured entry sets no command, and the manifest's server of its name is
+#: hosted and has none to give. The entry's own ``env`` may hold a narrower key
+#: than the store, and its ``args`` another account, so the hosted server must
+#: not stand in for it: the entry keeps the name, and nothing starts.
+COMMAND_REQUIRED = "command_required"
 
 #: Every reason a credential lookup or a reference resolution can fail with.
 REASONS = frozenset(
@@ -72,6 +77,7 @@ REASONS = frozenset(
         OP_NAME_NOT_ALLOWED,
         CONFIG_CHANGED,
         RESOLUTION_REQUIRED,
+        COMMAND_REQUIRED,
     }
 )
 
@@ -88,6 +94,14 @@ _NEXT_STEPS = {
         "reference. pmcp does not resolve one for a remote server, and sent "
         "nothing. To use this server, store the plain value with `pmcp secrets "
         "set`, or use a server that runs locally."
+    ),
+    # Shown by `pmcp status`, which cuts at 400 characters.
+    COMMAND_REQUIRED: (
+        "The entry of this name in your MCP config has no command, and pmcp's "
+        "catalog has only a hosted server of that name, which the entry's env and "
+        "args would not reach. For a local server, give the entry its full "
+        '"command" and "args". To use the hosted server, remove the entry. Then '
+        "run gateway.refresh."
     ),
 }
 

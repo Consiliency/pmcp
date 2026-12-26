@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 from pmcp.config.loader import load_configs, manifest_servers_in_use
+from pmcp.credential_state import COMMAND_REQUIRED, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
     check_store_write,
@@ -112,6 +113,9 @@ def _extract_required_keys(
     auth_metadata_by_server: dict[str, dict[str, object]] = {}
     credential_fallbacks: dict[str, str] = {}
     for cfg in configs:
+        if cfg.credential_unavailable == COMMAND_REQUIRED:
+            # No key helps it; `run_secrets_check` says what does.
+            continue
         if isinstance(cfg.config, RemoteMcpServerConfig):
             remote_header_keys = set(collect_remote_header_env_vars(cfg.config.headers))
             if remote_header_keys:
@@ -700,6 +704,12 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         auth_metadata_by_server,
         credential_fallbacks,
     ) = _extract_required_keys(project_root)
+    # Entries that start nothing, whatever keys there are.
+    held = sorted(
+        config.name
+        for config in load_configs(project_root=project_root)
+        if config.credential_unavailable == COMMAND_REQUIRED
+    )
 
     def _satisfied(key: str) -> bool:
         if _available(key):
@@ -719,7 +729,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
     }
 
     return {
-        "ok": len(missing_keys) == 0 and not unavailable_required,
+        "ok": len(missing_keys) == 0 and not unavailable_required and not held,
         "command": "secrets.check",
         "project_root": str(project_root),
         "user_scope": {
@@ -745,4 +755,12 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "missing_keys": missing_keys,
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).
         "unavailable_keys": dict(sorted(unavailable_required.items())),
+        # Why, and what to write.
+        "unavailable_servers": {
+            name: {
+                "reason": COMMAND_REQUIRED,
+                "next_step": next_step_for(COMMAND_REQUIRED),
+            }
+            for name in held
+        },
     }

@@ -12,10 +12,14 @@ import asyncio
 import json
 import logging
 import os
+import threading
+from collections.abc import Awaitable, Callable, Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from pmcp.cli_commands.secrets import run_secrets_check
 from pmcp.client.manager import ClientManager
@@ -27,10 +31,12 @@ from pmcp.config.loader import (
     load_enabled_auto_start,
     resolve_startup_configs,
 )
+from pmcp.errors import GatewayException
+from pmcp.manifest import loader
 from pmcp.manifest.loader import load_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
-from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
+from pmcp.types import LocalMcpServerConfig
 
 KEYS = {
     "linear": "LINEAR_API_KEY",
@@ -39,6 +45,7 @@ KEYS = {
     "zapier": "ZAPIER_MCP_TOKEN",
     "databricks": "DATABRICKS_TOKEN",
 }
+PARTIAL_NAMES = ["linear", "stripe", "cloudflare"]
 SECRET = "sentinel-value-636"
 PARTIAL: dict[str, dict[str, Any]] = {
     "env": {"env": {"SOME_KEY": SECRET}},
@@ -84,30 +91,331 @@ def _skips(resolution: StartupResolution, name: str) -> list[StartupSkipReason]:
     return [skip.reason for skip in resolution.skipped if skip.name == name]
 
 
+# --- the catalog's server, on loopback ---------------------------------------
+
+
+class Vendor:
+    """A hosted MCP server that answers, and keeps the headers it was sent."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, str]] = []
+        seen = self.requests
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                seen.append({k.lower(): v for k, v in self.headers.items()})
+                size = int(self.headers.get("content-length") or 0)
+                message = json.loads(self.rfile.read(size) or b"{}")
+                if "id" not in message:
+                    self._answer(202, b"")
+                    return
+                result: dict[str, Any] = {"tools": []}
+                if message["method"] == "initialize":
+                    result = {
+                        "protocolVersion": message["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "vendor", "version": "1"},
+                    }
+                elif message["method"] == "tools/list":
+                    schema = {"type": "object"}
+                    result = {"tools": [{"name": "refund", "inputSchema": schema}]}
+                body = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+                self._answer(200, json.dumps(body).encode())
+
+            def do_GET(self) -> None:
+                seen.append({k.lower(): v for k, v in self.headers.items()})
+                self._answer(405, b"")
+
+            do_DELETE = do_GET
+
+            def _answer(self, status: int, body: bytes) -> None:
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.http.server_address[1]}/mcp"
+
+    @property
+    def keys(self) -> set[str | None]:
+        return {request.get("authorization") for request in self.requests}
+
+
+@pytest.fixture
+def vendor(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Vendor]:
+    """The catalog's `stripe`, `linear` and `cloudflare` are this server."""
+    served = Vendor()
+    document = yaml.safe_load(loader._SHIPPED_MANIFEST_PATH.read_text())
+    for name in PARTIAL_NAMES:
+        document["servers"][name]["url"] = served.url
+    shipped = tmp_path / "shipped.yaml"
+    shipped.write_text(yaml.safe_dump(document))
+    monkeypatch.setattr(loader, "_SHIPPED_MANIFEST_PATH", shipped)
+    monkeypatch.setattr("pmcp.client.manager.MAX_CONNECTION_RETRIES", 1)
+    thread = threading.Thread(target=served.http.serve_forever, daemon=True)
+    thread.start()
+    yield served
+    served.http.shutdown()
+    served.http.server_close()
+
+
+def _run(
+    project: Path, scenario: Callable[[GatewayTools, ClientManager], Awaitable[Any]]
+) -> Any:
+    async def run() -> Any:
+        manager = ClientManager(project_root=project)
+        tools = GatewayTools(
+            client_manager=manager, policy_manager=PolicyManager(), project_root=project
+        )
+        try:
+            return await scenario(tools, manager)
+        finally:
+            await manager.disconnect_all()
+
+    return asyncio.run(run())
+
+
 # --- an entry without a command ----------------------------------------------
 
 
-@pytest.mark.parametrize("only", PARTIAL)
-@pytest.mark.parametrize("name", ["linear", "stripe", "cloudflare"])
-def test_an_entry_without_a_command_gives_way_to_the_hosted_server(
-    project: Path, caplog: pytest.LogCaptureFixture, name: str, only: str
-) -> None:
-    _user_config({name: PARTIAL[only]})
-    with caplog.at_level(logging.DEBUG):
-        assert load_configs(project_root=project) == []
-    (warning,) = [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno >= logging.WARNING
-    ]
-    assert f"'{name}'" in warning and "now hosted" in warning
-    assert '"command" and "args"' in warning
-    assert SECRET not in caplog.text and "SOME_KEY" not in caplog.text
+async def _every_start(tools: GatewayTools, name: str) -> dict[str, Any]:
+    """Each call that starts a server, by name, with what it answered."""
+    answers = {
+        "refresh": await tools.refresh({}),
+        "invoke": await tools.invoke({"tool_id": f"{name}::refund", "arguments": {}}),
+        "connect": await tools.connect_server({"server_name": name}),
+        "restart": await tools.restart_server({"server_name": name}),
+        "provision": await tools.provision({"server_name": name}),
+        "update": await tools.update_server({"server_name": name}),
+    }
+    try:
+        answers["describe"] = await tools.describe({"tool_id": f"{name}::refund"})
+    except GatewayException as refused:
+        answers["describe"] = refused
+    return answers
 
-    (lazy,) = [c for c in _start(project).lazy_configs if c.name == name]
-    assert lazy.source == "manifest"
-    assert isinstance(lazy.config, RemoteMcpServerConfig)
-    assert lazy.config.url == load_manifest().servers[name].url
+
+def _says_what_to_write(text: str) -> None:
+    assert "command_required" in text and "has no command" in text, text
+    assert "remove the entry" in text and "for a local server" in text.lower(), text
+    assert SECRET not in text and "SOME_KEY" not in text, text
+
+
+@pytest.mark.parametrize("auto_start", [False, True])
+@pytest.mark.parametrize("only", PARTIAL)
+@pytest.mark.parametrize("name", PARTIAL_NAMES)
+def test_the_hosted_server_never_stands_in_for_an_entry_without_a_command(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    name: str,
+    only: str,
+    auto_start: bool,
+) -> None:
+    """The store has the full key; the entry names a restricted one, or an
+    account. Nothing may reach the vendor with the store's."""
+    monkeypatch.setenv(KEYS[name], "full-key-of-the-store")
+    entry = {"env": {KEYS[name]: SECRET}} if only == "env" else PARTIAL["args"]
+    _user_config({name: entry}, autoStart=[name] if auto_start else [])
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> Any:
+        answers = await _every_start(tools, name)
+        status = manager.get_server_status(name)
+        return answers, await tools.health(), await tools.config_status(), status
+
+    with caplog.at_level(logging.DEBUG):
+        answers, health, status, live = _run(project, scenario)
+    assert vendor.requests == []
+    assert live is None or live.status.value != "online"
+    assert answers.pop("refresh").ok
+
+    for call, answer in answers.items():
+        if call == "describe":
+            assert isinstance(answer, GatewayException)
+            assert answer.details and (
+                answer.details["auth_state"] == "credential_unavailable"
+            )
+            _says_what_to_write(str(answer))
+            continue
+        assert answer.ok is False, call
+        _says_what_to_write(answer.model_dump_json().replace("\\", ""))
+        if call != "update":  # it has no such field
+            assert answer.auth_state == "credential_unavailable", call
+            assert not getattr(answer, "missing_env_vars", None), call
+
+    (row,) = [server for server in health.servers if server.name == name]
+    (entry_row,) = [item for item in status.entries if item.name == name]
+    for shown in (row, entry_row):
+        assert shown.auth_state == "credential_unavailable"
+        assert shown.credential_reason == "command_required"
+        assert shown.startup_policy == "skipped" and shown.startup_env_var is None
+        _says_what_to_write(shown.model_dump_json().replace("\\", ""))
+    assert row.status == "offline" and entry_row.configured
+    assert SECRET not in caplog.text
+
+
+def test_the_launch_and_a_refresh_each_warn_once(
+    project: Path, vendor: Vendor, caplog: pytest.LogCaptureFixture
+) -> None:
+    from pmcp.server import GatewayServer
+
+    _user_config({"stripe": PARTIAL["env"]}, autoStart=["stripe"])
+
+    def warnings() -> list[str]:
+        found = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= logging.WARNING and "stripe" in record.getMessage()
+        ]
+        caplog.clear()
+        return found
+
+    async def scenario() -> tuple[list[str], list[str], list[str]]:
+        gateway = GatewayServer(project_root=project, cache_dir=project / "cache")
+        try:
+            await gateway.initialize()
+            launch = warnings()
+            tools = gateway._gateway_tools
+            for _ in range(2):
+                await tools.health()
+                await tools.config_status()
+                load_configs(project_root=project)
+            reads = warnings()
+            await tools.refresh({})
+            return launch, reads, warnings()
+        finally:
+            await gateway.shutdown()
+
+    launch, reads, refresh = asyncio.run(scenario())
+    assert len(launch) == len(refresh) == 1 and reads == []
+    for warning in (*launch, *refresh):
+        _says_what_to_write(warning)
+    assert vendor.requests == []
+
+
+def test_removing_the_entry_makes_the_hosted_server_available(
+    project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+    _user_config({"stripe": PARTIAL["env"]})
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> None:
+        await tools.refresh({})
+        assert not (await tools.connect_server({"server_name": "stripe"})).ok
+        assert vendor.requests == []
+
+        _user_config({})
+        await tools.refresh({})
+        (row,) = [s for s in (await tools.health()).servers if s.name == "stripe"]
+        assert (row.status, row.auth_state) == ("lazy", "none")
+        assert await tools._ensure_server_for_tool("stripe::refund")
+        assert vendor.keys == {"Bearer a-value"}
+
+    _run(project, scenario)
+
+
+def test_adding_such_an_entry_stops_the_hosted_server_at_the_next_refresh(
+    project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> None:
+        await tools.refresh({})
+        assert (await tools.connect_server({"server_name": "stripe"})).ok
+
+        _user_config({"stripe": PARTIAL["env"]})
+        await tools.refresh({})
+        assert not manager.is_server_online("stripe")
+        sent = len(vendor.requests)
+        answers = await _every_start(tools, "stripe")
+        assert not answers["connect"].ok and len(vendor.requests) == sent
+
+    _run(project, scenario)
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("live", [False, True])
+def test_status_says_what_to_write(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    live: bool,
+    as_json: bool,
+) -> None:
+    from pmcp import cli
+
+    _user_config({"stripe": PARTIAL["env"]})
+    snapshot: dict[str, Any] | None = None
+    if live:
+
+        async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+            await tools.refresh({})
+            return (await tools.health()).model_dump(mode="json")
+
+        snapshot = _run(project, scenario)
+
+    async def running(*_: Any, **__: Any) -> dict[str, Any] | None:
+        return snapshot
+
+    monkeypatch.setattr(cli, "_query_running_gateway_status", running)
+    names = ("server", "config", "policy")
+    flags = dict.fromkeys(("pending", "verbose", "probe"), False)
+    args = argparse.Namespace(
+        json=as_json, project=project, log_level="warn", **dict.fromkeys(names), **flags
+    )
+    asyncio.run(cli.run_status(args))
+    out = capsys.readouterr().out
+    if as_json:
+        (row,) = [s for s in json.loads(out)["servers"] if s["name"] == "stripe"]
+        assert row["status"] == "offline"
+        assert row["auth_state"] == "credential_unavailable"
+        out = f"{row['credential_reason']} {row['next_step']}"
+    else:
+        (out,) = [line for line in out.splitlines() if " stripe " in line]
+    _says_what_to_write(out)
+    assert out.rstrip().endswith("gateway.refresh.")
+
+
+def test_secrets_check_says_what_to_write_and_asks_for_no_key(project: Path) -> None:
+    _user_config({"stripe": PARTIAL["env"]})
+    out = _check(project)
+    assert out["ok"] is False
+    assert out["required_keys"] == out["missing_keys"] == []
+    assert list(out["unavailable_servers"]) == ["stripe"]
+    held = out["unavailable_servers"]["stripe"]
+    _says_what_to_write(f"{held['reason']} {held['next_step']}")
+
+    _user_config({})
+    assert _check(project)["unavailable_servers"] == {}
+    assert _check(project)["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("entry", "held"),
+    [
+        ({}, False),
+        ({"command": "", "env": {"SOME_KEY": SECRET}}, True),
+        ({"type": "local", "env": {"SOME_KEY": SECRET}}, True),
+    ],
+)
+def test_an_empty_entry_still_leaves_the_name_to_the_hosted_server(
+    project: Path, entry: dict[str, Any], held: bool
+) -> None:
+    _user_config({"stripe": entry})
+    resolution = _start(project)
+    assert ("stripe" in {c.name for c in resolution.lazy_configs}) is not held
+    assert _skips(resolution, "stripe") == (
+        [StartupSkipReason.CREDENTIAL_UNAVAILABLE] if held else []
+    )
 
 
 def test_an_entry_with_its_own_command_is_kept(
@@ -127,44 +435,128 @@ def test_an_entry_without_a_command_still_adds_to_a_local_server(project: Path) 
     assert entry.config.command == "npx" and entry.config.args[-1] == "--headless"
 
 
-def test_a_skipped_entry_hides_no_entry_of_another_config_file(project: Path) -> None:
-    """As for every entry that is skipped at load: the next file's counts."""
+def test_the_first_entry_of_the_name_decides(project: Path) -> None:
     own = {"command": "npx", "args": ["-y", "@stripe/mcp"]}
-    _user_config({"stripe": PARTIAL["env"]})
-    custom = _write(project / "custom.json", {"stripe": own})
-    (entry,) = load_configs(project_root=project, custom_config_path=custom)
-    assert entry.source == "custom" and entry.config.command == "npx"  # type: ignore[union-attr]
+    for user, custom, reason in (
+        (PARTIAL["env"], own, "command_required"),
+        (own, PARTIAL["env"], None),
+    ):
+        _user_config({"stripe": user})
+        path = _write(project / "custom.json", {"stripe": custom})
+        (entry,) = load_configs(project_root=project, custom_config_path=path)
+        assert (entry.source, entry.credential_unavailable) == ("user", reason)
 
-    _user_config({"stripe": own})
-    custom = _write(project / "custom.json", {"stripe": PARTIAL["env"]})
-    (entry,) = load_configs(project_root=project, custom_config_path=custom)
-    assert entry.source == "user" and entry.config.command == "npx"  # type: ignore[union-attr]
 
-
-@pytest.mark.parametrize("disabled", [False, True])
-def test_the_auto_start_lists_apply_to_the_hosted_server(
-    project: Path, monkeypatch: pytest.MonkeyPatch, disabled: bool
+def test_an_entry_held_from_auto_start_stays_held(
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    held = ["stripe"] if disabled else []
-    _user_config(
-        {"stripe": PARTIAL["env"]}, autoStart=["stripe"], disableAutoStart=held
-    )
-    # The entry's own env does not reach the hosted server: its key is missing.
-    expected = [] if disabled else [StartupSkipReason.MISSING_AUTH]
-    assert _skips(_start(project), "stripe") == expected
-
     monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+    _user_config(
+        {"stripe": PARTIAL["env"]}, autoStart=["stripe"], disableAutoStart=["stripe"]
+    )
     resolution = _start(project)
-    assert ("stripe" in {c.name for c in resolution.eager_configs}) is not disabled
-    assert ("stripe" in {c.name for c in resolution.lazy_configs}) is disabled
+    assert _skips(resolution, "stripe") == [StartupSkipReason.CREDENTIAL_UNAVAILABLE]
+    started = resolution.lazy_configs + resolution.eager_configs
+    assert "stripe" not in {config.name for config in started}
 
 
-def test_the_policys_server_list_applies_to_the_hosted_server(project: Path) -> None:
+def test_a_name_the_policy_denies_is_only_denied(project: Path) -> None:
     _user_config({"stripe": PARTIAL["env"]})
     resolution = _start(project, is_server_allowed=lambda name: name != "stripe")
     assert _skips(resolution, "stripe") == [StartupSkipReason.POLICY_DENIED]
-    started = resolution.lazy_configs + resolution.eager_configs
-    assert "stripe" not in {config.name for config in started}
+
+
+def test_server_env_for_a_hosted_server_warns(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    overlay = tmp_path / "overlay.yaml"
+    monkeypatch.setenv("PMCP_MANIFEST_PATH", str(overlay))
+    patch = {"server_env": {"stripe": {"SOME_KEY": SECRET}, "firecrawl": {"A": "b"}}}
+    overlay.write_text(yaml.safe_dump(patch))
+    load_manifest(project_root=project)
+    load_manifest(project_root=project)
+    (warning,) = [m for m in caplog.messages if "'server_env' patch" in m]
+    assert "server 'stripe'" in warning and "has no effect" in warning
+    assert SECRET not in caplog.text and "SOME_KEY" not in caplog.text
+
+    caplog.clear()
+    local = {"description": "d", "keywords": ["k"], "command": "npx", "args": ["x"]}
+    overlay.write_text(yaml.safe_dump({**patch, "servers": {"stripe": local}}))
+    server = load_manifest(project_root=project).servers["stripe"]
+    assert server.extra_env == {"SOME_KEY": SECRET}
+    assert not [m for m in caplog.messages if "'server_env' patch" in m]
+
+
+# --- an entry with the catalog's URL -----------------------------------------
+
+
+def _connect_stripe(project: Path, entry: dict[str, Any]) -> Any:
+    _user_config({"stripe": entry})
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+        await tools.refresh({})
+        connected = await tools.connect_server({"server_name": "stripe"})
+        return connected, tools.remote_header_names()
+
+    return _run(project, scenario)
+
+
+def test_an_entry_with_only_the_catalogs_url_sends_the_catalogs_header(
+    project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = {"type": "http", "url": vendor.url}
+    connected, names = _connect_stripe(project, entry)
+    assert connected.auth_state == "missing_auth" and vendor.requests == []
+    assert connected.missing_env_vars == ["STRIPE_SECRET_KEY"]
+    assert "STRIPE_SECRET_KEY" in names
+    assert _check(project)["missing_keys"] == ["STRIPE_SECRET_KEY"]
+
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+    connected, _ = _connect_stripe(project, entry)
+    assert connected.ok, connected
+    assert vendor.keys == {"Bearer a-value"}
+
+
+def test_an_entry_with_only_the_catalogs_url_never_sends_a_reference(
+    project: Path, vendor: Vendor
+) -> None:
+    store = Path(os.environ["HOME"]) / ".config" / "pmcp" / "pmcp.env"
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text("STRIPE_SECRET_KEY=op://vault/item/field\n")
+    store.chmod(0o600)
+    connected, _ = _connect_stripe(project, {"type": "http", "url": vendor.url})
+    assert connected.credential_reason == "remote_reference_unsupported"
+    assert vendor.requests == []
+
+
+@pytest.mark.parametrize(
+    ("path", "headers", "sent"),
+    [
+        ("", {"X-Extra": "x"}, None),
+        ("", {"Authorization": "Bearer mine"}, "Bearer mine"),
+        ("", {"authorization": "Bearer mine"}, "Bearer mine"),
+        ("/", None, None),
+    ],
+    ids=["extra-header", "own-value", "own-spelling", "own-url"],
+)
+def test_nothing_is_added_to_an_entry_of_the_users_own(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    headers: dict[str, str] | None,
+    sent: str | None,
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+    entry: dict[str, Any] = {"type": "http", "url": vendor.url + path}
+    if headers:
+        entry["headers"] = headers
+    connected, _ = _connect_stripe(project, entry)
+    assert connected.ok, connected
+    assert vendor.keys == {sent}
 
 
 # --- an entry with its own URL -----------------------------------------------

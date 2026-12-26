@@ -265,10 +265,11 @@ def _provisioned_unreadable() -> _Refused:
 
 def _remote_header_names(
     project: Path | None, custom: Path | None, manifest: Manifest
-) -> tuple[set[str], dict[str, set[str]]]:
+) -> tuple[set[str], dict[str, set[str]], set[str]]:
     """Every ``${NAME}`` the headers of a remote server in use hold, in every
-    config source and in the manifest; and, by server, those of the catalog
-    entries nobody uses. Names only.
+    config source and in the manifest; by server, those of the catalog entries
+    nobody uses; and which of these a config entry without a command keeps from
+    starting (``command_required``). Names only.
 
     An unused entry refuses nothing: pmcp ships many, and one of them may share
     its key with a local server. Started later, it fails with
@@ -310,7 +311,8 @@ def _remote_header_names(
             unused[server.name] = set(found)
     for entry in entries:
         names.update(collect_remote_header_env_vars(_headers(entry)))
-    return names, unused
+    held = {c.name for c in configs if c.credential_unavailable == cs.COMMAND_REQUIRED}
+    return names, unused, held
 
 
 def _manifest(project: Path | None) -> Manifest:
@@ -370,9 +372,11 @@ def _notes(
     project: Path | None,
     manifest: Manifest,
     unused: Mapping[str, set[str]],
+    held: set[str],
 ) -> None:
-    """Advice, names only: catalog servers nobody uses that could not use the
-    key as a reference, a second key for the same credential, name-based
+    """Advice, names only: catalog servers that nobody uses, or that a config
+    entry without a command (``held``) keeps from starting, and that could not
+    use the key as a reference; a second key for the same credential, name-based
     references. A tenant store too large to read may hold the second key too,
     so each one is named."""
     tenants: TenantStoreNames | None = None
@@ -381,9 +385,16 @@ def _notes(
             mapping.notes.append(
                 "name_based_reference: an id-based reference costs fewer 1Password reads"
             )
-        cannot_use = sorted(
-            server for server, names in unused.items() if mapping.name in names
-        )
+        senders = {server for server, names in unused.items() if mapping.name in names}
+        cannot_use = sorted(senders - held)
+        if blocked := sorted(senders & held):
+            mapping.notes.append(
+                f"blocked_catalog_servers: {', '.join(blocked)}: your MCP config has "
+                "an entry of this name without a command, so nothing starts for it. "
+                "If you remove the entry to use the hosted server, that server "
+                f"cannot use {mapping.name} once it is a reference; store the plain "
+                "value again first"
+            )
         if cannot_use:
             mapping.notes.append(
                 f"unused_catalog_servers: {', '.join(cannot_use)}: not in use, and "
@@ -564,7 +575,7 @@ async def _migrate(
         raise _refused_names(mappings)
 
     manifest = _manifest(project)
-    remote, unused = _remote_header_names(project, custom, manifest)
+    remote, unused, held = _remote_header_names(project, custom, manifest)
     for mapping in mappings:
         if mapping.name in remote:
             _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
@@ -592,7 +603,7 @@ async def _migrate(
         raise _Refused(
             exc.reason, "the user store cannot be rewritten byte for byte"
         ) from None
-    _notes(mappings, project, manifest, unused)
+    _notes(mappings, project, manifest, unused, held)
 
     await _compare(mappings, current, accepted)
     bad = [m for m in mappings if m.result in ("failed", "mismatch")]

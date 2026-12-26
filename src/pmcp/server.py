@@ -87,6 +87,7 @@ from pmcp.client.result_guard import UnsupportedResult
 from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.config.guidance import GuidanceConfig, load_guidance_config
 from pmcp.config.loader import (
+    startup_skip_level,
     startup_skip_message,
     build_startup_observation_snapshot,
     is_legacy_manifest_auto_start_enabled,
@@ -2066,7 +2067,9 @@ class GatewayServer:
             f"unknown_auto_start={counts['unknown_auto_start']}"
         )
         for skipped in resolution.skipped:
-            logger.info(startup_skip_message("startup", skipped))
+            logger.log(
+                startup_skip_level(skipped), startup_skip_message("startup", skipped)
+            )
 
         # Register lazy configs FIRST (before connecting auto-start)
         self._client_manager.register_lazy_configs(resolution.lazy_configs)

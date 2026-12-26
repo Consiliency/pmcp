@@ -83,6 +83,7 @@ from pmcp.client.manager import (
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
+    startup_skip_level,
     startup_skip_message,
     registry_allow_private_from_config,
     StartupObservationSnapshot,
@@ -106,7 +107,13 @@ from pmcp.config.loader import (
     summarize_startup_resolution,
     with_current_credential,
 )
-from pmcp.credential_state import CONFIG_CHANGED, REASONS
+from pmcp.credential_state import (
+    COMMAND_REQUIRED,
+    CONFIG_CHANGED,
+    REASONS,
+    next_step_for,
+    with_next_step,
+)
 from pmcp.errors import (
     SSE_EVENT_LIMIT_SUGGESTION,
     STDIO_LINE_LIMIT_SUGGESTION,
@@ -300,7 +307,6 @@ from pmcp.manifest.loader import (
 )
 from pmcp.parsing import load_json
 from pmcp.auth_check import SpawnEvidence
-from pmcp.credential_state import next_step_for, with_next_step
 from pmcp.secret_refs import (
     apply_health_capability,
     apply_overlay,
@@ -1607,12 +1613,30 @@ class GatewayTools:
             return False
         server_name = tool_id.split("::")[0]
 
+        if self._holds_name_only(server_name):
+            raise _LazyStartRefused(
+                self._credential_unavailable_lifecycle_output(
+                    server_name,
+                    COMMAND_REQUIRED,
+                    action="connect",
+                    prior_status=self._status_value(server_name),
+                )
+            )
+
         # Check if server needs lazy-start
         if self._client_manager.is_lazy_server(server_name):
             return await self._start_registered(server_name)
 
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
+
+    def _holds_name_only(self, server_name: str) -> bool:
+        """Was the name's entry, at the last load, one without a command that a
+        hosted server must not stand in for (``command_required``)?"""
+        observation = self._startup_observations.get(server_name)
+        return getattr(
+            observation, "credential_reason", None
+        ) == COMMAND_REQUIRED and not self._client_manager.is_server_online(server_name)
 
     async def _start_registered(self, server_name: str) -> bool:
         """Start a lazy server as it was registered, with its credential of now.
@@ -2438,7 +2462,9 @@ class GatewayTools:
             # Tool not in registry - check if from lazy server
             if "::" in parsed.tool_id:
                 server_name = parsed.tool_id.split("::")[0]
-                if self._client_manager.is_lazy_server(server_name):
+                if self._client_manager.is_lazy_server(
+                    server_name
+                ) or self._holds_name_only(server_name):
                     # Connect server to get tool info
                     try:
                         connected = await self._ensure_server_for_tool(parsed.tool_id)
@@ -2693,7 +2719,9 @@ class GatewayTools:
             # that hasn't connected yet (no tools indexed)
             if "::" in parsed.tool_id:
                 server_name = parsed.tool_id.split("::")[0]
-                if self._client_manager.is_lazy_server(server_name):
+                if self._client_manager.is_lazy_server(
+                    server_name
+                ) or self._holds_name_only(server_name):
                     # Try to connect the lazy server first
                     try:
                         connected = await self._ensure_server_for_tool(parsed.tool_id)
@@ -3270,7 +3298,10 @@ class GatewayTools:
                 f"unknown_auto_start={counts['unknown_auto_start']}"
             )
             for skipped in resolution.skipped:
-                logger.info(startup_skip_message("refresh", skipped))
+                logger.log(
+                    startup_skip_level(skipped),
+                    startup_skip_message("refresh", skipped),
+                )
 
             pending_requests = self._client_manager.get_pending_requests()
             pending_seen = len(pending_requests)
@@ -3419,10 +3450,13 @@ class GatewayTools:
             # failure (an unreadable user store) is left running: nothing new
             # is spawned with an old value, and tearing it down would turn a
             # store problem into an outage (Consiliency/pmcp#487 plan 3.5).
+            # Not so the hosted server whose name an entry without a command
+            # took: it runs with a key or an account the entry did not name.
             typed_unavailable = {
                 skip.name
                 for skip in resolution.skipped
                 if skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE
+                and skip.credential_reason != COMMAND_REQUIRED
             }
             to_disconnect = [
                 name
@@ -3756,7 +3790,7 @@ class GatewayTools:
             "Make ~/.config/pmcp/pmcp.env a readable regular file, then "
             "gateway.refresh or gateway.connect_server."
             if reason == "store_unreadable"
-            else None
+            else next_step_for(reason)
         )
 
     async def health(self) -> HealthOutput:
@@ -4047,6 +4081,8 @@ class GatewayTools:
                 credential_reason = None
             if skip_reason:
                 diagnostics.append(skip_reason)
+            if credential_reason == COMMAND_REQUIRED:
+                diagnostics.append(next_step_for(COMMAND_REQUIRED) or "")
             refused = refused_auth_checks.get(name)
             if refused:
                 diagnostics.append(refused)
@@ -4498,6 +4534,12 @@ class GatewayTools:
 
     @staticmethod
     def _credential_unavailable_message(server_name: str, reason: str) -> str:
+        if reason == COMMAND_REQUIRED:
+            return with_next_step(
+                f"Server '{server_name}' was not started: credential_unavailable "
+                f"({reason})",
+                reason,
+            )
         if reason == "store_unreadable":
             detail = (
                 "the user credential store (~/.config/pmcp/pmcp.env) exists but "

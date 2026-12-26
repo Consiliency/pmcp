@@ -23,7 +23,11 @@ from pmcp.auth_check import (
     AuthCheckRefusedError,
     trusted_auth_check,
 )
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.credential_state import (
+    COMMAND_REQUIRED,
+    CredentialUnavailableError,
+    with_next_step,
+)
 from pmcp.display import display_safe
 from pmcp.parsing import load_json, load_json_file
 from pmcp.types import (
@@ -283,7 +287,7 @@ def _coerce_server_entry(config: object) -> dict[str, Any] | None:
 
     # Partial local override (for manifest default merge).
     has_local_override = any(key in coerced for key in ("args", "cwd", "env"))
-    if command is None and has_local_override:
+    if command in (None, "") and has_local_override:
         coerced["type"] = "local"
         coerced["command"] = ""
         return coerced
@@ -1430,19 +1434,20 @@ def load_configs(
         if isinstance(config, RemoteMcpServerConfig):
             resolved_config: McpServerConfig = config
         else:
+            normalized = normalize_server_config(config, base_path)
             listed = manifest_servers.get(name) if manifest_servers else None
             if listed is not None and _only_adds_to_a_hosted_server(config, listed):
-                # Names the server only: ``env`` and ``args`` may hold secrets.
-                logger.warning(
-                    f"Skipping server '{display_safe(name)}' - it sets no command, "
-                    "and the catalog's server of that name is now hosted by its "
-                    "vendor and runs no program here. The hosted server is used, "
-                    "without this entry's args and env. To run a local server "
-                    'instead, give the entry its full "command" and "args"; to use '
-                    "the hosted one, remove the entry."
+                # Kept, so that it holds the name, and never started. Startup
+                # and refresh log it (`startup_skip_message`), once per load.
+                return ResolvedServerConfig(
+                    name=name,
+                    source=cast(
+                        Literal["project", "user", "custom", "manifest"], source
+                    ),
+                    config=normalized,
+                    credential_unavailable=COMMAND_REQUIRED,
+                    auth_check_refused=_refused_auth_check(name, config),
                 )
-                return None
-            normalized = normalize_server_config(config, base_path)
             # One manifest entry must never abort loading every other config
             # (Consiliency/pmcp#342 rev 4). If inheriting its defaults fails,
             # this configured entry loads without them, exactly as when the
@@ -1520,9 +1525,10 @@ def load_configs(
             auth_check_refused=_refused_auth_check(name, config),
             trust_tool_hints=trusted_hints,
         )
-        entry.credential_lookup = _configured_credential_lookup(
-            manifest_servers.get(name) if manifest_servers else None, config, entry
-        )
+        listed = manifest_servers.get(name) if manifest_servers else None
+        if listed is not None:
+            _add_manifest_headers(listed, entry)
+        entry.credential_lookup = _configured_credential_lookup(listed, config, entry)
         return entry
 
     # 1. Load project config (highest priority)
@@ -1874,6 +1880,13 @@ def provisioned_registry_usable() -> bool:
         return False
 
 
+def startup_skip_level(skipped: StartupSkip) -> int:
+    """The level of that line: a warning when only an edit of the entry helps
+    and nothing else would tell the operator why the server stopped working."""
+    held = skipped.credential_reason == COMMAND_REQUIRED
+    return logging.WARNING if held else logging.INFO
+
+
 def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     """The log line for one skipped startup/refresh entry.
 
@@ -1908,7 +1921,9 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
         )
     if skipped.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE:
         reason = skipped.credential_reason or "unknown"
-        return f"{head}credential_unavailable ({reason}); not started"
+        return with_next_step(
+            f"{head}credential_unavailable ({reason}); not started", reason
+        )
     if skipped.remedy is not None:
         shown = (
             skipped.remedy
@@ -2250,6 +2265,28 @@ def _runs_the_manifests_server(
         for key, value in (entry.env or {}).items()
         if key not in known and manifest_server.extra_env.get(key) != value
     )
+
+
+def _add_manifest_headers(
+    manifest_server: "ManifestServerConfig", configured: ResolvedServerConfig
+) -> None:
+    """Give a configured remote entry that is the manifest's server the headers
+    it leaves out, as a matching local entry gets its credential.
+
+    The gate asks for the manifest's key for such an entry, so it has to be
+    sent. The variables stay unresolved here, so a missing or ``op://`` value
+    is refused, and the names are counted, as for headers the entry wrote.
+    """
+    entry = configured.config
+    if (
+        manifest_server.headers
+        and isinstance(entry, RemoteMcpServerConfig)
+        and _runs_the_manifests_server(manifest_server, configured)
+    ):
+        # A copy: the entry as its file has it is still in use.
+        run = entry.model_copy()
+        run.headers = {**manifest_server.headers, **(entry.headers or {})}
+        configured.config = run
 
 
 #: ``credential_sources`` kinds of a value that is part of the definition, not
@@ -2623,7 +2660,10 @@ def resolve_startup_configs(
         if config.credential_unavailable is not None:
             skip_unavailable(
                 config.credential_unavailable,
-                manifest_server.env_var if manifest_server else None,
+                # No key helps an entry that lacks its command.
+                manifest_server.env_var
+                if manifest_server and config.credential_unavailable != COMMAND_REQUIRED
+                else None,
             )
             return
 
