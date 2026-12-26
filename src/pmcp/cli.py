@@ -1163,6 +1163,12 @@ async def run_refresh(args: argparse.Namespace) -> None:
 
     cache_path = get_cache_path(args.cache_dir)
 
+    # The operator's policy, resolved as `serve` and `status` resolve it: a
+    # refresh starts each server to read its tools. One that cannot be loaded
+    # stops the command, --check-versions included.
+    resolve_env_config_and_policy(args)
+    policy = PolicyManager(args.policy, project_root=args.project)
+
     if args.check_versions:
         # Just check for updates
         logger.info("Checking for package version updates...")
@@ -1215,13 +1221,8 @@ async def run_refresh(args: argparse.Namespace) -> None:
             print("'pmcp refresh'.")
         return
 
-    # The operator's policy, resolved as `serve` and `status` resolve it: a
-    # refresh starts each server to read its tools.
-    resolve_env_config_and_policy(args)
-    policy = PolicyManager(args.policy, project_root=args.project)
-    manifest = load_manifest()
-
     # Refresh descriptions
+    manifest = load_manifest()
     servers = [args.server] if args.server else None
     refused = refused_targets(manifest, servers or list(manifest.servers), policy)
     if args.server in refused:
@@ -1256,7 +1257,8 @@ async def run_refresh(args: argparse.Namespace) -> None:
             print(f"\nNot refreshed, refused by policy: {', '.join(refused)}")
             print("Run 'pmcp refresh --server <name>' to see why.")
 
-        print(f"\nCache saved to: {cache_path}")
+        if shown or cache_path.exists():
+            print(f"\nCache saved to: {cache_path}")
 
     except Exception as e:
         logger.error(f"Refresh failed: {exception_text(e)}")

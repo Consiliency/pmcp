@@ -11,30 +11,42 @@ Offline: nothing here spawns; the function that would is recorded instead.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
-from pmcp import cli
+from pmcp import cli, trust_store
 from pmcp import server as server_module
 from pmcp.config.loader import manifest_server_to_config
 from pmcp.manifest import refresher
 from pmcp.manifest.loader import Manifest, ServerConfig
 from pmcp.policy.policy import PolicyManager
+from pmcp.provision_gate import _argument_without_values, evaluate_provision
 from pmcp.tools import handlers as handlers_module
 from pmcp.tools.handlers import GatewayTools
 from pmcp.types import (
     DescriptionsCache,
+    GeneratedServerDescriptions,
     LocalMcpServerConfig,
     ResolvedServerConfig,
     ServerStatus,
     ServerStatusEnum,
 )
+from tests._timing import eventually
+from tests.test_lifecycle_supersession import (
+    _HANG_GUARD_S,
+    _held_resolution,
+    _patched,
+    _World,
+)
+from tests.test_pkgid_panel_fixes import _gateway as _provisioning
 from tests.test_pkgid_panel_fixes import _manifest_server, _policy
 from tests.test_summary import make_tool
 from tests.test_tools import MockClientManager
@@ -111,6 +123,7 @@ def _launching(
     )
     manager = gateway._client_manager
     started: list[str] = []
+    monkeypatch.setattr(gateway, "offline", set(), raising=False)
 
     async def connect_all(configs: Any, *_: Any, **__: Any) -> list[str]:
         started.extend(config.name for config in configs)
@@ -118,7 +131,13 @@ def _launching(
 
     def statuses() -> list[ServerStatus]:
         return [
-            ServerStatus(name=name, status=ServerStatusEnum.ONLINE, tool_count=1)
+            ServerStatus(
+                name=name,
+                status=ServerStatusEnum.ERROR
+                if name in cast(Any, gateway).offline
+                else ServerStatusEnum.ONLINE,
+                tool_count=1,
+            )
             for name in started
         ]
 
@@ -211,6 +230,7 @@ async def test_a_launch_refusal_reports_the_usual_remedy(
     skipped = [m for m in caplog.messages if m.startswith("Skipping startup entry")]
     assert len(skipped) == 2
     assert all("policy_denied" in message for message in skipped)
+    assert "hunter2" not in health.model_dump_json()
     assert any("@playwright/mcp is on a packages.denylist" in m for m in skipped)
     assert "hunter2" not in caplog.text
 
@@ -308,7 +328,8 @@ async def test_refresh_stops_a_server_whose_new_package_is_denylisted(
     assert "playwright" not in manager.connected_config_map
     assert "playwright" not in [config.name for config in manager.connected_configs]
     assert "control" in manager.connected_config_map
-    assert "disconnect_server:control" not in manager.events
+    stopped = [e for e in manager.events if e.startswith("disconnect_server:")]
+    assert stopped == ["disconnect_server:playwright:True"]
 
 
 @pytest.mark.asyncio
@@ -333,8 +354,209 @@ async def test_refresh_stops_a_denied_server_whose_command_did_not_change(
     assert result.ok is True
     assert "control" in manager.connected_config_map
     assert ("playwright" in manager.connected_config_map) is (body == NO_LISTS)
+    # `gateway.config_status` and `gateway.health` say so too, now it is down.
+    status = await gateway.config_status()
+    entries = {entry.name: entry for entry in status.entries}
+    health = {server.name: server for server in (await gateway.health()).servers}
+    for seen in (entries["playwright"], health["playwright"]):
+        assert (seen.startup_policy == "skipped") is (body == PACKAGE_DENY)
+        assert (seen.startup_skip_reason == "policy_denied") is (body == PACKAGE_DENY)
+    assert entries["control"].startup_policy != "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [PACKAGE_DENY, NO_LISTS])
+async def test_refresh_stops_a_denied_server_that_is_still_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    manifest = _manifest()
+    gateway, manager = _refreshing(
+        tmp_path, monkeypatch, body, manifest, auto_start=set()
+    )
+    starting = {
+        name: manifest_server_to_config(manifest.servers[name])
+        for name in ("playwright", "control")
+    }
+    monkeypatch.setattr(
+        manager, "get_starting_configs", lambda: starting, raising=False
+    )
+
+    assert (await gateway.refresh({"reason": "test"})).ok is True
+
+    stopped = [e for e in manager.events if e.startswith("disconnect_server:")]
+    denied = body == PACKAGE_DENY
+    assert stopped == (["disconnect_server:playwright:True"] if denied else [])
+
+
+@pytest.mark.asyncio
+async def test_refresh_judges_a_server_that_starts_while_it_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _manifest()
+    gateway, manager = _refreshing(
+        tmp_path, monkeypatch, PACKAGE_DENY, manifest, auto_start=set()
+    )
+
+    async def starts_two(*_: Any) -> list[str]:
+        for name in ("playwright", "control"):
+            manager.add_connected_server(
+                manifest_server_to_config(manifest.servers[name])
+            )
+        return []
+
+    monkeypatch.setattr(gateway, "_deliver_modern_config", starts_two)
+
+    assert (await gateway.refresh({"reason": "test"})).ok is True
+
+    assert list(manager.connected_config_map) == ["control"]
     observed = gateway._startup_observations["playwright"]
-    assert (observed.startup_skip_reason == "policy_denied") is (body == PACKAGE_DENY)
+    assert observed.startup_skip_reason == "policy_denied"
+
+
+@pytest.mark.asyncio
+async def test_health_keeps_a_more_specific_next_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway, manager = _refreshing(
+        tmp_path, monkeypatch, PACKAGE_DENY, _manifest(), auto_start=set(ALL)
+    )
+    await gateway.refresh({"reason": "test"})
+    manager.set_server_statuses(
+        [ServerStatus(name="playwright", status=ServerStatusEnum.ERROR, tool_count=0)]
+    )
+    monkeypatch.setattr(gateway, "_credential_rejected", lambda _name: True)
+    monkeypatch.setattr(gateway, "_rejection_outranks", lambda *_: True)
+    monkeypatch.setattr(gateway, "_credential_rejected_next_step", lambda _n: "Do it.")
+
+    servers = {server.name: server for server in (await gateway.health()).servers}
+    assert servers["playwright"].next_step == "Do it."
+
+
+# --- a config that changes while a start is prepared -----------------------------
+
+
+@pytest.fixture
+def world() -> Iterator[_World]:
+    made = _World()
+    with _patched(made):
+        yield made
+
+
+def _real_refreshing(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    manifest: Manifest,
+    *,
+    auto_start: set[str],
+    body: str = PACKAGE_DENY,
+) -> GatewayTools:
+    """`_refreshing` over the real client manager; only the spawn is fake."""
+    _refreshing(tmp_path, monkeypatch, body, manifest, auto_start=auto_start)
+    gateway = GatewayTools(
+        client_manager=world.manager, policy_manager=_policy(tmp_path, body)
+    )
+    monkeypatch.setattr(gateway, "_load_provisioned_registry", lambda: {})
+    world.manager.set_replacement_check(gateway.replacement_refusal)
+    return gateway
+
+
+@pytest.mark.parametrize("prepared", [True, False])
+@pytest.mark.parametrize("package", ["@playwright/mcp@latest", "@allowed/other"])
+async def test_a_config_swapped_in_while_a_refresh_works_is_judged(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    package: str,
+    prepared: bool,
+) -> None:
+    """A second refresh registers the edited entry, not judged as it is lazy,
+    while the first one still resolves the secrets of the entry it judged."""
+    monkeypatch.setattr(handlers_module, "_has_references", lambda _config: prepared)
+    manifest = _manifest(playwright="@allowed/browser")
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, manifest, auto_start={"playwright"}
+    )
+    gate, held = await _held_resolution(world, "playwright")
+    with held:
+        refresh = asyncio.create_task(gateway.refresh({"reason": "first"}))
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        edited = _manifest(playwright=package).servers["playwright"]
+        manifest.servers["playwright"] = edited
+        world.manager.register_lazy_configs([manifest_server_to_config(edited)])
+        gate.open.set()
+        result = await asyncio.wait_for(refresh, _HANG_GUARD_S)
+
+    if package == "@allowed/other":
+        assert world.spawned == ["npx"], result.errors
+        return
+    assert world.spawned == []
+    assert "@playwright/mcp" in " ".join(result.errors or [])
+
+
+async def test_a_replacement_check_that_raises_refuses(world: _World) -> None:
+    def broken(_config: ResolvedServerConfig) -> str | None:
+        raise RuntimeError("unreadable")
+
+    world.manager.set_replacement_check(broken)
+    server = _manifest().servers["control"]
+    assert world.manager._replacement_refusal(manifest_server_to_config(server))
+
+
+def test_the_gateway_installs_the_replacement_check(tmp_path: Path) -> None:
+    policy_path = tmp_path / "gateway-policy.yaml"
+    policy_path.write_text(PACKAGE_DENY + SERVER_DENY, encoding="utf-8")
+    gateway = server_module.GatewayServer(
+        project_root=tmp_path, policy_path=policy_path, cache_dir=tmp_path / "cache"
+    )
+    refusal = gateway._client_manager._replacement_refusal
+    servers = _manifest().servers
+    by_name = manifest_server_to_config(servers["selected"])
+    by_package = manifest_server_to_config(
+        dataclasses.replace(servers["playwright"], name="other")
+    )
+    assert "blocked by policy" in (refusal(by_name) or "")
+    assert "@playwright/mcp" in (refusal(by_package) or "")
+    assert refusal(manifest_server_to_config(servers["control"])) is None
+
+
+@pytest.mark.parametrize("change", ["denied", "removed", "none"])
+async def test_a_refresh_ends_the_reconnect_of_a_server_it_refuses_or_removes(
+    world: _World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A crashed server between two attempts has no client and no start."""
+    manager = world.manager
+    manifest = _manifest(playwright="@allowed/browser")
+    gateway = _real_refreshing(world, tmp_path, monkeypatch, manifest, auto_start=set())
+    config = manifest_server_to_config(manifest.servers["playwright"])
+    manager.publish_config(config)
+
+    async def waiting(*_: Any, **__: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(manager, "_reconnect_loop", waiting)
+    manager._schedule_reconnect("playwright", config)
+    task = manager._reconnect_tasks["playwright"]
+    if change == "denied":
+        # The command stays the same.
+        manifest.servers["playwright"] = dataclasses.replace(
+            manifest.servers["playwright"], package="@playwright/mcp"
+        )
+    elif change == "removed":
+        del manifest.servers["playwright"]
+
+    result = await asyncio.wait_for(gateway.refresh({"reason": "x"}), _HANG_GUARD_S)
+
+    assert result.ok is True, result.errors
+    if change == "none":
+        assert not task.done()
+        task.cancel()
+        return
+    await eventually(task.done, message="the reconnect was not ended")
+    assert not manager.is_lazy_server("playwright")
+    observed = gateway._startup_observations.get("playwright")
+    denied = observed is not None and observed.startup_skip_reason == "policy_denied"
+    assert denied is (change == "denied")
 
 
 @pytest.mark.asyncio
@@ -398,6 +620,83 @@ async def test_pmcp_refresh_starts_only_what_the_policy_allows(
     assert described == expected
     out = capsys.readouterr().out
     assert ("playwright, selected" in out) is (expected != ALL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_pmcp_refresh_with_every_server_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    described: list[str],
+    cached: bool,
+) -> None:
+    """Writes no empty cache, which would end the gateway's own first-launch
+    caching; an existing one is kept, and not reported as refreshed."""
+    monkeypatch.setattr(refresher, "load_manifest", lambda **_: _manifest())
+    policy_path = tmp_path / "operator-policy.yaml"
+    policy_path.write_text("servers:\n  denylist: ['*']\n", encoding="utf-8")
+    cache_path = tmp_path / "cache" / "descriptions.yaml"
+    if cached:
+        entry = GeneratedServerDescriptions(
+            package="@playwright/mcp",
+            package_type="npm",
+            version="1.0.0",
+            generated_at="2026-01-01T00:00:00Z",
+            capability_summary="",
+            tools=[],
+        )
+        refresher.save_descriptions_cache(
+            DescriptionsCache(
+                generated_at="", gateway_version="", servers={"playwright": entry}
+            ),
+            cache_path,
+        )
+
+    argv = ("--policy", policy_path, "refresh", "--cache-dir", cache_path.parent)
+    assert await _pmcp(monkeypatch, *argv) == 0
+
+    assert described == []
+    out = capsys.readouterr().out
+    assert "Refreshed 0 servers" in out and "1.0.0" not in out
+    assert cache_path.exists() is cached
+    assert ("Cache saved" in out) is cached
+    if cached:
+        kept = refresher.load_descriptions_cache(cache_path)
+        assert kept is not None and list(kept.servers) == ["playwright"]
+
+
+@pytest.mark.asyncio
+async def test_pmcp_refresh_obeys_the_policy_of_the_project_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, described: list[str]
+) -> None:
+    monkeypatch.setattr(refresher, "load_manifest", lambda **_: _manifest())
+    project = tmp_path / "project"
+    project.mkdir()
+    policy_path = project / ".mcp-gateway-policy.yaml"
+    policy_path.write_text(PACKAGE_DENY, encoding="utf-8")
+    trust_store.record(
+        policy_path, policy_path.read_bytes(), "project_policy", "approved"
+    )
+
+    argv = ("refresh", "--cache-dir", tmp_path / "cache")
+    assert await _pmcp(monkeypatch, "--project", project, *argv) == 0
+    assert described == ["control"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [(), ("--check-versions",)])
+async def test_pmcp_refresh_stops_on_a_named_policy_it_cannot_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    described: list[str],
+    extra: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(refresher, "load_manifest", lambda **_: _manifest())
+    argv = ("refresh", "--policy", tmp_path / "absent.yaml", *extra)
+    with pytest.raises(ValueError, match="explicit policy"):
+        await _pmcp(monkeypatch, *argv, "--cache-dir", tmp_path / "cache")
+    assert described == []
 
 
 @pytest.mark.asyncio
@@ -494,6 +793,21 @@ async def test_description_caching_passes_the_gateways_policy(
 
 
 @pytest.mark.asyncio
+async def test_description_caching_skips_a_server_that_did_not_come_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, described: list[str]
+) -> None:
+    gateway, started = _launching(
+        tmp_path, monkeypatch, NO_LISTS, _manifest(), auto_start=set(ALL)
+    )
+    cast(Any, gateway).offline = {"selected"}
+
+    await gateway.initialize()
+
+    assert started == ALL
+    assert described == ["playwright", "control"]
+
+
+@pytest.mark.asyncio
 async def test_description_caching_with_only_configured_servers_writes_no_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, described: list[str]
 ) -> None:
@@ -516,3 +830,81 @@ async def test_description_caching_with_only_configured_servers_writes_no_cache(
     assert started == ["mine"]
     assert described == []
     assert not list((tmp_path / "cache").rglob("descriptions.yaml"))
+
+
+# --- what a refusal shows ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("argument", "shown"),
+    [
+        ("--registry=https://user:hunter2@r.test", "--registry=<redacted>"),
+        ("--registry https://user:hunter2@r.test", "--registry <redacted>"),
+        (
+            "--//registry.npmjs.org/:_authToken=hunter2",
+            "--//registry.npmjs.org/:_authToken=<redacted>",
+        ),
+        ("--https://user:hunter2@r.test/", "--<redacted>"),
+        ("-pgithub:user:hunter2@acme/tool", "-p<redacted>"),
+        ("git+https://hunter2@github.com/acme/tool", "git+https://<redacted>"),
+        ("https://r.test/tool.tgz?token=hunter2", "https://<redacted>"),
+        ("github:user:hunter2@acme/tool", "github:<redacted>"),
+        ("user:hunter2@r.test:acme/tool", "<redacted>"),
+        ("tool@https://user:hunter2@r.test/", "<redacted>"),
+        ("acme/tool#hunter2", "acme/tool<redacted>"),
+        # Nothing to withhold.
+        ("--registry", "--registry"),
+        ("-c", "-c"),
+        ("--@acme:registry", "--@acme:registry"),
+        ("github:acme/tool", "github:acme/tool"),
+        ("./local-package", "./local-package"),
+    ],
+)
+def test_an_argument_is_shown_without_what_may_be_a_credential(
+    argument: str, shown: str
+) -> None:
+    assert _argument_without_values(argument) == shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "--registry=https://user:hunter2@r.test",
+        "--//registry.npmjs.org/:_authToken=hunter2",
+        "git+https://x:hunter2@github.com/acme/tool",
+    ],
+)
+async def test_no_refusal_shows_a_credential_in_an_overlays_argument(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    described: list[str],
+    argument: str,
+) -> None:
+    server = _manifest_server("selected", args=["-y", argument, "x"])
+    manifest = _manifest()
+    manifest.servers["selected"] = server
+    policy = _policy(tmp_path, PACKAGE_DENY)
+
+    with caplog.at_level(logging.DEBUG):
+        gateway, _manager, _jobs = _provisioning(
+            monkeypatch, policy, manifest_servers=manifest.servers
+        )
+        answers = [
+            await gateway.provision({"server_name": "selected"}),
+            await gateway.connect_server({"server_name": "selected"}),
+        ]
+        monkeypatch.setattr(refresher, "load_manifest", lambda **_: manifest)
+        argv = ("--policy", tmp_path / "gateway-policy.yaml", "refresh")
+        assert await _pmcp(monkeypatch, *argv, "--server", "selected") == 1
+
+    decision = evaluate_provision(server, None, source="manifest", policy=policy)
+    err = capsys.readouterr().err
+    for text in (*(a.message for a in answers), err, caplog.text, decision.remedy):
+        assert text is not None
+        assert "cannot place the argument" in text
+        assert "<redacted>" in text
+        assert "hunter2" not in text
+    assert described == []

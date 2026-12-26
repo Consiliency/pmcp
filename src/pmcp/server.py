@@ -699,6 +699,9 @@ class GatewayServer:
             guidance_config=self._guidance_config,
             descriptions_cache_path=self._descriptions_cache_path,
         )
+        self._client_manager.set_replacement_check(
+            self._gateway_tools.replacement_refusal
+        )
         self._client_manager.set_result_guard_sink(
             self._gateway_tools.record_result_guard
         )

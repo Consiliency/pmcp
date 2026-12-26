@@ -35,6 +35,7 @@ config was composed from agent input.
 from __future__ import annotations
 
 import logging
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import PurePath
@@ -357,8 +358,41 @@ def _denied_remedy(name: str) -> str:
     )
 
 
+_WITHHELD = "<redacted>"
+#: A spec with nowhere to hold a credential: ``owner/repo``, ``./dir``.
+_PLAIN_SPEC = re.compile(
+    r"(?:(?:github|gitlab|bitbucket|gist|file):)?[\w.~/\\-]+", re.ASCII
+)
+_SPEC_SCHEME = re.compile(
+    r"(?:git\+)?(?:https?|ssh|file|git)://|(?:github|gitlab|bitbucket|gist|file|npm):"
+)
+
+
+def _argument_without_values(argument: str) -> str:
+    """An npx *argument* pmcp could not place, fit to show to anyone.
+
+    It comes from the manifest or an overlay and may carry a credential
+    (``--registry=https://user:password@host``, ``git+https://token@host/x``),
+    so only what cannot is kept: an option's name, a spec without a URL, or
+    else the scheme.
+    """
+    if argument.startswith("-"):
+        kept = re.split(r"[=\s]", argument, maxsplit=1)[0]
+        if "://" in kept or re.search(r":[^@]*@", kept):
+            kept = kept[:2]
+        end = argument[len(kept) : len(kept) + 1]
+        end = end if end in ("=", " ") else ""
+    else:
+        kept, end = re.split(r"[?#\s]", argument, maxsplit=1)[0], ""
+        if not _PLAIN_SPEC.fullmatch(kept):
+            scheme = _SPEC_SCHEME.match(argument)
+            kept = scheme.group() if scheme else ""
+    return argument if kept == argument else f"{kept}{end}{_WITHHELD}"
+
+
 def _undetermined_remedy(argument: str) -> str:
     # No name, so nothing to take off a denylist; say what hid it instead.
+    argument = _argument_without_values(argument)
     return (
         "The packages this manifest entry's npx command would fetch could not be "
         f"determined: pmcp cannot place the argument {operator_safe(argument)}. "

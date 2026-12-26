@@ -2176,6 +2176,10 @@ class ClientManager:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._background_task_servers: dict[asyncio.Task[Any], str | None] = {}
         self._reconnect_tasks: dict[str, asyncio.Task[None]] = {}
+        # See `set_replacement_check`.
+        self._replacement_check: Callable[[ResolvedServerConfig], str | None] | None = (
+            None
+        )
         # FANOUT: at most one in-flight catalog reconcile per server name, plus
         # the re-run flags a notification sets when it arrives while one is
         # already running. See `_handle_downstream_notification`.
@@ -2346,6 +2350,24 @@ class ClientManager:
     def _current_config(self, name: str) -> ResolvedServerConfig | None:
         """The config published for ``name`` now, if any."""
         return self._published_configs.get(name)
+
+    def set_replacement_check(
+        self, check: Callable[[ResolvedServerConfig], str | None]
+    ) -> None:
+        """Install the policy check for a config that takes the place of the
+        one a caller handed over: that caller judged the config it had, not
+        the one published while its references were resolved. ``check`` gives
+        the message of a refusal, or ``None``."""
+        self._replacement_check = check
+
+    def _replacement_refusal(self, config: ResolvedServerConfig) -> str | None:
+        if self._replacement_check is None:
+            return None
+        try:
+            return self._replacement_check(config)
+        except Exception as e:  # noqa: BLE001 - a failed check is a refusal
+            logger.warning(f"Policy check failed: {type(e).__name__}")
+            return f"Refused to start {config.name}: the policy check failed."
 
     async def prepare_spawn(self, config: ResolvedServerConfig) -> SpawnSecrets:
         """Resolve ``config``'s secret references, OUTSIDE the lifecycle lock.
@@ -2592,6 +2614,11 @@ class ClientManager:
                     errors.append(self._record_unavailable(config.name, CONFIG_CHANGED))
                     held[config.name] = CONFIG_CHANGED
                     continue
+                refusal = self._replacement_refusal(replacement)
+                if refusal is not None:
+                    errors.append(refusal)
+                    held[config.name] = CONFIG_CHANGED
+                    continue
                 current[index] = replacement
                 replaced.append(replacement)
             more, more_errors, more_failed = await self._prepare_configs(replaced)
@@ -2660,6 +2687,9 @@ class ClientManager:
             current = self._current_config(name)
             if attempt or current is None:
                 break
+            refusal = self._replacement_refusal(current)
+            if refusal is not None:
+                return refusal
             found, errors, failed = await self._prepare_configs([current])
             if failed:
                 return errors[0]
@@ -8915,8 +8945,15 @@ class ClientManager:
     def get_starting_configs(self) -> dict[str, ResolvedServerConfig]:
         """The config of each start in flight, keyed by server name. A start
         has no client before its handshake, nor between two attempts, so
-        `get_connected_configs` does not list its server then."""
-        return {
+        `get_connected_configs` does not list its server then. The same goes
+        for a crashed server waiting for its next reconnect attempt, which
+        starts the published config or none."""
+        reconnecting = {
+            name: self._published_configs[name]
+            for name, task in self._reconnect_tasks.items()
+            if not task.done() and name in self._published_configs
+        }
+        return reconnecting | {
             start.name: start.config
             for start in self._start_by_task.values()
             if not start.superseded and not start.task.done()

@@ -671,8 +671,10 @@ async def refresh_all(
         servers=new_servers,
     )
 
-    # Save cache
-    save_descriptions_cache(cache, cache_path)
+    # Save cache. Not when there was nothing to describe and no cache: an empty
+    # one would end the gateway's first-launch caching.
+    if target_servers or existing_cache is not None:
+        save_descriptions_cache(cache, cache_path)
 
     return cache
 

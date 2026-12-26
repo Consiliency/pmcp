@@ -83,6 +83,7 @@ from pmcp.config.loader import (
     startup_skip_message,
     registry_allow_private_from_config,
     StartupObservationSnapshot,
+    StartupResolution,
     StartupSkipReason,
     build_startup_observation_snapshot,
     config_sources_usable,
@@ -1702,6 +1703,40 @@ class GatewayTools:
         finally:
             _GATING_TOOL_CALL.reset(gating)
 
+    def _registered_package_refusal(
+        self,
+        config: ResolvedServerConfig,
+        found: tuple[ServerConfig | None, bool, ProvisionSource],
+    ) -> tuple[str, AuthState] | None:
+        """Why the package gate forbids starting a registered config: the
+        message and auth_state, or ``None``. ``found``: its `_entry_of`."""
+        if config.source != "manifest":
+            return None
+        name = config.name
+        entry, unchanged, source = found
+        judged = entry if unchanged else None
+        if judged is None:
+            run, command, args = config.config, "", list[str]()
+            if isinstance(run, LocalMcpServerConfig):
+                command, args = run.command, run.args
+            judged = ServerConfig(name, "", [], {}, command, args)
+        decision = evaluate_provision(
+            judged,
+            self._discovered_server_identities.get(name)
+            if source == "discovered"
+            else None,
+            source=source,
+            policy=self._policy_manager,
+        )
+        return None if decision.allowed else _package_refusal("connect", name, decision)
+
+    def replacement_refusal(self, config: ResolvedServerConfig) -> str | None:
+        """`ClientManager.set_replacement_check`: the message of a refusal."""
+        if not self._policy_manager.is_server_allowed(config.name):
+            return f"Server '{config.name}' is blocked by policy."
+        refusal = self._registered_package_refusal(config, self._entry_of(config))
+        return None if refusal is None else refusal[0]
+
     def _check_registered_now(
         self, config: ResolvedServerConfig, running: bool
     ) -> tuple[ResolvedServerConfig, LifecycleServerOutput | None]:
@@ -1727,24 +1762,11 @@ class GatewayTools:
         if not self._policy_manager.is_server_allowed(name):
             message = f"Server '{name}' is blocked by policy."
             return config, denied(message, "policy_denied")
-        entry, unchanged, source = self._entry_of(config)
-        if config.source == "manifest":
-            judged = entry if unchanged else None
-            if judged is None:
-                run, command, args = config.config, "", list[str]()
-                if isinstance(run, LocalMcpServerConfig):
-                    command, args = run.command, run.args
-                judged = ServerConfig(name, "", [], {}, command, args)
-            decision = evaluate_provision(
-                judged,
-                self._discovered_server_identities.get(name)
-                if source == "discovered"
-                else None,
-                source=source,
-                policy=self._policy_manager,
-            )
-            if not decision.allowed:
-                return config, denied(*_package_refusal("connect", name, decision))
+        found_entry = self._entry_of(config)
+        entry = found_entry[0]
+        refusal = self._registered_package_refusal(config, found_entry)
+        if refusal is not None:
+            return config, denied(*refusal)
 
         lookup = config.credential_lookup
         changed = (
@@ -3039,6 +3061,11 @@ class GatewayTools:
         starting = getattr(self._client_manager, "get_starting_configs", None)
         return starting() if callable(starting) else {}
 
+    def _running_names(self) -> set[str]:
+        """The servers that run, or will without being asked for again."""
+        connected = self._client_manager.get_connected_configs()
+        return {*connected, *self._starting_configs()}
+
     async def refresh(self, input_data: dict[str, Any]) -> RefreshOutput:
         """gateway.refresh - Reload backend configs and reconnect."""
         audit_started_at = time.monotonic()
@@ -3112,22 +3139,26 @@ class GatewayTools:
                 project_root=self._project_root,
                 custom_config_path=self._custom_config_path,
             )
-            resolution = resolve_startup_configs(
-                configs,
-                manifest_servers=manifest_servers,
-                enabled_auto_start=enabled_auto_start,
-                disabled_auto_start=disabled_auto_start,
-                provisioned_server_names=set(provisioned),
-                is_server_allowed=self._policy_manager.is_server_allowed,
-                is_auth_available=self._credential_present,
-                legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
-                project_root=self._project_root,
-                package_refusal=self._manifest_refusal,
-                running={
-                    *self._client_manager.get_connected_configs(),
-                    *self._starting_configs(),
-                },
-            )
+
+            def resolve(running: set[str]) -> StartupResolution:
+                return resolve_startup_configs(
+                    configs,
+                    manifest_servers=manifest_servers,
+                    enabled_auto_start=enabled_auto_start,
+                    disabled_auto_start=disabled_auto_start,
+                    provisioned_server_names=set(provisioned),
+                    is_server_allowed=self._policy_manager.is_server_allowed,
+                    is_auth_available=self._credential_present,
+                    legacy_manifest_auto_start=(
+                        is_legacy_manifest_auto_start_enabled()
+                    ),
+                    project_root=self._project_root,
+                    package_refusal=self._manifest_refusal,
+                    running=running,
+                )
+
+            judged_running = self._running_names()
+            resolution = resolve(judged_running)
 
             counts = summarize_startup_resolution(resolution)
             logger.info(
@@ -3228,6 +3259,10 @@ class GatewayTools:
             modern_errors = await self._deliver_modern_config(
                 modern_current, modern_generation
             )
+
+            # A server whose start began since then is judged as well.
+            if self._running_names() - judged_running:
+                resolution = resolve(judged_running | self._running_names())
 
             self.set_startup_observations(
                 build_startup_observation_snapshot(resolution)
@@ -3835,6 +3870,14 @@ class GatewayTools:
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
             package_refusal=self._manifest_refusal,
+            # Also what the last refresh refused and stopped, which `health`
+            # reports as refused.
+            running=self._running_names()
+            | {
+                name
+                for name, observation in self._startup_observations.items()
+                if observation.remedy is not None
+            },
         )
         observations = build_startup_observation_snapshot(resolution)
         source_paths = self._config_source_paths_by_server()
