@@ -45,8 +45,10 @@ KEYS = {
     "cloudflare": "CLOUDFLARE_API_TOKEN",
     "zapier": "ZAPIER_MCP_TOKEN",
     "databricks": "DATABRICKS_TOKEN",
+    "neon": "NEON_API_KEY",
 }
-PARTIAL_NAMES = ["linear", "stripe", "cloudflare"]
+# `storybook` is hosted by the user's own machine and has no key.
+PARTIAL_NAMES = ["linear", "stripe", "cloudflare", "neon", "storybook"]
 SECRET = "sentinel-value-636"
 PARTIAL: dict[str, dict[str, Any]] = {
     "env": {"env": {"SOME_KEY": SECRET}},
@@ -151,7 +153,7 @@ class Vendor:
 def vendor(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Vendor]:
-    """The catalog's `stripe`, `linear` and `cloudflare` are this server."""
+    """The catalog's servers in PARTIAL_NAMES are this server."""
     served = Vendor()
     document = yaml.safe_load(loader._SHIPPED_MANIFEST_PATH.read_text())
     for name in PARTIAL_NAMES:
@@ -227,8 +229,10 @@ def test_the_hosted_server_never_stands_in_for_an_entry_without_a_command(
 ) -> None:
     """The store has the full key; the entry names a restricted one, or an
     account. Nothing may reach the vendor with the store's."""
-    monkeypatch.setenv(KEYS[name], "full-key-of-the-store")
-    entry = {"env": {KEYS[name]: SECRET}} if only == "env" else PARTIAL["args"]
+    entry = PARTIAL[only]
+    if key := KEYS.get(name):
+        monkeypatch.setenv(key, "full-key-of-the-store")
+        entry = {"env": {key: SECRET}} if only == "env" else entry
     _user_config({name: entry}, autoStart=[name] if auto_start else [])
 
     async def scenario(tools: GatewayTools, manager: ClientManager) -> Any:
@@ -323,6 +327,21 @@ def test_removing_the_entry_makes_the_hosted_server_available(
         assert (row.status, row.auth_state) == ("lazy", "none")
         assert await tools._ensure_server_for_tool("stripe::refund")
         assert vendor.keys == {"Bearer a-value"}
+
+    _run(project, scenario)
+
+
+def test_storybook_is_used_without_a_key_and_is_sent_none(
+    project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in KEYS.values():
+        monkeypatch.setenv(key, "a-value")
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> None:
+        await tools.refresh({})
+        assert (await tools.connect_server({"server_name": "storybook"})).ok
+        assert vendor.keys == {None}
+        assert all("a-value" not in str(sent) for sent in vendor.requests)
 
     _run(project, scenario)
 

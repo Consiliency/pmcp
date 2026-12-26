@@ -344,7 +344,7 @@ servers:
     args: ["-y", "@browserbasehq/mcp-server-browserbase"]
     requires_api_key: true
     env_var: "BROWSERBASE_API_KEY"
-    env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. Browserbase no longer maintains this local server. It recommends its hosted one, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
+    env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. pmcp passes only BROWSERBASE_API_KEY from its store: export the other two where the gateway starts, and do not store them too, or put them in the env of a browserbase entry in your ~/.mcp.json. Browserbase no longer maintains this local server. Its package is now called @browserbasehq/mcp, and npm marks that one as no longer maintained too. Browserbase recommends its hosted server, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
 
   browser-use:
     description: "Browser Use local MCP - AI browser agent with autonomous multi-step actions"
@@ -844,9 +844,10 @@ servers:
     declared_capabilities: [tools]
 
   # Azure's own sign-in is used, so no key is required. The subscription ID, if
-  # stored, is passed on as the default subscription.
+  # stored, is passed on as the default subscription. Microsoft documents
+  # `@latest`, which can be a pre-release.
   azure:
-    description: "Azure cloud services - Storage, Cosmos DB, Resource Manager, Service Bus"
+    description: "Azure cloud services (can create, change and delete resources with the Azure login it finds on this computer) - Storage, Cosmos DB, Resource Manager, Service Bus"
     keywords: [azure, microsoft, cloud, storage, cosmos-db, resource-manager, serverless, paas, blob]
     install:
       mac: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
@@ -857,7 +858,7 @@ servers:
     args: ["-y", "@azure/mcp@latest", "server", "start"]
     requires_api_key: false
     env_var: "AZURE_SUBSCRIPTION_ID"
-    env_instructions: "Sign in with az login on the computer that runs pmcp, or export AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET of a service principal where the gateway starts. AZURE_SUBSCRIPTION_ID is optional and names the default subscription. Needs Node.js 22 or later"
+    env_instructions: "The server uses the Azure login it finds on the computer that runs pmcp, and its tools can create, change and delete resources with the rights of that login. For read-only use, add an azure entry with only \"args\": [\"--read-only\"] to your ~/.mcp.json; to keep the server off, add azure to servers.denylist in your policy. Sign in with az login, or export AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET of a service principal where the gateway starts. AZURE_SUBSCRIPTION_ID is optional and names the default subscription. Needs Node.js 22 or later. The version npm calls latest can be a pre-release"
 
   # === Payments & Finance ===
 
@@ -921,7 +922,7 @@ servers:
     command: "npx"
     args: ["-y", "@twilio-alpha/mcp"]
     requires_api_key: false
-    env_instructions: "Twilio's server reads no variables. It takes ACCOUNT_SID/API_KEY:API_SECRET as an argument, where other users of the computer can see the secret in the process list. If you accept that, add a twilio entry to your .mcp.json with only that text in args. Twilio calls this server a proof of concept"
+    env_instructions: "Twilio's server reads no variables. It takes ACCOUNT_SID/API_KEY:API_SECRET as an argument, where other users of the computer can see the secret in the process list. If you accept that, add a twilio entry with only that text in args to ~/.mcp.json, not to the .mcp.json of a project. Twilio calls this server a proof of concept"
 
   telnyx:
     description: "Telnyx communications - voice calls, SMS/MMS, phone numbers, messaging profiles"
@@ -962,10 +963,8 @@ servers:
     command: "npx"
     args: ["-y", "@line/line-bot-mcp-server"]
     requires_api_key: true
-    env_var: "CHANNEL_ACCESS_TOKEN"
-    # Stored under a name of LINE's own; the generic one is the fallback.
-    secret_key: "LINE_CHANNEL_ACCESS_TOKEN"
-    env_instructions: "Issue a long-lived channel access token for your Messaging API channel at https://developers.line.biz/console/ and set LINE_CHANNEL_ACCESS_TOKEN, which pmcp passes to the server as CHANNEL_ACCESS_TOKEN. The channel secret is not used. Optional: DESTINATION_USER_ID, the user that messages go to by default. Needs Node.js 22 or later"
+    env_var: "LINE_CHANNEL_ACCESS_TOKEN"
+    env_instructions: "Set LINE_CHANNEL_ACCESS_TOKEN and LINE_CHANNEL_SECRET from https://developers.line.biz"
 
   # === Databases ===
 
@@ -981,7 +980,7 @@ servers:
     args: ["-y", "@benborla29/mcp-server-mysql"]
     requires_api_key: true
     env_var: "MYSQL_HOST"
-    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB. The server only reads unless you turn on writing"
+    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB. pmcp passes only MYSQL_HOST from its store: export the others where the gateway starts, and do not store them too, or put them in the env of a mysql entry in your ~/.mcp.json. The server only reads unless you turn on writing"
 
   mongodb:
     description: "MongoDB (official) - query collections, run aggregations, and manage Atlas clusters"
@@ -1038,7 +1037,7 @@ servers:
     args: ["meilisearch-mcp"]
     requires_api_key: true
     env_var: "MEILI_HTTP_ADDR"
-    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY. Meilisearch no longer maintains this local server. Its replacement is built into Meilisearch 1.54 and later, at /mcp of your instance, and is an experimental feature you have to enable there. It only searches, and it speaks only MCP 2026-07-28, which pmcp uses only for the one server you opt in: see 'Modern downstream peer' in pmcp's README"
+    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY. pmcp passes only MEILI_HTTP_ADDR from its store: export MEILI_MASTER_KEY where the gateway starts, and do not store it too, or put it in the env of a meilisearch entry in your ~/.mcp.json. Meilisearch no longer maintains this local server. Its replacement is built into Meilisearch 1.54 and later, at /mcp of your instance, and is an experimental feature you have to enable there. It only searches, and it speaks only MCP 2026-07-28, which pmcp uses only for the one server you opt in: see 'Modern downstream peer' in pmcp's README"
 
   # === DevOps & CI/CD ===
 
@@ -1602,17 +1601,15 @@ servers:
     description: "Square - payments, orders, inventory, catalog, and customers"
     keywords: [square, payments, orders, inventory, catalog, customers, pos, commerce]
     install:
-      mac: ["npx", "-y", "square-mcp-server", "start"]
-      linux: ["npx", "-y", "square-mcp-server", "start"]
-      wsl: ["npx", "-y", "square-mcp-server", "start"]
-      windows: ["npx", "-y", "square-mcp-server", "start"]
+      mac: ["npx", "-y", "square-mcp-server"]
+      linux: ["npx", "-y", "square-mcp-server"]
+      wsl: ["npx", "-y", "square-mcp-server"]
+      windows: ["npx", "-y", "square-mcp-server"]
     command: "npx"
-    args: ["-y", "square-mcp-server", "start"]
+    args: ["-y", "square-mcp-server"]
     requires_api_key: true
-    env_var: "ACCESS_TOKEN"
-    # Stored under a name of Square's own; the generic one is the fallback.
-    secret_key: "SQUARE_ACCESS_TOKEN"
-    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com) and set SQUARE_ACCESS_TOKEN, which pmcp passes to the server as ACCESS_TOKEN. The server works on live data and can write. For a sandbox token put server_env: {square: {SANDBOX: 'true'}} in ~/.pmcp/manifest.yaml; DISALLOW_WRITES: 'true' there makes it read-only. Square recommends its hosted server, https://mcp.squareup.com/mcp, which takes a browser OAuth sign-in that pmcp does not support"
+    env_var: "SQUARE_ACCESS_TOKEN"
+    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com)"
     package: "square-mcp-server"
 
   # === Data Platform & Vector ===
@@ -1761,7 +1758,7 @@ servers:
     description: "Storybook (needs a running Storybook dev server on port 6006 that has the addon @storybook/addon-mcp) - generate and test stories for UI components"
     keywords: [storybook, ui, components, frontend, stories, testing, design system, react]
     requires_api_key: false
-    env_instructions: "In your project run: npx storybook add @storybook/addon-mcp, then start Storybook. For another port or host, add a storybook entry to your .mcp.json with type http and that URL"
+    env_instructions: "In your project run: npx storybook add @storybook/addon-mcp, then start Storybook. For another port or host, add a storybook entry to your .mcp.json with type http and that URL. TensorBoard uses port 6006 too: pmcp sends no key there, but your agent sees the tools of whatever server answers"
     server_card_url: "https://storybook.js.org/docs/ai/reference/mcp-server"
     declared_capabilities: [tools]
 
