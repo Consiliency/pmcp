@@ -25,7 +25,7 @@ from pmcp.auth_check import (
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.display import display_safe
-from pmcp.parsing import load_json
+from pmcp.parsing import load_json, load_json_file
 from pmcp.types import (
     ConfigSourceInfo,
     ConfigSourceName,
@@ -45,6 +45,7 @@ from pmcp.types import (
 )
 from pmcp.home_identity import (
     home_is_unknown,
+    home_path,
     optional_operator_home,
     spelled_home,
 )
@@ -1799,6 +1800,32 @@ def is_legacy_manifest_auto_start_enabled(
     return values.get("PMCP_LEGACY_MANIFEST_AUTOSTART") == "1"
 
 
+def provisioned_registry_path() -> Path:
+    """Where the gateway keeps the servers ``gateway.provision`` installed.
+
+    Home-scoped: only while HOME is the operator's (Consiliency/pmcp#372
+    round 22); otherwise reading it fails like an unreadable file.
+    """
+    return home_path(".config", "pmcp", "provisioned.json")
+
+
+def load_provisioned_registry() -> dict[str, str | None]:
+    """The provisioned servers, by name, with their credential variable."""
+    try:
+        path = provisioned_registry_path()
+    except OSError:
+        return {}  # a home a checkout controls: no registry (round 22)
+    if not path.exists():
+        return {}
+    try:
+        with open(path) as f:
+            data = load_json_file(f, source="provisioned registry")
+        return {k: v for k, v in data.items() if isinstance(k, str)}
+    except Exception as e:
+        logger.warning(f"Could not load provisioned registry: {exception_text(e)}")
+        return {}
+
+
 def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     """The log line for one skipped startup/refresh entry.
 
@@ -1807,7 +1834,11 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     credential variable is named only when pmcp's own entry declares it: an
     overlay's key and ``env_var`` are free text (Consiliency/pmcp#342, D9).
     """
-    from pmcp.manifest.loader import entry_log_name, shipped_env_var
+    from pmcp.manifest.loader import (
+        REMOVED_ENTRY_NAMES,
+        entry_log_name,
+        shipped_env_var,
+    )
 
     manifest_derived = skipped.source in ("manifest", "provisioned")
     who = entry_log_name(skipped.name, manifest_derived=manifest_derived)
@@ -1837,6 +1868,11 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
             else "gateway.health shows the server and the remedy"
         )
         return f"{head}{skipped.reason.value}; {shown}"
+    if (
+        skipped.reason == StartupSkipReason.UNKNOWN_PROVISIONED
+        and skipped.name in REMOVED_ENTRY_NAMES
+    ):
+        return f"{head}{skipped.reason.value}; pmcp's catalog no longer has it"
     return f"{head}{skipped.reason.value}"
 
 
@@ -2110,12 +2146,17 @@ def _args_without_pin(command: str, args: Sequence[str]) -> list[str]:
     """
     unpinned = list(args)
     if command == "npx":
-        name = _run_package(unpinned)
+        from pmcp.provision_gate import npx_single_package
+
+        found = npx_single_package(unpinned)
         for index, arg in enumerate(unpinned):
-            if name is not None and arg.startswith(f"{name}@"):
+            if found is None:
+                break
+            spec, name = found
+            if arg in (spec, f"--package={spec}"):
                 # Not an alias, a URL or a path: those run something else.
-                if not re.search(r"[:/]", arg[len(name) :]):
-                    unpinned[index] = name
+                if not re.search(r"[:/]", spec[len(name) :]):
+                    unpinned[index] = arg[: len(arg) - len(spec)] + name
                 break
     elif command == "uvx" and unpinned:
         index = 1 if unpinned[0] == "--from" and len(unpinned) > 1 else 0
@@ -2359,6 +2400,45 @@ def _eager_requires_credential(
         return bool(getattr(manifest_server, "requires_api_key", False))
 
     return requires_credential(manifest_server, child_env=_local_env(config))
+
+
+def manifest_headers_in_use(
+    server: "ManifestServerConfig",
+    configured: ResolvedServerConfig | None,
+    *,
+    auto_started: Collection[str],
+    provisioned: Collection[str],
+    legacy_auto_start: bool = False,
+) -> bool:
+    """Does the operator use this manifest entry, so that the variables in its
+    ``headers`` are needed?
+
+    As :func:`resolve_startup_configs` starts servers. Every manifest entry is
+    registered for a first use, so being in the manifest says nothing. One is
+    used when it is auto-started or was provisioned. A configured entry of the
+    same name replaces the manifest's and sends its own headers: the manifest's
+    key counts only where the gateway refuses to start that entry without it.
+    A name that ``disableAutoStart`` holds is not in ``auto_started``, and has
+    no ``legacy_auto_start``.
+
+    Only for the entries pmcp ships. One from an overlay is there because
+    somebody added it for this machine or project, so it always counts.
+    """
+    if server.entry_origin != "shipped_manifest":
+        return True
+    if configured is not None:
+        if not isinstance(configured.config, RemoteMcpServerConfig):
+            return False
+        lookup = configured.credential_lookup
+        return (lookup is not None and lookup.required) or (
+            server.name in auto_started
+            and _eager_requires_credential(server, configured)
+        )
+    return (
+        server.name in auto_started
+        or server.name in provisioned
+        or (legacy_auto_start and bool(server.auto_start))
+    )
 
 
 def resolve_startup_configs(

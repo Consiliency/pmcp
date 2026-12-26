@@ -198,7 +198,23 @@ def _is_npx_named(executable: str) -> bool:
 
 
 def _npx_selected_specs(args: list[str]) -> tuple[list[str], str | None]:
-    """Every package spec an `npx` argument list selects, and what stopped it.
+    """The specs and the unplaced argument of :func:`_read_npx_args`."""
+    specs, stopped_at, _command = _read_npx_args(args)
+    return specs, stopped_at
+
+
+def npx_selected_command(args: list[str]) -> str | None:
+    """The command an `npx` argument list runs from a ``-p``/``--package`` one.
+
+    ``todoist-mcp`` in ``-y -p @todoist/mcp todoist-mcp``. ``None`` without a
+    selector, or when an argument before the command cannot be placed.
+    """
+    return _read_npx_args(args)[2]
+
+
+def _read_npx_args(args: list[str]) -> tuple[list[str], str | None, str | None]:
+    """Every package spec an `npx` argument list selects, what stopped the
+    reading, and the command it runs from a selected package.
 
     Read left to right until the positional slot: the allowlisted leading flags
     are skipped; ``-p X``, ``--package X`` and ``--package=X`` each select X,
@@ -217,6 +233,8 @@ def _npx_selected_specs(args: list[str]) -> tuple[list[str], str | None]:
     pmcp does not know whether it swallows the next argument, so nothing after
     it can be read -- a selector with no value, or one whose value begins with
     ``-``. What was selected before it is still returned.
+
+    The third value is that command after a selector, or ``None``.
     """
     specs: list[str] = []
     index = 0
@@ -226,23 +244,24 @@ def _npx_selected_specs(args: list[str]) -> tuple[list[str], str | None]:
             index += 1
         elif arg in _NPX_PACKAGE_OPTIONS:
             if index + 1 >= len(args) or args[index + 1].startswith("-"):
-                return specs, arg
+                return specs, arg, None
             specs.append(args[index + 1])
             index += 2
         elif arg.startswith(_NPX_PACKAGE_OPTION_PREFIX):
             specs.append(arg[len(_NPX_PACKAGE_OPTION_PREFIX) :])
             index += 1
         elif arg == "--":
-            if index + 1 < len(args) and not specs:
-                specs.append(args[index + 1])
-            return specs, None
+            following = args[index + 1] if index + 1 < len(args) else None
+            if specs:
+                return specs, None, following
+            return ([] if following is None else [following]), None, None
         elif arg.startswith("-"):
-            return specs, arg
+            return specs, arg, None
         else:
-            if not specs:
-                specs.append(arg)
-            return specs, None
-    return specs, None
+            if specs:
+                return specs, None, arg
+            return [arg], None, None
+    return specs, None, None
 
 
 def _spec_name(spec: str) -> str | None:
@@ -257,6 +276,16 @@ def npx_package_name(args: list[str]) -> str | None:
     """The name of the package in an `npx` argument list's package slot."""
     slot = _package_slot(args)
     return None if slot is None else _spec_name(slot)
+
+
+def npx_single_package(args: list[str]) -> tuple[str, str] | None:
+    """``(spec, name)`` of the one package an `npx` argument list selects, by
+    position or with ``-p``/``--package``; ``None`` if pmcp cannot tell."""
+    specs, stopped_at = _npx_selected_specs(args)
+    if stopped_at is not None or len(specs) != 1:
+        return None
+    name = _spec_name(specs[0])
+    return None if name is None else (specs[0], name)
 
 
 def _manifest_package_names(

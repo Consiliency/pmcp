@@ -123,8 +123,12 @@ my-server:
   auto_start: false               # Leave false; see Auto-Start below
 ```
 
-3. Add tests in `tests/test_manifest.py`
-4. Run tests and submit a PR
+3. Check that the package is the one the vendor (or the project's author) tells
+   people to run, then add it to
+   `tests/fixtures/reviewed_manifest_packages.yaml`. The steps are at the top of
+   that file, and `tests/test_manifest_packages.py` fails until it is listed.
+4. Add tests in `tests/test_manifest.py`
+5. Run tests and submit a PR
 
 ### Auto-Start Servers
 

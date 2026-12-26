@@ -455,3 +455,22 @@ async def test_the_discovered_pin_check_still_refuses_selector_shapes(
     assert connected.ok is False
     assert jobs.calls == []
     assert manager.connected == []
+
+
+@pytest.mark.parametrize(
+    ("name", "package"),
+    [
+        ("sentry", "@sentry/mcp-server"),
+        ("todoist", "@todoist/mcp"),
+        ("excel", "excel-mcp-server"),  # uvx: named by its `package` field
+    ],
+)
+def test_a_denylist_matches_the_package_a_shipped_entry_runs(
+    tmp_path: Path, name: str, package: str
+) -> None:
+    denied = _policy(tmp_path, f'packages:\n  denylist:\n    - "{package}"\n')
+    decision = evaluate_provision(
+        load_manifest().servers[name], None, source="manifest", policy=denied
+    )
+    assert decision.allowed is False
+    assert decision.reason == "denied"
