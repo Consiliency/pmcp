@@ -26,6 +26,7 @@ from pmcp import env_store, package_approvals, trust_store
 from pmcp.atomic_write import atomic_write, is_absent
 from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
 from pmcp.cli_commands.doctor import (
+    collect_config_entry_diagnostics,
     collect_credential_diagnostics,
     collect_credential_sources,
     collect_gateway_secret_refs,
@@ -55,7 +56,7 @@ from pmcp.config.loader import (
     load_configs,
     set_startup_policy,
 )
-from pmcp.credential_state import COMMAND_REQUIRED, next_step_for
+from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
     credential_value,
@@ -1473,7 +1474,7 @@ def _format_auth_evidence(
             next_step = info.get("primary_next_action")
     # An entry that must be edited says so without --verbose: no other command
     # or key helps it.
-    if next_step and (verbose or credential_reason == COMMAND_REQUIRED):
+    if next_step and (verbose or credential_reason in HELD_NAME_REASONS):
         parts.append(f"next={sanitize_auth_diagnostic(str(next_step))}")
 
     return " ".join(parts)
@@ -1869,7 +1870,7 @@ async def run_status(args: argparse.Namespace) -> None:
                 ServerStatus(
                     name=config.name,
                     status=ServerStatusEnum.OFFLINE
-                    if config.credential_unavailable == COMMAND_REQUIRED
+                    if config.credential_unavailable in HELD_NAME_REASONS
                     else ServerStatusEnum.LAZY,
                     tool_count=0,
                 )
@@ -2508,16 +2509,21 @@ def run_config(args: argparse.Namespace) -> None:
         return
     if command == "status":
         policy = get_startup_policy(known_server_names=known_names)
-        rows = [
-            {
+        rows = []
+        for config in configs:
+            eager = any(config.name in source.autoStart for source in policy.sources)
+            row = {
                 "name": config.name,
                 "source": config.source,
-                "startup_policy": "eager"
-                if any(config.name in source.autoStart for source in policy.sources)
-                else "lazy",
+                "startup_policy": "eager" if eager else "lazy",
             }
-            for config in configs
-        ]
+            held = config.credential_unavailable
+            if held in HELD_NAME_REASONS:
+                # As gateway.config_status: nothing starts under this name.
+                row["startup_policy"] = "skipped"
+                row["credential_reason"] = held
+                row["next_step"] = next_step_for(held) or ""
+            rows.append(row)
         status_output: dict[str, Any] = {
             "servers": rows,
             "diagnostics": [d.model_dump() for d in policy.diagnostics],
@@ -2546,7 +2552,10 @@ def run_config(args: argparse.Namespace) -> None:
             print(json.dumps(status_output, indent=2))
             return
         for row in rows:
-            print(f"{row['name']}: {row['startup_policy']} ({row['source']})")
+            line = f"{row['name']}: {row['startup_policy']} ({row['source']})"
+            if "next_step" in row:
+                line += f" {row['credential_reason']}: {row['next_step']}"
+            print(line)
         if modern is not None:
             print(
                 f"modern peer: {modern.server_name} {modern.origin} "
@@ -2869,6 +2878,12 @@ async def run_doctor(args: argparse.Namespace) -> None:
 
     remote_checks = collect_remote_header_diagnostics(
         config_data, args.project if hasattr(args, "project") else None
+    )
+    checks.extend(
+        collect_config_entry_diagnostics(
+            args.project if hasattr(args, "project") else None,
+            getattr(args, "config", None),
+        )
     )
     if remote_checks:
         checks.extend(remote_checks)

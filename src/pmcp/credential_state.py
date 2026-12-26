@@ -54,6 +54,16 @@ RESOLUTION_REQUIRED = "resolution_required"
 #: than the store, and its ``args`` another account, so the hosted server must
 #: not stand in for it: the entry keeps the name, and nothing starts.
 COMMAND_REQUIRED = "command_required"
+#: The same for a configured entry pmcp cannot use at all: no command and no
+#: URL, an unknown ``type``, a field of the wrong type.
+ENTRY_UNUSABLE = "entry_unusable"
+#: The same while a config file cannot be read or parsed: it may hold an entry
+#: of this name, so the hosted server would get the store's key instead.
+CONFIG_UNREADABLE = "config_unreadable"
+
+#: The reasons for which a name is held and the manifest's hosted server does
+#: not stand in for it. No key helps: the config has to be edited.
+HELD_NAME_REASONS = frozenset({COMMAND_REQUIRED, ENTRY_UNUSABLE, CONFIG_UNREADABLE})
 
 #: Every reason a credential lookup or a reference resolution can fail with.
 REASONS = frozenset(
@@ -77,8 +87,8 @@ REASONS = frozenset(
         OP_NAME_NOT_ALLOWED,
         CONFIG_CHANGED,
         RESOLUTION_REQUIRED,
-        COMMAND_REQUIRED,
     }
+    | HELD_NAME_REASONS
 )
 
 
@@ -95,13 +105,26 @@ _NEXT_STEPS = {
         "nothing. To use this server, store the plain value with `pmcp secrets "
         "set`, or use a server that runs locally."
     ),
-    # Shown by `pmcp status`, which cuts at 400 characters.
+    # These three are shown by `pmcp status`, which cuts at 400 characters.
     COMMAND_REQUIRED: (
         "The entry of this name in your MCP config has no command, and pmcp's "
         "catalog has only a hosted server of that name, which the entry's env and "
         "args would not reach. For a local server, give the entry its full "
         '"command" and "args". To use the hosted server, remove the entry. Then '
         "run gateway.refresh."
+    ),
+    ENTRY_UNUSABLE: (
+        "pmcp cannot use the entry of this name in your MCP config, and starts "
+        "nothing in its place. `pmcp doctor` says what is wrong with it. Give it "
+        '"command" and "args" for a local server, or "type": "http" and "url" for '
+        "a remote one. To use the hosted server of pmcp's catalog, remove the "
+        "entry. Then run gateway.refresh."
+    ),
+    CONFIG_UNREADABLE: (
+        "An MCP config file cannot be read or parsed. It may hold your own entry "
+        "of this name, so pmcp does not start its catalog's hosted server with "
+        "the key from your store. Fix the file, then run gateway.refresh. `pmcp "
+        "doctor` and the gateway log name the file."
     ),
 }
 

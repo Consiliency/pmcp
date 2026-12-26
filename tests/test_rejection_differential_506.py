@@ -164,11 +164,21 @@ class Run:
         diagnostics = health.pop("gateway_diagnostics")
         diagnostics["auth_state_semantics"].pop("credential_rejected", None)
         diagnostics.pop("npm_identity", None)  # the host's npm, not pmcp's
+        # Its general text also covers a config entry that has to be edited now
+        # (tests/test_configured_hosted_names.py); this was main's.
         unavailable = diagnostics["auth_state_semantics"]["credential_unavailable"]
-        action, retry = unavailable["primary_next_action"].split(", then ")
+        assert "command_required" in unavailable["meaning"]
+        unavailable["meaning"] = (
+            "PMCP could not determine the server's credential (for example its user "
+            "store exists but cannot be read), so it refuses to start the server "
+            "rather than start it without the credential or with a fallback value."
+        )
+        _, retry = unavailable["primary_next_action"].split(", then ")
         assert retry == "retry gateway.connect_server or gateway.restart_server."
         unavailable["primary_next_action"] = (
-            f"{action}, then retry connect_server or restart_server."
+            "Fix the condition named by credential_reason (for store_unreadable: "
+            "make ~/.config/pmcp/pmcp.env a readable regular file), then retry "
+            "connect_server or restart_server."
         )
         health.pop("audit_events", None)
         status = self.dump(await self.tools.config_status())

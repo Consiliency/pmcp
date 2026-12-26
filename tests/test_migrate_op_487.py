@@ -583,15 +583,18 @@ def test_a_key_a_used_catalog_server_sends_is_refused(github: Host, use: str) ->
     _unchanged(github, before)
 
 
-def test_a_catalog_server_an_entry_without_a_command_blocks_is_not_called_unused(
-    github: Host,
+@pytest.mark.parametrize(
+    "entry", [{"env": {"OTHER": PLAIN}}, {"type": "other", "env": {"OTHER": PLAIN}}]
+)
+def test_a_catalog_server_whose_entry_cannot_be_started_is_not_called_unused(
+    github: Host, entry: dict[str, Any]
 ) -> None:
-    _user_config(github, mcpServers={"github-remote": {"env": {"OTHER": PLAIN}}})
+    _user_config(github, mcpServers={"github-remote": entry})
     out = _migrate(github, GITHUB_MAP)
     assert out["ok"] is True, out
     notes = [n for n in out["mappings"][0]["notes"] if "github-remote" in n]
     assert len(notes) == 1 and notes[0].startswith("blocked_catalog_servers: ")
-    assert "without a command" in notes[0] and GITHUB in notes[0]
+    assert "cannot be started" in notes[0] and GITHUB in notes[0]
     _value_free(json.dumps(out))
 
 

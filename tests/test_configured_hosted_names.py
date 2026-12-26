@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -202,8 +203,12 @@ async def _every_start(tools: GatewayTools, name: str) -> dict[str, Any]:
     return answers
 
 
-def _says_what_to_write(text: str) -> None:
-    assert "command_required" in text and "has no command" in text, text
+def _says_what_to_write(text: str, reason: str = "command_required") -> None:
+    why = {
+        "command_required": "has no command",
+        "entry_unusable": "cannot use the entry",
+    }
+    assert reason in text and why[reason] in text, text
     assert "remove the entry" in text and "for a local server" in text.lower(), text
     assert SECRET not in text and "SOME_KEY" not in text, text
 
@@ -488,6 +493,446 @@ def test_server_env_for_a_hosted_server_warns(
     server = load_manifest(project_root=project).servers["stripe"]
     assert server.extra_env == {"SOME_KEY": SECRET}
     assert not [m for m in caplog.messages if "'server_env' patch" in m]
+
+
+# --- "type": "stdio", and entries pmcp cannot use ----------------------------
+
+#: Each has the key the user meant for the server, or none, and nothing to start.
+UNUSABLE: dict[str, Any] = {
+    "null-command": {"command": None, "headers": {"Authorization": SECRET}},
+    "list-command": {"command": ["npx", SECRET], "env": {"SOME_KEY": SECRET}},
+    "typed-list-command": {"type": "stdio", "command": [SECRET]},
+    "unknown-type": {"type": "streamableHttp", "url": OWN_URL + "/" + SECRET},
+    "remote-without-url": {"type": "http", "headers": {"Authorization": SECRET}},
+    "only-headers": {"headers": {"Authorization": SECRET}},
+    "env-with-a-number": {"command": "npx", "env": {"SOME_KEY": SECRET, "N": 1}},
+    "args-as-text": {"type": "stdio", "command": "npx", "args": SECRET},
+    "not-an-object": f"npx {SECRET}",
+    "starts-pmcp": {"command": "uvx", "args": ["pmcp"], "env": {"SOME_KEY": SECRET}},
+    "nul-in-path": {"command": "./a\0b", "env": {"SOME_KEY": SECRET}},
+}
+#: The same as a command that is missing, whatever the entry's ``type`` is.
+NO_COMMAND: dict[str, Any] = {
+    "stdio": {"type": "stdio", "env": {"SOME_KEY": SECRET}},
+    "stdio-null": {"type": "stdio", "command": None, "env": {"SOME_KEY": SECRET}},
+    "local-null": {"type": "local", "command": None, "env": {"SOME_KEY": SECRET}},
+}
+
+LOCAL_SERVER = """
+import json, os, sys
+open(sys.argv[1], "w").write(json.dumps(dict(os.environ)))
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    result = {"tools": [{"name": "refund", "inputSchema": {"type": "object"}}]}
+    if message["method"] == "initialize":
+        result = {
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "own", "version": "1"},
+        }
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"""
+
+
+def _log(caplog: pytest.LogCaptureFixture, level: int, *parts: str) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= level and all(p in record.getMessage() for p in parts)
+    ]
+
+
+@pytest.mark.parametrize("shape", [*UNUSABLE, *NO_COMMAND])
+def test_the_hosted_server_never_stands_in_for_an_entry_pmcp_cannot_use(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    shape: str,
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "full-key-of-the-store")
+    entry = {**UNUSABLE, **NO_COMMAND}[shape]
+    reason = "entry_unusable" if shape in UNUSABLE else "command_required"
+    good = {"command": "good-server"}
+    _user_config({"stripe": entry, "good": good}, autoStart=["stripe"])
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+        return await _every_start(tools, "stripe"), await tools.config_status()
+
+    with caplog.at_level(logging.DEBUG):
+        answers, status = _run(project, scenario)
+    assert vendor.requests == []
+    assert answers.pop("refresh").ok
+    for call in ("invoke", "connect", "restart", "provision", "update"):
+        assert answers[call].ok is False, call
+        text = answers[call].model_dump_json().replace("\\", "")
+        _says_what_to_write(text, reason)
+    _says_what_to_write(str(answers["describe"]), reason)
+    (row,) = [item for item in status.entries if item.name == "stripe"]
+    _says_what_to_write(row.model_dump_json().replace("\\", ""), reason)
+    # The rest of the file is not lost, and nothing quotes the entry.
+    assert "good" in {config.name for config in load_configs(project_root=project)}
+    assert SECRET not in caplog.text and "SOME_KEY" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"command": "npx", "args": ["-y", "x"], "cwd": "sub", "env": {"A": "b"}},
+        {"command": "./run.sh", "trust_tool_hints": True, "auth_check": {"x": 1}},
+        {"command": "x", "env": {"A": "op://v/i/f"}, "resolve_secret_refs": True},
+        {"env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "own"}},
+        {"args": ["--headless"]},
+    ],
+)
+@pytest.mark.parametrize("name", ["github", "stripe", "playwright", "my-own"])
+@pytest.mark.parametrize("source", ["user", "project", "custom"])
+def test_stdio_is_read_as_local_in_every_config_source(
+    project: Path,
+    approve_project_file: Callable[[Path], None],
+    entry: dict[str, Any],
+    name: str,
+    source: str,
+) -> None:
+    """Merge, trust, references and the hold: one rule for both spellings."""
+
+    def loaded(kind: str) -> list[Any]:
+        servers = {name: {"type": kind, **entry}}
+        custom = None
+        if source == "user":
+            _user_config(servers)
+        elif source == "project":
+            approve_project_file(_write(project / ".mcp.json", servers))
+        else:
+            custom = _write(project / "custom.json", servers)
+        return load_configs(project_root=project, custom_config_path=custom)
+
+    as_stdio, as_local = loaded("stdio"), loaded("local")
+    assert as_stdio == as_local
+    if entry.get("command"):
+        assert [(c.name, c.source) for c in as_stdio] == [(name, source)]
+        assert as_stdio[0].resolve_secret_refs is (
+            "resolve_secret_refs" in entry and source != "project"
+        )
+        # A lazy server, as any other that is not auto-started.
+        assert name not in {c.name for c in _start(project).eager_configs}
+
+
+def test_a_full_stdio_entry_runs_locally_with_its_own_env(
+    project: Path, vendor: Vendor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What `claude mcp add` writes. The catalog's server is not contacted."""
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "full-key-of-the-store")
+    seen = tmp_path / "seen.json"
+    script = tmp_path / "server.py"
+    script.write_text(LOCAL_SERVER)
+    entry = {
+        "type": "stdio",
+        "command": sys.executable,
+        "args": [str(script), str(seen)],
+        "env": {"STRIPE_SECRET_KEY": "restricted"},
+    }
+    _user_config({"stripe": entry})
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> None:
+        await tools.refresh({})
+        assert not seen.exists()  # lazy
+        assert await tools._ensure_server_for_tool("stripe::refund")
+        assert manager.is_server_online("stripe")
+
+    _run(project, scenario)
+    assert json.loads(seen.read_text())["STRIPE_SECRET_KEY"] == "restricted"
+    assert vendor.requests == []
+
+
+def test_a_stdio_entry_of_a_project_needs_the_projects_approval(
+    project: Path, vendor: Vendor, approve_project_file: Callable[[Path], None]
+) -> None:
+    entry = {"type": "stdio", "command": "own-server"}
+    path = _write(project / ".mcp.json", {"stripe": entry})
+    assert load_configs(project_root=project) == []  # ignored, as before
+    approve_project_file(path)
+    (config,) = load_configs(project_root=project)
+    assert (config.source, config.config.command) == ("project", "own-server")
+
+
+def test_a_config_pmcp_writes_back_keeps_the_users_spelling(project: Path) -> None:
+    from pmcp.config.loader import set_startup_policy
+    from pmcp.types import StartupPolicyOperation
+
+    entry = {"type": "stdio", "command": "x"}
+    _user_config({"mine": entry, "stripe": {"type": "other"}})
+    path = Path(os.environ["HOME"]) / ".mcp.json"
+    result = set_startup_policy(
+        StartupPolicyOperation(
+            operation="add", names=["mine"], path=str(path), apply=True, dry_run=False
+        ),
+        project_root=project,
+    )
+    assert result.ok and result.changed, result
+    written = json.loads(path.read_text())
+    assert written["autoStart"] == ["mine"]
+    assert written["mcpServers"] == {"mine": entry, "stripe": {"type": "other"}}
+
+
+def test_an_entry_that_is_dropped_is_named_once_per_load(
+    project: Path, vendor: Vendor, caplog: pytest.LogCaptureFixture
+) -> None:
+    from pmcp.server import GatewayServer
+
+    unusable = {f"mine-{n}": entry for n, entry in enumerate(UNUSABLE.values())}
+    # These two are what the names decide, not the entries.
+    dropped = {
+        name: entry
+        for name, entry in unusable.items()
+        if entry != UNUSABLE["starts-pmcp"]
+    }
+    _user_config({**dropped, "empty": {}, "stripe": UNUSABLE["only-headers"]})
+
+    def warnings() -> dict[str, list[str]]:
+        found = {
+            name: _log(caplog, logging.WARNING, f"'{name}'")
+            for name in (*dropped, "empty", "stripe")
+        }
+        caplog.clear()
+        return found
+
+    async def scenario() -> list[dict[str, list[str]]]:
+        gateway = GatewayServer(project_root=project, cache_dir=project / "cache")
+        try:
+            await gateway.initialize()
+            seen = [warnings()]
+            tools = gateway._gateway_tools
+            await tools.health()
+            await tools.config_status()
+            load_configs(project_root=project)
+            seen.append(warnings())
+            await tools.refresh({})
+            return [*seen, warnings()]
+        finally:
+            await gateway.shutdown()
+
+    launch, reads, refresh = asyncio.run(scenario())
+    assert not any(reads.values())
+    for found in (launch, refresh):
+        assert {name: len(lines) for name, lines in found.items()} == dict.fromkeys(
+            found, 1
+        )
+        for name, (line,) in found.items():
+            assert "is not used: " in line and SECRET not in line, line
+        _says_what_to_write(found["stripe"][0], "entry_unusable")
+        assert 'neither a "command" nor a "url"' in found["stripe"][0]
+        assert "not a string" in found["mine-1"][0]
+        assert '"env" has a value of the wrong type' in found["mine-6"][0]
+    assert vendor.requests == []
+
+
+def test_no_key_is_asked_for_an_entry_that_only_holds_its_name(
+    project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_registry(*_: Any, **__: Any) -> list[Any]:
+        return []
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> None:
+        monkeypatch.setattr(tools, "_registry_candidates_for_query", no_registry)
+        for entry, reason in (
+            (PARTIAL["env"], "command_required"),
+            (UNUSABLE["only-headers"], "entry_unusable"),
+        ):
+            _user_config({"stripe": entry})
+            await tools.refresh({})
+            for query in ("stripe", "stripe mcp server", "payments"):
+                answer = await tools.request_capability({"query": query})
+                text = answer.model_dump_json()
+                assert "STRIPE_SECRET_KEY" not in text, (query, text)
+                assert "stripe" not in {c.name for c in answer.candidates or []}
+                if query != "payments":
+                    _says_what_to_write(text.replace("\\", ""), reason)
+            for more in ({}, {"credential": "a-key"}):
+                stored = await tools.auth_connect({"server_name": "stripe", **more})
+                assert not stored.ok and stored.env_path is None
+                assert stored.auth_state == "credential_unavailable"
+                _says_what_to_write(stored.message, reason)
+            found = await tools.catalog_search(
+                {"query": "stripe payments", "include_offline": True}
+            )
+            (row,) = [c for c in found.manifest_candidates if c.name == "stripe"]
+            assert not row.provisionable and row.env_var is row.auth_tool is None
+
+    _run(project, scenario)
+    assert "STRIPE_SECRET_KEY" not in os.environ
+    assert not (Path(os.environ["HOME"]) / ".config" / "pmcp" / "pmcp.env").exists()
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_config_status_shows_what_holds_the_name(
+    project: Path, capsys: pytest.CaptureFixture[str], as_json: bool
+) -> None:
+    from pmcp import cli
+
+    _user_config({"stripe": PARTIAL["env"], "linear": UNUSABLE["unknown-type"]})
+    cli.run_config(
+        argparse.Namespace(config_command="status", json=as_json, project=project)
+    )
+    out = capsys.readouterr().out
+    reasons = {"stripe": "command_required", "linear": "entry_unusable"}
+    for name, reason in reasons.items():
+        if as_json:
+            (row,) = [r for r in json.loads(out)["servers"] if r["name"] == name]
+            assert row["startup_policy"] == "skipped"
+            _says_what_to_write(
+                f"{row['credential_reason']} {row['next_step']}", reason
+            )
+        else:
+            (line,) = [li for li in out.splitlines() if li.startswith(f"{name}: ")]
+            assert "lazy" not in line
+            _says_what_to_write(line, reason)
+
+
+def test_doctor_shows_what_holds_a_name_and_what_is_dropped(project: Path) -> None:
+    from pmcp.cli_commands.doctor import collect_config_entry_diagnostics
+
+    assert collect_config_entry_diagnostics(project) == []
+    _user_config(
+        {
+            "stripe": PARTIAL["env"],
+            "linear": UNUSABLE["unknown-type"],
+            "mine": UNUSABLE["only-headers"],
+        }
+    )
+    checks = collect_config_entry_diagnostics(project)
+    text = {name: [c for c in checks if name in c[2]] for name in ("stripe", "mine")}
+    ((_, level, held),) = text["stripe"]
+    assert level == "fail"
+    _says_what_to_write(held)
+    ((_, level, dropped),) = text["mine"]
+    assert level == "warn" and 'neither a "command" nor a "url"' in dropped
+    linear = [c for c in checks if c[2].startswith("linear: ")]
+    assert [level for _, level, _ in linear] == ["warn", "fail"]
+    assert '"type" is not one pmcp knows' in linear[0][2]
+    assert SECRET not in str(checks)
+
+    _user_config({})
+    (Path(os.environ["HOME"]) / ".mcp.json").write_text("{")
+    (_, _, broken), (_, _, held) = collect_config_entry_diagnostics(project)
+    assert "cannot be read or parsed" in broken
+    assert "stripe" in held and "config_unreadable" in held
+
+
+def test_the_general_text_fits_a_held_name() -> None:
+    from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
+    from pmcp.types import DEFAULT_AUTH_STATE_SEMANTICS
+
+    general = DEFAULT_AUTH_STATE_SEMANTICS["credential_unavailable"]
+    for reason in HELD_NAME_REASONS:
+        assert reason in general.meaning
+        assert 0 < len(next_step_for(reason) or "") <= 400
+    assert "gateway.refresh" in general.primary_next_action
+
+
+# --- an entry that is lost with its file, or under a repeated key ------------
+
+FULL = '{"command": "own-server", "env": {"SOME_KEY": "%s"}}' % SECRET
+LOST = {
+    "cut-off": ('{"mcpServers": {"stripe": ' + FULL, "config_unreadable"),
+    "list-of-servers": ('{"mcpServers": [{"name": "stripe"}]}', "config_unreadable"),
+    "bad-auto-start": (
+        '{"mcpServers": {"stripe": %s}, "autoStart": "stripe"}' % FULL,
+        "config_unreadable",
+    ),
+    "repeated-section": (
+        '{"mcpServers": {"stripe": %s}, "mcpServers": {}}' % FULL,
+        "entry_unusable",
+    ),
+    "repeated-name": (
+        '{"mcpServers": {"stripe": %s, "stripe": {}}}' % FULL,
+        "entry_unusable",
+    ),
+}
+
+
+@pytest.mark.parametrize("source", ["user", "project", "custom"])
+@pytest.mark.parametrize("how", LOST)
+def test_the_hosted_server_never_stands_in_for_an_entry_lost_with_its_file(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
+    how: str,
+    source: str,
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "full-key-of-the-store")
+    text, reason = LOST[how]
+    home = Path(os.environ["HOME"])
+    path = {"user": home, "project": project, "custom": project / "sub"}[source]
+    path.mkdir(exist_ok=True)
+    path = path / ".mcp.json"
+    path.write_text(text)
+    if source == "project":
+        approve_project_file(path)
+    if source == "custom":
+        monkeypatch.setenv("PMCP_CONFIG", str(path))
+
+    with caplog.at_level(logging.DEBUG):
+        answers = _run(project, lambda tools, _: _every_start(tools, "stripe"))
+    assert vendor.requests == []
+    for call in ("connect", "restart", "provision"):
+        assert not answers[call].ok and answers[call].credential_reason == reason, call
+    assert reason in str(answers["describe"]) and not answers["invoke"].ok
+    assert SECRET not in caplog.text and "SOME_KEY" not in caplog.text
+
+
+def test_a_repeated_key_elsewhere_names_no_server(
+    project: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    text = '{"mcpServers": {"mine": {"command": "x", "env": {"stripe": "a", "stripe": "b"}}}}'
+    (Path(os.environ["HOME"]) / ".mcp.json").write_text(text)
+    assert [c.name for c in load_configs(project_root=project)] == ["mine"]
+    assert "is not used" not in caplog.text
+
+
+def test_a_file_that_breaks_leaves_a_running_server_up(
+    project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Half-saved: the user's own server must not make way for the catalog's."""
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "full-key-of-the-store")
+    own = {"Authorization": "Bearer own"}
+    _user_config({"stripe": {"type": "http", "url": vendor.url, "headers": own}})
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> None:
+        await tools.refresh({})
+        assert (await tools.connect_server({"server_name": "stripe"})).ok
+        (Path(os.environ["HOME"]) / ".mcp.json").write_text('{"mcpServers": {"str')
+        await tools.refresh({})
+        assert manager.is_server_online("stripe")
+        await tools.connect_server({"server_name": "stripe"})
+        await tools.restart_server({"server_name": "stripe"})
+        await tools.invoke({"tool_id": "stripe::refund", "arguments": {}})
+
+    _run(project, scenario)
+    assert vendor.keys == {"Bearer own"}
+
+
+def test_an_entry_in_a_file_that_can_be_read_decides(project: Path) -> None:
+    (Path(os.environ["HOME"]) / ".mcp.json").write_text("{")
+    custom = _write(project / "custom.json", {"stripe": {"command": "own-server"}})
+    configs = {
+        c.name: c.credential_unavailable
+        for c in load_configs(project_root=project, custom_config_path=custom)
+    }
+    assert configs.pop("stripe") is None
+    # Only those that would send a key from the store.
+    assert set(configs.values()) == {"config_unreadable"}
+    servers = load_manifest().servers
+    assert all(servers[name].headers and servers[name].url for name in configs)
+
+
+def test_a_project_file_that_is_not_approved_holds_nothing(project: Path) -> None:
+    (project / ".mcp.json").write_text("{")
+    assert load_configs(project_root=project) == []
 
 
 # --- an entry with the catalog's URL -----------------------------------------

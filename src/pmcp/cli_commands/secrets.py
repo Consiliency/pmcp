@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 from pmcp.config.loader import load_configs, manifest_servers_in_use
-from pmcp.credential_state import COMMAND_REQUIRED, next_step_for
+from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
     check_store_write,
@@ -113,7 +113,7 @@ def _extract_required_keys(
     auth_metadata_by_server: dict[str, dict[str, object]] = {}
     credential_fallbacks: dict[str, str] = {}
     for cfg in configs:
-        if cfg.credential_unavailable == COMMAND_REQUIRED:
+        if cfg.credential_unavailable in HELD_NAME_REASONS:
             # No key helps it; `run_secrets_check` says what does.
             continue
         if isinstance(cfg.config, RemoteMcpServerConfig):
@@ -705,11 +705,11 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         credential_fallbacks,
     ) = _extract_required_keys(project_root)
     # Entries that start nothing, whatever keys there are.
-    held = sorted(
-        config.name
+    held = {
+        config.name: config.credential_unavailable
         for config in load_configs(project_root=project_root)
-        if config.credential_unavailable == COMMAND_REQUIRED
-    )
+        if config.credential_unavailable in HELD_NAME_REASONS
+    }
 
     def _satisfied(key: str) -> bool:
         if _available(key):
@@ -757,10 +757,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "unavailable_keys": dict(sorted(unavailable_required.items())),
         # Why, and what to write.
         "unavailable_servers": {
-            name: {
-                "reason": COMMAND_REQUIRED,
-                "next_step": next_step_for(COMMAND_REQUIRED),
-            }
-            for name in held
+            name: {"reason": reason, "next_step": next_step_for(reason or "")}
+            for name, reason in sorted(held.items())
         },
     }

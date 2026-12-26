@@ -83,6 +83,7 @@ from pmcp.client.manager import (
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
+    begin_config_report_cycle,
     startup_skip_level,
     startup_skip_message,
     registry_allow_private_from_config,
@@ -108,8 +109,9 @@ from pmcp.config.loader import (
     with_current_credential,
 )
 from pmcp.credential_state import (
-    COMMAND_REQUIRED,
     CONFIG_CHANGED,
+    CONFIG_UNREADABLE,
+    HELD_NAME_REASONS,
     REASONS,
     next_step_for,
     with_next_step,
@@ -1613,11 +1615,12 @@ class GatewayTools:
             return False
         server_name = tool_id.split("::")[0]
 
-        if self._holds_name_only(server_name):
+        held = self._holds_name_only(server_name)
+        if held is not None:
             raise _LazyStartRefused(
                 self._credential_unavailable_lifecycle_output(
                     server_name,
-                    COMMAND_REQUIRED,
+                    held,
                     action="connect",
                     prior_status=self._status_value(server_name),
                 )
@@ -1630,13 +1633,14 @@ class GatewayTools:
         # Server is either online or in error state
         return self._client_manager.is_server_online(server_name)
 
-    def _holds_name_only(self, server_name: str) -> bool:
-        """Was the name's entry, at the last load, one without a command that a
-        hosted server must not stand in for (``command_required``)?"""
+    def _holds_name_only(self, server_name: str) -> str | None:
+        """Why, at the last load, the name was held while a hosted server must
+        not stand in for its entry (``HELD_NAME_REASONS``), else ``None``."""
         observation = self._startup_observations.get(server_name)
-        return getattr(
-            observation, "credential_reason", None
-        ) == COMMAND_REQUIRED and not self._client_manager.is_server_online(server_name)
+        reason = getattr(observation, "credential_reason", None)
+        if reason not in HELD_NAME_REASONS:
+            return None
+        return None if self._client_manager.is_server_online(server_name) else reason
 
     async def _start_registered(self, server_name: str) -> bool:
         """Start a lazy server as it was registered, with its credential of now.
@@ -2206,6 +2210,7 @@ class GatewayTools:
                 requires_api_key, env_var, env_instructions = (
                     self._get_server_env_metadata(name, manifest, configured_servers)
                 )
+                startable = self._held_entry(name, configured_servers) is None
                 candidate = CapabilityCandidate(
                     name=name,
                     candidate_type="server",
@@ -2218,10 +2223,10 @@ class GatewayTools:
                     env_instructions=env_instructions,
                     is_running=name in running_servers,
                     source="manifest",
-                    provisionable=True,
-                    provision_tool="gateway.provision",
+                    provisionable=startable,
+                    provision_tool="gateway.provision" if startable else None,
                     request_capability_tool="gateway.request_capability",
-                    auth_tool="gateway.auth_connect",
+                    auth_tool="gateway.auth_connect" if startable else None,
                     **manifest_candidate_fields(server),
                 )
             except Exception as exc:
@@ -3450,13 +3455,15 @@ class GatewayTools:
             # failure (an unreadable user store) is left running: nothing new
             # is spawned with an old value, and tearing it down would turn a
             # store problem into an outage (Consiliency/pmcp#487 plan 3.5).
-            # Not so the hosted server whose name an entry without a command
-            # took: it runs with a key or an account the entry did not name.
+            # Not so the hosted server whose name an entry now holds that has no
+            # command or cannot be used: it runs with a key or an account the
+            # entry did not name. A file that cannot be read says nothing yet.
             typed_unavailable = {
                 skip.name
                 for skip in resolution.skipped
                 if skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE
-                and skip.credential_reason != COMMAND_REQUIRED
+                and skip.credential_reason
+                not in HELD_NAME_REASONS - {CONFIG_UNREADABLE}
             }
             to_disconnect = [
                 name
@@ -3966,16 +3973,17 @@ class GatewayTools:
             audit_events=list(self._audit_events) or None,
         )
 
-    def _config_source_paths_by_server(self) -> dict[str, tuple[str, str]]:
-        paths: dict[str, tuple[str, str]] = {}
+    def _config_source_paths_by_server(self) -> dict[tuple[str, str], str]:
+        """The file of each configured server, by name and config source."""
+        paths: dict[tuple[str, str], str] = {}
         for source in load_config_sources(
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         ):
             if not source.config:
                 continue
-            for name in source.config.mcpServers:
-                paths.setdefault(name, (source.source, str(source.path)))
+            for name in (*source.config.mcpServers, *source.config.unusable_entries):
+                paths.setdefault((name, source.source), str(source.path))
         return paths
 
     async def config_status(self) -> ConfigStatusOutput:
@@ -4021,6 +4029,8 @@ class GatewayTools:
             running=set(remedies),
         )
         observations = build_startup_observation_snapshot(resolution)
+        # The first of a name wins, as at startup.
+        configured_sources = {c.name: c.source for c in reversed(configured)}
         source_paths = self._config_source_paths_by_server()
         health_by_name = {
             server.name: server for server in (await self.health()).servers
@@ -4053,7 +4063,8 @@ class GatewayTools:
         for name in sorted(known_names):
             observation = observations.get(name)
             health = health_by_name.get(name)
-            source_name, source_path = source_paths.get(name, (None, None))
+            source_name = configured_sources.get(name)
+            source_path = source_paths.get((name, source_name or ""))
             diagnostics: list[str] = []
             auth_state = health.auth_state if health else "none"
             credential_reason = health.credential_reason if health else None
@@ -4081,8 +4092,8 @@ class GatewayTools:
                 credential_reason = None
             if skip_reason:
                 diagnostics.append(skip_reason)
-            if credential_reason == COMMAND_REQUIRED:
-                diagnostics.append(next_step_for(COMMAND_REQUIRED) or "")
+            if credential_reason in HELD_NAME_REASONS:
+                diagnostics.append(next_step_for(credential_reason) or "")
             refused = refused_auth_checks.get(name)
             if refused:
                 diagnostics.append(refused)
@@ -4534,7 +4545,7 @@ class GatewayTools:
 
     @staticmethod
     def _credential_unavailable_message(server_name: str, reason: str) -> str:
-        if reason == COMMAND_REQUIRED:
+        if reason in HELD_NAME_REASONS:
             return with_next_step(
                 f"Server '{server_name}' was not started: credential_unavailable "
                 f"({reason})",
@@ -4684,6 +4695,7 @@ class GatewayTools:
         A config source that cannot be read in full makes the answer unknown
         until the next generation.
         """
+        begin_config_report_cycle()
         self._header_names = frozenset()
         self._catalog_remotes, self._noted_configs = {}, {}
         disabled = load_disabled_auto_start(
@@ -5646,6 +5658,16 @@ class GatewayTools:
             overlay_cli_names=manifest.overlay_cli_names,
         )
 
+    @staticmethod
+    def _held_entry(
+        server_name: str, configured_servers: Mapping[str, ResolvedServerConfig]
+    ) -> str | None:
+        """Why the configured entry of this name starts nothing, whatever keys
+        there are (``HELD_NAME_REASONS``), else ``None``."""
+        configured = configured_servers.get(server_name)
+        reason = configured.credential_unavailable if configured else None
+        return reason if reason in HELD_NAME_REASONS else None
+
     def _get_server_env_metadata(
         self,
         server_name: str,
@@ -5669,8 +5691,11 @@ class GatewayTools:
         manifest default (Consiliency/pmcp#114 board review finding 1). A
         configured duplicate that is itself REMOTE never relaxes, and needs the
         manifest's key only when it is the manifest's server
-        (``configured_requires_credential``).
+        (``configured_requires_credential``). For an entry that is only held no
+        key is asked: none would start it.
         """
+        if self._held_entry(server_name, configured_servers) is not None:
+            return (False, None, None)
         manifest_server = manifest.get_server(server_name)
         if manifest_server:
             configured = configured_servers.get(server_name)
@@ -6079,6 +6104,9 @@ class GatewayTools:
             and (explicit_mcp_intent or not name_match_collides_with_cli)
         ):
             return None
+        held = self._held_entry(name_match, configured_servers)
+        if held is not None:
+            return self._held_resolution({name_match: held})
         # An unusable entry is no name match, not a failed request
         # (Consiliency/pmcp#342).
         try:
@@ -6121,6 +6149,16 @@ class GatewayTools:
             recommendation=f"Call gateway.provision(server_name='{name_match}')",
         )
 
+    def _held_resolution(self, held: Mapping[str, str]) -> CapabilityResolution:
+        """Every match is an entry that must be edited: say so, ask for no key."""
+        return CapabilityResolution(
+            status="not_available",
+            message=" ".join(
+                self._credential_unavailable_message(name, reason)
+                for name, reason in held.items()
+            ),
+        )
+
     async def _capability_tier_shipped_cli(
         self, request: _CapabilityRequest
     ) -> CapabilityResolution | None:
@@ -6142,9 +6180,14 @@ class GatewayTools:
             return None
         cat_name, cat_servers = category_result
         all_candidates: list[CapabilityCandidate] = []
+        held: dict[str, str] = {}
         # Build enriched candidates for every server in the category
         for scfg in cat_servers:
             if not self._policy_manager.is_server_allowed(scfg.name):
+                continue
+            reason = self._held_entry(scfg.name, configured_servers)
+            if reason is not None:
+                held[scfg.name] = reason
                 continue
             # One category server never takes down the tier (Consiliency/pmcp#342).
             try:
@@ -6173,7 +6216,7 @@ class GatewayTools:
             all_candidates.append(category_candidate)
 
         if not all_candidates:
-            return None
+            return self._held_resolution(held) if held else None
 
         # Sort: no-key-required first, then key-available, then key-missing
         def _sort_key(c: CapabilityCandidate) -> int:
@@ -6209,6 +6252,12 @@ class GatewayTools:
             parts.append(
                 f"Requires API key (not set): {names}. "
                 "Provide the key or call gateway.auth_connect first."
+            )
+        if held:
+            names = ", ".join(f"{name} ({reason})" for name, reason in held.items())
+            parts.append(
+                f"Not started because of the MCP config: {names}. "
+                "gateway.health says what to edit."
             )
 
         return CapabilityResolution(
@@ -6260,7 +6309,15 @@ class GatewayTools:
         if not configured_keyword_matches:
             return None
         configured_keyword_matches.sort(key=lambda item: (-len(item[2]), item[0]))
-        server_name, _server_config, matched_keywords = configured_keyword_matches[0]
+        held = {
+            name: reason
+            for name, _config, _words in configured_keyword_matches
+            if (reason := self._held_entry(name, configured_servers)) is not None
+        }
+        usable = [item for item in configured_keyword_matches if item[0] not in held]
+        if not usable:
+            return self._held_resolution(held)
+        server_name, _server_config, matched_keywords = usable[0]
         requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
             server_name, manifest, configured_servers
         )
@@ -6950,6 +7007,29 @@ class GatewayTools:
                 next_step=f"Retry {start_tool}(server_name='{server_name}') or gateway.invoke.",
                 auth_state="elicitation_required",
                 url_elicitation=url_elicitation,
+            )
+
+        held = self._held_entry(server_name, self._load_all_configured_servers())
+        if held is not None:
+            # A stored key would start nothing now, and be the hosted server's
+            # once the entry is gone.
+            message = self._credential_unavailable_message(server_name, held)
+            self._audit(
+                method="gateway.auth_connect",
+                action="auth_connect",
+                outcome="refused",
+                started_at=audit_started_at,
+                server_name=server_name,
+                auth_state="credential_unavailable",
+                auth_event="credential_unavailable",
+                error=message,
+            )
+            return AuthConnectOutput(
+                ok=False,
+                server=server_name,
+                message=f"No key was stored. {message}",
+                auth_state="credential_unavailable",
+                next_step=next_step_for(held),
             )
 
         if not parsed.credential:

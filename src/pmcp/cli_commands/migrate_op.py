@@ -268,8 +268,8 @@ def _remote_header_names(
 ) -> tuple[set[str], dict[str, set[str]], set[str]]:
     """Every ``${NAME}`` the headers of a remote server in use hold, in every
     config source and in the manifest; by server, those of the catalog entries
-    nobody uses; and which of these a config entry without a command keeps from
-    starting (``command_required``). Names only.
+    nobody uses; and which of these a config entry that cannot be started keeps
+    from starting (``HELD_NAME_REASONS``). Names only.
 
     An unused entry refuses nothing: pmcp ships many, and one of them may share
     its key with a local server. Started later, it fails with
@@ -311,7 +311,7 @@ def _remote_header_names(
             unused[server.name] = set(found)
     for entry in entries:
         names.update(collect_remote_header_env_vars(_headers(entry)))
-    held = {c.name for c in configs if c.credential_unavailable == cs.COMMAND_REQUIRED}
+    held = {c.name for c in configs if c.credential_unavailable in cs.HELD_NAME_REASONS}
     return names, unused, held
 
 
@@ -375,7 +375,7 @@ def _notes(
     held: set[str],
 ) -> None:
     """Advice, names only: catalog servers that nobody uses, or that a config
-    entry without a command (``held``) keeps from starting, and that could not
+    entry (``held``) keeps from starting, and that could not
     use the key as a reference; a second key for the same credential, name-based
     references. A tenant store too large to read may hold the second key too,
     so each one is named."""
@@ -390,7 +390,8 @@ def _notes(
         if blocked := sorted(senders & held):
             mapping.notes.append(
                 f"blocked_catalog_servers: {', '.join(blocked)}: your MCP config has "
-                "an entry of this name without a command, so nothing starts for it. "
+                "an entry of this name that cannot be started, and nothing else starts "
+                "in its place. "
                 "If you remove the entry to use the hosted server, that server "
                 f"cannot use {mapping.name} once it is a reference; store the plain "
                 "value again first"

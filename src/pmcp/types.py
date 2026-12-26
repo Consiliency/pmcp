@@ -118,14 +118,18 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
     ),
     "credential_unavailable": AuthStateSemanticsInfo(
         meaning=(
-            "PMCP could not determine the server's credential (for example its "
-            "user store exists but cannot be read), so it refuses to start the "
-            "server rather than start it without the credential or with a "
-            "fallback value."
+            "PMCP refuses to start the server. Either it could not determine the "
+            "server's credential (for example its user store exists but cannot be "
+            "read), and starts nothing without the credential or with a fallback "
+            "value; or the server's MCP config entry cannot be used "
+            "(command_required, entry_unusable, config_unreadable), and nothing "
+            "else is started under its name."
         ),
         primary_next_action=(
-            "Fix the condition named by credential_reason (for store_unreadable: "
-            "make ~/.config/pmcp/pmcp.env a readable regular file), then retry "
+            "Follow next_step if there is one. Otherwise fix the condition named "
+            "by credential_reason (for store_unreadable: make "
+            "~/.config/pmcp/pmcp.env a readable regular file; after an edit of an "
+            "MCP config file, run gateway.refresh), then retry "
             "gateway.connect_server or gateway.restart_server."
         ),
         evidence_fields=["credential_reason", "errors", "next_step"],
@@ -452,6 +456,17 @@ class McpConfigFile(BaseModel):
         exclude=True,
         validation_alias=AliasChoices("op_path", "opPath"),
     )
+    #: The entries that are not in ``mcpServers`` because pmcp cannot use them:
+    #: what is wrong with each, by name, in fixed words. Set by the loader.
+    _unusable: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    def model_post_init(self, context: Any, /) -> None:
+        # From the validation context: a key of the file cannot set it.
+        self._unusable = dict((context or {}).get("unusable", {}))
+
+    @property
+    def unusable_entries(self) -> dict[str, str]:
+        return self._unusable
 
 
 ConfigSourceName = Literal["project", "user", "custom"]
