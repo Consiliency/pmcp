@@ -992,18 +992,21 @@ async def resolve_spawn_env(
         return {}
     read_service_account_token()  # static: fail before any op process
     deadline = time.monotonic() + timeout
-    keys = list(plan.to_resolve)
+    # Once each: a server may get one credential under two names.
+    references = list(dict.fromkeys(plan.to_resolve.values()))
 
-    async def one(key: str) -> tuple[str, str | None]:
+    async def one(reference: str) -> tuple[str, str | None]:
         # ``(value, None)`` or ``("", reason)``: a failure is its reason only.
         try:
-            return await resolve_reference(plan.to_resolve[key], deadline), None
+            return await resolve_reference(reference, deadline), None
         except CredentialUnavailableError as exc:
             return "", exc.reason
 
-    results = await asyncio.gather(*(one(key) for key in keys))
+    results = await asyncio.gather(*(one(reference) for reference in references))
+    resolved = dict(zip(references, results))
     overlay: dict[str, str] = {}
-    for key, (value, reason) in zip(keys, results):
+    for key, reference in plan.to_resolve.items():
+        value, reason = resolved[reference]
         if reason is not None:
             overlay.clear()
             raise CredentialUnavailableError(reason)

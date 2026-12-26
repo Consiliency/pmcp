@@ -487,6 +487,7 @@ def collect_credential_diagnostics(
     )
     from pmcp.manifest.loader import (
         credential_lookup_keys,
+        own_overlay_key,
         credential_name,
         generic_env_var,
         load_manifest,
@@ -645,7 +646,7 @@ def collect_credential_diagnostics(
         )
     for name, server in sorted(servers.items()):
         keys = credential_lookup_keys(server)
-        if not keys:
+        if not keys or own_overlay_key(server) is not None:
             continue
         label = _manifest_name(name)
         layers = {
@@ -856,7 +857,7 @@ def collect_credential_sources(
         credential_layers,
         credential_value_sourced,
     )
-    from pmcp.manifest.loader import credential_lookup_keys
+    from pmcp.manifest.loader import credential_lookup_keys, own_overlay_key
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
     checks: list[tuple[str, str, str]] = []
@@ -867,7 +868,7 @@ def collect_credential_sources(
         if config.credential_unavailable in HELD_NAME_REASONS
     }
     for name, server in sorted(_manifest_servers(project_root).items()):
-        if name in held:
+        if name in held or own_overlay_key(server) is not None:
             continue
         for key in credential_lookup_keys(server):
             try:

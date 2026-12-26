@@ -301,6 +301,9 @@ class ServerConfig:
     # not inherit ``env_var``. Needs both names. Without the marking, ``env_var``
     # stays a fallback for keys stored before ``secret_key`` was added.
     env_var_generic: bool = False
+    # Set by the manifest build: ``extra_env[env_var]`` is a copy of its
+    # ``secret_key`` value, and no overlay wrote it (`_name_generic_value`).
+    generic_value_copied: bool = False
     env_instructions: str | None = None
     # Non-secret environment variables passed to the server process alongside its
     # credential — typically a base URL selecting a self-hosted deployment (e.g.
@@ -410,6 +413,22 @@ def credential_name(server: Any) -> str | None:
     return getattr(server, "env_var", None)
 
 
+def own_overlay_key(server: Any) -> str | None:
+    """The key the operator's own overlay gives a server with a generic variable.
+
+    It wins over the store, as a key in the ``env`` of an MCP config entry does,
+    and counts as the server's key at every gate. A project overlay's value does
+    neither: a repository must not choose the account a server works on.
+    """
+    generic = generic_env_var(server)
+    if not generic or getattr(server, "url", None):
+        return None
+    value = server.extra_env.get(generic)
+    if server.extra_env_sources.get(generic) not in _OPERATOR_OVERLAYS:
+        return None
+    return value if is_usable_credential_value(value) else None
+
+
 def child_credential_names(server: Any) -> list[str]:
     """Every variable that may hold *server*'s credential in its child."""
     names = credential_lookup_keys(server)
@@ -456,6 +475,9 @@ def withheld_env_vars(
         withheld.append(shipped["env_var"])
     return tuple(withheld)
 
+
+#: ``extra_env_sources`` kinds of the operator's own overlays.
+_OPERATOR_OVERLAYS = frozenset({"operator_overlay", "env_overlay"})
 
 _PLACEHOLDER_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
 
@@ -544,6 +566,13 @@ def credential_requirement(
 
     own_env_var = getattr(server, "env_var", None)
     own_secret_key = getattr(server, "secret_key", None)
+    own_key = own_overlay_key(server)
+    if own_key is not None and (
+        child_env is None or child_env.get(own_env_var or "") == own_key
+    ):
+        # The child gets this key whatever the store holds: none is missing.
+        return CredentialRequirement(required=False, declared=True, relaxed_by=None)
+
     optional_when = getattr(server, "api_key_optional_when", None) or []
 
     if child_env is not None:
@@ -1446,22 +1475,30 @@ def _keep_generic_marking(entry: ServerConfig, shipped: ServerConfig) -> ServerC
 
 def _name_generic_value(entry: ServerConfig) -> ServerConfig:
     """``entry`` whose ``extra_env`` value under ``secret_key`` is also set under
-    the generic variable, which is the one the server reads."""
+    the generic variable, which is the one the server reads.
+
+    Not if that one has a value of its own, unless it is a project overlay's
+    and the other the operator's.
+    """
     env_var, named = generic_env_var(entry), entry.secret_key
     if not env_var or not named:
         return entry
     value = entry.extra_env.get(named)
     if value is None or not is_usable_credential_value(value):
         return entry
-    if is_usable_credential_value(entry.extra_env.get(env_var)):
-        return entry
     sources = dict(entry.extra_env_sources)
+    if is_usable_credential_value(entry.extra_env.get(env_var)) and (
+        sources.get(env_var) in _OPERATOR_OVERLAYS
+        or sources.get(named) not in _OPERATOR_OVERLAYS
+    ):
+        return entry
     if named in sources:
         sources[env_var] = sources[named]
     return replace(
         entry,
         extra_env={**entry.extra_env, env_var: value},
         extra_env_sources=sources,
+        generic_value_copied=True,
     )
 
 

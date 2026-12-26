@@ -45,6 +45,7 @@ from pmcp.manifest.loader import (
     auth_check_env_vars,
     credential_lookup_keys,
     credential_name,
+    own_overlay_key,
     requires_credential,
     withheld_env_vars,
 )
@@ -878,7 +879,8 @@ def _install_spawn_config(
         sources.update({key: extra_sources.get(key, "unknown") for key in own_env})
     env_var = server_config.env_var
     looked_up = False
-    if env_var:
+    # The key in the operator's own overlay wins, as in a later start.
+    if env_var and own_overlay_key(server_config) is None:
         # For the root the gateway serves, not the working directory
         # (Consiliency/pmcp#372 round 9). A typed answer (an unreadable user
         # store) raises CredentialUnavailableError out of the first key's

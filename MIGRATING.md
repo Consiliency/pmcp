@@ -1152,7 +1152,8 @@ reads:
 
 Other services use the names on the right too. So pmcp never takes a key stored or exported as
 `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` for these two servers, and their programs no longer
-inherit such a variable. The other servers you run still inherit what you export.
+inherit such a variable. This protection belongs to the catalog's entry: a server that you add
+under another name still inherits what you export.
 
 **These servers can now change live data.** `square` can take and refund payments. `line` can
 send a message to every follower of your account.
@@ -1174,14 +1175,19 @@ send a message to every follower of your account.
 - If you exported `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` to make one of them work, store that
   key with `pmcp secrets set SQUARE_ACCESS_TOKEN --scope user` or
   `pmcp secrets set LINE_CHANNEL_ACCESS_TOKEN --scope user`.
-- **Your own entry in an MCP config:** a key in its `env` is used, under either name, and wins
-  over the store. If it has both names, the one the server reads counts.
+- **A key that you write yourself,** in the `env` of an MCP config entry or in `server_env` in
+  `~/.pmcp/manifest.yaml`, is used under either name and wins over the store. If both names are
+  set, the one the server reads counts. Up to 4.0.1 a stored key replaced `SQUARE_ACCESS_TOKEN`
+  or `LINE_CHANNEL_ACCESS_TOKEN` in `server_env`, so delete an old key there.
 - **Your own entry that runs another program:** it still gets the old name from your store, and
-  now the other name too. If your program needs another value in `ACCESS_TOKEN` or
-  `CHANNEL_ACCESS_TOKEN`, write it in the entry's `env`; then pmcp passes nothing from the store.
-- **Your own `servers:` entry in a manifest overlay** with `env_var: ACCESS_TOKEN` (or
-  `CHANNEL_ACCESS_TOKEN`): it follows the same rule, so store the key under the name in the
-  table. To have pmcp look up the other name, give the entry a name of its own.
+  now the key under the other name too. If you export that other name, or set it in the entry's
+  `env`, your value stays.
+- **Your own `servers:` entry in a manifest overlay:** if it is a copy of the 4.0.1 entry, delete
+  it. Or replace its `env_var` line with `env_var: ACCESS_TOKEN`,
+  `secret_key: SQUARE_ACCESS_TOKEN` and `env_var_generic: true` (for `line`:
+  `CHANNEL_ACCESS_TOKEN` and `LINE_CHANNEL_ACCESS_TOKEN`). With the old line the server starts,
+  but does not get the key under the name it reads, also when you exported it. To have pmcp look
+  up a key stored as `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN`, give the entry a name of its own.
 
 **How to verify.** With only `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` set,
 `gateway.connect_server` answers `missing_auth` and names the variable to store. With that one
@@ -1537,8 +1543,9 @@ limit from this section work there too. These things do not:
 - `square` and `line` get their key only as `SQUARE_ACCESS_TOKEN` and
   `LINE_CHANNEL_ACCESS_TOKEN` again, which their servers do not read, and inherit an exported
   `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` again, whichever service it is for. 4.0.1 also
-  ignores `env_var_generic` in an overlay. A key written in your own entry's `env` under the name
-  the server reads works in both versions.
+  ignores `env_var_generic` in an overlay. For a key in your own entry's `env` that works in both
+  versions, write it under both names: with only the one the server reads,
+  `gateway.connect_server` answers `missing_auth` there and `autoStart` skips the server.
 - A `resources` deny pattern stops only the spelling it matches there.
 - `pmcp refresh` reads no policy there and starts every manifest server it can, so do
   not run it if you rely on a policy. Otherwise pass `--cache-dir .mcp-gateway`: it

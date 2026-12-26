@@ -308,6 +308,7 @@ from pmcp.manifest.loader import (
     credential_storage_key,
     generic_env_var,
     is_usable_credential_value,
+    own_overlay_key,
     requires_credential,
 )
 from pmcp.parsing import load_json
@@ -456,15 +457,19 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     if isinstance(run, RemoteMcpServerConfig):
         return entry.url == run.url and (entry.headers or {}) == (run.headers or {})
     env, declared = dict(run.env or {}), dict(entry.extra_env)
-    if entry.env_var:
-        env.pop(entry.env_var, None)
-        declared.pop(entry.env_var, None)
-    keys = config.credential_lookup.keys if config.credential_lookup else ()
+    for name in (entry.env_var, generic_env_var(entry) and entry.secret_key):
+        if name:
+            env.pop(name, None)
+            declared.pop(name, None)
+    lookup = config.credential_lookup
+    keys = lookup.keys if lookup else ()
+    looked_up = entry.env_var and own_overlay_key(entry) is None
     return (
         not entry.url
         and [entry.command, *entry.args] == [run.command, *run.args]
         and env == declared
-        and tuple(credential_lookup_keys(entry) if entry.env_var else ()) == keys
+        and tuple(credential_lookup_keys(entry) if looked_up else ()) == keys
+        and (lookup is None or entry.env_var in lookup.fills)
     )
 
 
@@ -535,6 +540,7 @@ def _refresh_config_unchanged(
     if isinstance(old_cfg, LocalMcpServerConfig) and isinstance(
         new_cfg, LocalMcpServerConfig
     ):
+        withheld = {*old.withheld_env, *new.withheld_env}
 
         def _effective_env(env: dict[str, str] | None) -> dict[str, str]:
             # Only overrides that actually change the spawned environment.
@@ -548,7 +554,9 @@ def _refresh_config_unchanged(
             return {
                 key: value
                 for key, value in (env or {}).items()
-                if env_origin(key) == "user_store" or os.environ.get(key) != value
+                if env_origin(key) == "user_store"
+                or key in withheld  # never inherited, whatever is exported
+                or os.environ.get(key) != value
             }
 
         return (
@@ -556,6 +564,7 @@ def _refresh_config_unchanged(
             and old_cfg.args == new_cfg.args
             and old_cfg.cwd == new_cfg.cwd
             and _effective_env(old_cfg.env) == _effective_env(new_cfg.env)
+            and set(old.withheld_env) == set(new.withheld_env)
         )
     if isinstance(old_cfg, RemoteMcpServerConfig) and isinstance(
         new_cfg, RemoteMcpServerConfig
@@ -1904,7 +1913,11 @@ class GatewayTools:
             and entry.env_var is not None
             and (
                 tuple(credential_lookup_keys(entry)) != lookup.keys
-                or entry.env_var not in (lookup.fills or (entry.env_var,))
+                # An own entry of another program may get only the other name.
+                or (
+                    entry.env_var not in (lookup.fills or (entry.env_var,))
+                    and lookup.env_vars != (entry.secret_key,)
+                )
             )
             if lookup is not None
             # Given a credential, but not under which keys it was looked up.
@@ -7930,7 +7943,12 @@ class GatewayTools:
                 if isinstance(candidate.config, LocalMcpServerConfig)
                 else None
             )
-            return {**stripped_base, **(own or {})}
+            inherited = {
+                key: value
+                for key, value in stripped_base.items()
+                if key not in candidate.withheld_env
+            }
+            return {**inherited, **(own or {})}
 
         probe_child_env = _child_env(resolved_config)
         restart_child_env = _child_env(recheck_config)

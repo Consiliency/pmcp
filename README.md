@@ -1974,6 +1974,10 @@ Notes:
   `gateway.restart_server` answer `missing_auth` and stop the server if it runs,
   and `gateway.provision` answers `missing_auth` if it is not running. For a
   server like this one, put its env in the `.mcp.json` `mcpServers` entry.
+  The exception is a server whose manifest entry has `env_var_generic: true` (in
+  the catalog `square` and `line`): a key in your own overlay, under its
+  `env_var` or its `secret_key`, wins over the store and is enough for all of
+  these, as it is in an MCP config entry.
 - **Pin the Python interpreter** with `"args": ["--python", "3.12", "--from", …]`.
   `index-it-mcp==1.2.0` depends on `tree-sitter-languages`, which has no wheel for
   CPython 3.13; without the pin, `uvx` may pick 3.13 and fail to launch.
