@@ -1327,7 +1327,13 @@ class InvokeOptions(GatewayArguments):
     """Options for tool invocation."""
 
     timeout_ms: int = Field(
-        default=30000, ge=1000, le=300000, description="Timeout in milliseconds"
+        default=30000,
+        ge=1000,
+        le=300000,
+        description=(
+            "How long the server may stay silent, in milliseconds; not a limit "
+            "on the whole call"
+        ),
     )
     max_output_chars: int | None = Field(
         default=None,
@@ -1341,9 +1347,10 @@ class InvokeOptions(GatewayArguments):
     redact_secrets: bool = Field(
         default=False,
         description=(
-            "Redact text that looks like a secret. Credentials pmcp resolved are "
-            "always redacted. Without options, task results are redacted and "
-            "plain results are not; with options, only this flag decides"
+            "Redact text that looks like a secret. Values pmcp resolved from "
+            "1Password references are always redacted; other keys are not. "
+            "Without options, task results are redacted and plain results are "
+            "not; with options, only this flag decides"
         ),
     )
 
@@ -1937,8 +1944,9 @@ class RegisterDiscoveredServerInput(GatewayArguments):
             "Required credential variable names (e.g. "
             "['GITHUB_PERSONAL_ACCESS_TOKEN']). Each must end in _TOKEN, _KEY, "
             "_SECRET(S), _PASSWORD, _CREDENTIAL(S), _PAT, _DSN or _AUTH; any "
-            "other name refuses the registration. pmcp stores and passes only "
-            "the first"
+            "other name refuses the registration. Names starting with NODE_, "
+            "NPM_CONFIG_, YARN_, PNPM_, BUN_ or COREPACK_ are refused too. pmcp "
+            "stores and passes only the first"
         ),
     )
     description: str = Field(

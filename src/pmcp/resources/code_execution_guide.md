@@ -36,7 +36,7 @@ data shapes are illustrative. Check permission and the tool's contract first.
   The marker counts toward the limit. Summaries, separate task metadata
   and response framing are outside it. Never use a preview or summary
   as evidence. Even an uncut string has unknown origin. Leave it opaque.
-- **Set the time limit.** `options.timeout_ms` (1000 to 300000, default 30000) is how long the server may stay silent, not a limit on the whole call.
+- **Set the time limit.** `options.timeout_ms` (1000 to 300000, default 30000) is how long the server may stay silent, not a limit on the whole call. PMCP ends any call after 10 minutes unless the operator changes that.
 - **Stop at task creation.** A required legacy task can start even if you omit `task`. This example has no collection rights, so pass `task_required=True` for a known required task to decline it before sending. Keep a well-formed task reply with its request, even if already completed. Treat conflicting fields as an unknown outcome. Only a separately authorized collector with verified continuity can obtain the outcome, with `gateway.tasks_get` and `gateway.tasks_result`.
 
 ### Read a synchronous result
@@ -357,16 +357,19 @@ if job.get("status") == "started":
     max_attempts = 30
     for attempt in range(max_attempts):
         status = mcp.call_tool("gateway.provision_status", {"job_id": job["job_id"]})
+        state = status.get("status")
 
-        if status["status"] == "complete":
+        if state == "complete":
             print("Install finished. Check gateway.health for the server's status.")
             break
-        if status["status"] in ("failed", "timeout", "not_found"):
+        if state not in ("pending", "installing", "server_ready"):
             print("Provisioning stopped")
             break
 
         print(f"Waiting... {status['progress']}% ({attempt + 1}/{max_attempts})")
         time.sleep(2)
+    else:
+        print("Not finished yet. Poll again: a ready server left for 10 minutes is stopped.")
 elif not job.get("ok"):
     print("Provisioning unavailable")
 ```

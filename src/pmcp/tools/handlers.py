@@ -787,9 +787,10 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "Reload MCP server configuration. Use this when servers were added "
             "or changed, or to recover from connection errors. Servers whose "
             "config is unchanged keep running; removed or changed ones are "
-            "stopped, and auto-start ones are reconnected. Refuses while "
-            "downstream requests or MCP tasks are active; set force=true to "
-            "cancel them."
+            "stopped, and auto-start ones are reconnected. A server added with "
+            "gateway.register_discovered_server is also stopped; start it again "
+            "with gateway.connect_server. Refuses while downstream requests or "
+            "MCP tasks are active; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
@@ -875,9 +876,11 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "Use this after reviewing candidates from "
             "gateway.request_capability. A server that is already running, "
             "configured or remote is handled before this returns (status "
-            "already_running, complete or failed, no job_id). Otherwise it "
-            "returns status started and a job_id: poll gateway.provision_status "
-            "until complete, because that poll connects the server. If you "
+            "already_running, complete or failed, no job_id). Otherwise, unless "
+            "it fails at once (for example a missing key), it returns status "
+            "started and a job_id: poll gateway.provision_status until it "
+            "reports complete or a failure, because that poll connects the "
+            "server. If you "
             "don't know the server name, use gateway.request_capability. For a "
             "server added with gateway.register_discovered_server, use "
             "gateway.connect_server."
@@ -915,9 +918,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "Check the status of a running server installation. Use after "
             "gateway.provision returns a job_id. Returns progress percentage, "
             "the last 5 output lines, and the tools when complete. Keep polling "
-            "until status is complete, failed or timeout: the poll connects the "
-            "server, and a ready server left unpolled for 10 minutes is "
-            "stopped."
+            "until status is complete, failed, timeout or not_found: the poll "
+            "connects the server, and a ready server left unpolled for 10 "
+            "minutes is stopped."
         ),
     ),
     _GatewayToolSpec(
@@ -6614,11 +6617,22 @@ class GatewayTools:
                 feedback_hint=self._feedback_hint(),
             )
 
+    def _start_tool(self, server_name: str) -> str:
+        """The tool a reply names for starting ``server_name``.
+
+        ``gateway.provision`` cannot finish connecting a registered server: its
+        poll looks the server up in the manifest only.
+        """
+        if server_name in self._discovered_server_configs:
+            return "gateway.connect_server"
+        return "gateway.provision"
+
     async def auth_connect(self, input_data: dict[str, Any]) -> AuthConnectOutput:
         """gateway.auth_connect - Store auth credentials for a server."""
         audit_started_at = time.monotonic()
         parsed = AuthConnectInput.model_validate(input_data)
         server_name = parsed.server_name
+        start_tool = self._start_tool(server_name)
 
         if parsed.auth_mode == "url_elicitation":
             if parsed.credential:
@@ -6693,7 +6707,7 @@ class GatewayTools:
                         message=exception_text(e),
                         auth_state="elicitation_required",
                     )
-                retry_step = f"Retry gateway.provision(server_name='{server_name}') or gateway.invoke."
+                retry_step = f"Retry {start_tool}(server_name='{server_name}') or gateway.invoke."
                 url_verified = is_verified_public_auth_url(parsed.elicitation_url)
                 url_elicitation = UrlElicitationInfo(
                     elicitation_id=parsed.elicitation_id,
@@ -6719,7 +6733,7 @@ class GatewayTools:
                     f"Recorded URL-mode elicitation acknowledgement for '{server_name}'. "
                     "PMCP did not store third-party credentials."
                 ),
-                next_step=f"Retry gateway.provision(server_name='{server_name}') or gateway.invoke.",
+                next_step=f"Retry {start_tool}(server_name='{server_name}') or gateway.invoke.",
                 auth_state="elicitation_required",
                 url_elicitation=url_elicitation,
             )
@@ -7009,7 +7023,7 @@ class GatewayTools:
             server=server_name,
             message=(
                 f"Stored credential for '{server_name}' in {parsed.scope} scope. "
-                "You can now call gateway.provision."
+                f"You can now call {start_tool}."
                 if not shadowed
                 else f"Stored credential for '{server_name}' in {parsed.scope} "
                 f"scope, but {env_var} is also set in the gateway's own "
@@ -7019,7 +7033,7 @@ class GatewayTools:
             ),
             env_var=env_var,
             env_path=str(path),
-            next_step=f"gateway.provision(server_name='{server_name}')",
+            next_step=f"{start_tool}(server_name='{server_name}')",
         )
 
     async def submit_feedback(self, input_data: dict[str, Any]) -> SubmitFeedbackOutput:

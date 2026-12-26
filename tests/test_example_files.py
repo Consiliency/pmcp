@@ -127,9 +127,42 @@ def test_gateway_policy_example_applies() -> None:
     assert not policy.is_tool_allowed("files::delete_all")
     assert policy.is_server_allowed("github")
     assert policy.is_tool_allowed("github::list_issues")
-    for secret in ("api_key=Zq7Lm2Xw9Rt4", "sk-Zq7Lm2Xw9Rt4", "ghp_Zq7Lm2Xw9Rt4Kc"):
-        shown = policy.process_output({"text": f"value {secret} end"}, redact=True)
-        assert "Zq7Lm2Xw9Rt4" not in json.dumps(shown["result"])
+
+
+#: Text that each of the example policy's patterns, in order, has to withhold.
+WITHHELD_SAMPLES = (
+    "api_key=Zq7Lm2Xw9Rt4",
+    "password: Zq7Lm2Xw9Rt4",
+    "bearer Zq7Lm2Xw9Rt4",
+    "aws_secret=Zq7Lm2Xw9Rt4",
+    "sk-Zq7Lm2Xw9Rt4",
+    "ghp_Zq7Lm2Xw9Rt4",
+    "github_pat_Zq7Lm2Xw9Rt4",
+    "-----BEGIN RSA PRIVATE KEY-----",
+)
+
+
+def test_gateway_policy_example_redacts() -> None:
+    policy = PolicyManager(ROOT / "examples" / "gateway-policy.yaml")
+    patterns = policy._policy.redaction.patterns
+    for pattern, sample in zip(patterns, WITHHELD_SAMPLES, strict=True):
+        assert re.search(pattern, sample), pattern
+        # Without this flag pmcp's built-in rules redact the sample too.
+        shown = policy.process_output(
+            {"text": f"value {sample} end"},
+            redact=True,
+            configured_patterns_only=True,
+        )
+        text = json.dumps(shown["result"])
+        assert "[REDACTED]" in text
+        assert "Zq7Lm2Xw9Rt4" not in text
+        assert "PRIVATE KEY" not in text
+
+
+def test_scoped_advisor_example_is_the_profile() -> None:
+    """`--audit-jsonl` starts with no other policy."""
+    policy = PolicyManager(ROOT / "examples" / "scoped-advisor-policy.yaml")
+    assert policy.is_scoped_advisor_policy()
 
 
 def _described_variables() -> Iterator[str]:

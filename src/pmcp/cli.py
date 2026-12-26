@@ -1018,7 +1018,8 @@ Used only when the flag is not given:
     auth_connect_parser = auth_subparsers.add_parser(
         "connect",
         help="Provision a server, storing a credential if it reports one is "
-        "missing (to replace a key, use pmcp secrets set)",
+        "missing. To replace a key, or for a remote server in your config whose "
+        "header variable is missing, use pmcp secrets set NAME --scope user",
     )
     auth_connect_parser.add_argument(
         "server_name", type=str, help="Server name requiring authentication"
@@ -2242,7 +2243,8 @@ async def run_init(args: argparse.Namespace) -> None:
     print(f"\nConfiguration saved to: {config_path}")
     print(f"Servers configured: {len(selected_servers)}")
     print(
-        f"\nRun 'pmcp trust approve {config_path}', then 'pmcp' to start the gateway."
+        f"\nTo approve the file, run: pmcp trust approve {operator_safe(str(config_path))}"
+        "\nThen run 'pmcp' to start the gateway."
     )
 
 
