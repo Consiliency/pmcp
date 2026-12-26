@@ -30,7 +30,9 @@ on purpose since, each derived from its cause rather than recorded again:
 * a server whose command cannot be started (``npx`` or ``uvx`` is missing) says
   that it failed at the spawn, its auth state is ``unknown``, its status is
   ``error`` on every path, and ``next_step`` names the command
-  (Consiliency/pmcp#302).
+  (Consiliency/pmcp#302);
+* the ``credential_unavailable`` hint in the diagnostics gives the two retry
+  tools their full names (Consiliency/pmcp#635).
 
 Nothing is contacted:
 ``npx`` is a fake that speaks MCP, nothing else is on ``PATH``, and ``op`` is
@@ -150,6 +152,12 @@ class Run:
         diagnostics = health.pop("gateway_diagnostics")
         diagnostics["auth_state_semantics"].pop("credential_rejected", None)
         diagnostics.pop("npm_identity", None)  # the host's npm, not pmcp's
+        unavailable = diagnostics["auth_state_semantics"]["credential_unavailable"]
+        action, retry = unavailable["primary_next_action"].split(", then ")
+        assert retry == "retry gateway.connect_server or gateway.restart_server."
+        unavailable["primary_next_action"] = (
+            f"{action}, then retry connect_server or restart_server."
+        )
         health.pop("audit_events", None)
         status = self.dump(await self.tools.config_status())
         events = [self.dump(e) for e in list(self.tools._audit_events)[self.seen :]]
