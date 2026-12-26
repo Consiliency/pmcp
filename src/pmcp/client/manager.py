@@ -406,6 +406,8 @@ class ValidatedSpawns(NamedTuple):
     #: Names whose running instance is KEPT and that are not started:
     #: name -> typed reason (a lookup failure, or ``config_changed``).
     held: dict[str, str]
+    #: Those of ``held`` that the policy refuses to start, with the refusal.
+    refused: dict[str, str]
 
 
 def _with_overlay(
@@ -868,6 +870,21 @@ class _StartSuperseded(Exception):
     def __init__(self, name: str) -> None:
         super().__init__(_SUPERSEDED)
         self.name = name
+
+
+class StartRefusal(str):
+    """The error entry of a start that the policy refuses. A type, as
+    `SupersededEntry` is; ``auth_state`` is what a tool answers with."""
+
+    auth_state: Literal["policy_denied", "unknown"] = "unknown"
+
+
+class _StartDenied(Exception):
+    """The policy refuses the config that a start was about to use."""
+
+    def __init__(self, refusal: str) -> None:
+        super().__init__(refusal)
+        self.refusal = refusal
 
 
 class _ConfigReplaced(CredentialUnavailableError):
@@ -2176,6 +2193,8 @@ class ClientManager:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._background_task_servers: dict[asyncio.Task[Any], str | None] = {}
         self._reconnect_tasks: dict[str, asyncio.Task[None]] = {}
+        # See `set_start_check`.
+        self._start_check: Callable[[ResolvedServerConfig], str | None] | None = None
         # FANOUT: at most one in-flight catalog reconcile per server name, plus
         # the re-run flags a notification sets when it arrives while one is
         # already running. See `_handle_downstream_notification`.
@@ -2346,6 +2365,33 @@ class ClientManager:
     def _current_config(self, name: str) -> ResolvedServerConfig | None:
         """The config published for ``name`` now, if any."""
         return self._published_configs.get(name)
+
+    def set_start_check(
+        self, check: Callable[[ResolvedServerConfig], str | None]
+    ) -> None:
+        """Install the policy check that every start and adoption asks, with
+        the lifecycle lock held, about the very config it uses.
+
+        Whoever asks for a start has judged a config too, but the start may
+        use another one, published while it waited for the lock or for its
+        secrets. ``check`` gives the message of a refusal, or ``None``."""
+        self._start_check = check
+
+    def _start_refusal(self, config: ResolvedServerConfig) -> str | None:
+        if self._start_check is None:
+            return None
+        try:
+            return self._start_check(config)
+        except Exception as e:  # noqa: BLE001 - a failed check is a refusal
+            logger.warning(f"Policy check failed: {type(e).__name__}")
+            return StartRefusal(
+                f"Refused to start {config.name}: the policy check failed."
+            )
+
+    def _refuse_if_denied(self, config: ResolvedServerConfig) -> None:
+        refusal = self._start_refusal(config)
+        if refusal is not None:
+            raise _StartDenied(refusal)
 
     async def prepare_spawn(self, config: ResolvedServerConfig) -> SpawnSecrets:
         """Resolve ``config``'s secret references, OUTSIDE the lifecycle lock.
@@ -2564,6 +2610,7 @@ class ClientManager:
         secrets, errors, failed = await self._prepare_configs(current)
         errors = refused + errors
         held: dict[str, str] = dict(failed)
+        denied: dict[str, str] = {}
         for name in reserved:
             held[name] = OUTPUT_INVALID
         for attempt in range(2):
@@ -2592,13 +2639,19 @@ class ClientManager:
                     errors.append(self._record_unavailable(config.name, CONFIG_CHANGED))
                     held[config.name] = CONFIG_CHANGED
                     continue
+                refusal = self._start_refusal(replacement)
+                if refusal is not None:
+                    errors.append(refusal)
+                    held[config.name] = CONFIG_CHANGED
+                    denied[config.name] = refusal
+                    continue
                 current[index] = replacement
                 replaced.append(replacement)
             more, more_errors, more_failed = await self._prepare_configs(replaced)
             secrets.update(more)
             errors += more_errors
             held.update(more_failed)
-        return ValidatedSpawns(current, secrets, errors, held)
+        return ValidatedSpawns(current, secrets, errors, held, denied)
 
     async def _prepare_request(
         self,
@@ -2634,7 +2687,8 @@ class ClientManager:
         request: int,
     ) -> str | None:
         """Connect ``config``'s server for ``request``. Raises what the start
-        failed with; returns an error message when nothing could be started.
+        failed with; returns an error message when nothing could be started,
+        or when the policy refuses the config (`_begin_start`).
 
         A config whose published config changed while it was resolved is never
         spawned (#499 r1 G1): the CURRENT published config is re-resolved
@@ -2655,11 +2709,17 @@ class ClientManager:
                         config, retry=retry, secrets=secrets, request=request
                     )
                     return None
+                except _StartDenied as denied:
+                    return denied.refusal
                 except _ResolutionStale:
                     pass
             current = self._current_config(name)
             if attempt or current is None:
                 break
+            # Asked before its secrets are looked up as well.
+            refusal = self._start_refusal(current)
+            if refusal is not None:
+                return refusal
             found, errors, failed = await self._prepare_configs([current])
             if failed:
                 return errors[0]
@@ -2709,13 +2769,16 @@ class ClientManager:
             logger.info("Not connecting: the client manager was abandoned")
             return []
         starts: dict[str, _Start] = {}
+        errors: list[str] = []
         for config in configs:
             if config.name not in starts and not self.is_server_online(config.name):
-                starts[config.name] = self._begin_start(
-                    config, _with_overlay(secrets, config.name), retry=retry
-                )
+                try:
+                    starts[config.name] = self._begin_start(
+                        config, _with_overlay(secrets, config.name), retry=retry
+                    )
+                except _StartDenied as denied:
+                    errors.append(denied.refusal)
         await self._await_started(starts.values())
-        errors: list[str] = []
         for config in configs:
             start = starts.get(config.name)
             if start is not None:
@@ -2757,7 +2820,12 @@ class ClientManager:
         lazy: bool = False,
     ) -> _Start:
         """Begin the one start of ``config``'s server. Synchronous, with the
-        lifecycle lock held and no other start of the name in flight."""
+        lifecycle lock held and no other start of the name in flight.
+
+        Every start begins here, so this is where the policy is asked about
+        the config that is really used (`set_start_check`). A refused one
+        raises `_StartDenied`: nothing was started or changed."""
+        self._refuse_if_denied(config)
         registered = self._lazy_configs.get(config.name)
         if (
             not lazy
@@ -3353,6 +3421,14 @@ class ClientManager:
             return overtaken(superseded_message(server_name))
         if isinstance(failure, _StartInterrupted):
             return overtaken(f"Failed to connect to {server_name}: {_INTERRUPTED}")
+        if isinstance(failure, _StartDenied):
+            # Raised again to be caught by its type: `failure` may be any
+            # exception, and the text guard lets nothing be read off one
+            # (tests/test_exception_text_sinks.py).
+            try:
+                raise failure
+            except _StartDenied as denied:
+                return overtaken(denied.refusal)
         if isinstance(failure, _ConfigReplaced):
             return replaced()
         if failure is not None:
@@ -3414,7 +3490,8 @@ class ClientManager:
         * one that outranks ``request`` (`is_outranked`): it is refused;
         * one that published a different config for the name: the same typed
           failure (the rule of #499 r1 G1);
-        * otherwise it begins the start of the server.
+        * otherwise it begins the start of the server, unless the policy
+          refuses its config (`_begin_start`).
 
         The registration can also be withdrawn WHILE the server starts:
         `drop_lazy_config` is synchronous and takes no lock (round 5 I1).
@@ -3928,6 +4005,8 @@ class ClientManager:
         # Validated BEFORE anything destructive (#499 r2 A5): the shared
         # discipline of every replacing path (prepare_validated).
         validated = await self.prepare_validated([config])
+        if name in validated.refused:
+            return (False, 0, [validated.refused[name]])
         if name in validated.held:
             return self._restart_refused(name, validated.held[name])
         target = validated.configs[0]
@@ -6137,6 +6216,14 @@ class ClientManager:
                 except _StartSuperseded:
                     logger.info(f"[{name}] reconnect stopped: {_SUPERSEDED}")
                     return
+                except _StartDenied as denied:
+                    logger.warning(f"[{name}] reconnect stopped: refused by policy")
+                    status = self._servers.get(name)
+                    if status is not None:
+                        status.status = ServerStatusEnum.ERROR
+                        status.last_error = denied.refusal
+                        status.startup_phase = None
+                    return
                 except _ResolutionStale:
                     self._record_unavailable(name, CONFIG_CHANGED)
                     return
@@ -7231,6 +7318,8 @@ class ClientManager:
                 shutdown took effect while this waited for the lock, or for
                 the teardown of the client it replaces; the process is left to
                 the caller as well
+            _StartDenied: If the policy refuses ``config``; the process is
+                left to the caller as well
             RuntimeError: If process is not running or missing pipes
             Exception: If MCP initialization fails
         """
@@ -7259,6 +7348,7 @@ class ClientManager:
         try:
             if self.is_outranked(name, request) and not self._abandoned:
                 raise _StartSuperseded(name)
+            self._refuse_if_denied(config)
             await self._adopt_process_locked(
                 name,
                 process,
@@ -8915,8 +9005,15 @@ class ClientManager:
     def get_starting_configs(self) -> dict[str, ResolvedServerConfig]:
         """The config of each start in flight, keyed by server name. A start
         has no client before its handshake, nor between two attempts, so
-        `get_connected_configs` does not list its server then."""
-        return {
+        `get_connected_configs` does not list its server then. The same goes
+        for a crashed server waiting for its next reconnect attempt, which
+        starts the published config or none."""
+        reconnecting = {
+            name: self._published_configs[name]
+            for name, task in self._reconnect_tasks.items()
+            if not task.done() and name in self._published_configs
+        }
+        return reconnecting | {
             start.name: start.config
             for start in self._start_by_task.values()
             if not start.superseded and not start.task.done()

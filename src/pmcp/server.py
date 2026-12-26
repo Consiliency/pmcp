@@ -110,6 +110,7 @@ from pmcp.manifest.refresher import (
     refresh_all,
 )
 from pmcp.policy.policy import PolicyManager
+from pmcp.provision_gate import manifest_refusal
 from pmcp.resource_routing import (
     GUIDANCE_RESOURCE_ID,
     GUIDANCE_RESOURCE_URI,
@@ -698,6 +699,7 @@ class GatewayServer:
             guidance_config=self._guidance_config,
             descriptions_cache_path=self._descriptions_cache_path,
         )
+        self._client_manager.set_start_check(self._gateway_tools.start_refusal)
         self._client_manager.set_result_guard_sink(
             self._gateway_tools.record_result_guard
         )
@@ -2046,6 +2048,9 @@ class GatewayServer:
             ),
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
+            package_refusal=lambda server: manifest_refusal(
+                server, self._policy_manager
+            ),
         )
         self._gateway_tools.set_startup_observations(
             build_startup_observation_snapshot(resolution)
@@ -2118,18 +2123,26 @@ class GatewayServer:
                 else None,
             )
 
-        # If no cache and we have tools, auto-generate cache for next time
-        if not self._descriptions_cache and tools and manifest:
+        # If no cache and we have tools, auto-generate cache for next time.
+        # Only for connected (auto_start) servers that run the manifest's own
+        # definition: refresh_all starts the manifest's server of each name,
+        # which for a configured server is not what the operator runs.
+        started_from_manifest = {
+            c.name for c in resolution.eager_configs if c.source == "manifest"
+        }
+        connected_names = [
+            s.name
+            for s in statuses
+            if s.status.value == "online" and s.name in started_from_manifest
+        ]
+        if not self._descriptions_cache and tools and manifest and connected_names:
             logger.info("Auto-generating descriptions cache for future startups...")
             try:
-                # Only cache for connected servers (auto_start ones)
-                connected_names = [
-                    s.name for s in statuses if s.status.value == "online"
-                ]
                 self._descriptions_cache = await refresh_all(
                     manifest=manifest,
                     cache_path=cache_path,
                     servers=connected_names,
+                    policy=self._policy_manager,
                 )
                 # Update GatewayTools with newly generated cache
                 self._gateway_tools._descriptions_cache = self._descriptions_cache

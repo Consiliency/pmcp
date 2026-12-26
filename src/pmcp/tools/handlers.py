@@ -66,6 +66,7 @@ from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
     StartOvertakenError,
+    StartRefusal,
     StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
@@ -83,6 +84,7 @@ from pmcp.config.loader import (
     startup_skip_message,
     registry_allow_private_from_config,
     StartupObservationSnapshot,
+    StartupResolution,
     StartupSkipReason,
     build_startup_observation_snapshot,
     config_sources_usable,
@@ -198,6 +200,7 @@ from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
     evaluate_provision,
+    manifest_refusal,
     npx_selected_command,
     operator_safe,
 )
@@ -1642,6 +1645,16 @@ class GatewayTools:
         except StartOvertakenError as ended:
             connected, overtaken = False, ended.entry
             outdated = ended.outdated
+        if isinstance(overtaken, StartRefusal):
+            # The start would have used a config that took the place of the
+            # one judged above.
+            gating = _GATING_TOOL_CALL.set(True)
+            try:
+                raise _LazyStartRefused(
+                    self._start_refused_output(server_name, "connect", overtaken)
+                )
+            finally:
+                _GATING_TOOL_CALL.reset(gating)
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
@@ -1663,6 +1676,37 @@ class GatewayTools:
                 ErrorCode.E301_TOOL_NOT_FOUND if outdated else None,
             )
         return connected
+
+    def _start_refused_output(
+        self,
+        server_name: str,
+        action: Literal["connect", "restart"],
+        refusal: StartRefusal,
+        *,
+        prior_status: str | None = None,
+        tasks: TaskCancelCounts | None = None,
+        cancelled: int = 0,
+        active_tasks: int = 0,
+    ) -> LifecycleServerOutput:
+        """The answer for a start that `start_refusal` stopped: the policy's
+        reason, as the gate of the same call would have given it.
+
+        The counts are the caller's to give. Only a restart has any: it deals
+        with a running instance, and a connect answer never counts tasks."""
+        tasks = tasks or TaskCancelCounts()
+        return self._lifecycle_output(
+            ok=False,
+            server=server_name,
+            action=action,
+            prior_status=prior_status or self._status_value(server_name),
+            cancelled_request_count=cancelled,
+            active_task_count=active_tasks,
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
+            message=str(refusal),
+            errors=[str(refusal)],
+            auth_state=refusal.auth_state,
+        )
 
     def _overtaken_start(
         self, server_name: str, message: str, *, outdated: bool
@@ -1744,6 +1788,50 @@ class GatewayTools:
         finally:
             _GATING_TOOL_CALL.reset(gating)
 
+    def _registered_package_refusal(
+        self,
+        config: ResolvedServerConfig,
+        found: tuple[ServerConfig | None, bool, ProvisionSource],
+        verb: str,
+    ) -> tuple[str, AuthState] | None:
+        """Why the package gate forbids starting a registered config: the
+        message and auth_state, or ``None``. ``found``: its `_entry_of`."""
+        if config.source != "manifest":
+            return None
+        name = config.name
+        entry, unchanged, source = found
+        judged = entry if unchanged else None
+        if judged is None:
+            run, command, args = config.config, "", list[str]()
+            if isinstance(run, LocalMcpServerConfig):
+                command, args = run.command, run.args
+            judged = ServerConfig(name, "", [], {}, command, args)
+        decision = evaluate_provision(
+            judged,
+            self._discovered_server_identities.get(name)
+            if source == "discovered"
+            else None,
+            source=source,
+            policy=self._policy_manager,
+        )
+        return None if decision.allowed else _package_refusal(verb, name, decision)
+
+    def start_refusal(self, config: ResolvedServerConfig) -> StartRefusal | None:
+        """`ClientManager.set_start_check`: why the policy forbids a start."""
+        found: tuple[str, AuthState] | None = None
+        if not self._policy_manager.is_server_allowed(config.name):
+            found = f"Server '{config.name}' is blocked by policy.", "policy_denied"
+        elif config.source == "manifest":
+            # "start": it stands for a connect, a restart and a reconnect.
+            entry = self._entry_of(config)
+            found = self._registered_package_refusal(config, entry, "start")
+        if found is None:
+            return None
+        refusal = StartRefusal(found[0])
+        if found[1] == "policy_denied":
+            refusal.auth_state = "policy_denied"
+        return refusal
+
     def _check_registered_now(
         self, config: ResolvedServerConfig, running: bool
     ) -> tuple[ResolvedServerConfig, LifecycleServerOutput | None]:
@@ -1769,24 +1857,11 @@ class GatewayTools:
         if not self._policy_manager.is_server_allowed(name):
             message = f"Server '{name}' is blocked by policy."
             return config, denied(message, "policy_denied")
-        entry, unchanged, source = self._entry_of(config)
-        if config.source == "manifest":
-            judged = entry if unchanged else None
-            if judged is None:
-                run, command, args = config.config, "", list[str]()
-                if isinstance(run, LocalMcpServerConfig):
-                    command, args = run.command, run.args
-                judged = ServerConfig(name, "", [], {}, command, args)
-            decision = evaluate_provision(
-                judged,
-                self._discovered_server_identities.get(name)
-                if source == "discovered"
-                else None,
-                source=source,
-                policy=self._policy_manager,
-            )
-            if not decision.allowed:
-                return config, denied(*_package_refusal("connect", name, decision))
+        found_entry = self._entry_of(config)
+        entry = found_entry[0]
+        refusal = self._registered_package_refusal(config, found_entry, "connect")
+        if refusal is not None:
+            return config, denied(*refusal)
 
         lookup = config.credential_lookup
         changed = (
@@ -3072,6 +3147,20 @@ class GatewayTools:
                 feedback_hint=self._feedback_hint(),
             )
 
+    def _manifest_refusal(self, server: ServerConfig) -> str | None:
+        """`manifest_refusal` under this gateway's policy."""
+        return manifest_refusal(server, self._policy_manager)
+
+    def _starting_configs(self) -> dict[str, ResolvedServerConfig]:
+        """The config of each server start in flight, by server name."""
+        starting = getattr(self._client_manager, "get_starting_configs", None)
+        return starting() if callable(starting) else {}
+
+    def _running_names(self) -> set[str]:
+        """The servers that run, or will without being asked for again."""
+        connected = self._client_manager.get_connected_configs()
+        return {*connected, *self._starting_configs()}
+
     async def refresh(self, input_data: dict[str, Any]) -> RefreshOutput:
         """gateway.refresh - Reload backend configs and reconnect."""
         audit_started_at = time.monotonic()
@@ -3145,17 +3234,26 @@ class GatewayTools:
                 project_root=self._project_root,
                 custom_config_path=self._custom_config_path,
             )
-            resolution = resolve_startup_configs(
-                configs,
-                manifest_servers=manifest_servers,
-                enabled_auto_start=enabled_auto_start,
-                disabled_auto_start=disabled_auto_start,
-                provisioned_server_names=set(provisioned),
-                is_server_allowed=self._policy_manager.is_server_allowed,
-                is_auth_available=self._credential_present,
-                legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
-                project_root=self._project_root,
-            )
+
+            def resolve(running: set[str]) -> StartupResolution:
+                return resolve_startup_configs(
+                    configs,
+                    manifest_servers=manifest_servers,
+                    enabled_auto_start=enabled_auto_start,
+                    disabled_auto_start=disabled_auto_start,
+                    provisioned_server_names=set(provisioned),
+                    is_server_allowed=self._policy_manager.is_server_allowed,
+                    is_auth_available=self._credential_present,
+                    legacy_manifest_auto_start=(
+                        is_legacy_manifest_auto_start_enabled()
+                    ),
+                    project_root=self._project_root,
+                    package_refusal=self._manifest_refusal,
+                    running=running,
+                )
+
+            judged_running = self._running_names()
+            resolution = resolve(judged_running)
 
             counts = summarize_startup_resolution(resolution)
             logger.info(
@@ -3257,6 +3355,10 @@ class GatewayTools:
                 modern_current, modern_generation
             )
 
+            # A server whose start began since then is judged as well.
+            if self._running_names() - judged_running:
+                resolution = resolve(judged_running | self._running_names())
+
             self.set_startup_observations(
                 build_startup_observation_snapshot(resolution)
             )
@@ -3329,10 +3431,9 @@ class GatewayTools:
             ]
             # A server that is starting may have no client yet. Left alone, its
             # start would bring up what was removed, or the old config.
-            starting = getattr(self._client_manager, "get_starting_configs", None)
             to_disconnect += [
                 name
-                for name, config in (starting() if callable(starting) else {}).items()
+                for name, config in self._starting_configs().items()
                 if name not in current_configs
                 and name not in typed_unavailable
                 and not (
@@ -3797,6 +3898,11 @@ class GatewayTools:
                 )
             )
 
+        for info in servers:
+            observation = self._startup_observations.get(info.name)
+            if observation is not None and observation.remedy is not None:
+                info.next_step = info.next_step or observation.remedy
+
         diagnostics = self._transport_diagnostics.model_copy()
         diagnostics.audit_buffer_size = self._audit_events.maxlen or len(
             self._audit_events
@@ -3848,6 +3954,21 @@ class GatewayTools:
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
+        remedies = {
+            name: observation.remedy
+            for name, observation in self._startup_observations.items()
+            if observation.remedy is not None
+        }
+        judged = {*self._startup_observations, *self._running_names()}
+
+        def package_refusal(server: ServerConfig) -> str | None:
+            # What `health` reports: the last start or refresh decided it, and
+            # the next one decides again. Only a server neither of them saw is
+            # judged now.
+            if server.name in judged:
+                return remedies.get(server.name)
+            return self._manifest_refusal(server)
+
         resolution = resolve_startup_configs(
             configured,
             manifest_servers={**manifest, **discovered},
@@ -3858,6 +3979,8 @@ class GatewayTools:
             is_auth_available=self._credential_present,
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
+            package_refusal=package_refusal,
+            running=set(remedies),
         )
         observations = build_startup_observation_snapshot(resolution)
         source_paths = self._config_source_paths_by_server()
@@ -4021,6 +4144,10 @@ class GatewayTools:
             )
 
         errors = await self._client_manager.connect_server(config)
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name, "connect", errors[0], prior_status=prior_status
+            )
         if not errors:
             refusal = await self._recheck_start(server_name, "connect")
             if refusal is not None:
@@ -4262,7 +4389,20 @@ class GatewayTools:
                 refusal.cancelled_task_count += tasks.cancelled
                 refusal.skipped_task_count += tasks.skipped
                 return refusal
+        # Read after the last await, like the answer's new status: what is active
+        # now. A restart refused before its teardown leaves the instance, and
+        # its tasks, as they were.
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name,
+                "restart",
+                errors[0],
+                prior_status=prior_status,
+                tasks=tasks,
+                cancelled=cancelled,
+                active_tasks=active_tasks_after,
+            )
         failed = None if ok else self._failed_start(server_name)
         return self._lifecycle_output(
             ok=ok,

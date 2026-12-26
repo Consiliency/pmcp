@@ -136,6 +136,10 @@ class StartupSkip:
     missing_env_vars: list[str] | None = None
     #: For ``CREDENTIAL_UNAVAILABLE``: the typed reason (``store_unreadable``).
     credential_reason: str | None = None
+    #: For a refused package: the gate's remedy. It quotes the entry, so it is
+    #: logged only when ``remedy_loggable``: the entry is pmcp's own.
+    remedy: str | None = None
+    remedy_loggable: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,6 +162,7 @@ class StartupObservation:
     startup_env_var: str | None = None
     missing_env_vars: list[str] | None = None
     credential_reason: str | None = None
+    remedy: str | None = None
 
 
 StartupObservationSnapshot = dict[str, StartupObservation]
@@ -209,6 +214,7 @@ def build_startup_observation_snapshot(
             startup_env_var=skipped.env_var,
             missing_env_vars=skipped.missing_env_vars or [],
             credential_reason=skipped.credential_reason,
+            remedy=skipped.remedy,
         )
     return snapshot
 
@@ -1855,6 +1861,13 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     if skipped.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE:
         reason = skipped.credential_reason or "unknown"
         return f"{head}credential_unavailable ({reason}); not started"
+    if skipped.remedy is not None:
+        shown = (
+            skipped.remedy
+            if skipped.remedy_loggable
+            else "gateway.health shows the server and the remedy"
+        )
+        return f"{head}{skipped.reason.value}; {shown}"
     if (
         skipped.reason == StartupSkipReason.UNKNOWN_PROVISIONED
         and skipped.name in REMOVED_ENTRY_NAMES
@@ -2440,8 +2453,16 @@ def resolve_startup_configs(
     is_auth_available: Callable[[str], bool] = lambda _env_var: True,
     legacy_manifest_auto_start: bool = False,
     project_root: Path | None = None,
+    package_refusal: Callable[["ManifestServerConfig"], str | None] = lambda _s: None,
+    running: Collection[str] = (),
 ) -> StartupResolution:
-    """Classify already-loaded server definitions into lazy/eager startup groups."""
+    """Classify already-loaded server definitions into lazy/eager startup groups.
+
+    ``package_refusal`` gives the remedy for a manifest entry whose package may
+    not start, else ``None``. It is asked for an entry that would start now and
+    for one that is ``running``; a lazy one is judged when it starts. An entry
+    that is refused is skipped, so a refresh stops it.
+    """
     manifest_by_name = _coerce_manifest_servers(manifest_servers)
     enabled = set(enabled_auto_start)
     disabled = set(disabled_auto_start)
@@ -2649,6 +2670,26 @@ def resolve_startup_configs(
         source: Literal["manifest", "provisioned"] = (
             "provisioned" if name in provisioned else "manifest"
         )
+        # Before the credential lookup, as at gateway.provision: a refused
+        # package is reported as refused, whatever state its key is in.
+        if (eager or name in running) and is_server_allowed(name):
+            try:
+                refusal = package_refusal(server)
+            except Exception as exc:
+                logger.warning(f"Startup: package check failed: {type(exc).__name__}")
+                refusal = "The package check failed, so the server was refused."
+            if refusal is not None:
+                skipped.append(
+                    StartupSkip(
+                        name=name,
+                        reason=StartupSkipReason.POLICY_DENIED,
+                        source=source,
+                        remedy=refusal,
+                        remedy_loggable=server.entry_origin == "shipped_manifest",
+                    )
+                )
+                classified_names.add(name)
+                continue
         # One manifest entry must never abort startup or gateway.refresh for
         # every server (Consiliency/pmcp#342). The loader already skips an
         # overlay entry this conversion would reject; this is the second line.

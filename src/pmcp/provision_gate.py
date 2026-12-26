@@ -35,6 +35,7 @@ config was composed from agent input.
 from __future__ import annotations
 
 import logging
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import PurePath
@@ -386,8 +387,41 @@ def _denied_remedy(name: str) -> str:
     )
 
 
+_WITHHELD = "<redacted>"
+#: A spec with nowhere to hold a credential: ``owner/repo``, ``./dir``.
+_PLAIN_SPEC = re.compile(
+    r"(?!.*//)(?:(?:github|gitlab|bitbucket|gist|file):)?[\w.~/\\-]+", re.ASCII
+)
+#: ``--registry``, or one short option: in ``-pvalue`` the value has no separator.
+_OPTION_NAME = re.compile(r"--[\w.-]+|-\w", re.ASCII)
+_SPEC_SCHEME = re.compile(
+    r"(?:git\+)?(?:https?|ssh|file|git)://|(?:github|gitlab|bitbucket|gist|file|npm):"
+)
+
+
+def _argument_without_values(argument: str) -> str:
+    """An npx *argument* pmcp could not place, fit to show to anyone.
+
+    It comes from the manifest or an overlay and may carry a credential
+    (``--registry=https://user:password@host``, ``git+https://token@host/x``),
+    so only what cannot is kept: an option's name, a spec without a URL, or
+    else the scheme. An option's name is kept by what a name consists of, not
+    cut at a known separator, so nothing that follows it is ever shown.
+    """
+    if argument.startswith("-"):
+        option = _OPTION_NAME.match(argument)
+        kept = option.group() if option else ""
+    else:
+        kept = re.split(r"[?#\s]", argument, maxsplit=1)[0]
+        if not _PLAIN_SPEC.fullmatch(kept):
+            scheme = _SPEC_SCHEME.match(argument)
+            kept = scheme.group() if scheme else ""
+    return argument if kept == argument else f"{kept}{_WITHHELD}"
+
+
 def _undetermined_remedy(argument: str) -> str:
     # No name, so nothing to take off a denylist; say what hid it instead.
+    argument = _argument_without_values(argument)
     return (
         "The packages this manifest entry's npx command would fetch could not be "
         f"determined: pmcp cannot place the argument {operator_safe(argument)}. "
@@ -507,3 +541,16 @@ def evaluate_provision(
         return _deny(
             "not_approved", _fallback_remedy(server_config, identity), identity
         )
+
+
+def manifest_refusal(server_config: ServerConfig, policy: PolicyManager) -> str | None:
+    """Why a manifest server may not start, or ``None`` if it may.
+
+    `evaluate_provision` for the starts no caller names -- at launch, at
+    ``gateway.refresh`` and for a description refresh. The answer is the
+    decision's remedy.
+    """
+    decision = evaluate_provision(server_config, None, source="manifest", policy=policy)
+    if decision.allowed:
+        return None
+    return decision.remedy or "The provisioning gate refused this server."

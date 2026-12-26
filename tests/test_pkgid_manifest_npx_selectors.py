@@ -317,7 +317,7 @@ def test_an_unplaceable_option_hostile_to_a_terminal_is_rendered_inert(
     assert (decision.allowed, decision.reason) == (False, "denied")
     assert decision.remedy is not None
     assert decision.remedy.isprintable()
-    assert "'--x\\x1b[2J$(id)'" in decision.remedy
+    assert "'--x<redacted>'" in decision.remedy
 
 
 def test_no_shipped_manifest_entry_is_undetermined(tmp_path: Path) -> None:
