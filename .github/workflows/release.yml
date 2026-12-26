@@ -26,7 +26,7 @@ jobs:
           # default shallow checkout carries only the tag being built.
           fetch-depth: 0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -42,9 +42,9 @@ jobs:
           npm --version
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.1"
+          version: "0.13.12"
           enable-cache: true
 
       - name: Set up Python
@@ -104,7 +104,7 @@ jobs:
         run: python3 -I -B scripts/verify_release_bundle.py .release-bundle
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         # Uses trusted publishing - no token needed
         # Configure at: https://pypi.org/manage/project/pmcp/settings/publishing/
         with:

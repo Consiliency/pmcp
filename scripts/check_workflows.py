@@ -92,17 +92,17 @@ EXPECTED_JOB_PERMISSIONS: dict[str, dict[str, str] | None] = {
 EXPECTED_USES = {
     "build": [
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-        "astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2",
+        "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+        "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951",
         "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     ],
     "publish": [
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-        # v1.14.2 == the release/v1 head on the day of pinning. Any re-pin must
-        # stay >= 1.13.0: GHSA-vxmw-7h4f-hqxh (injectable expression expansions)
-        # affects every earlier release.
-        "pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33",
+        # v1.14.3 (re-pinned 2026-12-05 to the upstream v1.14.3 tag). Any re-pin must
+        # stay >= 1.14.3: GHSA-5xjx-3w67-w9x9 (bundled root CA with compromised
+        # intermediates) affects every earlier release.
+        "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086",
     ],
     "github-release": [
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -323,7 +323,10 @@ def release_invariants(doc: Any) -> list[str]:
         for step in build.get("steps", [])
         if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
     ]
-    if len(uv_steps) != 1 or uv_steps[0].get("with", {}).get("version") != "0.13.1":
+    # Any re-pin must stay >= 0.13.10: GHSA-hq85-5cpj-mr62 affects < 0.13.4, and
+    # its release notes say 0.13.10 fixes GHSA-vjvj-3m3f-fgmm. The setup-uv pin
+    # must know the checksum of the version, or it is not verified.
+    if len(uv_steps) != 1 or uv_steps[0].get("with", {}).get("version") != "0.13.12":
         reasons.append("[release] uv tool version must remain pinned")
 
     if build.get("outputs") != {"bundle_id": "${{ steps.upload.outputs.artifact-id }}"}:

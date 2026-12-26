@@ -168,8 +168,8 @@ RELEASE_MUTANTS: dict[str, Any] = {
     "sha-moved": lambda d: _pypi_step(d).update(
         {"uses": _PYPA_PIN[:-1] + ("4" if _PYPA_PIN[-1] != "4" else "5")}
     ),
-    # A REAL older release with its real commit: 144 commits behind v1.14.2 and
-    # below the GHSA-vxmw-7h4f-hqxh floor (< 1.13.0). Nothing about its form is
+    # A REAL older release with its real commit (v1.9.0), well behind the
+    # current pin and below the GHSA-vxmw-7h4f-hqxh floor (< 1.13.0). Nothing about its form is
     # wrong; only the exact allowlist rejects it.
     "pypa-rolled-back": lambda d: _pypi_step(d).update(
         {"uses": "pypa/gh-action-pypi-publish@ec4db0b4ddc65acdf4bff5fa45ac92d78b56bdf0"}
@@ -1044,7 +1044,7 @@ class TestShaPinning:
                 )
 
     def test_the_pypa_pin_is_at_or_above_the_advisory_floor(self) -> None:
-        # GHSA-vxmw-7h4f-hqxh: < 1.13.0 is vulnerable. Compared NUMERICALLY —
+        # GHSA-5xjx-3w67-w9x9: <= 1.14.2 is vulnerable. Compared NUMERICALLY —
         # a lexical comparison is how v1.9.0 once looked newer than v1.14.2.
         line = next(
             ln
@@ -1054,7 +1054,7 @@ class TestShaPinning:
         comment = line.split("#", 1)[1].strip()
         assert comment.startswith("v")
         version = tuple(int(part) for part in comment[1:].split("."))
-        assert version >= (1, 13, 0), comment
+        assert version >= (1, 14, 3), comment
 
     @pytest.mark.parametrize("mutant", PIN_MUTANTS)
     def test_mutant_is_rejected(
