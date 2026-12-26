@@ -566,6 +566,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
+| use `square` or `line` from the catalog, or have a server of that name in an MCP config or manifest overlay | [`square` and `line`](#the-square-and-line-catalog-servers-get-their-key) |
 | have a `packages.denylist` | [package lists](#package-lists-in-the-policy-apply-to-every-start) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
 | have a `resources` deny pattern (4.0.x only) | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
@@ -985,6 +986,58 @@ entry another name.
 **How to verify.** `gateway.connect_server` answers `ok: true`. `pmcp secrets check` lists the
 catalog's variable under the server's name only if the entry needs it.
 
+### The `square` and `line` catalog servers get their key
+
+**Am I affected?** You are if you use `square` or `line` from pmcp's catalog, or have a server
+of that name in an MCP config or in `~/.pmcp/manifest.yaml`.
+
+**What changed.** Square's server reads its key only from `ACCESS_TOKEN`, and LINE's only from
+`CHANNEL_ACCESS_TOKEN`. Up to 4.0.1 pmcp passed the key under the name you store it by, so calls
+failed unless you also exported the other name. Now pmcp passes it under the name the server
+reads:
+
+| Server | Store the key as | The server reads |
+|---|---|---|
+| `square` | `SQUARE_ACCESS_TOKEN`, as before | `ACCESS_TOKEN` |
+| `line` | `LINE_CHANNEL_ACCESS_TOKEN`, as before | `CHANNEL_ACCESS_TOKEN` |
+
+Other services use the names on the right too. So pmcp never takes a key stored or exported as
+`ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` for these two servers, and their programs no longer
+inherit such a variable. The other servers you run still inherit what you export.
+
+**These servers can now change live data.** `square` can take and refund payments. `line` can
+send a message to every follower of your account.
+
+**What to do before you install.**
+
+- To keep them off, add `square` and `line` to `servers.denylist` in your policy.
+- To use Square's sandbox, store a sandbox token and set `SANDBOX`. `DISALLOW_WRITES` makes the
+  server read-only. Set them in `~/.pmcp/manifest.yaml`:
+
+  <!-- snippet: manifest-overlay -->
+  ```yaml
+  server_env:
+    square:
+      SANDBOX: "true"
+      DISALLOW_WRITES: "true"
+  ```
+
+- If you exported `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` to make one of them work, store that
+  key with `pmcp secrets set SQUARE_ACCESS_TOKEN --scope user` or
+  `pmcp secrets set LINE_CHANNEL_ACCESS_TOKEN --scope user`.
+- **Your own entry in an MCP config:** a key in its `env` is used, under either name, and wins
+  over the store. If it has both names, the one the server reads counts.
+- **Your own entry that runs another program:** it still gets the old name from your store, and
+  now the other name too. If your program needs another value in `ACCESS_TOKEN` or
+  `CHANNEL_ACCESS_TOKEN`, write it in the entry's `env`; then pmcp passes nothing from the store.
+- **Your own `servers:` entry in a manifest overlay** with `env_var: ACCESS_TOKEN` (or
+  `CHANNEL_ACCESS_TOKEN`): it follows the same rule, so store the key under the name in the
+  table. To have pmcp look up the other name, give the entry a name of its own.
+
+**How to verify.** With only `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` set,
+`gateway.connect_server` answers `missing_auth` and names the variable to store. With that one
+stored, it answers `ok: true`.
+
 ### Package lists in the policy apply to every start
 
 **Am I affected?** You are if your policy, or an approved project policy, has a
@@ -1321,6 +1374,11 @@ limit from this section work there too. These things do not:
   enough.
 - A `gateway_tools` denylist entry that starts with `gateway_` denies nothing
   there. Write it with the dot.
+- `square` and `line` get their key only as `SQUARE_ACCESS_TOKEN` and
+  `LINE_CHANNEL_ACCESS_TOKEN` again, which their servers do not read, and inherit an exported
+  `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` again, whichever service it is for. 4.0.1 also
+  ignores `env_var_generic` in an overlay. A key written in your own entry's `env` under the name
+  the server reads works in both versions.
 - A `resources` deny pattern stops only the spelling it matches there.
 - `pmcp refresh` reads no policy there and starts every manifest server it can, so do
   not run it if you rely on a policy. Otherwise pass `--cache-dir .mcp-gateway`: it

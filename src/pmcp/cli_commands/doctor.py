@@ -485,7 +485,12 @@ def collect_credential_diagnostics(
         tenant_store_names,
         user_store_state,
     )
-    from pmcp.manifest.loader import credential_lookup_keys, load_manifest
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        credential_name,
+        generic_env_var,
+        load_manifest,
+    )
 
     checks: list[tuple[str, str, str]] = []
 
@@ -521,8 +526,11 @@ def collect_credential_diagnostics(
 
     user_names = operator_managed_secret_keys()
     leaking: dict[str, list[str]] = {}
+    stored_only: set[str] = set()
     for name, server in sorted(servers.items()):
-        env_var = getattr(server, "env_var", None)
+        env_var = credential_name(server)
+        if env_var and generic_env_var(server):
+            stored_only.add(env_var)
         if (
             isinstance(env_var, str)
             and environment_holds(env_var) == "external"
@@ -534,7 +542,9 @@ def collect_credential_diagnostics(
             (
                 "credentials",
                 "warn",
-                f"{plain_name(env_var)} (the runtime variable of {', '.join(names)}) "
+                f"{plain_name(env_var)} (the "
+                f"{'stored key' if env_var in stored_only else 'runtime variable'} of "
+                f"{', '.join(names)}) "
                 "is set in pmcp's environment from outside pmcp and is not a "
                 "user-store name, so every server pmcp starts inherits it. Store it "
                 "with `pmcp secrets set` and remove it from the launcher's "

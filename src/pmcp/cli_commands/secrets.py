@@ -30,6 +30,7 @@ from pmcp.env_store import (
     write_env_file,
 )
 from pmcp.manifest.loader import (
+    child_credential_names,
     credential_lookup_keys,
     credential_storage_key,
     load_manifest,
@@ -144,7 +145,7 @@ def _extract_required_keys(
         env_map = cfg.config.env or {}
         server_keys: set[str] = set()
         credential_names = (
-            set(credential_lookup_keys(manifest_server)) if manifest_server else set()
+            set(child_credential_names(manifest_server)) if manifest_server else set()
         )
 
         # The credential requirement is INTRINSIC to a configured server that
@@ -163,7 +164,7 @@ def _extract_required_keys(
             storage_key = credential_storage_key(manifest_server) or credential_var
             server_keys.add(storage_key)
             all_keys.add(storage_key)
-            if storage_key != credential_var:
+            if credential_var in credential_lookup_keys(manifest_server)[1:]:
                 credential_fallbacks[storage_key] = credential_var
 
         # Manifest-supplied non-secrets (e.g. a self-hosted base URL from

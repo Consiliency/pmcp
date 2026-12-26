@@ -111,6 +111,10 @@ my-server:
   # If env_var is a generic name such as API_TOKEN, also set a store key of its
   # own, so two servers do not share one stored credential:
   # secret_key: "MY_SERVER_API_TOKEN"
+  # In a new entry with a generic env_var, also mark it. pmcp then never looks
+  # up or asks for the generic name, and the server does not inherit it: another
+  # service's key may be stored or exported under it.
+  # env_var_generic: true
   env_instructions: "Get your API key from https://..."
   # Optional: names of extra_env variables whose presence (e.g. a self-hosted
   # base URL) makes the credential above unnecessary. Both parties must act —

@@ -44,7 +44,9 @@ from pmcp.manifest.loader import (
     ServerConfig,
     auth_check_env_vars,
     credential_lookup_keys,
+    credential_name,
     requires_credential,
+    withheld_env_vars,
 )
 from pmcp.validation import is_valid_package_version, parse_package_spec
 from pmcp.waits import bounded_wait
@@ -842,7 +844,7 @@ def build_install_child_env(
     )
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
-    env = sanitized_subprocess_env(own_env, project_root)
+    env = sanitized_subprocess_env(own_env, project_root, withheld=spawn.withheld_env)
     if captured is not None:
         # ``captured`` (an out-parameter) receives what exactly this
         # environment holds, for the provider check after the handoff.
@@ -897,6 +899,9 @@ def _install_spawn_config(
         ),
         credential_sources=sources,
         resolve_secret_refs=opted_in,
+        withheld_env=withheld_env_vars(
+            server_config, server_config.command, server_config.args
+        ),
     )
     if looked_up:
         spawn.auth_check = manifest_auth_check(server_config)
@@ -943,6 +948,7 @@ async def check_api_key(
     # a namespaced secret_key satisfies the provision gate. Checking only the raw
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
+    env_var = credential_name(server_config) or env_var
     if not any(credential_value(key, root=project_root) for key in lookup_keys):
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(

@@ -2232,6 +2232,7 @@ async def run_init(args: argparse.Namespace) -> None:
             if server.env_var:
                 from pmcp.manifest.loader import (
                     credential_lookup_keys,
+                    credential_name,
                     credential_requirement,
                     credential_storage_key,
                 )
@@ -2272,7 +2273,7 @@ async def run_init(args: argparse.Namespace) -> None:
                         f"selects a self-hosted endpoint"
                     )
                 else:
-                    print(f"    Optional credential: {server.env_var}")
+                    print(f"    Optional credential: {credential_name(server)}")
 
             selected_servers[name] = config
             print(f"    Added {name}")

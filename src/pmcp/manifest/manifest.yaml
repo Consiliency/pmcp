@@ -944,7 +944,7 @@ servers:
     env_instructions: "Get API key at https://app.mailgun.com/settings/api_security"
 
   line:
-    description: "LINE messaging - send messages, manage channels via LINE Messaging API"
+    description: "LINE messaging - send messages to one user or to every follower, manage rich menus via LINE Messaging API"
     keywords: [line, messaging, chatbot, japan, notifications, push-messages, mobile, api]
     install:
       mac: ["npx", "-y", "@line/line-bot-mcp-server"]
@@ -954,8 +954,12 @@ servers:
     command: "npx"
     args: ["-y", "@line/line-bot-mcp-server"]
     requires_api_key: true
-    env_var: "LINE_CHANNEL_ACCESS_TOKEN"
-    env_instructions: "Set LINE_CHANNEL_ACCESS_TOKEN and LINE_CHANNEL_SECRET from https://developers.line.biz"
+    # The server reads only CHANNEL_ACCESS_TOKEN. Other services use that name
+    # too, so pmcp stores, looks up and names only the secret_key.
+    env_var: "CHANNEL_ACCESS_TOKEN"
+    secret_key: "LINE_CHANNEL_ACCESS_TOKEN"
+    env_var_generic: true
+    env_instructions: "Issue a long-lived channel access token for your Messaging API channel at https://developers.line.biz/console/ and store it as LINE_CHANNEL_ACCESS_TOKEN. The server works on your live LINE Official Account: its broadcast tools send a message to every follower. The channel secret is not used. Needs Node.js 22 or later"
 
   # === Databases ===
 
@@ -1599,8 +1603,12 @@ servers:
     command: "npx"
     args: ["-y", "square-mcp-server"]
     requires_api_key: true
-    env_var: "SQUARE_ACCESS_TOKEN"
-    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com)"
+    # The server reads only ACCESS_TOKEN. Other services use that name too, so
+    # pmcp stores, looks up and names only the secret_key.
+    env_var: "ACCESS_TOKEN"
+    secret_key: "SQUARE_ACCESS_TOKEN"
+    env_var_generic: true
+    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com) and store it as SQUARE_ACCESS_TOKEN. The server works on your live account and can change it, payments included. For a sandbox token put server_env: {square: {SANDBOX: 'true'}} in ~/.pmcp/manifest.yaml. DISALLOW_WRITES: 'true' there makes the server read-only"
     package: "square-mcp-server"
 
   # === Data Platform & Vector ===
