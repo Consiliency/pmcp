@@ -425,9 +425,10 @@ def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) 
 
 
 @pytest.mark.parametrize(
-    ("name", "url", "scheme", "env_var"),
+    ("name", "own_name", "url", "scheme", "env_var"),
     [
         (
+            "databricks",
             "databricks",
             "https://ws.example/api/2.0/mcp/sql",
             "Bearer",
@@ -435,15 +436,23 @@ def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) 
         ),
         (
             "atlassian-rovo",
+            "atlassian",
             "https://mcp.atlassian.com/v2/mcp",
             "Basic",
-            "ATLASSIAN_API_TOKEN",
+            "ATLASSIAN_BASIC_AUTH",
         ),
-        ("gitlab-duo", "https://gitlab.example/api/v4/mcp", "Bearer", "GITLAB_TOKEN"),
+        (
+            "gitlab-duo",
+            "gitlab-duo",
+            "https://gitlab.example/api/v4/mcp",
+            "Bearer",
+            "GITLAB_TOKEN",
+        ),
     ],
 )
 def test_the_own_entry_the_instructions_describe_starts(
     name: str,
+    own_name: str,
     url: str,
     scheme: str,
     env_var: str,
@@ -455,13 +464,13 @@ def test_the_own_entry_the_instructions_describe_starts(
     path = tmp_path / "own.json"
     headers = {"Authorization": f"{scheme} ${{{env_var}}}"}
     entry = {"type": "http", "url": url, "headers": headers}
-    path.write_text(json.dumps({"mcpServers": {name: entry}}))
+    path.write_text(json.dumps({"mcpServers": {own_name: entry}}))
     monkeypatch.setenv(env_var, "not-a-real-key")
 
     resolution = resolve_startup_configs(
         load_configs(project_root=tmp_path, custom_config_path=path),
         manifest_servers=load_manifest(project_root=tmp_path).servers,
-        enabled_auto_start=[name],
+        enabled_auto_start=[own_name],
         is_auth_available=lambda key: key == env_var,
         project_root=tmp_path,
     )
@@ -469,7 +478,7 @@ def test_the_own_entry_the_instructions_describe_starts(
     (started,) = resolution.eager_configs
     assert isinstance(started.config, RemoteMcpServerConfig)
     assert started.config.url == url
-    assert _remote_headers(name, started.config) == {
+    assert _remote_headers(own_name, started.config) == {
         "Authorization": f"{scheme} not-a-real-key"
     }
 

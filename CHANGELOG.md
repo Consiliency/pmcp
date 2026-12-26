@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hosted servers in the catalog: some need another variable or another kind of key.** Run `gateway.refresh` or restart the gateway after you change one.
   - `stripe` now connects to Stripe's hosted server, `https://mcp.stripe.com`, because Stripe stopped maintaining `@stripe/mcp`. The variable is still `STRIPE_SECRET_KEY`, but put an agent API key in it: from 2027-01-11 Stripe's server refuses full-access secret keys and restricted keys that are not agent keys. A `stripe` server in your own `.mcp.json` that runs `@stripe/mcp` is not changed.
   - `zapier` reads `ZAPIER_MCP_TOKEN`, a connection token from `https://mcp.zapier.com`, instead of `ZAPIER_MCP_URL`.
-  - `atlassian-rovo` uses `https://mcp.atlassian.com/v2/mcp`; Atlassian ended support for the old address on 2026-06-30. `ATLASSIAN_API_TOKEN` must be a service account API key. For a personal API token, add your own entry as the server's instructions say.
+  - `atlassian-rovo` uses `https://mcp.atlassian.com/v2/mcp`; Atlassian ended support for the old address on 2026-06-30. `ATLASSIAN_API_TOKEN` must be a service account API key. For a personal API token, which `jira` and `confluence` read from the same variable, add your own entry as the server's instructions say.
   - `gitlab-duo` needs a fine-grained personal access token with the MCP tool Execute permission in `GITLAB_TOKEN`.
   - `cloudflare` uses `https://mcp.cloudflare.com/mcp` and no longer asks for `CLOUDFLARE_ACCOUNT_ID`. A token with client IP filtering does not work.
   - `databricks` reads `DATABRICKS_TOKEN` instead of `DATABRICKS_MCP_URL`, and says that you must add your own entry with your workspace's URL. It could not connect before either.

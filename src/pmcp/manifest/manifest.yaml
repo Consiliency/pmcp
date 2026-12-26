@@ -792,7 +792,7 @@ servers:
     keywords: [atlassian, rovo, jira, confluence, issues, project-management, knowledge]
     requires_api_key: true
     env_var: "ATLASSIAN_API_TOKEN"
-    env_instructions: "Set ATLASSIAN_API_TOKEN to a service account API key from your Atlassian admin, created with the scopes you need plus read:me and read:account. An organization admin must also turn on API token authentication for the Atlassian MCP server. A personal API token does not work in this entry: for one, set ATLASSIAN_API_TOKEN to the base64 of email:api_token and add an atlassian-rovo entry to your .mcp.json with type http, url https://mcp.atlassian.com/v2/mcp and the header Authorization: Basic ${ATLASSIAN_API_TOKEN}"
+    env_instructions: "Set ATLASSIAN_API_TOKEN to a service account API key from your Atlassian admin, created with the scopes you need plus read:me and read:account. An organization admin must also turn on API token authentication for the Atlassian MCP server. A personal API token, which the jira and confluence entries take from the same variable, does not work in this entry: for one, set ATLASSIAN_BASIC_AUTH to the base64 of email:api_token and add an entry with another name, such as atlassian, to your .mcp.json with type http, url https://mcp.atlassian.com/v2/mcp and the header Authorization: Basic ${ATLASSIAN_BASIC_AUTH}"
     server_card_url: "https://github.com/atlassian/atlassian-mcp-server"
     declared_capabilities: [tools]
 
