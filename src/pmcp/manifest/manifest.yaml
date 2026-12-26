@@ -406,21 +406,22 @@ servers:
     env_var: "GITLAB_PERSONAL_ACCESS_TOKEN"
     env_instructions: "Create at https://gitlab.com/-/profile/personal_access_tokens"
 
+  # Sentry's own package; https://github.com/getsentry/toolkit
   sentry:
-    status: "archived_reference_package"
     transport: "local"
     description: "Sentry error tracking - issues, events, releases, debugging"
     keywords: [sentry, errors, monitoring, debugging, exceptions, crashes, logs]
     install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-sentry"]
+      mac: ["npx", "-y", "@sentry/mcp-server"]
+      linux: ["npx", "-y", "@sentry/mcp-server"]
+      wsl: ["npx", "-y", "@sentry/mcp-server"]
+      windows: ["npx", "-y", "@sentry/mcp-server"]
     command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-sentry"]
+    args: ["-y", "@sentry/mcp-server"]
     requires_api_key: true
     env_var: "SENTRY_AUTH_TOKEN"
-    env_instructions: "Create at https://sentry.io/settings/account/api/auth-tokens/"
+    env_instructions: "Create an auth token at https://sentry.io/settings/account/api/auth-tokens/ and set SENTRY_AUTH_TOKEN; for self-hosted Sentry also set SENTRY_HOST. Needs Node.js 22.15 or later"
+    package: "@sentry/mcp-server"
 
   github-remote:
     status: "active_vendor_remote"
@@ -493,21 +494,21 @@ servers:
 
   # === Project Management ===
 
+  # Linear's own hosted server, which also takes an API key as the bearer token.
   linear:
-    status: "archived_reference_package"
-    transport: "local"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.linear.app/mcp"
+    headers:
+      Authorization: "Bearer ${LINEAR_API_KEY}"
     description: "Linear issue tracking - issues, projects, cycles, teams"
     keywords: [linear, issues, project management, tickets, bugs, tasks, sprint]
-    install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-linear"]
-    command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-linear"]
     requires_api_key: true
     env_var: "LINEAR_API_KEY"
-    env_instructions: "Create at https://linear.app/settings/api"
+    env_instructions: "Create a personal API key in Linear under Settings > Account > Security & Access and set LINEAR_API_KEY; a key with only the Read permission gives read-only access"
+    server_card_url: "https://linear.app/docs/mcp"
+    declared_capabilities: [tools]
 
   # === Knowledge & Docs ===
 
@@ -1216,19 +1217,22 @@ servers:
     env_var: "CLICKUP_API_KEY"
     env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps"
 
+  # Todoist's own package; https://github.com/todoist/todoist-mcp
+  # It has two executables, neither named after the package, so npx needs `-p`.
   todoist:
     description: "Todoist task manager - create, update, complete tasks, projects, labels"
     keywords: [todoist, tasks, todo, productivity, projects, reminders, gtd, task-management]
     install:
-      mac: ["npx", "-y", "mcp-server-todoist"]
-      linux: ["npx", "-y", "mcp-server-todoist"]
-      wsl: ["npx", "-y", "mcp-server-todoist"]
-      windows: ["npx", "-y", "mcp-server-todoist"]
+      mac: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
+      linux: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
+      wsl: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
+      windows: ["npx", "-y", "-p", "@todoist/mcp", "todoist-mcp"]
     command: "npx"
-    args: ["-y", "mcp-server-todoist"]
+    args: ["-y", "-p", "@todoist/mcp", "todoist-mcp"]
     requires_api_key: true
-    env_var: "TODOIST_API_TOKEN"
-    env_instructions: "Get API token at https://app.todoist.com/app/settings/integrations/developer"
+    env_var: "TODOIST_API_KEY"
+    env_instructions: "Copy your API token from https://app.todoist.com/app/settings/integrations/developer and set TODOIST_API_KEY. Needs Node.js 24 or later"
+    package: "@todoist/mcp"
 
   plane:
     description: "Plane open-source project management - issues, cycles, modules, projects"
@@ -1566,16 +1570,18 @@ servers:
 
   # === Productivity & Office ===
 
+  # The original author's package; https://github.com/haris-musa/excel-mcp-server
+  # EXCEL_FILES_PATH in pmcp's environment limits it to the folders named there.
   excel:
     description: "Excel spreadsheets - read, write, create, format Excel files, charts, pivot tables"
     keywords: [excel, spreadsheet, xlsx, data, charts, formulas, office, pivot-tables, workbook]
     install:
-      mac: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-      linux: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-      wsl: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-      windows: ["npx", "-y", "@haris-musa/excel-mcp-server"]
-    command: "npx"
-    args: ["-y", "@haris-musa/excel-mcp-server"]
+      mac: ["uvx", "excel-mcp-server", "stdio"]
+      linux: ["uvx", "excel-mcp-server", "stdio"]
+      wsl: ["uvx", "excel-mcp-server", "stdio"]
+      windows: ["uvx", "excel-mcp-server", "stdio"]
+    command: "uvx"
+    args: ["excel-mcp-server", "stdio"]
     requires_api_key: false
 
   airbnb:
@@ -1589,24 +1595,6 @@ servers:
     command: "npx"
     args: ["-y", "@openbnb/mcp-server-airbnb"]
     requires_api_key: false
-
-  # === Identity & Access ===
-
-  okta:
-    transport: "local"
-    description: "Okta identity & access - manage users, groups, apps, and policies"
-    keywords: [okta, identity, iam, users, groups, sso, authentication, provisioning, access management]
-    install:
-      mac: ["npx", "-y", "okta-mcp-server"]
-      linux: ["npx", "-y", "okta-mcp-server"]
-      wsl: ["npx", "-y", "okta-mcp-server"]
-      windows: ["npx", "-y", "okta-mcp-server"]
-    command: "npx"
-    args: ["-y", "okta-mcp-server"]
-    requires_api_key: true
-    env_var: "OKTA_API_TOKEN"
-    env_instructions: "Set OKTA_API_TOKEN and OKTA_ORG_URL (https://your-org.okta.com); create a token at Security > API > Tokens"
-    package: "okta-mcp-server"
 
   # === Automation & Integration ===
 
