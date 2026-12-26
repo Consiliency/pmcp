@@ -35,11 +35,6 @@ packages:
     publisher: "npm scope @apify"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@atlassian/rovo-mcp"
-    registry: npm
-    publisher: null
-    reviewed: "2026-12-26"
-    status: missing
   - package: "@azure-devops/mcp"
     registry: npm
     publisher: "npm scope @azure-devops"
@@ -70,11 +65,6 @@ packages:
     publisher: "npm scope @circleci"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@cloudflare/mcp-server-cloudflare"
-    registry: npm
-    publisher: "npm scope @cloudflare"
-    reviewed: "2026-12-26"
-    status: ok
   - package: "@dynatrace-oss/dynatrace-mcp-server"
     registry: npm
     publisher: "npm scope @dynatrace-oss"
@@ -90,11 +80,6 @@ packages:
     publisher: "npm scope @eslint"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@github/github-mcp-server"
-    registry: npm
-    publisher: null
-    reviewed: "2026-12-26"
-    status: missing
   - package: "@heroku/mcp-server"
     registry: npm
     publisher: "npm scope @heroku"
@@ -110,11 +95,6 @@ packages:
     publisher: "npm scope @hubspot"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@huggingface/mcp-server"
-    registry: npm
-    publisher: null
-    reviewed: "2026-12-26"
-    status: missing
   - package: "@ivotoby/contentful-management-mcp-server"
     registry: npm
     publisher: "npm scope @ivotoby"
@@ -285,11 +265,6 @@ packages:
     publisher: "npm scope @storybook"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@stripe/mcp"
-    registry: npm
-    publisher: "npm scope @stripe"
-    reviewed: "2026-12-26"
-    status: deprecated
   - package: "@supabase/mcp-server-supabase"
     registry: npm
     publisher: "npm scope @supabase"
@@ -315,11 +290,6 @@ packages:
     publisher: "npm scope @upstash"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@vercel/mcp-server"
-    registry: npm
-    publisher: null
-    reviewed: "2026-12-26"
-    status: missing
   - package: "@winor30/mcp-server-datadog"
     registry: npm
     publisher: "npm scope @winor30"

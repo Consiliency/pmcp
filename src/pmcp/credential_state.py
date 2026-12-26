@@ -83,6 +83,12 @@ _NEXT_STEPS = {
         "gateway.refresh. `pmcp doctor` names the file if it is your user config "
         "or PMCP_CONFIG; for a `-c` file, see the gateway log."
     ),
+    REMOTE_REFERENCE_UNSUPPORTED: (
+        "The server's header needs a credential that is stored as an op:// "
+        "reference. pmcp does not resolve one for a remote server, and sent "
+        "nothing. To use this server, store the plain value with `pmcp secrets "
+        "set`, or use a server that runs locally."
+    ),
 }
 
 

@@ -2441,6 +2441,45 @@ def manifest_headers_in_use(
     )
 
 
+def manifest_servers_in_use(
+    servers: Iterable["ManifestServerConfig"],
+    configs: Iterable[ResolvedServerConfig],
+    *,
+    project_root: Path | None = None,
+    custom_config_path: Path | None = None,
+) -> set[str]:
+    """The names of the ``servers`` with ``headers`` that the operator uses
+    (:func:`manifest_headers_in_use`), as the config files, the ``configs``
+    loaded from them and the provisioned registry say now."""
+    # The first of a name wins, as at startup.
+    configured: dict[str, ResolvedServerConfig] = {}
+    for config in configs:
+        configured.setdefault(config.name, config)
+    disabled = load_disabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
+    auto_started = (
+        load_enabled_auto_start(
+            project_root=project_root, custom_config_path=custom_config_path
+        )
+        - disabled
+    )
+    provisioned = load_provisioned_registry()
+    legacy_auto_start = is_legacy_manifest_auto_start_enabled()
+    return {
+        server.name
+        for server in servers
+        if getattr(server, "headers", None)
+        and manifest_headers_in_use(
+            server,
+            configured.get(server.name),
+            auto_started=auto_started,
+            provisioned=provisioned,
+            legacy_auto_start=legacy_auto_start and server.name not in disabled,
+        )
+    }
+
+
 def resolve_startup_configs(
     configured_configs: Sequence[ResolvedServerConfig],
     manifest_servers: Mapping[str, "ManifestServerConfig"]

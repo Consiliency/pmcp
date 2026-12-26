@@ -60,6 +60,7 @@ from typing import Any
 import pytest
 import yaml
 
+from pmcp import credential_state
 from pmcp.client.manager import ClientManager
 from pmcp.manifest import installer
 from pmcp.manifest import loader as manifest_loader
@@ -429,6 +430,11 @@ def npx(host: Host, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     # This differential pins default behavior; the opt-in floor has its own
     # live/cached/provisioning matrix in test_mcp_annotation_trust.py.
     monkeypatch.delenv("PMCP_STRICT_TOOL_HINTS", raising=False)
+    # Added since: a next step for a reference in a remote header. It has its
+    # own test in test_migrate_op_487.py.
+    monkeypatch.delitem(
+        credential_state._NEXT_STEPS, credential_state.REMOTE_REFERENCE_UNSUPPORTED
+    )
     monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
     yield directory
 

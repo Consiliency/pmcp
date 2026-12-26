@@ -21,11 +21,13 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Iterable,
     Mapping,
 )
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Any, Literal, TypeVar, cast, NamedTuple
 
 import anyio
@@ -95,6 +97,7 @@ from pmcp.config.loader import (
     load_disabled_auto_start,
     load_enabled_auto_start,
     load_provisioned_registry,
+    manifest_headers_in_use,
     manifest_server_to_config,
     provisioned_registry_path,
     resolve_startup_configs,
@@ -4640,6 +4643,13 @@ class GatewayTools:
     #: Rebound, never mutated.
     _header_names: frozenset[str] = frozenset()
     _header_names_failed: frozenset[str] = frozenset()
+    #: The catalog's own entries with headers, the configured entries, and the
+    #: auto-start lists of this generation, all by name: which catalog entries
+    #: are in use (:meth:`_unused_catalog_remotes`). Rebound, never mutated.
+    _catalog_remotes: Mapping[str, ServerConfig] = MappingProxyType({})
+    _noted_configs: Mapping[str, ResolvedServerConfig] = MappingProxyType({})
+    _auto_started: frozenset[str] = frozenset()
+    _auto_start_disabled: frozenset[str] = frozenset()
 
     def begin_config_generation(self) -> None:
         """A startup or ``gateway.refresh`` load begins: what its remote
@@ -4649,6 +4659,17 @@ class GatewayTools:
         until the next generation.
         """
         self._header_names = frozenset()
+        self._catalog_remotes, self._noted_configs = {}, {}
+        disabled = load_disabled_auto_start(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
+        )
+        enabled = load_enabled_auto_start(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
+        )
+        self._auto_started = frozenset(enabled - disabled)
+        self._auto_start_disabled = frozenset(disabled)
         failed, self._header_names_failed = self._header_names_failed, frozenset()
         if not config_sources_usable(
             project_root=self._project_root,
@@ -4688,11 +4709,31 @@ class GatewayTools:
 
     def note_configs(self, configs: Iterable[ResolvedServerConfig]) -> None:
         """Every configured entry a load found, also one its policy skips."""
-        self._note_headers("config", lambda: [config.config for config in configs])
+        configs = list(configs)
+        if self._note_headers("config", lambda: [config.config for config in configs]):
+            # The first of a name wins, as at startup.
+            found = {config.name: config for config in reversed(configs)}
+            self._noted_configs = {**self._noted_configs, **found}
 
     def note_manifest(self, manifest: Manifest) -> None:
-        """Every manifest entry a load found: any of them can be published."""
-        noted = self._note_headers("manifest", lambda: manifest.servers.values())
+        """Every manifest entry a load found: any of them can be published.
+
+        The catalog's own are kept apart. They count only while they are in
+        use, which :meth:`remote_header_names` decides."""
+
+        def others() -> list[ServerConfig]:
+            shipped = {
+                name: server
+                for name, server in manifest.servers.items()
+                if server.entry_origin == "shipped_manifest"
+            }
+            self._catalog_remotes = {
+                **self._catalog_remotes,
+                **{name: s for name, s in shipped.items() if s.headers},
+            }
+            return [s for n, s in manifest.servers.items() if n not in shipped]
+
+        noted = self._note_headers("manifest", others)
         if not noted or getattr(manifest, "incomplete", False) is True:
             self.note_load_failed("manifest")
         else:
@@ -4734,16 +4775,29 @@ class GatewayTools:
         the manager's live configs (running, lazy, published) and the
         registered servers. A server removed from its config stays listed
         while the manager holds its config: until the gateway restarts.
+
+        A catalog entry nobody uses is not counted, though the manager holds it
+        for a first use: a start with a reference in its header is refused.
         """
         if self._header_names_failed:
             return None
         names = set(self._header_names)
+        running = {
+            **self._client_manager.get_connected_configs(),
+            **self._client_manager.get_starting_configs(),
+        }
+        unused = self._unused_catalog_remotes(running)
+        for name, server in self._catalog_remotes.items():
+            if name not in unused:
+                names.update(collect_remote_header_env_vars(server.headers))
         for live in (
             self._client_manager.published_configs(),
             self._client_manager.lazy_configs(),
-            self._client_manager.get_connected_configs(),
+            running,
         ):
-            for config in live.values():
+            for name, config in live.items():
+                if name in unused and config.source == "manifest":
+                    continue
                 names.update(
                     collect_remote_header_env_vars(
                         getattr(config.config, "headers", None)
@@ -4752,6 +4806,22 @@ class GatewayTools:
         for server in self._discovered_server_configs.values():
             names.update(collect_remote_header_env_vars(server.headers))
         return sorted(names)
+
+    def _unused_catalog_remotes(self, running: Collection[str]) -> set[str]:
+        """The catalog's remote entries that neither run nor are in use."""
+        legacy = is_legacy_manifest_auto_start_enabled()
+        return {
+            name
+            for name, server in self._catalog_remotes.items()
+            if name not in running
+            and not manifest_headers_in_use(
+                server,
+                self._noted_configs.get(name),
+                auto_started=self._auto_started,
+                provisioned=self._provisioned_registry,
+                legacy_auto_start=legacy and name not in self._auto_start_disabled,
+            )
+        }
 
     def _auth_connect_reference_refusal(
         self, scope: str, key: str, value: str

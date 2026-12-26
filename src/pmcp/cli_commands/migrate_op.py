@@ -27,6 +27,7 @@ from pmcp.config.loader import (
     config_source_unusable,
     load_config_sources,
     load_configs,
+    manifest_servers_in_use,
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.env_store import (
@@ -254,20 +255,21 @@ def _config_unreadable() -> _Refused:
 
 def _remote_header_names(
     project: Path | None, custom: Path | None, manifest: Manifest
-) -> set[str]:
-    """Every ``${NAME}`` a remote server's headers use, in every config
-    source and in the manifest. Names only.
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Every ``${NAME}`` the headers of a remote server in use hold, in every
+    config source and in the manifest; and, by server, those of the catalog
+    entries nobody uses. Names only.
 
-    The manifest's count whether or not the operator uses the server: an agent
-    may provision any of them later, and it could not be started with a
-    reference in its header.
+    An unused entry refuses nothing: pmcp ships many, and one of them may share
+    its key with a local server. Started later, it fails with
+    ``remote_reference_unsupported`` and sends nothing, so the run names it.
 
     A source that exists and cannot be read refuses the run: what its remote
     servers use is unknown. (A project file that is not approved is not
     served, and not read.)
     """
     names: set[str] = set()
-    entries: list[object] = list(manifest.servers.values())
+    entries: list[object] = []
     try:
         for source in load_config_sources(
             project_root=project, custom_config_path=custom
@@ -278,15 +280,25 @@ def _remote_header_names(
                 entries.extend((source.config.mcpServers or {}).values())
         # Also the configs as the gateway merges them; and this load records
         # the operator's own ``op_path`` (plan 3.4).
-        entries.extend(
-            config.config
-            for config in load_configs(project_root=project, custom_config_path=custom)
+        configs = load_configs(project_root=project, custom_config_path=custom)
+        entries.extend(config.config for config in configs)
+        in_use = manifest_servers_in_use(
+            manifest.servers.values(),
+            configs,
+            project_root=project,
+            custom_config_path=custom,
         )
     except OSError:
         raise _config_unreadable() from None
+    unused: dict[str, set[str]] = {}
+    for server in manifest.servers.values():
+        if server.name in in_use:
+            entries.append(server)
+        elif found := collect_remote_header_env_vars(_headers(server)):
+            unused[server.name] = set(found)
     for entry in entries:
         names.update(collect_remote_header_env_vars(_headers(entry)))
-    return names
+    return names, unused
 
 
 def _manifest(project: Path | None) -> Manifest:
@@ -341,8 +353,14 @@ def _check_store(
     return current
 
 
-def _notes(mappings: list[_Mapping], project: Path | None, manifest: Manifest) -> None:
-    """Advice, names only: a second key for the same credential, name-based
+def _notes(
+    mappings: list[_Mapping],
+    project: Path | None,
+    manifest: Manifest,
+    unused: Mapping[str, set[str]],
+) -> None:
+    """Advice, names only: catalog servers nobody uses that could not use the
+    key as a reference, a second key for the same credential, name-based
     references. A tenant store too large to read may hold the second key too,
     so each one is named."""
     tenants: TenantStoreNames | None = None
@@ -350,6 +368,16 @@ def _notes(mappings: list[_Mapping], project: Path | None, manifest: Manifest) -
         if not reference_is_id_based(mapping.reference):
             mapping.notes.append(
                 "name_based_reference: an id-based reference costs fewer 1Password reads"
+            )
+        cannot_use = sorted(
+            server for server, names in unused.items() if mapping.name in names
+        )
+        if cannot_use:
+            mapping.notes.append(
+                f"unused_catalog_servers: {', '.join(cannot_use)}: not in use, and "
+                f"cannot use {mapping.name} once it is a reference, because pmcp "
+                "does not resolve one in a remote server's header; to use one "
+                "later, store the plain value again"
             )
         for server in manifest.servers.values():
             keys = credential_lookup_keys(server)
@@ -524,7 +552,7 @@ async def _migrate(
         raise _refused_names(mappings)
 
     manifest = _manifest(project)
-    remote = _remote_header_names(project, custom, manifest)
+    remote, unused = _remote_header_names(project, custom, manifest)
     for mapping in mappings:
         if mapping.name in remote:
             _refuse(mapping, cs.REMOTE_REFERENCE_UNSUPPORTED)
@@ -552,7 +580,7 @@ async def _migrate(
         raise _Refused(
             exc.reason, "the user store cannot be rewritten byte for byte"
         ) from None
-    _notes(mappings, project, manifest)
+    _notes(mappings, project, manifest, unused)
 
     await _compare(mappings, current, accepted)
     bad = [m for m in mappings if m.result in ("failed", "mismatch")]
