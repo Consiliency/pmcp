@@ -9,6 +9,7 @@ import pytest
 from pmcp.config.loader import (
     StartupSkipReason,
     resolve_startup_configs,
+    startup_skip_message,
 )
 from pmcp.manifest.loader import ServerConfig
 from pmcp.types import (
@@ -157,6 +158,27 @@ def test_unknown_auto_start_and_provisioned_names_are_skipped() -> None:
     ]
 
 
+def test_the_skip_message_names_an_entry_pmcp_has_removed() -> None:
+    result = resolve_startup_configs(
+        [],
+        manifest_servers={},
+        provisioned_server_names={"okta", "an-overlays-own-name"},
+    )
+    overlay, okta = [startup_skip_message("startup", s) for s in result.skipped]
+
+    assert "server 'okta'" in okta and "no longer has it" in okta
+    assert "an-overlays-own-name" not in overlay
+    assert overlay.endswith("unknown_provisioned")
+
+    own = resolve_startup_configs(
+        [local_config("okta")],
+        manifest_servers={},
+        is_server_allowed=lambda _name: False,
+    )
+    (denied,) = [startup_skip_message("startup", s) for s in own.skipped]
+    assert denied.endswith("policy_denied")
+
+
 def test_policy_denied_server_is_excluded_with_skip_reason() -> None:
     result = resolve_startup_configs(
         [local_config("denied")],
@@ -168,6 +190,33 @@ def test_policy_denied_server_is_excluded_with_skip_reason() -> None:
     assert len(result.skipped) == 1
     assert result.skipped[0].name == "denied"
     assert result.skipped[0].reason == StartupSkipReason.POLICY_DENIED
+
+
+def test_a_package_check_that_raises_skips_only_the_entry_it_was_asked_about() -> None:
+    asked: list[str] = []
+
+    def package_refusal(server: ServerConfig) -> str | None:
+        asked.append(server.name)
+        if server.name == "broken":
+            raise RuntimeError("unreadable")
+        return "not allowed" if server.name == "refused" else None
+
+    names = ("broken", "refused", "running", "eager", "lazy")
+    result = resolve_startup_configs(
+        [],
+        manifest_servers={name: manifest_server(name) for name in names},
+        enabled_auto_start={"broken", "refused", "eager"},
+        package_refusal=package_refusal,
+        running={"running"},
+    )
+
+    assert [skip.name for skip in result.skipped] == ["broken", "refused"]
+    assert {skip.reason for skip in result.skipped} == {StartupSkipReason.POLICY_DENIED}
+    assert all(skip.remedy for skip in result.skipped)
+    assert [config.name for config in result.eager_configs] == ["eager"]
+    # A lazy entry is judged when it starts, unless it is running already.
+    assert [config.name for config in result.lazy_configs] == ["running", "lazy"]
+    assert "lazy" not in asked
 
 
 def test_missing_auth_eager_manifest_server_is_skipped() -> None:

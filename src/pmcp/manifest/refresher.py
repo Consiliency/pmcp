@@ -14,7 +14,8 @@ import asyncio
 import contextlib
 import contextvars
 import os
-from typing import Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,6 +48,9 @@ from pmcp.types import (
     GeneratedServerDescriptions,
     PrebuiltToolInfo,
 )
+
+if TYPE_CHECKING:
+    from pmcp.policy.policy import PolicyManager
 
 logger = logging.getLogger(__name__)
 
@@ -530,20 +534,46 @@ async def _generate_capability_summary(
     return f"• {server_name.title()} ({len(tools)} tools): {cap_str}"
 
 
+def refused_targets(
+    manifest: Manifest, names: Iterable[str], policy: PolicyManager
+) -> dict[str, str]:
+    """The servers of *names* a refresh may not start, each with the reason.
+
+    A refresh starts the manifest's server, so it asks what any other start of
+    it asks: the server lists, then the package gate.
+    """
+    from pmcp.provision_gate import manifest_refusal
+
+    refused: dict[str, str] = {}
+    for name in names:
+        server = manifest.get_server(name)
+        if not policy.is_server_allowed(name):
+            refused[name] = "The server is blocked by the servers list in the policy."
+        elif server is not None:
+            refusal = manifest_refusal(server, policy)
+            if refusal is not None:
+                refused[name] = refusal
+    return refused
+
+
 async def refresh_all(
     manifest: Manifest | None = None,
     cache_path: Path | None = None,
     force: bool = False,
     servers: list[str] | None = None,
+    policy: PolicyManager | None = None,
 ) -> DescriptionsCache:
     """
     Refresh descriptions for all or selected servers.
+
+    A server the policy refuses is not started; what is cached for it is kept.
 
     Args:
         manifest: Manifest to use (loads default if None)
         cache_path: Path to cache file
         force: Force regeneration even if not stale
         servers: List of server names to refresh (all if None)
+        policy: The policy to obey (the discovered one if None)
 
     Returns:
         Updated descriptions cache
@@ -556,7 +586,17 @@ async def refresh_all(
     existing_servers = existing_cache.servers if existing_cache else {}
 
     # Determine which servers to refresh
-    target_servers = servers or list(manifest.servers.keys())
+    target_servers = list(manifest.servers) if servers is None else servers
+    if policy is None:
+        from pmcp.policy.policy import PolicyManager
+
+        policy = PolicyManager()
+    refused = refused_targets(manifest, target_servers, policy)
+    if refused:
+        logger.info(f"Not refreshing {len(refused)} servers refused by policy")
+        target_servers = [name for name in target_servers if name not in refused]
+
+    known = [name for name in target_servers if name in manifest.servers]
 
     # Refresh each server with bounded concurrency
     new_servers: dict[str, GeneratedServerDescriptions] = {}
@@ -633,8 +673,10 @@ async def refresh_all(
         servers=new_servers,
     )
 
-    # Save cache
-    save_descriptions_cache(cache, cache_path)
+    # Save cache. Not when there was nothing to describe and no cache: an empty
+    # one would end the gateway's first-launch caching.
+    if known or existing_cache is not None:
+        save_descriptions_cache(cache, cache_path)
 
     return cache
 

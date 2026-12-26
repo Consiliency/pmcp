@@ -4876,7 +4876,48 @@ class TestSearchRegistryAndRegister:
         assert "@modelcontextprotocol/server-github@2025.4.8" in config.args
         assert config.requires_api_key is True
         assert config.env_var == "GITHUB_TOKEN"
-        assert "gateway.provision" in (result.next_step or "")
+        assert "gateway.connect_server" in (result.next_step or "")
+
+    @pytest.mark.asyncio
+    async def test_auth_connect_names_the_tool_that_starts_the_server(
+        self,
+        gateway_tools: GatewayTools,
+        fake_npm_registry: dict[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A registered server is started by connect_server, not provision."""
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        # Set first, so that the value auth_connect publishes is undone.
+        monkeypatch.setenv("ACME_TOKEN", "")
+        monkeypatch.delenv("ACME_TOKEN")
+        fake_npm_registry["@acme/mcp"] = "1.0.0"
+        await gateway_tools.register_discovered_server(
+            {"package": "@acme/mcp", "server_name": "acme", "env_vars": ["ACME_TOKEN"]}
+        )
+
+        stored = await gateway_tools.auth_connect(
+            {"server_name": "acme", "credential": "acme-test-value"}
+        )
+        assert stored.ok is True
+        assert "gateway.connect_server" in stored.message
+        assert stored.next_step == "gateway.connect_server(server_name='acme')"
+
+        signed_in = {
+            "auth_mode": "url_elicitation",
+            "elicitation_id": "e1",
+            "consent_acknowledged": True,
+        }
+        for server_name, tool in (
+            ("acme", "gateway.connect_server"),
+            ("github", "gateway.provision"),
+        ):
+            result = await gateway_tools.auth_connect(
+                {"server_name": server_name, **signed_in}
+            )
+            assert f"{tool}(server_name=" in (result.next_step or "")
 
     @pytest.mark.asyncio
     async def test_register_then_provision_flow(

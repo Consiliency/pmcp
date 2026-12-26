@@ -169,6 +169,12 @@ SIGNED_NAMES = [
     "sig%5B%5D",
     "__hdnea__",
     "__gda__",
+    "__gda__[]",
+    "__gda__[0]",
+    "__GDA__[12]",
+    "__gda__%5B%5D",
+    "__gda__%255B0%255D",
+    "amp;__gda__[]",
 ]
 STRONG_NAMES = [
     "token.x",
@@ -275,7 +281,10 @@ RELATIVE = [
 
 
 @pytest.mark.parametrize("depth", DEPTHS)
-@pytest.mark.parametrize("name", ["X-Amz-Signature", "sig", "api.key", "token[0]"])
+@pytest.mark.parametrize(
+    "name",
+    ["X-Amz-Signature", "sig", "api.key", "token[0]", "__gda__[]", "__gda__%5B0%5D"],
+)
 @pytest.mark.parametrize(("head", "tail"), RELATIVE)
 def test_a_named_value_in_a_relative_url_is_withheld(
     head: str, tail: str, name: str, depth: int
@@ -310,6 +319,7 @@ def test_a_relative_url_behind_an_escape_or_in_a_value(depth: int) -> None:
 RELATIVE_BENIGN = [
     "GET /a?page=2&sort-key=price-asc-v2&signature_version=v4abc12 200",
     "GET /s?q=red+shoes+size+10&sign=leo&hmac=sha256 200",
+    "GET /a?gda[]=2024-v2abc&x__gda__[0]=ab12cd34&page[0]=2 200",
     "GET /a?access_key=readonly&session[id]=12&token.type=bearer&page=2 200",
     "is the build ready?sig=1 or not",
     "re.compile(r'/v1/(?:token)=abc12345')",
@@ -353,6 +363,7 @@ QUERY_BENIGN = [
     "https://h.test/a?password.min.length=12&secret.arn=arn:aws:x:1&token.count=1024",
     "https://h.test/a?tokenizer.name=bert-base9&secretary[0]=abc12345",
     "https://h.test/a?hmac=sha256&hmac=true&sign=leo&call-sign=KD9ABC12&gda=2024-v2abc",
+    "https://h.test/a?gda[]=2024-v2abc&gda[0]=ab12cd34&x__gda__[0]=ab12cd34&agenda[0]=ab12cd34",
     f"https://h.test/a?design={HEX_DIGEST}&md5={HEX_DIGEST}&email[signature]=Kind-regards",
     "https://h.test/a?signature.method=v4abc12&signatures.page=ab12cd34",
     "https://h.test/a?access_key=readonly&access.key.id=FAKEID12&accessKeyId=FAKEID12",
@@ -401,6 +412,7 @@ TEXT_AFTER_A_NAMED_VALUE = [
         ["fakeSig0Zq", "fakeSig1Zq"],
     ),
     ("https://h.test/a?tokens[]=ETH\nBTC price", ["=ETH"]),
+    (f"https://h.test/a?page=2&__gda__[]={FAKE}\nTitle: foo", [FAKE]),
     # the name is in the second URL, which the base pass reads as the value of
     # the first one's last parameter
     (f"https://h.test/a?page=1\nhttps://h.test/two.pdf?sig={FAKE}\nnext", [FAKE]),
@@ -427,7 +439,8 @@ def test_a_named_value_takes_no_text_after_its_url(
                 shown = "=[REDACTED]" if value.startswith("=") else "[REDACTED]"
                 wanted = wanted.replace(value, shown)
             # the URL's own brackets, before any line break, stay quoted
-            wanted = wanted.replace("tokens[]", "tokens%5B%5D")
+            for name_with_index in ("tokens[]", "__gda__[]"):
+                wanted = wanted.replace(name_with_index, quote(name_with_index))
             # the shape rule, on main too, reads `3DfakeSig1Zq` as one token
             assert isinstance(out, dict)
             assert out["t"].replace("%[REDACTED]", "=[REDACTED]") == wanted
@@ -471,6 +484,16 @@ def test_a_value_with_a_literal_backslash_is_withheld_whole(
             for piece in ("fake", "Quokka", "ail9", "cd9", "bc9", "u0041"):
                 assert piece not in out, (surface, piece)
             assert "page=2&" in out, surface
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_text_after_an_ordinary_indexed_name_is_put_back(depth: int) -> None:
+    """A look-alike of a signed URL's name does not cancel the restore of the
+    URL's tail (Consiliency/pmcp#401) or of the text after it (#410)."""
+    x = dumps('see "https://h.test/a?gda=2024-v2abc" now', depth)
+    assert [run(x) for run in (E, P, SURFACES["POs"])] == [x] * 3
+    x = dumps("https://h.test/a?gda[0]=2024-v2abc\nTitle: foo", depth)
+    assert BENIGN_SURFACES["POd"](x) == {"t": x.replace("[0]", "%5B0%5D")}
 
 
 def test_mutant_an_escape_always_ends_a_named_value(

@@ -66,6 +66,7 @@ from pmcp.client.manager import (
     RESERVED_NAME_REFUSAL,
     ClientManager,
     StartOvertakenError,
+    StartRefusal,
     StartRefusedError,
     TaskCancelCounts,
     _kill_process_tree_now,
@@ -83,6 +84,7 @@ from pmcp.config.loader import (
     startup_skip_message,
     registry_allow_private_from_config,
     StartupObservationSnapshot,
+    StartupResolution,
     StartupSkipReason,
     build_startup_observation_snapshot,
     config_sources_usable,
@@ -92,7 +94,9 @@ from pmcp.config.loader import (
     load_configs,
     load_disabled_auto_start,
     load_enabled_auto_start,
+    load_provisioned_registry,
     manifest_server_to_config,
+    provisioned_registry_path,
     resolve_startup_configs,
     set_startup_policy,
     summarize_startup_resolution,
@@ -111,7 +115,6 @@ from pmcp.home_identity import (
     HOME_UNKNOWN,
     HomeInsideCheckoutError,
     home_is_unknown,
-    home_path,
 )
 from pmcp.env_store import (
     CredentialUnavailableError,
@@ -197,6 +200,8 @@ from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
     evaluate_provision,
+    manifest_refusal,
+    npx_selected_command,
     operator_safe,
 )
 from pmcp.remote_auth import (
@@ -289,7 +294,7 @@ from pmcp.manifest.loader import (
     is_usable_credential_value,
     requires_credential,
 )
-from pmcp.parsing import load_json, load_json_file
+from pmcp.parsing import load_json
 from pmcp.auth_check import SpawnEvidence
 from pmcp.credential_state import next_step_for, with_next_step
 from pmcp.secret_refs import (
@@ -752,10 +757,12 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.catalog_search",
         input_model=CatalogSearchInput,
         description=(
-            "Search online tools for compact capability cards. Filter by server, "
-            "tags or risk level. Set include_offline=true to include cached cards "
-            "for offline servers. With that setting, a query may also return "
-            "manifest server candidates separately from tool cards."
+            "Search online tools for compact capability cards. Filter by "
+            "server, tags or risk level. Set include_offline=true to include "
+            "cached cards for offline servers. With that setting, a query may "
+            "also return manifest server candidates separately from tool cards. "
+            "Any query may also return cli_hints and registry_candidates. "
+            "total_available counts tools before filtering."
         ),
     ),
     _GatewayToolSpec(
@@ -772,16 +779,23 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.invoke",
         input_model=InvokeInput,
         description=(
-            "Invoke a downstream tool. PMCP checks required argument keys; "
-            "it does not fully validate downstream argument or output schemas. "
-            "Output is truncated when too large."
+            "Invoke a downstream tool. PMCP checks required argument keys; it "
+            "does not fully validate downstream argument or output schemas. "
+            "Output is truncated when too large. ok means the server answered; "
+            "check result.isError for a tool-level failure."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.refresh",
         input_model=RefreshInput,
         description=(
-            "Reload backend MCP server configurations and reconnect. Use this when new MCP servers have been configured or to recover from connection errors. Refuses by default while downstream requests are pending; set force=true to cancel them."
+            "Reload MCP server configuration. Use this when servers were added "
+            "or changed, or to recover from connection errors. Servers whose "
+            "config is unchanged keep running; removed or changed ones are "
+            "stopped, and auto-start ones are reconnected. A server added with "
+            "gateway.register_discovered_server is also stopped; start it again "
+            "with gateway.connect_server. Refuses while downstream requests or "
+            "MCP tasks are active; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
@@ -795,21 +809,30 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.disconnect_server",
         input_model=DisconnectServerInput,
         description=(
-            "Disconnect a running downstream MCP server without changing persistent config. Refuses by default when that server has pending requests; set force=true to cancel them."
+            "Disconnect a running downstream MCP server without changing "
+            "persistent config. A server from a config file starts again on its "
+            "next use. Refuses by default when the server has pending requests "
+            "or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.restart_server",
         input_model=RestartServerInput,
         description=(
-            "Restart a known downstream MCP server without changing persistent config. Refuses by default when that server has pending requests; set force=true to cancel them."
+            "Restart a known downstream MCP server without changing persistent "
+            "config. Refuses by default when that server has pending requests "
+            "or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.health",
         input_model=None,
         description=(
-            "Get the health status of the gateway and all connected MCP servers. Shows server status, tool counts, and last refresh time."
+            "Get the status of the gateway and every server it tracks, "
+            "connected or not: status, tool count, startup policy, missing "
+            "credentials and next step. last_refresh_ts is when the gateway "
+            "started, or last connected or disconnected a server on request; a "
+            "server that starts on first use does not change it."
         ),
     ),
     _GatewayToolSpec(
@@ -854,21 +877,36 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.provision",
         input_model=ProvisionInput,
         description=(
-            "Provision (install and start) a specific MCP server from the manifest. Use this after reviewing candidates from gateway.request_capability. Returns immediately with a job_id for tracking. Poll gateway.provision_status to check progress. Use gateway.request_capability instead if you don't know the exact server name."
+            "Install and start one MCP server from the manifest or your config. "
+            "Use this after reviewing candidates from "
+            "gateway.request_capability. A server that is already running, "
+            "configured or remote is handled before this returns (status "
+            "already_running, complete or failed, no job_id). Otherwise, unless "
+            "it fails at once (for example a missing key), it returns status "
+            "started and a job_id: poll gateway.provision_status until it "
+            "reports complete or a failure, because that poll connects the "
+            "server. If you "
+            "don't know the server name, use gateway.request_capability. For a "
+            "server added with gateway.register_discovered_server, use "
+            "gateway.connect_server."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.update_server",
         input_model=UpdateServerInput,
         description=(
-            "Update a subordinate MCP server package to latest version and restart it so the new version is actually running. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests; set force=true to cancel them."
+            "Update a subordinate MCP server package to latest version and restart it so the new version is actually running. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.auth_connect",
         input_model=AuthConnectInput,
         description=(
-            "Store credentials for a server and make them available to provisioning. Use this when gateway.provision reports missing authentication."
+            "Store credentials for a server and make them available to "
+            "provisioning. Use this when gateway.provision reports missing "
+            "authentication. After completing a URL sign-in, call it with "
+            "auth_mode=url_elicitation, elicitation_id and "
+            "consent_acknowledged=true instead; that stores no credential."
         ),
     ),
     _GatewayToolSpec(
@@ -882,14 +920,19 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.provision_status",
         input_model=ProvisionStatusInput,
         description=(
-            "Check the status of a running server installation. Use after gateway.provision returns a job_id. Returns progress percentage, output log, and final tools when complete."
+            "Check the status of a running server installation. Use after "
+            "gateway.provision returns a job_id. Returns progress percentage, "
+            "the last 5 output lines, and the tools when complete. Keep polling "
+            "until status is complete, failed, timeout or not_found: the poll "
+            "connects the server, and a ready server left unpolled for 10 "
+            "minutes is stopped."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.list_pending",
         input_model=ListPendingInput,
         description=(
-            "List all pending tool invocations with health status. Shows elapsed time, heartbeat age, and current state for each request. Use this to monitor long-running operations before deciding to cancel."
+            "List pending tool invocations with health status. Shows elapsed time, heartbeat age, and current state for each request. Use this to monitor long-running operations before deciding to cancel."
         ),
     ),
     _GatewayToolSpec(
@@ -915,7 +958,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.tasks_result",
         input_model=TasksResultInput,
         description=(
-            "Fetch a downstream MCP task result and apply the same output redaction and truncation options as gateway.invoke."
+            "Fetch a downstream MCP task result. options limits and redacts "
+            "output as in gateway.invoke; without options the result is "
+            "redacted."
         ),
     ),
     _GatewayToolSpec(
@@ -929,14 +974,29 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.search_registry",
         input_model=SearchRegistryInput,
         description=(
-            "Search the public MCP Registry for external servers not in the local manifest. Use this when gateway.request_capability returns not_available. Returns package names and metadata; call gateway.register_discovered_server then gateway.provision to install. Provisioning a discovered package needs an operator to approve its exact version first (pmcp trust approve-package) unless package policy allows it."
+            "Search the public MCP Registry for external servers. Use this when "
+            "gateway.request_capability returns not_available. It searches only "
+            "the first pages of the registry, so an empty result does not prove "
+            "a server is absent, and results may repeat manifest servers. "
+            "Results can name npm, PyPI, container or remote servers; only npm "
+            "packages can be registered. Call "
+            "gateway.register_discovered_server, then gateway.connect_server to "
+            "install and start one. Starting a discovered package needs an "
+            "operator to approve its exact version first (pmcp trust "
+            "approve-package) unless package policy allows it."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.register_discovered_server",
         input_model=RegisterDiscoveredServerInput,
         description=(
-            "Register an externally-discovered MCP server package so it can be provisioned. Call this after gateway.search_registry to register the chosen package, then call gateway.provision to install and start it. Registration pins the version resolved from npm; gateway.provision refuses it until an operator approves that exact version (pmcp trust approve-package) or package policy allows it."
+            "Register an externally-discovered MCP server package so it can be "
+            "started. Call this after gateway.search_registry to register the "
+            "chosen package, then call gateway.connect_server to install and "
+            "start it. Registration pins the version resolved from npm and "
+            "lasts until the gateway restarts; gateway.connect_server refuses "
+            "it until an operator approves that exact version (pmcp trust "
+            "approve-package) or package policy allows it."
         ),
     ),
 )
@@ -1498,25 +1558,11 @@ class GatewayTools:
 
     @property
     def _provisioned_registry_path(self) -> Path:
-        # Home-scoped: only while HOME is the operator's (Consiliency/pmcp#372
-        # round 22); otherwise reading it fails like an unreadable file.
-        return home_path(".config", "pmcp", "provisioned.json")
+        return provisioned_registry_path()
 
     def _load_provisioned_registry(self) -> dict[str, str | None]:
         """Load the persisted provisioned-server registry from disk."""
-        try:
-            path = self._provisioned_registry_path
-        except OSError:
-            return {}  # a home a checkout controls: no registry (round 22)
-        if not path.exists():
-            return {}
-        try:
-            with open(path) as f:
-                data = load_json_file(f, source="provisioned registry")
-            return {k: v for k, v in data.items() if isinstance(k, str)}
-        except Exception as e:
-            logger.warning(f"Could not load provisioned registry: {exception_text(e)}")
-            return {}
+        return load_provisioned_registry()
 
     def _save_provisioned_registry(self) -> None:
         """Persist the provisioned-server registry to disk."""
@@ -1599,6 +1645,16 @@ class GatewayTools:
         except StartOvertakenError as ended:
             connected, overtaken = False, ended.entry
             outdated = ended.outdated
+        if isinstance(overtaken, StartRefusal):
+            # The start would have used a config that took the place of the
+            # one judged above.
+            gating = _GATING_TOOL_CALL.set(True)
+            try:
+                raise _LazyStartRefused(
+                    self._start_refused_output(server_name, "connect", overtaken)
+                )
+            finally:
+                _GATING_TOOL_CALL.reset(gating)
         if starting and connected and not checked:
             # Another caller's start or connect brought it up.
             await self._recheck_lazy_start(server_name)
@@ -1620,6 +1676,37 @@ class GatewayTools:
                 ErrorCode.E301_TOOL_NOT_FOUND if outdated else None,
             )
         return connected
+
+    def _start_refused_output(
+        self,
+        server_name: str,
+        action: Literal["connect", "restart"],
+        refusal: StartRefusal,
+        *,
+        prior_status: str | None = None,
+        tasks: TaskCancelCounts | None = None,
+        cancelled: int = 0,
+        active_tasks: int = 0,
+    ) -> LifecycleServerOutput:
+        """The answer for a start that `start_refusal` stopped: the policy's
+        reason, as the gate of the same call would have given it.
+
+        The counts are the caller's to give. Only a restart has any: it deals
+        with a running instance, and a connect answer never counts tasks."""
+        tasks = tasks or TaskCancelCounts()
+        return self._lifecycle_output(
+            ok=False,
+            server=server_name,
+            action=action,
+            prior_status=prior_status or self._status_value(server_name),
+            cancelled_request_count=cancelled,
+            active_task_count=active_tasks,
+            cancelled_task_count=tasks.cancelled,
+            skipped_task_count=tasks.skipped,
+            message=str(refusal),
+            errors=[str(refusal)],
+            auth_state=refusal.auth_state,
+        )
 
     def _overtaken_start(
         self, server_name: str, message: str, *, outdated: bool
@@ -1701,6 +1788,50 @@ class GatewayTools:
         finally:
             _GATING_TOOL_CALL.reset(gating)
 
+    def _registered_package_refusal(
+        self,
+        config: ResolvedServerConfig,
+        found: tuple[ServerConfig | None, bool, ProvisionSource],
+        verb: str,
+    ) -> tuple[str, AuthState] | None:
+        """Why the package gate forbids starting a registered config: the
+        message and auth_state, or ``None``. ``found``: its `_entry_of`."""
+        if config.source != "manifest":
+            return None
+        name = config.name
+        entry, unchanged, source = found
+        judged = entry if unchanged else None
+        if judged is None:
+            run, command, args = config.config, "", list[str]()
+            if isinstance(run, LocalMcpServerConfig):
+                command, args = run.command, run.args
+            judged = ServerConfig(name, "", [], {}, command, args)
+        decision = evaluate_provision(
+            judged,
+            self._discovered_server_identities.get(name)
+            if source == "discovered"
+            else None,
+            source=source,
+            policy=self._policy_manager,
+        )
+        return None if decision.allowed else _package_refusal(verb, name, decision)
+
+    def start_refusal(self, config: ResolvedServerConfig) -> StartRefusal | None:
+        """`ClientManager.set_start_check`: why the policy forbids a start."""
+        found: tuple[str, AuthState] | None = None
+        if not self._policy_manager.is_server_allowed(config.name):
+            found = f"Server '{config.name}' is blocked by policy.", "policy_denied"
+        elif config.source == "manifest":
+            # "start": it stands for a connect, a restart and a reconnect.
+            entry = self._entry_of(config)
+            found = self._registered_package_refusal(config, entry, "start")
+        if found is None:
+            return None
+        refusal = StartRefusal(found[0])
+        if found[1] == "policy_denied":
+            refusal.auth_state = "policy_denied"
+        return refusal
+
     def _check_registered_now(
         self, config: ResolvedServerConfig, running: bool
     ) -> tuple[ResolvedServerConfig, LifecycleServerOutput | None]:
@@ -1726,24 +1857,11 @@ class GatewayTools:
         if not self._policy_manager.is_server_allowed(name):
             message = f"Server '{name}' is blocked by policy."
             return config, denied(message, "policy_denied")
-        entry, unchanged, source = self._entry_of(config)
-        if config.source == "manifest":
-            judged = entry if unchanged else None
-            if judged is None:
-                run, command, args = config.config, "", list[str]()
-                if isinstance(run, LocalMcpServerConfig):
-                    command, args = run.command, run.args
-                judged = ServerConfig(name, "", [], {}, command, args)
-            decision = evaluate_provision(
-                judged,
-                self._discovered_server_identities.get(name)
-                if source == "discovered"
-                else None,
-                source=source,
-                policy=self._policy_manager,
-            )
-            if not decision.allowed:
-                return config, denied(*_package_refusal("connect", name, decision))
+        found_entry = self._entry_of(config)
+        entry = found_entry[0]
+        refusal = self._registered_package_refusal(config, found_entry, "connect")
+        if refusal is not None:
+            return config, denied(*refusal)
 
         lookup = config.credential_lookup
         changed = (
@@ -3029,6 +3147,20 @@ class GatewayTools:
                 feedback_hint=self._feedback_hint(),
             )
 
+    def _manifest_refusal(self, server: ServerConfig) -> str | None:
+        """`manifest_refusal` under this gateway's policy."""
+        return manifest_refusal(server, self._policy_manager)
+
+    def _starting_configs(self) -> dict[str, ResolvedServerConfig]:
+        """The config of each server start in flight, by server name."""
+        starting = getattr(self._client_manager, "get_starting_configs", None)
+        return starting() if callable(starting) else {}
+
+    def _running_names(self) -> set[str]:
+        """The servers that run, or will without being asked for again."""
+        connected = self._client_manager.get_connected_configs()
+        return {*connected, *self._starting_configs()}
+
     async def refresh(self, input_data: dict[str, Any]) -> RefreshOutput:
         """gateway.refresh - Reload backend configs and reconnect."""
         audit_started_at = time.monotonic()
@@ -3102,17 +3234,26 @@ class GatewayTools:
                 project_root=self._project_root,
                 custom_config_path=self._custom_config_path,
             )
-            resolution = resolve_startup_configs(
-                configs,
-                manifest_servers=manifest_servers,
-                enabled_auto_start=enabled_auto_start,
-                disabled_auto_start=disabled_auto_start,
-                provisioned_server_names=set(provisioned),
-                is_server_allowed=self._policy_manager.is_server_allowed,
-                is_auth_available=self._credential_present,
-                legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
-                project_root=self._project_root,
-            )
+
+            def resolve(running: set[str]) -> StartupResolution:
+                return resolve_startup_configs(
+                    configs,
+                    manifest_servers=manifest_servers,
+                    enabled_auto_start=enabled_auto_start,
+                    disabled_auto_start=disabled_auto_start,
+                    provisioned_server_names=set(provisioned),
+                    is_server_allowed=self._policy_manager.is_server_allowed,
+                    is_auth_available=self._credential_present,
+                    legacy_manifest_auto_start=(
+                        is_legacy_manifest_auto_start_enabled()
+                    ),
+                    project_root=self._project_root,
+                    package_refusal=self._manifest_refusal,
+                    running=running,
+                )
+
+            judged_running = self._running_names()
+            resolution = resolve(judged_running)
 
             counts = summarize_startup_resolution(resolution)
             logger.info(
@@ -3214,6 +3355,10 @@ class GatewayTools:
                 modern_current, modern_generation
             )
 
+            # A server whose start began since then is judged as well.
+            if self._running_names() - judged_running:
+                resolution = resolve(judged_running | self._running_names())
+
             self.set_startup_observations(
                 build_startup_observation_snapshot(resolution)
             )
@@ -3286,10 +3431,9 @@ class GatewayTools:
             ]
             # A server that is starting may have no client yet. Left alone, its
             # start would bring up what was removed, or the old config.
-            starting = getattr(self._client_manager, "get_starting_configs", None)
             to_disconnect += [
                 name
-                for name, config in (starting() if callable(starting) else {}).items()
+                for name, config in self._starting_configs().items()
                 if name not in current_configs
                 and name not in typed_unavailable
                 and not (
@@ -3754,6 +3898,11 @@ class GatewayTools:
                 )
             )
 
+        for info in servers:
+            observation = self._startup_observations.get(info.name)
+            if observation is not None and observation.remedy is not None:
+                info.next_step = info.next_step or observation.remedy
+
         diagnostics = self._transport_diagnostics.model_copy()
         diagnostics.audit_buffer_size = self._audit_events.maxlen or len(
             self._audit_events
@@ -3805,6 +3954,21 @@ class GatewayTools:
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
+        remedies = {
+            name: observation.remedy
+            for name, observation in self._startup_observations.items()
+            if observation.remedy is not None
+        }
+        judged = {*self._startup_observations, *self._running_names()}
+
+        def package_refusal(server: ServerConfig) -> str | None:
+            # What `health` reports: the last start or refresh decided it, and
+            # the next one decides again. Only a server neither of them saw is
+            # judged now.
+            if server.name in judged:
+                return remedies.get(server.name)
+            return self._manifest_refusal(server)
+
         resolution = resolve_startup_configs(
             configured,
             manifest_servers={**manifest, **discovered},
@@ -3815,6 +3979,8 @@ class GatewayTools:
             is_auth_available=self._credential_present,
             legacy_manifest_auto_start=is_legacy_manifest_auto_start_enabled(),
             project_root=self._project_root,
+            package_refusal=package_refusal,
+            running=set(remedies),
         )
         observations = build_startup_observation_snapshot(resolution)
         source_paths = self._config_source_paths_by_server()
@@ -3978,6 +4144,10 @@ class GatewayTools:
             )
 
         errors = await self._client_manager.connect_server(config)
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name, "connect", errors[0], prior_status=prior_status
+            )
         if not errors:
             refusal = await self._recheck_start(server_name, "connect")
             if refusal is not None:
@@ -4219,7 +4389,20 @@ class GatewayTools:
                 refusal.cancelled_task_count += tasks.cancelled
                 refusal.skipped_task_count += tasks.skipped
                 return refusal
+        # Read after the last await, like the answer's new status: what is active
+        # now. A restart refused before its teardown leaves the instance, and
+        # its tasks, as they were.
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name,
+                "restart",
+                errors[0],
+                prior_status=prior_status,
+                tasks=tasks,
+                cancelled=cancelled,
+                active_tasks=active_tasks_after,
+            )
         failed = None if ok else self._failed_start(server_name)
         return self._lifecycle_output(
             ok=ok,
@@ -5751,7 +5934,7 @@ class GatewayTools:
             search_guidance=(
                 f'Call gateway.search_registry(query="{parsed.query}") '
                 "to search the public MCP Registry for external servers. "
-                "Then call gateway.register_discovered_server and gateway.provision to install."
+                "Then call gateway.register_discovered_server and gateway.connect_server to install."
             ),
         )
 
@@ -6562,11 +6745,22 @@ class GatewayTools:
                 feedback_hint=self._feedback_hint(),
             )
 
+    def _start_tool(self, server_name: str) -> str:
+        """The tool a reply names for starting ``server_name``.
+
+        ``gateway.provision`` cannot finish connecting a registered server: its
+        poll looks the server up in the manifest only.
+        """
+        if server_name in self._discovered_server_configs:
+            return "gateway.connect_server"
+        return "gateway.provision"
+
     async def auth_connect(self, input_data: dict[str, Any]) -> AuthConnectOutput:
         """gateway.auth_connect - Store auth credentials for a server."""
         audit_started_at = time.monotonic()
         parsed = AuthConnectInput.model_validate(input_data)
         server_name = parsed.server_name
+        start_tool = self._start_tool(server_name)
 
         if parsed.auth_mode == "url_elicitation":
             if parsed.credential:
@@ -6641,7 +6835,7 @@ class GatewayTools:
                         message=exception_text(e),
                         auth_state="elicitation_required",
                     )
-                retry_step = f"Retry gateway.provision(server_name='{server_name}') or gateway.invoke."
+                retry_step = f"Retry {start_tool}(server_name='{server_name}') or gateway.invoke."
                 url_verified = is_verified_public_auth_url(parsed.elicitation_url)
                 url_elicitation = UrlElicitationInfo(
                     elicitation_id=parsed.elicitation_id,
@@ -6667,7 +6861,7 @@ class GatewayTools:
                     f"Recorded URL-mode elicitation acknowledgement for '{server_name}'. "
                     "PMCP did not store third-party credentials."
                 ),
-                next_step=f"Retry gateway.provision(server_name='{server_name}') or gateway.invoke.",
+                next_step=f"Retry {start_tool}(server_name='{server_name}') or gateway.invoke.",
                 auth_state="elicitation_required",
                 url_elicitation=url_elicitation,
             )
@@ -6957,7 +7151,7 @@ class GatewayTools:
             server=server_name,
             message=(
                 f"Stored credential for '{server_name}' in {parsed.scope} scope. "
-                "You can now call gateway.provision."
+                f"You can now call {start_tool}."
                 if not shadowed
                 else f"Stored credential for '{server_name}' in {parsed.scope} "
                 f"scope, but {env_var} is also set in the gateway's own "
@@ -6967,7 +7161,7 @@ class GatewayTools:
             ),
             env_var=env_var,
             env_path=str(path),
-            next_step=f"gateway.provision(server_name='{server_name}')",
+            next_step=f"{start_tool}(server_name='{server_name}')",
         )
 
     async def submit_feedback(self, input_data: dict[str, Any]) -> SubmitFeedbackOutput:
@@ -7372,7 +7566,15 @@ class GatewayTools:
             )
 
         if package_type == "npm":
-            update_cmd = ["npx", "-y", f"{package_name}@latest", "--help"]
+            latest = f"{package_name}@latest"
+            # `npx -p <package> <command>`: keep both. npx cannot choose for
+            # itself when the package has several executables, or one that is
+            # not named after it.
+            run = npx_selected_command(args) if command == "npx" else None
+            if run is None:
+                update_cmd = ["npx", "-y", latest, "--help"]
+            else:
+                update_cmd = ["npx", "-y", "-p", latest, run, "--help"]
         elif package_type == "cargo":
             update_cmd = ["cargo", "install", package_name]
         elif package_type == "docker":
@@ -7826,7 +8028,7 @@ class GatewayTools:
             results=results,
             next_step=(
                 "Call gateway.register_discovered_server(package=<package>, server_name=<name>) "
-                "then gateway.provision(server_name=<name>) to install."
+                "then gateway.connect_server(server_name=<name>) to install and start it."
             ),
         )
 
@@ -7967,8 +8169,8 @@ class GatewayTools:
         if extra_vars:
             vars_list = ", ".join(f"${v}" for v in extra_vars)
             env_instructions = (
-                f"Also set {vars_list} — call gateway.auth_connect for each, "
-                "or export them before calling gateway.provision."
+                f"Also export {vars_list} in the shell that starts pmcp; "
+                "gateway.auth_connect stores only the first."
             )
 
         server_config = ServerConfig(
@@ -8023,11 +8225,11 @@ class GatewayTools:
             message=(
                 f"Registered {operator_safe(server_name)} (package: {spec}, "
                 "version resolved from the npm registry). "
-                f"gateway.provision will run: {' '.join(install_command)}."
+                f"gateway.connect_server will run: {' '.join(install_command)}."
                 f"{approval_note}"
             ),
             install_command=install_command,
-            next_step=f"gateway.provision(server_name='{server_name}')",
+            next_step=f"gateway.connect_server(server_name='{server_name}')",
         )
 
     async def provision_status(self, input_data: dict[str, Any]) -> ProvisionJobStatus:

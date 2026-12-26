@@ -60,7 +60,9 @@ pytest started.
 A signal the caller already ignores (for example SIGHUP under `nohup`) stays
 ignored. The runner returns pytest's exit status. If scratch is retained or
 cannot be removed, the runner names the path on stderr and still returns pytest's
-status. Never pipe through `tee` without preserving the test exit status.
+status. If its Linux supervisor is killed, it returns 128 plus the signal number
+instead, and only the `pytest scratch:` line printed at the start names the path.
+Never pipe through `tee` without preserving the test exit status.
 
 If raw scratch must be reviewed, explicitly opt in before the declared run:
 

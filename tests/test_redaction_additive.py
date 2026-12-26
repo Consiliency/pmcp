@@ -1003,6 +1003,9 @@ LINEAR_SHAPES: dict[str, Callable[[int], str]] = {
     "a name of encoded percent signs": lambda n: "https://h/?token" + "%25" * (n // 3) + "2Ex=abc12345",
     "names encoded three times": lambda n: "https://h/?" + "token%25252Ex=abc12345&" * (n // 23),
     "one long run of mixed name joiners": lambda n: "https://h/?token" + "_.~:" * (n // 4) + "=abc12345",
+    "one signed name with many indexes": lambda n: "https://h/?__gda__" + "[0]" * (n // 3) + "=x",
+    "one signed name with unclosed indexes": lambda n: "/a?__gda__" + "[0" * (n // 2) + "=x",
+    "signed names with an index": lambda n: "https://h/?" + "__gda__[0]=x&" * (n // 13),
     "a repeated key family in one name": lambda n: "https://h/?" + "access_key_" * (n // 11) + "=abc12345",
     "a long near-digest": lambda n: "https://h/?hmac=" + ("a" * 31 + "g") * (n // 32),
     # Consiliency/pmcp#421: `+` values carried through the re-quoted query
