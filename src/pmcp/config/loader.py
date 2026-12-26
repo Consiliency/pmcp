@@ -1801,7 +1801,11 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     credential variable is named only when pmcp's own entry declares it: an
     overlay's key and ``env_var`` are free text (Consiliency/pmcp#342, D9).
     """
-    from pmcp.manifest.loader import entry_log_name, shipped_env_var
+    from pmcp.manifest.loader import (
+        REMOVED_ENTRY_NAMES,
+        entry_log_name,
+        shipped_env_var,
+    )
 
     manifest_derived = skipped.source in ("manifest", "provisioned")
     who = entry_log_name(skipped.name, manifest_derived=manifest_derived)
@@ -1824,6 +1828,8 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     if skipped.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE:
         reason = skipped.credential_reason or "unknown"
         return f"{head}credential_unavailable ({reason}); not started"
+    if skipped.name in REMOVED_ENTRY_NAMES:
+        return f"{head}{skipped.reason.value}; pmcp's catalog no longer has it"
     return f"{head}{skipped.reason.value}"
 
 
@@ -2097,12 +2103,17 @@ def _args_without_pin(command: str, args: Sequence[str]) -> list[str]:
     """
     unpinned = list(args)
     if command == "npx":
-        name = _run_package(unpinned)
+        from pmcp.provision_gate import npx_single_package
+
+        found = npx_single_package(unpinned)
         for index, arg in enumerate(unpinned):
-            if name is not None and arg.startswith(f"{name}@"):
+            if found is None:
+                break
+            spec, name = found
+            if arg in (spec, f"--package={spec}"):
                 # Not an alias, a URL or a path: those run something else.
-                if not re.search(r"[:/]", arg[len(name) :]):
-                    unpinned[index] = name
+                if not re.search(r"[:/]", spec[len(name) :]):
+                    unpinned[index] = arg[: len(arg) - len(spec)] + name
                 break
     elif command == "uvx" and unpinned:
         index = 1 if unpinned[0] == "--from" and len(unpinned) > 1 else 0

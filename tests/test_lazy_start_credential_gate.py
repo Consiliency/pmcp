@@ -1477,6 +1477,7 @@ def test_an_installed_server_is_adopted_while_its_key_is_there(
 
 _PACKAGES = {
     "sentry": "@sentry/mcp-server",
+    "todoist": "@todoist/mcp",
     "postgres": "@modelcontextprotocol/server-postgres",
     "notion": "@notionhq/notion-mcp-server",
 }

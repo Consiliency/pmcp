@@ -197,6 +197,7 @@ from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
     evaluate_provision,
+    npx_selected_command,
     operator_safe,
 )
 from pmcp.remote_auth import (
@@ -7372,7 +7373,15 @@ class GatewayTools:
             )
 
         if package_type == "npm":
-            update_cmd = ["npx", "-y", f"{package_name}@latest", "--help"]
+            latest = f"{package_name}@latest"
+            # `npx -p <package> <command>`: keep both. npx cannot choose for
+            # itself when the package has several executables, or one that is
+            # not named after it.
+            run = npx_selected_command(args) if command == "npx" else None
+            if run is None:
+                update_cmd = ["npx", "-y", latest, "--help"]
+            else:
+                update_cmd = ["npx", "-y", "-p", latest, run, "--help"]
         elif package_type == "cargo":
             update_cmd = ["cargo", "install", package_name]
         elif package_type == "docker":
