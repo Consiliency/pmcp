@@ -574,7 +574,14 @@ server works without it, say so in `~/.pmcp/manifest.yaml` and run
   `command` and `args` (or `url`) repeated, because the entry replaces the whole
   manifest entry;
 - it is a self-hosted server that needs no key, such as `firecrawl`: set its
-  address, `server_env: {firecrawl: {FIRECRAWL_API_URL: "http://localhost:3002"}}`.
+  address instead:
+
+  <!-- snippet: manifest-overlay -->
+  ```yaml
+  server_env:
+    firecrawl:
+      FIRECRAWL_API_URL: "http://localhost:3002"
+  ```
 
 **How to verify.** Call one of the server's tools with `gateway.invoke`. The
 answer does not say `missing_auth`.

@@ -125,8 +125,8 @@ log is `~/.pmcp/logs/gateway.log`.
    file: anything pmcp ignored (project files, invalid version pins, malformed
    config, overlay entries it cannot use) and every package-runner start, install
    and update probe. Through 4.0.1, the gateway's "Ignoring PMCP_…" lines for
-   `PMCP_POLICY`, and for anything set in a checkout's `.env` or `.env.pmcp`, go only to its stderr, not
-   to `gateway.log`; the `journalctl` line catches them for a service, or watch
+   `PMCP_POLICY`, and for anything set in a checkout's `.env` or `.env.pmcp`, go
+   only to its stderr, not to `gateway.log`; the `journalctl` line catches them for a service, or watch
    the terminal for a gateway you started by hand. After 4.0.1, the ones printed
    at startup are in `gateway.log` too, but an ignored `PMCP_CONFIG` or
    `PMCP_POLICY` can be an `[ERROR]` line, which the first command does not
@@ -830,8 +830,8 @@ naming `PMCP_FEEDBACK_TOKEN`. After you export it, the call reports
 `submission_outcome: "created"` and an `issue_url`.
 
 If the call answers
-`Refused to submit: the feedback credential was introduced by pmcp itself rather than exported by you.`,
-pmcp has found that one of its files lists the key or supplied the value:
+`Refused to submit: the feedback credential was introduced by …`, pmcp has
+found that one of its files lists the key or supplied the value:
 
 - the served checkout's `.env.pmcp` or `~/.config/pmcp/pmcp.env` lists
   `PMCP_FEEDBACK_TOKEN`. Either file blocks whenever it lists the key, even if you
