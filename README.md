@@ -1602,8 +1602,10 @@ These examples illustrate the servers available through the manifest.
 `.env.example` shows common keys; each server's own variable is its `env_var` in
 `src/pmcp/manifest/manifest.yaml`. Export any extra variables in the shell that
 starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `brave-search`,
-`google-drive`, `stripe` and `puppeteer` packages are deprecated by their
-publishers.
+`google-drive` and `puppeteer` packages are deprecated by their publishers.
+`linear`, `stripe` and `cloudflare` are hosted by their vendors: pmcp runs no
+package for them and sends the key to the vendor. `stripe` needs an agent API key
+from 2027-01-11.
 
 ## Code Execution Guidance
 
@@ -1888,6 +1890,16 @@ For MCP servers not in the manifest, add them to `~/.mcp.json`:
 
 PMCP supports both local command-based and remote URL-based downstream entries from discovered config files. Entries in `mcpServers` make downstream servers available lazily/on demand; they do not by themselves mean the server should be eagerly started.
 
+A local entry needs a `command`; its `type` can be left out or be `"stdio"`. If the
+catalog has a local server of the same name, the entry may leave the `command` out and
+only add `env`, `args` or `cwd`. If the catalog's server of that name is hosted, such as
+`stripe`, `linear` or `cloudflare`, there is no command to add to, and pmcp starts nothing
+under the name: the server reports `credential_unavailable` with the reason
+`command_required`. The same happens, with `entry_unusable`, for an entry of a hosted
+server's name that pmcp cannot use, and with `config_unreadable`, for the hosted servers that send a key, while a config file
+cannot be read or parsed. Each answer says what to write; so does `pmcp doctor`. An empty
+entry (`{}`) leaves the name to the catalog's server.
+
 **Where a local server starts.** A server without `cwd` starts in the gateway's
 own working directory, wherever its entry comes from: your user config, the
 project's `.mcp.json`, `-c` or the manifest. `--project` does not change that:
@@ -1908,7 +1920,7 @@ in:
 }
 ```
 
-A manifest server takes a `cwd` the same way: give it an entry in your
+A local manifest server takes a `cwd` the same way: give it an entry in your
 `~/.mcp.json` that has its name and only `"cwd"`. The files in that directory can
 influence the server, so do not point a server that holds your credentials at a
 checkout you do not trust.
@@ -2073,6 +2085,8 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 - `url` should be the full remote endpoint for that server.
 - `headers` values support `${ENV_VAR}` interpolation (Consiliency/pmcp#40).
 - They are looked up in PMCP's environment, then `~/.config/pmcp/pmcp.env`, then the project's `.env` and `.env.pmcp`.
+- `env` is not used for a remote server. Put its key in `headers`.
+- An entry with the name and exactly the URL of a hosted server in the manifest, and no field but `type`, `url`, `headers` and `trust_tool_hints`, also gets the manifest's header with the key from your store. An entry with a header of its own does not, nor does one with any other field or one that the file has twice.
 
 **Important**: Don't add `pmcp` itself to this file. PMCP is configured
 in your MCP client config, not in the downstream server list.
@@ -2337,6 +2351,8 @@ is listed under `"refused"`; the other keys still sync. Set one yourself with
 Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
+Servers that cannot start because of a config entry or file are listed under
+`unavailable_servers`, with what to write, and `ok` is then `false`.
 
 PMCP reads these files itself; a downstream server is given only the credentials its own entry needs.
 
@@ -2496,15 +2512,21 @@ pmcp secrets migrate-op --backup \
   front of the gateway wants a login for `/health`, set `PMCP_GATEWAY_URL` to the
   gateway's own address, or let `/health` through without one.
 - Refused: a name the gateway answers from its environment or `~/.env`, or that
-  `~/.env` sets now; a name a remote server's headers use, by the gateway's own
-  report and by the configs and manifest this command reads (also pass the
+  `~/.env` sets now; a name that a remote server in use sends in a header, by the
+  gateway's own report and by what this command reads: the configs, the manifest
+  overlays, `autoStart` and the list of provisioned servers (also pass the
   `--project` and `pmcp -c FILE` your gateway uses; a config that is missing or
-  cannot be read refuses the run); a name another
+  cannot be read refuses the run, and so does an invalid
+  `~/.config/pmcp/provisioned.json`); a name another
   store entry expands as `${NAME}`; `OP_*` and other names pmcp never loads, and
   names that are not credentials; an unsupported reference; a name given twice;
   a name that is not in the store, is there twice, or already holds a reference;
   project scope; and Windows (`platform_unsupported`). Use `pmcp secrets set` to
   add a reference for a name the store does not have.
+- A hosted server of the shipped manifest that you do not use refuses nothing. The
+  key's `notes` name it under `unused_catalog_servers`, or under
+  `blocked_catalog_servers` if a config entry keeps it from starting: it cannot use the key
+  once that is a reference.
 - Only the replaced values change: comments, order, quoting, line endings and
   every other line keep their bytes, and the file is replaced atomically at mode
   0600. The backup, `pmcp.env.backup-<time>-<id>`, is created beside the store,
