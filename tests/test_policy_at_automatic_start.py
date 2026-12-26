@@ -36,6 +36,7 @@ from pmcp.types import (
     DescriptionsCache,
     GeneratedServerDescriptions,
     LocalMcpServerConfig,
+    McpTaskInfo,
     ResolvedServerConfig,
     ServerStatus,
     ServerStatusEnum,
@@ -634,6 +635,50 @@ async def test_an_entry_denied_while_a_start_is_prepared_is_refused_by_policy(
     if door == "restart":
         # Refused before the teardown, the running instance stays up.
         assert manager.is_server_online("playwright") is (change == "command")
+
+
+@pytest.mark.parametrize("ended", [False, True])
+async def test_a_refused_restart_counts_the_tasks_active_when_it_answers(
+    world: _World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ended: bool
+) -> None:
+    """Refused before its teardown, it leaves the running instance's tasks:
+    one that ended while the restart waited is not counted."""
+    manager = world.manager
+    manifest = _manifest(playwright="@allowed/browser")
+    gateway = _real_refreshing(world, tmp_path, monkeypatch, manifest, auto_start=set())
+    await world.start(manifest_server_to_config(manifest.servers["playwright"]))
+    running = manager._clients["playwright"]
+
+    def record(task_id: str, status: str) -> None:
+        info = McpTaskInfo(task_id=task_id, status=status)
+        manager._record_task(
+            "playwright", info, requestor_context=None, connection=running
+        )
+
+    record("one", "working")
+    record("two", "working")
+    gate, held = await _held_resolution(world, "playwright")
+    with held:
+        restart = asyncio.create_task(
+            gateway.restart_server({"server_name": "playwright"})
+        )
+        await asyncio.wait_for(gate.entered.wait(), _HANG_GUARD_S)
+        manifest.servers["playwright"] = _manifest().servers["playwright"]
+        manager.publish_config(
+            manifest_server_to_config(manifest.servers["playwright"])
+        )
+        if ended:
+            record("two", "completed")
+        gate.open.set()
+        answer = await asyncio.wait_for(restart, _HANG_GUARD_S)
+
+    assert answer.auth_state == "policy_denied" and world.spawned == []
+    assert answer.active_task_count == (1 if ended else 2)
+    assert answer.cancelled_task_count == answer.skipped_task_count == 0
+    # A connect answer counts no tasks, whether refused or not.
+    refused = StartRefusal("Refused: a policy.")
+    connect = gateway._start_refused_output("playwright", "connect", refused)
+    assert connect.active_task_count == 0
 
 
 @pytest.mark.parametrize("denied", [True, False])

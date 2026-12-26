@@ -1643,9 +1643,13 @@ class GatewayTools:
         prior_status: str | None = None,
         tasks: TaskCancelCounts | None = None,
         cancelled: int = 0,
+        active_tasks: int = 0,
     ) -> LifecycleServerOutput:
         """The answer for a start that `start_refusal` stopped: the policy's
-        reason, as the gate of the same call would have given it."""
+        reason, as the gate of the same call would have given it.
+
+        The counts are the caller's to give. Only a restart has any: it deals
+        with a running instance, and a connect answer never counts tasks."""
         tasks = tasks or TaskCancelCounts()
         return self._lifecycle_output(
             ok=False,
@@ -1653,7 +1657,7 @@ class GatewayTools:
             action=action,
             prior_status=prior_status or self._status_value(server_name),
             cancelled_request_count=cancelled,
-            active_task_count=len(self._client_manager.get_active_tasks(server_name)),
+            active_task_count=active_tasks,
             cancelled_task_count=tasks.cancelled,
             skipped_task_count=tasks.skipped,
             message=str(refusal),
@@ -4334,15 +4338,6 @@ class GatewayTools:
         ok, cancelled, errors = await self._client_manager.restart_server(
             config, force=force, task_counts=tasks
         )
-        if errors and isinstance(errors[0], StartRefusal):
-            return self._start_refused_output(
-                server_name,
-                "restart",
-                errors[0],
-                prior_status=prior_status,
-                tasks=tasks,
-                cancelled=cancelled,
-            )
         if ok:
             refusal = await self._recheck_start(server_name, "restart")
             if refusal is not None:
@@ -4351,7 +4346,20 @@ class GatewayTools:
                 refusal.cancelled_task_count += tasks.cancelled
                 refusal.skipped_task_count += tasks.skipped
                 return refusal
+        # Read after the last await, like the answer's new status: what is active
+        # now. A restart refused before its teardown leaves the instance, and
+        # its tasks, as they were.
         active_tasks_after = len(self._client_manager.get_active_tasks(server_name))
+        if errors and isinstance(errors[0], StartRefusal):
+            return self._start_refused_output(
+                server_name,
+                "restart",
+                errors[0],
+                prior_status=prior_status,
+                tasks=tasks,
+                cancelled=cancelled,
+                active_tasks=active_tasks_after,
+            )
         failed = None if ok else self._failed_start(server_name)
         return self._lifecycle_output(
             ok=ok,

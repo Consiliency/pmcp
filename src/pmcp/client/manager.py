@@ -3422,7 +3422,13 @@ class ClientManager:
         if isinstance(failure, _StartInterrupted):
             return overtaken(f"Failed to connect to {server_name}: {_INTERRUPTED}")
         if isinstance(failure, _StartDenied):
-            return overtaken(failure.refusal)
+            # Raised again to be caught by its type: `failure` may be any
+            # exception, and the text guard lets nothing be read off one
+            # (tests/test_exception_text_sinks.py).
+            try:
+                raise failure
+            except _StartDenied as denied:
+                return overtaken(denied.refusal)
         if isinstance(failure, _ConfigReplaced):
             return replaced()
         if failure is not None:
