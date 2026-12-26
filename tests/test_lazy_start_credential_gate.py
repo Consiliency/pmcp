@@ -993,10 +993,16 @@ def test_a_call_that_resolves_its_key_during_the_stop_is_refused(
 
 
 async def _calls_in_one_start(
-    host: Host, manager: ClientManager, tools: GatewayTools, calls: int
+    host: Host,
+    manager: ClientManager,
+    tools: GatewayTools,
+    calls: int,
+    *,
+    tool: str = TOOL,
+    store: str = "UNRELATED=x\n",
 ) -> tuple[list[asyncio.Task[Any]], asyncio.Event]:
-    """That many calls waiting for one start, whose key was deleted while it
-    connects. The connect goes on when the event is set."""
+    """That many calls waiting for one start, whose key was deleted (or what
+    ``store`` says) while it connects. It goes on when the event is set."""
     connecting, release = asyncio.Event(), asyncio.Event()
     connect = manager._connect_with_retry
 
@@ -1017,10 +1023,10 @@ async def _calls_in_one_start(
 
     manager.ensure_connected = counted  # type: ignore[method-assign]
     for _ in range(calls):
-        waiting.append(asyncio.create_task(_invoke(tools)))
+        waiting.append(asyncio.create_task(_invoke(tools, tool)))
     await connecting.wait()
     await eventually(lambda: joined == calls)
-    host.write_store("UNRELATED=x\n")
+    host.write_store(store)
     return waiting, release
 
 
@@ -2234,6 +2240,270 @@ def test_a_registration_that_does_not_say_which_keys_does_not_start(
         assert "gateway.refresh" in out.next_step
         assert KEY not in out.model_dump_json()
         assert npx.spawns() == []
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+# --------------------------------------------------------------------------- #
+# browser-use, which may run with another key than the deleted one
+# --------------------------------------------------------------------------- #
+
+
+_OURS, _OTHER = "OPENAI_API_KEY", "ANTHROPIC_API_KEY"
+_BROWSER = {"server_name": "browser-use"}
+
+
+@pytest.fixture
+def browser(host: Host, monkeypatch: pytest.MonkeyPatch) -> Host:
+    """browser-use, which may run with either key and is given the first."""
+    for key in (_OURS, _OTHER):
+        monkeypatch.delenv(key, raising=False)
+    overlay = host.home / ".pmcp" / "manifest.yaml"
+    overlay.parent.mkdir()
+    entry = {**_BRIGHT, "requires_api_key": True, "env_var": _OURS}
+    overlay.write_text(_overlay(servers={"browser-use": entry}))
+    host.write_store(f"{_OURS}={KEY}\n{_OTHER}={KEY2}\n")
+    _start(host)
+    return host
+
+
+async def _browser_call(
+    host: Host, store: str
+) -> tuple[ClientManager, GatewayTools, asyncio.Task[Any], asyncio.Event]:
+    """A tool call that starts browser-use, and what is stored meanwhile."""
+    manager = ClientManager(project_root=host.root)
+    tools = _tools(manager, host)
+    assert (await tools.refresh({"reason": "test"})).ok
+    (call,), release = await _calls_in_one_start(
+        host, manager, tools, 1, tool="browser-use::search", store=store
+    )
+    return manager, tools, call, release
+
+
+def test_a_key_deleted_during_a_start_counts_although_another_would_do(
+    browser: Host, npx: Npx
+) -> None:
+    async def scenario() -> None:
+        manager, tools, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        release.set()
+        out = await call
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert "The running instance was stopped" in out.errors[0]
+        assert out.next_step.startswith("gateway.connect_server(")
+        assert "browser-use" not in manager.get_connected_configs()
+        assert KEY not in out.model_dump_json() and KEY2 not in out.model_dump_json()
+
+        assert (await tools.connect_server(_BROWSER)).ok
+        running = manager.get_connected_configs()["browser-use"]
+        assert _OURS not in _env(running)
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_later_restart_is_not_undone_for_the_deleted_key(
+    browser: Host, npx: Npx, force: bool
+) -> None:
+    """It needs no stop: it starts the server without that key, and lasts."""
+
+    async def scenario() -> None:
+        manager, tools, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        asked = _announce(manager, "restart_server")
+        asking = asyncio.create_task(tools.restart_server({**_BROWSER, "force": force}))
+        await asyncio.wait_for(asked.wait(), timeout=10)  # a hang guard
+        release.set()
+        assert (await asking).ok
+        await call
+        running = manager.get_connected_configs()["browser-use"]
+        assert manager.is_server_online("browser-use")
+        assert _OURS not in _env(running)
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_the_stop_for_a_deleted_key_is_only_for_the_instance_that_has_it(
+    browser: Host, npx: Npx
+) -> None:
+    """A restart has replaced it: nothing is stopped, and nothing refused."""
+
+    async def scenario() -> None:
+        manager = ClientManager(project_root=browser.root)
+        tools = _tools(manager, browser)
+        assert (await tools.connect_server(_BROWSER)).ok
+        old = manager.get_connected_configs()["browser-use"]
+        browser.write_store(f"{_OTHER}={KEY2}\n")
+        assert (await tools.restart_server(_BROWSER)).ok
+        assert not (await manager.disconnect_server("browser-use", judged=old))[0]
+        assert manager.is_server_online("browser-use")
+        new = manager.get_connected_configs()["browser-use"]
+        assert (await manager.disconnect_server("browser-use", judged=new))[0]
+        assert not manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+async def _start_browser(tools: GatewayTools, starter: str) -> Any:
+    if starter == "invoke":
+        return await _invoke(tools, "browser-use::search")
+    return await getattr(tools, f"{starter}_server")(_BROWSER)
+
+
+async def _held_browser_start(
+    host: Host, starter: str
+) -> tuple[ClientManager, GatewayTools, asyncio.Task[Any], asyncio.Event]:
+    """browser-use starting with a key that is deleted meanwhile."""
+    manager = ClientManager(project_root=host.root)
+    tools = _tools(manager, host)
+    assert (await tools.refresh({"reason": "test"})).ok
+    connecting, release = asyncio.Event(), asyncio.Event()
+    connect = manager._connect_with_retry
+
+    async def held(*args: Any, **kwargs: Any) -> None:
+        if not connecting.is_set():
+            connecting.set()
+            await release.wait()
+        await connect(*args, **kwargs)
+
+    manager._connect_with_retry = held  # type: ignore[method-assign]
+    first = asyncio.create_task(_start_browser(tools, starter))
+    await asyncio.wait_for(connecting.wait(), timeout=10)  # a hang guard
+    host.write_store(f"{_OTHER}={KEY2}\n")
+    return manager, tools, first, release
+
+
+@pytest.mark.parametrize("starter", ["invoke", "connect", "restart"])
+@pytest.mark.parametrize("later_call", [False, True])
+def test_the_stop_for_a_deleted_key_does_not_undo_a_restart_that_waits(
+    browser: Host, npx: Npx, starter: str, later_call: bool
+) -> None:
+    """The restart was asked for before the check, and so before the check of
+    a call that is later than the restart."""
+
+    async def scenario() -> None:
+        manager, tools, first, release = await _held_browser_start(browser, starter)
+        later: list[asyncio.Task[Any]] = []
+        async with manager._lifecycle_lock:  # another server's work
+            asked = _announce(manager, "restart_server")
+            restarting = asyncio.create_task(tools.restart_server(_BROWSER))
+            await asyncio.wait_for(asked.wait(), timeout=10)
+            if later_call:
+                waiting = _announce(manager, "ensure_connected")
+                later.append(asyncio.create_task(_start_browser(tools, "invoke")))
+                await asyncio.wait_for(waiting.wait(), timeout=10)
+            release.set()
+            await eventually(lambda: manager.is_server_online("browser-use"))
+        assert (await restarting).ok
+        await asyncio.gather(first, *later, return_exceptions=True)
+        assert manager.is_server_online("browser-use")
+        assert _OURS not in _env(manager.get_connected_configs()["browser-use"])
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("starter", ["invoke", "connect"])
+def test_a_connect_that_joined_a_start_with_a_deleted_key_leaves_the_server_up(
+    browser: Host, npx: Npx, starter: str
+) -> None:
+    """The connect was asked for after the deletion, so it has not that key.
+    What it answers is true once everything has settled."""
+
+    async def scenario() -> None:
+        manager, tools, first, release = await _held_browser_start(browser, starter)
+        asked = _announce(manager, "connect_server")
+        asking = asyncio.create_task(tools.connect_server(_BROWSER))
+        await asyncio.wait_for(asked.wait(), timeout=10)
+        release.set()
+        out = await asking
+        assert not (await first).ok
+        assert out.ok
+        assert manager.is_server_online("browser-use")
+        assert _OURS not in _env(manager.get_connected_configs()["browser-use"])
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("starter", ["connect", "restart"])
+def test_a_connect_or_restart_does_not_keep_a_key_deleted_during_its_start(
+    browser: Host, npx: Npx, starter: str
+) -> None:
+    async def scenario() -> None:
+        manager, _tools_, first, release = await _held_browser_start(browser, starter)
+        release.set()
+        out = await first
+        assert not out.ok and out.auth_state == "missing_auth"
+        assert out.action == starter
+        assert "browser-use" not in manager.get_connected_configs()
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("has", ["only the other key", "the key in the project too"])
+def test_a_start_that_loses_no_key_goes_on(browser: Host, npx: Npx, has: str) -> None:
+    async def scenario() -> None:
+        only = f"{_OTHER}={KEY2}\n"
+        if has == "only the other key":
+            browser.write_store(only)
+        else:  # it takes the deleted one's place, as after a restart
+            (browser.root / ".env").write_text(f"{_OURS}={KEY2}\n")
+        manager, _tools_, call, release = await _browser_call(browser, only)
+        release.set()
+        assert (await call).ok
+        assert manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        pytest.param(f"{_OURS}={KEY}\n", id="the other key deleted"),
+        pytest.param(f"{_OURS}={KEY}\n{_OTHER}=new\n", id="the other key replaced"),
+        pytest.param(None, id="unreadable"),
+    ],
+)
+def test_a_start_whose_own_key_is_not_known_to_be_deleted_goes_on(
+    browser: Host, npx: Npx, store: str | None
+) -> None:
+    async def scenario() -> None:
+        manager, _tools_, call, release = await _browser_call(browser, store or "")
+        if store is None:
+            browser.store.unlink()
+            browser.store.mkdir()
+        release.set()
+        assert (await call).ok
+        assert manager.is_server_online("browser-use")
+        await manager.disconnect_all()
+
+    _run(scenario())
+
+
+def test_a_busy_server_with_the_deleted_key_is_not_reported_as_stopped(
+    browser: Host, npx: Npx, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        manager, _tools_, call, release = await _browser_call(
+            browser, f"{_OTHER}={KEY2}\n"
+        )
+        with monkeypatch.context() as busy:
+            busy.setattr(manager, "get_pending_requests", lambda *_args: [object()])
+            release.set()
+            out = await call
+        assert not out.ok
+        assert "stopped" not in out.errors[0]
+        assert "still uses the removed credential" in out.next_step
+        assert manager.is_server_online("browser-use")
         await manager.disconnect_all()
 
     _run(scenario())

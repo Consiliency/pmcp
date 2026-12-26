@@ -1838,6 +1838,60 @@ class GatewayTools:
             raise _LazyStartRefused(
                 await self._stop_without_credential(server_name, failure, force=False)
             )
+        if not self._other_credential_options(server_name) or not self._key_is_gone(
+            running
+        ):
+            return
+        # Another key would do as well (browser-use), but this process has the
+        # deleted one. Unlike above, a restart or connect is not refused for
+        # want of a key, so none may be undone: only this instance is stopped.
+        logger.warning(f"Stopping {server_name}: its key was deleted")
+        output = await self._stop_without_credential(
+            server_name,
+            self._deleted_key_failure(server_name),
+            force=False,
+            judged=running,
+        )
+        now = self._client_manager.get_connected_configs().get(server_name)
+        if now is None or now is running:
+            raise _LazyStartRefused(output)
+
+    def _deleted_key_failure(self, server_name: str) -> LifecycleServerOutput:
+        """The answer to whoever started a server with a key that was deleted
+        meanwhile, while another one would do."""
+        message = (
+            f"The key that server '{server_name}' was started with was deleted "
+            "meanwhile."
+        )
+        gating = _GATING_TOOL_CALL.set(True)
+        try:
+            return self._lifecycle_output(
+                ok=False,
+                server=server_name,
+                action="connect",
+                prior_status=self._status_value(server_name),
+                message=message,
+                errors=[message],
+                auth_state="missing_auth",
+                auth_event="missing_credential",
+                next_step=(
+                    f"gateway.connect_server(server_name='{server_name}') starts it "
+                    "without that key."
+                ),
+            )
+        finally:
+            _GATING_TOOL_CALL.reset(gating)
+
+    def _key_is_gone(self, config: ResolvedServerConfig) -> bool:
+        """Was ``config`` given a stored key that its lookup does not find any
+        more? Not when that cannot be told: a store may be unreadable."""
+        if config.credential_lookup is None:
+            return False
+        try:
+            current, found = with_current_credential(config, self._project_root)
+        except CredentialUnavailableError:
+            return False
+        return not found and config.credential_sources != current.credential_sources
 
     async def _recheck_start(
         self, server_name: str, action: Literal["connect", "restart"]
@@ -3977,9 +4031,25 @@ class GatewayTools:
                 next_step=next_step,
             )
 
-        errors = await self._client_manager.connect_server(config)
+        others = self._other_credential_options(server_name)
+        rank: dict[str, Any] = {"request": next_lifecycle_request()} if others else {}
+        errors = await self._client_manager.connect_server(config, **rank)
         if not errors:
             refusal = await self._recheck_start(server_name, "connect")
+            if others and not self._client_manager.is_server_online(server_name):
+                # It joined a start with a key that was deleted, and that was
+                # stopped for it, here or by whoever began it. Without that key,
+                # this connect starts the server itself, unless a later request
+                # has stopped it.
+                if self._key_is_gone(config) or not self._check_any_api_key_available(
+                    others
+                ):
+                    refusal = refusal or self._deleted_key_failure(server_name)
+                else:
+                    refusal = None
+                    errors = await self._client_manager.connect_server(config, **rank)
+                    if not errors:
+                        refusal = await self._recheck_start(server_name, "connect")
             if refusal is not None:
                 refusal.prior_status = prior_status
                 return refusal
@@ -4119,6 +4189,7 @@ class GatewayTools:
         failure: LifecycleServerOutput,
         *,
         force: bool,
+        judged: ResolvedServerConfig | None = None,
     ) -> LifecycleServerOutput:
         """Stop a running server whose required credential is now MISSING.
 
@@ -4141,6 +4212,9 @@ class GatewayTools:
         Only ``missing_auth``: a typed ``credential_unavailable`` (an
         unreadable store) leaves the running instance up (plan 3.5), and a
         policy or package refusal is not a credential answer.
+
+        ``judged``: only the instance that runs with this very config is
+        stopped (`ClientManager.disconnect_server`).
         """
         if failure.auth_state != "missing_auth":
             return failure
@@ -4149,9 +4223,14 @@ class GatewayTools:
         # is not reported as an instance that was running.
         running = self._is_running(server_name)
         tasks = TaskCancelCounts()
+        only: dict[str, Any] = {} if judged is None else {"judged": judged}
         disconnected, cancelled, error = await self._client_manager.disconnect_server(
-            server_name, force=force, task_counts=tasks
+            server_name, force=force, task_counts=tasks, **only
         )
+        if judged is not None and isinstance(error, SupersededEntry):
+            # Another request has ended the instance already.
+            failure.new_status = self._status_value(server_name)
+            return failure
         if disconnected and running:
             # This server's registration only: pruning to "every other lazy
             # name" also reached the start of a server that is no longer a
