@@ -1,5 +1,8 @@
 # Detailed plan: harden the HTTP auth surface — JWKS amplifier (S-07), JWKS fetch timeout (S-08), metadata Host reflection (S-10)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#325; S-09 in
+> Consiliency/pmcp#281). Unticked boxes below were never updated.
+
 ## Task
 Fix the remainder of the 2026-09-01 codebase review finding tracked in Consiliency/pmcp#231: three defects on the HTTP auth surface (the gateway's trust boundary), where the dangerous direction is failing OPEN.
 

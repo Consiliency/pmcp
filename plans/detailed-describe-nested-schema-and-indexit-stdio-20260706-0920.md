@@ -1,5 +1,8 @@
 # Detailed plan: fix gateway.describe nested-schema fidelity (#87) + index-it-mcp stdio transport & pilot docs (#89), ship v1.19.1
 
+> **Status (2026-12-26):** shipped in 1.19.1 (Consiliency/pmcp#90). Unticked
+> boxes below were never updated.
+
 > **Plan Mode was NOT active** when this was produced — planning artifact only, no implementation begun.
 
 ## Task

@@ -2,6 +2,8 @@
 
 This is the T1/T2 contract for C15, EC-TASKS-1–3 and EC-DESIGN-4. OQ5 selects an interactive researcher who collects or cancels a noninteractive job by T1 gateway handle, then uses T2's native host task UI. Separately enabled persistence retains post-policy terminal results for at most 24 hours from completion. T1 needs MODERN and R3/C5; only interactive Tasks need ELICIT. The phase does not close with T1 alone.
 
+**Status:** design only. PMCP has no `gateway.job_*` tools, no native modern Tasks route, no durable task store and no `pmcp tasks` command. The existing `gateway.tasks_*` tools work with handshake-era servers only.
+
 ## Binding and independent gates
 
 Pin ext-tasks commit `cc9aaac1047a9440b07486e38f37060bbebeef4c`, [2026-07-28 Tasks](https://github.com/modelcontextprotocol/ext-tasks/blob/cc9aaac1047a9440b07486e38f37060bbebeef4c/specification/2026-07-28/tasks.md), with core `2026-07-28` at `a9a45238191648195b4ebff61afe88d9dfdc0a8b` as pinned by the [adapter](mcp-downstream-adapter.md). Unknown revisions are disabled. Extension name alone does not pin a revision. The source's creation TypeScript and JSON put task fields at the result's top level; its prose referring to an embedded `task.taskId` is inconsistent. This contract follows the explicit `CreateTaskResult = Result & Task` shape, not a nested `task` wrapper.

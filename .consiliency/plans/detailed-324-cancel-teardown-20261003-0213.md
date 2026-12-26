@@ -1,5 +1,8 @@
 # Detailed plan: a cancelled caller keeps its cancellation through every teardown, and the teardown still completes
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#345). Unticked boxes below
+> were never updated.
+
 > Written on main `89559db` (dev0, a team host), worktree `pmcp-324`, branch
 > `plan/324-cancel-teardown`; since round 6 re-measured on main `c9206a9`
 > (merged into the branch; it includes Consiliency/pmcp#337,

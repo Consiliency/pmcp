@@ -1,5 +1,8 @@
 # Detailed plan: ask the server its own version
 
+> **Status (2026-12-26):** superseded. Consiliency/pmcp#159 removed the
+> automatic update notices. Unticked boxes below were never updated.
+
 ## Task
 
 Fix Consiliency/pmcp#150 — the gateway fabricates "update available" notices, or hides real ones — by asking each server to report its own version, using the identical command pmcp uses to launch it.

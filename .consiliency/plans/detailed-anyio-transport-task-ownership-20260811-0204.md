@@ -1,5 +1,8 @@
 # Detailed plan: per-client task ownership of remote transport teardown
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#137). Unticked boxes below
+> were never updated.
+
 ## Task
 
 `ManagedClient.sse_exit_stack` is an `AsyncExitStack` entered in one task and

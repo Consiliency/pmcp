@@ -7,6 +7,9 @@ roadmap_sha256: d782a5a408ecfb6e749333986d8a06ba6921be50ebd94ad5a4082537f6998289
 
 # P2: Gateway runtime parity on mcp 2.x
 
+> **Status (2026-12-26):** shipped in 2.0.0 (Consiliency/pmcp#129). Unticked
+> boxes below were never updated.
+
 ## Context
 
 Every fact below was read this session from source: the worktree at `main` `51b9806`

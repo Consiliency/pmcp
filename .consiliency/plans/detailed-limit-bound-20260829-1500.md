@@ -1,5 +1,8 @@
 # Detailed plan: bound `max_tools_per_server`, and stop the code arguing against it
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#208). Unticked boxes below
+> were never updated.
+
 > **Revision 2 (2026-08-29).** Boarded 3 AGREE, no blocking defects. Three
 > corrections applied, one of them a **misattributed citation of mine** that
 > argued the opposite of what the source says.

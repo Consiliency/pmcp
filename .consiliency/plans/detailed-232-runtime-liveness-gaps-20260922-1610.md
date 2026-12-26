@@ -1,5 +1,8 @@
 # Detailed plan: close the three server-hang runtime gaps in the client manager (C-01, C-02, C-04 of Consiliency/pmcp#232)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#286, Consiliency/pmcp#321).
+> Unticked boxes below were never updated.
+
 ## Task
 
 Fix the remainder of the 2026-09-01 codebase-review finding cluster in

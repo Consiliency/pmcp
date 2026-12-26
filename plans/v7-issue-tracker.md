@@ -1,5 +1,10 @@
 # PMCP v7 Issue Tracker
 
+> **Status (2026-12-26):** the v7 phases shipped in 1.14.0, with follow-ups in
+> v8. The ☐ marks were never updated and do not mean open. Two rows were not
+> built: AUTH-P3 was skipped on purpose, and the gateway has no tenants
+> (AUTH-P1a; Consiliency/pmcp#607 dropped the unused path).
+
 Maps every finding from `plans/codebase-review-2026-06-15.md` to its phase in
 `specs/phase-plans-v7.md`. Status legend: ☐ open · ◐ in progress · ☑ done.
 Severity from the review. "Confirmed" = reproduced at runtime or at source during review.

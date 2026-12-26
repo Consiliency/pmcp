@@ -1,5 +1,8 @@
 # Detailed plan: fix detect_package_type's package-identity collisions
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#184, Consiliency/pmcp#185).
+> Unticked boxes below were never updated.
+
 ## Task
 
 Close Consiliency/pmcp#180. `detect_package_type` returns a package **name**

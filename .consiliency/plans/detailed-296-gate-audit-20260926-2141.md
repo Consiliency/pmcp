@@ -1,5 +1,8 @@
 # Detailed plan: record `tools/call` gate rejections in the scoped-advisor audit, without argument values
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#306). Unticked boxes below
+> were never updated.
+
 > **Revision 5 (2026-09-27), on main `876fd33`.**
 > Consiliency/pmcp#296, the prerequisite for piece B (`extra="forbid"`) of
 > Consiliency/pmcp#236. The change is **embedded, not described**: the five

@@ -1,5 +1,13 @@
 # PMCP phase plans v13 — trust boundaries
 
+> **Status (2026-12-26):** shipped in 3.0.0 (Consiliency/pmcp#240,
+> Consiliency/pmcp#242, Consiliency/pmcp#246, Consiliency/pmcp#249,
+> Consiliency/pmcp#254). The four issues listed below as open are closed:
+> Consiliency/pmcp#247 by Consiliency/pmcp#255, Consiliency/pmcp#248 by
+> Consiliency/pmcp#256, Consiliency/pmcp#252 by Consiliency/pmcp#258 and
+> Consiliency/pmcp#253 by Consiliency/pmcp#282. Unticked boxes below were never
+> updated.
+
 > **Revision 2 (2026-09-08).** Boarded 3x DISAGREE. Seven real defects, fixed below.
 > The load-bearing ones: the DAG claimed CONSENT and PKGID "share no files" while both
 > list `policy/policy.py`; an unapproved project overlay that *adds* a server (rather

@@ -3,47 +3,55 @@
 G removes both legacy registry writers from `docker.yml` (workflow 219424499),
 which becomes a read-only pull-request build with `contents: read`, no login,
 literal `push: false` and no cache export, and adds a guarded replacement whose
-registry writes are all disabled by default. `image.yml` listens only to
-completed `Test` runs on `main`; its `gate` job opens only when the repository
-variable `PMCP_IMAGE_PUBLISH` is exactly `enabled`, `verify-upstream` re-checks
-the Test run identity, attempt and `ci-required` result through the API before
-any candidate checkout, `build-smoke` builds one OCI archive and smokes it
-locally, and only `promote-main` holds `packages: write`, writing the immutable
-`sha-<40 lowercase hex>` tag and then moving `main`. Tag mode is implemented but
-has no caller. `image-watch.yml` keeps a weekly read-only observation of both
-the legacy run inventory and the registry. Nothing here authorizes activation:
-the variable stays unset until the owner procedure below is complete.
+registry writes are all disabled by default. `image.yml` listens only to completed
+`Test` runs on `main`; its `gate` job opens only when the repository variable
+`PMCP_IMAGE_PUBLISH` is exactly `enabled`, `verify-upstream` re-checks the Test
+run identity, attempt and `ci-required` result through the API before any
+candidate checkout, `build-smoke` builds one OCI archive and smokes it locally,
+and only `promote-main` holds `packages: write`, writing the immutable
+`sha-<40 lowercase hex>` tag and then moving `main`. While the gate is closed,
+`verify-upstream` and `build-smoke` still run after each successful push run of
+`Test` on `main`; only `promote-main` is skipped. Tag mode is implemented but has
+no caller. `image-watch.yml` runs weekly and is read-only. Until the baseline
+files of step 9 are committed, it reads neither the run inventory nor the
+registry: it reports `NO_BASELINE` and passes. After that it compares both with
+the baselines. Nothing here authorizes activation: the variable stays unset until
+the owner procedure below is complete.
 
 Run `python scripts/image_cutover_inventory.py --output <fresh-evidence.json>`
-using the existing authenticated gh reader. The correct old Docker workflow ID
-is 219424499, path .github/workflows/docker.yml, repository ID 1123923171. The tool
+using the existing authenticated gh reader. The correct old Docker workflow ID is
+219424499, path .github/workflows/docker.yml, repository ID 1123923171. The tool
 checks those identities and enumerates every unfiltered page twice back to back.
-It checks counts and unique IDs, records actual status/attempt/SHA/conclusion, and selects every
-non-pull_request status other than completed. It deliberately has no event,
-status, date or search filter: filtered Actions queries can cap at 1000 results.
-Both passes must have identical run IDs, attempts, SHAs, events, actual statuses
-and conclusions. Missing or malformed terminal conclusions are incomplete.
-Changed totals, duplicate/missing entries, API failures or incomplete evidence
-fail closed. An unknown nonterminal status is a blocker. No cancellation or
-registry API write is implemented. Cancellation requested is never terminal
-quiescence. The report always says activation_allowed=false, even if drained.
-Use a fresh output path: an existing path is refused, and a new incomplete placeholder is written
-before querying, so a crash cannot leave a prior successful report in that path.
-Two matching passes are bounded point observations, not an atomic snapshot or
-cryptographic replay prevention: an operator replay can still land after each
-run's position is read in the second pass. If the passes differ, repeat the whole
-inventory until stable; PR runs are never excluded from the comparison. The final
-pre-activation rescan and prohibited-replay detection remain mandatory.
+It checks counts and unique IDs, records actual status/attempt/SHA/conclusion, and
+selects every non-pull_request status other than completed. It deliberately has no
+event, status, date or search filter: filtered Actions queries can cap at 1000
+results. Both passes must return identical records for every run: ID, attempt,
+SHA, event, status, conclusion, creation time, start time and branch. Missing or
+malformed terminal conclusions are incomplete. Changed totals, duplicate/missing
+entries, API failures or incomplete evidence fail closed. An unknown nonterminal
+status is a blocker. No cancellation or registry API write is implemented.
+Cancellation requested is never terminal quiescence. The report always says
+activation_allowed=false, even if drained. Use a fresh output path: an existing
+path is refused, and a new incomplete placeholder is written before querying, so a
+crash cannot leave a prior successful report in that path. Two matching passes are
+bounded point observations, not an atomic snapshot or cryptographic replay
+prevention: an operator replay can still land after each run's position is read in
+the second pass. If the passes differ, the script repeats the whole inventory, up
+to three times in all. If it is still unstable, the report is incomplete: run it
+again; PR runs are never excluded from the comparison. The final pre-activation
+rescan and prohibited-replay detection remain mandatory.
 
 `complete=true` means complete enumeration only. A drain observation needs a
 stable complete inventory, exit 0 and an empty `non_pr_not_completed`, and none
 of these authorizes activation.
 
-After G merges, record its exact merge SHA and cutover timestamp, run the complete
-inventory, handle outstanding runs through the owner procedure, then repeat until
-every non-PR run is actually completed. Capture a fresh complete inventory again
-immediately before activation. Earlier preliminary inventories cannot substitute
-for this post-cutover sequence. Retain all IDs/attempts/SHA/status/conclusions.
+G merged on 2026-11-03 as `70abe2390614e974e78a3781efa7701f24ccaa22`
+(Consiliency/pmcp#463); the cutover timestamp is that pull request's merge time,
+2026-11-03T18:41:32Z. Run the complete inventory, handle outstanding runs through
+the owner procedure, then repeat until every non-PR run is actually completed.
+Capture a fresh complete inventory again immediately before activation. Earlier
+preliminary inventories cannot substitute for this post-cutover sequence. Retain
+all IDs/attempts/SHA/status/conclusions.
 
 Separately read and verify registry manifest digests or verified absence for all
 tags each legacy run could write. The effective metadata-action inventory at pin
@@ -72,7 +80,7 @@ The [GitHub workflow-run API reference](https://docs.github.com/en/rest/actions/
 
 ## Guarded cutover evidence (G)
 
-Spec: `plan-accepted-v3.md` (sha256 `3f4a3a828f0ccd05f64261d01a9736f8c1a0db60f89e0db6dc5a5c84b8af1b51`): the accepted plan plus president re-check 1 amendments PA-1a..PA-1d, PA-2a and PA-3a, and the Consiliency/pmcp#463 round-1 amendment PA-4. Nothing in this section authorizes activation, a settings change, a tag, a release or a registry write.
+Spec: `plan-accepted-v3.md` (not in this repository; sha256 `3f4a3a828f0ccd05f64261d01a9736f8c1a0db60f89e0db6dc5a5c84b8af1b51`): the accepted plan plus president re-check 1 amendments PA-1a..PA-1d, PA-2a and PA-3a, and the Consiliency/pmcp#463 round-1 amendment PA-4. Nothing in this section authorizes activation, a settings change, a tag, a release or a registry write.
 
 ### Design as built
 
@@ -93,11 +101,11 @@ The curl/wget clause reads step text as bash does: words split at unquoted blank
 
 ### The skopeo pin
 
-Both copies (the `build-smoke` load in `image.yml` and `SKOPEO_IMAGE` in `image_publish.py`, asserted identical by a test) pin `quay.io/skopeo/stable@sha256:c0ee1f4edca5c01cb8d5611124f92f3cc47196ecab68aee5d0f90834e00574d5`, the OCI index of the never-overwritten `v1.22.3-immutable` tag (linux/amd64 manifest `sha256:ab4c269c9e2bd11affe2666b860fb651a15afec121c15986b052b02e09d86239`). On 2026-11-01 a registry GET of `manifests/v1.22.3-immutable` returned that `Docker-Content-Digest` (body hash equal), and the tag history held one entry with no end. The r4 pin `cb18e3dd…` returned 404 because the plain version tags are rebuilt every weekday. There is no fallback; an unpullable pin fails `build-smoke` closed. A local no-publish rehearsal with this pin (buildx OCI build, `oci-inspect`, skopeo 1.22.3 load, smoke) returned `{"real_downstream_response": true, "uid": 1000}`.
+Both copies (the `build-smoke` load in `image.yml` and `SKOPEO_IMAGE` in `image_publish.py`, asserted identical by a test) pin `quay.io/skopeo/stable@sha256:c0ee1f4edca5c01cb8d5611124f92f3cc47196ecab68aee5d0f90834e00574d5`, the OCI index of the never-overwritten `v1.22.3-immutable` tag (linux/amd64 manifest `sha256:ab4c269c9e2bd11affe2666b860fb651a15afec121c15986b052b02e09d86239`). On 2026-11-01 a registry GET of `manifests/v1.22.3-immutable` returned that `Docker-Content-Digest` (body hash equal), and the tag history held one entry with no end. The r4 pin `cb18e3dd…` returned 404 because the plain version tags are rebuilt every weekday. There is no fallback; an unpullable pin fails `build-smoke` closed. A local no-publish rehearsal with this pin (buildx OCI build, `oci-inspect`, skopeo 1.22.3 load, smoke) returned `{"real_downstream_response": true, "uid": 1000}`. That output is shortened: `smoke` also prints `config_digest`.
 
 ### Negative controls
 
-Each control ran in a scratch copy of `scripts/`, `tests/`, `.github/` and `.consiliency/`; a control is killed when its targeted tests fail. `TestCheckerEntryPoint::test_the_unmutated_tree_exits_zero` and `::test_a_base_with_no_merge_base_exits_non_zero` fail in any scratch copy (it is not a git repository) and are excluded from the counts. `D1-*` rows ran against the re-check 1 detector; `D1-*-r1` rows re-ran them against the PR round-1 detector, and `NC-*` rows are the round-1 controls. Edit definitions are kept beside the results as `negctl-edits/<control>.json`.
+Each control ran in a scratch copy of `scripts/`, `tests/`, `.github/` and `.consiliency/`; a control is killed when its targeted tests fail. `TestCheckerEntryPoint::test_the_unmutated_tree_exits_zero` and `::test_a_base_with_no_merge_base_exits_non_zero` fail in any scratch copy (it is not a git repository) and are excluded from the counts. `D1-*` rows ran against the re-check 1 detector; `D1-*-r1` rows re-ran them against the PR round-1 detector, and `NC-*` rows are the round-1 controls. Edit definitions were kept beside the results as `negctl-edits/<control>.json`; they are not in this repository.
 
 | control | file | result | failing tests | examples |
 |---|---|---|---|---|
@@ -307,12 +315,21 @@ The extended loop (`mutation-189.md:18-26`; a failed apply or commit is a failur
 | `image-skopeo-smoke-glued` | 1 | 1 | [image] | PASS |
 | `image-needs-reordered` | 0 | 0 | - | PASS |
 
-## 7. Owner procedure, from before merge through activation (OUT OF SCOPE for this PR)
+## 7. Owner procedure, from before merge through activation
 
-Nothing here is authorized by this plan. Every stable discrepancy halts and invokes D3. A `complete: false` (including
-bounded instability or a readback order violation) halts the step, which is retaken; by itself it is not a D3 event.
+Nothing here is authorized by this page. G merged on 2026-11-03, so steps 1 and 2 can no longer be done as pre-merge
+steps. Their baselines, the inventory `B0` and the registry readback `R0`, are not in this repository, and steps 5 to 7
+cannot run without them. Every stable discrepancy halts and invokes D3. A `complete: false` (including bounded
+instability or a readback order violation) halts the step, which is retaken; by itself it is not a D3 event.
+
+Inventories (`B0`, `B1`): `python scripts/image_cutover_inventory.py --output <new file>`, plus the flags in the step.
+Registry readbacks (`R0`, `R1`, `R2`): `python scripts/image_registry_readback.py readback --output <new file>`, plus
+`--mode drain --baseline <R0> --inventory-b0 <B0> --inventory-b1 <B1>` for R1, or
+`--mode pre-enable --baseline <R1>` for R2. An existing output path is refused. `GITHUB_TOKEN` is used if it is set.
+Exit 0 means complete with no stop and, for an inventory, no unfinished non-PR run.
+
 1. **Pre-merge readbacks** (GET only): repo and org `PMCP_IMAGE_PUBLISH` are unset (an org variable applies when the
-   repo one is unset), and `actions/permissions/workflow` reports `default_workflow_permissions == read`. Record `GET repos/Consiliency/pmcp/actions/permissions/artifact-and-log-retention` (admin read) in the T3 retention-file format; steps 7.5 and 7.6 use this record, and 7.9 takes a fresh one.
+   repo one is unset), and `actions/permissions/workflow` reports `default_workflow_permissions == read`. Record `GET repos/Consiliency/pmcp/actions/permissions/artifact-and-log-retention` (admin read) as exactly `{"schema": 1, "source": "repos/Consiliency/pmcp/actions/permissions/artifact-and-log-retention", "read_at": "<ISO 8601 time with offset>", "days": <int>, "maximum_allowed_days": <int>}` (8 <= `days` <= `maximum_allowed_days` <= 400); steps 7.5 and 7.6 use this record, and 7.9 takes a fresh one.
 2. **Pre-merge baselines**, taken as late as possible with main frozen until G merges: first a stable, complete
    inventory `B0`, then, only after B0 is stable, a complete registry readback `R0`. Both are produced by the G head's
    scripts from a read-only detached checkout of the pushed PR head, so the new fields exist. Before applying the label, confirm that `R0.started_at` is after `B0.finished_at` and retake R0 if it is not; R0 cannot be retaken after the merge. The owner applies
@@ -320,20 +337,20 @@ bounded instability or a readback order violation) halts the step, which is reta
 3. **Record** the G merge SHA and merge timestamp `T`.
 4. **Standing prohibitions**, permanent (they do not expire at activation): no deletion of Docker runs; no rerun of any
    pre-G run of 219424499; no `v*` tag on a commit whose `docker.yml` still has `on.push`; release tags only on commits
-   containing E, F and G. An unexplained missing run ID is a detection event.
+   containing G (`70abe23`), which is later on `main` than E and F. An unexplained missing run ID is a detection event.
 5. **First post-merge diff:** `--mode pre-merge --baseline B0 --merge-time T --retention-file <7.1 record>` must show no stop; its `expired_ids` are kept with the evidence, and step 6's diff against B0 passes the same flag.
 6. **Drain:** repeat the whole inventory until it is stable, complete, exit 0 and has an empty `non_pr_not_completed`.
    Outstanding runs go through the owner; tooling cancels nothing. Keep the result as `B1`, and take R1 only after it.
    B1 must pass `drained` acceptance and diff against B0 as in step 5.
-7. **Post-drain readback** `R1 --mode drain --baseline R0` (with B0 and B1): T4 contract 1. The 2026-10-19 226-tag
+7. **Post-drain readback** `R1 --mode drain --baseline R0` (with B0 and B1), the `drain` contract. The 2026-10-19 226-tag
    observation is history only.
 8. **Disposable test-repo rehearsal** (local prototypes are not certification): an old-definition run across the
    cutover; the buildx OCI round trip, smoke, digest and race; "Re-run failed jobs" after a mid-promote failure, reusing
    the artifact within its 1-day retention and ending identical; a late legacy write before activation; and a late
    legacy write after the first successful promotion and readback, which `image-watch.yml` must detect.
-9. **Before enabling:** repeat step 1, including a fresh retention record. Refresh the drain baseline: take a stable, complete inventory that passes `drained` acceptance and compare it with `--mode drained --baseline B1 --retention-file <record>`; any stop invokes D3; from here on this inventory is B1. Immediately afterwards, take the final stable inventory `--mode drained --baseline B1` without `--retention-file` (#443 item 3): every missing ID stops and invokes D3, even one older than the horizon, and after the D3 issue records such a stop the owner may repeat this step from the refresh. Then read back `R2 --mode pre-enable --baseline R1` (contract 2); commit B1, R2 and the record as `inventory-B1.json`, `registry-R2.json` and `retention.json` under `.consiliency/evidence/image-baselines/` by an owner-merged PR; bind the exact source, review and CI.
+9. **Before enabling:** confirm that Consiliency/pmcp#472 is done. Repeat step 1, including a fresh retention record. Refresh the drain baseline: take a stable, complete inventory that passes `drained` acceptance and compare it with `--mode drained --baseline B1 --retention-file <record>`; any stop invokes D3; from here on this inventory is B1. Immediately afterwards, take the final stable inventory `--mode drained --baseline B1` without `--retention-file` (#443 item 3): every missing ID stops and invokes D3, even one older than the horizon, and after the D3 issue records such a stop the owner may repeat this step from the refresh. Then read back `R2 --mode pre-enable --baseline R1` (the `pre-enable` contract); commit B1, R2 and the record as `inventory-B1.json`, `registry-R2.json` and `retention.json` under `.consiliency/evidence/image-baselines/` by an owner-merged PR; bind the exact source, review and CI.
 10. **Enable:** the owner sets `PMCP_IMAGE_PUBLISH=enabled` (a settings change). That act is the owner's authorization
     to move `main` and create `sha-<40hex>` tags, and nothing else: no `3.0.0`, `3.0`, `latest`, version or 7-hex
     writes. The owner records who receives `image-watch.yml` failure notifications.
-11. **Post-enable:** read back the first promotion. From then on, D3 follows the 5.3 outcome rule (every `DISCREPANCY` run and the second consecutive scheduled `INCOMPLETE`) and every unexpected digest; a single `INCOMPLETE` is retaken by a `workflow_dispatch` run on `main`, without D3. At every release cut and owner review, confirm that the latest `schedule` run of `image-watch.yml` on `main` is at most 8 days old (5.3 liveness; dispatch runs do not count), and repeat the step-1 retention read; if `days` changed, refresh `retention.json` by an owner PR.
+11. **Post-enable:** read back the first promotion. From then on, D3 follows this rule (every `DISCREPANCY` run and the second consecutive scheduled `INCOMPLETE`) and every unexpected digest; a single `INCOMPLETE` is retaken by a `workflow_dispatch` run on `main`, without D3. At every release cut and owner review, confirm that the latest `schedule` run of `image-watch.yml` on `main` is at most 8 days old (dispatch runs do not count), and repeat the step-1 retention read; if `days` changed, refresh `retention.json` by an owner PR.
 12. **Tag mode:** a tag caller needs its own reviewed PR, which inherits D1 and adds no alias movement.
