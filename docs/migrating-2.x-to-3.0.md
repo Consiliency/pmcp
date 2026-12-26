@@ -1,7 +1,8 @@
 # Upgrading from 2.x to 3.0
 
-> **Archived guide.** This is the 2.x → 3.0 upgrade guide, kept as it stood for
-> 3.1.0. To upgrade from 3.x to 4.0, read [MIGRATING.md](../MIGRATING.md).
+> **Archived guide.** This is the 2.x → 3.0 upgrade guide, last extended for
+> 3.1.0, with short notes where a later release changed something. To upgrade
+> from 3.x to 4.0, read [MIGRATING.md](../MIGRATING.md).
 
 pmcp 3.0.0 is a major release because it refuses things 2.7.3 accepted. Most
 of the changes come from the v13 trust boundary described in
@@ -79,27 +80,34 @@ log is `~/.pmcp/logs/gateway.log`.
    holds the credentials pmcp stored (`pmcp.env`, mode `0600`). Start from a
    backup directory that doesn't exist yet.
 
-2. **Upgrade.** Use whichever matches how you installed pmcp:
+2. **Read [Breaking changes](#breaking-changes) before you install.** Some
+   settings that 2.7.3 accepts stop 3.0 from starting, such as an
+   [auth URL](#auth-urls-must-be-canonical) that is not canonical. Change now what
+   2.7.3 accepts too. Approving project files needs 3.x, so that is step 6.
+
+3. **Stop every running gateway, then upgrade**
+   ([why](#stop-every-running-gateway-before-upgrading)). Use whichever matches how you installed pmcp:
 
    ```bash
-   pmcp upgrade --dry-run     # shows the command it would run (uv tool or pip)
-   pmcp upgrade
-   # or, by hand:
-   uv tool upgrade pmcp
-   pip install --upgrade pmcp
+   uv tool install --force 'pmcp>=3,<4'
+   # or
+   pip install 'pmcp>=3,<4'
    ```
+
+   Don't use `pmcp upgrade`, `uv tool upgrade pmcp` or
+   `pip install --upgrade pmcp` for this step: they can install 4.x. Once 3.x
+   runs well, go on to 4.x with [MIGRATING.md](../MIGRATING.md).
 
    If you need more time, hold 2.x for now with `uv tool install --force 'pmcp<3'`
    or `pip install 'pmcp<3'`, and pin `pmcp<3` in any requirements file or
    lockfile that installs pmcp.
 
-3. **Restart any running gateway.** `pmcp status` and `pmcp update` ask the
-   gateway that is already running, so until you restart it you are still
-   looking at 2.7.3. Run `systemctl --user restart pmcp`, or use
-   `pmcp upgrade --restart-service` in step 2. Then check `pmcp --version`
-   prints `pmcp 3.0.1` or later.
+4. **Start the gateway again**, for example with `systemctl --user start pmcp`,
+   and check that `pmcp --version` prints `pmcp 3.0.1` or later. `pmcp status`
+   and `pmcp update` ask the gateway that is already running, so one you did not
+   stop still shows you 2.7.3.
 
-4. **Check the configuration.** In each checkout you run pmcp from:
+5. **Check the configuration.** In each checkout you run pmcp from:
 
    ```bash
    cd /path/to/repo
@@ -108,10 +116,10 @@ log is `~/.pmcp/logs/gateway.log`.
    pmcp status
    ```
 
-5. **Approve the project files you trust.** Read them first, then approve
+6. **Approve the project files you trust.** Read them first, then approve
    them; see [Project files need approval](#project-files-need-approval).
 
-6. **Check the gateway log for the new WARNINGs**:
+7. **Check the gateway log for the new WARNINGs**:
 
    ```bash
    grep -E '\[WARNING\] (Ignoring |Spawning |Installing |Starting install job |Verifying installation of |Running update probe|Skipping invalid )' ~/.pmcp/logs/gateway.log | tail -n 50
@@ -121,20 +129,26 @@ log is `~/.pmcp/logs/gateway.log`.
    The first command shows every WARNING that 3.0 adds or rewords in the log
    file: anything pmcp ignored (project files, invalid version pins, malformed
    config, overlay entries it cannot use) and every package-runner start, install
-   and update probe. Through
-   4.0.1, the "Ignoring PMCP_…" lines for `PMCP_*` variables set in a `.env`
-   file go only to the gateway's stderr, not to `gateway.log`; the `journalctl`
-   line catches them for a service, or watch the terminal for a gateway you
-   started by hand. After 4.0.1, the ones printed at startup are in
-   `gateway.log` too.
+   and update probe. Through 4.0.1, the gateway's "Ignoring PMCP_…" lines for
+   `PMCP_POLICY`, and for anything set in a checkout's `.env` or `.env.pmcp`, go
+   only to its stderr, not to `gateway.log`; the `journalctl` line catches them for a service, or watch
+   the terminal for a gateway you started by hand. After 4.0.1, the ones printed
+   at startup are in `gateway.log` too, but an ignored `PMCP_CONFIG` or
+   `PMCP_POLICY` can be an `[ERROR]` line, which the first command does not
+   match: also run `grep 'ERROR\] Ignoring ' ~/.pmcp/logs/gateway.log`.
 
    The first command reads a service's log. For a gateway started from a
    checkout, read `<checkout>/.pmcp/logs/gateway.log` instead. `pmcp logs`
-   prints the same file, but its `--level` filter matches nothing at
-   `warn` (log lines say `[WARNING]`), so use `grep`.
+   prints the same file, but through 4.0.1 its `--level` filter matches nothing
+   at `warn` (log lines say `[WARNING]`), so use `grep`. After 4.0.1,
+   `pmcp logs --level warn` works, and rotated files are read too.
 
-7. If anything blocks you, [roll back to 2.7.3](#rolling-back-to-273). Read
+8. If anything blocks you, [roll back to 2.7.3](#rolling-back-to-273). Read
    that section first: one 3.0 setting stops 2.7.3 from starting.
+
+9. When 3.x works, read [MIGRATING.md](../MIGRATING.md) to go on to 4.x. With
+   `uv`, `pmcp upgrade` stays on 3.x until you lift the limit from step 3; that
+   guide says how.
 
 ## Breaking changes
 
@@ -157,9 +171,11 @@ file:
 
 The other two kinds read `project gateway policy` and `project manifest
 overlay`. If you edit a file after approving it, the reason reads `it changed
-since it was approved`. `pmcp config status` reports a project `.mcp.json` that
-is not approved as `WARN invalid_source: project_source_not_approved`, and that
-project's servers don't appear.
+since it was approved`. `pmcp config status` reports a project
+`.mcp.json` that is not approved as
+`WARN invalid_source: project_source_not_approved`, and that project's servers
+don't appear. After 4.0.1, `pmcp doctor` lists all three kinds, each with the
+command that approves it.
 
 You are also affected if you keep both `~/.claude/gateway-policy.yaml` and a
 project `.mcp-gateway-policy.yaml`, and the project file was meant to *allow*
@@ -248,17 +264,23 @@ file instead of your shell or service definition:
 grep -nE '^(export )?PMCP_(MANIFEST_PATH|CONFIG|POLICY)=' .env .env.pmcp ~/.env ~/.config/pmcp/pmcp.env 2>/dev/null
 ```
 
-After upgrading, pmcp logs this line for each one and behaves as if the
-variable were unset:
+After upgrading, pmcp behaves as if the variable were unset. For one set in
+`~/.env` or `~/.config/pmcp/pmcp.env`, it logs this line, which says "project
+file" all the same:
 
 ```text
 Ignoring PMCP_CONFIG=/path/to/config.json: it was set by a project file (.env or .env.pmcp) rather than exported in the operator's environment, so pmcp will not let a checkout redirect itself through it.
 ```
 
+For one set in a checkout's `.env` or `.env.pmcp`, it prints
+`pmcp: Ignoring PMCP_CONFIG in .env.pmcp: a project file supplies credentials only, …`
+instead.
+
 The gateway checks these at startup and prints the result on stderr, so for a
-service look in `journalctl --user -u pmcp`. `PMCP_MANIFEST_PATH`, and
-`PMCP_CONFIG` as read by `pmcp status`, are logged at WARNING in
-`gateway.log` too. After 4.0.1, so are the others.
+service look in `journalctl --user -u pmcp`. From your home files,
+`PMCP_MANIFEST_PATH` and `PMCP_CONFIG` are logged at WARNING in `gateway.log`
+too. After 4.0.1, `PMCP_POLICY` is there as well, and the gateway logs
+`PMCP_CONFIG` and `PMCP_POLICY` as errors.
 
 **What changed.** These three variables choose which manifest, config and
 policy pmcp uses. pmcp now honours them only when they came from your own
@@ -389,7 +411,7 @@ running gateway, which has not loaded `envcheck`, and nothing is written.
   from:
 
   ```bash
-  pmcp status --probe --server envcheck     # reports "envcheck error (Server envcheck failed to start ...)"; that is expected
+  pmcp status --probe --server envcheck     # reports envcheck with an error ("Server envcheck disconnected" through 4.0.1, "... failed to start ..." later); that is expected
   grep -c . /tmp/pmcp-envcheck.txt && grep -E 'YOUR_KEY_NAME' /tmp/pmcp-envcheck.txt
   ```
 
@@ -553,8 +575,11 @@ a server's declared credential -- keep the narrower rule: they refuse
 pmcp's own, proxy, code-loading and package-manager names. A `.env` that pmcp's startup walk
 finds in your home directory or an ancestor of it, such as `~/.env` for a
 `uv tool` install, is yours and loads as before; one anywhere else, such as
-a checkout with pmcp in its `.venv`, is a project file. A local server's `env` in `.mcp.json` is passed
-as written, as before: `${VAR}` there was never expanded.
+a checkout with pmcp in its `.venv`, is a project file. A local server's `env`
+in `.mcp.json` is passed as written, as before: `${VAR}` there was never
+expanded. One exception: if the entry has the name of a server in pmcp's
+manifest, that server's credential variable counts as unset when it is set to
+`${VAR}`, and pmcp fills in the stored key.
 
 **What to do.** Export pmcp's own settings in the shell or service that
 starts pmcp, or put them in your user store:
@@ -712,7 +737,8 @@ run, or if you share one policy file between 2.7.3 and 3.0 gateways. 2.7.3
 - A denylist match refuses it even when it is approved. It also refuses a
   manifest server whose npm package it names, in `provision`,
   `connect_server`, `restart_server` and `update_server`, with
-  `auth_state: "policy_denied"`.
+  `auth_state: "policy_denied"`. After 4.0.1, it also stops `gateway.invoke` and
+  `gateway.describe` from starting such a server.
 - While any denylist is in force, a manifest entry whose npx packages pmcp
   cannot determine is refused the same way. Such an entry has an npx option
   pmcp cannot interpret (for example `--registry`) or a selected package that
@@ -747,9 +773,11 @@ pmcp status --policy ~/.claude/gateway-policy.yaml 2>&1 | head -n 3
 ```
 
 An invalid file fails with `Fatal error: Failed to load explicit policy …` and
-names the list holding the bad entry, not its value (`$.packages.denylist: a package pattern names a version; …`). Pass
-`--policy` after `status`: the gateway's own `--policy` before a subcommand
-does not reach `status`. Once the file
+names the list holding the bad entry
+(`$.packages.denylist: a package pattern names a version; …`), not its value;
+3.0.0 itself also prints the value. Before 4.0.0, pass `--policy` after
+`status`: the gateway's own `--policy` before a subcommand did not reach
+`status`. Once the file
 is valid, provisioning a denied manifest server returns `"auth_state":
 "policy_denied"` with a message naming `packages.denylist`.
 
@@ -765,18 +793,19 @@ is valid, provisioning a denied manifest server returns `"auth_state":
 - the operator has run `pmcp guidance --feedback-submission on`. This writes
   `guidance.enable_feedback_submission: true` to
   `~/.claude/gateway-guidance.yaml`;
-- `PMCP_FEEDBACK_TOKEN` is exported in the shell that starts pmcp. A value
-  pmcp loaded from `.env`, `.env.pmcp` or `~/.config/pmcp/pmcp.env` is
-  refused;
+- `PMCP_FEEDBACK_TOKEN` is exported in the shell that starts pmcp. A value that
+  came from `.env`, `.env.pmcp` or `~/.config/pmcp/pmcp.env` does not count;
 - the call passes `confirm_submission=true`.
 
 Otherwise the call returns a preview with a browser URL and sends nothing.
 `GITHUB_TOKEN`, `GH_TOKEN` and the `gh issue create` fallback are gone. A
-`PMCP_FEEDBACK_REPO` set by a checkout's `.env` is refused. The default
+`PMCP_FEEDBACK_REPO` set by a checkout's `.env` is ignored; one set in `~/.env`
+or `~/.config/pmcp/pmcp.env` makes pmcp refuse the call. The default
 repository is `Consiliency/pmcp` (it was `ViperJuice/pmcp`). A preview reports
 `repository_visibility: "unknown"`. The output gains `submission_outcome`:
-`created`, `refused`, `not_dispatched` or `dispatched_unconfirmed`, or `null`
-on a preview. `dispatched_unconfirmed` means **the issue may exist**: check
+`created`, `refused`, `not_dispatched` or `dispatched_unconfirmed`, or `null` on
+a preview or when pmcp's own checks refuse the call. `dispatched_unconfirmed`
+means **the issue may exist**: check
 before filing it again.
 
 **What to do.** If you want pmcp to post, turn it on and export a token. A
@@ -805,8 +834,9 @@ export the token, a confirmed call returns `"submitted": false` and a message
 naming `PMCP_FEEDBACK_TOKEN`. After you export it, the call reports
 `submission_outcome: "created"` and an `issue_url`.
 
-If the call is refused with `untrusted_token`, pmcp has found that one of its files lists
-the key or supplied the value:
+If the call answers
+`Refused to submit: the feedback credential was introduced by …`, pmcp has
+found that one of its files lists the key or supplied the value:
 
 - the served checkout's `.env.pmcp` or `~/.config/pmcp/pmcp.env` lists
   `PMCP_FEEDBACK_TOKEN`. Either file blocks whenever it lists the key, even if you
@@ -834,7 +864,7 @@ also affected if you call `create_http_app` with a
 elicitation URLs. With a bad JWKS URL, pmcp now refuses to start:
 
 ```text
-Error: Public auth URL host must be a DNS name of dot-separated labels of 1 to 63 ASCII letters, digits and hyphens, each starting and ending with a letter or digit, the last starting with a letter, so never a number (an IDN in its xn-- form); a dotted-quad IPv4 address with no leading zeros; or a bracketed IPv6 address with no zone id.
+error: Public auth URL host must be a DNS name of dot-separated labels of 1 to 63 ASCII letters, digits and hyphens, each starting and ending with a letter or digit, the last starting with a letter, so never a number (an IDN in its xn-- form); a dotted-quad IPv4 address with no leading zeros; or a bracketed IPv6 address with no zone id.
 ```
 
 **What changed.** pmcp refuses an auth URL instead of rewriting it. The host
@@ -872,6 +902,8 @@ such as `:8443` is still fine. pmcp 3.0.0 refused only C0 controls and DEL,
 saying the URL contained a "control character"; 3.0.1 and later refuse every
 character that is not printable (C1 controls, bidi, zero-width and tag
 characters, line separators and non-ASCII spaces too) with the message shown.
+After 4.0.1, port 0 and names under `localhost` (such as `app.localhost`) are
+refused too.
 
 **How to verify.** Start the gateway with the corrected URL:
 
@@ -881,8 +913,10 @@ pmcp --transport http --auth-mode resource-server --oauth-issuer https://auth.ex
 
 It keeps running, `curl -s http://127.0.0.1:3344/health` answers, and a
 request to `/mcp` without a token gets `401` with
-a `WWW-Authenticate` header carrying
-`resource="https://pmcp.example.com/mcp"`.
+a `WWW-Authenticate` header carrying `resource="https://pmcp.example.com/mcp"`.
+Since 4.0.0 it carries
+`resource_metadata="https://pmcp.example.com/.well-known/oauth-protected-resource/mcp"`
+instead.
 
 ### Auth responses changed
 
@@ -914,10 +948,12 @@ grep -rnE 'Missing bearer token|Unsupported token algorithm|shared-secret auth m
   off for 5 s, shared by every waiting request, and each fetch has a 5 s
   timeout.
 - The metadata route's `resource` is `--oauth-audience`, or the metadata URL's
-  origin plus `/mcp`. It no longer echoes the request `Host`. The CLI gateway
-  doesn't serve `/.well-known/oauth-protected-resource` (a request gets
-  `Not Found`). Only code that passes `protected_resource_metadata_url` to
-  `create_http_app` serves that route and sees this change.
+  origin plus `/mcp`. It no longer echoes the request `Host`. Before 4.0.0, the
+  CLI gateway doesn't serve `/.well-known/oauth-protected-resource` (a request
+  gets `Not Found`); only code that passes `protected_resource_metadata_url` to
+  `create_http_app` serves that route and sees this change. Since 4.0.0 the CLI
+  gateway can serve it too; see
+  [MIGRATING.md](../MIGRATING.md#resource-server-mode-publishes-authorization-metadata-and-checks-it-at-startup).
 
 **What to do.** Match the new strings, or better, match the status code and
 the `error` parameter of `WWW-Authenticate`. Stop alerting on the `500`s a
@@ -931,7 +967,8 @@ follows the `Host` header.
 `pmcp --transport http --auth-mode shared-secret` without a token exits with
 `Fatal error: auth_token is required when auth_mode is shared-secret.`. A
 request without a token in resource-server mode gets a `401` whose challenge
-carries your audience as `resource`.
+carries your audience as `resource` (since 4.0.0, `resource_metadata` instead
+when metadata is published).
 
 ### The `tools/call` gate enforces the schemas pmcp advertises
 
@@ -971,8 +1008,10 @@ value.
 
 An explicit `null` for any optional argument is now accepted; 28 arguments
 used to reject it. Policy is judged before the schema, so a blocked tool gets
-`Gateway tool blocked by policy` whatever its arguments. Unknown keys are
-still accepted and ignored. A gate rejection is written to the scoped-advisor
+`Gateway tool blocked by policy` whatever its arguments. Through 4.0.1, unknown
+keys are still accepted and ignored; after it they are refused, see
+[MIGRATING.md](../MIGRATING.md#gateway-tools-refuse-arguments-they-do-not-declare).
+A gate rejection is written to the scoped-advisor
 audit as an `audit.rejection` event with `terminal_status:
 "invalid_arguments"`, `rejected_argument_path` and
 `rejected_argument_validator`. It carries no values from the call's arguments.
@@ -999,8 +1038,9 @@ In 2.7.3 these calls were recorded as `audit.invocation` with `failure`.
 numeric strings, and non-empty identifiers. Check `result.isError` before
 parsing the text. If you read the audit, handle `"event": "audit.rejection"`,
 or dispatch on `event` and skip it. If you correlate audit records by
-`run_correlation_id`, pass it to `gateway.invoke` (which declares it); on
-other tools and on denied calls it is now `null`. Here is a call the gate
+`run_correlation_id`, pass it to `gateway.invoke` (which declares it); on other
+tools and on denied calls it is now `null` (after 4.0.1, a tool that does not
+declare it refuses the call). Here is a call the gate
 accepts:
 
 <!-- snippet: tools-call-accepted -->
@@ -1121,8 +1161,10 @@ replace these with `[REDACTED]`:
 - values under a wider set of secret-like keys;
 - URL userinfo and fragments, and secret-keyed query values.
 
-The markers that existed before are unchanged, and a JSON document stays valid
-because only string values are touched. In our checks, 40-character hex
+The markers that existed before are unchanged. The new rules keep a JSON
+document valid; the older ones can still break one (through 4.0.1, any text
+holding `password="…"`), and the result then comes back as a string. In our
+checks, 40-character hex
 commit SHAs, UUIDs and file paths were left alone, and a 39-character
 mixed-case alphanumeric ID was redacted.
 
@@ -1310,10 +1352,13 @@ other packages pin older versions of these:
 | `starlette` (the `http` extra) | `>=0.27.0` | `>=1.3.1` |
 | `pytest` (the `dev` extra) | `>=7.0` | `>=9.0.3`, plus `pytest-timeout>=2.3` |
 
+3.0.1 raised two floors again: `aiohttp>=3.14.4` and `mcp>=2.2.0` (2.7.3 and
+3.0.0: `mcp>=2.0.0`). Its `dev` extra also needs `pytest-xdist>=3.8`.
+
 **What changed.** The floors exclude versions with published advisories on
 the auth path and its dependencies.
 
-**What to do.** Install pmcp in its own environment (`uv tool install pmcp`)
+**What to do.** Install pmcp in its own environment (`uv tool install 'pmcp>=3,<4'`)
 so nothing else constrains it, or raise the conflicting pins.
 
 **How to verify.** `pip check` (or `uv pip check`) in pmcp's environment
@@ -1352,8 +1397,10 @@ ls -l ~/.mcp.json ~/.claude/.mcp.json .mcp.json 2>/dev/null | grep -- '->'
 **What changed.** pmcp refuses to rewrite a symlinked `.mcp.json`, including
 in a preview, and reports
 `invalid_source: symlinked_config: refusing to edit a symlinked .mcp.json at …`.
-2.7.3 replaced your symlink with a regular file. The command still exits 0,
-so scripts have to check its output, or `"ok": false` in `--json` output.
+2.7.3 replaced your symlink with a regular file. Through 4.0.1 the command still
+exits 0, so scripts have to check its output, or `"ok": false` in `--json`
+output. After 4.0.1 a refused `--apply` exits 1; a refused preview still exits
+0.
 
 **What to do.** Edit the link's target directly, with `--path`:
 
@@ -1462,7 +1509,7 @@ started its own -- upgrade, then start one:
 
 ```bash
 systemctl --user stop pmcp
-pmcp upgrade
+uv tool install --force 'pmcp>=3,<4'   # or: pip install 'pmcp>=3,<4'
 systemctl --user start pmcp
 ```
 
@@ -1472,11 +1519,12 @@ saying another gateway instance is running.
 
 ### Known issues in 3.0.0
 
-- **`pmcp refresh` writes to the wrong cache directory.** By default it
-  writes `.pmcp/descriptions.yaml`, but the gateway reads
-  `.mcp-gateway/descriptions.yaml` relative to its working directory. Until
-  [Consiliency/pmcp#352](https://github.com/Consiliency/pmcp/issues/352) is
-  fixed, run it from the gateway's working directory with:
+- **`pmcp refresh` writes to the wrong cache directory.** Through 4.0.1 it
+  writes `.pmcp/descriptions.yaml` by default, but the gateway reads
+  `.mcp-gateway/descriptions.yaml` relative to its working directory. Later
+  releases write the right file
+  ([Consiliency/pmcp#352](https://github.com/Consiliency/pmcp/issues/352)). On
+  the affected versions, run it from the gateway's working directory with:
 
   ```bash
   pmcp refresh --cache-dir .mcp-gateway
@@ -1487,8 +1535,9 @@ saying another gateway instance is running.
 - **The gateway has no tenants when it fills a remote server's headers**
   ([Consiliency/pmcp#353](https://github.com/Consiliency/pmcp/issues/353)).
   pmcp never reads per-tenant credentials from `.pmcp/tenants/<id>/pmcp.env`,
-  in 2.7.3 or in 3.0. Every remote server's headers come from the gateway's
-  own environment. If you need different credentials per tenant, run one
+  in 2.7.3 or in 3.0. Every remote server's headers are filled from the
+  gateway's own environment, your user store and the project's `.env` and
+  `.env.pmcp`. If you need different credentials per tenant, run one
   gateway per tenant, each started with that tenant's variables exported.
 
 ## Other things you may notice
@@ -1518,7 +1567,7 @@ From 3.1.0 (Consiliency/pmcp#487), a credential lookup reads the **current**
 add, change or delete there takes effect the next time pmcp starts that
 server (`gateway.restart_server`, `gateway.refresh`, or `gateway.connect_server`
 for a server that is not running), without restarting the gateway. A deleted key falls back exactly as after a
-restart: to the tenant store, the project `.env` and `.env.pmcp`, then the
+restart: to the project `.env` and `.env.pmcp`, then the
 server's legacy key (for Bright Data, `API_TOKEN` after `BRIGHTDATA_API_TOKEN`).
 If the key is gone from every layer, `gateway.restart_server` and
 `gateway.connect_server` stop a running instance of that server and report
@@ -1688,7 +1737,7 @@ it; a network that blocks the request sees no change.
 
 ## Rolling back to 2.7.3
 
-Rolling back works, but do the first step **before** you reinstall 2.7.3:
+Rolling back works, but do the first two steps **before** you reinstall 2.7.3:
 
 1. **Remove the `packages:` section** from `~/.claude/gateway-policy.yaml`,
    from any file you pass with `--policy` or `PMCP_POLICY`, and from any
@@ -1701,7 +1750,12 @@ Rolling back works, but do the first step **before** you reinstall 2.7.3:
      Extra inputs are not permitted [type=extra_forbidden, …]
    ```
 
-2. Reinstall 2.7.3 and restart the gateway:
+2. **Put plain values back for any `op://` references** (3.1.0 or later). 2.7.3
+   does not resolve them and gives the server the reference text as its key. Run
+   `pmcp secrets set <NAME> --scope user` for each, or restore the copy that
+   `pmcp secrets migrate-op --backup` made.
+
+3. Reinstall 2.7.3 and restart the gateway:
 
    ```bash
    uv tool install --force 'pmcp==2.7.3'
