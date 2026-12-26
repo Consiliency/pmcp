@@ -1669,6 +1669,7 @@ _EXCEPTION_ARGS: dict[str, tuple[Any, ...]] = {
 }
 
 
+@functools.cache
 def _raised_exceptions() -> list[functools.partial[Exception]]:
     """A constructor call for every exception class `src/pmcp` raises (by
     AST), and for `GatewayException` with every `ErrorCode`. Calls, not

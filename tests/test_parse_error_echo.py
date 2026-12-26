@@ -266,6 +266,7 @@ def _owner(tree: ast.AST, line: int) -> str:
     return owner.name if owner else "<module>"
 
 
+@functools.cache
 def _parse_sites() -> dict[str, list[str]]:
     """``file::function`` -> the parser references in it, outside the helpers."""
     found: dict[str, list[str]] = {}
@@ -1839,6 +1840,7 @@ _HTTP_CALL_PATTERNS = (
 )
 
 
+@functools.cache
 def _http_call_site_clients() -> dict[str, set[str]]:
     """Each site, and the client calls it makes."""
     sites: dict[str, set[str]] = {}

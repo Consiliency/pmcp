@@ -225,6 +225,10 @@ ignore_missing_imports = true
 
 [tool.coverage.run]
 source = ["src/pmcp"]
+# About half the CPU of the default tracer on this suite. Needs Python 3.12;
+# older versions warn and use the default. On 3.12 it supports neither branch
+# coverage nor dynamic contexts, which this project does not use.
+core = "sysmon"
 
 [tool.coverage.report]
 exclude_lines = [

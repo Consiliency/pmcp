@@ -118,11 +118,15 @@ async def test_ec_p2_7_configured_headers_reach_peer() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ec_p2_7_auth_gate_rejects_missing_and_wrong_header() -> None:
+async def test_ec_p2_7_auth_gate_rejects_missing_and_wrong_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Negative case: without this, the positive header-carrying test would
     be hollow — a fake remote that accepts everything can't prove headers
     matter. Confirms the 401 gate is live, not dead code, both for a
     missing Authorization header and for the wrong value."""
+    # The backoff between attempts is asserted in `tests/test_mcp_sse_limits.py`.
+    monkeypatch.setattr("pmcp.client.manager.RETRY_DELAYS", [0, 0, 0])
     manager = ClientManager()
     try:
         async with run_fake_remote(

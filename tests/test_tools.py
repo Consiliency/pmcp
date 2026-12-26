@@ -1523,6 +1523,7 @@ class TestAutomaticUpdateNoticesRemoved:
             client_manager=MockClientManager(),  # type: ignore
             policy_manager=PolicyManager(),
         )
+        gt._detected_clis = set()  # no CLI probe of the host
         result = await gt.catalog_search({"query": "anything"})
         assert "stale_updates" not in result.model_dump()
 
@@ -1681,6 +1682,7 @@ class TestCatalogSearch:
     async def test_catalog_search_includes_compact_modern_metadata(
         self, gateway_tools: GatewayTools
     ) -> None:
+        gateway_tools._detected_clis = set()  # no CLI probe of the host
         tool = gateway_tools._client_manager._tools["github::list_issues"]
         tool.title = "List Issues"
         tool.icons = [{"src": "tool.svg"}]
@@ -1700,6 +1702,7 @@ class TestCatalogSearch:
     async def test_catalog_search_uses_default_schema_dialect_when_schema_omits_marker(
         self, gateway_tools: GatewayTools
     ) -> None:
+        gateway_tools._detected_clis = set()  # no CLI probe of the host
         tool = gateway_tools._client_manager._tools["github::list_issues"]
         tool.input_schema = {"type": "object", "properties": {}}
 
@@ -1714,6 +1717,7 @@ class TestCatalogSearch:
     async def test_catalog_search_old_tool_metadata_is_optional(
         self, gateway_tools: GatewayTools
     ) -> None:
+        gateway_tools._detected_clis = set()  # no CLI probe of the host
         result = await gateway_tools.catalog_search({"query": "search_issues"})
 
         card = result.results[0]
