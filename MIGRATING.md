@@ -564,6 +564,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or store a key for one | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | use `neon`, `storybook`, `paypal`, `azure` or `twilio` from the catalog, name their packages in a policy, or have a server of that name in an MCP config | [five more entries](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) |
+| have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new entries](#a-new-catalog-server-can-share-its-name-with-your-own-entry) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
@@ -979,14 +980,64 @@ Storybook must be running. As before, `pmcp secrets check` lists a
 variable that you set in an entry's own `env` as missing if your store does not have it. The
 server gets it all the same.
 
+### A new catalog server can share its name with your own entry
+
+**Am I affected?** You are if an entry in one of your MCP config files has one of these names,
+which are new in the catalog: `algolia-docsearch`, `aws-mcp`, `bigquery-toolbox`, `deepwiki`,
+`firebase`, `google-analytics`, `mcp-for-blender`, `microsoft-learn`, `mobile-mcp`, `netlify`,
+`next-devtools`, `openai-docs` or `serena`. You are too if one of them is in `autoStart`.
+
+**What changed.** pmcp adds an entry of yours to the catalog's entry of the same name:
+
+| Your entry has | Up to 4.0.1 | Now |
+|---|---|---|
+| a `command` | It runs | It still runs, with the same command and arguments. The variables in the next table are added if your entry does not set them |
+| a `url` | It connects | The same |
+| only `args`, `env` or `cwd`, and the catalog's server is local | Skipped with a warning | The catalog's command starts, with your `args` after its own and your `env` |
+| only `args`, `env` or `cwd`, and the catalog's server is hosted | Skipped with a warning | Nothing starts, and the reason is [`command_required`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
+| nothing pmcp can use, and the catalog's server is hosted | Ignored | Nothing starts, and the reason is [`entry_unusable`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
+
+The hosted ones are `algolia-docsearch`, `deepwiki`, `microsoft-learn` and `openai-docs`. A name
+in `autoStart` that pmcp did not know now starts the catalog's server at launch.
+
+| Name | Variable added to an entry with a `command` |
+|---|---|
+| `bigquery-toolbox` | `BIGQUERY_READONLY=true`, and `BIGQUERY_PROJECT` if you stored it |
+| `mcp-for-blender` | `BLENDER_MCP_SAFE_MODE=1` |
+| `netlify` | `NETLIFY_PERSONAL_ACCESS_TOKEN` if you stored it |
+
+None of the new servers has a required key, so your own entry starts without one, as before.
+
+**What to do before you install.** If you want the catalog's server, remove an entry without
+`command` and `url`. If you want your own, give it the whole `command` and `args`. To keep your
+own server apart from the catalog, give it another name, and use that name in your policy and
+in `autoStart` too. If your own server needs another value for a variable in the table, set it
+in the entry's `env`:
+
+<!-- snippet: mcp-json -->
+```json
+{
+  "mcpServers": {
+    "bigquery-toolbox": {
+      "command": "npx",
+      "args": ["-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"],
+      "env": {"BIGQUERY_PROJECT": "my-project", "BIGQUERY_READONLY": "false"}
+    }
+  }
+}
+```
+
+**How to verify.** `pmcp config status` lists your server, and `pmcp doctor` prints no
+`[FAIL] config` line.
+
 ### An entry pmcp cannot use keeps a hosted server from starting
 
 **Am I affected?** You are if one of your MCP config files has an entry with the name of a
 hosted catalog server that has no `command` and no `url`, or that pmcp cannot use for another
 reason. You are too if such a file cannot be read or parsed. The hosted names are
-`atlassian-rovo`, `cloudflare`, `databricks`, `excalidraw`, `github-remote`, `gitlab-duo`,
-`hugging-face`, `linear`, `neon`, `sentry-remote`, `storybook`, `stripe`, `vercel` and
-`zapier`. The files are `~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and
+`algolia-docsearch`, `atlassian-rovo`, `cloudflare`, `databricks`, `deepwiki`, `excalidraw`,
+`github-remote`, `gitlab-duo`, `hugging-face`, `linear`, `microsoft-learn`, `neon`,
+`openai-docs`, `sentry-remote`, `storybook`, `stripe`, `vercel` and `zapier`. The files are `~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and
 the one from `-c` or `PMCP_CONFIG`.
 
 **What changed.** Up to 4.0.1 a `stripe`, `cloudflare`, `linear`, `neon` or `storybook` entry
@@ -1108,8 +1159,9 @@ denies. `gateway.health` shows a denied one as `offline`, with `policy_denied`.
 ### The key from your store is added to an entry with only the catalog's URL
 
 **Am I affected?** You are if an MCP config file has an entry with the name and exactly the
-URL of a hosted catalog server. `excalidraw`, `storybook` and `vercel` are not affected: the
-catalog has no key for them.
+URL of a hosted catalog server. `algolia-docsearch`, `deepwiki`, `excalidraw`,
+`microsoft-learn`, `openai-docs`, `storybook` and `vercel` are not affected: the catalog has no
+key for them.
 
 **What changed.** Up to 4.0.1 pmcp sent only the headers the entry had. Now it adds the
 catalog's header, with the key from your store, if the entry has:
