@@ -701,8 +701,8 @@ had set the old one up, the startup log says that the catalog no longer has it.
 (its manifest), store one of these keys, or name one of the old packages in a policy.
 A hosted server runs at the vendor, and pmcp starts no program for it.
 
-**What changed.** Up to 4.0.1 pmcp asked for the key of a hosted server and never sent
-it. Now it sends the key to the vendor, in the header the vendor documents.
+**What changed.** Up to 4.0.1 pmcp never sent a key to a hosted server of its catalog. Now
+it sends the key to the vendor, in the header the vendor documents.
 
 | Server | After 4.0.1 | Key |
 |---|---|---|
@@ -724,7 +724,8 @@ details, such as the permissions a key needs.
 **What to do before you install.**
 
 - **`stripe`:** create an agent API key at `https://dashboard.stripe.com/apikeys` and store
-  it with `pmcp secrets set STRIPE_SECRET_KEY --scope user`.
+  it with `pmcp secrets set STRIPE_SECRET_KEY --scope user`. That replaces the stored key,
+  so keep the old one if you may go back to 4.0.1.
 - **`stripe` with an `op://` key:** pmcp puts no reference into a remote server's header, so
   the hosted server does not start (`remote_reference_unsupported`). There are two ways out:
   store the key itself with the command above, or keep the local server with an entry of your
@@ -762,7 +763,8 @@ details, such as the permissions a key needs.
   ```
 
 - **`atlassian-rovo`:** `jira` and `confluence` read a personal API token from the same
-  variable, and that token does not work here. To keep it, leave the variable as it is and add
+  variable, and that token does not work here. To keep it, leave the variable as it is, add
+  `atlassian-rovo` to `servers.denylist` so that it does not send the personal token, and add
   an entry with another name. Store the base64 text of `email:api_token` as
   `ATLASSIAN_BASIC_AUTH`:
 
@@ -783,7 +785,9 @@ details, such as the permissions a key needs.
   `sentry-remote` or `gitlab-duo` starts, it sends `GITHUB_PERSONAL_ACCESS_TOKEN`,
   `SENTRY_AUTH_TOKEN` or `GITLAB_TOKEN` to the vendor's cloud: `api.githubcopilot.com`,
   `mcp.sentry.dev` or `gitlab.com`. If the variable holds a key for your own server, deny the
-  name in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys this too, so do it first:
+  name in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys this too, so do it first. Leave out a
+  name that an MCP config entry of yours uses: the denylist would stop your entry too, and
+  your entry already takes the catalog server's place:
 
   <!-- snippet: policy -->
   ```yaml
@@ -791,21 +795,41 @@ details, such as the permissions a key needs.
     denylist: ["github-remote", "sentry-remote", "gitlab-duo"]
   ```
 
+  For a self-managed GitLab, use an entry named `gitlab-duo` instead of the deny:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "gitlab-duo": {
+        "type": "http",
+        "url": "https://gitlab.example.com/api/v4/mcp",
+        "headers": {"Authorization": "Bearer ${GITLAB_TOKEN}"}
+      }
+    }
+  }
+  ```
+
 - **`packages.denylist`:** these names still stop a catalog server: `@stripe/mcp` (`stripe`),
   `@cloudflare/mcp-server-cloudflare` (`cloudflare`), `@sentry/mcp-server` (`sentry` and
-  `sentry-remote`) and `zapier-mcp` (`zapier`). Remove such a line to use the hosted server.
+  `sentry-remote`) and `zapier-mcp` (`zapier`). To use the hosted server, remove such a line
+  **after** the upgrade: until then it is what stops the local package.
   These no longer match anything in the catalog, so deny the server under `servers` instead:
   `@github/github-mcp-server` (`github-remote`), `@vercel/mcp-server` (`vercel`),
   `@atlassian/rovo-mcp` (`atlassian-rovo`), `@huggingface/mcp-server` (`hugging-face`),
   `gitlab-duo-mcp` (`gitlab-duo`) and `databricks-managed-mcp` (`databricks`).
-- **`~/.pmcp/manifest.yaml`:** remove `server_env` and `server_version` lines for a hosted
-  server. They have no effect, and pmcp logs a warning.
+- **`~/.pmcp/manifest.yaml`:** `server_env` and `server_version` lines have no effect on a
+  hosted server, and pmcp logs a warning. If you use the hosted `stripe`, `cloudflare` or
+  `linear`, remove them **after** the upgrade, because 4.0.1 still uses them. If you keep a local
+  server with an entry of your own, keep `server_env`, which still reaches it, and write the
+  version in the entry's `args`.
 - **`vercel`:** take it out of `autoStart`.
 - **`tools` patterns:** the hosted `stripe` and `cloudflare` servers can have other tool names
   than the local ones. Check the patterns that name them.
 
-**How to verify.** After the upgrade, `pmcp secrets check` lists nothing you need under
-`missing_keys`, and `gateway.connect_server` for the server answers `ok: true`.
+**How to verify.** After the upgrade, `gateway.connect_server` for each server you use answers
+`ok: true`, except for `vercel`, which cannot connect. `pmcp secrets check` lists a missing key
+only for a server that is in `autoStart`, was provisioned or has an entry that needs it.
 
 ### An entry pmcp cannot use keeps a hosted server from starting
 
@@ -846,7 +870,7 @@ These answers show the reason and what to write:
   wrong with the entry.
 
 **What to do before you install.** Complete each such entry. 4.0.1 accepts both forms below
-too. For a restricted key with the local server, write the whole command. If your entry had
+too, with one exception for the second. For a restricted key with the local server, write the whole command. If your entry had
 `args`, put them after the package name:
 
 <!-- snippet: mcp-json -->
@@ -879,13 +903,18 @@ store the key with `pmcp secrets set STRIPE_AGENT_KEY --scope user`. pmcp does n
 }
 ```
 
+With this form, 4.0.1 still wants a `STRIPE_SECRET_KEY` in your store for
+`gateway.connect_server` and `autoStart`, though it does not send it. If you have none, add the
+entry after the upgrade.
+
 The package for a local `cloudflare` server is `@cloudflare/mcp-server-cloudflare`. For
 `linear`, use the hosted server. After the upgrade, run `gateway.refresh` when you have changed
 an entry. If a hosted server already runs, a refresh stops it when it finds
 `command_required` or `entry_unusable`, and leaves it running for `config_unreadable`.
 
 **How to verify.** `pmcp secrets check` answers with an empty `unavailable_servers`, and
-`pmcp doctor` prints no `[FAIL] config` line.
+`pmcp doctor` prints no `[FAIL] config` line. Neither reads a file you pass with `-c`. For that
+one, run `pmcp -c FILE config status`, which shows such an entry as `skipped`.
 
 ### Entries with `"type": "stdio"` load
 
@@ -909,6 +938,10 @@ that you approved before and have not changed since stays approved.
 grep -n '"stdio"' ~/.mcp.json ~/.claude/.mcp.json .mcp.json
 ```
 
+Search the file from `-c` or `PMCP_CONFIG` too, if you use one. The search does not find a file
+that 4.0.1 rejects for a value of the wrong type. Its log names such a file:
+`grep -E 'Failed to parse config|Ignoring malformed config' ~/.pmcp/logs/gateway.log`.
+
 To keep one out of pmcp, remove it from the file, or deny its name if another program needs
 the file:
 
@@ -921,7 +954,7 @@ servers:
 Also remove an entry that starts pmcp itself.
 
 **How to verify.** `pmcp config status` lists the configured servers, also those your policy
-denies. `gateway.health` does not list a denied one.
+denies. `gateway.health` shows a denied one as `offline`, with `policy_denied`.
 
 ### The key from your store is added to an entry with only the catalog's URL
 
@@ -1267,11 +1300,14 @@ limit from this section work there too. These things do not:
   `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in your denylist. If
   you do not want those packages to run, add the five servers to `servers.denylist`
   before you restart.
-- `stripe` runs `npx -y @stripe/mcp` again, with `STRIPE_SECRET_KEY`.
+- `stripe` runs `npx -y @stripe/mcp` again, with `STRIPE_SECRET_KEY`. If you had that package,
+  or `@cloudflare/mcp-server-cloudflare`, in `packages.denylist` and removed it, put the line
+  back first. Restore `server_env` and `server_version` lines that you removed.
 - 4.0.1 sends no key to the other hosted servers. `zapier` asks for `ZAPIER_MCP_URL` and
   `databricks` for `DATABRICKS_MCP_URL`, also when you have your own entry with that name:
-  `gateway.connect_server` and `autoStart` then need the variable, a tool call does not. Give
-  your entry another name to avoid that.
+  `gateway.connect_server` and `autoStart` then need the variable, a tool call does not. The
+  same holds for `STRIPE_SECRET_KEY` and your own `stripe` entry with a `url`. Give your entry
+  another name to avoid that.
 - An entry with only the catalog's URL sends no key there. Write its `headers` yourself.
 - Entries with `"type": "stdio"` are ignored again, and a catalog server of the same name
   starts instead. Take the `type` out: an entry with a `command` works without it in every

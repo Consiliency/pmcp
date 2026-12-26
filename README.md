@@ -2086,7 +2086,7 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 - `headers` values support `${ENV_VAR}` interpolation (Consiliency/pmcp#40).
 - They are looked up in PMCP's environment, then `~/.config/pmcp/pmcp.env`, then the project's `.env` and `.env.pmcp`.
 - `env` is not used for a remote server. Put its key in `headers`.
-- An entry with the name and exactly the URL of a hosted server in the manifest, and no field but `type`, `url`, `headers` and `trust_tool_hints`, also gets the manifest's header with the key from your store. An entry with a header of its own does not, nor does one with any other field or one that the file has twice.
+- An entry with the name and exactly the URL of a hosted server in the manifest, and no field but `type`, `url`, `headers` and `trust_tool_hints`, also gets the manifest's header with the key from your store. An entry with another header, or another value for that one, does not, nor does one with any other field or one that the file has twice.
 
 **Important**: Don't add `pmcp` itself to this file. PMCP is configured
 in your MCP client config, not in the downstream server list.
