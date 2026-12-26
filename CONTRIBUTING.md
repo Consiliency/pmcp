@@ -39,7 +39,8 @@ uv run --locked python scripts/pytest_temp.py --
 
 # Full suite, parallel with coverage (coverage must stay at or above 60%).
 # Hosted CI's exact commands, including its extra reporting flags, live in
-# .github/workflows/test.yml, release.yml, windows.yml and sdk-qualification.yml.
+# .github/workflows/test.yml and release.yml; windows.yml and
+# sdk-qualification.yml run selected tests only.
 uv run --locked python scripts/pytest_temp.py -- tests/ -v --tb=short -n auto --dist loadfile --cov --cov-report=xml --cov-report=term-missing
 
 # Run with coverage

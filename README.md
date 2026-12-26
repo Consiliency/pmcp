@@ -926,9 +926,11 @@ A `use_cli` response is a suggestion. Check that the command is available
 and permitted before running it. For a server candidate, check whether you can use
 an existing connection. Provisioning is a separate decision.
 
-The first request above returns `status: "pick_from_category"`: every server in
-the best-matching category, `context7` among them. A query that names a server
-returns `candidates`, and one that matches nothing returns `not_available` with
+The documentation request at the start of this step returns
+`status: "pick_from_category"`: every server in the best-matching category that
+your policy allows, `context7` among them. A query that names an allowed server
+returns `candidates`, unless the name is also an available CLI, as with `git`
+above; add "mcp" or "server" to the query to get the server. One that matches nothing returns `not_available` with
 `search_guidance`. Even when `is_running` is true, confirm that the server
 offers the operation you need.
 

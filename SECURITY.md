@@ -67,8 +67,9 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   response line over `PMCP_STDIO_READ_LIMIT` (10 MiB by default), or a remote
   server's event over `PMCP_MAX_SSE_EVENT_SIZE_BYTES` (1 MiB by default),
   fails as a transport error. pmcp can apply the second limit only to
-  streamable HTTP with MCP SDK 2.3 or later; elsewhere only a limit of the
-  SDK or its HTTP library, if any, applies. The `Resource read refused:
+  streamable HTTP with MCP SDK 2.3 or later. The opt-in modern downstream peer
+  has its own fixed limits (1 MiB per event or JSON body, 4 MiB per response).
+  Elsewhere only a limit of the SDK or its HTTP library, if any, applies. The `Resource read refused:
   <reason>` text carries no URI, content or secret value.
 - File-transfer metadata on resources: the
   `_meta["io.modelcontextprotocol/files"]` entry is removed from listed
