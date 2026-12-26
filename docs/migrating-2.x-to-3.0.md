@@ -80,7 +80,12 @@ log is `~/.pmcp/logs/gateway.log`.
    holds the credentials pmcp stored (`pmcp.env`, mode `0600`). Start from a
    backup directory that doesn't exist yet.
 
-2. **Stop every running gateway, then upgrade**
+2. **Read [Breaking changes](#breaking-changes) before you install.** Some
+   settings that 2.7.3 accepts stop 3.0 from starting, such as an
+   [auth URL](#auth-urls-must-be-canonical) that is not canonical. Change now what
+   2.7.3 accepts too. Approving project files needs 3.x, so that is step 6.
+
+3. **Stop every running gateway, then upgrade**
    ([why](#stop-every-running-gateway-before-upgrading)). Use whichever matches how you installed pmcp:
 
    ```bash
@@ -97,12 +102,12 @@ log is `~/.pmcp/logs/gateway.log`.
    or `pip install 'pmcp<3'`, and pin `pmcp<3` in any requirements file or
    lockfile that installs pmcp.
 
-3. **Start the gateway again**, for example with `systemctl --user start pmcp`,
+4. **Start the gateway again**, for example with `systemctl --user start pmcp`,
    and check that `pmcp --version` prints `pmcp 3.0.1` or later. `pmcp status`
    and `pmcp update` ask the gateway that is already running, so one you did not
    stop still shows you 2.7.3.
 
-4. **Check the configuration.** In each checkout you run pmcp from:
+5. **Check the configuration.** In each checkout you run pmcp from:
 
    ```bash
    cd /path/to/repo
@@ -111,10 +116,10 @@ log is `~/.pmcp/logs/gateway.log`.
    pmcp status
    ```
 
-5. **Approve the project files you trust.** Read them first, then approve
+6. **Approve the project files you trust.** Read them first, then approve
    them; see [Project files need approval](#project-files-need-approval).
 
-6. **Check the gateway log for the new WARNINGs**:
+7. **Check the gateway log for the new WARNINGs**:
 
    ```bash
    grep -E '\[WARNING\] (Ignoring |Spawning |Installing |Starting install job |Verifying installation of |Running update probe|Skipping invalid )' ~/.pmcp/logs/gateway.log | tail -n 50
@@ -138,11 +143,11 @@ log is `~/.pmcp/logs/gateway.log`.
    at `warn` (log lines say `[WARNING]`), so use `grep`. After 4.0.1,
    `pmcp logs --level warn` works, and rotated files are read too.
 
-7. If anything blocks you, [roll back to 2.7.3](#rolling-back-to-273). Read
+8. If anything blocks you, [roll back to 2.7.3](#rolling-back-to-273). Read
    that section first: one 3.0 setting stops 2.7.3 from starting.
 
-8. When 3.x works, read [MIGRATING.md](../MIGRATING.md) to go on to 4.x. With
-   `uv`, `pmcp upgrade` stays on 3.x until you lift the limit from step 2; that
+9. When 3.x works, read [MIGRATING.md](../MIGRATING.md) to go on to 4.x. With
+   `uv`, `pmcp upgrade` stays on 3.x until you lift the limit from step 3; that
    guide says how.
 
 ## Breaking changes

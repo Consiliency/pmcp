@@ -18,12 +18,15 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 
 ## Which steps apply to you
 
-| You run now | Read, in this order |
+| You run now | Read and do, in this order |
 |---|---|
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.1.0 |
 | 3.0.x | [From 3.0.x: what 3.1.0 changed](#from-30x-what-310-changed), then the row for 3.1.0 |
-| 3.1.0 | [Upgrade checklist](#upgrade-checklist), [Breaking changes](#breaking-changes), then [Unreleased](#unreleased-after-401) if you install from `main` |
-| 4.0.0 or 4.0.1 | [Unreleased](#unreleased-after-401) if you install from `main`. With first-party Skills, also print a [new pin](#first-party-skills-need-the-400-manifest-pin) for each version you install |
+| 3.1.0 | [Breaking changes](#breaking-changes), and [Unreleased](#unreleased-after-401) if you install from `main`. Then the [Upgrade checklist](#upgrade-checklist) |
+| 4.0.0 or 4.0.1 | [Unreleased](#unreleased-after-401) if you install from `main`. Then steps 2 to 5 of the [Upgrade checklist](#upgrade-checklist). With first-party Skills, also print a [new pin](#first-party-skills-need-the-400-manifest-pin) for each version you install |
+
+Read those sections **before** you install and restart: some settings that work
+now stop the gateway from starting, or deny every tool, after the upgrade.
 
 ## Contents
 
@@ -54,9 +57,23 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 
    If nothing prints and you don't pass `--auth-mode resource-server` (or
    export `PMCP_AUTH_MODE=resource-server`) anywhere else, the first two
-   sections don't apply to you.
+   sections under [Breaking changes](#breaking-changes) don't apply to you.
 
-2. **Upgrade.** Use whichever matches how you installed pmcp:
+2. **Change your settings first.** Go through the sections that the
+   [table above](#which-steps-apply-to-you) names for your version, and change
+   what your present version accepts too: policy entries, stored keys, package
+   pins, scripts and clients.
+
+   The new resource-server flags are the exception, because 3.1.0 refuses to start
+   with them. Do one of these:
+
+   - set their environment forms in the gateway's service now:
+     `PMCP_PROTECTED_RESOURCE_METADATA_URL`, `PMCP_AUTHORIZATION_SERVER_ISSUERS`
+     and `PMCP_PRINCIPAL_CLAIM`. 3.1.0 ignores them; or
+   - install in step 3 without `--restart-service`, add the flags to the service,
+     and only then restart.
+
+3. **Install the new version.** Use whichever matches how you installed pmcp:
 
    ```bash
    pmcp upgrade --dry-run     # shows the command it would run (uv tool or pip)
@@ -64,20 +81,23 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
    # or, by hand:
    uv tool upgrade pmcp
    pip install --upgrade pmcp
+   # with uv, if you installed with a limit, such as 'pmcp>=3,<4' from the 2.x guide:
+   uv tool install --force pmcp
    ```
+
+   `uv` keeps such a limit, so `pmcp upgrade` and `uv tool upgrade pmcp` do not go
+   past it. The last command lifts it.
 
    To stay on 3.x for now, use `uv tool install --force 'pmcp<4'` or
    `pip install 'pmcp<4'`, and pin `pmcp<4` in any requirements file or
-   lockfile that installs pmcp. `uv` keeps that limit, so `pmcp upgrade` will not
-   go past it later. The same goes for the 3.x install in the 2.x guide. To lift
-   it, run `uv tool install --force pmcp`.
+   lockfile that installs pmcp.
 
-3. **Restart the gateway**, with `systemctl --user restart pmcp` or
-   `pmcp upgrade --restart-service` in step 2. Check that `pmcp --version`
-   prints `pmcp 4.0.0` or later. On Python 3.14 you need 4.0.1 or later: 4.0.0
+4. **Restart the gateway**, with `systemctl --user restart pmcp`, or with
+   `pmcp upgrade --restart-service` in step 3 if step 2 left nothing to add.
+   Check that `pmcp --version` prints `pmcp 4.0.0` or later. On Python 3.14 you need 4.0.1 or later: 4.0.0
    does not start there.
 
-4. **Check the configuration and the servers:**
+5. **Check the configuration and the servers:**
 
    ```bash
    pmcp config status
@@ -89,7 +109,7 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
    exits; see the first section. A downstream server that no longer connects
    is covered in the third section.
 
-5. If anything blocks you, [roll back to 3.1.0](#rolling-back-to-310). Read
+6. If anything blocks you, [roll back to 3.1.0](#rolling-back-to-310). Read
    that section first: 3.1.0 refuses to start with some of the flags this
    guide asks you to add.
 
@@ -98,6 +118,12 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 Skip this if you already run 3.1.0 or later. The linked sections of the
 archived guide have the full steps.
 
+- **From 3.0.0 only: what 3.0.1 changed.**
+  - `mcp` must be 2.2.0 or later and `aiohttp` 3.14.4 or later. Raise older pins.
+  - A remote server that redirects to another origin no longer connects. Put the
+    final URL in its config entry.
+  - A refused argument now reads `Input validation error: $.<path>: <reason>`.
+    Change a client that matches the old wording, such as `is not of type`.
 - **Servers no longer inherit 1Password variables.** pmcp removes
   `OP_SERVICE_ACCOUNT_TOKEN`, the other `OP_*` control variables and
   `CREDENTIALS_DIRECTORY` from its environment. Put the value a server needs in
@@ -220,9 +246,10 @@ principal: the verified issuer plus one token claim, chosen by the new
 `--principal-claim` (or `PMCP_PRINCIPAL_CLAIM`; default `sub`). The claim is
 read literally, top-level only, for every token. A token whose selected claim
 is absent, not a string, or empty or only whitespace gets a `401` with
-`error="invalid_token"`. 3.1.0 accepted such a token, unless its `sub` was not a
-string. A request carrying another principal's valid token for an open session
-gets the same `404 Session not found` an unknown session gets. A new token for the same issuer and principal
+`error="invalid_token"`. 3.1.0 accepted a token whose `sub` was missing, empty or
+blank, and already refused one whose `sub` was not a string. A request carrying
+another principal's valid token for an open session gets the same
+`404 Session not found` an unknown session gets. A new token for the same issuer and principal
 keeps using the session.
 
 pmcp refuses to start if the claim name is blank, has surrounding whitespace
@@ -746,7 +773,9 @@ truncated.
 
 - **`gateway.tasks_cancel` can answer `ok: false` with `status: "unconfirmed"`.**
   The server did not confirm the cancel, and the task may still be running.
-  Check it with `gateway.tasks_get`, or cancel it again.
+  Check it with `gateway.tasks_get`, or cancel it again. With `ok: true`, `status`
+  now says how the task ended: `completed` or `failed` for one that had already
+  finished, where it always said `cancelled`.
 - **`cancelled_task_count` counts only cancels the server confirmed**, in
   `gateway.disconnect_server`, `gateway.restart_server` and
   `gateway.update_server`. The new `skipped_task_count` holds the tasks pmcp let
@@ -787,8 +816,10 @@ truncated.
 ### Code that embeds pmcp
 
 - If you override or fake `ClientManager`: `connect_all` and `connect_server`
-  take a new `request` keyword, `disconnect_server` takes `request` and
-  `replacing`, and a fake needs `is_outranked(name, request)`.
+  take a new `request` keyword; `disconnect_server` takes `task_counts`, `request`
+  and `replacing`; `restart_server` takes `task_counts`; and `ensure_connected`
+  takes `check`. `prepare_validated` no longer takes `publish`. A fake also needs
+  `is_outranked(name, request)` and `can_list_tasks(server_name)`.
 - `ensure_connected` with a `check` raises `StartOvertakenError` when another
   request ended the start.
 - `_lifecycle_lock` is no longer held while `connect_all`, `connect_server` or
@@ -814,15 +845,20 @@ Policy, audit records and logs keep the dotted names.
 
 Install 4.0.1 by its exact version, as shown for 3.1.0 under
 [Rolling back](#rolling-back-to-310). The manifest entries and the higher output
-limit from this section work there too. Three things do not:
+limit from this section work there too. Four things do not:
 
 - 4.0.1 ignores `PMCP_HOST_SAFE_TOOL_NAMES` and lists the dotted names, so change
   your host's permission rules back first.
 - A `gateway_tools` denylist entry that starts with `gateway_` denies nothing
   there. Write it with the dot.
 - A `resources` deny pattern stops only the spelling it matches there.
+- `pmcp refresh` writes to `.pmcp/` there, which the gateway does not read. Pass
+  `--cache-dir .mcp-gateway`.
 
 ## Rolling back to 3.1.0
+
+If you ran a build from `main`, first do what
+[Going back to 4.0.1](#going-back-to-401) says: it holds for 3.1.0 too.
 
 Do the first step **before** you reinstall 3.1.0, or it refuses to start:
 
