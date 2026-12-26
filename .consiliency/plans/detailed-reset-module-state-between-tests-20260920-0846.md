@@ -1,5 +1,8 @@
 # Detailed plan: reset process-global module state between tests — slice B of #235
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#267). Unticked boxes below
+> were never updated.
+
 ## Task
 Stop cross-test pollution of module-level mutable state in `src/pmcp/` from producing ordering-dependent test outcomes (Consiliency/pmcp#235, slice B of three). Every piece of process-global state a test can mutate gets a `clear_*`/`reset_*` helper **in the module that owns it**, and one autouse fixture in `tests/conftest.py` calls those helpers around every test — the pattern `reset_dotenv_keys()` / `_reset_dotenv_provenance` already established for #229. Fixtures never reach into module globals; the reset contract lives beside the state it resets.
 

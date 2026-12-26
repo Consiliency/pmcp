@@ -2,10 +2,13 @@
 phase_loop_plan_version: 1
 phase: UPDPATH
 roadmap: specs/phase-plans-v12.md
-roadmap_sha256: 2015eca64695daef2a342a772e538a93f3e6f89dcb08840275bd541d9f06a84a
+roadmap_sha256: 28ffde12875013102bbf9f01fe2c97d61557c19429e4254d4bf36f6d642cd904
 ---
 
 # PHASE-2-UPDPATH: Update-path identity and environment contracts
+
+> **Status (2026-12-26):** shipped in 2.4.0 (Consiliency/pmcp#179). Unticked
+> boxes below were never updated.
 
 ## Context
 

@@ -1,5 +1,8 @@
 # Detailed plan: isolate the test suite's filesystem context (cwd + ancestor chain) — #261 and the ~107-test npm artifact
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#266). Unticked boxes below
+> were never updated.
+
 ## Task
 Close the *filesystem-context* half of the hermeticity work in Consiliency/pmcp#235 — the part where a test's **cwd and its ancestor chain** leak the developer's real filesystem into assertions:
 

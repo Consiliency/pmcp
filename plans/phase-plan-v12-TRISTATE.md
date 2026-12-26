@@ -7,6 +7,9 @@ roadmap_sha256: 806fb51f50a493d1422c54e8d9ded14385525fcd2d3267fa4d39ed4f624ea2b3
 
 # TRISTATE: Tri-state version comparison
 
+> **Status (2026-12-26):** shipped in 2.3.0 (Consiliency/pmcp#170). Unticked
+> boxes below were never updated.
+
 ## Context
 
 `src/pmcp/manifest/version_checker.py` currently exposes three public predicates over one private classification core:

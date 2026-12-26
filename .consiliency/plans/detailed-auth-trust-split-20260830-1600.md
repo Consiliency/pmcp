@@ -1,5 +1,8 @@
 # Detailed plan: stop vouching for URLs a downstream server supplied
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#214). Unticked boxes below
+> were never updated.
+
 > **Revision 3 (2026-08-30).** Rev 2 boarded 1 DISAGREE / 1 PARTIALLY AGREE /
 > 1 AGREE. Its `fetch_json_metadata` criterion was **already satisfied by
 > unchanged `main`**, it proposed deleting a **frozen interface**, and it left

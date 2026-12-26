@@ -1,5 +1,8 @@
 # Detailed plan: record the installed version at spawn time, and re-check long-running servers
 
+> **Status (2026-12-26):** superseded. Consiliency/pmcp#159 removed the
+> automatic update notices. Unticked boxes below were never updated.
+
 ## Task
 
 Fix Consiliency/pmcp#150 — the gateway fabricates "update available" notices, or hides real ones — by recording which version a server resolved to **at the moment pmcp launched it**, rather than inferring it afterwards.

@@ -1,5 +1,8 @@
 # Detailed plan: give every CI job a timeout, and make a stalled release recoverable
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#188). Unticked boxes below
+> were never updated.
+
 ## Task
 
 Close Consiliency/pmcp#187. No job in `release.yml`, `test.yml`, `docker.yml`

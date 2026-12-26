@@ -2,7 +2,8 @@
 
 B0 introduces `ci-scope` and `ci-required` as FULL-only jobs. Both use embedded
 standard-library code; no policy checkout, decoder or API can intercept recovery.
-The table is P3-A: every PR job, including audit, must literally succeed. On
+The table is P3-A: on a PR, every job that `ci-required` needs, including audit,
+must literally succeed. Jobs in other workflows are not part of this gate. On
 push/schedule/dispatch, only changelog and release-diff-ack must be skipped under
 their existing PR-only conditions. Cancellation, missing or unknown results fail.
 
@@ -15,7 +16,7 @@ Next stages are prerequisites, not current guarantees:
 
 1. Complete the sandbox pending-scope cancellation rehearsal, including other
    required checks already successful, and capture check names and merge blocking.
-2. Merge B0 only after its exact-head panel and full CI, then verify full main.
+2. Done on 2026-10-20: B0 merged as `275b573` (Consiliency/pmcp#426).
 3. Introduce/pin the complete accepted asset classifier in B1 shadow; collect at
    least ten hosted runs, including three asset and three normal cases, plus
    fork/negative and broken-policy/evaluator recovery evidence.
@@ -54,8 +55,10 @@ the human workflow-author trust boundary. They are not an independent defense
 against an author who rewrites the workflows and the guards together.
 
 Source records: original B0 d3dfb30c39530482582bd0efb004d062ac739921 was reviewed
-against A6c44b3bf25edab7d79dd294ded2d23dfa0738f26. The corrected B0 is rebased on
-Acf09cd50eff39ec762db807f4659bf27ef743945 and the separate advisory-floor patch
-446afb18a67efcedb46c71136c9d966c2441d772. Full current implementation head,
-findings and new-round receipts live in the durable implementation status and
-PR426. No previous head/base approval is reused.
+against A (6c44b3bf25edab7d79dd294ded2d23dfa0738f26). The corrected B0 is rebased
+on A (cf09cd50eff39ec762db807f4659bf27ef743945) and the separate advisory-floor
+patch 446afb18a67efcedb46c71136c9d966c2441d772. (Corrected 2026-12-26: the letter
+A had been joined to both hashes. All four are pre-merge commits and are not on
+`main`; the work landed as 180e36c (#425), 275b573 (#426) and d107716 (#429).)
+Full current implementation head, findings and new-round receipts live in the
+durable implementation status and PR426. No previous head/base approval is reused.

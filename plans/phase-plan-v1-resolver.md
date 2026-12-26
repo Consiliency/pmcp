@@ -1,5 +1,8 @@
 # RESOLVER: Shared Startup Resolver
 
+> **Status (2026-12-26):** shipped in 1.10.0 (`26fca47`). Unticked boxes below
+> were never updated.
+
 ## Context
 
 Phase 2 creates a shared startup resolver contract without changing gateway runtime startup behavior. Phase 1 added the `.mcp.json` `autoStart` field and `load_enabled_auto_start(...)`; today `GatewayServer.initialize()` still independently builds lazy `.mcp.json` configs and eager legacy manifest `auto_start` configs, while `gateway.refresh` independently reloads configs, legacy manifest auto-start servers, and provisioned servers.

@@ -1,5 +1,8 @@
 # Detailed plan: poll-until conversion — slice C2a of Consiliency/pmcp#235 (the sleep-then-assert sites + the two tautological lower bounds)
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#273). Unticked boxes below
+> were never updated.
+
 > **Bounded-plan verdict: slice C2 EXCEEDS the threshold and is split.** The
 > C1 plan's C2 inventory names 12 files; verified against `main` at `11d7a8e`
 > the real footprint is **15 files and ~47 call sites** (see "Scale check"

@@ -1,5 +1,8 @@
 # Detailed plan: close the update_server TOCTOU window
 
+> **Status (2026-12-26):** done (Consiliency/pmcp#161). Unticked boxes below
+> were never updated.
+
 ## Task
 
 Fix Consiliency/pmcp#151. `gateway.update_server` resolves the target server's config, runs an update probe with a **60-second** timeout, and then calls `self.restart_server(...)`, which resolves the config **again**. A config edit landing inside that window means pmcp can probe and install package A, restart onto package B, and persist A's version bookkeeping for B.

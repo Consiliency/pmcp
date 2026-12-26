@@ -7,6 +7,9 @@ roadmap_sha256: 2f03c6f3c01d903e55b87bdbe4ca8b9b25fcbb318a48a30161d35cd6b76b3be0
 
 # P6CLEAN: Deferred v10 Robustness Remnants
 
+> **Status (2026-12-26):** shipped in 1.22.0 (Consiliency/pmcp#123). Unticked
+> boxes below were never updated.
+
 ## Context
 
 `specs/phase-plans-v10.md` is CLOSED. Its status header records file:line evidence
