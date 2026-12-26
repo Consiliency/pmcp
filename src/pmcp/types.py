@@ -126,7 +126,7 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
         primary_next_action=(
             "Fix the condition named by credential_reason (for store_unreadable: "
             "make ~/.config/pmcp/pmcp.env a readable regular file), then retry "
-            "connect_server or restart_server."
+            "gateway.connect_server or gateway.restart_server."
         ),
         evidence_fields=["credential_reason", "errors", "next_step"],
     ),
@@ -1030,7 +1030,11 @@ class TaskMetadataInput(GatewayArguments):
     """Task metadata for task-augmented tool invocation."""
 
     enabled: bool = Field(
-        default=True, description="Run as an MCP task when the server supports it"
+        default=True,
+        description=(
+            "Run as an MCP task. The call fails if the tool or server does not "
+            "support tasks; leave out `task` for a normal call"
+        ),
     )
     metadata: dict[str, Any] | None = Field(
         default=None, description="Opaque task metadata forwarded downstream"
@@ -1077,7 +1081,8 @@ class TasksListInput(GatewayArguments):
 
     server_name: str | None = Field(default=None, description="Optional server filter")
     cursor: str | None = Field(
-        default=None, description="Optional downstream pagination cursor"
+        default=None,
+        description="Downstream pagination cursor; use it together with server_name",
     )
     requestor_context: dict[str, Any] | None = Field(
         default=None, description="Opaque requestor context forwarded downstream"
@@ -1117,7 +1122,10 @@ class TasksResultInput(GatewayArguments):
     server_name: str = Field(min_length=1, description="Server that owns the task")
     task_id: str = Field(min_length=1, description="Opaque downstream task ID")
     options: InvokeOptions | None = Field(
-        default=None, description="Output redaction and truncation options"
+        default=None,
+        description=(
+            "Output redaction and truncation options; timeout_ms is ignored here"
+        ),
     )
     requestor_context: dict[str, Any] | None = Field(
         default=None, description="Opaque requestor context forwarded downstream"
@@ -1176,7 +1184,11 @@ class CatalogFilters(GatewayArguments):
         default=None, description="Filter to tools with any of these tags"
     )
     risk_max: Literal["low", "medium", "high"] | None = Field(
-        default=None, description="Maximum risk level to include"
+        default=None,
+        description=(
+            "Maximum risk level to include; tools of unknown risk are left out "
+            "whenever this is set"
+        ),
     )
 
 
@@ -1329,8 +1341,9 @@ class InvokeOptions(GatewayArguments):
     redact_secrets: bool = Field(
         default=False,
         description=(
-            "Redact detected secrets from output. Without options, task "
-            "results are redacted and plain results are not"
+            "Redact text that looks like a secret. Credentials pmcp resolved are "
+            "always redacted. Without options, task results are redacted and "
+            "plain results are not; with options, only this flag decides"
         ),
     )
 
@@ -1377,13 +1390,18 @@ class InvokeInput(GatewayArguments):
         default=None,
         min_length=1,
         max_length=128,
-        description="Scoped-advisor run correlation ID",
+        description=(
+            "Scoped-advisor run correlation ID; send all three correlation "
+            "fields or none (letters, digits and ._:- only)"
+        ),
     )
     seat_correlation_id: str | None = Field(
         default=None,
         min_length=1,
         max_length=128,
-        description="Scoped-advisor seat correlation ID",
+        description=(
+            "Scoped-advisor seat correlation ID; same rules as run_correlation_id"
+        ),
     )
     evidence_label_digest: str | None = Field(
         default=None,
@@ -1393,7 +1411,10 @@ class InvokeInput(GatewayArguments):
         min_length=64,
         max_length=64,
         pattern=r"^[0-9a-f]{64}$",
-        description="SHA-256 digest of the caller evidence label",
+        description=(
+            "SHA-256 digest of the caller evidence label; required with the two "
+            "correlation IDs"
+        ),
     )
 
     @field_validator("run_correlation_id", "seat_correlation_id")
@@ -1444,14 +1465,15 @@ class RefreshInput(GatewayArguments):
     """Input for gateway.refresh."""
 
     source: Literal["claude_config", "custom"] | None = Field(
-        default=None, description="Config source to reload from"
+        default=None,
+        description="Ignored; every config source is always reloaded",
     )
     reason: str | None = Field(
         default=None, description="Reason for refresh (for logging)"
     )
     force: bool = Field(
         default=False,
-        description="Cancel pending downstream requests before refreshing",
+        description="Cancel pending requests and active MCP tasks before refreshing",
     )
 
 
@@ -1488,7 +1510,10 @@ class DisconnectServerInput(GatewayArguments):
     )
     force: bool = Field(
         default=False,
-        description="Cancel this server's pending requests before disconnecting",
+        description=(
+            "Cancel this server's pending requests and active MCP tasks before "
+            "disconnecting"
+        ),
     )
 
 
@@ -1498,7 +1523,10 @@ class RestartServerInput(GatewayArguments):
     server_name: str = Field(min_length=1, description="Name of the server to restart")
     force: bool = Field(
         default=False,
-        description="Cancel this server's pending requests before restarting",
+        description=(
+            "Cancel this server's pending requests and active MCP tasks before "
+            "restarting"
+        ),
     )
 
 
@@ -1901,11 +1929,17 @@ class RegisterDiscoveredServerInput(GatewayArguments):
     )
     server_name: str = Field(
         min_length=1,
-        description="Logical name for this server (e.g. 'github') used with gateway.provision",
+        description="Logical name for this server (e.g. 'github') used with gateway.connect_server",
     )
     env_vars: list[str] = Field(
         default_factory=list,
-        description="Required environment variable names (e.g. ['GITHUB_TOKEN'])",
+        description=(
+            "Required credential variable names (e.g. "
+            "['GITHUB_PERSONAL_ACCESS_TOKEN']). Each must end in _TOKEN, _KEY, "
+            "_SECRET(S), _PASSWORD, _CREDENTIAL(S), _PAT, _DSN or _AUTH; any "
+            "other name refuses the registration. pmcp stores and passes only "
+            "the first"
+        ),
     )
     description: str = Field(
         default="", description="Short description of the server's purpose"
@@ -1926,8 +1960,8 @@ class RegisterDiscoveredServerOutput(BaseModel):
     server_name: str
     registered: bool
     message: str
-    # Exact list-argv install command that gateway.provision will execute, so
-    # the caller can confirm it before provisioning runs.
+    # Exact list-argv command that starting the server will execute, so the
+    # caller can confirm it first.
     install_command: list[str] | None = None
     next_step: str | None = None
 
@@ -1936,7 +1970,8 @@ class ProvisionInput(GatewayArguments):
     """Input for gateway.provision - install and start a specific server."""
 
     server_name: str = Field(
-        min_length=1, description="Name of the server to provision (from manifest)"
+        min_length=1,
+        description="Name of the server to provision (from the manifest or your config)",
     )
 
 
@@ -2069,7 +2104,10 @@ class AuthConnectInput(GatewayArguments):
     )
     env_var: str | None = Field(
         default=None,
-        description="Optional explicit environment variable key",
+        description=(
+            "Environment variable to store it under. Needed only when the server "
+            "declares none; a different name is refused"
+        ),
     )
     scope: Literal["user", "project"] = Field(
         default="user", description="Where to store the credential"

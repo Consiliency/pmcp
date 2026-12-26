@@ -4876,7 +4876,7 @@ class TestSearchRegistryAndRegister:
         assert "@modelcontextprotocol/server-github@2025.4.8" in config.args
         assert config.requires_api_key is True
         assert config.env_var == "GITHUB_TOKEN"
-        assert "gateway.provision" in (result.next_step or "")
+        assert "gateway.connect_server" in (result.next_step or "")
 
     @pytest.mark.asyncio
     async def test_register_then_provision_flow(

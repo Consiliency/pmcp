@@ -752,10 +752,12 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.catalog_search",
         input_model=CatalogSearchInput,
         description=(
-            "Search online tools for compact capability cards. Filter by server, "
-            "tags or risk level. Set include_offline=true to include cached cards "
-            "for offline servers. With that setting, a query may also return "
-            "manifest server candidates separately from tool cards."
+            "Search online tools for compact capability cards. Filter by "
+            "server, tags or risk level. Set include_offline=true to include "
+            "cached cards for offline servers. With that setting, a query may "
+            "also return manifest server candidates separately from tool cards. "
+            "Any query may also return cli_hints and registry_candidates. "
+            "total_available counts tools before filtering."
         ),
     ),
     _GatewayToolSpec(
@@ -772,16 +774,22 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.invoke",
         input_model=InvokeInput,
         description=(
-            "Invoke a downstream tool. PMCP checks required argument keys; "
-            "it does not fully validate downstream argument or output schemas. "
-            "Output is truncated when too large."
+            "Invoke a downstream tool. PMCP checks required argument keys; it "
+            "does not fully validate downstream argument or output schemas. "
+            "Output is truncated when too large. ok means the server answered; "
+            "check result.isError for a tool-level failure."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.refresh",
         input_model=RefreshInput,
         description=(
-            "Reload backend MCP server configurations and reconnect. Use this when new MCP servers have been configured or to recover from connection errors. Refuses by default while downstream requests are pending; set force=true to cancel them."
+            "Reload MCP server configuration. Use this when servers were added "
+            "or changed, or to recover from connection errors. Servers whose "
+            "config is unchanged keep running; removed or changed ones are "
+            "stopped, and auto-start ones are reconnected. Refuses while "
+            "downstream requests or MCP tasks are active; set force=true to "
+            "cancel them."
         ),
     ),
     _GatewayToolSpec(
@@ -795,21 +803,30 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.disconnect_server",
         input_model=DisconnectServerInput,
         description=(
-            "Disconnect a running downstream MCP server without changing persistent config. Refuses by default when that server has pending requests; set force=true to cancel them."
+            "Disconnect a running downstream MCP server without changing "
+            "persistent config. A server from a config file starts again on its "
+            "next use. Refuses by default when the server has pending requests "
+            "or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.restart_server",
         input_model=RestartServerInput,
         description=(
-            "Restart a known downstream MCP server without changing persistent config. Refuses by default when that server has pending requests; set force=true to cancel them."
+            "Restart a known downstream MCP server without changing persistent "
+            "config. Refuses by default when that server has pending requests "
+            "or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.health",
         input_model=None,
         description=(
-            "Get the health status of the gateway and all connected MCP servers. Shows server status, tool counts, and last refresh time."
+            "Get the status of the gateway and every server it tracks, "
+            "connected or not: status, tool count, startup policy, missing "
+            "credentials and next step. last_refresh_ts is when the gateway "
+            "started, or last connected or disconnected a server on request; a "
+            "server that starts on first use does not change it."
         ),
     ),
     _GatewayToolSpec(
@@ -854,21 +871,34 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.provision",
         input_model=ProvisionInput,
         description=(
-            "Provision (install and start) a specific MCP server from the manifest. Use this after reviewing candidates from gateway.request_capability. Returns immediately with a job_id for tracking. Poll gateway.provision_status to check progress. Use gateway.request_capability instead if you don't know the exact server name."
+            "Install and start one MCP server from the manifest or your config. "
+            "Use this after reviewing candidates from "
+            "gateway.request_capability. A server that is already running, "
+            "configured or remote is handled before this returns (status "
+            "already_running, complete or failed, no job_id). Otherwise it "
+            "returns status started and a job_id: poll gateway.provision_status "
+            "until complete, because that poll connects the server. If you "
+            "don't know the server name, use gateway.request_capability. For a "
+            "server added with gateway.register_discovered_server, use "
+            "gateway.connect_server."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.update_server",
         input_model=UpdateServerInput,
         description=(
-            "Update a subordinate MCP server package to latest version and restart it so the new version is actually running. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests; set force=true to cancel them."
+            "Update a subordinate MCP server package to latest version and restart it so the new version is actually running. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.auth_connect",
         input_model=AuthConnectInput,
         description=(
-            "Store credentials for a server and make them available to provisioning. Use this when gateway.provision reports missing authentication."
+            "Store credentials for a server and make them available to "
+            "provisioning. Use this when gateway.provision reports missing "
+            "authentication. After completing a URL sign-in, call it with "
+            "auth_mode=url_elicitation, elicitation_id and "
+            "consent_acknowledged=true instead; that stores no credential."
         ),
     ),
     _GatewayToolSpec(
@@ -882,14 +912,19 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.provision_status",
         input_model=ProvisionStatusInput,
         description=(
-            "Check the status of a running server installation. Use after gateway.provision returns a job_id. Returns progress percentage, output log, and final tools when complete."
+            "Check the status of a running server installation. Use after "
+            "gateway.provision returns a job_id. Returns progress percentage, "
+            "the last 5 output lines, and the tools when complete. Keep polling "
+            "until status is complete, failed or timeout: the poll connects the "
+            "server, and a ready server left unpolled for 10 minutes is "
+            "stopped."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.list_pending",
         input_model=ListPendingInput,
         description=(
-            "List all pending tool invocations with health status. Shows elapsed time, heartbeat age, and current state for each request. Use this to monitor long-running operations before deciding to cancel."
+            "List pending tool invocations with health status. Shows elapsed time, heartbeat age, and current state for each request. Use this to monitor long-running operations before deciding to cancel."
         ),
     ),
     _GatewayToolSpec(
@@ -915,7 +950,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.tasks_result",
         input_model=TasksResultInput,
         description=(
-            "Fetch a downstream MCP task result and apply the same output redaction and truncation options as gateway.invoke."
+            "Fetch a downstream MCP task result. options limits and redacts "
+            "output as in gateway.invoke; without options the result is "
+            "redacted."
         ),
     ),
     _GatewayToolSpec(
@@ -929,14 +966,29 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.search_registry",
         input_model=SearchRegistryInput,
         description=(
-            "Search the public MCP Registry for external servers not in the local manifest. Use this when gateway.request_capability returns not_available. Returns package names and metadata; call gateway.register_discovered_server then gateway.provision to install. Provisioning a discovered package needs an operator to approve its exact version first (pmcp trust approve-package) unless package policy allows it."
+            "Search the public MCP Registry for external servers. Use this when "
+            "gateway.request_capability returns not_available. It searches only "
+            "the first pages of the registry, so an empty result does not prove "
+            "a server is absent, and results may repeat manifest servers. "
+            "Results can name npm, PyPI, container or remote servers; only npm "
+            "packages can be registered. Call "
+            "gateway.register_discovered_server, then gateway.connect_server to "
+            "install and start one. Starting a discovered package needs an "
+            "operator to approve its exact version first (pmcp trust "
+            "approve-package) unless package policy allows it."
         ),
     ),
     _GatewayToolSpec(
         name="gateway.register_discovered_server",
         input_model=RegisterDiscoveredServerInput,
         description=(
-            "Register an externally-discovered MCP server package so it can be provisioned. Call this after gateway.search_registry to register the chosen package, then call gateway.provision to install and start it. Registration pins the version resolved from npm; gateway.provision refuses it until an operator approves that exact version (pmcp trust approve-package) or package policy allows it."
+            "Register an externally-discovered MCP server package so it can be "
+            "started. Call this after gateway.search_registry to register the "
+            "chosen package, then call gateway.connect_server to install and "
+            "start it. Registration pins the version resolved from npm and "
+            "lasts until the gateway restarts; gateway.connect_server refuses "
+            "it until an operator approves that exact version (pmcp trust "
+            "approve-package) or package policy allows it."
         ),
     ),
 )
@@ -5751,7 +5803,7 @@ class GatewayTools:
             search_guidance=(
                 f'Call gateway.search_registry(query="{parsed.query}") '
                 "to search the public MCP Registry for external servers. "
-                "Then call gateway.register_discovered_server and gateway.provision to install."
+                "Then call gateway.register_discovered_server and gateway.connect_server to install."
             ),
         )
 
@@ -7826,7 +7878,7 @@ class GatewayTools:
             results=results,
             next_step=(
                 "Call gateway.register_discovered_server(package=<package>, server_name=<name>) "
-                "then gateway.provision(server_name=<name>) to install."
+                "then gateway.connect_server(server_name=<name>) to install and start it."
             ),
         )
 
@@ -7967,8 +8019,8 @@ class GatewayTools:
         if extra_vars:
             vars_list = ", ".join(f"${v}" for v in extra_vars)
             env_instructions = (
-                f"Also set {vars_list} — call gateway.auth_connect for each, "
-                "or export them before calling gateway.provision."
+                f"Also export {vars_list} in the shell that starts pmcp; "
+                "gateway.auth_connect stores only the first."
             )
 
         server_config = ServerConfig(
@@ -8023,11 +8075,11 @@ class GatewayTools:
             message=(
                 f"Registered {operator_safe(server_name)} (package: {spec}, "
                 "version resolved from the npm registry). "
-                f"gateway.provision will run: {' '.join(install_command)}."
+                f"gateway.connect_server will run: {' '.join(install_command)}."
                 f"{approval_note}"
             ),
             install_command=install_command,
-            next_step=f"gateway.provision(server_name='{server_name}')",
+            next_step=f"gateway.connect_server(server_name='{server_name}')",
         )
 
     async def provision_status(self, input_data: dict[str, Any]) -> ProvisionJobStatus:

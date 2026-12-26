@@ -88,7 +88,7 @@
         request = {"tool_id": "puppeteer::puppeteer_screenshot", "arguments": {"name": "page_0"}}
         out = mcp.call_tool("gateway.invoke", request)
 
-# Gateway tools
+# Gateway tools. Not served: gateway.describe finds downstream tool IDs only.
 "gateway::provision":
   snippet: |
     # Stop on failure or uncertainty. A started job still needs a status check.

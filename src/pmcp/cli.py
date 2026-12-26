@@ -234,10 +234,13 @@ def parse_args() -> argparse.Namespace:
   pmcp secrets sync --from-scope user --to-scope project --overwrite
   pmcp status --json
   pmcp refresh --force
+  pmcp trust approve /abs/path/.mcp.json
 
-Environment overrides:
-  PMCP_CONFIG, PMCP_POLICY, PMCP_LOG_LEVEL,
-  PMCP_TRANSPORT, PMCP_HOST, PMCP_PORT, PMCP_LOCK_DIR, PMCP_AUDIT_JSONL
+Environment variables that override the flag:
+  PMCP_LOG_LEVEL (not --debug or --quiet), PMCP_TRANSPORT, PMCP_HOST, PMCP_PORT
+Used only when the flag is not given:
+  PMCP_CONFIG, PMCP_POLICY, PMCP_LOCK_DIR, PMCP_AUDIT_JSONL, and those named
+  in the option help above
 """
 
     parser = argparse.ArgumentParser(
@@ -459,7 +462,7 @@ Environment overrides:
         "--server",
         "-s",
         type=str,
-        help="Refresh only this server (default: all)",
+        help="Refresh only this manifest server (default: every manifest server)",
     )
     refresh_parser.add_argument(
         "--force",
@@ -470,7 +473,8 @@ Environment overrides:
     refresh_parser.add_argument(
         "--check-versions",
         action="store_true",
-        help="Check for package version updates",
+        help="Only report newer versions for all cached servers; refreshes "
+        "nothing (ignores --server and --force)",
     )
     refresh_parser.add_argument(
         "--cache-dir",
@@ -491,7 +495,9 @@ Environment overrides:
     update_parser = subparsers.add_parser(
         "update",
         help="Update subordinate MCP server packages",
-        description="Update one or more MCP servers to latest package version via gateway.update_server.",
+        description="Update one or more MCP servers to latest package version via gateway.update_server. "
+        "Needs a gateway running with --transport http "
+        "(PMCP_GATEWAY_URL, default http://127.0.0.1:3344/mcp).",
     )
     update_parser.add_argument(
         "server",
@@ -543,8 +549,9 @@ Environment overrides:
     status_parser.add_argument(
         "--probe",
         action="store_true",
-        help="Actively connect to each configured server (default: lazy, "
-        "report servers without connecting)",
+        help="Connect to each configured server. Used only when no running "
+        "gateway answers at PMCP_GATEWAY_URL; otherwise that gateway's status "
+        "is shown",
     )
     status_parser.add_argument(
         "-v",
@@ -587,7 +594,8 @@ Environment overrides:
     logs_parser = subparsers.add_parser(
         "logs",
         help="View gateway logs",
-        description="View recent gateway log output.",
+        description="View recent output from .pmcp/logs/gateway.log in the current "
+        "directory, rotated files included.",
     )
     logs_parser.add_argument(
         "--follow",
@@ -618,7 +626,8 @@ Environment overrides:
     init_parser = subparsers.add_parser(
         "init",
         help="Initialize PMCP configuration",
-        description="Create a .mcp.json configuration file interactively.",
+        description="Create a .mcp.json configuration file interactively. pmcp "
+        "ignores the file until you run pmcp trust approve on it.",
     )
     init_parser.add_argument(
         "--project",
@@ -627,7 +636,8 @@ Environment overrides:
         # Only when given: the top-level --project then stands (one meaning
         # for both flag positions, Consiliency/pmcp#372 round 14).
         default=argparse.SUPPRESS,
-        help="Project directory (default: current directory)",
+        help="Project directory (default: the project root found from the "
+        "current directory)",
     )
     init_parser.add_argument(
         "--force",
@@ -682,13 +692,13 @@ Environment overrides:
             "authenticated-shared-http",
             "ci",
         ],
-        help="Named setup profile; preserves --client/--mode defaults when omitted",
+        help="Named setup profile; it sets the mode and overrides --mode",
     )
 
     # Config administration command
     config_parser = subparsers.add_parser(
         "config",
-        help="Inspect and edit PMCP configuration policy",
+        help="Inspect configuration and edit the autoStart list",
     )
     config_subparsers = config_parser.add_subparsers(dest="config_command")
     config_status_parser = config_subparsers.add_parser(
@@ -771,13 +781,13 @@ Environment overrides:
         "--config",
         type=Path,
         default=argparse.SUPPRESS,
-        help="Custom MCP config file path",
+        help="Custom MCP config file path (only with --probe)",
     )
     doctor_parser.add_argument(
         "--policy",
         type=Path,
         default=argparse.SUPPRESS,
-        help="Policy file path (YAML or JSON)",
+        help="Policy file path (YAML or JSON) (only with --probe)",
     )
     doctor_parser.add_argument(
         "--lock-dir",
@@ -854,7 +864,8 @@ Environment overrides:
     secrets_parser = subparsers.add_parser(
         "secrets",
         help="Manage PMCP secret environment files",
-        description="Set, sync, and check secrets in user/project PMCP .env files.",
+        description="Set, sync, and check secrets in user/project PMCP .env files, "
+        "or replace them with 1Password references.",
     )
     secrets_subparsers = secrets_parser.add_subparsers(
         dest="secrets_command",
@@ -994,7 +1005,9 @@ Environment overrides:
     auth_parser = subparsers.add_parser(
         "auth",
         help="Authenticate MCP servers and store credentials",
-        description="Connect authentication for a server and optionally auto-provision it.",
+        description="Connect authentication for a server and optionally auto-provision it. "
+        "Needs a gateway running with --transport http "
+        "(PMCP_GATEWAY_URL, default http://127.0.0.1:3344/mcp).",
     )
     auth_subparsers = auth_parser.add_subparsers(
         dest="auth_command",
@@ -1004,7 +1017,8 @@ Environment overrides:
 
     auth_connect_parser = auth_subparsers.add_parser(
         "connect",
-        help="Store credential for a server and provision it",
+        help="Provision a server, storing a credential if it reports one is "
+        "missing (to replace a key, use pmcp secrets set)",
     )
     auth_connect_parser.add_argument(
         "server_name", type=str, help="Server name requiring authentication"
@@ -1017,7 +1031,8 @@ Environment overrides:
     auth_connect_parser.add_argument(
         "--env-var",
         type=str,
-        help="Override target environment variable key",
+        help="Environment variable to store it under (needed only when the server "
+        "declares none)",
     )
     auth_connect_parser.add_argument(
         "--scope",
@@ -1028,7 +1043,8 @@ Environment overrides:
     auth_connect_parser.add_argument(
         "--no-provision",
         action="store_true",
-        help="Only store credentials; do not auto-retry provisioning",
+        help="Do not provision again after storing the credential (the first "
+        "attempt always runs)",
     )
     auth_connect_parser.add_argument(
         "--json",
@@ -1065,7 +1081,8 @@ Environment overrides:
     trust_parser = subparsers.add_parser(
         "trust",
         help="Approve, list, and revoke content PMCP is allowed to trust",
-        description="Manage the user-scoped trust store at ~/.config/pmcp/trust.json.",
+        description="Manage file approvals (~/.config/pmcp/trust.json) and package "
+        "approvals (~/.config/pmcp/package_approvals.json).",
     )
     trust_subparsers = trust_parser.add_subparsers(
         dest="trust_command",
@@ -2224,7 +2241,9 @@ async def run_init(args: argparse.Namespace) -> None:
 
     print(f"\nConfiguration saved to: {config_path}")
     print(f"Servers configured: {len(selected_servers)}")
-    print("\nRun 'pmcp' to start the gateway.")
+    print(
+        f"\nRun 'pmcp trust approve {config_path}', then 'pmcp' to start the gateway."
+    )
 
 
 SETUP_PROFILES: dict[str, dict[str, str]] = {
