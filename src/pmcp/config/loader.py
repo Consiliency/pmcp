@@ -1344,6 +1344,19 @@ def _merge_manifest_defaults(
     return merged
 
 
+def _only_adds_to_a_hosted_server(
+    config: LocalMcpServerConfig, manifest_server: "ManifestServerConfig"
+) -> bool:
+    """Does a local entry leave its command to a manifest server that has none?
+
+    Such an entry was written to add ``env`` or ``args`` to a program the
+    manifest ran. A hosted server runs none, so nothing could be started.
+    """
+    return not config.command and bool(
+        manifest_server.url and not manifest_server.command
+    )
+
+
 def normalize_server_config(
     config: LocalMcpServerConfig, base_path: Path
 ) -> LocalMcpServerConfig:
@@ -1417,6 +1430,18 @@ def load_configs(
         if isinstance(config, RemoteMcpServerConfig):
             resolved_config: McpServerConfig = config
         else:
+            listed = manifest_servers.get(name) if manifest_servers else None
+            if listed is not None and _only_adds_to_a_hosted_server(config, listed):
+                # Names the server only: ``env`` and ``args`` may hold secrets.
+                logger.warning(
+                    f"Skipping server '{display_safe(name)}' - it sets no command, "
+                    "and the catalog's server of that name is now hosted by its "
+                    "vendor and runs no program here. The hosted server is used, "
+                    "without this entry's args and env. To run a local server "
+                    'instead, give the entry its full "command" and "args"; to use '
+                    "the hosted one, remove the entry."
+                )
+                return None
             normalized = normalize_server_config(config, base_path)
             # One manifest entry must never abort loading every other config
             # (Consiliency/pmcp#342 rev 4). If inheriting its defaults fails,
@@ -1809,21 +1834,44 @@ def provisioned_registry_path() -> Path:
     return home_path(".config", "pmcp", "provisioned.json")
 
 
+def _read_provisioned_registry() -> dict[str, str | None]:
+    """The registry as its file holds it; raises when it is there and is not a
+    JSON object that can be read."""
+    try:
+        with open(provisioned_registry_path()) as f:
+            data = load_json_file(f, source="provisioned registry")
+    except FileNotFoundError:
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str)}
+
+
 def load_provisioned_registry() -> dict[str, str | None]:
     """The provisioned servers, by name, with their credential variable."""
     try:
-        path = provisioned_registry_path()
+        provisioned_registry_path()
     except OSError:
         return {}  # a home a checkout controls: no registry (round 22)
-    if not path.exists():
-        return {}
     try:
-        with open(path) as f:
-            data = load_json_file(f, source="provisioned registry")
-        return {k: v for k, v in data.items() if isinstance(k, str)}
+        return _read_provisioned_registry()
     except Exception as e:
         logger.warning(f"Could not load provisioned registry: {exception_text(e)}")
         return {}
+
+
+def provisioned_registry_usable() -> bool:
+    """Does the registry say which servers were provisioned? Never raises.
+
+    An absent file says "none". One that cannot be read, or does not map names
+    to a variable name or ``null``, says nothing; :func:`load_provisioned_registry`
+    then answers "none" as well, which is a guess.
+    """
+    try:
+        return all(
+            value is None or isinstance(value, str)
+            for value in _read_provisioned_registry().values()
+        )
+    except Exception:  # noqa: BLE001 - unknown is "no"
+        return False
 
 
 def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
@@ -2116,7 +2164,7 @@ def _configured_credential_lookup(
     if is_usable_credential_value(value):
         return None
     required = (
-        _eager_requires_credential(manifest_server, entry)
+        configured_requires_credential(manifest_server, entry)
         and not any(is_usable_credential_value(own_env.get(key)) for key in keys)
         and _runs_the_manifests_server(manifest_server, entry)
     )
@@ -2374,30 +2422,32 @@ def _local_env(config: ResolvedServerConfig) -> dict[str, str] | None:
     return None
 
 
-def _eager_requires_credential(
+def configured_requires_credential(
     manifest_server: "ManifestServerConfig", config: ResolvedServerConfig
 ) -> bool:
-    """Whether *manifest_server* still needs a credential to start eagerly.
+    """Whether *config* must have *manifest_server*'s credential to start.
+
+    The one answer for the start of an entry, eager or on request, and for
+    what health and ``pmcp secrets check`` report as needed.
 
     Local import avoids a circular import: ``pmcp.manifest`` (via its
     ``__init__.py``) transitively imports ``pmcp.env_store``, which imports
     ``find_project_root`` from this module.
 
-    A *configured* entry that is itself remote never relaxes, regardless of
-    the manifest's own transport: extra_env is carried to a spawned local
-    subprocess's env, and a remote connection has no such subprocess. Without
-    this, ``_local_env`` returns ``None`` for a remote ``config``, falling
-    back to the manifest's own (possibly usable) ``extra_env`` and relaxing a
-    credential that can never actually reach the remote connection
-    (Consiliency/pmcp#114 board review finding 1, remote-configured-duplicate
-    variant — the same class as ``credential_requirement``'s own
-    manifest-``url`` clause, but keyed on the CONFIGURED entry's transport,
-    which the predicate cannot see).
+    A *configured* entry that is itself remote never relaxes: extra_env is
+    carried to a spawned local subprocess's env, and a remote connection has no
+    such subprocess (Consiliency/pmcp#114 board review finding 1,
+    remote-configured-duplicate variant). It needs the key only if it is the
+    manifest's server. One with another URL, or with a header of its own, only
+    shares the name: the variables in its own headers are what it needs, and
+    those are checked separately.
     """
     from pmcp.manifest.loader import requires_credential
 
     if isinstance(config.config, RemoteMcpServerConfig):
-        return bool(getattr(manifest_server, "requires_api_key", False))
+        return bool(
+            getattr(manifest_server, "requires_api_key", False)
+        ) and _runs_the_manifests_server(manifest_server, config)
 
     return requires_credential(manifest_server, child_env=_local_env(config))
 
@@ -2430,10 +2480,7 @@ def manifest_headers_in_use(
         if not isinstance(configured.config, RemoteMcpServerConfig):
             return False
         lookup = configured.credential_lookup
-        return (lookup is not None and lookup.required) or (
-            server.name in auto_started
-            and _eager_requires_credential(server, configured)
-        )
+        return lookup is not None and lookup.required
     return (
         server.name in auto_started
         or server.name in provisioned
@@ -2583,7 +2630,7 @@ def resolve_startup_configs(
         if (
             eager
             and manifest_server
-            and _eager_requires_credential(manifest_server, config)
+            and configured_requires_credential(manifest_server, config)
         ):
             from pmcp.manifest.loader import (
                 credential_lookup_keys,

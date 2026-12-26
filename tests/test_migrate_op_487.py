@@ -544,7 +544,8 @@ def test_a_key_only_an_unused_catalog_server_would_send_moves(
 
 
 @pytest.mark.parametrize(
-    "use", ["auto-start", "provisioned", "configured", "custom-config"]
+    "use",
+    ["auto-start", "provisioned", "configured", "custom-config", "overlay"],
 )
 def test_a_key_a_used_catalog_server_sends_is_refused(github: Host, use: str) -> None:
     extra: dict[str, Any] = {}
@@ -559,6 +560,18 @@ def test_a_key_a_used_catalog_server_sends_is_refused(github: Host, use: str) ->
         url = "https://api.githubcopilot.com/mcp/"
         entry = {"type": "http", "url": url}
         _user_config(github, mcpServers={"github-remote": entry})
+    elif use == "overlay":
+        # Added on this machine, so it counts without anything that starts it.
+        overlay = github.home / ".pmcp" / "manifest.yaml"
+        overlay.parent.mkdir()
+        entry = {
+            "description": "d",
+            "keywords": ["x"],
+            "transport": "streamable-http",
+            "url": "https://hosted.example.invalid/mcp",
+            "headers": {"Authorization": f"Bearer ${{{GITHUB}}}"},
+        }
+        overlay.write_text(json.dumps({"servers": {"mine": entry}}))
     else:
         registry = github.home / ".config" / "pmcp" / "provisioned.json"
         registry.write_text(json.dumps({"github-remote": GITHUB}))
@@ -568,6 +581,44 @@ def test_a_key_a_used_catalog_server_sends_is_refused(github: Host, use: str) ->
     assert _reasons(out) == {GITHUB: "remote_reference_unsupported"}
     assert github.op.calls() == []
     _unchanged(github, before)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"github-remote": "GITHUB_PERS', '["github-remote"]', "null", '{"servers": []}'],
+    ids=["cut-off", "list", "null", "other-values"],
+)
+def test_an_unusable_list_of_provisioned_servers_refuses(
+    github: Host, content: str
+) -> None:
+    """Whether a catalog server that sends the key was provisioned is unknown."""
+    registry = github.home / ".config" / "pmcp" / "provisioned.json"
+    registry.write_text(content)
+    before = _tree(github.store.parent)
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is False and out["reason"] == "provisioned_unreadable", out
+    assert "provisioned.json" in json.dumps(out)
+    assert github.op.calls() == []
+    _unchanged(github, before)
+
+
+def test_a_list_of_provisioned_servers_that_cannot_be_opened_refuses(
+    github: Host,
+) -> None:
+    (github.home / ".config" / "pmcp" / "provisioned.json").mkdir()
+    out = _migrate(github, GITHUB_MAP)
+    assert out["ok"] is False and out["reason"] == "provisioned_unreadable", out
+
+
+@pytest.mark.parametrize("content", [None, "{}", '{"sqlite": null}'])
+def test_a_list_that_names_no_such_server_refuses_nothing(
+    github: Host, content: str | None
+) -> None:
+    registry = github.home / ".config" / "pmcp" / "provisioned.json"
+    if content is not None:
+        registry.write_text(content)
+    assert registry.exists() is (content is not None)
+    assert _migrate(github, GITHUB_MAP)["ok"] is True
 
 
 def test_the_gateway_lists_a_catalog_servers_key_only_while_it_is_used(

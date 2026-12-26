@@ -90,6 +90,7 @@ from pmcp.config.loader import (
     StartupSkipReason,
     build_startup_observation_snapshot,
     config_sources_usable,
+    configured_requires_credential,
     get_startup_policy,
     is_legacy_manifest_auto_start_enabled,
     load_config_sources,
@@ -4591,26 +4592,9 @@ class GatewayTools:
         if not manifest_server or not manifest_server.env_var:
             return None
 
-        if isinstance(configured.config, RemoteMcpServerConfig):
-            # extra_env is carried to a spawned local subprocess's env; a
-            # remote connection has no such subprocess, so a relaxer can
-            # never actually reach it no matter what the manifest declares
-            # (board review finding 1, remote-configured-duplicate variant:
-            # loader.py's "never relax a remote server" clause checks the
-            # MANIFEST server's url, which can be None while the CONFIGURED
-            # duplicate is itself remote — that combination must still fail
-            # closed). Judge only the declared requirement, ignoring any
-            # relaxer.
-            required = bool(manifest_server.requires_api_key)
-        else:
-            child_env = (
-                configured.config.env
-                if isinstance(configured.config, LocalMcpServerConfig)
-                else None
-            )
-            required = requires_credential(manifest_server, child_env=child_env)
-
-        if not required:
+        # The rule startup uses: a remote entry never relaxes, and needs the
+        # key only when it is the manifest's server, not one of the same name.
+        if not configured_requires_credential(manifest_server, configured):
             return None
 
         auth_env_options = self._auth_env_options(server_name, manifest_server.env_var)
@@ -5641,28 +5625,18 @@ class GatewayTools:
         ``child_env`` so an override (e.g. an empty or placeholder value in
         ``.mcp.json``) is judged correctly instead of always reading the
         manifest default (Consiliency/pmcp#114 board review finding 1). A
-        configured duplicate that is itself REMOTE never relaxes, regardless
-        of the manifest's own transport — extra_env cannot reach an HTTP
-        connection, so relaxation is judged on the declared requirement only
-        (board review finding 1, remote variant).
+        configured duplicate that is itself REMOTE never relaxes, and needs the
+        manifest's key only when it is the manifest's server
+        (``configured_requires_credential``).
         """
         manifest_server = manifest.get_server(server_name)
         if manifest_server:
             configured = configured_servers.get(server_name)
-            if configured is not None and isinstance(
-                configured.config, RemoteMcpServerConfig
-            ):
-                requires_api_key = bool(manifest_server.requires_api_key)
-            else:
-                child_env = (
-                    configured.config.env
-                    if configured is not None
-                    and isinstance(configured.config, LocalMcpServerConfig)
-                    else None
-                )
-                requires_api_key = requires_credential(
-                    manifest_server, child_env=child_env
-                )
+            requires_api_key = (
+                requires_credential(manifest_server)
+                if configured is None
+                else configured_requires_credential(manifest_server, configured)
+            )
             return (
                 requires_api_key,
                 manifest_server.env_var,

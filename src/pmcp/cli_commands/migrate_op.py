@@ -28,6 +28,7 @@ from pmcp.config.loader import (
     load_config_sources,
     load_configs,
     manifest_servers_in_use,
+    provisioned_registry_usable,
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.env_store import (
@@ -253,6 +254,15 @@ def _config_unreadable() -> _Refused:
     )
 
 
+def _provisioned_unreadable() -> _Refused:
+    return _Refused(
+        "provisioned_unreadable",
+        "the list of provisioned servers (~/.config/pmcp/provisioned.json) cannot "
+        "be read or is not valid, so pmcp cannot tell which names remote servers "
+        "use; nothing was written",
+    )
+
+
 def _remote_header_names(
     project: Path | None, custom: Path | None, manifest: Manifest
 ) -> tuple[set[str], dict[str, set[str]]]:
@@ -264,9 +274,9 @@ def _remote_header_names(
     its key with a local server. Started later, it fails with
     ``remote_reference_unsupported`` and sends nothing, so the run names it.
 
-    A source that exists and cannot be read refuses the run: what its remote
-    servers use is unknown. (A project file that is not approved is not
-    served, and not read.)
+    A source that exists and cannot be read refuses the run, and so does the
+    list of provisioned servers: what the remote servers use is unknown. (A
+    project file that is not approved is not served, and not read.)
     """
     names: set[str] = set()
     entries: list[object] = []
@@ -282,6 +292,8 @@ def _remote_header_names(
         # the operator's own ``op_path`` (plan 3.4).
         configs = load_configs(project_root=project, custom_config_path=custom)
         entries.extend(config.config for config in configs)
+        if not provisioned_registry_usable():
+            raise _provisioned_unreadable()
         in_use = manifest_servers_in_use(
             manifest.servers.values(),
             configs,

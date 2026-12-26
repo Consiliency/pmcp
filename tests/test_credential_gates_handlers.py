@@ -72,9 +72,11 @@ def _relaxable_server(
     api_key_optional_when: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
     keywords: list[str] | None = None,
+    url: str | None = None,
 ) -> ServerConfig:
     return ServerConfig(
         name=name,
+        url=url,
         description=f"{name} server",
         keywords=keywords or [name],
         install={},
@@ -428,14 +430,15 @@ class TestConfiguredDuplicateCredentialGate:
     async def test_connect_remote_configured_duplicate_fails_closed_despite_manifest_relaxer(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The manifest server is LOCAL with a usable relaxer, but the
-        CONFIGURED duplicate is itself REMOTE — extra_env cannot reach an
-        HTTP connection, so this must still fail closed."""
+        """The CONFIGURED duplicate is REMOTE and is the manifest's server,
+        which has a usable relaxer — extra_env cannot reach an HTTP
+        connection, so this must still fail closed."""
         monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
         manifest = _manifest(
             _relaxable_server(
                 api_key_optional_when=["FIRECRAWL_API_URL"],
                 extra_env={"FIRECRAWL_API_URL": "http://localhost:3002"},
+                url="https://vendor.example/mcp",
             )
         )
         configured = _configured_remote("firecrawl")
@@ -455,6 +458,7 @@ class TestConfiguredDuplicateCredentialGate:
             _relaxable_server(
                 api_key_optional_when=["FIRECRAWL_API_URL"],
                 extra_env={"FIRECRAWL_API_URL": "http://localhost:3002"},
+                url="https://vendor.example/mcp",
             )
         )
         configured = _configured_remote("firecrawl")
@@ -475,6 +479,7 @@ class TestConfiguredDuplicateCredentialGate:
             _relaxable_server(
                 api_key_optional_when=["FIRECRAWL_API_URL"],
                 extra_env={"FIRECRAWL_API_URL": "http://localhost:3002"},
+                url="https://vendor.example/mcp",
             )
         )
         configured = _configured_remote("firecrawl")

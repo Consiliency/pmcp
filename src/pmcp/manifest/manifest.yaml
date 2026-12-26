@@ -437,7 +437,7 @@ servers:
     keywords: [github, issues, pull request, pr, repository, actions, workflows, code review, commits, remote]
     requires_api_key: true
     env_var: "GITHUB_PERSONAL_ACCESS_TOKEN"
-    env_instructions: "Create a GitHub personal access token at https://github.com/settings/personal-access-tokens with the access the tools need and set GITHUB_PERSONAL_ACCESS_TOKEN. pmcp sends it to api.githubcopilot.com as the bearer token"
+    env_instructions: "Create a GitHub personal access token with the access the tools need and set GITHUB_PERSONAL_ACCESS_TOKEN. Any personal access token works; a fine-grained one, from https://github.com/settings/personal-access-tokens, is recommended. pmcp sends it to api.githubcopilot.com as the bearer token"
     server_card_url: "https://github.com/github/github-mcp-server"
     declared_capabilities: [tools]
 
@@ -509,7 +509,7 @@ servers:
     args: ["-y", "@notionhq/notion-mcp-server"]
     requires_api_key: true
     env_var: "NOTION_TOKEN"
-    env_instructions: "Create integration at https://www.notion.so/my-integrations (token starts with ntn_). Notion no longer maintains this local server and may withdraw it. It recommends its hosted one, https://mcp.notion.com/mcp, which takes a browser OAuth sign-in that pmcp does not support or, on Business and Enterprise plans, an MCP token that a workspace owner creates"
+    env_instructions: "Create integration at https://www.notion.so/profile/integrations (token starts with ntn_). Notion no longer maintains this local server and may withdraw it. It recommends its hosted one, https://mcp.notion.com/mcp, which takes a browser OAuth sign-in that pmcp does not support or, on Business and Enterprise plans, an MCP token that a workspace owner creates"
 
   # === Cloud Storage ===
 
@@ -860,6 +860,7 @@ servers:
     status: "active_vendor_remote"
     transport: "streamable-http"
     url: "https://mcp.stripe.com"
+    package: "@stripe/mcp"
     headers:
       Authorization: "Bearer ${STRIPE_SECRET_KEY}"
     description: "Stripe payments - customers, charges, invoices, subscriptions, refunds"

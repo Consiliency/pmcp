@@ -59,6 +59,7 @@ from pmcp.manifest.registry import (
     RegistryServerEntry,
 )
 from pmcp.manifest.sync import sync_registry_to_manifest
+from pmcp.policy.policy import PolicyManager
 from pmcp.secret_registry import register_secret_value
 from pmcp.types import RemoteMcpServerConfig
 from tests._timing import eventually
@@ -398,6 +399,19 @@ def test_a_remote_entry_names_no_package_that_npm_does_not_have() -> None:
     assert not absent & {server.package for server in load_manifest().servers.values()}
 
 
+def test_a_denylist_line_for_the_package_stripe_ran_still_refuses_it(
+    tmp_path: Path,
+) -> None:
+    from pmcp.provision_gate import manifest_refusal
+
+    path = tmp_path / "policy.yaml"
+    stripe = load_manifest().servers["stripe"]
+    path.write_text("packages:\n  denylist: ['@stripe/mcp']\n")
+    assert "@stripe/mcp" in (manifest_refusal(stripe, PolicyManager(path)) or "")
+    path.write_text("packages:\n  denylist: ['@other/mcp']\n")
+    assert manifest_refusal(stripe, PolicyManager(path)) is None
+
+
 def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
     """Vercel takes only its OAuth sign-in: a token would be asked for in vain."""
     server = load_manifest().servers["vercel"]
@@ -414,6 +428,9 @@ def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
         ("salesforce", "description", "ended"),
         ("salesforce", "env_instructions", "OAuth sign-in, which pmcp does not"),
         ("notion", "description", "no longer maintained"),
+        ("notion", "env_instructions", "https://www.notion.so/profile/integrations"),
+        ("github-remote", "env_instructions", "Any personal access token works"),
+        ("github-remote", "env_instructions", "fine-grained one"),
         ("databricks", "description", "cannot connect as listed"),
         ("databricks", "env_instructions", ".mcp.json"),
         ("gitlab-duo", "env_instructions", "fine-grained"),
