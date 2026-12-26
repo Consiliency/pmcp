@@ -9,6 +9,7 @@ import pytest
 from pmcp.config.loader import (
     StartupSkipReason,
     resolve_startup_configs,
+    startup_skip_message,
 )
 from pmcp.manifest.loader import ServerConfig
 from pmcp.types import (
@@ -155,6 +156,27 @@ def test_unknown_auto_start_and_provisioned_names_are_skipped() -> None:
         ("missing-auto", StartupSkipReason.UNKNOWN_AUTO_START),
         ("missing-provisioned", StartupSkipReason.UNKNOWN_PROVISIONED),
     ]
+
+
+def test_the_skip_message_names_an_entry_pmcp_has_removed() -> None:
+    result = resolve_startup_configs(
+        [],
+        manifest_servers={},
+        provisioned_server_names={"okta", "an-overlays-own-name"},
+    )
+    overlay, okta = [startup_skip_message("startup", s) for s in result.skipped]
+
+    assert "server 'okta'" in okta and "no longer has it" in okta
+    assert "an-overlays-own-name" not in overlay
+    assert overlay.endswith("unknown_provisioned")
+
+    own = resolve_startup_configs(
+        [local_config("okta")],
+        manifest_servers={},
+        is_server_allowed=lambda _name: False,
+    )
+    (denied,) = [startup_skip_message("startup", s) for s in own.skipped]
+    assert denied.endswith("policy_denied")
 
 
 def test_policy_denied_server_is_excluded_with_skip_reason() -> None:

@@ -35,10 +35,6 @@ MCP_CONFIGS = [
 POLICIES = [path for path in EXAMPLES if path.name.endswith("-policy.yaml")]
 ENV_EXAMPLE = ROOT / ".env.example"
 
-#: Lines of `.env.example` that are still active. Remove the name when the line
-#: is commented out; add none.
-ACTIVE_PLACEHOLDERS = {"SENTRY_AUTH_TOKEN"}
-
 
 def _name(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
@@ -183,7 +179,7 @@ def test_env_example_names_variables_pmcp_uses() -> None:
 def test_env_example_sets_no_placeholder(tmp_path: Path) -> None:
     """A placeholder in a copied file counts as a real key."""
     (tmp_path / ".env").write_bytes(ENV_EXAMPLE.read_bytes())
-    assert repo_credential_names(tmp_path) == ACTIVE_PLACEHOLDERS
+    assert repo_credential_names(tmp_path) == set()
 
 
 @pytest.mark.parametrize(
