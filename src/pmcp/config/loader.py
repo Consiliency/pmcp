@@ -1828,7 +1828,10 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     if skipped.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE:
         reason = skipped.credential_reason or "unknown"
         return f"{head}credential_unavailable ({reason}); not started"
-    if skipped.name in REMOVED_ENTRY_NAMES:
+    if (
+        skipped.reason == StartupSkipReason.UNKNOWN_PROVISIONED
+        and skipped.name in REMOVED_ENTRY_NAMES
+    ):
         return f"{head}{skipped.reason.value}; pmcp's catalog no longer has it"
     return f"{head}{skipped.reason.value}"
 

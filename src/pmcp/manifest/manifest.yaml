@@ -420,7 +420,7 @@ servers:
     args: ["-y", "@sentry/mcp-server"]
     requires_api_key: true
     env_var: "SENTRY_AUTH_TOKEN"
-    env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ and set SENTRY_AUTH_TOKEN. Needs Node.js 22.15 or later. For self-hosted Sentry you must also set SENTRY_HOST, or the package uses sentry.io: put it under server_env: sentry: in ~/.pmcp/manifest.yaml, or export it in the environment pmcp is started from. Do not keep it in pmcp's secret store or ~/.env: from there it does not reach the server"
+    env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ and set SENTRY_AUTH_TOKEN. Needs Node.js 22.15 or later. For self-hosted Sentry you must also set SENTRY_HOST, or the package uses sentry.io: put it under server_env: sentry: in ~/.pmcp/manifest.yaml, or export it in the environment pmcp is started from. Do not keep it in pmcp's secret store, ~/.env or a project .env: from there it does not reach the server"
     package: "@sentry/mcp-server"
 
   github-remote:
@@ -1574,8 +1574,8 @@ servers:
   # It opens any Excel file the user can, unless EXCEL_FILES_PATH names the folders
   # it may use (separated by `:`, on Windows `;`). Put that under `server_env: excel:`
   # in ~/.pmcp/manifest.yaml, or export it in the environment pmcp is started from.
-  # From pmcp's secret store or ~/.env it does not reach the server, which then runs
-  # without a limit.
+  # From pmcp's secret store, ~/.env or a project .env it does not reach the server,
+  # which then runs without a limit.
   excel:
     description: "Excel spreadsheets - read, write, create, format Excel files, charts, pivot tables"
     keywords: [excel, spreadsheet, xlsx, data, charts, formulas, office, pivot-tables, workbook]

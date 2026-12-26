@@ -170,6 +170,14 @@ def test_the_skip_message_names_an_entry_pmcp_has_removed() -> None:
     assert "an-overlays-own-name" not in overlay
     assert overlay.endswith("unknown_provisioned")
 
+    own = resolve_startup_configs(
+        [local_config("okta")],
+        manifest_servers={},
+        is_server_allowed=lambda _name: False,
+    )
+    (denied,) = [startup_skip_message("startup", s) for s in own.skipped]
+    assert denied.endswith("policy_denied")
+
 
 def test_policy_denied_server_is_excluded_with_skip_reason() -> None:
     result = resolve_startup_configs(
