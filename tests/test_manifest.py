@@ -61,7 +61,7 @@ from pmcp.manifest.registry import (
 from pmcp.manifest.sync import sync_registry_to_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.secret_registry import register_secret_value
-from pmcp.types import RemoteMcpServerConfig
+from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
 from tests._timing import eventually
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -352,6 +352,7 @@ HOSTED_ENTRIES = {
         "ZAPIER_MCP_TOKEN",
     ),
     "gitlab-duo": ("https://gitlab.com/api/v4/mcp", "Bearer", "GITLAB_TOKEN"),
+    "neon": ("https://mcp.neon.tech/mcp", "Bearer", "NEON_API_KEY"),
     # A URL per workspace, which pmcp cannot fill in; the entry says so.
     "databricks": ("${DATABRICKS_MCP_URL}", "Bearer", "DATABRICKS_TOKEN"),
 }
@@ -399,17 +400,25 @@ def test_a_remote_entry_names_no_package_that_npm_does_not_have() -> None:
     assert not absent & {server.package for server in load_manifest().servers.values()}
 
 
-def test_a_denylist_line_for_the_package_stripe_ran_still_refuses_it(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("name", "package"),
+    [
+        ("stripe", "@stripe/mcp"),
+        ("neon", "neonctl"),
+        ("storybook", "@storybook/mcp"),
+    ],
+)
+def test_a_denylist_line_for_the_package_an_entry_ran_still_refuses_it(
+    name: str, package: str, tmp_path: Path
 ) -> None:
     from pmcp.provision_gate import manifest_refusal
 
     path = tmp_path / "policy.yaml"
-    stripe = load_manifest().servers["stripe"]
-    path.write_text("packages:\n  denylist: ['@stripe/mcp']\n")
-    assert "@stripe/mcp" in (manifest_refusal(stripe, PolicyManager(path)) or "")
+    server = load_manifest().servers[name]
+    path.write_text(f"packages:\n  denylist: ['{package}']\n")
+    assert package in (manifest_refusal(server, PolicyManager(path)) or "")
     path.write_text("packages:\n  denylist: ['@other/mcp']\n")
-    assert manifest_refusal(stripe, PolicyManager(path)) is None
+    assert manifest_refusal(server, PolicyManager(path)) is None
 
 
 def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
@@ -435,6 +444,21 @@ def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
         ("databricks", "env_instructions", ".mcp.json"),
         ("gitlab-duo", "env_instructions", "fine-grained"),
         ("atlassian-rovo", "env_instructions", "service account API key"),
+        ("neon", "env_instructions", "A personal key reaches every project"),
+        ("storybook", "description", "needs a running Storybook dev server"),
+        ("storybook", "env_instructions", "storybook add @storybook/addon-mcp"),
+        ("twilio", "description", "cannot start as listed"),
+        ("twilio", "env_instructions", "process list"),
+        ("paypal", "env_instructions", "not to a client ID or secret"),
+        ("paypal", "env_instructions", "It expires after some hours"),
+        ("azure", "env_instructions", "az login"),
+        ("mysql", "env_instructions", "MYSQL_PASS, MYSQL_DB."),
+        ("browserbase", "description", "no longer maintained"),
+        ("browserbase", "env_instructions", "https://mcp.browserbase.com/mcp"),
+        ("elevenlabs", "description", "no longer maintained"),
+        ("elevenlabs", "env_instructions", "OAuth sign-in that pmcp does not"),
+        ("meilisearch", "description", "no longer maintained"),
+        ("meilisearch", "env_instructions", "speaks only MCP 2026-07-28"),
     ],
 )
 def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) -> None:
@@ -464,6 +488,13 @@ def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) 
             "https://gitlab.example/api/v4/mcp",
             "Bearer",
             "GITLAB_TOKEN",
+        ),
+        (
+            "neon",
+            "neon",
+            "https://mcp.neon.tech/mcp?readonly=true",
+            "Bearer",
+            "NEON_API_KEY",
         ),
     ],
 )
@@ -510,6 +541,14 @@ def test_the_own_entry_the_instructions_describe_starts(
             "TODOIST_API_KEY",
         ),
         ("excel", ["uvx", "excel-mcp-server", "stdio"], None),
+        (
+            "paypal",
+            ["npx", "-y", "@paypal/mcp", "--tools=all"],
+            "PAYPAL_ACCESS_TOKEN",
+        ),
+        ("square", ["npx", "-y", "square-mcp-server", "start"], "ACCESS_TOKEN"),
+        ("line", ["npx", "-y", "@line/line-bot-mcp-server"], "CHANNEL_ACCESS_TOKEN"),
+        ("twilio", ["npx", "-y", "@twilio-alpha/mcp"], None),
     ],
 )
 def test_entry_runs_its_publishers_package(
@@ -523,6 +562,96 @@ def test_entry_runs_its_publishers_package(
     assert server.env_var == env_var
     assert server.requires_api_key is (env_var is not None)
     assert server.status is None
+
+
+@pytest.mark.parametrize(
+    ("name", "stored", "read"),
+    [
+        ("square", "SQUARE_ACCESS_TOKEN", "ACCESS_TOKEN"),
+        ("line", "LINE_CHANNEL_ACCESS_TOKEN", "CHANNEL_ACCESS_TOKEN"),
+    ],
+)
+def test_a_key_stored_as_before_reaches_the_variable_the_server_reads(
+    name: str, stored: str, read: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(read, "another-servers-key")
+    monkeypatch.setenv(stored, "not-a-real-key")
+    config = manifest_server_to_config(load_manifest().servers[name]).config
+    assert isinstance(config, LocalMcpServerConfig)
+    assert config.env == {read: "not-a-real-key"}
+
+
+def test_azure_starts_its_server_and_requires_no_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = load_manifest().servers["azure"]
+    argv = ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+    assert [server.command, *server.args] == argv
+    assert server.install == {
+        platform: argv for platform in ("mac", "linux", "wsl", "windows")
+    }
+    assert not server.requires_api_key
+
+    # Optional: the default subscription, for those who stored it before.
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "a-subscription")
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, LocalMcpServerConfig)
+    assert config.env == {"AZURE_SUBSCRIPTION_ID": "a-subscription"}
+
+
+def test_storybook_is_the_server_of_the_running_dev_server() -> None:
+    server = load_manifest().servers["storybook"]
+    assert not server.command and not server.args and not server.install
+    assert not server.requires_api_key and server.env_var is None
+    config = manifest_server_to_config(server).config
+    assert isinstance(config, RemoteMcpServerConfig)
+    assert config.url == "http://localhost:6006/mcp"
+    assert not config.headers
+
+
+@pytest.mark.parametrize(
+    ("name", "patch"),
+    [
+        ("paypal", {"PAYPAL_ENVIRONMENT": "PRODUCTION"}),
+        ("square", {"SANDBOX": "true"}),
+    ],
+)
+def test_the_overlay_the_instructions_describe_sets_the_variable(
+    name: str, patch: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = load_manifest().servers[name].env_instructions or ""
+    written = text[text.index("server_env: ") :].split(" in ~/.pmcp")[0]
+    assert yaml.safe_load(written) == {"server_env": {name: patch}}
+
+    path = tmp_path / "overlay.yaml"
+    path.write_text(written)
+    monkeypatch.setenv("PMCP_MANIFEST_PATH", str(path))
+    config = manifest_server_to_config(load_manifest().servers[name]).config
+    assert isinstance(config, LocalMcpServerConfig)
+    assert patch.items() <= (config.env or {}).items()
+
+
+def test_an_own_twilio_entry_with_only_its_argument_starts(tmp_path: Path) -> None:
+    """The way the entry's instructions describe."""
+    key = "ACexample/SKexample:not-a-real-secret"
+    path = tmp_path / "own.json"
+    path.write_text(json.dumps({"mcpServers": {"twilio": {"args": [key]}}}))
+    resolution = resolve_startup_configs(
+        load_configs(project_root=tmp_path, custom_config_path=path),
+        manifest_servers=load_manifest(project_root=tmp_path).servers,
+        enabled_auto_start=["twilio"],
+        is_auth_available=lambda key: False,
+        project_root=tmp_path,
+    )
+    assert resolution.skipped == []
+    (started,) = resolution.eager_configs
+    assert isinstance(started.config, LocalMcpServerConfig)
+    assert [started.config.command, *started.config.args] == [
+        "npx",
+        "-y",
+        "@twilio-alpha/mcp",
+        key,
+    ]
 
 
 def test_linear_is_the_hosted_server_and_is_sent_the_key(
@@ -2793,7 +2922,7 @@ class TestVendorAdditions2026:
         "chroma": ("local", False),
         "redis": ("local", True),
         "databricks": ("streamable-http", True),
-        "storybook": ("local", False),
+        "storybook": ("streamable-http", False),
         "cloudinary": ("local", True),
     }
 

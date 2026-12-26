@@ -333,7 +333,7 @@ servers:
     requires_api_key: false
 
   browserbase:
-    description: "Cloud browser automation - headless Chrome with stealth, sessions, recordings"
+    description: "Cloud browser automation (local server, no longer maintained by Browserbase) - headless Chrome with stealth, sessions, recordings"
     keywords: [browserbase, browser, cloud, headless, automation, stealth]
     install:
       mac: ["npx", "-y", "@browserbasehq/mcp-server-browserbase"]
@@ -344,7 +344,7 @@ servers:
     args: ["-y", "@browserbasehq/mcp-server-browserbase"]
     requires_api_key: true
     env_var: "BROWSERBASE_API_KEY"
-    env_instructions: "Set BROWSERBASE_API_KEY, BROWSERBASE_PROJECT_ID from https://browserbase.com"
+    env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. Browserbase no longer maintains this local server. It recommends its hosted one, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
 
   browser-use:
     description: "Browser Use local MCP - AI browser agent with autonomous multi-step actions"
@@ -825,33 +825,39 @@ servers:
     env_var: "RAILWAY_API_TOKEN"
     env_instructions: "Create token at https://railway.app/account/tokens"
 
+  # `neonctl mcp` writes the MCP configuration of other clients; it is no server.
+  # Neon's server is hosted, and its local package is deprecated.
   neon:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.neon.tech/mcp"
+    package: "neonctl"
+    headers:
+      Authorization: "Bearer ${NEON_API_KEY}"
     description: "Neon serverless Postgres - create and manage projects, branches, databases, SQL"
     keywords: [neon, postgres, serverless, database, sql, branching, cloud, postgresql]
-    install:
-      mac: ["npx", "-y", "neonctl@latest", "mcp"]
-      linux: ["npx", "-y", "neonctl@latest", "mcp"]
-      wsl: ["npx", "-y", "neonctl@latest", "mcp"]
-      windows: ["npx", "-y", "neonctl@latest", "mcp"]
-    command: "npx"
-    args: ["-y", "neonctl@latest", "mcp"]
     requires_api_key: true
     env_var: "NEON_API_KEY"
-    env_instructions: "Create API key at https://console.neon.tech/app/settings/api-keys"
+    env_instructions: "Create an API key at https://console.neon.tech/app/settings/api-keys and set NEON_API_KEY. pmcp sends it to mcp.neon.tech. A personal key reaches every project you can access, and the tools can change and delete them; an organization admin can create a key for one project. For read-only access, add a neon entry to your .mcp.json with type http, url https://mcp.neon.tech/mcp?readonly=true and the header Authorization: Bearer ${NEON_API_KEY}"
+    server_card_url: "https://neon.com/docs/ai/neon-mcp-server"
+    declared_capabilities: [tools]
 
+  # Azure's own sign-in is used, so no key is required. The subscription ID, if
+  # stored, is passed on as the default subscription.
   azure:
     description: "Azure cloud services - Storage, Cosmos DB, Resource Manager, Service Bus"
     keywords: [azure, microsoft, cloud, storage, cosmos-db, resource-manager, serverless, paas, blob]
     install:
-      mac: ["npx", "-y", "@azure/mcp"]
-      linux: ["npx", "-y", "@azure/mcp"]
-      wsl: ["npx", "-y", "@azure/mcp"]
-      windows: ["npx", "-y", "@azure/mcp"]
+      mac: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+      linux: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+      wsl: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
+      windows: ["npx", "-y", "@azure/mcp@latest", "server", "start"]
     command: "npx"
-    args: ["-y", "@azure/mcp"]
-    requires_api_key: true
+    args: ["-y", "@azure/mcp@latest", "server", "start"]
+    requires_api_key: false
     env_var: "AZURE_SUBSCRIPTION_ID"
-    env_instructions: "Set AZURE_SUBSCRIPTION_ID, AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET or use az login"
+    env_instructions: "Sign in with az login on the computer that runs pmcp, or export AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET of a service principal where the gateway starts. AZURE_SUBSCRIPTION_ID is optional and names the default subscription. Needs Node.js 22 or later"
 
   # === Payments & Finance ===
 
@@ -885,24 +891,27 @@ servers:
     env_var: "XERO_CLIENT_ID"
     env_instructions: "Set XERO_CLIENT_ID and XERO_CLIENT_SECRET from https://developer.xero.com/myapps"
 
+  # @paypal/agent-toolkit, which this entry ran, is a library without a command.
   paypal:
     description: "PayPal payments - orders, subscriptions, invoices, transaction history"
     keywords: [paypal, payments, transactions, orders, subscriptions, billing, commerce, fintech]
     install:
-      mac: ["npx", "-y", "@paypal/agent-toolkit"]
-      linux: ["npx", "-y", "@paypal/agent-toolkit"]
-      wsl: ["npx", "-y", "@paypal/agent-toolkit"]
-      windows: ["npx", "-y", "@paypal/agent-toolkit"]
+      mac: ["npx", "-y", "@paypal/mcp", "--tools=all"]
+      linux: ["npx", "-y", "@paypal/mcp", "--tools=all"]
+      wsl: ["npx", "-y", "@paypal/mcp", "--tools=all"]
+      windows: ["npx", "-y", "@paypal/mcp", "--tools=all"]
     command: "npx"
-    args: ["-y", "@paypal/agent-toolkit"]
+    args: ["-y", "@paypal/mcp", "--tools=all"]
     requires_api_key: true
-    env_var: "PAYPAL_CLIENT_ID"
-    env_instructions: "Set PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET from https://developer.paypal.com/dashboard"
+    env_var: "PAYPAL_ACCESS_TOKEN"
+    env_instructions: "Set PAYPAL_ACCESS_TOKEN to an access token, not to a client ID or secret: request one from PayPal's /v1/oauth2/token with the client ID and secret of your app at https://developer.paypal.com/dashboard. It expires after some hours; then set a new one and restart the server. The server uses PayPal's sandbox unless PAYPAL_ENVIRONMENT is PRODUCTION: for live data put server_env: {paypal: {PAYPAL_ENVIRONMENT: PRODUCTION}} in ~/.pmcp/manifest.yaml. All of its tools are on, also those that create orders and refunds"
 
   # === Communication ===
 
+  # pmcp puts no secret into arguments, and this server reads it from nowhere
+  # else, so no credential is asked for here.
   twilio:
-    description: "Twilio communications - SMS, voice calls, phone numbers, messaging services"
+    description: "Twilio communications (cannot start as listed: Twilio's server takes its key only on its command line, which pmcp does not fill in) - SMS, voice calls, phone numbers, messaging services"
     keywords: [twilio, sms, messaging, voice, calls, phone, communication, whatsapp, api]
     install:
       mac: ["npx", "-y", "@twilio-alpha/mcp"]
@@ -911,9 +920,8 @@ servers:
       windows: ["npx", "-y", "@twilio-alpha/mcp"]
     command: "npx"
     args: ["-y", "@twilio-alpha/mcp"]
-    requires_api_key: true
-    env_var: "TWILIO_ACCOUNT_SID"
-    env_instructions: "Set TWILIO_ACCOUNT_SID, TWILIO_API_KEY, TWILIO_API_SECRET from https://console.twilio.com"
+    requires_api_key: false
+    env_instructions: "Twilio's server reads no variables. It takes ACCOUNT_SID/API_KEY:API_SECRET as an argument, where other users of the computer can see the secret in the process list. If you accept that, add a twilio entry to your .mcp.json with only that text in args. Twilio calls this server a proof of concept"
 
   telnyx:
     description: "Telnyx communications - voice calls, SMS/MMS, phone numbers, messaging profiles"
@@ -954,8 +962,10 @@ servers:
     command: "npx"
     args: ["-y", "@line/line-bot-mcp-server"]
     requires_api_key: true
-    env_var: "LINE_CHANNEL_ACCESS_TOKEN"
-    env_instructions: "Set LINE_CHANNEL_ACCESS_TOKEN and LINE_CHANNEL_SECRET from https://developers.line.biz"
+    env_var: "CHANNEL_ACCESS_TOKEN"
+    # Stored under a name of LINE's own; the generic one is the fallback.
+    secret_key: "LINE_CHANNEL_ACCESS_TOKEN"
+    env_instructions: "Issue a long-lived channel access token for your Messaging API channel at https://developers.line.biz/console/ and set LINE_CHANNEL_ACCESS_TOKEN, which pmcp passes to the server as CHANNEL_ACCESS_TOKEN. The channel secret is not used. Optional: DESTINATION_USER_ID, the user that messages go to by default. Needs Node.js 22 or later"
 
   # === Databases ===
 
@@ -971,7 +981,7 @@ servers:
     args: ["-y", "@benborla29/mcp-server-mysql"]
     requires_api_key: true
     env_var: "MYSQL_HOST"
-    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE"
+    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB. The server only reads unless you turn on writing"
 
   mongodb:
     description: "MongoDB (official) - query collections, run aggregations, and manage Atlas clusters"
@@ -1017,7 +1027,7 @@ servers:
     env_instructions: "Set NEO4J_URL (bolt://localhost:7687), NEO4J_USERNAME, NEO4J_PASSWORD"
 
   meilisearch:
-    description: "Meilisearch - full-text and semantic search, index management, document storage"
+    description: "Meilisearch (local server, no longer maintained by Meilisearch) - full-text and semantic search, index management, document storage"
     keywords: [meilisearch, search, full-text, indexing, semantic-search, documents, relevance]
     install:
       mac: ["uvx", "meilisearch-mcp"]
@@ -1028,7 +1038,7 @@ servers:
     args: ["meilisearch-mcp"]
     requires_api_key: true
     env_var: "MEILI_HTTP_ADDR"
-    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY"
+    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY. Meilisearch no longer maintains this local server. Its replacement is built into Meilisearch 1.54 and later, at /mcp of your instance, and is an experimental feature you have to enable there. It only searches, and it speaks only MCP 2026-07-28, which pmcp uses only for the one server you opt in: see 'Modern downstream peer' in pmcp's README"
 
   # === DevOps & CI/CD ===
 
@@ -1255,7 +1265,7 @@ servers:
     env_instructions: "Set MUX_TOKEN_ID and MUX_TOKEN_SECRET from https://dashboard.mux.com/settings/access-tokens"
 
   elevenlabs:
-    description: "ElevenLabs text-to-speech - generate audio, clone voices, sound effects"
+    description: "ElevenLabs text-to-speech (local server, no longer maintained by ElevenLabs) - generate audio, clone voices, sound effects"
     keywords: [elevenlabs, tts, text-to-speech, voice, audio, speech, ai-voice, synthesis, narration]
     install:
       mac: ["uvx", "elevenlabs-mcp"]
@@ -1266,7 +1276,7 @@ servers:
     args: ["elevenlabs-mcp"]
     requires_api_key: true
     env_var: "ELEVENLABS_API_KEY"
-    env_instructions: "Get API key at https://elevenlabs.io/app/settings/api-keys"
+    env_instructions: "Get API key at https://elevenlabs.io/app/settings/api-keys. ElevenLabs no longer maintains this local server. It recommends its hosted one, https://api.elevenlabs.io/v1/mcp, which takes a browser OAuth sign-in that pmcp does not support"
 
   # === Monitoring & Observability ===
 
@@ -1592,15 +1602,17 @@ servers:
     description: "Square - payments, orders, inventory, catalog, and customers"
     keywords: [square, payments, orders, inventory, catalog, customers, pos, commerce]
     install:
-      mac: ["npx", "-y", "square-mcp-server"]
-      linux: ["npx", "-y", "square-mcp-server"]
-      wsl: ["npx", "-y", "square-mcp-server"]
-      windows: ["npx", "-y", "square-mcp-server"]
+      mac: ["npx", "-y", "square-mcp-server", "start"]
+      linux: ["npx", "-y", "square-mcp-server", "start"]
+      wsl: ["npx", "-y", "square-mcp-server", "start"]
+      windows: ["npx", "-y", "square-mcp-server", "start"]
     command: "npx"
-    args: ["-y", "square-mcp-server"]
+    args: ["-y", "square-mcp-server", "start"]
     requires_api_key: true
-    env_var: "SQUARE_ACCESS_TOKEN"
-    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com)"
+    env_var: "ACCESS_TOKEN"
+    # Stored under a name of Square's own; the generic one is the fallback.
+    secret_key: "SQUARE_ACCESS_TOKEN"
+    env_instructions: "Create an access token in the Square Developer Dashboard (https://developer.squareup.com) and set SQUARE_ACCESS_TOKEN, which pmcp passes to the server as ACCESS_TOKEN. The server works on live data and can write. For a sandbox token put server_env: {square: {SANDBOX: 'true'}} in ~/.pmcp/manifest.yaml; DISALLOW_WRITES: 'true' there makes it read-only. Square recommends its hosted server, https://mcp.squareup.com/mcp, which takes a browser OAuth sign-in that pmcp does not support"
     package: "square-mcp-server"
 
   # === Data Platform & Vector ===
@@ -1740,19 +1752,18 @@ servers:
 
   # === Frontend & Media (2026 vendor) ===
 
+  # @storybook/mcp, which this entry ran, is a library without a command. The
+  # server is an addon that the project's own Storybook serves.
   storybook:
-    transport: "local"
-    description: "Storybook - generate and test stories for UI components"
-    keywords: [storybook, ui, components, frontend, stories, testing, design system, react]
-    install:
-      mac: ["npx", "-y", "@storybook/mcp"]
-      linux: ["npx", "-y", "@storybook/mcp"]
-      wsl: ["npx", "-y", "@storybook/mcp"]
-      windows: ["npx", "-y", "@storybook/mcp"]
-    command: "npx"
-    args: ["-y", "@storybook/mcp"]
-    requires_api_key: false
+    transport: "streamable-http"
+    url: "http://localhost:6006/mcp"
     package: "@storybook/mcp"
+    description: "Storybook (needs a running Storybook dev server on port 6006 that has the addon @storybook/addon-mcp) - generate and test stories for UI components"
+    keywords: [storybook, ui, components, frontend, stories, testing, design system, react]
+    requires_api_key: false
+    env_instructions: "In your project run: npx storybook add @storybook/addon-mcp, then start Storybook. For another port or host, add a storybook entry to your .mcp.json with type http and that URL"
+    server_card_url: "https://storybook.js.org/docs/ai/reference/mcp-server"
+    declared_capabilities: [tools]
 
   cloudinary:
     transport: "local"
