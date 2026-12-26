@@ -874,7 +874,8 @@ launch; 4.0.1 skipped it there when `AZURE_SUBSCRIPTION_ID` was missing.
 - **`azure`, if you want it:** sign in with `az login`. If you have an `azure` entry without a
   `command` that adds `server` and `start` in `args`, write the whole command. This form works
   in both versions, and the short one would add the two words twice after the upgrade.
-  `--read-only` keeps the server from changing anything; leave it out if it may:
+  `--read-only` keeps the server from changing anything; leave it out if it may. 4.0.1 still
+  wants `AZURE_SUBSCRIPTION_ID` for `autoStart` and `gateway.connect_server`:
 
   <!-- snippet: mcp-json -->
   ```json
@@ -933,9 +934,11 @@ launch; 4.0.1 skipped it there when `AZURE_SUBSCRIPTION_ID` was missing.
   `ACCOUNT_SID/API_KEY:API_SECRET`.
 - **Your own `paypal` or `twilio` server that runs another package:** pmcp passes it the
   variable the catalog names. That is now `PAYPAL_ACCESS_TOKEN` for `paypal` and nothing for
-  `twilio`. If it needs the old variable, set that in the entry's own `env`. For `paypal`, also
-  give the entry another name, because `autoStart` and `gateway.connect_server` ask for
-  `PAYPAL_ACCESS_TOKEN` under that one. Check the policy lines that use the old name:
+  `twilio`. If it needs the old variable, write its value in the entry's own `env`. A `${NAME}`
+  there is no longer filled in from your store: the server would get that text. For `paypal`,
+  also give the entry another name, because `autoStart` and `gateway.connect_server` ask for
+  `PAYPAL_ACCESS_TOKEN` under that one. Change the old name in `autoStart` and in your policy
+  too:
 
   <!-- snippet: mcp-json -->
   ```json
@@ -971,7 +974,8 @@ version is installed, and before you use the server:
 - Remove `PAYPAL_CLIENT_ID` and `TWILIO_ACCOUNT_SID` from your store if nothing else uses them.
 
 **How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you
-use. For `storybook`, your Storybook must be running. As before, `pmcp secrets check` lists a
+use, except the catalog's `twilio`, which still cannot start as listed. For `storybook`, your
+Storybook must be running. As before, `pmcp secrets check` lists a
 variable that you set in an entry's own `env` as missing if your store does not have it. The
 server gets it all the same.
 
@@ -987,8 +991,8 @@ the one from `-c` or `PMCP_CONFIG`.
 
 **What changed.** Up to 4.0.1 a `stripe`, `cloudflare`, `linear`, `neon` or `storybook` entry
 with only `env` or `args` was added to the command the catalog had. The catalog has no command
-for them now. pmcp does not start the hosted server in place of your entry either, because that would use the key
-from your store, not the one in `env`. So nothing starts under that name:
+for them now. pmcp does not start the hosted server in place of your entry either, because that
+would use the key from your store, not the one in `env`. So nothing starts under that name:
 
 | Reason | When | What to write |
 |---|---|---|
@@ -1053,8 +1057,9 @@ entry after the upgrade.
 
 The package for a local `cloudflare` server is `@cloudflare/mcp-server-cloudflare`. For
 `linear`, `neon` and `storybook`, use the hosted server. After the upgrade, run
-`gateway.refresh` when you have changed an entry. If a hosted server already runs, a refresh stops it when it finds
-`command_required` or `entry_unusable`, and leaves it running for `config_unreadable`.
+`gateway.refresh` when you have changed an entry. If a hosted server already runs, a refresh
+stops it when it finds `command_required` or `entry_unusable`, and leaves it running for
+`config_unreadable`.
 
 **How to verify.** `pmcp secrets check` answers with an empty `unavailable_servers`, and
 `pmcp doctor` prints no `[FAIL] config` line. Neither reads a file you pass with `-c`. For that

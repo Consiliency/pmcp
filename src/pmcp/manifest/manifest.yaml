@@ -839,7 +839,7 @@ servers:
     keywords: [neon, postgres, serverless, database, sql, branching, cloud, postgresql]
     requires_api_key: true
     env_var: "NEON_API_KEY"
-    env_instructions: "Create an API key at https://console.neon.tech/app/settings/api-keys and set NEON_API_KEY. pmcp sends it to mcp.neon.tech. A personal key reaches every project you can access, and the tools can change and delete them; an organization admin can create a key for one project. For read-only access, add a neon entry to your .mcp.json with type http, url https://mcp.neon.tech/mcp?readonly=true and the header Authorization: Bearer ${NEON_API_KEY}"
+    env_instructions: "Create an API key at https://console.neon.tech/app/settings/api-keys and set NEON_API_KEY. pmcp sends it to mcp.neon.tech. A personal key reaches every project you can access, and the tools can change and delete them; an organization admin can create a key for one project. For read-only access, add a neon entry to your ~/.mcp.json with type http, url https://mcp.neon.tech/mcp?readonly=true and the header Authorization: Bearer ${NEON_API_KEY}"
     server_card_url: "https://neon.com/docs/ai/neon-mcp-server"
     declared_capabilities: [tools]
 
@@ -922,7 +922,7 @@ servers:
     command: "npx"
     args: ["-y", "@twilio-alpha/mcp"]
     requires_api_key: false
-    env_instructions: "Twilio's server reads no variables. It takes ACCOUNT_SID/API_KEY:API_SECRET as an argument, where other users of the computer can see the secret in the process list. If you accept that, add a twilio entry with only that text in args to ~/.mcp.json, not to the .mcp.json of a project. Twilio calls this server a proof of concept"
+    env_instructions: "This entry cannot start as listed: Twilio's server reads no variables. It takes ACCOUNT_SID/API_KEY:API_SECRET as an argument, where other users of the computer can see the secret in the process list. If you accept that, add a twilio entry with only that text in args to ~/.mcp.json, not to the .mcp.json of a project. Twilio calls this server a proof of concept"
 
   telnyx:
     description: "Telnyx communications - voice calls, SMS/MMS, phone numbers, messaging profiles"
@@ -1758,7 +1758,7 @@ servers:
     description: "Storybook (needs a running Storybook dev server on port 6006 that has the addon @storybook/addon-mcp) - generate and test stories for UI components"
     keywords: [storybook, ui, components, frontend, stories, testing, design system, react]
     requires_api_key: false
-    env_instructions: "In your project run: npx storybook add @storybook/addon-mcp, then start Storybook. For another port or host, add a storybook entry to your .mcp.json with type http and that URL. TensorBoard uses port 6006 too: pmcp sends no key there, but your agent sees the tools of whatever server answers"
+    env_instructions: "In your project run: npx storybook add @storybook/addon-mcp, then start Storybook. For another port or host, add a storybook entry to your ~/.mcp.json with type http and that URL. TensorBoard uses port 6006 too: pmcp sends no key there, but your agent sees the tools of whatever server answers"
     server_card_url: "https://storybook.js.org/docs/ai/reference/mcp-server"
     declared_capabilities: [tools]
 
