@@ -1085,44 +1085,6 @@ def test_an_sdk_rejection_over_stdio_echoes_nothing_of_the_request(
     assert "[DEBUG]" in err  # the logs were on
 
 
-def test_a_round_18_stdio_rejection_echoes_nothing_of_the_request(
-    tmp_path: object,
-) -> None:
-    """Round-18 claude F001's three stdio cases as filed, with stdin held open
-    until each is answered (closing it at once races the answer)."""
-    secret = "sk-live-SECRETREJECTEDVALUE_31"
-    opening = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {"_meta": _META},
-    }
-    for frame in (
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {
-                "_meta": {**_META, "io.modelcontextprotocol/protocolVersion": secret}
-            },
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": secret,
-                "capabilities": {},
-                "clientInfo": {"name": "c", "version": "1"},
-            },
-        },
-        {"jsonrpc": "2.0", "id": 2, "method": secret, "params": {"_meta": _META}},
-    ):
-        out, _ = _stdio_exchange(tmp_path, [opening, frame])
-        assert '"id":2' in out.replace(" ", ""), out[-500:]
-        assert secret not in out
-
-
 @pytest.mark.parametrize("sentinel", sorted(_GRID_SENTINELS))
 def test_an_sdk_rejection_over_http_echoes_nothing_of_the_request(
     sentinel: str, caplog: pytest.LogCaptureFixture

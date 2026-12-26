@@ -60,7 +60,7 @@ class TestCLILockDirFlag:
     """Verify --lock-dir CLI flag works correctly."""
 
     def test_cli_has_lock_dir_option(self) -> None:
-        """CLI should have --lock-dir option."""
+        """Top-level help has --lock-dir, usage examples and env vars."""
         # Run pmcp --help and check output
         result = subprocess.run(
             [sys.executable, "-m", "pmcp", "--help"],
@@ -69,28 +69,6 @@ class TestCLILockDirFlag:
         )
 
         assert "--lock-dir" in result.stdout, "CLI should have --lock-dir option"
-
-    def test_cli_lock_dir_help_text(self) -> None:
-        """CLI --lock-dir should have descriptive help text."""
-        result = subprocess.run(
-            [sys.executable, "-m", "pmcp", "--help"],
-            capture_output=True,
-            text=True,
-        )
-
-        # Check that help text mentions the default location
-        assert "lock" in result.stdout.lower(), (
-            "CLI help should mention lock functionality"
-        )
-
-    def test_cli_help_includes_examples_and_env_overrides(self) -> None:
-        """Top-level help should include usage examples and env vars."""
-        result = subprocess.run(
-            [sys.executable, "-m", "pmcp", "--help"],
-            capture_output=True,
-            text=True,
-        )
-
         assert "Examples:" in result.stdout
         assert "pmcp refresh --force" in result.stdout
         assert "PMCP_CONFIG" in result.stdout
@@ -159,6 +137,10 @@ class TestLockScopeIntegration:
         source = inspect.getsource(GatewayServer._run_stdio)
         assert "acquire_singleton_lock(self._lock_dir)" in source, (
             "_run_stdio should pass self._lock_dir to acquire_singleton_lock"
+        )
+        # The default is the global lock, never one per cache directory.
+        assert "acquire_singleton_lock(self._cache_dir)" not in source, (
+            "_run_stdio should not pass self._cache_dir to acquire_singleton_lock"
         )
 
     def test_gateway_server_run_http_uses_lock_dir(self) -> None:

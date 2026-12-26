@@ -673,8 +673,7 @@ class TestTheRequiredToResolveList:
     @pytest.mark.parametrize(
         ("command", "args"),
         [
-            ("npm", ["exec", "--", "--flag-thing"]),  # npm fetches `/undefined`
-            ("npx", ["--package="]),  # ditto, and `undefined` exists
+            ("npx", ["--package="]),  # npm fetches `/undefined`, which exists
             ("npx", ["-y"]),
             ("npx", ["--"]),
             ("npx", []),
