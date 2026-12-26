@@ -92,7 +92,9 @@ from pmcp.config.loader import (
     load_configs,
     load_disabled_auto_start,
     load_enabled_auto_start,
+    load_provisioned_registry,
     manifest_server_to_config,
+    provisioned_registry_path,
     resolve_startup_configs,
     set_startup_policy,
     summarize_startup_resolution,
@@ -111,7 +113,6 @@ from pmcp.home_identity import (
     HOME_UNKNOWN,
     HomeInsideCheckoutError,
     home_is_unknown,
-    home_path,
 )
 from pmcp.env_store import (
     CredentialUnavailableError,
@@ -290,7 +291,7 @@ from pmcp.manifest.loader import (
     is_usable_credential_value,
     requires_credential,
 )
-from pmcp.parsing import load_json, load_json_file
+from pmcp.parsing import load_json
 from pmcp.auth_check import SpawnEvidence
 from pmcp.credential_state import next_step_for, with_next_step
 from pmcp.secret_refs import (
@@ -1499,25 +1500,11 @@ class GatewayTools:
 
     @property
     def _provisioned_registry_path(self) -> Path:
-        # Home-scoped: only while HOME is the operator's (Consiliency/pmcp#372
-        # round 22); otherwise reading it fails like an unreadable file.
-        return home_path(".config", "pmcp", "provisioned.json")
+        return provisioned_registry_path()
 
     def _load_provisioned_registry(self) -> dict[str, str | None]:
         """Load the persisted provisioned-server registry from disk."""
-        try:
-            path = self._provisioned_registry_path
-        except OSError:
-            return {}  # a home a checkout controls: no registry (round 22)
-        if not path.exists():
-            return {}
-        try:
-            with open(path) as f:
-                data = load_json_file(f, source="provisioned registry")
-            return {k: v for k, v in data.items() if isinstance(k, str)}
-        except Exception as e:
-            logger.warning(f"Could not load provisioned registry: {exception_text(e)}")
-            return {}
+        return load_provisioned_registry()
 
     def _save_provisioned_registry(self) -> None:
         """Persist the provisioned-server registry to disk."""

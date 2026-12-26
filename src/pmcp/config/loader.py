@@ -25,7 +25,7 @@ from pmcp.auth_check import (
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.display import display_safe
-from pmcp.parsing import load_json
+from pmcp.parsing import load_json, load_json_file
 from pmcp.types import (
     ConfigSourceInfo,
     ConfigSourceName,
@@ -45,6 +45,7 @@ from pmcp.types import (
 )
 from pmcp.home_identity import (
     home_is_unknown,
+    home_path,
     optional_operator_home,
     spelled_home,
 )
@@ -1793,6 +1794,32 @@ def is_legacy_manifest_auto_start_enabled(
     return values.get("PMCP_LEGACY_MANIFEST_AUTOSTART") == "1"
 
 
+def provisioned_registry_path() -> Path:
+    """Where the gateway keeps the servers ``gateway.provision`` installed.
+
+    Home-scoped: only while HOME is the operator's (Consiliency/pmcp#372
+    round 22); otherwise reading it fails like an unreadable file.
+    """
+    return home_path(".config", "pmcp", "provisioned.json")
+
+
+def load_provisioned_registry() -> dict[str, str | None]:
+    """The provisioned servers, by name, with their credential variable."""
+    try:
+        path = provisioned_registry_path()
+    except OSError:
+        return {}  # a home a checkout controls: no registry (round 22)
+    if not path.exists():
+        return {}
+    try:
+        with open(path) as f:
+            data = load_json_file(f, source="provisioned registry")
+        return {k: v for k, v in data.items() if isinstance(k, str)}
+    except Exception as e:
+        logger.warning(f"Could not load provisioned registry: {exception_text(e)}")
+        return {}
+
+
 def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     """The log line for one skipped startup/refresh entry.
 
@@ -2360,6 +2387,44 @@ def _eager_requires_credential(
         return bool(getattr(manifest_server, "requires_api_key", False))
 
     return requires_credential(manifest_server, child_env=_local_env(config))
+
+
+def manifest_headers_in_use(
+    server: "ManifestServerConfig",
+    configured: ResolvedServerConfig | None,
+    *,
+    auto_started: Collection[str],
+    provisioned: Collection[str],
+    legacy_auto_start: bool = False,
+) -> bool:
+    """Does the operator use this manifest entry, so that the variables in its
+    ``headers`` are needed?
+
+    As :func:`resolve_startup_configs` starts servers. Every manifest entry is
+    registered for a first use, so being in the manifest says nothing. One is
+    used when it is auto-started or was provisioned. A configured entry of the
+    same name replaces the manifest's and sends its own headers: the manifest's
+    key counts only where the gateway refuses to start that entry without it.
+    ``auto_started`` is without the names ``disableAutoStart`` holds.
+
+    Only for the entries pmcp ships. One from an overlay is there because
+    somebody added it for this machine or project, so it always counts.
+    """
+    if server.entry_origin != "shipped_manifest":
+        return True
+    if configured is not None:
+        if not isinstance(configured.config, RemoteMcpServerConfig):
+            return False
+        lookup = configured.credential_lookup
+        return (lookup is not None and lookup.required) or (
+            server.name in auto_started
+            and _eager_requires_credential(server, configured)
+        )
+    return (
+        server.name in auto_started
+        or server.name in provisioned
+        or (legacy_auto_start and bool(server.auto_start))
+    )
 
 
 def resolve_startup_configs(
