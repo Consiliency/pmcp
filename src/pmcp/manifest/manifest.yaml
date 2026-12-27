@@ -678,18 +678,22 @@ servers:
   # === Finance & Data ===
 
   coinmarketcap:
-    description: "Cryptocurrency market data from CoinMarketCap"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.coinmarketcap.com/mcp"
+    # The package this entry ran before. A `packages.denylist` line for it still
+    # blocks the entry.
+    package: "@shinzolabs/coinmarketcap-mcp"
+    headers:
+      X-CMC-MCP-API-KEY: "${COINMARKETCAP_API_KEY}"
+    description: "Cryptocurrency market data from CoinMarketCap (read-only; requests use up the credits of your plan)"
     keywords: [crypto, cryptocurrency, bitcoin, ethereum, market, prices, coinmarketcap]
-    install:
-      mac: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-      linux: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-      wsl: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-      windows: ["npx", "-y", "@shinzolabs/coinmarketcap-mcp"]
-    command: "npx"
-    args: ["-y", "@shinzolabs/coinmarketcap-mcp"]
     requires_api_key: true
     env_var: "COINMARKETCAP_API_KEY"
-    env_instructions: "Get API key at https://coinmarketcap.com/api/ (free Basic tier available). This is a community server. CoinMarketCap has its own hosted one: to use it, add an entry with another name, such as cmc, to your ~/.mcp.json with type http, url https://mcp.coinmarketcap.com/mcp and the header X-CMC-MCP-API-KEY: ${COINMARKETCAP_API_KEY}"
+    env_instructions: "Set COINMARKETCAP_API_KEY to an API key from https://coinmarketcap.com/api/ (free Basic tier available). pmcp sends it to mcp.coinmarketcap.com. The tools read quotes, charts, on-chain metrics and news; they cannot trade or change anything, and use up the credits of the key's plan"
+    server_card_url: "https://coinmarketcap.com/api/mcp/"
+    declared_capabilities: [tools]
 
   # === AWS ===
 
@@ -1763,21 +1767,24 @@ servers:
     server_card_url: "https://storybook.js.org/docs/ai/reference/mcp-server"
     declared_capabilities: [tools]
 
+  # Its own variable: CLOUDINARY_URL is also used for accounts in the EU and
+  # Asia-Pacific regions, which this address does not serve without a header.
   cloudinary:
-    transport: "local"
-    description: "Cloudinary (community server, cannot start as listed) - media asset management, transformation, and upload"
-    keywords: [cloudinary, media, images, video, cdn, assets, transformation, upload]
-    install:
-      mac: ["npx", "-y", "cloudinary-mcp-server"]
-      linux: ["npx", "-y", "cloudinary-mcp-server"]
-      wsl: ["npx", "-y", "cloudinary-mcp-server"]
-      windows: ["npx", "-y", "cloudinary-mcp-server"]
-    command: "npx"
-    args: ["-y", "cloudinary-mcp-server"]
-    requires_api_key: true
-    env_var: "CLOUDINARY_URL"
-    env_instructions: "This community package does not read CLOUDINARY_URL: it wants CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET, exported where the gateway starts. Cloudinary's own server does read CLOUDINARY_URL (cloudinary://<api_key>:<api_secret>@<cloud_name>): add an entry with another name, such as cloudinary-assets, to your ~/.mcp.json with type http, url https://asset-management.mcp.cloudinary.com/mcp and the header cloudinary-url: ${CLOUDINARY_URL}. Its tools can upload, change and delete assets"
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://asset-management.mcp.cloudinary.com/mcp"
+    # The package this entry ran before. A `packages.denylist` line for it still
+    # blocks the entry.
     package: "cloudinary-mcp-server"
+    headers:
+      cloudinary-url: "${CLOUDINARY_US_URL}"
+    description: "Cloudinary - media asset management, transformation, and upload (US region as listed; can also change and delete assets)"
+    keywords: [cloudinary, media, images, video, cdn, assets, transformation, upload]
+    requires_api_key: true
+    env_var: "CLOUDINARY_US_URL"
+    env_instructions: "Only for Cloudinary accounts in the default US region: set CLOUDINARY_US_URL to the API environment variable value from https://console.cloudinary.com/app/settings/api-keys, cloudinary://<api_key>:<api_secret>@<cloud_name>. It holds the API secret, and pmcp sends it to asset-management.mcp.cloudinary.com. CLOUDINARY_URL is not used. The tools can upload, change, rename and delete assets and folders, and generate images and video, which uses up credits. Cloudinary documents no read-only address; its header cloudinary-tools limits the tools. For an account in the EU or Asia-Pacific region, add an entry with another name, such as cloudinary-eu, to your ~/.mcp.json with type http, url https://asset-management.mcp.cloudinary.com/mcp and the headers cloudinary-region: api-eu (or api-ap) and cloudinary-url: ${CLOUDINARY_EU_URL}, with a variable name of your own"
+    server_card_url: "https://cloudinary.com/documentation/cloudinary_llm_mcp"
+    declared_capabilities: [tools]
 
   # === Documentation (hosted by the vendor, no key) ===
 
@@ -1968,6 +1975,134 @@ servers:
     env_var: "BIGQUERY_PROJECT"
     env_instructions: "Set BIGQUERY_PROJECT to the ID of your Google Cloud project; the server does not start without it. It is not a secret. Sign in with gcloud auth application-default login on the computer that runs pmcp. Needs Node.js; there is no build for Linux on ARM. As listed, BIGQUERY_READONLY is true and the tools cannot change data. To let them write with the rights of that login, set server_env: {bigquery-toolbox: {BIGQUERY_READONLY: \"false\"}} in ~/.pmcp/manifest.yaml. BIGQUERY_MAXIMUM_BYTES_BILLED, set the same way, limits what one query can cost"
     server_card_url: "https://mcp-toolbox.dev/integrations/bigquery/prebuilt-configs/bigquery/"
+    declared_capabilities: [tools]
+
+  # === Hosted by the vendor, with one key ===
+
+  # The vendor documents SEMGREP_APP_TOKEN, also for single-tenant deployments,
+  # which have another address. So this entry reads a variable of its own.
+  semgrep:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://semgrep.dev/api/mcp/read-only"
+    headers:
+      Authorization: "Bearer ${SEMGREP_MULTI_TENANT_TOKEN}"
+    description: "Semgrep AppSec Platform - read the findings, projects, scans and policies of your organization (read-only as listed, starts no scans; only semgrep.dev, not single-tenant deployments)"
+    keywords: [semgrep, sast, security findings, code findings, vulnerabilities]
+    requires_api_key: true
+    env_var: "SEMGREP_MULTI_TENANT_TOKEN"
+    env_instructions: "Only for organizations on semgrep.dev: set SEMGREP_MULTI_TENANT_TOKEN to an API token with the scope Read-only from https://semgrep.dev/orgs/-/settings/tokens/api. pmcp sends it to semgrep.dev. SEMGREP_APP_TOKEN is not used. The address offers only tools that read, but it does not limit the token itself, so do not give it the scope Web API. Semgrep's server is in beta and needs a Teams or Enterprise plan. For a single-tenant deployment, add an entry with another name, such as my-semgrep, to your ~/.mcp.json with type http, url https://<your-tenant>.semgrep.dev/api/mcp/read-only and the header Authorization: Bearer ${SEMGREP_TENANT_TOKEN}, with a variable name of your own"
+    server_card_url: "https://docs.semgrep.dev/mcp/authentication"
+    declared_capabilities: [tools]
+
+  buildkite:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.buildkite.com/direct/readonly"
+    headers:
+      Authorization: "Bearer ${BUILDKITE_API_TOKEN}"
+    description: "Buildkite CI/CD - pipelines, builds, jobs, build logs, artifacts and test results (read-only as listed)"
+    keywords: [buildkite, build logs, build failures, builds, pipelines]
+    requires_api_key: true
+    env_var: "BUILDKITE_API_TOKEN"
+    env_instructions: "Set BUILDKITE_API_TOKEN to an API access token from https://buildkite.com/user/api-access-tokens. pmcp sends it to mcp.buildkite.com. The address offers only tools that read, but it does not limit the token itself: give the token only read scopes, and only the organization you need. The tools can read build logs and artifacts, which may hold secrets. An organization with an allowlist of API addresses must add those of Buildkite's server. To allow changes, such as starting builds, add a buildkite entry to your ~/.mcp.json with type http, url https://mcp.buildkite.com/direct and the header Authorization: Bearer ${BUILDKITE_API_TOKEN}"
+    server_card_url: "https://buildkite.com/docs/apis/mcp-server/remote/configuring-ai-tools"
+    declared_capabilities: [tools]
+
+  # A name of its own: a POSTHOG_ variable can hold the key of a self-hosted
+  # PostHog, which this address does not reach.
+  posthog:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.posthog.com/mcp?readonly=true"
+    headers:
+      Authorization: "Bearer ${POSTHOG_CLOUD_PERSONAL_API_KEY}"
+    description: "PostHog product analytics - insights, SQL queries, feature flags, experiments, session replays, errors and surveys (read-only as listed; PostHog Cloud only)"
+    keywords: [posthog, product analytics, feature flags, experiments, session replay, funnels]
+    requires_api_key: true
+    env_var: "POSTHOG_CLOUD_PERSONAL_API_KEY"
+    env_instructions: "Only for PostHog Cloud, US or EU: set POSTHOG_CLOUD_PERSONAL_API_KEY to a personal API key (phx_...) from https://app.posthog.com/settings/user-api-keys?preset=mcp_server, limited to the projects you need. pmcp sends it to mcp.posthog.com. Do not store the key of a self-hosted PostHog under this name. As listed, the tools read the data of every project the key reaches, also about your users; some tools use a language model, which PostHog bills as AI usage. To allow changes, add a posthog entry to your ~/.mcp.json with type http, url https://mcp.posthog.com/mcp and the header Authorization: Bearer ${POSTHOG_CLOUD_PERSONAL_API_KEY}: the tools can then change and delete feature flags, experiments, dashboards and surveys, and send e-mail through workflows"
+    server_card_url: "https://posthog.com/docs/model-context-protocol/faq"
+    declared_capabilities: [tools]
+
+  digitalocean:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.digitalocean.com/mcp"
+    headers:
+      Authorization: "Bearer ${DIGITALOCEAN_API_TOKEN}"
+    description: "DigitalOcean - Droplets, App Platform, databases, Kubernetes, networking and DNS (can create, resize and delete live resources, which cost money)"
+    keywords: [digitalocean, droplets, droplet, app platform]
+    requires_api_key: true
+    env_var: "DIGITALOCEAN_API_TOKEN"
+    env_instructions: "Set DIGITALOCEAN_API_TOKEN to a personal access token from https://cloud.digitalocean.com/account/api/tokens. pmcp sends it to mcp.digitalocean.com. The tools can do what the token's scopes allow: choose Read Only, or Custom Scopes for the services you need. With Full Access they can create, resize and delete servers, databases, clusters, apps and DNS records, and DigitalOcean bills what they create. There is no read-only address. To keep the server off, add digitalocean to servers.denylist in your policy"
+    server_card_url: "https://docs.digitalocean.com/reference/mcp/configure-mcp/"
+    declared_capabilities: [tools]
+
+  # Not `resend`, and no keyword of that one word: discovery would offer it for
+  # requests such as "resend the text message with twilio".
+  resend-email:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.resend.com/mcp"
+    headers:
+      Authorization: "Bearer ${RESEND_API_KEY}"
+    description: "Resend e-mail - send e-mails and broadcasts, manage contacts, domains, webhooks and API keys, read received e-mail (sends real e-mail from your domains)"
+    keywords: [resend email, resend api, resend domains, send email, transactional email, email broadcasts]
+    requires_api_key: true
+    env_var: "RESEND_API_KEY"
+    env_instructions: "Set RESEND_API_KEY to an API key from https://resend.com/api-keys. pmcp sends it to mcp.resend.com. The tools send real e-mail to anyone, also to whole audiences. A key with the permission Sending access can only send, and can be limited to one domain. One with Full access can also read received e-mail and logs, change and delete contacts, domains, webhooks and automations, and create API keys. There is no read-only form. To keep the server off, add resend-email to servers.denylist in your policy"
+    server_card_url: "https://resend.com/docs/mcp-server"
+    declared_capabilities: [tools]
+
+  # Not `monday`: discovery would offer it for every request that names the day.
+  monday-com:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.monday.com/mcp"
+    headers:
+      Authorization: "Bearer ${MONDAY_TOKEN}"
+    description: "monday.com - read, create and change boards, items, docs, forms, dashboards and automations (acts with all rights of the token's user)"
+    keywords: [monday.com, monday com, monday boards, monday board]
+    requires_api_key: true
+    env_var: "MONDAY_TOKEN"
+    env_instructions: "Set MONDAY_TOKEN to a personal API token: in monday.com, click your profile picture > Developers > My access tokens. pmcp sends it to mcp.monday.com. The token has all rights of its user and cannot be narrowed, and the hosted server has no read-only form: the tools can create and change boards, items, docs and forms, send notifications to people, change automations and publish workflows. Use the token of a user who reaches only the boards the agent needs. The calls count toward the account's daily API limit. To keep the server off, add monday-com to servers.denylist in your policy"
+    server_card_url: "https://developer.monday.com/api-reference/docs/mcp-api-token"
+    declared_capabilities: [tools]
+
+  # The variable names the region: Intercom has another address for the EU.
+  intercom:
+    status: "active_vendor_remote"
+    transport: "streamable-http"
+    url: "https://mcp.intercom.com/mcp"
+    headers:
+      Authorization: "Bearer ${INTERCOM_US_ACCESS_TOKEN}"
+    description: "Intercom - search customer conversations, contacts and Help Center articles (US workspaces as listed; can also add notes, close and assign conversations, and publish articles)"
+    keywords: [intercom, help center, customer conversations, customer support]
+    requires_api_key: true
+    env_var: "INTERCOM_US_ACCESS_TOKEN"
+    env_instructions: "Only for Intercom workspaces hosted in the US: set INTERCOM_US_ACCESS_TOKEN to the access token of an app in your own workspace, from Configure > Authentication in the Developer Hub (https://app.intercom.io/a/apps/_/developer-hub/app-packages). pmcp sends it to mcp.intercom.com. The tools can read customer data, add internal notes, close, snooze, reopen and assign conversations, and create and publish Help Center articles, as far as the app's permissions allow. To keep them from changing anything, leave out Write conversations, and Read and write articles, which Help Center search needs too. For a workspace in the EU, add an entry with another name, such as intercom-eu, to your ~/.mcp.json with type http, url https://mcp.eu.intercom.com/mcp and the header Authorization: Bearer ${INTERCOM_EU_ACCESS_TOKEN}, with a variable name of your own. Intercom does not offer this server for workspaces in Australia"
+    server_card_url: "https://developers.intercom.com/docs/guides/mcp"
+    declared_capabilities: [tools]
+
+  motherduck:
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://api.motherduck.com/mcp"
+    headers:
+      Authorization: "Bearer ${MOTHERDUCK_TOKEN}"
+    description: "MotherDuck cloud data warehouse (DuckDB) - run SQL, browse databases and shares, Dives and scheduled Flights (can also change and delete data; queries use billed compute)"
+    keywords: [motherduck, duckdb, parquet, sql]
+    requires_api_key: true
+    env_var: "MOTHERDUCK_TOKEN"
+    env_instructions: "Set MOTHERDUCK_TOKEN to an access token from https://app.motherduck.com, under Settings > Access Tokens. pmcp sends it to api.motherduck.com, which serves all regions. With a read/write token the tools can create, change and delete data, share it, and schedule Flights, Python jobs that run on MotherDuck. For read-only SQL use a read scaling token: MotherDuck then refuses SQL that writes, and the databases and shares must be attached beforehand. To keep the server off, add motherduck to servers.denylist in your policy"
+    server_card_url: "https://motherduck.com/docs/key-tasks/ai-and-motherduck/mcp-workflows/connect-with-access-token/"
     declared_capabilities: [tools]
 
 # Discovery queue location
