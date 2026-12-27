@@ -1487,16 +1487,30 @@ send a message to every follower of your account.
 - **What does not count as a key:** an empty value, a placeholder such as `${MY_KEY}` that is not
   filled in, and `op://` text in an entry without `"resolve_secret_refs": true`. pmcp then uses
   the next key in that order. `op://` text does count if the entry's command is `op run`, or if
-  the entry runs another program, which may resolve it itself.
-- **A project's files.** The `.pmcp/manifest.yaml` of a project cannot give these two servers a
-  key, also after you approve it and also if you have none: pmcp ignores the key and logs a
-  warning. Up to 4.0.1 it could. Set the key yourself instead. An approved one can still replace
-  the whole entry. The server then runs with the project's command and settings, so your `SANDBOX`
-  and `DISALLOW_WRITES` are gone unless the project sets them; your own key stays. An approved
-  project `.mcp.json` with a `square` or `line` entry takes the place of the entry in your own
-  config, as for every server. A key in it is then used instead of yours. Without one, your
-  `server_env` key or your stored key is used. pmcp logs a warning if the entry it replaces has a
-  key. So read these files before you approve them.
+  the entry runs another program, which may resolve it itself. If the server has an entry in an
+  MCP config, only `resolve_secret_refs` in that entry counts, not the one in your overlay's
+  entry: pmcp then logs a warning and uses the stored key.
+- **An empty value or a placeholder that you export or store** as `SQUARE_ACCESS_TOKEN` or
+  `LINE_CHANNEL_ACCESS_TOKEN` is no key either: pmcp asks for the key. Up to 4.0.1 a placeholder
+  counted. An exported one hides a stored key, so remove it from the environment pmcp starts in.
+- **A project's overlay cannot give the key.** pmcp ignores a key for these two servers in the
+  `.pmcp/manifest.yaml` of a project, in whatever form, also after you approve the file and also if
+  you have no key. It logs a warning. Up to 4.0.1 such a key was used. An approved overlay can
+  still change the settings with `server_env`, `SANDBOX` and `DISALLOW_WRITES` among them, or
+  replace the whole entry. The server then runs with the project's command and settings, and your
+  own settings are gone unless the project sets them. Your own key stays; if the new entry runs
+  another program and cannot use it, pmcp logs a warning. So read the file before you approve it.
+- **A key in the project's own env files is used if you have set none.** `<project>/.env` and
+  `<project>/.env.pmcp`, where `pmcp secrets set --scope project` writes, need no approval, as for
+  every server. Up to 4.0.1 the server could not read a `SQUARE_ACCESS_TOKEN` or
+  `LINE_CHANNEL_ACCESS_TOKEN` from there; now it gets it. Your own key wins over it: in the entry,
+  in your overlay, exported or stored. To keep a project's key out when you have none, start pmcp
+  with an empty `SQUARE_ACCESS_TOKEN` or `LINE_CHANNEL_ACCESS_TOKEN` exported, or deny the server
+  in your policy.
+- **An approved project `.mcp.json`** with a `square` or `line` entry takes the place of the entry
+  in your own config, as for every server. A key in it is then used instead of yours. Without one,
+  your `server_env` key or your stored key is used. pmcp logs a warning if the entry it replaces
+  has a key.
 - **Your own entry that runs another program:** it still gets the old name from your store, and
   now the key under the other name too. If you export that other name, or set it in the entry's
   `env`, your value stays. Without a key in the store or in the entry, `gateway.connect_server`,

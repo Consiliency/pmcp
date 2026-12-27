@@ -631,6 +631,9 @@ class CredentialLookup:
     #: The child's variables that get the value, first the one the server
     #: reads. Empty: that variable is the last of ``keys``.
     env_vars: tuple[str, ...] = ()
+    #: A blank or an unfilled placeholder that is found is no key
+    #: (``manifest.loader.usable_lookup``).
+    only_usable: bool = False
 
     @property
     def fills(self) -> tuple[str, ...]:

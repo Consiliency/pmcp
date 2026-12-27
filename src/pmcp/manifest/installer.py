@@ -47,6 +47,7 @@ from pmcp.manifest.loader import (
     credential_name,
     own_overlay_key,
     requires_credential,
+    usable_lookup,
     with_usable_key,
     withheld_env_vars,
 )
@@ -889,7 +890,9 @@ def _install_spawn_config(
         # lookup: the spawn is refused, never made without the credential or
         # with the legacy key's (Consiliency/pmcp#487).
         for key in credential_lookup_keys(server_config):
-            value = credential_value_sourced(key, root=project_root)
+            value = usable_lookup(
+                server_config, credential_value_sourced(key, root=project_root)
+            )
             if value:
                 own_env[env_var] = str(value)
                 sources[env_var] = consumer_source_kind(server_config, value.source)
@@ -953,7 +956,10 @@ async def check_api_key(
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
     env_var = credential_name(server_config) or env_var
-    if not any(credential_value(key, root=project_root) for key in lookup_keys):
+    if not any(
+        usable_lookup(server_config, credential_value(key, root=project_root))
+        for key in lookup_keys
+    ):
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(
             env_var=env_var,

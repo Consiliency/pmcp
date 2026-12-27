@@ -38,6 +38,8 @@ from pmcp.manifest.loader import (
     credential_lookup_keys,
     credential_storage_key,
     load_manifest,
+    markings,
+    usable_lookup,
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
@@ -715,9 +717,20 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         if config.credential_unavailable in HELD_NAME_REASONS
     }
 
+    # The keys for which a blank or an unfilled placeholder is none.
+    try:
+        listed = _manifest_for(project_root).servers
+    except Exception:
+        listed = {}
+    strict = {
+        credential_storage_key(listed.get(name)): listed.get(name)
+        for name in required_by_server
+        if markings(listed.get(name))
+    }
+
     def _satisfied(key: str) -> bool:
         if _available(key):
-            return True
+            return usable_lookup(strict.get(key), lookup(key)) is not None
         if key in unavailable:
             # The lookup stops at the first typed answer: the legacy key is
             # never consulted after it.

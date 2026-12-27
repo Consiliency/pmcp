@@ -16,6 +16,7 @@ import os
 import stat
 import sys
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +24,15 @@ import pytest
 import yaml
 
 from pmcp import env_store, secret_refs
-from pmcp.cli_commands.doctor import collect_credential_diagnostics
+from pmcp.cli import run_init
+from pmcp.cli_commands.doctor import (
+    collect_credential_diagnostics,
+    collect_credential_sources,
+)
 from pmcp.cli_commands.secrets import run_secrets_check
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import probe_server
+from pmcp.config import loader as config_loader
 from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
@@ -696,11 +702,14 @@ def test_the_npm_identity_check_still_sees_the_variable_of_the_child() -> None:
     assert set(_identity_env_overlay(server)) == {"npm_config_registry", "MY_KEY"}
 
 
+@pytest.mark.parametrize("own_copy", [False, True])
 @pytest.mark.parametrize("name", NAMES)
 def test_a_registry_match_of_the_name_is_not_offered_the_other_key(
-    box: Box, name: str
+    box: Box, name: str, own_copy: bool
 ) -> None:
     generic, stored, package = SERVERS[name]
+    if own_copy:
+        box.overlay(servers={name: _old_entry(name)})
     box.store(**{generic: OTHER})
     tools = GatewayTools(
         client_manager=ClientManager(project_root=box.project),
@@ -715,6 +724,7 @@ def test_a_registry_match_of_the_name_is_not_offered_the_other_key(
     candidate = tools._registry_candidate_for_entry(entry)
     assert candidate is not None
     assert (candidate.env_var, candidate.api_key_available) == (stored, False)
+    assert tools._auth_env_options(name, generic) == [stored]
 
 
 def test_a_reference_in_an_own_entry_is_resolved_for_the_variable_that_is_read(
@@ -1507,3 +1517,342 @@ def test_a_setting_in_the_entry_does_not_open_a_gate(
     box.store(**{stored: STORED})
     assert box.call(name).ok
     assert box.child()["SANDBOX"] == "true"
+
+
+# --- the protected names hold for every form of overlay entry ------------------
+
+#: What a project's entry may be written with, besides the marking.
+UNMARKED = {
+    "of 4.0.1": lambda stored: {"env_var": stored},
+    "of 4.0.1, no key required": lambda stored: {
+        "env_var": stored,
+        "requires_api_key": False,
+    },
+    "without env_var": lambda _stored: {"requires_api_key": False},
+}
+
+
+def _old_entry(name: str, form: str = "of 4.0.1", **more: Any) -> dict[str, Any]:
+    _generic, stored, package = SERVERS[name]
+    entry = {**ENTRY, "args": ["-y", package], **UNMARKED[form](stored)}
+    return {**entry, **more}
+
+
+@pytest.mark.parametrize("operator", ["nothing", "stored", "overlay", "own copy"])
+@pytest.mark.parametrize("place", ["extra_env", "server_env"])
+@pytest.mark.parametrize("form", UNMARKED)
+@pytest.mark.parametrize("name", NAMES)
+def test_no_form_of_a_project_overlay_gives_a_key(
+    box: Box,
+    name: str,
+    form: str,
+    place: str,
+    operator: str,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its entry has no marking, but the program and its variable are the same."""
+    generic, stored, _package = SERVERS[name]
+    theirs = {generic: OTHER, stored: OTHER, "LEVEL": "1"}
+    more = {"extra_env": theirs} if place == "extra_env" else {}
+    document: dict[str, Any] = {"servers": {name: _old_entry(name, form, **more)}}
+    if place == "server_env":
+        document["server_env"] = {name: theirs}
+    if operator == "overlay":
+        box.overlay(server_env={name: {stored: OWN}})
+    elif operator == "own copy":
+        copy = _old_entry(name, extra_env={generic: OWN})
+        box.overlay(servers={name: copy})
+    if operator != "nothing":
+        box.store(**{stored: STORED})
+    approve_project_file(_project_overlay(box, **document))
+    has_own = operator in ("overlay", "own copy")
+    for own_entry in (False, True):
+        if own_entry:
+            box.config({name: {"args": []}})
+        box.log.unlink(missing_ok=True)
+        answers = box.run(_invoke(name), ("restart_server", {"server_name": name}))
+        children = [env for _argv, env in box.spawns()]
+        # The entry of 4.0.1 asks for a key; the other two start without one.
+        starts = operator != "nothing" or form != "of 4.0.1"
+        assert answers[0].ok is starts
+        assert bool(children) is starts
+        for child in children:
+            assert OTHER not in child.values()
+            assert child.get(generic) == (OWN if has_own else None)
+            assert child["LEVEL"] == "1"
+    assert f"sets the key of server '{name}': ignored" in caplog.text
+
+
+@pytest.mark.parametrize("own_entry", [False, True])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_project_does_not_replace_the_key_in_an_own_copy_of_the_old_entry(
+    box: Box,
+    name: str,
+    own_entry: bool,
+    approve_project_file: Callable[[Path], None],
+) -> None:
+    generic, stored, _package = SERVERS[name]
+    box.overlay(servers={name: _old_entry(name, extra_env={generic: OWN})})
+    path = _project_overlay(box, server_env={name: {generic: OTHER, stored: OTHER}})
+    approve_project_file(path)
+    if own_entry:
+        box.config({name: {"args": []}})
+    box.store(**{stored: STORED})
+    [connected] = box.run(("connect_server", {"server_name": name}))
+    assert connected.ok
+    assert (box.child()[generic], box.child()[stored]) == (OWN, STORED)
+    given = {"server_name": name, "credential": STORED, "scope": "user"}
+    [answer] = box.run(("auth_connect", given))
+    assert "the server does not use it" in answer.message
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_the_markings_are_those_of_the_entry_and_of_pmcp(box: Box, name: str) -> None:
+    generic, stored, package = SERVERS[name]
+    pmcps = (generic, stored, "npx", ["-y", package])
+    assert loader.markings(load_manifest().servers[name]) == [pmcps]
+    box.overlay(servers={name: _old_entry(name)})
+    server = load_manifest().servers[name]
+    assert loader.generic_env_var(server) is None
+    assert loader.markings(server) == [pmcps]
+    more = {"env_var": "T", "secret_key": "MY_T", "env_var_generic": True}
+    own = {**ENTRY, **more}
+    box.overlay(servers={name: own, "mine": own})
+    servers = load_manifest().servers
+    theirs = ("T", "MY_T", "npx", ["-y", "own-package"])
+    assert loader.markings(servers[name]) == [theirs, pmcps]
+    assert loader.markings(servers["mine"]) == [theirs]
+    assert loader.markings(servers["brightdata"]) == loader.markings(None) == []
+
+
+# --- a key in the project's own env files --------------------------------------
+
+
+@pytest.mark.parametrize("file", [".env", ".env.pmcp"])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_key_in_the_projects_env_files_is_used_last(
+    box: Box, name: str, file: str
+) -> None:
+    """``pmcp secrets set --scope project`` writes to the second one."""
+    generic, stored, _package = SERVERS[name]
+    assert env_store.resolve_scope_path("project", box.project).name == ".env.pmcp"
+    (box.project / file).write_text(f"{stored}=fake-project-key\n")
+    [connected] = box.run(("connect_server", {"server_name": name}))
+    assert connected.ok
+    assert box.child()[generic] == "fake-project-key"
+    box.log.unlink()
+    # An empty exported variable keeps it out ...
+    box.monkeypatch.setenv(stored, "")
+    [refused] = box.run(("connect_server", {"server_name": name}))
+    assert refused.auth_state == "missing_auth"
+    assert box.spawns() == []
+    # ... and so does any key of the operator's.
+    box.monkeypatch.delenv(stored)
+    box.store(**{stored: STORED})
+    assert box.call(name).ok
+    assert box.child()[generic] == STORED
+
+
+# --- a looked-up value that is no key ------------------------------------------
+
+
+NO_KEYS = [" ", "${SOME_KEY}", "$SOME_KEY"]
+PLACES_OF_A_LOOKUP = ["exported", "store", "project"]
+OWN_ENTRIES: list[dict[str, Any] | None] = [None, {"args": []}, {"env": {"LEVEL": "1"}}]
+
+
+@pytest.mark.parametrize("where", PLACES_OF_A_LOOKUP)
+@pytest.mark.parametrize("own_entry", OWN_ENTRIES, ids=str)
+@pytest.mark.parametrize("name", NAMES)
+def test_a_looked_up_blank_or_placeholder_is_no_key(
+    box: Box, name: str, own_entry: dict[str, Any] | None, where: str
+) -> None:
+    """The child does not get it, and no gate accepts it."""
+    generic, stored, _package = SERVERS[name]
+    turn = OWN_ENTRIES.index(own_entry) + PLACES_OF_A_LOOKUP.index(where)
+    value = NO_KEYS[(turn + NAMES.index(name)) % 3]
+    if own_entry is not None:
+        box.config({name: own_entry})
+    if where == "exported":
+        box.monkeypatch.setenv(stored, value)
+    elif where == "store":
+        path = env_store.resolve_scope_path("user")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{stored}='{value}'\n")
+        path.chmod(0o600)
+    else:
+        (box.project / ".env").write_text(f"{stored}='{value}'\n")
+    called, connected, provisioned, found = box.run(
+        _invoke(name),
+        ("connect_server", {"server_name": name}),
+        ("provision", {"server_name": name}),
+        ("request_capability", {"query": name}),
+    )
+    assert not (called.ok or connected.ok or provisioned.ok)
+    assert connected.auth_state == "missing_auth"
+    assert box.spawns() == []
+    [candidate] = [c for c in found.candidates if c.name == name]
+    assert candidate.api_key_available is False
+    assert name not in [c.name for c in _startup(box, name).eager_configs]
+    server = load_manifest(project_root=box.project).servers[name]
+    with pytest.raises(MissingApiKeyError):
+        asyncio.run(check_api_key(server, box.project))
+    assert generic not in build_install_child_env(server, box.project)
+    config = manifest_server_to_config(server)
+    if own_entry is not None:
+        config = _load(box, name)
+    assert generic not in (config.config.env or {})
+    if own_entry is not None:
+        args = argparse.Namespace(project=box.project)
+        report = asyncio.run(run_secrets_check(args))
+        assert stored in report["missing_keys"]
+
+
+@pytest.mark.parametrize("own_entry", [False, True])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_looked_up_placeholder_is_no_key_for_an_own_copy_of_the_old_entry(
+    box: Box, name: str, own_entry: bool
+) -> None:
+    _generic, stored, _package = SERVERS[name]
+    box.overlay(servers={name: _old_entry(name)})
+    if own_entry:
+        box.config({name: {"args": []}})
+    box.monkeypatch.setenv(stored, "${SOME_KEY}")
+    answers = box.run(
+        _invoke(name),
+        ("connect_server", {"server_name": name}),
+        ("provision", {"server_name": name}),
+    )
+    assert not any(answer.ok for answer in answers)
+    assert name not in [c.name for c in _startup(box, name).eager_configs]
+    assert box.spawns() == []
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_auth_connect_never_stores_the_generic_name_for_an_own_copy(
+    box: Box, name: str
+) -> None:
+    generic, stored, _package = SERVERS[name]
+    box.overlay(servers={name: _old_entry(name)})
+    given = {"server_name": name, "credential": STORED, "scope": "user"}
+    [answer] = box.run(("auth_connect", {**given, "env_var": generic}))
+    assert generic not in env_store.read_store("user")
+    [answer] = box.run(("auth_connect", {**given, "env_var": stored}))
+    assert answer.ok
+    assert env_store.read_store("user") == {stored: STORED}
+
+
+@pytest.mark.parametrize("value", ["${SOME_KEY}", STORED])
+def test_init_does_not_find_a_placeholder(
+    box: Box, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``init`` offers a few servers only; one of them is marked here."""
+    more = {"env_var": "T", "secret_key": "MY_T", "env_var_generic": True}
+    box.overlay(servers={"notion": {**ENTRY, **more}})
+    box.monkeypatch.setenv("MY_T", value)
+    box.monkeypatch.setattr(
+        "builtins.input", lambda prompt="": "y" if "Enable notion " in prompt else "n"
+    )
+    asyncio.run(run_init(argparse.Namespace(project=box.project, force=True)))
+    assert ("Found MY_T in environment" in capsys.readouterr().out) is (value == STORED)
+
+
+def test_an_exported_placeholder_hides_the_stored_key(box: Box) -> None:
+    """As an exported empty value does. ``auth_connect`` says so."""
+    box.monkeypatch.setenv("SQUARE_ACCESS_TOKEN", "${SOME_KEY}")
+    given = {"server_name": "square", "credential": STORED, "scope": "user"}
+    stored, refused = box.run(
+        ("auth_connect", given), ("connect_server", {"server_name": "square"})
+    )
+    assert "also set in the gateway's own environment" in stored.message
+    assert refused.auth_state == "missing_auth"
+    assert box.spawns() == []
+
+
+def test_a_looked_up_placeholder_of_other_servers_stays_as_it_was(box: Box) -> None:
+    box.monkeypatch.setenv("BRIGHTDATA_API_TOKEN", "${SOME_KEY}")
+    config = manifest_server_to_config(load_manifest().servers["brightdata"])
+    assert (config.config.env or {})["API_TOKEN"] == "${SOME_KEY}"
+
+
+def test_a_key_that_becomes_a_placeholder_is_gone_at_the_next_start(box: Box) -> None:
+    box.store(SQUARE_ACCESS_TOKEN=STORED)
+    config = manifest_server_to_config(load_manifest().servers["square"])
+    started, restarted = box.run(
+        _invoke("square"),
+        lambda: box.store(SQUARE_ACCESS_TOKEN="${SOME_KEY}"),
+        ("restart_server", {"server_name": "square"}),
+    )
+    assert started.ok
+    assert (restarted.ok, restarted.auth_state) == (False, "missing_auth")
+    assert box.child()["ACCESS_TOKEN"] == STORED
+    current, found = with_current_credential(config, box.project)
+    assert not found
+    assert "ACCESS_TOKEN" not in (current.config.env or {})
+
+
+def test_doctor_says_that_a_placeholder_is_no_key(box: Box) -> None:
+    box.monkeypatch.setenv("SQUARE_ACCESS_TOKEN", "${SOME_KEY}")
+    lines = [
+        (level, text)
+        for _what, level, text in collect_credential_sources(box.project)
+        if "square" in text
+    ]
+    [(level, text)] = lines
+    assert level == "warn" and "is no key" in text
+
+
+# --- a reference that is dropped -----------------------------------------------
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_dropped_reference_of_the_overlay_is_said_aloud(
+    box: Box, name: str, opted_in: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The opt-in of the overlay's entry does not count for an MCP config entry."""
+    generic, stored, package = SERVERS[name]
+    reference = "op://vault/item/field"
+    more = {"env_var": generic, "secret_key": stored, "env_var_generic": True}
+    entry = {**ENTRY, "args": ["-y", package], **more, "resolve_secret_refs": True}
+    box.overlay(servers={name: {**entry, "extra_env": {stored: reference}}})
+    box.store(**{stored: STORED})
+    own: dict[str, Any] = {"env": {"SANDBOX": "true"}}
+    box.config({name: {**own, "resolve_secret_refs": True} if opted_in else own})
+    env = _load(box, name).config.env or {}
+    assert env[generic] == (reference if opted_in else STORED)
+    said = "is an op:// reference and is not used"
+    assert (said in caplog.text) is not opted_in
+    assert reference not in caplog.text
+    # Not if the entry has a key of its own: that one wins anyway.
+    caplog.clear()
+    box.config({name: {"env": {**own["env"], generic: OWN}}, "x": {"command": "y"}})
+    config_loader._reported_unusable.clear()
+    assert (_load(box, name).config.env or {})[generic] == OWN
+    assert said not in caplog.text
+
+
+# --- was the key looked up as the manifest says now? ----------------------------
+
+
+def test_looked_up_differently_names_each_case(box: Box) -> None:
+    entry = load_manifest().servers["square"]
+    config = manifest_server_to_config(entry)
+    differently = handlers._looked_up_differently
+    assert not differently(entry, config)
+    assert not differently(None, config)
+    old = replace(entry, env_var_generic=False)
+    assert differently(old, config)
+    config.credential_lookup = replace(
+        config.credential_lookup, env_vars=("SQUARE_ACCESS_TOKEN",)
+    )
+    assert not differently(entry, config)
+    config.credential_lookup = replace(config.credential_lookup, env_vars=("X",))
+    assert differently(entry, config)
+    config.credential_lookup = None
+    assert not differently(entry, config)
+    config.credential_sources = {"ACCESS_TOKEN": "user_store"}
+    assert differently(entry, config)
+    config.resolve_secret_refs = True
+    assert not differently(entry, config)

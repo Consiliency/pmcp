@@ -857,7 +857,11 @@ def collect_credential_sources(
         credential_layers,
         credential_value_sourced,
     )
-    from pmcp.manifest.loader import credential_lookup_keys, own_overlay_key
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        own_overlay_key,
+        usable_lookup,
+    )
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
     checks: list[tuple[str, str, str]] = []
@@ -891,7 +895,10 @@ def collect_credential_sources(
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level = "ok"
-                if not _reference_shaped(value):
+                if usable_lookup(server, value) is None:
+                    level = "warn"
+                    what = "blank or an unfilled placeholder, which is no key"
+                elif not _reference_shaped(value):
                     what = "a plain value"
                 elif not source_is_trusted(value.source):
                     level = "fail"

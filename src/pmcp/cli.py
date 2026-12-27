@@ -2236,6 +2236,7 @@ async def run_init(args: argparse.Namespace) -> None:
                     credential_requirement,
                     credential_storage_key,
                     own_overlay_key,
+                    usable_lookup,
                 )
 
                 requirement = credential_requirement(server)
@@ -2247,7 +2248,9 @@ async def run_init(args: argparse.Namespace) -> None:
                     found_key: str | None = None
                     for k in credential_lookup_keys(server):
                         try:
-                            if credential_value(k, root=project_dir):
+                            if usable_lookup(
+                                server, credential_value(k, root=project_dir)
+                            ):
                                 found_key = k
                                 break
                         except CredentialUnavailableError as exc:

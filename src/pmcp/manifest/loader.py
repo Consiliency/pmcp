@@ -13,7 +13,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 import yaml
 
@@ -401,6 +401,48 @@ def generic_env_var(server: Any) -> str | None:
     return getattr(server, "env_var", None)
 
 
+_Value = TypeVar("_Value", bound=str)
+
+
+class Marking(NamedTuple):
+    """One marked key: the generic variable the program reads, the specific name
+    pmcp stores it by, and the command line the marking was written for."""
+
+    generic: str
+    specific: str
+    command: str
+    args: list[str]
+
+
+def markings(server: Any) -> list[Marking]:
+    """Every marking that holds for *server*: that of its entry as it stands,
+    then that of pmcp's own entry of the same name.
+
+    THE answer to "which names are protected for this server". An overlay may
+    replace the entry with one that is written without the marking, and what
+    protects the operator's account must not go with it.
+    :func:`generic_env_var` answers something else: which variable pmcp passes
+    the looked-up key as, which only the entry as it stands can say.
+    """
+    found: list[Marking] = []
+    generic = generic_env_var(server)
+    if generic:
+        found.append(
+            Marking(generic, server.secret_key, server.command, list(server.args))
+        )
+    shipped = _shipped_manifest_entries().get(getattr(server, "name", "")) or {}
+    if _is_generic(shipped):
+        own = Marking(
+            shipped["env_var"],
+            shipped["secret_key"],
+            shipped["command"],
+            list(shipped["args"]),
+        )
+        if own not in found:
+            found.append(own)
+    return found
+
+
 def credential_name(server: Any) -> str | None:
     """The one variable to show for *server*'s credential in any message.
 
@@ -450,6 +492,19 @@ def usable_key_env(
     return found
 
 
+def usable_lookup(server: Any, value: _Value | None) -> _Value | None:
+    """What a lookup found for *server*'s key, or ``None`` if it is no key.
+
+    For a server with a marking (:func:`markings`) a blank or an unfilled
+    placeholder is none, exported or stored, as in an ``env``. For any other
+    server ``value`` is returned as it is. A reference is judged by where it was
+    found (``secret_refs``), not here.
+    """
+    if markings(server) and not is_usable_credential_value(value):
+        return None
+    return value
+
+
 def with_usable_key(
     server: Any, *, resolves: bool | None = None, fill_generic: bool = True
 ) -> Any:
@@ -486,6 +541,23 @@ def own_overlay_key(server: Any) -> str | None:
     return with_usable_key(server).extra_env.get(generic)
 
 
+def operator_key(server: Any) -> tuple[str, str, str] | None:
+    """``(generic variable, key, source)`` the operator's overlay gives *server*,
+    by any of its :func:`markings`: also in an entry written without one."""
+    for marking in markings(server):
+        marked = replace(
+            server,
+            env_var=marking.generic,
+            secret_key=marking.specific,
+            env_var_generic=True,
+        )
+        key = own_overlay_key(marked)
+        if key is not None:
+            sources = with_usable_key(marked).extra_env_sources
+            return marking.generic, key, sources.get(marking.generic, "unknown")
+    return None
+
+
 def child_credential_names(server: Any) -> list[str]:
     """Every variable that may hold *server*'s credential in its child."""
     names = credential_lookup_keys(server)
@@ -519,18 +591,13 @@ def withheld_env_vars(
     too, for an overlay entry that runs the same package under other names.
     """
     line = [command, *(arg for arg in args if isinstance(arg, str))]
-    withheld: list[str] = []
-    generic = generic_env_var(server)
-    if generic and _runs_package_of(line, server.command, list(server.args)):
-        withheld.append(generic)
-    shipped = _shipped_manifest_entries().get(getattr(server, "name", "")) or {}
-    if (
-        _is_generic(shipped)
-        and shipped["env_var"] not in withheld
-        and _runs_package_of(line, shipped["command"], list(shipped["args"]))
-    ):
-        withheld.append(shipped["env_var"])
-    return tuple(withheld)
+    return tuple(
+        dict.fromkeys(
+            marking.generic
+            for marking in markings(server)
+            if _runs_package_of(line, marking.command, marking.args)
+        )
+    )
 
 
 #: ``extra_env_sources`` kinds of the operator's own overlays.
@@ -1534,17 +1601,22 @@ def _without_project_key(
 ) -> dict[str, str]:
     """``env`` of one overlay for ``server``, without a key from a project's.
 
-    These servers act on the operator's live account, so a repository does not
-    choose the key: not over the operator's, and not in place of a missing one.
+    These servers act on the operator's live account, so a project's overlay
+    does not choose the key, whichever way its entry is written
+    (:func:`markings`). The project's own env files (``.env``, ``.env.pmcp``) are
+    another matter: ``pmcp secrets set --scope project`` writes there, and the
+    lookup reads them last, when the operator has set no key.
     """
-    generic = generic_env_var(server)
-    if not generic or origin in OPERATOR_OVERLAYS:
+    if origin in OPERATOR_OVERLAYS:
         return env
-    kept = {k: v for k, v in env.items() if k not in (generic, server.secret_key)}
+    protected = {n for m in markings(server) for n in (m.generic, m.specific)}
+    kept = {name: value for name, value in env.items() if name not in protected}
     if len(kept) < len(env):
         logger.warning(
             f"{overlay} sets the key of {_server_label(server.name)}: ignored. "
-            "Only you can set it, in your store, your MCP config or your own overlay"
+            "A project's overlay cannot. Set it in your store, your MCP config or "
+            "your own overlay, or for this project alone with "
+            "`pmcp secrets set --scope project`"
         )
     return kept
 
@@ -1578,19 +1650,21 @@ def _replaced_with_key(
     entry = replace(
         new, extra_env=_without_project_key(new, new.extra_env, origin, overlay)
     )
-    key = own_overlay_key(old)
-    if old is None or key is None or own_overlay_key(entry) is not None:
+    own = operator_key(old) if old is not None else None
+    if own is None or operator_key(entry) is not None:
         return entry
-    generic = generic_env_var(old)
-    if generic == generic_env_var(entry):
-        assert generic is not None
-        kept = with_usable_key(old).extra_env_sources.get(generic, "unknown")
+    generic, key, source = own
+    # The new entry may be written without the marking and still run the program.
+    if not entry.url and (
+        generic == generic_env_var(entry)
+        or generic in withheld_env_vars(entry, entry.command, entry.args)
+    ):
         with_key = replace(
             entry,
             extra_env={**entry.extra_env, generic: key},
-            extra_env_sources={**entry.extra_env_sources, generic: kept},
+            extra_env_sources={**entry.extra_env_sources, generic: source},
         )
-        if own_overlay_key(with_key) is not None:
+        if operator_key(with_key) is not None:
             return with_key
     logger.warning(
         f"{overlay} replaces {_server_label(new.name)} with an entry that cannot "
