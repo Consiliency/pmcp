@@ -470,6 +470,38 @@ def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
         ("meilisearch", "description", "no longer maintained"),
         ("meilisearch", "env_instructions", "speaks only MCP 2026-07-28"),
         ("meilisearch", "env_instructions", "only MEILI_HTTP_ADDR from its store"),
+        ("aws-mcp", "description", "read-only as listed"),
+        ("aws-mcp", "description", "uses the AWS login it finds on this computer"),
+        ("aws-mcp", "env_instructions", "without --read-only to your ~/.mcp.json"),
+        ("aws-mcp", "env_instructions", "with the rights of that login"),
+        ("aws-mcp", "env_instructions", '"args": ["--disable-telemetry"]'),
+        ("serena", "description", "in any folder that the agent chooses"),
+        ("serena", "env_instructions", "only in a project where you have set it"),
+        ("serena", "env_instructions", "SERENA_USAGE_REPORTING=false"),
+        ("serena", "env_instructions", "servers.denylist"),
+        ("serena", "env_instructions", "read_only: true"),
+        ("firebase", "description", "can deploy, change and delete live data"),
+        ("firebase", "env_instructions", "firebase-tools@latest login"),
+        ("firebase", "env_instructions", "servers.denylist"),
+        ("netlify", "description", "can change and delete live sites' settings"),
+        ("netlify", "env_instructions", "NETLIFY_PERSONAL_ACCESS_TOKEN is optional"),
+        ("netlify", "env_instructions", "servers.denylist"),
+        ("next-devtools", "description", "needs a running Next.js 16"),
+        ("mobile-mcp", "description", "on a real phone"),
+        ("mobile-mcp", "env_instructions", "there is no read-only switch"),
+        ("mobile-mcp", "env_instructions", "servers.denylist"),
+        ("mobile-mcp", "env_instructions", "the agent's own description of its goal"),
+        ("google-analytics", "description", "read-only as listed"),
+        ("google-analytics", "env_instructions", "GOOGLE_CLOUD_QUOTA_PROJECT"),
+        ("google-analytics", "env_instructions", "has a true value"),
+        (
+            "google-analytics",
+            "env_instructions",
+            "gcloud auth application-default login",
+        ),
+        ("bigquery-toolbox", "description", "needs BIGQUERY_PROJECT"),
+        ("bigquery-toolbox", "description", "queries are billed to your project"),
+        ("bigquery-toolbox", "env_instructions", "no build for Linux on ARM"),
     ],
 )
 def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) -> None:
@@ -605,6 +637,7 @@ def test_storybook_is_the_server_of_the_running_dev_server() -> None:
     ("name", "patch"),
     [
         ("paypal", {"PAYPAL_ENVIRONMENT": "PRODUCTION"}),
+        ("bigquery-toolbox", {"BIGQUERY_READONLY": "false"}),
     ],
 )
 def test_the_overlay_the_instructions_describe_sets_the_variable(
@@ -2972,3 +3005,263 @@ class TestVendorAdditions2026:
             assert result.entry_name == expected, (
                 f"{query!r} matched {result.entry_name}, expected {expected}"
             )
+
+
+class TestCatalogAdditions202612:
+    """The hosted documentation servers and the local servers without a key."""
+
+    HOSTED = {
+        "microsoft-learn": "https://learn.microsoft.com/api/mcp",
+        "deepwiki": "https://mcp.deepwiki.com/mcp",
+        "openai-docs": "https://developers.openai.com/mcp",
+        "algolia-docsearch": "https://mcp.algolia.com/1/docsearch/mcp",
+    }
+    AWS_ENDPOINT = "https://aws-mcp.us-east-1.api.aws/mcp"
+    # name: (argv, optional stored variable, fixed variables)
+    LOCAL: dict[str, tuple[list[str], str | None, dict[str, str]]] = {
+        "aws-mcp": (
+            [
+                "uvx",
+                "mcp-proxy-for-aws-cli@latest",
+                AWS_ENDPOINT,
+                "--skip-auth",
+                "--read-only",
+            ],
+            None,
+            {},
+        ),
+        "serena": (
+            ["uvx", "--from", "serena-agent", "-p", "3.13"]
+            + ["serena", "start-mcp-server", "--context", "ide"]
+            + ["--agent-interface", "tools", "--open-web-dashboard", "false"],
+            None,
+            {},
+        ),
+        "firebase": (["npx", "-y", "firebase-tools@latest", "mcp"], None, {}),
+        "netlify": (
+            ["npx", "-y", "@netlify/mcp"],
+            "NETLIFY_PERSONAL_ACCESS_TOKEN",
+            {},
+        ),
+        "next-devtools": (["npx", "-y", "next-devtools-mcp@latest"], None, {}),
+        "mobile-mcp": (["npx", "-y", "@mobilenext/mobile-mcp@latest"], None, {}),
+        "google-analytics": (["uvx", "analytics-mcp"], None, {}),
+        "bigquery-toolbox": (
+            ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"],
+            "BIGQUERY_PROJECT",
+            {"BIGQUERY_READONLY": "true"},
+        ),
+    }
+
+    @staticmethod
+    def _resolve(name: str, entry: dict[str, Any], tmp_path: Path) -> Any:
+        path = tmp_path / "own.json"
+        path.write_text(json.dumps({"mcpServers": {name: entry}}))
+        return resolve_startup_configs(
+            load_configs(project_root=tmp_path, custom_config_path=path),
+            manifest_servers=load_manifest(project_root=tmp_path).servers,
+            enabled_auto_start=[name],
+            is_auth_available=lambda key: False,
+            project_root=tmp_path,
+        )
+
+    @pytest.mark.parametrize(("name", "url"), HOSTED.items())
+    def test_a_hosted_one_is_reached_without_a_key(self, name: str, url: str) -> None:
+        server = load_manifest().servers[name]
+        assert server.transport == "streamable-http"
+        assert not server.command and not server.args and not server.install
+        assert not server.requires_api_key and server.env_var is None
+        config = manifest_server_to_config(server).config
+        assert isinstance(config, RemoteMcpServerConfig)
+        assert config.url == url
+        assert not _remote_headers(name, config)
+
+    @pytest.mark.parametrize("name", LOCAL)
+    def test_a_local_one_starts_without_a_key(
+        self, name: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        argv, env_var, fixed = self.LOCAL[name]
+        server = load_manifest().servers[name]
+        assert [server.command, *server.args] == argv
+        assert server.install == {
+            platform: argv for platform in ("mac", "linux", "wsl", "windows")
+        }
+        assert (server.transport or "local") == "local"
+        assert not server.requires_api_key
+        assert server.env_var == env_var
+        if env_var:
+            monkeypatch.delenv(env_var, raising=False)
+        config = manifest_server_to_config(server).config
+        assert isinstance(config, LocalMcpServerConfig)
+        # The settings that keep a server from writing reach its process.
+        assert (config.env or {}) == fixed
+
+    def test_a_stored_optional_value_is_passed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name, (_, env_var, fixed) in self.LOCAL.items():
+            if env_var is None:
+                continue
+            monkeypatch.setenv(env_var, "not-a-real-value")
+            config = manifest_server_to_config(load_manifest().servers[name]).config
+            assert isinstance(config, LocalMcpServerConfig)
+            assert config.env == {**fixed, env_var: "not-a-real-value"}
+
+    def test_the_additions_take_no_keyword_from_another_entry(self) -> None:
+        """A keyword two entries share counts half, so one shared with the only
+        entry that had it takes that entry out of the results for the word."""
+        added = {*self.HOSTED, *self.LOCAL}
+        words: dict[str, set[str]] = {}
+        for name, server in load_manifest().servers.items():
+            for keyword in server.keywords:
+                word = keyword.lower().replace("-", " ").replace("_", " ")
+                words.setdefault(word, set()).add(name)
+        taken = {
+            word: sorted(names)
+            for word, names in words.items()
+            if names & added and len(names - added) == 1
+        }
+        assert taken == {}
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("search microsoft docs for a cmdlet", "microsoft-learn"),
+            ("deepwiki of a repository", "deepwiki"),
+            ("openai api docs", "openai-docs"),
+            ("algolia docsearch", "algolia-docsearch"),
+            ("aws documentation", "aws-mcp"),
+            ("find symbol references in code", "serena"),
+            ("firebase firestore query", "firebase"),
+            ("deploy a site to netlify", "netlify"),
+            ("next.js build errors", "next-devtools"),
+            ("test an android app", "mobile-mcp"),
+            ("google analytics report", "google-analytics"),
+            ("bigquery sql query", "bigquery-toolbox"),
+            # Requests that other entries answered before.
+            ("library documentation lookup", "context7"),
+            ("aws knowledge base retrieval", "aws-kb-retrieval"),
+            ("debugging errors", "sentry"),
+            ("docs documentation", "context7"),
+            ("website hosting", "webflow"),
+            ("sql analytics", "clickhouse"),
+            ("data warehouse datasets", "dbt"),
+            ("semantic code search", "index-it-mcp"),
+            ("kubernetes pods logs", "kubernetes"),
+            ("react components", "storybook"),
+            ("make a diagram", "excalidraw"),
+        ],
+    )
+    def test_a_request_finds_the_entry_for_it(self, query: str, expected: str) -> None:
+        result = _keyword_match(query, load_manifest(), detected_clis=set())
+        assert result.matched and result.entry_name == expected
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "manage aws resources ec2 s3",
+            "list s3 buckets",
+            "aws lambda function",
+            "deploy a cloudformation stack",
+            "call the aws api",
+        ],
+    )
+    def test_aws_is_not_offered_for_work_on_an_account(self, query: str) -> None:
+        """As listed it runs with --read-only and offers documentation."""
+        server = load_manifest().servers["aws-mcp"]
+        assert _keyword_match_score(query, server.keywords) == 0
+
+    def test_a_partial_own_entry_is_added_to_a_local_one(self, tmp_path: Path) -> None:
+        text = load_manifest().servers["firebase"].env_instructions or ""
+        written = text[text.index('"args": ') :].split(" to your ~/.mcp.json")[0]
+        entry = json.loads(f"{{{written}}}")
+        resolution = self._resolve("firebase", entry, tmp_path)
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        argv = self.LOCAL["firebase"][0]
+        assert [started.config.command, *started.config.args] == [
+            *argv,
+            "--tools",
+            "firebase_get_project,firebase_list_apps,firebase_get_security_rules,"
+            "firestore_query_collection",
+        ]
+
+    @pytest.mark.parametrize(
+        ("entry", "reason"),
+        [
+            ({"env": {"A": "b"}}, "command_required"),
+            ({"headers": {"A": "b"}}, "entry_unusable"),
+        ],
+    )
+    def test_a_partial_own_entry_keeps_a_hosted_one_from_starting(
+        self, entry: dict[str, Any], reason: str, tmp_path: Path
+    ) -> None:
+        resolution = self._resolve("deepwiki", entry, tmp_path)
+        assert resolution.eager_configs == []
+        assert [skip.credential_reason for skip in resolution.skipped] == [reason]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{"mcpServers": {"netlify": {}}}',
+            '{"mcpServers": {"netlify": {"headers": {"A": "b"}}}}',
+            '{"mcpServers": {"netlify": {"command": ["node", "x"]}}}',
+            '{"mcpServers": // not JSON',
+        ],
+    )
+    def test_an_unusable_own_entry_leaves_the_name_to_a_local_one(
+        self, text: str, tmp_path: Path
+    ) -> None:
+        """MIGRATING.md says so: only a hosted server is held back."""
+        path = tmp_path / "own.json"
+        path.write_text(text)
+        resolution = resolve_startup_configs(
+            load_configs(project_root=tmp_path, custom_config_path=path),
+            manifest_servers=load_manifest(project_root=tmp_path).servers,
+            enabled_auto_start=["netlify"],
+            is_auth_available=lambda key: False,
+            project_root=tmp_path,
+        )
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        argv = self.LOCAL["netlify"][0]
+        assert [started.config.command, *started.config.args] == argv
+
+    @pytest.mark.parametrize(
+        ("own_env", "expected"),
+        [
+            (None, {"BIGQUERY_READONLY": "true"}),
+            ({"BIGQUERY_READONLY": "false"}, {"BIGQUERY_READONLY": "false"}),
+        ],
+    )
+    def test_a_whole_own_entry_keeps_its_command_and_its_own_values(
+        self,
+        own_env: dict[str, str] | None,
+        expected: dict[str, str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("BIGQUERY_PROJECT", raising=False)
+        entry: dict[str, Any] = {"command": "uvx", "args": ["my-own-server"]}
+        if own_env:
+            entry["env"] = own_env
+        resolution = self._resolve("bigquery-toolbox", entry, tmp_path)
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        assert started.config.command == "uvx"
+        assert started.config.args == ["my-own-server"]
+        assert started.config.env == expected
+
+    def test_the_own_aws_entry_the_instructions_describe_is_not_read_only(
+        self, tmp_path: Path
+    ) -> None:
+        text = load_manifest().servers["aws-mcp"].env_instructions or ""
+        written = text[text.index('"command": ') :].split(". The tools")[0]
+        resolution = self._resolve("aws-mcp", json.loads(f"{{{written}}}"), tmp_path)
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        assert [started.config.command, *started.config.args] == [
+            "uvx",
+            "mcp-proxy-for-aws-cli@latest",
+            self.AWS_ENDPOINT,
+        ]
