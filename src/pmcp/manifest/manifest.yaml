@@ -555,7 +555,7 @@ servers:
 
   brave-search:
     transport: "local"
-    description: "Brave Search API from Brave - web search, local search, news, images, videos"
+    description: "Brave Search API from Brave - web, local, news, image and video search, AI answers"
     keywords: [brave, search, web search, news, local search]
     install:
       mac: ["npx", "-y", "@brave/brave-search-mcp-server"]
@@ -566,7 +566,7 @@ servers:
     args: ["-y", "@brave/brave-search-mcp-server"]
     requires_api_key: true
     env_var: "BRAVE_API_KEY"
-    env_instructions: "Get API key at https://brave.com/search/api/. The server is Brave's own @brave/brave-search-mcp-server. The tools only search; which of them work depends on your Brave plan"
+    env_instructions: "Get API key at https://brave.com/search/api/. The server is Brave's own @brave/brave-search-mcp-server. The tools search and answer questions, and change nothing; which of them work depends on your Brave plan"
 
   exa:
     description: "Exa AI search - neural search, similar pages, content extraction"
@@ -828,7 +828,7 @@ servers:
     args: ["-y", "@railway/mcp-server"]
     requires_api_key: true
     env_var: "RAILWAY_API_TOKEN"
-    env_instructions: "Create token at https://railway.app/account/tokens. Railway no longer maintains this package; its MCP server is now part of the Railway CLI, 5.44.0 or later, and uses the login of that CLI: run railway login, then add an entry with another name, such as railway-cli, to your ~/.mcp.json with \"command\": \"railway\", \"args\": [\"mcp\"]. Its tools can change and delete what that login can. Railway's hosted server needs an OAuth sign-in, which pmcp does not support"
+    env_instructions: "Create token at https://railway.app/account/tokens. Railway no longer maintains this package; its MCP server is now part of the Railway CLI, 5.44.0 or later, and uses the login of that CLI: run railway login, then add an entry with another name, such as railway-cli, to your ~/.mcp.json with \"command\": \"railway\", \"args\": [\"mcp\"]. That command passes the requests to Railway's hosted server, https://mcp.railway.com, with that login; railway mcp local works without that server. The tools can change and delete what the login can"
 
   # `neonctl mcp` writes the MCP configuration of other clients; it is no server.
   # Neon's server is hosted, and its local package is deprecated.
@@ -1053,12 +1053,12 @@ servers:
     url: "https://mcp.circleci.com/v1/mcp"
     package: "@circleci/mcp-server-circleci"
     headers:
-      Authorization: "Bearer ${CIRCLECI_TOKEN}"
+      Authorization: "Bearer ${CIRCLECI_CLOUD_TOKEN}"
     description: "CircleCI CI/CD - view pipelines, logs and test results, diagnose build failures, rerun and cancel workflows (CircleCI cloud only)"
     keywords: [circleci, ci-cd, pipelines, builds, testing, deployment, devops, automation]
     requires_api_key: true
-    env_var: "CIRCLECI_TOKEN"
-    env_instructions: "Set CIRCLECI_TOKEN to a personal API token from https://app.circleci.com/settings/user/tokens. pmcp sends it to mcp.circleci.com. A token with the Read level keeps the tools from changing anything; with more, they can rerun and cancel workflows. This is CircleCI's cloud: do not use the token of a self-hosted CircleCI server here. CIRCLECI_BASE_URL has no effect. For a self-hosted server, add a circleci entry with the whole command to your ~/.mcp.json, \"command\": \"npx\", \"args\": [\"-y\", \"@circleci/mcp-server-circleci@latest\"], \"env\": {\"CIRCLECI_BASE_URL\": \"https://your-server\"}: it runs the local server, which CircleCI no longer maintains, in place of this one"
+    env_var: "CIRCLECI_CLOUD_TOKEN"
+    env_instructions: "Set CIRCLECI_CLOUD_TOKEN to a personal API token from https://app.circleci.com/settings/user/tokens. pmcp sends it to mcp.circleci.com. CIRCLECI_TOKEN and CIRCLECI_BASE_URL are not used. A token with the Read level keeps the tools from changing anything; with more, they can rerun and cancel workflows. This is CircleCI's cloud only: do not store the token of a self-hosted CircleCI server under this name. For a self-hosted server, add an entry with another name, such as my-circleci, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@circleci/mcp-server-circleci@latest\"] and \"env\": {\"CIRCLECI_BASE_URL\": \"https://your-server\", \"CIRCLECI_TOKEN\": \"your-token\"}. Without the address, that package sends the token to CircleCI's cloud. CircleCI no longer maintains it and advises against running it with a token"
     server_card_url: "https://circleci.com/docs/guides/toolkit/connecting-to-the-circleci-mcp-server/"
     declared_capabilities: [tools]
 
@@ -1356,11 +1356,11 @@ servers:
     package: "airtable-mcp-server"
     headers:
       Authorization: "Bearer ${AIRTABLE_API_KEY}"
-    description: "Airtable database/spreadsheet - read, create, update, delete records across bases (can also change tables, fields and automations)"
+    description: "Airtable database/spreadsheet - read, create, update, delete records across bases (can also change bases, fields and automations, and delete whole tables)"
     keywords: [airtable, database, spreadsheet, records, bases, tables, no-code, data, grid]
     requires_api_key: true
     env_var: "AIRTABLE_API_KEY"
-    env_instructions: "Set AIRTABLE_API_KEY to a personal access token from https://airtable.com/create/tokens. pmcp sends it to mcp.airtable.com. The tools can do what the token's scopes allow, in the bases you give it: for read-only use leave out data.records:write and schema.bases:write. An admin of an Enterprise organization can block the MCP server"
+    env_instructions: "Set AIRTABLE_API_KEY to a personal access token from https://airtable.com/create/tokens. pmcp sends it to mcp.airtable.com. The tools can do what the token's scopes allow, in the bases you give it: for read-only use leave out every scope that ends in :write. An admin of an Enterprise organization can block the MCP server"
     server_card_url: "https://airtable.com/developers/agents/mcp/other"
     declared_capabilities: [tools]
 
@@ -1376,7 +1376,7 @@ servers:
     args: ["-y", "@ivotoby/contentful-management-mcp-server"]
     requires_api_key: true
     env_var: "CONTENTFUL_MANAGEMENT_ACCESS_TOKEN"
-    env_instructions: "Create CMA token at https://app.contentful.com/account/profile/cma-tokens. This is a community server; it can create, publish and delete content. Contentful's own is the npm package @contentful/mcp-server. It needs SPACE_ID as well as the token: to use it, add an entry with another name, such as contentful-official, to your ~/.mcp.json with its whole command and both values in env. PROTECTED_ENVIRONMENTS there keeps it from changing the environments you name"
+    env_instructions: "Create CMA token at https://app.contentful.com/account/profile/cma-tokens. This is a community server; it can create, publish and delete content. Contentful's own is the npm package @contentful/mcp-server. It also takes SPACE_ID, which its README calls required and its code treats as optional: to use it, add an entry with another name, such as contentful-official, to your ~/.mcp.json with its whole command and both values in env. PROTECTED_ENVIRONMENTS there keeps it from changing the environments you name"
 
   webflow:
     description: "Webflow - manage sites, CMS collections, pages, and content via Webflow API (local server, no longer maintained by Webflow)"
@@ -1393,7 +1393,7 @@ servers:
     env_instructions: "Create site API token at https://webflow.com/dashboard/account/integrations. Webflow archived this local server in November 2026. Its hosted server, https://mcp.webflow.com/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   wordpress:
-    description: "WordPress CMS (cannot reach your site as listed, do not use) - publish posts, pages, categories, tags, media management"
+    description: "WordPress CMS - publish posts, pages, categories, tags, media management"
     keywords: [wordpress, cms, blogging, posts, pages, publishing, website, content, wp]
     install:
       mac: ["npx", "-y", "wordpress-mcp-server"]
@@ -1404,7 +1404,7 @@ servers:
     args: ["-y", "wordpress-mcp-server"]
     requires_api_key: true
     env_var: "WORDPRESS_SITE_URL"
-    env_instructions: "Do not use this entry: its community package does not read WORDPRESS_SITE_URL, WORDPRESS_USERNAME or WORDPRESS_PASSWORD, so it cannot work with your site. Add wordpress to servers.denylist in your policy. For your own site, install the MCP Adapter plugin and add an entry with another name, such as my-wordpress, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@automattic/mcp-wordpress-remote@latest\"] and \"env\": {\"WP_API_URL\": \"https://your-site/wp-json/mcp/mcp-adapter-default-server\", \"WP_API_USERNAME\": \"your-user\", \"WP_API_PASSWORD\": \"an application password\"}"
+    env_instructions: "Set WORDPRESS_SITE_URL, WORDPRESS_USERNAME, WORDPRESS_PASSWORD (or app password)"
 
   obsidian:
     description: "Obsidian vault (needs an entry of your own with the vault's path) - read, write, search notes with links, tags, and backlinks"
@@ -1462,7 +1462,7 @@ servers:
     keywords: [jina, search, web-reading, neural-search, markdown, documents, retrieval, ai, reader]
     requires_api_key: true
     env_var: "JINA_API_KEY"
-    env_instructions: "Set JINA_API_KEY to a key from https://jina.ai/api-dashboard. pmcp sends it to mcp.jina.ai with the URLs and searches of the agent. The tools only read, and use up the tokens of your key"
+    env_instructions: "Set JINA_API_KEY to a key from https://jina.ai/api-dashboard. pmcp sends it to mcp.jina.ai with the URLs and searches of the agent. The tools read, search, take screenshots, classify text and do research; they change nothing of yours, and use up the tokens of your key"
     server_card_url: "https://github.com/jina-ai/MCP"
     declared_capabilities: [tools]
 
@@ -1642,7 +1642,7 @@ servers:
     args: ["snowflake-labs-mcp"]
     requires_api_key: true
     env_var: "SNOWFLAKE_PAT"
-    env_instructions: "Snowflake no longer maintains this local server. It needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER and SERVICE_CONFIG_FILE, the path of its configuration file, exported where the gateway starts, and SNOWFLAKE_PAT, the only one pmcp passes from its store. Better use the server that Snowflake hosts in your account: create it there, then add an entry with another name, such as my-snowflake, to your ~/.mcp.json with type http, url https://<account_url>/api/v2/databases/<database>/schemas/<schema>/mcp-servers/<name> and the header Authorization: Bearer ${SNOWFLAKE_PAT}. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
+    env_instructions: "Snowflake no longer maintains this local server. It needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PASSWORD, which also takes a programmatic access token, and SERVICE_CONFIG_FILE, the path of its configuration file, exported where the gateway starts. SNOWFLAKE_PAT, the only one pmcp passes from its store, is a deprecated name for the password. Better use the server that Snowflake hosts in your account: create it there, then add an entry with another name, such as my-snowflake, to your ~/.mcp.json with type http, url https://<account_url>/api/v2/databases/<database>/schemas/<schema>/mcp-servers/<name> and the header Authorization: Bearer ${SNOWFLAKE_PAT}. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
     package: "snowflake-labs-mcp"
 
   pinecone:
@@ -1709,7 +1709,7 @@ servers:
     args: ["-y", "@elastic/mcp-server-elasticsearch"]
     requires_api_key: true
     env_var: "ES_API_KEY"
-    env_instructions: "Set ES_URL and ES_API_KEY (or ES_USERNAME/ES_PASSWORD); see github.com/elastic/mcp-server-elasticsearch. pmcp passes only ES_API_KEY from its store: export ES_URL where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.3 (preview in 9.2) and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
+    env_instructions: "Set ES_URL and ES_API_KEY (or ES_USERNAME/ES_PASSWORD); see github.com/elastic/mcp-server-elasticsearch. pmcp passes only ES_API_KEY from its store: export ES_URL where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.2 (a preview in that version) and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
     package: "@elastic/mcp-server-elasticsearch"
 
   chroma:

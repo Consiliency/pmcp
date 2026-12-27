@@ -993,10 +993,10 @@ these names in an MCP config file.
 
 | Server | Up to 4.0.1 | After 4.0.1 | Key |
 |---|---|---|---|
-| `supabase` | `@supabase/mcp-server-supabase`, which could not start as listed | `https://mcp.supabase.com/mcp?read_only=true` | `SUPABASE_ACCESS_TOKEN`, as before |
+| `supabase` | `@supabase/mcp-server-supabase`, which could not work as listed | `https://mcp.supabase.com/mcp?read_only=true` | `SUPABASE_ACCESS_TOKEN`, as before |
 | `google-maps` | `@modelcontextprotocol/server-google-maps` | `https://mapstools.googleapis.com/mcp` | `GOOGLE_MAPS_API_KEY`, as before, but another Google API must be enabled for it |
 | `datadog` | `@winor30/mcp-server-datadog` | `https://mcp.datadoghq.com/v1/mcp`, only for the site US1 | `DATADOG_US1_ACCESS_TOKEN`, a personal or service access token. Was `DATADOG_API_KEY` |
-| `circleci` | `@circleci/mcp-server-circleci` | `https://mcp.circleci.com/v1/mcp`, only for CircleCI's cloud | `CIRCLECI_TOKEN`, as before |
+| `circleci` | `@circleci/mcp-server-circleci` | `https://mcp.circleci.com/v1/mcp`, only for CircleCI's cloud | `CIRCLECI_CLOUD_TOKEN`, a personal API token. Was `CIRCLECI_TOKEN` |
 | `langfuse` | `langfuse-mcp` | `https://cloud.langfuse.com/api/public/mcp`, only for the EU region | `LANGFUSE_EU_SECRET_KEY`, a secret key. Was `LANGFUSE_PUBLIC_KEY` |
 | `airtable` | `airtable-mcp-server` | `https://mcp.airtable.com/mcp` | `AIRTABLE_API_KEY`, as before |
 | `jina` | `jina-mcp-tools` | `https://mcp.jina.ai/v1` | `JINA_API_KEY`, as before |
@@ -1017,26 +1017,38 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
     denylist: ["circleci"]
   ```
 
-- **You have a self-hosted CircleCI server, or want to keep a local package:** write the whole
-  command in your `~/.mcp.json`. Your entry then takes the place of the catalog's, and gets the
-  same key from your store. An entry with only `env` or `args` does not:
+- **You have a self-hosted CircleCI server:** the catalog's entry is not for you. It does not
+  send your `CIRCLECI_TOKEN`, and starts nothing until `CIRCLECI_CLOUD_TOKEN` is set. Write an
+  entry with another name in your `~/.mcp.json`:
 
   <!-- snippet: mcp-json -->
   ```json
   {
     "mcpServers": {
-      "circleci": {
+      "my-circleci": {
         "command": "npx",
         "args": ["-y", "@circleci/mcp-server-circleci@latest"],
-        "env": {"CIRCLECI_BASE_URL": "https://circleci.example.com"}
+        "env": {
+          "CIRCLECI_BASE_URL": "https://circleci.example.com",
+          "CIRCLECI_TOKEN": "replace-with-your-token"
+        }
       }
     }
   }
   ```
 
-  For a local `datadog` or `langfuse`, also give the entry another name, such as `my-datadog`,
-  and write all its keys in `env`. After the upgrade pmcp gives an entry named `datadog` or
-  `langfuse` the new variable, not the old one.
+  Write both values there. pmcp does not take the token for this entry from your store, and a
+  `server_env` line for `circleci` does not reach it. **Without the address, the package sends the
+  token to CircleCI's cloud.** If you export both variables in the shell that starts the gateway,
+  the entry gets them from there and needs no `env`. CircleCI no longer maintains this package and
+  advises against running it with a token.
+- **You want to keep another local package:** write its whole command in your `~/.mcp.json`. An
+  entry with only `env` or `args` does not do it. For `supabase`, `google-maps`, `airtable` and
+  `jina`, an entry with the same name takes the place of the catalog's and gets the same key from
+  your store. A local `circleci`, `datadog` or `langfuse` needs another name, such as
+  `my-datadog`, with all its variables in `env`: under the old name pmcp passes it the new
+  variable, not the old one, and `gateway.connect_server` and `autoStart` ask for the new one.
+- **An entry you gave another name:** use that name in `autoStart` and in your policy too.
 - **Another Datadog site, another Langfuse region or your own Langfuse:** the catalog's entry is
   not for you. It does not send your old key, and starts nothing until the new variable is set.
   Write an entry with a name and a variable of your own, and store the key with
@@ -1055,14 +1067,16 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
   }
   ```
 
-- **`datadog` on US1 and `langfuse` in the EU:** store the new key with
-  `pmcp secrets set DATADOG_US1_ACCESS_TOKEN --scope user` or
-  `pmcp secrets set LANGFUSE_EU_SECRET_KEY --scope user`.
+- **`datadog` on US1, `circleci` in CircleCI's cloud and `langfuse` in the EU:** store the key
+  under the new name with `pmcp secrets set DATADOG_US1_ACCESS_TOKEN --scope user`,
+  `pmcp secrets set CIRCLECI_CLOUD_TOKEN --scope user` or
+  `pmcp secrets set LANGFUSE_EU_SECRET_KEY --scope user`. For `circleci` it can be the token you
+  have.
 - **Limit what the key can do:** the hosted tools can do what the key allows. For read-only use,
-  give `CIRCLECI_TOKEN` the Read level, leave `data.records:write` and `schema.bases:write` out of
-  the Airtable token, leave `mcp_write` and other write scopes out of the Datadog token, and
-  restrict the permissions of the Langfuse key. `supabase` is read-only as listed, but reads every
-  project its token reaches.
+  give the CircleCI token the Read level, leave every scope that ends in `:write` out of the
+  Airtable token, whose tools can otherwise delete whole tables, leave `mcp_write` and other write
+  scopes out of the Datadog token, and restrict the permissions of the Langfuse key. `supabase` is
+  read-only as listed, but reads every project its token reaches.
 - **`google-maps`:** enable the Maps Experience agent tools API in the key's Google Cloud project,
   and add it to the key's API restrictions if it has any. Google bills the requests.
 - **A key stored as an `op://` reference:** store the key itself, for example with
@@ -1089,14 +1103,20 @@ version is installed:
 
 - Remove the `packages.denylist` line for the old package of a hosted server if you want to use
   that server.
-- In `~/.pmcp/manifest.yaml`, remove `server_env` and `server_version` lines for the seven hosted
-  servers, which have no effect now. Remove a `server_version` for `brave-search`, or write a
-  version of the new package.
-- Remove `DATADOG_API_KEY` and `LANGFUSE_PUBLIC_KEY` from your store if nothing else uses them.
+- `~/.pmcp/manifest.yaml`: `server_env` and `server_version` lines have no effect on a hosted
+  server, and pmcp logs a warning. If you use the hosted server, remove them. If you keep a local
+  server with an entry of your own under the same name, keep `server_env`, which still reaches it,
+  and write the version in the entry's `args`. An entry with another name gets neither.
+- Remove a `server_version` for `brave-search`, or write a version of the new package.
+- Remove `DATADOG_API_KEY`, `CIRCLECI_TOKEN` and `LANGFUSE_PUBLIC_KEY` from your store if nothing
+  else uses them.
 
 **How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you use,
-and that the server is blocked by policy for each one you denied. `pmcp secrets check` lists no
-missing key for them.
+and that the server is blocked by policy for each one you denied. `pmcp secrets check` lists the
+variable of a hosted server in `autoStart`, and `DATADOG_EU_ACCESS_TOKEN` of the example above, as
+missing until you store it. For the `my-circleci` example it answers `ok: false` with
+`CIRCLECI_BASE_URL` and `CIRCLECI_TOKEN` under `missing_keys` if your store does not have them,
+because it does not count values in the entry's `env`. The server gets both all the same.
 
 ### Agents can start 12 new catalog servers
 
@@ -1677,11 +1697,14 @@ limit from this section work there too. These things do not:
   - Put back the `packages.denylist` and `server_version` lines that you removed.
 - `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina` and
   `brave-search` run their [old packages](#eight-catalog-servers-now-use-the-vendors-own-server) again,
-  on your computer. `datadog` asks for `DATADOG_API_KEY` and `langfuse` for `LANGFUSE_PUBLIC_KEY`,
-  so store them again if you removed them. Put back the `packages.denylist`, `server_env` and
+  on your computer. `datadog` asks for `DATADOG_API_KEY`, `circleci` for `CIRCLECI_TOKEN` and
+  `langfuse` for `LANGFUSE_PUBLIC_KEY`, so store them again if you removed them. Put back the `packages.denylist`, `server_env` and
   `server_version` lines that you removed, and the old tool names in your `tools` lists. If you do
   not want an old package to run, add its server to `servers.denylist` before you restart. Entries
-  of your own with a `command` or a `url` work in both versions.
+  of your own with a `command` or a `url` start in both versions at a tool call. For one with the
+  name of a catalog server, `gateway.connect_server` and `autoStart` can also ask for that version's
+  catalog variable, such as `DATADOG_API_KEY` for your own `datadog` entry with a `url`. Give the
+  entry another name to avoid that.
 - The 12 [new servers](#agents-can-start-12-new-catalog-servers) are gone: calls answer that the
   server is not known, `autoStart` skips them, and entries of that name with only `args`, `env` or
   `cwd` are skipped too. To keep one, write an entry with its whole `command` and `args`. The

@@ -7,6 +7,7 @@ that was stored for the old package or for another site is sent to nobody.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -51,7 +52,7 @@ MOVED: dict[str, tuple[str, tuple[str, str], str, str]] = {
     "circleci": (
         "https://mcp.circleci.com/v1/mcp",
         BEARER,
-        "CIRCLECI_TOKEN",
+        "CIRCLECI_CLOUD_TOKEN",
         "@circleci/mcp-server-circleci",
     ),
     "langfuse": (
@@ -70,6 +71,7 @@ MOVED: dict[str, tuple[str, tuple[str, str], str, str]] = {
 }
 #: Variables of the old packages, or of the vendors' other tools and sites.
 OTHER_KEYS = (
+    "CIRCLECI_TOKEN",
     "DATADOG_API_KEY",
     "DATADOG_APP_KEY",
     "DATADOG_ACCESS_TOKEN",
@@ -109,9 +111,9 @@ def vendor(
     served.http.server_close()
 
 
-def _own(servers: dict[str, Any]) -> None:
+def _own(servers: dict[str, Any], **more: Any) -> None:
     path = Path(os.environ["HOME"]) / ".mcp.json"
-    path.write_text(json.dumps({"mcpServers": servers}))
+    path.write_text(json.dumps({"mcpServers": servers, **more}))
 
 
 def _resolved(project: Path, name: str, *stored: str) -> Any:
@@ -163,7 +165,7 @@ def test_the_vendor_gets_its_own_key_and_no_other(
         assert carrying == {header.lower(): f"{scheme}value-of-{env_var}"}
 
 
-@pytest.mark.parametrize("name", ["datadog", "langfuse"])
+@pytest.mark.parametrize("name", ["circleci", "datadog", "langfuse"])
 def test_a_key_stored_for_the_old_package_is_not_sent(
     project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -209,6 +211,98 @@ def test_an_entry_for_another_site_does_not_reach_the_vendors_cloud(
     answer = _run(project, scenario)
     assert not answer.ok and "command_required" in answer.model_dump_json()
     assert vendor.requests == []
+
+
+def _stored(key: str, value: str) -> None:
+    path = Path(os.environ["HOME"]) / ".config/pmcp/pmcp.env"
+    path.parent.mkdir(parents=True, mode=0o700)
+    path.touch(mode=0o600)
+    path.write_text(f"{key}={value}\n")
+
+
+@pytest.mark.parametrize("address_in", ["shell", "server_env"])
+@pytest.mark.parametrize("token_in", ["shell", "store"])
+@pytest.mark.parametrize(
+    ("variable", "sent"),
+    [
+        ("CIRCLECI_TOKEN", set()),
+        # The same setup reaches the server with the variable that is meant for it.
+        ("CIRCLECI_CLOUD_TOKEN", {"Bearer a-value"}),
+    ],
+)
+def test_a_self_hosted_circleci_token_never_reaches_the_cloud(
+    project: Path,
+    vendor: Vendor,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    sent: set[str],
+    token_in: str,
+    address_in: str,
+) -> None:
+    """These setups gave the local server its address and token up to 4.0.1. None
+    has an entry of the user's that could hold the hosted server back."""
+    from pmcp.server import GatewayServer
+
+    if token_in == "shell":
+        monkeypatch.setenv(variable, "a-value")
+    else:
+        _stored(variable, "a-value")
+    if address_in == "shell":
+        monkeypatch.setenv("CIRCLECI_BASE_URL", "https://circleci.example")
+    else:
+        overlay = Path(os.environ["HOME"]) / ".pmcp/manifest.yaml"
+        overlay.parent.mkdir(exist_ok=True)
+        patch = {"circleci": {"CIRCLECI_BASE_URL": "https://circleci.example"}}
+        overlay.write_text(yaml.safe_dump({"server_env": patch}))
+    _own({}, autoStart=["circleci"])
+
+    async def scenario() -> Any:
+        gateway = GatewayServer(project_root=project, cache_dir=project / "cache")
+        try:
+            await gateway.initialize()  # starts what is in `autoStart`
+            assert gateway._client_manager.is_server_online("circleci") == bool(sent)
+            tools = gateway._gateway_tools
+            await tools.refresh({})
+            await tools.invoke({"tool_id": "circleci::refund", "arguments": {}})
+            return await tools.connect_server({"server_name": "circleci"})
+        finally:
+            await gateway.shutdown()
+
+    answer = asyncio.run(scenario())
+    assert answer.ok == bool(sent)
+    assert vendor.keys == sent
+    assert "a-value" in str(vendor.requests) or not sent
+
+
+def test_the_guides_local_circleci_entry_gets_its_token_and_address(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the catalog's name it would get the new variable, not the old one."""
+    guide = (Path(__file__).parents[1] / "MIGRATING.md").read_text()
+    written = guide[: guide.index('"CIRCLECI_TOKEN": "replace')].rindex("```json\n")
+    config = json.loads(guide[written + len("```json\n") :].split("```")[0])
+    _own(config["mcpServers"])
+    monkeypatch.setenv("CIRCLECI_CLOUD_TOKEN", "cloud")
+    (started,) = _resolved(project, "my-circleci").eager_configs
+    assert started.config.env == {
+        "CIRCLECI_BASE_URL": "https://circleci.example.com",
+        "CIRCLECI_TOKEN": "replace-with-your-token",
+    }
+
+
+def test_server_env_reaches_an_own_local_entry_of_the_same_name_only(
+    project: Path,
+) -> None:
+    """Why the guide keeps such a line, and has the address written in `env`."""
+    overlay = Path(os.environ["HOME"]) / ".pmcp/manifest.yaml"
+    overlay.parent.mkdir(exist_ok=True)
+    overlay.write_text("server_env: {jina: {PROXY: here}}\n")
+    entry = {"command": "npx", "args": ["-y", "jina-mcp-tools"]}
+    _own({"jina": entry, "my-jina": entry})
+    (same,) = _resolved(project, "jina", "JINA_API_KEY").eager_configs
+    (other,) = _resolved(project, "my-jina").eager_configs
+    assert (same.config.env or {})["PROXY"] == "here"
+    assert "PROXY" not in (other.config.env or {})
 
 
 def test_brave_search_is_braves_own_package(tmp_path: Path) -> None:
@@ -326,11 +420,10 @@ def test_the_own_hosted_entry_the_instructions_describe_starts(
     [
         ("filesystem", "filesystem"),
         ("sqlite", "sqlite"),
-        ("circleci", "circleci"),
+        ("circleci", "my-circleci"),
         ("aws-kb-retrieval", "bedrock-kb"),
         ("railway", "railway-cli"),
         ("obsidian", "my-vault"),
-        ("wordpress", "my-wordpress"),
     ],
 )
 def test_the_own_local_entry_the_instructions_describe_starts(
@@ -404,8 +497,9 @@ def test_only_archived_servers_are_labeled_archived() -> None:
         ("circleci", "env_instructions", "Read level"),
         ("langfuse", "description", "Langfuse Cloud EU"),
         ("langfuse", "env_instructions", "restricted permissions"),
-        ("airtable", "env_instructions", "leave out data.records:write"),
-        ("railway", "env_instructions", "railway login"),
+        ("airtable", "env_instructions", "every scope that ends in :write"),
+        ("airtable", "description", "delete whole tables"),
+        ("railway", "env_instructions", "to Railway's hosted server"),
         ("jira", "env_instructions", "atlassian-rovo"),
         ("confluence", "env_instructions", "not this personal token"),
         ("asana", "env_instructions", "OAuth sign-in"),
@@ -414,11 +508,11 @@ def test_only_archived_servers_are_labeled_archived() -> None:
         ("clickup", "env_instructions", "CLICKUP_MCP_LICENSE_KEY"),
         ("figma", "env_instructions", "can post comments"),
         ("dynatrace", "env_instructions", "does not work as listed"),
-        ("contentful", "env_instructions", "needs SPACE_ID"),
+        ("contentful", "env_instructions", "also takes SPACE_ID"),
         ("webflow", "description", "no longer maintained by Webflow"),
-        ("wordpress", "description", "do not use"),
         ("obsidian", "description", "needs an entry of your own"),
-        ("snowflake", "env_instructions", "SERVICE_CONFIG_FILE"),
+        ("snowflake", "env_instructions", "SNOWFLAKE_PASSWORD"),
+        ("circleci", "env_instructions", "no longer maintains it"),
         ("elasticsearch", "env_instructions", "Agent Builder privileges"),
         ("cloudinary", "description", "cannot start as listed"),
     ],
