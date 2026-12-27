@@ -1018,8 +1018,11 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
   ```
 
 - **You have a self-hosted CircleCI server:** the catalog's entry is not for you. It does not
-  send your `CIRCLECI_TOKEN`, and starts nothing until `CIRCLECI_CLOUD_TOKEN` is set. Write an
-  entry with another name in your `~/.mcp.json`:
+  send your `CIRCLECI_TOKEN`, and starts nothing until `CIRCLECI_CLOUD_TOKEN` is set. **First add
+  `circleci` to `servers.denylist`** as above, and take it out of `autoStart`. Without that, once
+  no entry of yours has the name `circleci`, 4.0.1 runs its own catalog entry of that name, with
+  the token from your store and without your address: the token goes to CircleCI's cloud. Then
+  write an entry with another name in your `~/.mcp.json`, and restart the gateway:
 
   <!-- snippet: mcp-json -->
   ```json
@@ -1039,15 +1042,16 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
 
   Write both values there. pmcp does not take the token for this entry from your store, and a
   `server_env` line for `circleci` does not reach it. **Without the address, the package sends the
-  token to CircleCI's cloud.** If you export both variables in the shell that starts the gateway,
-  the entry gets them from there and needs no `env`. CircleCI no longer maintains this package and
-  advises against running it with a token.
+  token to CircleCI's cloud.** CircleCI no longer maintains this package and advises against
+  running it with a token.
 - **You want to keep another local package:** write its whole command in your `~/.mcp.json`. An
   entry with only `env` or `args` does not do it. For `supabase`, `google-maps`, `airtable` and
   `jina`, an entry with the same name takes the place of the catalog's and gets the same key from
   your store. A local `circleci`, `datadog` or `langfuse` needs another name, such as
   `my-datadog`, with all its variables in `env`: under the old name pmcp passes it the new
   variable, not the old one, and `gateway.connect_server` and `autoStart` ask for the new one.
+  Add the old name to `servers.denylist` before you rename the entry, or 4.0.1 runs its own
+  catalog entry of that name with your stored key and the vendor's default address.
 - **An entry you gave another name:** use that name in `autoStart` and in your policy too.
 - **Another Datadog site, another Langfuse region or your own Langfuse:** the catalog's entry is
   not for you. It does not send your old key, and starts nothing until the new variable is set.
@@ -1698,8 +1702,11 @@ limit from this section work there too. These things do not:
 - `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina` and
   `brave-search` run their [old packages](#eight-catalog-servers-now-use-the-vendors-own-server) again,
   on your computer. `datadog` asks for `DATADOG_API_KEY`, `circleci` for `CIRCLECI_TOKEN` and
-  `langfuse` for `LANGFUSE_PUBLIC_KEY`, so store them again if you removed them. Put back the `packages.denylist`, `server_env` and
-  `server_version` lines that you removed, and the old tool names in your `tools` lists. If you do
+  `langfuse` for `LANGFUSE_PUBLIC_KEY`, so store them again if you removed them. If you use one of
+  these three under another name, such as `my-circleci`, keep the old name in `servers.denylist`,
+  and do not store the old key: 4.0.1 would send it to the vendor's default address. Put back the
+  `packages.denylist`, `server_env` and `server_version` lines that you removed, and the old tool
+  names in your `tools` lists. If you do
   not want an old package to run, add its server to `servers.denylist` before you restart. Entries
   of your own with a `command` or a `url` start in both versions at a tool call. For one with the
   name of a catalog server, `gateway.connect_server` and `autoStart` can also ask for that version's

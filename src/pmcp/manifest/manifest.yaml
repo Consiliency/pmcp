@@ -1058,7 +1058,7 @@ servers:
     keywords: [circleci, ci-cd, pipelines, builds, testing, deployment, devops, automation]
     requires_api_key: true
     env_var: "CIRCLECI_CLOUD_TOKEN"
-    env_instructions: "Set CIRCLECI_CLOUD_TOKEN to a personal API token from https://app.circleci.com/settings/user/tokens. pmcp sends it to mcp.circleci.com. CIRCLECI_TOKEN and CIRCLECI_BASE_URL are not used. A token with the Read level keeps the tools from changing anything; with more, they can rerun and cancel workflows. This is CircleCI's cloud only: do not store the token of a self-hosted CircleCI server under this name. For a self-hosted server, add an entry with another name, such as my-circleci, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@circleci/mcp-server-circleci@latest\"] and \"env\": {\"CIRCLECI_BASE_URL\": \"https://your-server\", \"CIRCLECI_TOKEN\": \"your-token\"}. Without the address, that package sends the token to CircleCI's cloud. CircleCI no longer maintains it and advises against running it with a token"
+    env_instructions: "Set CIRCLECI_CLOUD_TOKEN to a personal API token from https://app.circleci.com/settings/user/tokens. pmcp sends it to mcp.circleci.com. CIRCLECI_TOKEN and CIRCLECI_BASE_URL are not used. A token with the Read level keeps the tools from changing anything; with more, they can rerun and cancel workflows. This is CircleCI's cloud only: do not store the token of a self-hosted CircleCI server under this name. For a self-hosted server, add circleci to servers.denylist in your policy, and an entry with another name, such as my-circleci, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@circleci/mcp-server-circleci@latest\"] and \"env\": {\"CIRCLECI_BASE_URL\": \"https://your-server\", \"CIRCLECI_TOKEN\": \"your-token\"}. Without the address, that package sends the token to CircleCI's cloud. CircleCI no longer maintains it and advises against running it with a token"
     server_card_url: "https://circleci.com/docs/guides/toolkit/connecting-to-the-circleci-mcp-server/"
     declared_capabilities: [tools]
 
@@ -1709,7 +1709,7 @@ servers:
     args: ["-y", "@elastic/mcp-server-elasticsearch"]
     requires_api_key: true
     env_var: "ES_API_KEY"
-    env_instructions: "Set ES_URL and ES_API_KEY (or ES_USERNAME/ES_PASSWORD); see github.com/elastic/mcp-server-elasticsearch. pmcp passes only ES_API_KEY from its store: export ES_URL where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.2 (a preview in that version) and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
+    env_instructions: "Set ES_URL and ES_API_KEY (or ES_USERNAME/ES_PASSWORD); see github.com/elastic/mcp-server-elasticsearch. pmcp passes only ES_API_KEY from its store: export ES_URL where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.2 and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
     package: "@elastic/mcp-server-elasticsearch"
 
   chroma:
