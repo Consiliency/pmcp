@@ -695,14 +695,17 @@ keeps its command. A `linear` entry without a `command` or `url`
 out of `autoStart`. To use Okta's own server, add it to your MCP config after the
 upgrade: `command` is `uvx`, `args` is `["okta-mcp-server"]`, and the `env` values are in
 [Okta's instructions](https://github.com/okta/okta-mcp-server). If `gateway.provision`
-had set the old one up, the startup log says that the catalog no longer has it.
+had set the old one up, the log says at the next `gateway.refresh` that the catalog no longer
+has it.
 
 **How to verify.** `gateway.connect_server` for the server answers `ok: true`.
 
 ### The `wordpress` catalog entry is removed
 
-**Am I affected?** You are if you used `wordpress` from pmcp's catalog (its manifest), in any
-version, or have it in `autoStart`.
+**Am I affected?** You are if you or an agent used `wordpress` from pmcp's catalog (its
+manifest), in any version. Up to 4.0.1 an agent could start it without any setup, by calling one
+of its tools. You are too if it is in `autoStart`, if `gateway.provision` set it up, or if an MCP
+config file has an entry of that name.
 
 **What changed.** The entry ran the community package `wordpress-mcp-server`. That package does
 not read `WORDPRESS_SITE_URL`, `WORDPRESS_USERNAME` or `WORDPRESS_PASSWORD`, so it never worked
@@ -710,8 +713,14 @@ on your site. pmcp no longer offers it.
 
 **What to do now, in any version.**
 
-- Stop the server: add its name to `~/.claude/gateway-policy.yaml` and restart the gateway. This
-  also stops an entry of your own named `wordpress`, so give that one another name first:
+- Remove every entry of your own that runs `wordpress-mcp-server`, under any name, from your MCP
+  config files and from other MCP clients.
+- If you have an entry named `wordpress` that runs another server, give it another name first,
+  because the next step stops it too. Up to 4.0.1 pmcp passed `WORDPRESS_SITE_URL` from its store
+  to an entry of that name. It does not do so for another name, or after the upgrade: if your
+  server needs the variable, set it in the entry's `env`.
+- Stop the catalog's server: add `wordpress` to `servers.denylist` in
+  `~/.claude/gateway-policy.yaml`, next to the names you have there, and restart the gateway:
 
   <!-- snippet: policy -->
   ```yaml
@@ -720,13 +729,15 @@ on your site. pmcp no longer offers it.
   ```
 
 - Take `wordpress` out of `autoStart`.
-- Posts, pages and files that an agent sent through it did not go to your site. Treat their
-  content as disclosed. The package reads none of the variables above, so remove them from your
-  store if nothing else uses them.
+- Posts that an agent sent through it did not go to your site. Treat their content as disclosed.
+- The package reads none of the variables above. Remove them from your store if nothing else uses
+  them.
 
 **To use your own site,** install WordPress's MCP Adapter plugin there, and add an entry with
 another name to your `~/.mcp.json`. Use an application password of a user with only the rights
-the agent needs:
+the agent needs. The plugin shows an agent only the abilities that your site marks as public
+([its documentation](https://github.com/WordPress/mcp-adapter)), and the package needs Node.js 22
+or later:
 
 <!-- snippet: mcp-json -->
 ```json
@@ -745,8 +756,9 @@ the agent needs:
 }
 ```
 
-**How to verify.** `gateway.connect_server` for `wordpress` no longer starts anything. If
-`gateway.provision` had set it up, the startup log says that the catalog no longer has it.
+**How to verify.** `gateway.connect_server` for `wordpress` starts nothing. After the upgrade, if
+`gateway.provision` had set it up, the log says at the next `gateway.refresh` that the catalog no
+longer has it.
 
 ### Hosted catalog servers use another address, header or key
 
