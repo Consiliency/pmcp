@@ -710,6 +710,16 @@ def test_manifest_has_no_okta_entry() -> None:
     assert "okta" not in load_manifest().servers
 
 
+def test_manifest_has_no_wordpress_entry() -> None:
+    """The package it ran ignores the user's site settings."""
+    manifest = load_manifest()
+    assert "wordpress" not in manifest.servers
+    assert not any(
+        "wordpress-mcp-server" in (server.args or [])
+        for server in manifest.servers.values()
+    )
+
+
 def test_manifest_has_expected_servers():
     """Test that manifest has expected servers."""
     manifest = load_manifest()

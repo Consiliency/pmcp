@@ -140,7 +140,7 @@ def shipped_env_var(name: object, env_var: object) -> str | None:
 
 #: Names pmcp shipped an entry for and has removed. They are pmcp's own words,
 #: so a log line may show them, as it shows a shipped name.
-REMOVED_ENTRY_NAMES = frozenset({"okta"})
+REMOVED_ENTRY_NAMES = frozenset({"okta", "wordpress"})
 
 
 def _server_label(name: object) -> str:
@@ -610,7 +610,6 @@ _CATEGORY_MAP: dict[str, list[str]] = {
         "airtable",
         "contentful",
         "webflow",
-        "wordpress",
         "obsidian",
     ],
     "communication": ["twilio", "mailgun", "line"],
