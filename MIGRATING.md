@@ -1008,8 +1008,9 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
 
 **What to do before you install.** 4.0.1 accepts each of these steps too:
 
-- **You do not want the hosted server:** deny its name in `~/.claude/gateway-policy.yaml`. This
-  also stops the server you use now:
+- **You do not want the hosted server:** deny its name in `~/.claude/gateway-policy.yaml` and
+  restart the gateway, which reads the policy only when it starts. This also stops the server you
+  use now:
 
   <!-- snippet: policy -->
   ```yaml
@@ -1019,10 +1020,11 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
 
 - **You have a self-hosted CircleCI server:** the catalog's entry is not for you. It does not
   send your `CIRCLECI_TOKEN`, and starts nothing until `CIRCLECI_CLOUD_TOKEN` is set. **First add
-  `circleci` to `servers.denylist`** as above, and take it out of `autoStart`. Without that, once
-  no entry of yours has the name `circleci`, 4.0.1 runs its own catalog entry of that name, with
-  the token from your store and without your address: the token goes to CircleCI's cloud. Then
-  write an entry with another name in your `~/.mcp.json`, and restart the gateway:
+  `circleci` to `servers.denylist` as above, take it out of `autoStart`, and restart the
+  gateway.** Without that, once no entry of yours has the name `circleci`, 4.0.1 runs its own
+  catalog entry of that name, with the token from your store and without your address: the token
+  goes to CircleCI's cloud. Only then write an entry with another name in your `~/.mcp.json`,
+  remove the old one, and call `gateway.refresh`:
 
   <!-- snippet: mcp-json -->
   ```json
@@ -1050,12 +1052,15 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
   your store. A local `circleci`, `datadog` or `langfuse` needs another name, such as
   `my-datadog`, with all its variables in `env`: under the old name pmcp passes it the new
   variable, not the old one, and `gateway.connect_server` and `autoStart` ask for the new one.
-  Add the old name to `servers.denylist` before you rename the entry, or 4.0.1 runs its own
-  catalog entry of that name with your stored key and the vendor's default address.
+  Add the old name to `servers.denylist` and restart the gateway before you rename the entry, or
+  4.0.1 runs its own catalog entry of that name with your stored key and the vendor's default
+  address.
 - **An entry you gave another name:** use that name in `autoStart` and in your policy too.
 - **Another Datadog site, another Langfuse region or your own Langfuse:** the catalog's entry is
   not for you. It does not send your old key, and starts nothing until the new variable is set.
-  Write an entry with a name and a variable of your own, and store the key with
+  If you replace an entry of your own named `datadog` or `langfuse`, deny that name and restart
+  the gateway first, as above. Write an entry with a name and a variable of your own, and store
+  the key with
   `pmcp secrets set DATADOG_EU_ACCESS_TOKEN --scope user`:
 
   <!-- snippet: mcp-json -->
