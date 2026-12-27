@@ -146,8 +146,18 @@ _NPM_SUBCOMMANDS = _NPM_SUBCOMMANDS_WITH_A_PACKAGE_OPERAND
 # entry is one more chance at a wrong arity.
 
 # uv (`uvx` == `uv tool run`), verified against `uv tool run --help`.
+# `pmcp.uv_command` reads the same tables for the package lists of the policy.
 _UVX_VALUE_FLAGS = frozenset(
     {
+        "-w",
+        "--torch-backend",
+        "--upgrade-group",
+        "--prerelease-package",
+        "--exclude-newer-package",
+        "--no-sources-package",
+        "--config-settings-package",
+        "--no-build-isolation-package",
+        "--tls-ca-store",
         "--python",
         "-p",
         "--with",
@@ -221,6 +231,9 @@ _UVX_BOOLEAN_FLAGS = frozenset(
         "--no-python-downloads",
         "--system-certs",
         "--no-env-file",
+        "--lfs",
+        "--require-build-hashes",
+        "--no-require-build-hashes",
         "--help",
         "-h",
     }

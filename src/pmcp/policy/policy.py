@@ -66,6 +66,7 @@ from pmcp.redaction_additive import (
     withhold_spans,
     work,
 )
+from pmcp.validation import normalized_pypi_name
 
 if TYPE_CHECKING:
     # Annotation only. `pmcp.manifest`'s package `__init__` imports the loader and
@@ -158,6 +159,29 @@ def _deny_pattern_may_cover(pattern: str, server_name: str) -> bool:
         return True
     # `zip` stops at the shorter text: one is a prefix of the other.
     return all(a == b for a, b in zip(literal, f"{server_name}::", strict=False))
+
+
+def _matches_pypi_name(name: str, patterns: list[str]) -> bool:
+    """Does a glob match the name of a Python package, in any spelling of it?
+
+    PyPI ignores case and takes a run of ``-``, ``_`` and ``.`` for one ``-``,
+    so both sides are reduced to that form. The characters of a ``[...]`` stay
+    as they are, but for their case; the pattern as written is therefore tried
+    on each way to spell the name too.
+    """
+    reduced = normalized_pypi_name(name)
+    spellings = {name, *(reduced.replace("-", mark) for mark in "-_.")}
+    for pattern in patterns:
+        parts = re.split(r"(\[!?\]?[^\]]*\])", pattern)
+        glob = "".join(
+            part.lower() if index % 2 else normalized_pypi_name(part)
+            for index, part in enumerate(parts)
+        )
+        if fnmatch.fnmatchcase(reduced, glob) or any(
+            fnmatch.fnmatchcase(spelling, pattern) for spelling in spellings
+        ):
+            return True
+    return False
 
 
 def _pattern_replacement(full_match: str) -> str:
@@ -739,7 +763,9 @@ class PolicyManager:
             return True
         return self._section_allows(self._project_policy.servers, server_name)
 
-    def _package_verdict(self, section: PackagePolicy, name: str) -> PackageVerdict:
+    def _package_verdict(
+        self, section: PackagePolicy, name: str, *, pypi: bool = False
+    ) -> PackageVerdict:
         """Evaluate ONE policy's package lists. Deliberately not `_section_allows`.
 
         `_section_allows` answers `True` when nothing matches; here nothing
@@ -751,9 +777,10 @@ class PolicyManager:
         well would let a package author satisfy an allowlist through the
         version they publish (`evil@1.0.0-mcp` against `*-mcp`).
         """
-        if section.denylist and self._matches_any(name, section.denylist):
+        matches = _matches_pypi_name if pypi else self._matches_any
+        if section.denylist and matches(name, section.denylist):
             return "denied"
-        if section.allowlist and self._matches_any(name, section.allowlist):
+        if section.allowlist and matches(name, section.allowlist):
             return "allowed"
         return "unspecified"
 
@@ -806,10 +833,21 @@ class PolicyManager:
         delegates here, so the two cannot drift: the same lists, the same
         denied-wins composition described there.
         """
-        user = self._package_verdict(self._policy.packages, name)
+        return self._composed_package_verdict(name, pypi=False)
+
+    def evaluate_pypi_package_name_policy(self, name: str) -> PackageVerdict:
+        """`evaluate_package_name_policy` for the name of a Python package.
+
+        PyPI takes ``Mcp_Server.Git`` and ``mcp-server-git`` for one name, so
+        the lists do too. npm names stay case-sensitive.
+        """
+        return self._composed_package_verdict(name, pypi=True)
+
+    def _composed_package_verdict(self, name: str, *, pypi: bool) -> PackageVerdict:
+        user = self._package_verdict(self._policy.packages, name, pypi=pypi)
         if self._project_policy is None:
             return user
-        project = self._package_verdict(self._project_policy.packages, name)
+        project = self._package_verdict(self._project_policy.packages, name, pypi=pypi)
         if user == "denied" or project == "denied":
             return "denied"
         return user

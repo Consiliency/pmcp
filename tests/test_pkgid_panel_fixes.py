@@ -612,14 +612,14 @@ async def test_a_manifest_package_field_is_consulted(
 @pytest.mark.parametrize(
     ("command", "args"),
     [
-        ("uvx", ["mcp-server-fetch"]),
+        ("uv", ["run", "server.py"]),
         ("docker", ["run", "-i", "--rm", "mcp/fetch"]),
     ],
 )
 async def test_a_manifest_server_that_names_no_npm_package_is_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, args: list[str]
 ) -> None:
-    # A denylist that matches EVERY name: nothing here names an npm package.
+    # A denylist that matches EVERY name: nothing here names an npm or Python package.
     server = _manifest_server("fetch", command=command, args=args)
     policy = _policy(tmp_path, 'packages:\n  denylist:\n    - "*"\n')
     gateway, manager, jobs = _gateway(

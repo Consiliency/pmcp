@@ -720,8 +720,8 @@ get them. Values PMCP resolved from `op://` references are always removed.
 | `gateway.auth_connect` | Store API-key credentials or acknowledge URL-mode elicitation and retry provisioning |
 | `gateway.submit_feedback` | Preview/submit technical PMCP feedback issues to GitHub |
 | `gateway.provision_status` | Check installation progress |
-| `gateway.search_registry` | Search MCP Registry metadata for external servers |
-| `gateway.register_discovered_server` | Register a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
+| `gateway.search_registry` | Search MCP Registry metadata for external servers; each result names the registry its package is in (`registry_type`) |
+| `gateway.register_discovered_server` | Register an npm package from a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
 
 ### Monitoring Tools
 
@@ -2637,7 +2637,7 @@ tools:
     - "*::delete_*"
     - "*::drop_*"
 
-packages:  # npm packages; globs match the package NAME only
+packages:  # npm and Python packages; globs match the package NAME only
   allowlist:
     - "@acme/*"  # Discovered servers provision without a per-version approval
   denylist:
@@ -2657,7 +2657,9 @@ Every section except `limits` and `redaction` has an `allowlist` and a
 `denylist` of glob patterns; a denylist match always refuses, and a non-empty
 allowlist admits only what it matches. In `packages`, a name the allowlist does
 not match is not refused outright: a discovered server's package then needs an
-approval (see [below](#discovered-packages-need-an-operators-approval)).
+approval (see [below](#discovered-packages-need-an-operators-approval)). A
+`packages.allowlist` therefore keeps no manifest server from starting, whether it
+runs `npx` or `uvx`.
 
 A non-empty `redaction.patterns` replaces pmcp's default patterns for that
 policy file, so repeat any default you want to keep. PMCP's built-in credential
@@ -2712,7 +2714,25 @@ package an agent chose, so it does not start until an operator opts that package
 in. Registration resolves the package in the npm registry and pins the resolved
 version into the server's install command and its `args` (`npx -y
 name@version`); a package that does not resolve to one exact version is refused
-at registration. After that, pmcp refuses every start of the server
+at registration.
+
+Only npm packages can be registered. `gateway.search_registry` shows the registry of
+each package as `registry_type`, for example `npm`, `pypi` or `oci`. Before pmcp looks a
+name up on npm, it checks how the MCP Registry lists it:
+
+- Listed as an npm package: it is registered.
+- Listed as anything else, or without a type: it is refused, and pmcp does not ask npm.
+  To use such a server, add its own command, such as `uvx`, to your `.mcp.json`.
+- Listed for several servers, for one as npm and for another as something else: the
+  agent must pass `registry_type="npm"` to confirm that it chose the npm one. Any other
+  `registry_type` is always refused.
+- Not listed, for example because the agent typed the name itself: it is taken as an npm
+  name, and the answer says that the registry does not list it. pmcp reads only the first
+  pages of the MCP Registry, and npm packages need not be in it. The same holds when the
+  registry cannot be reached, but what a search has shown since pmcp started still
+  counts.
+
+After registration, pmcp refuses every start of the server
 (`gateway.provision`, `gateway.connect_server`, `gateway.restart_server`, a tool call
 or an automatic reconnect) until one of these holds:
 
@@ -2749,17 +2769,28 @@ a server that needs any other variable in `.mcp.json` instead.
 
 Manifest-backed and `.mcp.json` servers need no approval and keep their env var
 rules. The one exception is the denylist: a `packages.denylist` entry also refuses
-a **manifest-backed** server whose package it names (its `package` field, or a
-package its `npx` command or install command runs, including one chosen with `-p` or
-`--package`). This is checked at `gateway.update_server`, in `pmcp refresh` and at
+a **manifest-backed** server whose package it names: in its `package` field, or in its
+command or install command. pmcp reads these commands:
+
+- `npx`: the package it runs, and those chosen with `-p` or `--package`.
+- `uvx` and `uv tool run`: the package it runs (`name`, `name@version`, `name==version`),
+  or the one in `--from` (`--from name[extra]==version command`), and those in `--with`.
+  These names are compared as PyPI compares them: `Mcp_Server.Git` and `mcp-server-git`
+  are one name. npm names stay case-sensitive.
+
+An entry applies to npm and Python packages alike. Write the name without a version or
+extras. Other commands, such as `uv run`, `pipx`, `bunx` or `docker`, are not read; give
+such an entry in your overlay a `package` field, or deny it under `servers`. The denylist
+is checked at `gateway.update_server`, in `pmcp refresh` and at
 every start: at launch, `gateway.refresh`, `gateway.provision`,
 `gateway.connect_server`, `gateway.restart_server`, a tool call that starts the
 server, and an automatic reconnect. A server refused at launch or by
 `gateway.refresh` is skipped with `policy_denied`, `gateway.health` shows the
 remedy, and `gateway.refresh` stops one that is already running.
-While any `packages.denylist` is in force, a manifest entry whose npx packages pmcp
-cannot determine (an unrecognised npx option such as `--registry` or `-c`, or a
-package selected as `github:owner/repo` or `./dir`) is refused too, and the refusal
+While any `packages.denylist` is in force, a manifest entry whose npx or uvx packages
+pmcp cannot determine (an unrecognised option, such as `--registry` or `-c` for npx, or
+`--with-requirements` or `--with-editable` for uvx, or a package given as
+`github:owner/repo`, `git+https://...` or `./dir`) is refused too, and the refusal
 names the argument; without a denylist it starts as before. `.mcp.json` servers
 are not checked against the package lists.
 

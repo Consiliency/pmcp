@@ -598,6 +598,18 @@
     "minLength": 1,
     "type": "string"
    },
+   "registry_type": {
+    "anyOf": [
+     {
+      "minLength": 1,
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "description": "The registry_type of the search result the package comes from. Only 'npm' can be registered"
+   },
    "server_name": {
     "description": "Logical name for this server (e.g. 'github') used with gateway.connect_server",
     "minLength": 1,

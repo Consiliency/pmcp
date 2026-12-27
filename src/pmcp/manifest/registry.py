@@ -18,6 +18,7 @@ import aiohttp
 
 from pmcp.atomic_write import atomic_write
 from pmcp.parsing import load_json
+from pmcp.validation import normalized_pypi_name
 
 logger = logging.getLogger(__name__)
 
@@ -236,7 +237,10 @@ def _parse_package(data: Any) -> RegistryPackage | None:
                 env_vars.append(name)
     return RegistryPackage(
         identifier=identifier,
-        registry_type=_first_str(data, "registryType", "registry_type"),
+        # The older schemas call it the registry's name.
+        registry_type=_first_str(
+            data, "registryType", "registry_type", "registryName", "registry_name"
+        ),
         transport=transport,
         runtime_hint=_first_str(data, "runtimeHint", "runtime_hint", "runtime"),
         env_vars=env_vars,
@@ -414,9 +418,36 @@ def _parse_cache_payload(payload: Any, endpoint: str) -> RegistryCache:
     )
 
 
+def package_registry(package: RegistryPackage | None) -> str | None:
+    """The kind of registry that has a package (``npm``, ``pypi``, ``oci``),
+    in lower case, or ``None`` where the MCP Registry does not say."""
+    if package is None or not package.registry_type:
+        return None
+    return package.registry_type.lower()
+
+
+def main_package(entry: RegistryServerEntry) -> RegistryPackage | None:
+    """The package to show for a server: its first npm package, since only npm
+    packages can be registered, or else its first one."""
+    npm = (pkg for pkg in entry.packages if package_registry(pkg) == "npm")
+    return next(npm, entry.packages[0] if entry.packages else None)
+
+
+def lists_package(listed: RegistryPackage, name: str) -> bool:
+    """Is *name* a listed package, by the naming rules of its registry?"""
+    kind = package_registry(listed)
+    if kind == "npm":
+        return listed.identifier == name
+    if kind == "pypi":
+        return normalized_pypi_name(listed.identifier) == normalized_pypi_name(name)
+    return listed.identifier.lower() == name.lower()
+
+
 def _server_identity(entry: RegistryServerEntry) -> str:
     if entry.packages:
-        return entry.packages[0].identifier
+        # Two registries can each have a package of one name.
+        first = entry.packages[0]
+        return f"{package_registry(first)}:{first.identifier}"
     if entry.remotes and entry.remotes[0].url:
         return entry.remotes[0].url or entry.name
     return entry.name

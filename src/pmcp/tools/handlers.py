@@ -191,10 +191,14 @@ from pmcp.manifest.matcher import (
 from pmcp.manifest.registry import (
     DEFAULT_REGISTRY_ENDPOINT,
     RegistryCache,
+    RegistryPackage,
     RegistryServerEntry,
     effective_registry_endpoint,
     fetch_registry_servers,
+    lists_package,
     load_registry_cache,
+    main_package,
+    package_registry,
 )
 from pmcp.manifest.refresher import save_descriptions_cache
 from pmcp.manifest.npm_resolver import get_resolver
@@ -269,6 +273,7 @@ from pmcp.types import (
     SchemaCard,
     SearchRegistryInput,
     SearchRegistryOutput,
+    SearchRegistryPackage,
     SearchRegistryResult,
     ServerHealthInfo,
     ServerStatusEnum,
@@ -385,6 +390,26 @@ _PROVISION_REFUSAL_SUMMARY = {
         "its package has not been approved by an operator. To approve it, run:"
     ),
 }
+
+
+#: How a refused registration names the registry a package is in. The words are
+#: pmcp's own: the type is registry data.
+_REGISTRY_LABELS = {
+    "pypi": "as a PyPI package",
+    "oci": "as a container image",
+    "nuget": "as a NuGet package",
+    "cargo": "as a Rust crate",
+    "mcpb": "as an MCP bundle",
+}
+_ONLY_NPM = (
+    "only npm packages can be registered. pmcp did not look the name up on npm, "
+    "and nothing was registered. To use this server, ask the user to add it with "
+    "its own command to their .mcp.json."
+)
+_UNLISTED_NOTE = (
+    "The part of the MCP Registry that pmcp reads does not list this package; "
+    "pmcp took the name as an npm one. "
+)
 
 
 def _package_refusal(
@@ -990,8 +1015,8 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "gateway.request_capability returns not_available. It searches only "
             "the first pages of the registry, so an empty result does not prove "
             "a server is absent, and results may repeat manifest servers. "
-            "Results can name npm, PyPI, container or remote servers; only npm "
-            "packages can be registered. Call "
+            "registry_type says which registry has a result's package; only "
+            "npm packages can be registered. Call "
             "gateway.register_discovered_server, then gateway.connect_server to "
             "install and start one. Starting a discovered package needs an "
             "operator to approve its exact version first (pmcp trust "
@@ -1005,7 +1030,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "Register an externally-discovered MCP server package so it can be "
             "started. Call this after gateway.search_registry to register the "
             "chosen package, then call gateway.connect_server to install and "
-            "start it. Registration pins the version resolved from npm and "
+            "start it. Only npm packages can be registered: one that the MCP "
+            "Registry lists as anything else, or without a type, is refused. "
+            "Registration pins the version resolved from npm and "
             "lasts until the gateway restarts; gateway.connect_server refuses "
             "it until an operator approves that exact version (pmcp trust "
             "approve-package) or package policy allows it."
@@ -1213,6 +1240,9 @@ class GatewayTools:
         self._detected_cli_infos: dict[str, CLIInfo] = {}
         self._platform: str | None = None
         self._discovered_server_configs: dict[str, ServerConfig] = {}
+        # The packages each MCP Registry server listed when last read, by the
+        # server's name: registration refuses one that is not on npm.
+        self._registry_listed: dict[str, list[RegistryPackage]] = {}
         # The registry identity each discovered config was pinned to at
         # registration. Written only alongside its config, and only by
         # register_discovered_server; `provision` gates on it (#230).
@@ -4948,6 +4978,64 @@ class GatewayTools:
             return fetched
         return cached or fetched
 
+    async def _registry_servers(self) -> list[RegistryServerEntry]:
+        """The registry's servers, noting which packages each one lists."""
+        servers = (await self._load_registry_candidates()).servers
+        listed: dict[str, list[RegistryPackage]] = {}
+        for entry in servers:
+            listed.setdefault(entry.name, []).extend(entry.packages)
+        self._registry_listed.update(listed)
+        return servers
+
+    async def _registry_type_refusal(
+        self, package: str, stated: str | None
+    ) -> tuple[str | None, bool]:
+        """Why a package is not to be looked up on npm, or ``None``, and
+        whether the MCP Registry lists it.
+
+        What an earlier search showed counts too, for the registry may not
+        answer now. A name it does not list is taken as an npm one, as
+        `package` is documented to be: pmcp reads only the first pages of the
+        registry, and npm packages need not be in it.
+        """
+        stated = None if stated is None else stated.strip().lower()
+        if stated not in (None, "npm"):
+            return "registry_type is not npm, and " + _ONLY_NPM, False
+        try:
+            await self._registry_servers()
+        except Exception as exc:  # the packages listed earlier still count
+            logger.warning("MCP Registry lookup failed: %s", exception_text(exc))
+        found = [
+            kinds
+            for packages in self._registry_listed.values()
+            if (
+                kinds := {
+                    package_registry(listed)
+                    for listed in packages
+                    if lists_package(listed, package)
+                }
+            )
+        ]
+        others = [kinds for kinds in found if "npm" not in kinds]
+        if not others:
+            return None, bool(found)
+        kind = next(iter(sorted(others[0], key=str)))
+        what = (
+            "without saying which package registry it is in"
+            if kind is None
+            else _REGISTRY_LABELS.get(kind, "in a package registry other than npm")
+        )
+        name = operator_safe(package)
+        if len(others) == len(found):
+            return f"the MCP Registry lists {name} {what}, and {_ONLY_NPM}", True
+        if stated == "npm":
+            return None, True
+        return (
+            f"the MCP Registry lists {name} for more than one server, once as an "
+            f"npm package and once {what}. If you chose the npm one, repeat the "
+            "call with registry_type='npm'. Nothing was registered."
+        ), True
+
     async def _registry_matches(
         self, query: str, *, limit: int = 8
     ) -> list[RegistryServerEntry]:
@@ -4956,7 +5044,7 @@ class GatewayTools:
             return []
         query_words = set(normalized.split())
         scored: list[tuple[int, str, RegistryServerEntry]] = []
-        for entry in (await self._load_registry_candidates()).servers:
+        for entry in await self._registry_servers():
             package_text = " ".join(pkg.identifier for pkg in entry.packages)
             remote_text = " ".join(remote.url or "" for remote in entry.remotes)
             haystack = self._normalize_token(
@@ -4982,7 +5070,7 @@ class GatewayTools:
     def _registry_candidate_for_entry(
         self, entry: RegistryServerEntry, *, score: float = 0.7
     ) -> CapabilityCandidate | None:
-        package = entry.packages[0] if entry.packages else None
+        package = main_package(entry)
         remote = entry.remotes[0] if entry.remotes else None
         if package is None and remote is None:
             return None
@@ -5025,6 +5113,7 @@ class GatewayTools:
             ),
             remote_headers=remote_headers,
             package=package.identifier if package is not None else None,
+            registry_type=package_registry(package),
             server_card_url=entry.server_card_url,
             protected_resource_metadata_url=entry.protected_resource_metadata_url,
             authorization_server_metadata_url=entry.authorization_server_metadata_url,
@@ -6373,7 +6462,8 @@ class GatewayTools:
             candidates=registry_candidates,
             recommendation=(
                 "Review the registry metadata, then call "
-                "gateway.register_discovered_server for the selected package."
+                "gateway.register_discovered_server for the selected package. "
+                "Only a package with registry_type npm can be registered."
             ),
         )
 
@@ -8141,10 +8231,11 @@ class GatewayTools:
         self._record_feedback_event("registry_search", {"query": parsed.query})
 
         results: list[SearchRegistryResult] = []
-        seen_identities: set[str] = set()
+        seen_identities: set[tuple[str | None, str]] = set()
         entries = await self._registry_matches(parsed.query, limit=parsed.limit * 2)
         for entry in entries:
-            package = entry.packages[0] if entry.packages else None
+            package = main_package(entry)
+            registry_type = package_registry(package)
             remote = entry.remotes[0] if entry.remotes else None
             identity = (
                 package.identifier
@@ -8153,15 +8244,23 @@ class GatewayTools:
                 if remote is not None and remote.url is not None
                 else entry.name
             )
-            if not identity or identity in seen_identities:
+            if not identity or (registry_type, identity) in seen_identities:
                 continue
-            seen_identities.add(identity)
+            seen_identities.add((registry_type, identity))
             env_vars = package.env_vars if package is not None else []
             remote_headers = remote.headers if remote is not None else []
             results.append(
                 SearchRegistryResult(
                     name=entry.name,
                     package=identity,
+                    registry_type=registry_type,
+                    packages=[
+                        SearchRegistryPackage(
+                            package=listed.identifier,
+                            registry_type=package_registry(listed),
+                        )
+                        for listed in entry.packages
+                    ],
                     description=entry.description,
                     transport=(
                         remote.transport
@@ -8197,8 +8296,12 @@ class GatewayTools:
             query=parsed.query,
             results=results,
             next_step=(
-                "Call gateway.register_discovered_server(package=<package>, server_name=<name>) "
-                "then gateway.connect_server(server_name=<name>) to install and start it."
+                "For a result with registry_type npm, call "
+                "gateway.register_discovered_server(package=<package>, "
+                "registry_type=<registry_type>, server_name=<name>) then "
+                "gateway.connect_server(server_name=<name>) to install and start "
+                "it. Other packages and remote servers cannot be registered: ask "
+                "the user to add them to their .mcp.json."
             ),
         )
 
@@ -8267,6 +8370,17 @@ class GatewayTools:
                     "COREPACK_*, YARN_*, PNPM_*, BUN_*) or loads code. Nothing "
                     "was registered."
                 ),
+            )
+
+        not_npm, listed = await self._registry_type_refusal(
+            package, parsed.registry_type
+        )
+        if not_npm is not None:
+            return RegisterDiscoveredServerOutput(
+                ok=False,
+                server_name=server_name,
+                registered=False,
+                message=f"Refused to register {operator_safe(server_name)}: {not_npm}",
             )
 
         # Resolve and pin (EC-PKGID-5). `resolve_package_identity` is synchronous
@@ -8395,6 +8509,7 @@ class GatewayTools:
             message=(
                 f"Registered {operator_safe(server_name)} (package: {spec}, "
                 "version resolved from the npm registry). "
+                f"{'' if listed else _UNLISTED_NOTE}"
                 f"gateway.connect_server will run: {' '.join(install_command)}."
                 f"{approval_note}"
             ),

@@ -1,0 +1,436 @@
+"""`packages` lists and Python packages: what `uvx` and `uv tool run` fetch.
+
+The lists apply to a manifest server that runs `uvx` wherever they apply to one
+that runs `npx`, and names are compared as PyPI compares them. Offline: nothing
+here runs uv; the function that would start a server is recorded instead.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pmcp.config.loader import manifest_server_to_config
+from pmcp.manifest import refresher
+from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest
+from pmcp.policy.policy import PolicyManager
+from pmcp.provision_gate import evaluate_provision, manifest_refusal
+from pmcp.tools import handlers as handlers_module
+from pmcp.types import ServerStatus, ServerStatusEnum
+from pmcp.uv_command import requirement_name, uv_tool_requirements
+from tests.test_lifecycle_supersession import _HANG_GUARD_S, _patched, _World
+from tests.test_pkgid_panel_fixes import _gateway, _manifest_server, _policy
+from tests.test_policy_at_automatic_start import (
+    _launching,
+    _real_refreshing,
+    _refreshing,
+)
+
+NO_LISTS = "servers: {}\n"
+UNRELATED = "packages:\n  denylist: [nothing-of-this-name]\n"
+DENY = "packages:\n  denylist: [Denied_Server]\n"
+ALLOW_OTHER = 'packages:\n  allowlist: ["@acme/*"]\n'
+
+#: The ways an entry can name `denied-server` in its command.
+SHAPES: dict[str, tuple[str, list[str]]] = {
+    "name": ("uvx", ["denied-server"]),
+    "version": ("uvx", ["denied-server@1.2.3", "--flag"]),
+    "from": ("uvx", ["--from", "denied-server[cli]==1.0", "some-command"]),
+    "uv-tool-run": ("uv", ["tool", "run", "denied-server"]),
+}
+
+
+@pytest.fixture
+def world() -> Iterator[_World]:
+    made = _World()
+    with _patched(made):
+        yield made
+
+
+def _manifest(shape: str = "name", *, denied: bool = True) -> Manifest:
+    command, args = SHAPES[shape]
+    if not denied:
+        args = [arg.replace("denied-server", "allowed-server") for arg in args]
+    return Manifest(
+        version="1.0",
+        cli_alternatives={},
+        servers={
+            "python": _manifest_server("python", command=command, args=args),
+            "control": _manifest_server(
+                "control", command="uvx", args=["control-server", "denied-server"]
+            ),
+        },
+        discovery_queue_path=".mcp-gateway/discovery_queue.json",
+    )
+
+
+# --- every way a server can start ----------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [DENY, NO_LISTS, UNRELATED, ALLOW_OTHER])
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_provision_connect_restart_and_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, body: str
+) -> None:
+    server = _manifest(shape).servers["python"]
+    gateway, manager, jobs = _gateway(
+        monkeypatch, _policy(tmp_path, body), manifest_servers={"python": server}
+    )
+    probes: list[list[str]] = []
+
+    async def probe(command: list[str], env: Any = None) -> tuple[bool, str]:
+        probes.append(command)
+        return False, "probe output"
+
+    monkeypatch.setattr(gateway, "_run_update_probe_command", probe)
+
+    name = {"server_name": "python"}
+    provisioned = await gateway.provision(name)
+    connected = await gateway.connect_server(name)
+    restarted = await gateway.restart_server(name)
+    updated = await gateway.update_server(name)
+
+    if body == DENY:
+        for answer in (provisioned, connected, restarted):
+            assert answer.ok is False
+            assert answer.auth_state == "policy_denied"
+            assert "denied-server is on a packages.denylist" in answer.message
+        assert "denied-server is on a packages.denylist" in updated.message
+        assert (jobs.calls, manager.connected, probes) == ([], [], [])
+    else:
+        assert provisioned.ok and connected.ok and restarted.ok
+        assert (len(jobs.calls), len(manager.connected)) == (1, 2)
+        assert "denylist" not in updated.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [DENY, ALLOW_OTHER])
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_auto_start_at_launch_and_the_first_description_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, body: str
+) -> None:
+    described: list[str] = []
+
+    async def refresh_server(config: ServerConfig, *_: Any, **__: Any) -> None:
+        described.append(config.name)
+
+    monkeypatch.setattr(refresher, "refresh_server", refresh_server)
+    gateway, started = _launching(
+        tmp_path,
+        monkeypatch,
+        body,
+        _manifest(shape),
+        auto_start={"python", "control"},
+    )
+
+    await gateway.initialize()
+
+    expected = ["control"] if body == DENY else ["python", "control"]
+    assert started == described == expected
+    observed = gateway._gateway_tools._startup_observations["python"]
+    assert (observed.startup_skip_reason == "policy_denied") is (body == DENY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [DENY, NO_LISTS])
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_gateway_refresh_starts_none_and_stops_a_running_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    running: bool,
+    body: str,
+) -> None:
+    manifest = _manifest(shape)
+    gateway, manager = _refreshing(
+        tmp_path,
+        monkeypatch,
+        body,
+        manifest,
+        auto_start=set() if running else {"python", "control"},
+    )
+    if running:
+        for server in manifest.servers.values():
+            manager.add_connected_server(manifest_server_to_config(server))
+
+    assert (await gateway.refresh({"reason": "test"})).ok is True
+
+    up = (
+        set(manager.connected_config_map)
+        if running
+        else {config.name for config in manager.connected_configs}
+    )
+    assert up == ({"control"} if body == DENY else {"python", "control"})
+    health = {server.name: server for server in (await gateway.health()).servers}
+    if body == DENY:
+        assert health["python"].startup_skip_reason == "policy_denied"
+
+
+@pytest.mark.parametrize("denied", [True, False])
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_the_first_call_and_a_reconnect(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    denied: bool,
+) -> None:
+    manifest = _manifest(shape, denied=denied)
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, manifest, auto_start=set(), body=DENY
+    )
+    manager = world.manager
+    config = manifest_server_to_config(manifest.servers["python"])
+    manager.register_lazy_configs([config])
+
+    if denied:
+        with pytest.raises(handlers_module._LazyStartRefused) as refused:
+            await gateway._start_registered("python")
+        assert refused.value.output.auth_state == "policy_denied"
+        assert world.spawned == []
+    else:
+        assert await gateway._start_registered("python") is True
+        assert world.spawned == [SHAPES[shape][0]]
+        return
+
+    async def no_wait(*_: Any) -> None: ...
+
+    manager._servers["python"] = ServerStatus(
+        name="python", status=ServerStatusEnum.OFFLINE, tool_count=0
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr("pmcp.client.manager.asyncio.sleep", no_wait)
+        await asyncio.wait_for(manager._reconnect_loop("python", config), _HANG_GUARD_S)
+    assert world.spawned == []
+    assert "denied-server" in (manager._servers["python"].last_error or "")
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_pmcp_refresh(tmp_path: Path, shape: str) -> None:
+    manifest = _manifest(shape)
+    refused = refresher.refused_targets(
+        manifest, manifest.servers, _policy(tmp_path, DENY)
+    )
+    assert list(refused) == ["python"]
+
+
+# --- the shipped catalog ----------------------------------------------------------
+
+
+def _python_servers() -> dict[str, ServerConfig]:
+    return {
+        name: server
+        for name, server in load_manifest().servers.items()
+        if server.command == "uvx"
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_python_servers()))
+def test_every_catalog_uvx_server_is_stopped_by_its_package(
+    tmp_path: Path, name: str
+) -> None:
+    server = _python_servers()[name]
+    read = uv_tool_requirements(server.command, list(server.args))
+    assert read is not None and read[1] is None and len(read[0]) == 1
+    package = requirement_name(read[0][0])
+    assert package is not None
+
+    def refusal(pattern: str) -> str | None:
+        body = f"packages:\n  denylist: ['{pattern}']\n"
+        return manifest_refusal(server, _policy(tmp_path, body))
+
+    assert package in (refusal(package) or "")
+    assert refusal(package.upper().replace("-", "_")) is not None
+    assert refusal("*") is not None
+    # An unrelated list stops none of them: every command can be read.
+    assert refusal("nothing-of-this-name") is None
+
+
+def test_an_allowlist_stops_no_catalog_server(tmp_path: Path) -> None:
+    policy = _policy(tmp_path, ALLOW_OTHER)
+    for server in load_manifest().servers.values():
+        assert manifest_refusal(server, policy) is None
+
+
+# --- names ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pattern", "name", "denied"),
+    [
+        ("mcp-server-git", "mcp-server-git", True),
+        ("Mcp_Server.Git", "mcp-server-git", True),
+        ("mcp-server-git", "MCP__Server.git", True),
+        ("mcp_server_*", "mcp-server-git", True),
+        ("MCP.*", "mcp_server_git", True),
+        ("mcp[_.]server[-_]git", "mcp-server-git", True),
+        ("[M]cp-server-gi?", "mcp-server-git", True),
+        ("*", "mcp-server-git", True),
+        ("mcp-server", "mcp-server-git", False),
+        ("mcpservergit", "mcp-server-git", False),
+        ("@mcp/*", "mcp-server-git", False),
+        ("mcp-server-[!g]*", "mcp-server-git", False),
+        ("mcp-server-[!t]*", "mcp-server-git", True),
+    ],
+)
+def test_names_match_as_pypi_compares_them(
+    tmp_path: Path, pattern: str, name: str, denied: bool
+) -> None:
+    policy = _policy(tmp_path, f"packages:\n  denylist: ['{pattern}']\n")
+    expected = "denied" if denied else "unspecified"
+    assert policy.evaluate_pypi_package_name_policy(name) == expected
+
+
+def test_npm_names_stay_case_sensitive(tmp_path: Path) -> None:
+    policy = _policy(tmp_path, "packages:\n  denylist: [Some_Server]\n")
+    npm = _manifest_server("npm", args=["-y", "some-server"])
+    assert manifest_refusal(npm, policy) is None
+    assert policy.evaluate_package_name_policy("some-server") == "unspecified"
+
+
+def test_a_project_policy_can_deny_a_python_package(tmp_path: Path) -> None:
+    for sub in ("user", "project"):
+        (tmp_path / sub).mkdir()
+    user = _policy(tmp_path / "user", "packages:\n  allowlist: [denied-server]\n")
+    assert user.evaluate_pypi_package_name_policy("Denied.Server") == "allowed"
+    user._project_policy = _policy(tmp_path / "project", DENY)._policy
+    assert user.evaluate_pypi_package_name_policy("Denied.Server") == "denied"
+
+
+def test_the_package_field_of_a_uvx_entry_is_a_python_name(tmp_path: Path) -> None:
+    server = _manifest_server(
+        "field", command="uvx", args=["launcher"], package="Denied.Server"
+    )
+    assert manifest_refusal(server, _policy(tmp_path, DENY)) is not None
+
+
+def test_the_install_command_alone_is_read(tmp_path: Path) -> None:
+    server = _manifest_server(
+        "own", command="installed", args=[], install=["uvx", "denied-server"]
+    )
+    assert manifest_refusal(server, _policy(tmp_path, DENY)) is not None
+    assert manifest_refusal(server, _policy(tmp_path, UNRELATED)) is None
+
+
+# --- reading the command ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "names"),
+    [
+        ("uvx", ["pkg"], ["pkg"]),
+        ("uvx", ["pkg@latest", "--from", "server-option"], ["pkg"]),
+        ("uvx", ["pkg==1.0"], ["pkg"]),
+        ("uvx", ["pkg[a,b]@1.0"], ["pkg"]),
+        ("uvx", ["--", "pkg"], ["pkg"]),
+        ("uvx", ["pkg", "--with", "x"], ["pkg"]),
+        ("uvx", ["--from", "pkg", "-p", "3.13", "command"], ["pkg"]),
+        ("uvx", ["--from=pkg[cli]>=1,<2", "command"], ["pkg"]),
+        ("uvx", ["--from", "pkg @ https://example.test/x.whl", "c"], ["pkg"]),
+        ("uvx", ["--from", "pkg", "--", "command"], ["pkg"]),
+        ("uvx", ["--with", "a,b[x,y]>=1,<2,c", "pkg"], ["a", "b", "c", "pkg"]),
+        ("uvx", ["-w", "a", "-wb", "-w=c", "pkg"], ["a", "b", "c", "pkg"]),
+        ("uvx", ["-qnwa", "-qp3.12", "pkg"], ["a", "pkg"]),
+        ("uvx", ["--index-url", "https://example.test/simple", "pkg"], ["pkg"]),
+        ("uvx", ["--python=3.12", "--isolated", "--quiet", "pkg"], ["pkg"]),
+        ("UVX.EXE", ["pkg"], ["pkg"]),
+        ("C:\\tools\\uvx.exe", ["pkg"], ["pkg"]),
+        ("/usr/local/bin/uvx", ["pkg"], ["pkg"]),
+        ("uv", ["tool", "run", "--from", "pkg", "command"], ["pkg"]),
+        ("uv", ["--quiet", "--directory", "/x", "tool", "-q", "run", "pkg"], ["pkg"]),
+        ("uv", ["tool", "uvx", "pkg"], ["pkg"]),
+        ("uvw.exe", ["tool", "run", "pkg"], ["pkg"]),
+        ("uvx", [], None),
+        # Not a tool run: another command of uv, or another program.
+        ("uv", ["run", "server.py"], None),
+        ("uv", ["run", "tool", "run"], None),
+        ("uv", ["--unknown", "run", "server.py"], None),
+        ("uv", ["tool", "list"], None),
+        ("uv", [], None),
+        ("pipx", ["run", "pkg"], None),
+        ("npx", ["pkg"], None),
+        ("", [], None),
+    ],
+)
+def test_the_packages_a_uv_command_names(
+    command: str, args: list[str], names: list[str] | None
+) -> None:
+    read = uv_tool_requirements(command, args)
+    if names is None:
+        assert read is None
+    else:
+        assert read is not None and read[1] is None
+        assert [requirement_name(item) for item in read[0]] == names
+
+
+_UNREADABLE = [
+    (["git+https://user:hunter2@example.test/x", "c"], "git+https://<redacted>"),
+    (["--from", "git+https://user:hunter2@example.test/x", "c"], "git+https://"),
+    (["--from", "./local", "command"], "./local"),
+    (["local/folder"], "local/folder"),
+    (["pkg-1.0-py3-none-any.whl"], "pkg-1.0-py3-none-any.whl"),
+    (["--with-editable", ".", "pkg"], "--with-editable"),
+    (["--with-requirements=hunter2.txt", "pkg"], "--with-requirements"),
+    (["--with", "pkg,./local", "pkg"], "./local"),
+    (["--unknown=hunter2", "pkg"], "--unknown<redacted>"),
+    (["--unknown", "pkg"], "--unknown"),
+    (["-Z", "pkg"], "-Z"),
+    (["--from"], "--from"),
+    (["--from", "--quiet", "pkg"], "--from"),
+    (["--quiet=yes", "pkg"], "--quiet<redacted>"),
+]
+
+
+@pytest.mark.parametrize(("args", "shown"), _UNREADABLE)
+@pytest.mark.parametrize("prefix", [["uvx"], ["uv", "tool", "run"]])
+def test_an_unreadable_command_is_refused_only_under_a_denylist(
+    tmp_path: Path, prefix: list[str], args: list[str], shown: str
+) -> None:
+    server = _manifest_server("own", command=prefix[0], args=[*prefix[1:], *args])
+
+    decision = evaluate_provision(
+        server, None, source="manifest", policy=_policy(tmp_path, UNRELATED)
+    )
+
+    assert (decision.allowed, decision.reason) == (False, "denied")
+    assert decision.remedy is not None
+    assert "uvx command would fetch could not be determined" in decision.remedy
+    assert shown in decision.remedy
+    assert "hunter2" not in decision.remedy
+    for body in (NO_LISTS, ALLOW_OTHER):
+        assert manifest_refusal(server, _policy(tmp_path, body)) is None
+
+
+def test_an_unknown_option_before_the_uv_subcommand_hides_the_package(
+    tmp_path: Path,
+) -> None:
+    server = _manifest_server(
+        "own", command="uv", args=["--unknown", "tool", "run", "pkg"]
+    )
+    refusal = manifest_refusal(server, _policy(tmp_path, UNRELATED))
+    assert refusal is not None and "--unknown" in refusal
+
+
+def test_a_package_before_the_unreadable_part_is_still_named(tmp_path: Path) -> None:
+    server = _manifest_server(
+        "own", command="uvx", args=["--with", "denied-server", "--unknown", "pkg"]
+    )
+    refusal = manifest_refusal(server, _policy(tmp_path, DENY))
+    assert refusal is not None and "denied-server is on" in refusal
+
+
+def test_a_failing_python_name_check_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(self: PolicyManager, name: str) -> Any:
+        raise RuntimeError("the lists cannot be read")
+
+    monkeypatch.setattr(PolicyManager, "evaluate_pypi_package_name_policy", broken)
+    server = _manifest_server("own", command="uvx", args=["pkg"])
+    assert manifest_refusal(server, _policy(tmp_path, NO_LISTS)) is not None

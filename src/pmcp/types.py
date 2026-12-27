@@ -1847,6 +1847,7 @@ class CapabilityCandidate(BaseModel):
     url: str | None = None
     remote_headers: list[str] = Field(default_factory=list)
     package: str | None = None
+    registry_type: str | None = None  # Which registry has `package`, if known
     server_card_url: str | None = None
     protected_resource_metadata_url: str | None = None
     authorization_server_metadata_url: str | None = None
@@ -1906,11 +1907,23 @@ class CapabilityResolution(BaseModel):
     search_guidance: str | None = None
 
 
+class SearchRegistryPackage(BaseModel):
+    """One package a registry entry lists, and the registry that has it."""
+
+    package: str
+    registry_type: str | None = None
+
+
 class SearchRegistryResult(BaseModel):
     """A single result from the MCP registry search."""
 
     name: str
     package: str
+    # Which registry has `package`: npm, pypi, oci and so on. None for a remote
+    # server, and for a package whose type the MCP Registry does not give.
+    registry_type: str | None = None
+    # Every package of the entry; `package` is its first npm one, if any.
+    packages: list[SearchRegistryPackage] = Field(default_factory=list)
     description: str
     transport: str | None = None
     env_vars: list[str] = Field(default_factory=list)
@@ -1953,6 +1966,14 @@ class RegisterDiscoveredServerInput(GatewayArguments):
     package: str = Field(
         min_length=1,
         description="npm package identifier (e.g. '@modelcontextprotocol/server-github')",
+    )
+    registry_type: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The registry_type of the search result the package comes from. "
+            "Only 'npm' can be registered"
+        ),
     )
     server_name: str = Field(
         min_length=1,
