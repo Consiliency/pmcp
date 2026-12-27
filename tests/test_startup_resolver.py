@@ -158,20 +158,21 @@ def test_unknown_auto_start_and_provisioned_names_are_skipped() -> None:
     ]
 
 
-def test_the_skip_message_names_an_entry_pmcp_has_removed() -> None:
+@pytest.mark.parametrize("removed", ["okta", "wordpress"])
+def test_the_skip_message_names_an_entry_pmcp_has_removed(removed: str) -> None:
     result = resolve_startup_configs(
         [],
         manifest_servers={},
-        provisioned_server_names={"okta", "an-overlays-own-name"},
+        provisioned_server_names={removed, "an-overlays-own-name"},
     )
-    overlay, okta = [startup_skip_message("startup", s) for s in result.skipped]
+    overlay, gone = [startup_skip_message("startup", s) for s in result.skipped]
 
-    assert "server 'okta'" in okta and "no longer has it" in okta
+    assert f"server '{removed}'" in gone and "no longer has it" in gone
     assert "an-overlays-own-name" not in overlay
     assert overlay.endswith("unknown_provisioned")
 
     own = resolve_startup_configs(
-        [local_config("okta")],
+        [local_config(removed)],
         manifest_servers={},
         is_server_allowed=lambda _name: False,
     )

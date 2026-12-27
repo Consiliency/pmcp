@@ -562,6 +562,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 |---|---|
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
+| have used `wordpress` from the catalog | [`wordpress`](#the-wordpress-catalog-entry-is-removed) |
 | use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or store a key for one | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | use `neon`, `storybook`, `paypal`, `azure` or `twilio` from the catalog, name their packages in a policy, or have a server of that name in an MCP config | [five more entries](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) |
 | have a Firebase or Netlify login or a connected phone on the computer that runs pmcp, or do not want agents to start servers that are new in the catalog | [new servers](#agents-can-start-12-new-catalog-servers) |
@@ -697,6 +698,55 @@ upgrade: `command` is `uvx`, `args` is `["okta-mcp-server"]`, and the `env` valu
 had set the old one up, the startup log says that the catalog no longer has it.
 
 **How to verify.** `gateway.connect_server` for the server answers `ok: true`.
+
+### The `wordpress` catalog entry is removed
+
+**Am I affected?** You are if you used `wordpress` from pmcp's catalog (its manifest), in any
+version, or have it in `autoStart`.
+
+**What changed.** The entry ran the community package `wordpress-mcp-server`. That package does
+not read `WORDPRESS_SITE_URL`, `WORDPRESS_USERNAME` or `WORDPRESS_PASSWORD`, so it never worked
+on your site. pmcp no longer offers it.
+
+**What to do now, in any version.**
+
+- Stop the server: add its name to `~/.claude/gateway-policy.yaml` and restart the gateway. This
+  also stops an entry of your own named `wordpress`, so give that one another name first:
+
+  <!-- snippet: policy -->
+  ```yaml
+  servers:
+    denylist: ["wordpress"]
+  ```
+
+- Take `wordpress` out of `autoStart`.
+- Posts, pages and files that an agent sent through it did not go to your site. Treat their
+  content as disclosed. The package reads none of the variables above, so remove them from your
+  store if nothing else uses them.
+
+**To use your own site,** install WordPress's MCP Adapter plugin there, and add an entry with
+another name to your `~/.mcp.json`. Use an application password of a user with only the rights
+the agent needs:
+
+<!-- snippet: mcp-json -->
+```json
+{
+  "mcpServers": {
+    "my-wordpress": {
+      "command": "npx",
+      "args": ["-y", "@automattic/mcp-wordpress-remote@latest"],
+      "env": {
+        "WP_API_URL": "https://example.com/wp-json/mcp/mcp-adapter-default-server",
+        "WP_API_USERNAME": "replace-with-your-user",
+        "WP_API_PASSWORD": "replace-with-an-application-password"
+      }
+    }
+  }
+}
+```
+
+**How to verify.** `gateway.connect_server` for `wordpress` no longer starts anything. If
+`gateway.provision` had set it up, the startup log says that the catalog no longer has it.
 
 ### Hosted catalog servers use another address, header or key
 
@@ -1544,6 +1594,7 @@ limit from this section work there too. These things do not:
   `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in your denylist. If
   you do not want those packages to run, add the five servers to `servers.denylist`
   before you restart.
+- `wordpress` is in the catalog again. Keep it in `servers.denylist`.
 - `stripe` runs `npx -y @stripe/mcp` again, with `STRIPE_SECRET_KEY`. If you had that package,
   or `@cloudflare/mcp-server-cloudflare`, in `packages.denylist` and removed it, put the line
   back first. Restore `server_env` and `server_version` lines that you removed.

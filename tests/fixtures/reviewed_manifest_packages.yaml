@@ -400,11 +400,6 @@ packages:
     publisher: "npm accounts webflow-bot"
     reviewed: "2026-12-26"
     status: ok
-  - package: "wordpress-mcp-server"
-    registry: npm
-    publisher: "npm accounts horosheff"
-    reviewed: "2026-12-26"
-    status: ok
   - package: "analytics-mcp"
     registry: pypi
     publisher: "PyPI accounts GoogleAdsDeveloperRelations"
