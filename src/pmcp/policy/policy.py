@@ -1140,9 +1140,10 @@ class PolicyManager:
     def _escaped_spans(
         self, raw: str, *, configured_only: bool = False
     ) -> list[list[tuple[int, int]]]:
-        """What the patterns match in the decoded views of ``raw``, and the
-        tokens with a fixed form there (Consiliency/pmcp#482); with
-        ``configured_only``, the configured patterns' matches alone.
+        """What the patterns match in the decoded views of ``raw``, the tokens
+        with a fixed form there (Consiliency/pmcp#482), and the word after a
+        keyword and white space, which the base pass reads in plain text only;
+        with ``configured_only``, the configured patterns' matches alone.
 
         A pattern reads serialized text as it stands: `"pin": "` is spelled
         `\\"pin\\": \\"` there, and in `\\nsk-…` no word begins at the `s`."""
@@ -1167,7 +1168,11 @@ class PolicyManager:
         rules: list[Callable[[str], list[Span]]] = [lambda v: matches(v, regexes)]
         if not configured_only:
             rules.append(fixed_shape_spans)
-        escaped = escaped_spans(raw, rules) if regexes or not configured_only else []
+        escaped = (
+            escaped_spans(raw, rules, after_keywords=not configured_only)
+            if regexes or not configured_only
+            else []
+        )
         # A quote stands where a string begins and ends, and `^PIN` does not
         # match behind it. So such a pattern also reads each string alone.
         edged = [
@@ -1195,10 +1200,11 @@ class PolicyManager:
         """``text`` without ``escaped``, the `_escaped_spans` of ``raw``.
         ``edits`` are those of every pass that made ``text`` of ``raw``, the URL
         pass first. In a JSON document only string contents are replaced, so
-        it stays one. The patterns read keys too, as they do unescaped."""
+        it stays one. The patterns and the keyword rule read keys too, as they do
+        unescaped; the fixed forms do not."""
         spans: list[Span] = []
         for number, found in enumerate(escaped):
-            spans += carry_escaped_spans(raw, found, edits, text, keys=number == 0)
+            spans += carry_escaped_spans(raw, found, edits, text, keys=number != 1)
         return withhold_spans(text, spans)
 
     def _respellings(self, redacted: str, record: _UrlTailRecord) -> list[_UrlTailSpan]:

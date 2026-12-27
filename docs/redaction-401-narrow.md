@@ -28,7 +28,8 @@ built-in rules. Auth diagnostics are always redacted, by
    (Consiliency/pmcp#401) and, in a structured result, text after a URL
    (Consiliency/pmcp#410) and quote escapes (Consiliency/pmcp#290).
 7. What the patterns and the fixed token forms match in decoded text is withheld
-   (Consiliency/pmcp#482).
+   (Consiliency/pmcp#482), and so is the word after a keyword and escaped white
+   space.
 8. `sanitize_auth_diagnostic` cuts to `max_length`. `process_output` returns
    only a truncation notice if the markers made the text longer than the budget.
    Otherwise it parses a structured result again, unless the text was cut. If
@@ -301,6 +302,17 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   `|/a?sig=1|200|` the text after the `,` or `|` goes with it. Neither can end a
   value: a password or an Akamai token can hold both, and the rest of it would
   show.
+- **A URL in a query value.** A URL is encoded again each time it is put into
+  another one, so a query value is percent-decoded until it stops changing, up
+  to three times, and read each time. When a URL in it has one of these names
+  with a value, the outer value is withheld whole; the outer name and the other
+  parameters stay. In an encoded URL the plain names `token`, `api_key`,
+  `password`, `passwd`, `pwd`, `secret`, `jwt` and `private_key` count too, alone
+  or as a part of a name, by the rules below, but not over a number
+  (`max_tokens=512`). `code`, `session`, `sid`, `key` and `ticket` do not in this
+  rule. A value that would still change after the third time is withheld,
+  whatever it holds, so an ordinary link that was encoded four times is too.
+  There is one read for each time, however many URLs a value holds.
 - **Query names with other joiners (#422).** A name is percent-decoded up to
   three times (`token%252Ex`), an index (`[0]`, `[]`) is dropped, and any run
   of characters other than letters and digits is read as `_`. Then:
@@ -509,8 +521,8 @@ had a gap of the same kind.
 
 The patterns now also read each decoded view of the raw input, up to four layers.
 So do the tokens with a fixed form (`fixed_shape_spans`: JWTs, vendor tokens,
-prefixed tokens), which are all that `sanitize_auth_diagnostic` has of this kind.
-In a view:
+prefixed tokens). `sanitize_auth_diagnostic` has these forms, but no patterns. Both
+also read the word after a keyword and white space, see below. In a view:
 
 - the value after the match's separator is withheld, or the whole match if it has
   none, as `_additive_spans` does. The quotes around a value stay. Of the default
@@ -537,6 +549,25 @@ write markers over text that would have been returned, and:
   a string it is withheld;
 - a marker is never cut or replaced. Beside one, punctuation is left.
 
+**A keyword and escaped white space.** The base pass withholds the word after a
+keyword and white space in plain text. In a view the same is read for `password`,
+`secret`, `api_key` (`apikey`, `api-key`), `token` and `bearer`, alone or at the end
+of a name (`db_password`): an escaped tab, space or line break counts like the
+character itself. The word has three characters or more of `A-Za-z0-9._~+/=-`, one
+of them a letter or a digit. This does not depend on the policy's patterns, and it
+is read in keys too. As in plain text, it takes the first word of the next line
+when a line ends in such a keyword (`Enter your password`, a line break, `Then`).
+Kept, although the base pass takes it in plain text:
+
+- the word after a name that only contains a keyword (`passwords`, `secretary`,
+  `secret_name`), and after `code`, `session`, `sid`, `cookie` and the like;
+- the text after a URL whose path ends in a keyword
+  (`https://h.test/reset-password`, a line break, `Open it`);
+- a word right after a folder that is named like a keyword (`C:\app\secret\temp`).
+  The backslash before `secret` is no escape, so the one after it is none either.
+  After any other character a literal `\t` or `\n` still reads as an escape
+  (`my secret\notes`).
+
 `redact_configured_patterns` (resource text) reads the views in the same way, with
 the configured patterns alone.
 
@@ -556,20 +587,17 @@ grows linearly for the default patterns: from 32 KiB to 128 KiB each shape tried
 took 3.8 to 4.2 times as long. Against the version before, `redact_secrets` took
 8 to 14% longer on ordinary JSON text at 128 KiB, and up to about 45% on text
 made of nothing but matches or backslashes. An anchored pattern on text escaped
-three times added about 30%. Peak memory was 11 bytes per character on ordinary
-JSON text, and up to about 120 with an anchored pattern. **pmcp does not limit how long an
-operator's own pattern backtracks**: one that is slow on a text is slow on each of
-its views.
+three times added about 30%. The rule for a keyword and white space and the
+reads of nested URLs added 3 to 5% on ordinary JSON text, up to 18% on text made
+of keywords, and up to 40% on a value made of nothing but nested queries. Peak
+memory was 11 bytes per character on ordinary JSON text, and up to about 120 with
+an anchored pattern. **pmcp does not limit how long an operator's own pattern
+backtracks**: one that is slow on a text is slow on each of its views.
 
 Not covered:
 
 - a run that only looks random, when an escape hides its beginning or splits it
   (base64 with `\/`);
-- the built-in rule for a keyword, white space and a plain word (`token`, an
-  escaped tab, `word`) in `sanitize_auth_diagnostic`. On the policy surfaces the
-  default pattern covers it for some keywords only, and not at all if the user policy sets its own
-  `redaction.patterns`: they replace the defaults, unless a project policy
-  without patterns of its own brings them back;
 - a number or a structure outside strings that only a view's reading of a pattern
   would take: replacing it would break the document;
 - an anchored pattern at the edge of a string, in text that is not one whole JSON
