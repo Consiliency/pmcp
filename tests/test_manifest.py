@@ -62,6 +62,7 @@ from pmcp.manifest.sync import sync_registry_to_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.secret_registry import register_secret_value
 from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
+from tests.test_catalog_hosted_with_key import ADDED
 from tests.test_catalog_replacements import MOVED
 from tests._timing import eventually
 
@@ -359,6 +360,7 @@ HOSTED_ENTRIES = {
         for name, (url, (header, scheme), env_var, _) in MOVED.items()
         if header == "Authorization"
     },
+    **{name: (url, "Bearer", env_var) for name, (url, env_var) in ADDED.items()},
     # A URL per workspace, which pmcp cannot fill in; the entry says so.
     "databricks": ("${DATABRICKS_MCP_URL}", "Bearer", "DATABRICKS_TOKEN"),
 }
@@ -370,7 +372,7 @@ def test_every_keyed_hosted_entry_is_listed_above() -> None:
         for name, server in load_manifest().servers.items()
         if server.url and server.requires_api_key
     }
-    # MOVED also has the one that takes its key in another header.
+    # MOVED also has the ones that take their key in another header.
     assert keyed == set(HOSTED_ENTRIES) | set(MOVED)
 
 
@@ -2970,7 +2972,7 @@ class TestVendorAdditions2026:
         "redis": ("local", True),
         "databricks": ("streamable-http", True),
         "storybook": ("streamable-http", False),
-        "cloudinary": ("local", True),
+        "cloudinary": ("streamable-http", True),
     }
 
     def test_new_vendor_servers_present_and_well_formed(self) -> None:
@@ -3223,9 +3225,11 @@ class TestCatalogAdditions202612:
         ],
     )
     def test_an_unusable_own_entry_leaves_the_name_to_a_local_one(
-        self, text: str, tmp_path: Path
+        self, text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """MIGRATING.md says so: only a hosted server is held back."""
+        """MIGRATING.md says so: only a hosted server is held back, and the local
+        one gets a stored key."""
+        monkeypatch.setenv("NETLIFY_PERSONAL_ACCESS_TOKEN", "not-a-real-value")
         path = tmp_path / "own.json"
         path.write_text(text)
         resolution = resolve_startup_configs(
@@ -3239,6 +3243,8 @@ class TestCatalogAdditions202612:
         assert isinstance(started.config, LocalMcpServerConfig)
         argv = self.LOCAL["netlify"][0]
         assert [started.config.command, *started.config.args] == argv
+        stored = {"NETLIFY_PERSONAL_ACCESS_TOKEN": "not-a-real-value"}
+        assert started.config.env == stored
 
     @pytest.mark.parametrize(
         ("own_env", "expected"),

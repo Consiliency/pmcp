@@ -1603,10 +1603,15 @@ These examples illustrate the servers available through the manifest.
 starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
 `linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
-vendors: pmcp runs no package for them and sends the key to the vendor. The table
+vendors: pmcp runs no package for them and sends the key to the vendor. A key in
+PMCP's environment, in its store or in the project's `.env` or `.env.pmcp` is enough
+for an agent to start one; `servers.denylist` in the policy keeps one off. The table
 shows only some servers. Others that are hosted include `supabase`, `google-maps`,
-`circleci` (`CIRCLECI_CLOUD_TOKEN`), `langfuse` (`LANGFUSE_EU_SECRET_KEY`), `jina`
-and `neon`. `stripe` needs an agent API key
+`circleci` (`CIRCLECI_CLOUD_TOKEN`), `langfuse` (`LANGFUSE_EU_SECRET_KEY`), `jina`,
+`neon`, `coinmarketcap`, `cloudinary` (`CLOUDINARY_US_URL`), `buildkite`, `digitalocean`,
+`intercom` (`INTERCOM_US_ACCESS_TOKEN`), `monday-com` (`MONDAY_TOKEN`), `motherduck`,
+`posthog` (`POSTHOG_CLOUD_PERSONAL_API_KEY`), `resend-email` (`RESEND_API_KEY`) and
+`semgrep` (`SEMGREP_MULTI_TENANT_TOKEN`). `stripe` needs an agent API key
 from 2027-01-11.
 
 ## Code Execution Guidance

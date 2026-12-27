@@ -250,11 +250,6 @@ packages:
     publisher: "npm scope @sentry"
     reviewed: "2026-12-26"
     status: ok
-  - package: "@shinzolabs/coinmarketcap-mcp"
-    registry: npm
-    publisher: "npm scope @shinzolabs"
-    reviewed: "2026-12-26"
-    status: ok
   - package: "@shopify/dev-mcp"
     registry: npm
     publisher: "npm scope @shopify"
@@ -298,11 +293,6 @@ packages:
   - package: "chrome-devtools-mcp"
     registry: npm
     publisher: "npm accounts google-wombot, mathias, orkon"
-    reviewed: "2026-12-26"
-    status: ok
-  - package: "cloudinary-mcp-server"
-    registry: npm
-    publisher: "npm accounts yoavniran"
     reviewed: "2026-12-26"
     status: ok
   - package: "exa-mcp-server"
