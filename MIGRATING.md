@@ -599,8 +599,9 @@ So a key counts even if you never gave it to pmcp. **A common case is a project 
 the vendor's API,** such as a web app with `RESEND_API_KEY` or `STRIPE_SECRET_KEY` in its `.env`:
 in that project, an agent can start `resend-email` or `stripe` with the app's key. 4.0.1 looks in
 the same places. Where a section below speaks of a key that you have or stored, it means all of
-them. To keep a server from starting, deny its name in `~/.claude/gateway-policy.yaml`, or give
-pmcp a key with fewer rights in its own store, which comes before the project's files.
+them. To keep a server from starting, deny its name in `~/.claude/gateway-policy.yaml`. To limit
+what it can do instead, give pmcp a key with fewer rights in its own store, which comes before the
+project's files, but not before the environment or `~/.env`. The server can still start with that key.
 
 ### A tool call does not start a server without its required key
 

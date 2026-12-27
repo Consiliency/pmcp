@@ -5,7 +5,8 @@
       "args": [],
       "env": {
         "PMCP_LOG_LEVEL": "info"
-      }
+      },
+      "alwaysLoad": true
     }
   }
 }

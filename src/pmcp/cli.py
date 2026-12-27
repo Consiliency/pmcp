@@ -2310,7 +2310,13 @@ SETUP_PROFILES: dict[str, dict[str, str]] = {
 def _build_setup_config(
     mode: str, client: str, *, authenticated: bool = False, ci: bool = False
 ) -> dict:
-    """Build client config snippet for PMCP."""
+    """Build client config snippet for PMCP.
+
+    Claude Code puts MCP tools behind its own tool search; ``alwaysLoad`` keeps
+    PMCP's search tools out of that second search. Claude Code before 2.1.121
+    ignores the field. Only the Claude entry has it: OpenCode's config schema
+    allows no unknown fields.
+    """
     if client == "claude":
         if mode in ("sse", "http"):
             server: dict[str, object] = {
@@ -2319,6 +2325,7 @@ def _build_setup_config(
             }
             if authenticated:
                 server["headers"] = {"Authorization": "Bearer ${PMCP_AUTH_TOKEN}"}
+            server["alwaysLoad"] = True
             return {
                 "mcpServers": {
                     "pmcp": server,
@@ -2328,6 +2335,7 @@ def _build_setup_config(
         server = {"command": "pmcp", "args": []}
         if env:
             server["env"] = env
+        server["alwaysLoad"] = True
         return {
             "mcpServers": {
                 "pmcp": server,
@@ -2382,14 +2390,23 @@ def _get_setup_target_path(client: str) -> Path:
 
 
 def _merge_setup_config(existing: dict, generated: dict) -> dict:
-    """Merge generated top-level config keys into existing config."""
+    """Merge generated top-level config keys into existing config.
+
+    The generated ``pmcp`` entry replaces the existing one, but an
+    ``alwaysLoad`` value the user set there is kept.
+    """
     merged = dict(existing)
     for key, value in generated.items():
         if isinstance(value, dict):
             current = merged.get(key)
             if not isinstance(current, dict):
                 current = {}
-            current.update(value)
+            for name, entry in value.items():
+                old = current.get(name)
+                if isinstance(old, dict) and "alwaysLoad" in old:
+                    if isinstance(entry, dict) and "alwaysLoad" in entry:
+                        entry = {**entry, "alwaysLoad": old["alwaysLoad"]}
+                current[name] = entry
             merged[key] = current
         else:
             merged[key] = value

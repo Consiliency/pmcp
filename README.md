@@ -108,6 +108,15 @@ Without `--write`, `pmcp setup` prints the config so you can paste it into:
 - Claude: `~/.mcp.json`
 - OpenCode: `~/.config/opencode/opencode.json`
 
+The entry for Claude Code sets [`"alwaysLoad": true`](https://code.claude.com/docs/en/mcp#exempt-a-server-from-deferral).
+Claude Code normally defers MCP tools behind its own tool search, which would put
+PMCP's search tools behind a second search. With this setting, the definitions of
+PMCP's tools (about 25 KB for all 26) are in the context from the start, and a
+non-interactive session can wait up to 5 seconds at startup for PMCP to connect.
+Claude Code before 2.1.121 ignores the field. To keep PMCP's tools deferred, set it
+to `false` in your `pmcp` entry: `pmcp setup --write` keeps the value you set. An
+entry without the field gets `true` the next time you run `pmcp setup --write`.
+
 Use shared-service HTTP mode when running one PMCP service for multiple sessions or clients. Use single-process stdio mode for local testing.
 
 ### Shared Service Mode (Manual)
@@ -124,6 +133,9 @@ If you prefer manual config, point each client to the shared HTTP endpoint:
   }
 }
 ```
+
+For Claude Code, add `"alwaysLoad": true` to this entry, as explained above. Leave it
+out for other clients: some, such as OpenCode, do not allow unknown fields.
 
 Why this mode: PMCP uses a singleton lock (`~/.pmcp/gateway.lock`), so multiple local launches can conflict. One shared service avoids lock collisions and keeps tool state consistent.
 
@@ -1604,8 +1616,9 @@ starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
 `linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
 vendors: pmcp runs no package for them and sends the key to the vendor. A key in
-PMCP's environment, in its store or in the project's `.env` or `.env.pmcp` is enough
-for an agent to start one; `servers.denylist` in the policy keeps one off. The table
+PMCP's environment, in `~/.env` (if PMCP is installed in your home directory), in its
+store or in the project's `.env` or `.env.pmcp` is enough for an agent to start one;
+`servers.denylist` in the policy keeps one off. The table
 shows only some servers. Others that are hosted include `supabase`, `google-maps`,
 `circleci` (`CIRCLECI_CLOUD_TOKEN`), `langfuse` (`LANGFUSE_EU_SECRET_KEY`), `jina`,
 `neon`, `coinmarketcap`, `cloudinary` (`CLOUDINARY_US_URL`), `buildkite`, `digitalocean`,

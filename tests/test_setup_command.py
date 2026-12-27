@@ -23,7 +23,7 @@ _secrets_module.run_secrets_sync = _noop_secrets
 _secrets_module.run_secrets_check = _noop_secrets
 sys.modules.setdefault("pmcp.cli_commands.secrets", _secrets_module)
 
-from pmcp.cli import async_main, parse_args, run_setup  # noqa: E402
+from pmcp.cli import SETUP_PROFILES, async_main, parse_args, run_setup  # noqa: E402
 
 
 def test_parse_args_setup_command() -> None:
@@ -53,6 +53,7 @@ def test_run_setup_renders_claude_sse_config(capsys) -> None:
             "pmcp": {
                 "type": "http",
                 "url": "http://127.0.0.1:3344/mcp",
+                "alwaysLoad": True,
             }
         }
     }
@@ -104,6 +105,7 @@ def test_run_setup_renders_claude_stdio_config(capsys) -> None:
             "pmcp": {
                 "command": "pmcp",
                 "args": [],
+                "alwaysLoad": True,
             }
         }
     }
@@ -124,6 +126,47 @@ def test_run_setup_renders_named_profiles(capsys) -> None:
     server = output["mcpServers"]["pmcp"]
     assert server["type"] == "http"
     assert server["headers"] == {"Authorization": "Bearer ${PMCP_AUTH_TOKEN}"}
+
+
+@pytest.mark.parametrize("profile", sorted(SETUP_PROFILES))
+def test_only_the_claude_entry_is_exempt_from_tool_search(profile, capsys) -> None:
+    """Every Claude profile sets alwaysLoad; OpenCode allows no such field."""
+    for client, key in (("claude", "mcpServers"), ("opencode", "mcp")):
+        run_setup(
+            argparse.Namespace(mode="http", client=client, write=False, profile=profile)
+        )
+        server = json.loads(capsys.readouterr().out)[key]["pmcp"]
+        assert server.get("alwaysLoad") is (True if client == "claude" else None)
+
+
+@pytest.mark.parametrize("mode", ["stdio", "http"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({}, True),
+        ({"alwaysLoad": True}, True),
+        ({"alwaysLoad": False}, False),
+        ({"alwaysLoad": None}, None),
+    ],
+)
+def test_claude_merge_keeps_the_always_load_value_the_user_set(
+    tmp_path: Path, mode: str, before: dict, after: bool | None
+) -> None:
+    """--write adds alwaysLoad, and never changes a value that is there."""
+    config_path = tmp_path / ".mcp.json"
+    other = {"command": "other", "alwaysLoad": False}
+    config_path.write_text(
+        json.dumps({"mcpServers": {"other": other, "pmcp": {"command": "x", **before}}})
+    )
+
+    with patch("pmcp.cli.Path.home", return_value=tmp_path):
+        run_setup(argparse.Namespace(mode=mode, client="claude", write=True))
+
+    servers = json.loads(config_path.read_text())["mcpServers"]
+    assert servers["other"] == other
+    assert servers["pmcp"]["alwaysLoad"] is after
+    # The rest of the entry is the generated one.
+    assert servers["pmcp"].get("command") == ("pmcp" if mode == "stdio" else None)
 
 
 @pytest.mark.asyncio

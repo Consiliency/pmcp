@@ -2,7 +2,8 @@
   "mcpServers": {
     "gateway": {
       "command": "uv",
-      "args": ["run", "--project", "/path/to/pmcp", "pmcp", "-c", "/path/to/.pmcp.json"]
+      "args": ["run", "--project", "/path/to/pmcp", "pmcp", "-c", "/path/to/.pmcp.json"],
+      "alwaysLoad": true
     }
   }
 }
