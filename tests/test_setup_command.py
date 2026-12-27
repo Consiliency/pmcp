@@ -4,26 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
-import types
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-_secrets_module = types.ModuleType("pmcp.cli_commands.secrets")
-
-
-async def _noop_secrets(_: argparse.Namespace) -> str:
-    return ""
-
-
-_secrets_module.run_secrets_set = _noop_secrets
-_secrets_module.run_secrets_sync = _noop_secrets
-_secrets_module.run_secrets_check = _noop_secrets
-sys.modules.setdefault("pmcp.cli_commands.secrets", _secrets_module)
-
-from pmcp.cli import SETUP_PROFILES, async_main, parse_args, run_setup  # noqa: E402
+from pmcp.cli import SETUP_PROFILES, async_main, parse_args, run_setup
 
 
 def test_parse_args_setup_command() -> None:
