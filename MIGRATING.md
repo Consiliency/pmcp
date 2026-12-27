@@ -1269,13 +1269,29 @@ send a message to every follower of your account.
   key with `pmcp secrets set SQUARE_ACCESS_TOKEN --scope user` or
   `pmcp secrets set LINE_CHANNEL_ACCESS_TOKEN --scope user`.
 - **A key that you write yourself,** in the `env` of an MCP config entry or in `server_env` in
-  `~/.pmcp/manifest.yaml`, is used under either name and wins over the store. If both names are
-  set, the one the server reads counts. A project's own `.pmcp/manifest.yaml` cannot replace a
-  stored key that way. Up to 4.0.1 a stored key replaced `SQUARE_ACCESS_TOKEN`
-  or `LINE_CHANNEL_ACCESS_TOKEN` in `server_env`, so delete an old key there.
+  `~/.pmcp/manifest.yaml`, is used under either name and wins over the store. The entry's `env`
+  comes first, then `server_env`, then the store. If one of them sets both names, the one the
+  server reads counts. Up to 4.0.1 a stored key replaced `SQUARE_ACCESS_TOKEN` or
+  `LINE_CHANNEL_ACCESS_TOKEN` in `server_env`, so delete an old key there.
+  `gateway.auth_connect` still stores a key then, and says that the server does not use it.
+- **What does not count as a key:** an empty value, a placeholder such as `${MY_KEY}` that is not
+  filled in, and `op://` text in an entry without `"resolve_secret_refs": true`. pmcp then uses
+  the next key in that order. `op://` text does count if the entry's command is `op run`, or if
+  the entry runs another program, which may resolve it itself.
+- **A project's files.** The `.pmcp/manifest.yaml` of a project cannot give these two servers a
+  key, also after you approve it and also if you have none: pmcp ignores the key and logs a
+  warning. Up to 4.0.1 it could. Set the key yourself instead. An approved one can still replace
+  the whole entry. The server then runs with the project's command and settings, so your `SANDBOX`
+  and `DISALLOW_WRITES` are gone unless the project sets them; your own key stays. An approved
+  project `.mcp.json` with a `square` or `line` entry takes the place of the entry in your own
+  config, as for every server. A key in it is then used instead of yours. Without one, your
+  `server_env` key or your stored key is used. pmcp logs a warning if the entry it replaces has a
+  key. So read these files before you approve them.
 - **Your own entry that runs another program:** it still gets the old name from your store, and
   now the key under the other name too. If you export that other name, or set it in the entry's
-  `env`, your value stays.
+  `env`, your value stays. Without a key in the store or in the entry, `gateway.connect_server`,
+  `gateway.provision` and `autoStart` do not start such an entry, nor one that adds arguments to
+  the catalog's; a tool call does, because pmcp cannot tell whether it needs the key.
 - **Your own `servers:` entry in a manifest overlay:** if it is a copy of the 4.0.1 entry, delete
   it. Or replace its `env_var` line with `env_var: ACCESS_TOKEN`,
   `secret_key: SQUARE_ACCESS_TOKEN` and `env_var_generic: true` (for `line`:

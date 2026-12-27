@@ -4637,6 +4637,23 @@ class GatewayTools:
                 options.append(key)
         return options
 
+    def _has_own_key(self, server_name: str) -> bool:
+        """Does a server with a generic variable have a key that wins over the
+        store: in its MCP config entry, or in the operator's overlay?"""
+        server = self._read_manifest().get_server(server_name)
+        generic = generic_env_var(server)
+        if server is None or not generic:
+            return False
+        configured = self._load_configured_servers().get(server_name)
+        if configured is None:
+            return own_overlay_key(server) is not None
+        run = configured.config
+        return (
+            isinstance(run, LocalMcpServerConfig)
+            and configured.credential_lookup is None
+            and is_usable_credential_value((run.env or {}).get(generic))
+        )
+
     @staticmethod
     def _other_credential_options(server_name: str) -> list[str]:
         """Keys that do as well as the server's own, which pmcp does not inject."""
@@ -7254,6 +7271,7 @@ class GatewayTools:
             # overwritten. The environment write below is in the same step.
             # Judged first, so a refused write creates no lock file.
             validate_env_entry(env_var, parsed.credential)
+            unused = self._has_own_key(server_name)
             check_store_write(
                 parsed.scope,
                 resolve_scope_path(parsed.scope, self._project_root),
@@ -7352,7 +7370,12 @@ class GatewayTools:
             ok=True,
             server=server_name,
             message=(
-                f"Stored credential for '{server_name}' in {parsed.scope} scope. "
+                f"Stored credential for '{server_name}' in {parsed.scope} scope, but "
+                "the server does not use it: your MCP config entry or manifest "
+                "overlay sets a key, which wins over the store. Change or remove "
+                "that one, then run gateway.refresh."
+                if unused
+                else f"Stored credential for '{server_name}' in {parsed.scope} scope. "
                 f"You can now call {start_tool}."
                 if not shadowed
                 else f"Stored credential for '{server_name}' in {parsed.scope} "

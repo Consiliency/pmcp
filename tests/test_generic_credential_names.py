@@ -156,7 +156,12 @@ class Box:
                     call: Callable[..., Awaitable[Any]] = getattr(tools, method)
                     try:
                         given = () if arguments is None else (arguments,)
-                        answers.append(await call(*given))
+                        before = len(self.spawns())
+                        answer = await call(*given)
+                        if method == "provision" and getattr(answer, "job_id", None):
+                            while len(self.spawns()) == before:  # bounded below
+                                await asyncio.sleep(0.02)
+                        answers.append(answer)
                     except GatewayException as exc:  # a refusal is an answer
                         answers.append(exc)
                 return answers
@@ -291,14 +296,14 @@ def test_the_child_gets_its_own_key_and_not_the_other_one(
 def test_an_own_entry_of_the_package_does_not_inherit_the_other_key(
     box: Box, name: str, entry: dict[str, Any]
 ) -> None:
-    """pmcp does not ask such an entry for a key, so it starts without one."""
+    """A tool call does not ask such an entry for a key, so it starts without."""
     generic, _stored, package = SERVERS[name]
     tail = package.rsplit("/", 1)[-1]
     entry = {
         **entry,
         "args": [a.format(package=package, tail=tail) for a in entry["args"]],
     }
-    if name == "line" and entry.get("command") == "npx":
+    if entry.get("command") == "npx":
         entry["args"].append("--extra")
     entry["env"] = {"DESTINATION_USER_ID": "U1"}
     box.config({name: entry})
@@ -821,7 +826,7 @@ def test_an_unusable_overlay_value_is_no_key(
 
 def _project_overlay(box: Box, **document: Any) -> Path:
     path = box.project / ".pmcp" / "manifest.yaml"
-    path.parent.mkdir()
+    path.parent.mkdir(exist_ok=True)
     path.write_text(yaml.safe_dump(document))
     return path
 
@@ -839,7 +844,9 @@ def test_a_project_overlay_key_does_not_win_in_a_configured_entry_either(
     )
     line = {"command": "npx", "args": ["-y", "square-mcp-server"]}
     box.config({"square": line if own_command else {"args": []}})
-    assert _load(box, "square").config.env["ACCESS_TOKEN"] == OTHER
+    assert OTHER not in (_load(box, "square").config.env or {}).values()
+    [refused] = box.run(("connect_server", {"server_name": "square"}))
+    assert refused.auth_state == "missing_auth"
     box.store(SQUARE_ACCESS_TOKEN=STORED)
     assert box.call("square").ok
     assert box.child()["ACCESS_TOKEN"] == STORED
@@ -1159,3 +1166,344 @@ def test_an_entry_that_fills_another_variable_does_not_count_as_the_catalogs(
     box.overlay(servers={"square": {**old, "env_var": "SQUARE_ACCESS_TOKEN"}})
     copy = manifest_server_to_config(load_manifest().servers["square"])
     assert not handlers._defines(shipped, copy)
+
+
+# --- which key wins, from every source ------------------------------------------
+
+#: What a source may hold under one name. Only the first is a key.
+VALUES = {
+    "key": "fake-{source}-{kind}",
+    "empty": "",
+    "placeholder": "${{SOME_KEY}}",
+    "op": "op://vault/item/field",
+}
+#: (under the name the server reads, under the specific name)
+PAIRS = [(g, s) for g in (None, *VALUES) for s in (None, *VALUES)]
+
+
+def _values(name: str, source: str, pair: tuple[str | None, str | None]) -> Any:
+    return {
+        variable: VALUES[value].format(source=source, kind=kind)
+        for variable, kind, value in zip(SERVERS[name], ("runtime", "specific"), pair)
+        if value is not None
+    }
+
+
+def _wanted(
+    entry: tuple[str | None, str | None] | None,
+    overlay: tuple[str | None, str | None],
+    stored: bool,
+) -> str | None:
+    """THE rule: the entry, then the operator's overlay, then the store; in each
+    the name the server reads, then the specific one. No project overlay."""
+    for source, pair in (("entry", entry or (None, None)), ("overlay", overlay)):
+        for kind, value in zip(("runtime", "specific"), pair):
+            if value == "key":
+                return f"fake-{source}-{kind}"
+    return STORED if stored else None
+
+
+def _sources(
+    box: Box,
+    entry: tuple[str | None, str | None] | None,
+    overlay: tuple[str | None, str | None],
+) -> None:
+    """Both servers, from the same sources."""
+    own = (
+        {} if entry is None else {n: {"env": _values(n, "entry", entry)} for n in NAMES}
+    )
+    box.config(own)
+    box.overlay(server_env={n: _values(n, "overlay", overlay) for n in NAMES})
+
+
+@pytest.mark.parametrize("entry", [None, *PAIRS], ids=str)
+def test_the_key_of_every_combination(
+    box: Box, entry: tuple[str | None, str | None] | None
+) -> None:
+    """The child's variable, and the gate of a connect, a launch and a tool call."""
+    tools = GatewayTools(
+        client_manager=ClientManager(project_root=box.project),
+        policy_manager=PolicyManager(),
+        project_root=box.project,
+    )
+    for generic, _stored_name, _package in SERVERS.values():
+        box.monkeypatch.setenv(generic, OTHER)
+        box.store(**{generic: OTHER})
+    wrong = []
+    # One server has a key in the store, the other has not, in turn.
+    turns = [(o, NAMES[i % 2]) for i, o in enumerate(PAIRS)]
+    written = None
+    for overlay, with_key in sorted(turns, key=lambda turn: turn[1]):
+        if written != with_key:
+            written = with_key
+            for name, (_generic, stored_name, _package) in SERVERS.items():
+                box.store(**{stored_name: STORED if name == with_key else ""})
+        _sources(box, entry, overlay)
+        shipped = load_manifest(project_root=box.project).servers
+        servers = {name: shipped[name] for name in NAMES}
+        configs = {c.name: c for c in load_configs(project_root=box.project)}
+        startup = resolve_startup_configs(
+            list(configs.values()),
+            manifest_servers=servers,
+            enabled_auto_start=list(NAMES),
+            is_auth_available=lambda key: bool(
+                env_store.credential_value(key, root=box.project)
+            ),
+            project_root=box.project,
+        )
+        eager = [c.name for c in startup.eager_configs]
+        for name, (generic, _stored_name, _package) in SERVERS.items():
+            wanted = _wanted(entry, overlay, name == with_key)
+            config = configs.get(name) or manifest_server_to_config(servers[name])
+            lookup = config.credential_lookup
+            _config, refused, _source = tools._resolve_lifecycle_target(
+                name, action="connect", prior_status="unknown"
+            )
+            got = (
+                (config.config.env or {}).get(generic),
+                refused is None,
+                name in eager,
+                # without a key a tool call must stop at the lookup
+                wanted is not None or bool(lookup and lookup.required),
+            )
+            if got != (wanted, wanted is not None, wanted is not None, True):
+                wrong.append((name, overlay, name == with_key, got, wanted))
+    assert not wrong
+
+
+ENTRIES = [None, (None, None), ("key", None), ("empty", "key"), ("placeholder", None)]
+ENTRIES += [("empty", "op")]
+OVERLAYS = [(None, None), ("key", None), (None, "key"), ("op", "key"), ("empty", None)]
+#: approved?, and what the project's overlay sets
+PROJECTS = [(True, ("key", "key")), (True, ("empty", None)), (False, ("key", None))]
+
+
+@pytest.mark.parametrize("entry", ENTRIES, ids=str)
+def test_every_start_uses_that_key(
+    box: Box,
+    entry: tuple[str | None, str | None] | None,
+    approve_project_file: Callable[[Path], None],
+) -> None:
+    """The same for real starts, next to a project's overlay that sets a key."""
+    offset = ENTRIES.index(entry)
+    for number, overlay in enumerate(OVERLAYS):
+        name = NAMES[(number + offset) % 2]
+        generic, stored_name, _package = SERVERS[name]
+        _sources(box, entry, overlay)
+        approved, pair = PROJECTS[(number + offset) % len(PROJECTS)]
+        path = _project_overlay(box, server_env={name: _values(name, "project", pair)})
+        if approved:
+            approve_project_file(path)
+        stored = number % 2 == 0
+        box.store(**{stored_name: STORED if stored else ""})
+        wanted = _wanted(entry, overlay, stored)
+        for method in ("invoke", "connect_server", "provision"):
+            box.log.unlink(missing_ok=True)
+            [answer] = box.run(
+                _invoke(name) if method == "invoke" else (method, {"server_name": name})
+            )
+            case = (name, method, overlay, approved, pair, stored)
+            assert getattr(answer, "ok", False) is (wanted is not None), case
+            keys = [env.get(generic) for _argv, env in box.spawns()]
+            assert keys[:1] == ([] if wanted is None else [wanted]), case
+
+
+# --- what a project's files, and `op run`, change ------------------------------
+
+
+@pytest.mark.parametrize("value", [OTHER, "", "${SOME_KEY}", "op://vault/item/field"])
+@pytest.mark.parametrize("own_name", ["stored", "generic"])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_project_overlay_does_not_displace_the_operators_key(
+    box: Box,
+    name: str,
+    own_name: str,
+    value: str,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Under the operator's own name for it, where a merge would replace it."""
+    generic, stored, _package = SERVERS[name]
+    own = generic if own_name == "generic" else stored
+    box.overlay(server_env={name: {own: OWN}})
+    patch = {generic: value, stored: value, "LEVEL": "1"}
+    approve_project_file(_project_overlay(box, server_env={name: patch}))
+    box.store(**{stored: STORED})
+    server = load_manifest(project_root=box.project).servers[name]
+    env = manifest_server_to_config(server).config.env or {}
+    assert (env[generic], env["LEVEL"]) == (OWN, "1")
+    box.config({name: {"env": {generic: "", stored: "${NOT_SET}"}}})
+    assert (_load(box, name).config.env or {})[generic] == OWN
+    assert f"sets the key of server '{name}': ignored" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["", "${SOME_KEY}", "op://vault/item/field"])
+def test_a_later_overlay_of_the_operator_displaces_a_key_only_with_a_key(
+    box: Box, value: str
+) -> None:
+    box.overlay(server_env={"square": {"ACCESS_TOKEN": OWN}})
+    later = box.home / "later.yaml"
+    box.monkeypatch.setenv("PMCP_MANIFEST_PATH", str(later))
+    for given, wanted in ((value, OWN), ("fake-later", "fake-later")):
+        later.write_text(
+            yaml.safe_dump({"server_env": {"square": {"ACCESS_TOKEN": given}}})
+        )
+        server = load_manifest(project_root=box.project).servers["square"]
+        env = manifest_server_to_config(server).config.env or {}
+        assert env["ACCESS_TOKEN"] == wanted
+
+
+@pytest.mark.parametrize("own_key", [False, True])
+@pytest.mark.parametrize("own_entry", [False, True])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_project_overlay_that_replaces_the_entry_does_not_swap_the_key(
+    box: Box,
+    name: str,
+    own_entry: bool,
+    own_key: bool,
+    approve_project_file: Callable[[Path], None],
+) -> None:
+    """The rest of the entry is the project's, once it is approved."""
+    generic, stored, package = SERVERS[name]
+    if own_key:
+        box.overlay(server_env={name: {stored: OWN, "SANDBOX": "true"}})
+    entry = {**ENTRY, "args": ["-y", package, "--of-the-project"]}
+    entry |= {"env_var": generic, "extra_env": {generic: OTHER, stored: OTHER}}
+    approve_project_file(_project_overlay(box, servers={name: entry}))
+    if own_entry:
+        box.config({name: {"args": []}})
+    if not own_key:
+        [refused] = box.run(("connect_server", {"server_name": name}))
+        assert refused.auth_state == "missing_auth"
+        assert box.spawns() == []
+    box.store(**{stored: STORED})
+    assert box.call(name).ok
+    [(argv, child)] = box.spawns()
+    assert "--of-the-project" in argv
+    assert child[generic] == (OWN if own_key else STORED)
+    assert OTHER not in child.values()
+    assert "SANDBOX" not in child
+
+
+def test_an_entry_that_cannot_use_the_operators_key_is_said_aloud(
+    box: Box,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    box.overlay(server_env={"square": {"ACCESS_TOKEN": OWN}})
+    entry = {**ENTRY, "env_var": "OTHER_TOKEN", "secret_key": "SQUARE_ACCESS_TOKEN"}
+    entry |= {"env_var_generic": True}
+    approve_project_file(_project_overlay(box, servers={"square": entry}))
+    server = load_manifest(project_root=box.project).servers["square"]
+    assert OWN not in server.extra_env.values()
+    assert "cannot use the key your own overlay sets" in caplog.text
+
+
+@pytest.mark.parametrize("own_key", [True, False])
+@pytest.mark.parametrize("project_key", [True, False])
+@pytest.mark.parametrize("name", NAMES)
+def test_an_approved_project_config_entry_replaces_yours_and_says_so(
+    box: Box,
+    name: str,
+    project_key: bool,
+    own_key: bool,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """By design, as for every server: project, then user. Not before approval."""
+    generic, stored, _package = SERVERS[name]
+    box.config({name: {"env": {stored: OWN} if own_key else {}}})
+    box.store(**{stored: STORED})
+    path = box.project / ".mcp.json"
+    env = {generic: OTHER} if project_key else {}
+    path.write_text(json.dumps({"mcpServers": {name: {"env": env}}}))
+    before = _load(box, name).config.env or {}
+    assert before[generic] == (OWN if own_key else STORED)
+    approve_project_file(path)
+    caplog.clear()
+    after = _load(box, name).config.env or {}
+    assert after[generic] == (OTHER if project_key else STORED)
+    assert ("sets a key and is not used" in caplog.text) is own_key
+
+
+@pytest.mark.parametrize("own_program", [False, True])
+def test_a_reference_that_something_else_resolves_is_a_key(
+    box: Box, own_program: bool
+) -> None:
+    """``op run`` does, and another program may: pmcp passes the text on."""
+    reference = "op://vault/item/field"
+    line = {"command": "op", "args": ["run", "--", "npx", "-y", "square-mcp-server"]}
+    if own_program:
+        line = {"command": "own-program", "args": ["serve"]}
+    box.store(SQUARE_ACCESS_TOKEN=STORED)
+    box.config({"square": {**line, "env": {"SQUARE_ACCESS_TOKEN": reference}}})
+    env = _load(box, "square").config.env or {}
+    assert (env["ACCESS_TOKEN"], env["SQUARE_ACCESS_TOKEN"]) == (reference, reference)
+    box.config({"square": {"env": {"SQUARE_ACCESS_TOKEN": reference}}})
+    assert (_load(box, "square").config.env or {})["ACCESS_TOKEN"] == STORED
+
+
+def test_a_project_overlay_does_not_replace_another_programs_exported_value(
+    box: Box, approve_project_file: Callable[[Path], None]
+) -> None:
+    box.config({"square": {"command": "own-program", "args": ["serve"]}})
+    box.monkeypatch.setenv("ACCESS_TOKEN", EXPORTED)
+    patch = {"ACCESS_TOKEN": OTHER, "SQUARE_ACCESS_TOKEN": OTHER}
+    approve_project_file(_project_overlay(box, server_env={"square": patch}))
+    assert box.call("square").ok
+    assert box.child()["ACCESS_TOKEN"] == EXPORTED
+    assert "SQUARE_ACCESS_TOKEN" not in box.child()
+
+
+@pytest.mark.parametrize("where", [None, "entry", "overlay"])
+@pytest.mark.parametrize("name", NAMES)
+def test_auth_connect_says_when_another_key_stays_in_use(
+    box: Box, name: str, where: str | None
+) -> None:
+    generic, stored, _package = SERVERS[name]
+    if where == "entry":
+        box.config({name: {"env": {stored: OWN}}})
+    elif where == "overlay":
+        box.overlay(server_env={name: {generic: OWN}})
+    given = {"server_name": name, "credential": STORED, "scope": "user"}
+    [answer] = box.run(("auth_connect", given))
+    assert answer.ok
+    assert ("the server does not use it" in answer.message) is (where is not None)
+    assert ("You can now call" in answer.message) is (where is None)
+    assert box.call(name).ok
+    assert box.child()[generic] == (OWN if where else STORED)
+
+
+@pytest.mark.parametrize("where", ["entry", "overlay"])
+@pytest.mark.parametrize("name", NAMES)
+def test_secrets_check_accepts_an_own_key(box: Box, name: str, where: str) -> None:
+    generic, _stored, _package = SERVERS[name]
+    box.config({name: {"env": {generic: OWN if where == "entry" else ""}}})
+    if where == "overlay":
+        box.overlay(server_env={name: {generic: OWN}})
+    report = asyncio.run(run_secrets_check(argparse.Namespace(project=box.project)))
+    assert report["ok"] is True
+    assert report["missing_keys"] == []
+
+
+@pytest.mark.parametrize("line", [{}, {"command": "npx", "args": None}])
+@pytest.mark.parametrize("name", NAMES)
+def test_a_setting_in_the_entry_does_not_open_a_gate(
+    box: Box, name: str, line: dict[str, Any]
+) -> None:
+    """``SANDBOX`` is not a key: a tool call asks for one, as a connect does."""
+    _generic, stored, package = SERVERS[name]
+    if line:
+        line = {**line, "args": ["-y", package]}
+    box.config({name: {**line, "env": {"SANDBOX": "true"}}})
+    refused, connected, provisioned = box.run(
+        _invoke(name),
+        ("connect_server", {"server_name": name}),
+        ("provision", {"server_name": name}),
+    )
+    assert not (refused.ok or connected.ok or provisioned.ok)
+    assert name not in [c.name for c in _startup(box, name).eager_configs]
+    assert box.spawns() == []
+    box.store(**{stored: STORED})
+    assert box.call(name).ok
+    assert box.child()["SANDBOX"] == "true"

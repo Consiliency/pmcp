@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
-from pmcp.config.loader import load_configs, manifest_servers_in_use
+from pmcp.config.loader import (
+    configured_requires_credential,
+    load_configs,
+    manifest_servers_in_use,
+)
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
@@ -34,7 +38,6 @@ from pmcp.manifest.loader import (
     credential_lookup_keys,
     credential_storage_key,
     load_manifest,
-    requires_credential,
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
@@ -158,7 +161,7 @@ def _extract_required_keys(
         if (
             manifest_server
             and manifest_server.env_var
-            and requires_credential(manifest_server, child_env=cfg.config.env)
+            and configured_requires_credential(manifest_server, cfg)
         ):
             credential_var = manifest_server.env_var
             storage_key = credential_storage_key(manifest_server) or credential_var

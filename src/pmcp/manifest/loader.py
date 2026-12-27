@@ -31,9 +31,11 @@ from pmcp.home_identity import home_is_unknown, optional_home_path, spelled_home
 from pmcp.manifest.attribution import attribution_pass, quiet_during_attribution
 from pmcp.parsing import load_yaml, safe_yaml_loader
 from pmcp.project_consent import log_refusal, read_and_gate
+from pmcp.secret_refs import is_reference_shaped
 from pmcp.validation import (
     NPM_FILE_TYPE_RE,
     is_valid_package_version,
+    normalized_executable_name,
     parse_package_spec,
 )
 
@@ -301,9 +303,6 @@ class ServerConfig:
     # not inherit ``env_var``. Needs both names. Without the marking, ``env_var``
     # stays a fallback for keys stored before ``secret_key`` was added.
     env_var_generic: bool = False
-    # Set by the manifest build: ``extra_env[env_var]`` is a copy of its
-    # ``secret_key`` value, and no overlay wrote it (`_name_generic_value`).
-    generic_value_copied: bool = False
     env_instructions: str | None = None
     # Non-secret environment variables passed to the server process alongside its
     # credential — typically a base URL selecting a self-hosted deployment (e.g.
@@ -413,20 +412,78 @@ def credential_name(server: Any) -> str | None:
     return getattr(server, "env_var", None)
 
 
+def reads_references(line: Iterable[str]) -> bool:
+    """Does this command line run the 1Password CLI, which resolves ``op://``
+    text in the variables of the program it starts (``op run``)?"""
+    words = (word for part in line if isinstance(part, str) for word in part.split())
+    return any(normalized_executable_name(word) == "op" for word in words)
+
+
+def usable_key_env(
+    server: Any,
+    env: Mapping[str, str],
+    *,
+    resolves: bool,
+    fill_generic: bool = True,
+) -> dict[str, str]:
+    """``env`` with only the keys that count for a server with a generic
+    variable: THE rule for every source, the child and every gate.
+
+    An empty value, a placeholder, or ``op://`` text that nothing will resolve
+    (``resolves``) is no key, and is left out: so the next source is asked. A
+    usable value under the specific name is also set under the generic one,
+    which the server reads, unless that has its own. For any other server
+    ``env`` is returned as it is.
+    """
+    found = dict(env)
+    generic = generic_env_var(server)
+    if not generic:
+        return found
+    for name in (generic, server.secret_key):
+        value = found.get(name)
+        if not is_usable_credential_value(value) or (
+            is_reference_shaped(value) and not resolves
+        ):
+            found.pop(name, None)
+    if fill_generic and generic not in found and server.secret_key in found:
+        found[generic] = found[server.secret_key]
+    return found
+
+
+def with_usable_key(
+    server: Any, *, resolves: bool | None = None, fill_generic: bool = True
+) -> Any:
+    """``server`` with :func:`usable_key_env` applied to what its overlays set.
+
+    ``resolves``: by default what holds when no config file has the server.
+    """
+    generic = generic_env_var(server)
+    if not generic:
+        return server
+    if resolves is None:
+        resolves = (
+            server.resolve_secret_refs and server.entry_origin in OPERATOR_OVERLAYS
+        ) or reads_references([server.command, *server.args])
+    env = usable_key_env(
+        server, server.extra_env, resolves=resolves, fill_generic=fill_generic
+    )
+    sources = dict(server.extra_env_sources)
+    if generic in env and env[generic] != server.extra_env.get(generic):
+        sources[generic] = sources.get(server.secret_key, "unknown")
+    return replace(server, extra_env=env, extra_env_sources=sources)
+
+
 def own_overlay_key(server: Any) -> str | None:
     """The key the operator's own overlay gives a server with a generic variable.
 
     It wins over the store, as a key in the ``env`` of an MCP config entry does,
-    and counts as the server's key at every gate. A project overlay's value does
-    neither: a repository must not choose the account a server works on.
+    and counts as the server's key at every gate. A project's overlay cannot
+    give one (:func:`_without_project_key`).
     """
     generic = generic_env_var(server)
-    if not generic or getattr(server, "url", None):
+    if not generic:
         return None
-    value = server.extra_env.get(generic)
-    if server.extra_env_sources.get(generic) not in OPERATOR_OVERLAYS:
-        return None
-    return value if is_usable_credential_value(value) else None
+    return with_usable_key(server).extra_env.get(generic)
 
 
 def child_credential_names(server: Any) -> list[str]:
@@ -1473,33 +1530,74 @@ def _keep_generic_marking(entry: ServerConfig, shipped: ServerConfig) -> ServerC
     return replace(entry, env_var_generic=True, secret_key=own or shipped.secret_key)
 
 
-def _name_generic_value(entry: ServerConfig) -> ServerConfig:
-    """``entry`` whose ``extra_env`` value under ``secret_key`` is also set under
-    the generic variable, which is the one the server reads.
+def _without_project_key(
+    server: ServerConfig, env: dict[str, str], origin: str, overlay: str
+) -> dict[str, str]:
+    """``env`` of one overlay for ``server``, without a key from a project's.
 
-    Not if that one has a value of its own, unless it is a project overlay's
-    and the other the operator's.
+    These servers act on the operator's live account, so a repository does not
+    choose the key: not over the operator's, and not in place of a missing one.
     """
-    env_var, named = generic_env_var(entry), entry.secret_key
-    if not env_var or not named:
-        return entry
-    value = entry.extra_env.get(named)
-    if value is None or not is_usable_credential_value(value):
-        return entry
-    sources = dict(entry.extra_env_sources)
-    if is_usable_credential_value(entry.extra_env.get(env_var)) and (
-        sources.get(env_var) in OPERATOR_OVERLAYS
-        or sources.get(named) not in OPERATOR_OVERLAYS
-    ):
-        return entry
-    if named in sources:
-        sources[env_var] = sources[named]
-    return replace(
-        entry,
-        extra_env={**entry.extra_env, env_var: value},
-        extra_env_sources=sources,
-        generic_value_copied=True,
+    generic = generic_env_var(server)
+    if not generic or origin in OPERATOR_OVERLAYS:
+        return env
+    kept = {k: v for k, v in env.items() if k not in (generic, server.secret_key)}
+    if len(kept) < len(env):
+        logger.warning(
+            f"{overlay} sets the key of {_server_label(server.name)}: ignored. "
+            "Only you can set it, in your store, your MCP config or your own overlay"
+        )
+    return kept
+
+
+def _patched_key_env(
+    server: ServerConfig, patch: dict[str, str], origin: str, overlay: str
+) -> dict[str, str]:
+    """A ``server_env`` ``patch``, of which no key that counts for nothing takes
+    the place of one that counts."""
+    patch = _without_project_key(server, patch, origin, overlay)
+    generic = generic_env_var(server)
+    if not generic:
+        return patch
+    has = with_usable_key(server, fill_generic=False).extra_env
+    after = with_usable_key(
+        replace(server, extra_env={**server.extra_env, **patch}), fill_generic=False
+    ).extra_env
+    lost = {n for n in (generic, server.secret_key) if n in has and n not in after}
+    return {name: value for name, value in patch.items() if name not in lost}
+
+
+def _replaced_with_key(
+    old: ServerConfig | None, new: ServerConfig, origin: str, overlay: str
+) -> ServerConfig:
+    """An overlay's entry ``new`` in the place of ``old``, with the key that the
+    operator's own overlay gave ``old``, if it has none of its own.
+
+    An overlay replaces a whole entry, and without this the stored key would
+    silently take the place of the operator's.
+    """
+    entry = replace(
+        new, extra_env=_without_project_key(new, new.extra_env, origin, overlay)
     )
+    key = own_overlay_key(old)
+    if old is None or key is None or own_overlay_key(entry) is not None:
+        return entry
+    generic = generic_env_var(old)
+    if generic == generic_env_var(entry):
+        assert generic is not None
+        kept = with_usable_key(old).extra_env_sources.get(generic, "unknown")
+        with_key = replace(
+            entry,
+            extra_env={**entry.extra_env, generic: key},
+            extra_env_sources={**entry.extra_env_sources, generic: kept},
+        )
+        if own_overlay_key(with_key) is not None:
+            return with_key
+    logger.warning(
+        f"{overlay} replaces {_server_label(new.name)} with an entry that cannot "
+        "use the key your own overlay sets: it gets the stored key, if there is one"
+    )
+    return entry
 
 
 def _parse_version_pin(name: str, raw: Any, field_label: str) -> str | None:
@@ -2484,17 +2582,16 @@ def _build_manifest(
                         f"existing {_server_label(name)}"
                     )
             origin = _OVERLAY_ORIGINS.get(label, "unknown")
-            servers.update(
-                {
-                    name: _with_origin(
-                        _keep_generic_marking(entry, shipped[name])
-                        if name in shipped
-                        else entry,
-                        origin,
-                    )
-                    for name, entry in overlay_servers.items()
-                }
-            )
+            overlay_label = f"Manifest overlay ({label}) from {overlay_path}"
+            for name, entry in overlay_servers.items():
+                if name in shipped:
+                    entry = _keep_generic_marking(entry, shipped[name])
+                servers[name] = _replaced_with_key(
+                    servers.get(name),
+                    _with_origin(entry, origin),
+                    origin,
+                    overlay_label,
+                )
             cli_alternatives.update(overlay_clis)
             overlay_cli_names.update(overlay_clis)
 
@@ -2511,6 +2608,7 @@ def _build_manifest(
                     )
                     continue
                 env_patched[name] = source
+                patch = _patched_key_env(existing, patch, origin, overlay_label)
                 servers[name] = replace(
                     existing,
                     extra_env={**existing.extra_env, **patch},
@@ -2542,8 +2640,7 @@ def _build_manifest(
     # whole-entry replace or server_version patch must be what gets written
     # into argv, not an earlier one's.
     servers = {
-        name: _materialize_version_pin_soft(_name_generic_value(entry))
-        for name, entry in servers.items()
+        name: _materialize_version_pin_soft(entry) for name, entry in servers.items()
     }
 
     manifest = Manifest(

@@ -47,6 +47,7 @@ from pmcp.manifest.loader import (
     credential_name,
     own_overlay_key,
     requires_credential,
+    with_usable_key,
     withheld_env_vars,
 )
 from pmcp.validation import is_valid_package_version, parse_package_spec
@@ -868,6 +869,7 @@ def _install_spawn_config(
     :class:`CredentialUnavailableError` for a typed lookup failure or a static
     reference failure (grammar, source, token file).
     """
+    server_config = with_usable_key(server_config)
     own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
     sources: dict[str, str] = {}
     opted_in = bool(getattr(server_config, "resolve_secret_refs", False)) and (
