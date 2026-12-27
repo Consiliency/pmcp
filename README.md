@@ -1603,7 +1603,9 @@ These examples illustrate the servers available through the manifest.
 starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
 `linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
-vendors: pmcp runs no package for them and sends the key to the vendor. The table
+vendors: pmcp runs no package for them and sends the key to the vendor. A key in
+PMCP's environment, in its store or in the project's `.env` or `.env.pmcp` is enough
+for an agent to start one; `servers.denylist` in the policy keeps one off. The table
 shows only some servers. Others that are hosted include `supabase`, `google-maps`,
 `circleci` (`CIRCLECI_CLOUD_TOKEN`), `langfuse` (`LANGFUSE_EU_SECRET_KEY`), `jina`,
 `neon`, `coinmarketcap`, `cloudinary` (`CLOUDINARY_US_URL`), `buildkite`, `digitalocean`,

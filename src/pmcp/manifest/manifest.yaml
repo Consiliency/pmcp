@@ -2038,7 +2038,7 @@ servers:
     keywords: [digitalocean, droplets, droplet, app platform]
     requires_api_key: true
     env_var: "DIGITALOCEAN_API_TOKEN"
-    env_instructions: "Set DIGITALOCEAN_API_TOKEN to a personal access token from https://cloud.digitalocean.com/account/api/tokens. pmcp sends it to mcp.digitalocean.com. The tools can do what the token's scopes allow: choose Read Only, or Custom Scopes for the services you need. With Full Access they can create, resize and delete servers, databases, clusters, apps and DNS records, and DigitalOcean bills what they create. There is no read-only address. To keep the server off, add digitalocean to servers.denylist in your policy"
+    env_instructions: "Set DIGITALOCEAN_API_TOKEN to a personal access token from https://cloud.digitalocean.com/account/api/tokens. pmcp sends it to mcp.digitalocean.com. The tools can do what the token's scopes allow: choose Read Only, or Custom Scopes for the services you need. With Full Access they can create, resize and delete servers, databases, clusters, apps and DNS records, and DigitalOcean bills what they create. There is no read-only address, and a tools list in your policy cannot allow reading alone: the server offers one general tool, invoke_tool, that runs all others. To keep the server off, add digitalocean to servers.denylist in your policy"
     server_card_url: "https://docs.digitalocean.com/reference/mcp/configure-mcp/"
     declared_capabilities: [tools]
 
@@ -2067,11 +2067,11 @@ servers:
     url: "https://mcp.monday.com/mcp"
     headers:
       Authorization: "Bearer ${MONDAY_TOKEN}"
-    description: "monday.com - read, create and change boards, items, docs, forms, dashboards and automations (acts with all rights of the token's user)"
+    description: "monday.com - read, create, change and delete boards, items, docs, forms, dashboards and automations (acts with all rights of the token's user)"
     keywords: [monday.com, monday com, monday boards, monday board]
     requires_api_key: true
     env_var: "MONDAY_TOKEN"
-    env_instructions: "Set MONDAY_TOKEN to a personal API token: in monday.com, click your profile picture > Developers > My access tokens. pmcp sends it to mcp.monday.com. The token has all rights of its user and cannot be narrowed, and the hosted server has no read-only form: the tools can create and change boards, items, docs and forms, send notifications to people, change automations and publish workflows. Use the token of a user who reaches only the boards the agent needs. The calls count toward the account's daily API limit. To keep the server off, add monday-com to servers.denylist in your policy"
+    env_instructions: "Set MONDAY_TOKEN to a personal API token: in monday.com, click your profile picture > Developers > My access tokens. pmcp sends it to mcp.monday.com. The token has all rights of its user and cannot be narrowed, and the hosted server has no read-only form: the tools can create, change and delete boards, items, docs, forms and automations, send notifications to people and publish workflows. One tool, all_monday_api, runs any change that monday.com's API has, so a tools list in your policy must deny it too. Use the token of a user who reaches only the boards the agent needs. The calls count toward the account's daily API limit. To keep the server off, add monday-com to servers.denylist in your policy"
     server_card_url: "https://developer.monday.com/api-reference/docs/mcp-api-token"
     declared_capabilities: [tools]
 
@@ -2086,7 +2086,7 @@ servers:
     keywords: [intercom, help center, customer conversations, customer support]
     requires_api_key: true
     env_var: "INTERCOM_US_ACCESS_TOKEN"
-    env_instructions: "Only for Intercom workspaces hosted in the US: set INTERCOM_US_ACCESS_TOKEN to the access token of an app in your own workspace, from Configure > Authentication in the Developer Hub (https://app.intercom.io/a/apps/_/developer-hub/app-packages). pmcp sends it to mcp.intercom.com. The tools can read customer data, add internal notes, close, snooze, reopen and assign conversations, and create and publish Help Center articles, as far as the app's permissions allow. To keep them from changing anything, leave out Write conversations, and Read and write articles, which Help Center search needs too. For a workspace in the EU, add an entry with another name, such as intercom-eu, to your ~/.mcp.json with type http, url https://mcp.eu.intercom.com/mcp and the header Authorization: Bearer ${INTERCOM_EU_ACCESS_TOKEN}, with a variable name of your own. Intercom does not offer this server for workspaces in Australia"
+    env_instructions: "Only for Intercom workspaces hosted in the US: set INTERCOM_US_ACCESS_TOKEN to the access token of an app in your own workspace, from Configure > Authentication in the Developer Hub (https://app.intercom.io/a/apps/_/developer-hub/app-packages). pmcp sends it to mcp.intercom.com. The tools can read customer data, add internal notes, close, snooze, reopen and assign conversations, and create and publish Help Center articles, as far as the app's permissions allow. To keep them from changing anything, leave out Write conversations, and Read and write articles, which Help Center search needs too. For a workspace in the EU, add an entry with another name, such as intercom-eu, to your ~/.mcp.json with type http, url https://mcp.eu.intercom.com/mcp and the header Authorization: Bearer ${INTERCOM_EU_ACCESS_TOKEN}, with a variable name of your own. Intercom does not offer this server for workspaces in Australia. To keep the server off, add intercom to servers.denylist in your policy"
     server_card_url: "https://developers.intercom.com/docs/guides/mcp"
     declared_capabilities: [tools]
 
@@ -2101,7 +2101,7 @@ servers:
     keywords: [motherduck, duckdb, parquet, sql]
     requires_api_key: true
     env_var: "MOTHERDUCK_TOKEN"
-    env_instructions: "Set MOTHERDUCK_TOKEN to an access token from https://app.motherduck.com, under Settings > Access Tokens. pmcp sends it to api.motherduck.com, which serves all regions. With a read/write token the tools can create, change and delete data, share it, and schedule Flights, Python jobs that run on MotherDuck. For read-only SQL use a read scaling token: MotherDuck then refuses SQL that writes, and the databases and shares must be attached beforehand. To keep the server off, add motherduck to servers.denylist in your policy"
+    env_instructions: "Set MOTHERDUCK_TOKEN to an access token from https://app.motherduck.com, under Settings > Access Tokens. pmcp sends it to api.motherduck.com, which serves all regions. With a read/write token the tools can create, change and delete data, share it, and schedule Flights, Python jobs that run on MotherDuck. For read-only SQL use a read scaling token: MotherDuck then refuses SQL that writes, and the databases and shares must be attached beforehand. MotherDuck does not say whether that token also stops Flights and sharing. To keep the server off, add motherduck to servers.denylist in your policy"
     server_card_url: "https://motherduck.com/docs/key-tasks/ai-and-motherduck/mcp-workflows/connect-with-access-token/"
     declared_capabilities: [tools]
 

@@ -96,6 +96,12 @@ def _own(name: str, entry: dict[str, Any]) -> None:
     path.write_text(json.dumps({"mcpServers": {name: entry}}))
 
 
+def _policy(text: str) -> None:
+    path = Path(os.environ["HOME"]) / ".claude/gateway-policy.yaml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text)
+
+
 def _connect(project: Path, name: str) -> Any:
     """What the two calls that start a server for an agent end with."""
 
@@ -121,9 +127,7 @@ def test_an_added_entry_is_the_vendors_server(name: str) -> None:
     text = server.env_instructions or ""
     assert f"pmcp sends it to {url.split('/')[2]}" in text
     # What an operator who does not want its tools has to write.
-    assert (f"add {name} to servers.denylist" in text) == (
-        name in CHANGES_THINGS and name != "intercom"
-    )
+    assert (f"add {name} to servers.denylist" in text) == (name in CHANGES_THINGS)
 
 
 def test_only_these_and_no_other_entry_read_the_variables() -> None:
@@ -163,6 +167,43 @@ def test_nothing_is_sent_without_the_key(
     assert vendor.requests == []
 
 
+@pytest.mark.parametrize("file", [".env", ".env.pmcp"])
+def test_a_key_in_the_projects_own_files_is_enough(
+    project: Path, vendor: Vendor, file: str
+) -> None:
+    """The guide warns of it: a web app that sends its mail with Resend has the
+    key there, and nobody gave it to pmcp."""
+    (project / file).write_text("RESEND_API_KEY=key-of-the-app\n")
+    assert _connect(project, "resend-email").ok
+    assert vendor.keys == {"Bearer key-of-the-app"}
+
+
+def test_a_key_in_the_store_comes_before_the_projects(
+    project: Path, vendor: Vendor
+) -> None:
+    """What the guide offers for a project whose key has more rights."""
+    (project / ".env").write_text("RESEND_API_KEY=key-of-the-app\n")
+    store = Path(os.environ["HOME"]) / ".config/pmcp/pmcp.env"
+    store.parent.mkdir(parents=True, mode=0o700)
+    store.touch(mode=0o600)
+    store.write_text("RESEND_API_KEY=narrow-key\n")
+    assert _connect(project, "resend-email").ok
+    assert vendor.keys == {"Bearer narrow-key"}
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_the_old_name_of_a_renamed_entry_is_free_for_the_vendor(
+    project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch, denied: bool
+) -> None:
+    """Why the guide has the old name denied before the entry is renamed."""
+    monkeypatch.setenv("MOTHERDUCK_TOKEN", "a-value")
+    _own("my-motherduck", {"command": sys.executable, "args": ["own.py"]})
+    if denied:
+        _policy('servers:\n  denylist: ["motherduck"]\n')
+    assert _connect(project, "motherduck").ok is not denied
+    assert vendor.keys == (set() if denied else {"Bearer a-value"})
+
+
 @pytest.mark.parametrize("name", CHANGES_THINGS)
 def test_the_guides_denylist_stops_a_server_whose_key_is_there(
     project: Path,
@@ -172,9 +213,7 @@ def test_the_guides_denylist_stops_a_server_whose_key_is_there(
 ) -> None:
     guide = (_ROOT / "MIGRATING.md").read_text()
     (lines,) = re.findall(r'  servers:\n    denylist: \["digitalocean".*\]\n', guide)
-    policy = Path(os.environ["HOME"]) / ".claude/gateway-policy.yaml"
-    policy.parent.mkdir(exist_ok=True)
-    policy.write_text(lines.replace("\n  ", "\n").removeprefix("  "))
+    _policy(lines.replace("\n  ", "\n").removeprefix("  "))
     monkeypatch.setenv(ADDED[name][1], "a-value")
     answer = _connect(project, name)
     assert not answer.ok and "policy" in answer.model_dump_json()
@@ -279,14 +318,18 @@ def test_an_own_entry_with_another_url_needs_no_key_of_the_catalog(
         ("posthog", "env_instructions", "which PostHog bills"),
         ("digitalocean", "description", "delete live resources, which cost money"),
         ("digitalocean", "env_instructions", "choose Read Only"),
+        ("digitalocean", "env_instructions", "invoke_tool, that runs all others"),
         ("resend-email", "description", "sends real e-mail"),
         ("resend-email", "env_instructions", "Sending access can only send"),
         ("monday-com", "description", "all rights of the token's user"),
+        ("monday-com", "description", "change and delete boards"),
+        ("monday-com", "env_instructions", "all_monday_api, runs any change"),
         ("monday-com", "env_instructions", "reaches only the boards"),
         ("intercom", "description", "US workspaces as listed"),
         ("intercom", "env_instructions", "leave out Write conversations"),
         ("motherduck", "description", "change and delete data"),
         ("motherduck", "env_instructions", "use a read scaling token"),
+        ("motherduck", "env_instructions", "also stops Flights and sharing"),
     ],
 )
 def test_an_entry_says_what_its_tools_and_key_can_do(
