@@ -1591,7 +1591,7 @@ These examples illustrate the servers available through the manifest.
 | `google-drive` | Google Drive files | `GDRIVE_CREDENTIALS` |
 | `sentry` | Error tracking | `SENTRY_AUTH_TOKEN` |
 | `stripe` | Payments and billing | `STRIPE_SECRET_KEY` |
-| `datadog` | Monitoring and observability | `DATADOG_API_KEY` |
+| `datadog` | Monitoring and observability (site US1) | `DATADOG_US1_ACCESS_TOKEN` |
 | `cloudflare` | Edge network and Workers | `CLOUDFLARE_API_TOKEN` |
 | `figma` | Design files and components | `FIGMA_API_KEY` |
 | `jira` | Issue tracking | `ATLASSIAN_API_TOKEN` (also set `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL`) |
@@ -1600,10 +1600,10 @@ These examples illustrate the servers available through the manifest.
 
 `.env.example` shows common keys; each server's own variable is its `env_var` in
 `src/pmcp/manifest/manifest.yaml`. Export any extra variables in the shell that
-starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `brave-search`,
-`google-drive` and `puppeteer` packages are deprecated by their publishers.
-`linear`, `stripe` and `cloudflare` are hosted by their vendors: pmcp runs no
-package for them and sends the key to the vendor. `stripe` needs an agent API key
+starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
+`puppeteer` packages are deprecated by their publishers.
+`linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
+vendors: pmcp runs no package for them and sends the key to the vendor. `stripe` needs an agent API key
 from 2027-01-11.
 
 ## Code Execution Guidance

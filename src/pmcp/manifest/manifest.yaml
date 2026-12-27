@@ -179,9 +179,8 @@ servers:
   # === Reference Servers (from modelcontextprotocol/servers) ===
 
   filesystem:
-    status: "archived_reference_package"
     transport: "local"
-    description: "File system operations - read, write, search, list files"
+    description: "File system operations - read, write, search, list files (as listed, can change every file the user who runs pmcp can)"
     keywords: [file, filesystem, read, write, directory, folder, fs, path]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/"]
@@ -191,9 +190,9 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-filesystem", "/"]
     requires_api_key: false
+    env_instructions: "Needs Node.js 24 or later; no key. As listed, the server may use all of / (C:\\ on Windows). To limit it to some folders, add a filesystem entry with the whole command to your ~/.mcp.json: \"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/path/to/folder\"]. An entry with only args does not limit it, because pmcp adds them after the listed /. To keep the server off, add filesystem to servers.denylist in your policy"
 
   memory:
-    status: "archived_reference_package"
     transport: "local"
     description: "Persistent memory - store and retrieve information using knowledge graph"
     keywords: [memory, remember, store, persist, recall, notes, save, knowledge graph]
@@ -205,6 +204,7 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-memory"]
     requires_api_key: false
+    env_instructions: "Needs Node.js 24 or later; no key. The server keeps its memory in its own folder, which npx can delete when it updates the package. To keep it, add a memory entry to your ~/.mcp.json with \"env\": {\"MEMORY_FILE_PATH\": \"/path/to/memory.jsonl\"}, in a folder that exists"
 
   fetch:
     description: "HTTP requests - fetch web pages, APIs with robot.txt compliance"
@@ -219,7 +219,6 @@ servers:
     requires_api_key: false
 
   sequential-thinking:
-    status: "archived_reference_package"
     transport: "local"
     description: "Dynamic problem-solving through thought sequences with revision and branching"
     keywords: [thinking, reasoning, problem solving, sequential, thoughts, analysis]
@@ -231,6 +230,7 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-sequential-thinking"]
     requires_api_key: false
+    env_instructions: "Needs Node.js 24 or later; no key"
 
   # === Python MCP Servers (uvx) ===
 
@@ -247,7 +247,9 @@ servers:
     requires_api_key: false
 
   sqlite:
-    description: "SQLite database operations - queries, tables, data"
+    status: "archived_reference_package"
+    transport: "local"
+    description: "SQLite database operations - queries, tables, data (archived: no longer maintained)"
     keywords: [sqlite, database, sql, query, db, table]
     install:
       mac: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
@@ -257,6 +259,7 @@ servers:
     command: "uvx"
     args: ["mcp-server-sqlite", "--db-path", "./data.db"]
     requires_api_key: false
+    env_instructions: "Needs uvx; no key. The Model Context Protocol project archived this server in 2025 and names no replacement. It opens, or creates, data.db in the folder it starts in and can change and delete its data. For another file, add a sqlite entry with the whole command to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"mcp-server-sqlite\", \"--db-path\", \"/path/to/file.db\"]"
 
   time:
     description: "Time and timezone operations - current time, timezone conversion"
@@ -303,25 +306,27 @@ servers:
     env_instructions: "Set QDRANT_URL (e.g. http://localhost:6333), COLLECTION_NAME, and optionally QDRANT_API_KEY"
 
   supabase:
-    description: "Supabase platform access - project metadata, SQL, auth, functions"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.supabase.com/mcp?read_only=true"
+    package: "@supabase/mcp-server-supabase"
+    headers:
+      Authorization: "Bearer ${SUPABASE_ACCESS_TOKEN}"
+    description: "Supabase platform access - project metadata, SQL, logs, functions (read-only as listed)"
     keywords: [supabase, sql, postgres, auth]
-    install:
-      mac: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-      linux: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-      wsl: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-      windows: ["npx", "-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
-    command: "npx"
-    args: ["-y", "@supabase/mcp-server-supabase", "--project-ref", "${SUPABASE_PROJECT_REF}"]
     requires_api_key: true
     env_var: "SUPABASE_ACCESS_TOKEN"
-    env_instructions: "Set SUPABASE_ACCESS_TOKEN and SUPABASE_PROJECT_REF from your Supabase project settings"
+    env_instructions: "Set SUPABASE_ACCESS_TOKEN to an access token from https://supabase.com/dashboard/account/tokens. pmcp sends it to mcp.supabase.com. As listed, SQL runs as a read-only Postgres user and the tools that change something are refused, but the tools can read the data of every project the token reaches: give the token only the projects and permissions you need. SUPABASE_PROJECT_REF is no longer used. For one project, or to allow changes, add a supabase entry to your ~/.mcp.json with type http, the header Authorization: Bearer ${SUPABASE_ACCESS_TOKEN} and url https://mcp.supabase.com/mcp?project_ref=<project-ref>&read_only=true; without &read_only=true the tools can change and delete data, schemas and functions"
+    server_card_url: "https://supabase.com/docs/guides/ai-tools/mcp"
+    declared_capabilities: [tools]
 
   # === Browser Automation ===
 
   puppeteer:
     status: "archived_reference_package"
     transport: "local"
-    description: "Headless Chrome automation via Puppeteer"
+    description: "Headless Chrome automation via Puppeteer (archived: no longer maintained; use the playwright entry)"
     keywords: [puppeteer, chrome, headless, browser, scraping, automation]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-puppeteer"]
@@ -331,6 +336,7 @@ servers:
     command: "npx"
     args: ["-y", "@modelcontextprotocol/server-puppeteer"]
     requires_api_key: false
+    env_instructions: "No key. The Model Context Protocol project archived this server in 2025. The playwright entry does the same kind of work and is maintained by Microsoft"
 
   browserbase:
     description: "Cloud browser automation (local server, no longer maintained by Browserbase) - headless Chrome with stealth, sessions, recordings"
@@ -377,7 +383,7 @@ servers:
   github:
     status: "archived_reference_package"
     transport: "local"
-    description: "GitHub API - issues, PRs, repos, actions, code search, reviews"
+    description: "GitHub API - issues, PRs, repos, actions, code search, reviews (archived local server; use the github-remote entry)"
     keywords: [github, issues, pull request, pr, repository, actions, workflows, code review, commits]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-github"]
@@ -388,12 +394,12 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-github"]
     requires_api_key: true
     env_var: "GITHUB_PERSONAL_ACCESS_TOKEN"
-    env_instructions: "Create at https://github.com/settings/tokens with repo scope"
+    env_instructions: "Create at https://github.com/settings/tokens with repo scope. This local server is archived and no longer maintained. The github-remote entry is GitHub's own server and takes the same token from the same variable; pmcp then sends it to api.githubcopilot.com"
 
   gitlab:
     status: "archived_reference_package"
     transport: "local"
-    description: "GitLab API - projects, merge requests, issues, pipelines"
+    description: "GitLab API - projects, merge requests, issues, pipelines (archived local server; see the gitlab-duo entry)"
     keywords: [gitlab, merge request, mr, repository, pipelines, ci, issues]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-gitlab"]
@@ -404,7 +410,7 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-gitlab"]
     requires_api_key: true
     env_var: "GITLAB_PERSONAL_ACCESS_TOKEN"
-    env_instructions: "Create at https://gitlab.com/-/profile/personal_access_tokens"
+    env_instructions: "Create at https://gitlab.com/-/profile/personal_access_tokens. This local server is archived and no longer maintained. The gitlab-duo entry is GitLab's own server; it needs a fine-grained personal access token, in GITLAB_TOKEN"
 
   # Sentry's own package; https://github.com/getsentry/toolkit
   sentry:
@@ -464,7 +470,7 @@ servers:
   slack:
     status: "archived_reference_package"
     transport: "local"
-    description: "Slack messaging - channels, DMs, search, notifications"
+    description: "Slack messaging - channels, DMs, search, notifications (archived: no longer maintained)"
     keywords: [slack, messaging, chat, channels, dm, notifications, team]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-slack"]
@@ -475,7 +481,7 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-slack"]
     requires_api_key: true
     env_var: "SLACK_BOT_TOKEN"
-    env_instructions: "Create Slack app at https://api.slack.com/apps and get Bot Token (xoxb-...)"
+    env_instructions: "Create Slack app at https://api.slack.com/apps and get Bot Token (xoxb-...). The server also needs SLACK_TEAM_ID; pmcp passes only SLACK_BOT_TOKEN from its store, so export the other where the gateway starts. This local server is archived and no longer maintained. Slack's own hosted server, https://mcp.slack.com/mcp, needs an OAuth sign-in with the client ID and secret of a Slack app, which pmcp does not support"
 
   # === Project Management ===
 
@@ -516,7 +522,7 @@ servers:
   google-drive:
     status: "archived_reference_package"
     transport: "local"
-    description: "Google Drive - files, folders, search, sharing, docs, sheets"
+    description: "Google Drive - files, folders, search, sharing, docs, sheets (archived: no longer maintained)"
     keywords: [google drive, gdrive, docs, sheets, files, cloud storage, google]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-gdrive"]
@@ -527,41 +533,40 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-gdrive"]
     requires_api_key: true
     env_var: "GDRIVE_CREDENTIALS"
-    env_instructions: "OAuth flow required - see https://github.com/modelcontextprotocol/servers/tree/main/src/gdrive"
+    env_instructions: "OAuth flow required - see https://github.com/modelcontextprotocol/servers-archived/tree/main/src/gdrive. This local server is archived and no longer maintained. Google's own hosted Drive server needs an OAuth sign-in, which pmcp does not support"
 
   google-maps:
-    status: "archived_reference_package"
-    transport: "local"
-    description: "Google Maps API - geocoding, directions, places, search"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mapstools.googleapis.com/mcp"
+    package: "@modelcontextprotocol/server-google-maps"
+    headers:
+      X-Goog-Api-Key: "${GOOGLE_MAPS_API_KEY}"
+    description: "Google Maps from Google - search places, compute routes (distance and duration, no turn-by-turn directions), weather, resolve place names and Maps links (read-only; requests are billed to your project)"
     keywords: [google maps, maps, geocoding, directions, places, location, gps]
-    install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-google-maps"]
-    command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-google-maps"]
     requires_api_key: true
     env_var: "GOOGLE_MAPS_API_KEY"
-    env_instructions: "Get API key at https://console.cloud.google.com/google/maps-apis"
+    env_instructions: "Set GOOGLE_MAPS_API_KEY to a key from https://console.cloud.google.com/google/maps-apis. The Maps Experience agent tools API must be enabled in the key's project and allowed by the key's API restrictions; the APIs that the former local server used are not enough. pmcp sends the key to mapstools.googleapis.com. Google bills each request to the project and has terms for the use with language models and for attribution"
+    server_card_url: "https://developers.google.com/maps/ai/maps-experience-agent-tools"
+    declared_capabilities: [tools]
 
   # === Search & Data ===
 
   brave-search:
-    status: "archived_reference_package"
     transport: "local"
-    description: "Brave Search API - web search, local search, news"
+    description: "Brave Search API from Brave - web search, local search, news, images, videos"
     keywords: [brave, search, web search, news, local search]
     install:
-      mac: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
-      linux: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
-      wsl: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
-      windows: ["npx", "-y", "@modelcontextprotocol/server-brave-search"]
+      mac: ["npx", "-y", "@brave/brave-search-mcp-server"]
+      linux: ["npx", "-y", "@brave/brave-search-mcp-server"]
+      wsl: ["npx", "-y", "@brave/brave-search-mcp-server"]
+      windows: ["npx", "-y", "@brave/brave-search-mcp-server"]
     command: "npx"
-    args: ["-y", "@modelcontextprotocol/server-brave-search"]
+    args: ["-y", "@brave/brave-search-mcp-server"]
     requires_api_key: true
     env_var: "BRAVE_API_KEY"
-    env_instructions: "Get API key at https://brave.com/search/api/"
+    env_instructions: "Get API key at https://brave.com/search/api/. The server is Brave's own @brave/brave-search-mcp-server. The tools only search; which of them work depends on your Brave plan"
 
   exa:
     description: "Exa AI search - neural search, similar pages, content extraction"
@@ -642,7 +647,7 @@ servers:
   everart:
     status: "archived_reference_package"
     transport: "local"
-    description: "AI image generation via EverArt"
+    description: "AI image generation via EverArt (archived: no longer maintained, no replacement known)"
     keywords: [image, ai, generation, art, everart, picture, create]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-everart"]
@@ -653,7 +658,7 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-everart"]
     requires_api_key: true
     env_var: "EVERART_API_KEY"
-    env_instructions: "Get API key at https://everart.ai"
+    env_instructions: "Get API key at https://everart.ai. The Model Context Protocol project archived this server in 2025, and no other EverArt MCP server is known"
 
   pangram:
     transport: "local"
@@ -684,14 +689,14 @@ servers:
     args: ["-y", "@shinzolabs/coinmarketcap-mcp"]
     requires_api_key: true
     env_var: "COINMARKETCAP_API_KEY"
-    env_instructions: "Get API key at https://coinmarketcap.com/api/ (free Basic tier available)"
+    env_instructions: "Get API key at https://coinmarketcap.com/api/ (free Basic tier available). This is a community server. CoinMarketCap has its own hosted one: to use it, add an entry with another name, such as cmc, to your ~/.mcp.json with type http, url https://mcp.coinmarketcap.com/mcp and the header X-CMC-MCP-API-KEY: ${COINMARKETCAP_API_KEY}"
 
   # === AWS ===
 
   aws-kb-retrieval:
     status: "archived_reference_package"
     transport: "local"
-    description: "AWS Bedrock Knowledge Bases - RAG with AWS managed vector stores"
+    description: "AWS Bedrock Knowledge Bases - RAG with AWS managed vector stores (archived: no longer maintained)"
     keywords: [aws, bedrock, knowledge base, rag, retrieval, amazon]
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-aws-kb-retrieval"]
@@ -702,7 +707,7 @@ servers:
     args: ["-y", "@modelcontextprotocol/server-aws-kb-retrieval"]
     requires_api_key: true
     env_var: "AWS_ACCESS_KEY_ID"
-    env_instructions: "Set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION"
+    env_instructions: "Set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION. pmcp passes only AWS_ACCESS_KEY_ID from its store: export the other two where the gateway starts. This local server is archived. Its successor from AWS is awslabs.bedrock-kb-retrieval-mcp-server, which signs in with an AWS profile instead of one stored key and by default finds only knowledge bases with the tag mcp-multirag-kb=true: add an entry with another name, such as bedrock-kb, to your ~/.mcp.json with \"command\": \"uvx\", \"args\": [\"awslabs.bedrock-kb-retrieval-mcp-server\"] and \"env\": {\"AWS_PROFILE\": \"your-profile\", \"AWS_REGION\": \"us-east-1\"}"
 
   # === CRM & Sales ===
 
@@ -812,7 +817,7 @@ servers:
     declared_capabilities: [tools]
 
   railway:
-    description: "Railway - deploy services, manage projects, environments, databases, logs"
+    description: "Railway (deprecated local server) - deploy services, manage projects, environments, databases, logs"
     keywords: [railway, deployment, hosting, services, databases, paas, cloud, devops]
     install:
       mac: ["npx", "-y", "@railway/mcp-server"]
@@ -823,7 +828,7 @@ servers:
     args: ["-y", "@railway/mcp-server"]
     requires_api_key: true
     env_var: "RAILWAY_API_TOKEN"
-    env_instructions: "Create token at https://railway.app/account/tokens"
+    env_instructions: "Create token at https://railway.app/account/tokens. Railway no longer maintains this package; its MCP server is now part of the Railway CLI, 5.44.0 or later, and uses the login of that CLI: run railway login, then add an entry with another name, such as railway-cli, to your ~/.mcp.json with \"command\": \"railway\", \"args\": [\"mcp\"]. Its tools can change and delete what that login can. Railway's hosted server needs an OAuth sign-in, which pmcp does not support"
 
   # `neonctl mcp` writes the MCP configuration of other clients; it is no server.
   # Neon's server is hosted, and its local package is deprecated.
@@ -1042,18 +1047,20 @@ servers:
   # === DevOps & CI/CD ===
 
   circleci:
-    description: "CircleCI CI/CD - trigger pipelines, view logs, diagnose build failures"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.circleci.com/v1/mcp"
+    package: "@circleci/mcp-server-circleci"
+    headers:
+      Authorization: "Bearer ${CIRCLECI_TOKEN}"
+    description: "CircleCI CI/CD - view pipelines, logs and test results, diagnose build failures, rerun and cancel workflows (CircleCI cloud only)"
     keywords: [circleci, ci-cd, pipelines, builds, testing, deployment, devops, automation]
-    install:
-      mac: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-      linux: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-      wsl: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-      windows: ["npx", "-y", "@circleci/mcp-server-circleci@latest"]
-    command: "npx"
-    args: ["-y", "@circleci/mcp-server-circleci@latest"]
     requires_api_key: true
     env_var: "CIRCLECI_TOKEN"
-    env_instructions: "Create personal API token at https://app.circleci.com/settings/user/tokens"
+    env_instructions: "Set CIRCLECI_TOKEN to a personal API token from https://app.circleci.com/settings/user/tokens. pmcp sends it to mcp.circleci.com. A token with the Read level keeps the tools from changing anything; with more, they can rerun and cancel workflows. This is CircleCI's cloud: do not use the token of a self-hosted CircleCI server here. CIRCLECI_BASE_URL has no effect. For a self-hosted server, add a circleci entry with the whole command to your ~/.mcp.json, \"command\": \"npx\", \"args\": [\"-y\", \"@circleci/mcp-server-circleci@latest\"], \"env\": {\"CIRCLECI_BASE_URL\": \"https://your-server\"}: it runs the local server, which CircleCI no longer maintains, in place of this one"
+    server_card_url: "https://circleci.com/docs/guides/toolkit/connecting-to-the-circleci-mcp-server/"
+    declared_capabilities: [tools]
 
   argocd:
     description: "Argo CD GitOps - manage applications, sync operations, rollbacks, deployment status"
@@ -1134,7 +1141,7 @@ servers:
     args: ["-y", "@aashari/mcp-server-atlassian-jira"]
     requires_api_key: true
     env_var: "ATLASSIAN_API_TOKEN"
-    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens"
+    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. pmcp passes only ATLASSIAN_API_TOKEN from its store: export the other two where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
 
   confluence:
     description: "Confluence wiki - search spaces, read and create pages, manage content"
@@ -1148,7 +1155,7 @@ servers:
     args: ["-y", "@aashari/mcp-server-atlassian-confluence"]
     requires_api_key: true
     env_var: "ATLASSIAN_API_TOKEN"
-    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens"
+    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. pmcp passes only ATLASSIAN_API_TOKEN from its store: export the other two where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
 
   asana:
     description: "Asana project management - tasks, projects, teams, workspaces, assignments"
@@ -1162,10 +1169,10 @@ servers:
     args: ["-y", "@roychri/mcp-server-asana"]
     requires_api_key: true
     env_var: "ASANA_ACCESS_TOKEN"
-    env_instructions: "Create personal access token at https://app.asana.com/0/my-apps"
+    env_instructions: "Create personal access token at https://app.asana.com/0/my-apps. This is a community server. Asana's own hosted server, https://mcp.asana.com/v2/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   clickup:
-    description: "ClickUp - tasks, documents, spaces, lists, folders, team management"
+    description: "ClickUp - tasks, documents, spaces, lists, folders, team management (third-party server that needs a paid license)"
     keywords: [clickup, tasks, projects, productivity, workspaces, lists, docs, project-management]
     install:
       mac: ["npx", "-y", "@taazkareem/clickup-mcp-server@latest"]
@@ -1176,7 +1183,7 @@ servers:
     args: ["-y", "@taazkareem/clickup-mcp-server@latest"]
     requires_api_key: true
     env_var: "CLICKUP_API_KEY"
-    env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps"
+    env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps, and CLICKUP_MCP_LICENSE_KEY, a license you buy from the server's author. pmcp passes only CLICKUP_API_KEY from its store: export the other two where the gateway starts. Needs Node.js 18 to 22. ClickUp's own hosted server, https://mcp.clickup.com/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   # Todoist's own package; https://github.com/todoist/todoist-mcp
   # It has two executables, neither named after the package, so npx needs `-p`.
@@ -1223,7 +1230,7 @@ servers:
     args: ["-y", "figma-mcp"]
     requires_api_key: true
     env_var: "FIGMA_API_KEY"
-    env_instructions: "Create personal access token at https://www.figma.com/settings under 'Personal access tokens'"
+    env_instructions: "Create personal access token at https://www.figma.com/settings under 'Personal access tokens'. This is a community server without a new version since May 2025; it reads files and can post comments. Figma's own hosted server, https://mcp.figma.com/mcp, needs an OAuth sign-in and admits only the clients Figma lists, so pmcp cannot use it"
 
   miro:
     description: "Miro whiteboard - create boards, sticky notes, frames, shapes, diagrams"
@@ -1237,7 +1244,7 @@ servers:
     args: ["-y", "@k-jarzyna/mcp-miro"]
     requires_api_key: true
     env_var: "MIRO_ACCESS_TOKEN"
-    env_instructions: "Create app and get access token at https://miro.com/app/settings/user-profile/apps"
+    env_instructions: "Create app and get access token at https://miro.com/app/settings/user-profile/apps. This is a community server. Miro's own hosted server, https://mcp.miro.com/, needs an OAuth sign-in, which pmcp does not support"
 
   excalidraw:
     description: "Excalidraw whiteboard - create and edit hand-drawn diagrams and scenes"
@@ -1280,18 +1287,20 @@ servers:
   # === Monitoring & Observability ===
 
   datadog:
-    description: "Datadog observability - metrics, logs, traces, dashboards, monitors, incidents"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.datadoghq.com/v1/mcp"
+    package: "@winor30/mcp-server-datadog"
+    headers:
+      Authorization: "Bearer ${DATADOG_US1_ACCESS_TOKEN}"
+    description: "Datadog observability - metrics, logs, traces, dashboards, monitors, incidents (Datadog site US1 as listed)"
     keywords: [datadog, monitoring, observability, metrics, logs, traces, apm, alerts, dashboards]
-    install:
-      mac: ["npx", "-y", "@winor30/mcp-server-datadog"]
-      linux: ["npx", "-y", "@winor30/mcp-server-datadog"]
-      wsl: ["npx", "-y", "@winor30/mcp-server-datadog"]
-      windows: ["npx", "-y", "@winor30/mcp-server-datadog"]
-    command: "npx"
-    args: ["-y", "@winor30/mcp-server-datadog"]
     requires_api_key: true
-    env_var: "DATADOG_API_KEY"
-    env_instructions: "Set DATADOG_API_KEY and DATADOG_APP_KEY from https://app.datadoghq.com/organization-settings/api-keys"
+    env_var: "DATADOG_US1_ACCESS_TOKEN"
+    env_instructions: "Only for the Datadog site US1 (app.datadoghq.com): set DATADOG_US1_ACCESS_TOKEN to a personal or service access token, created under Personal Settings > Access Tokens or for a service account. pmcp sends it to mcp.datadoghq.com. DATADOG_API_KEY and DATADOG_APP_KEY are not used. The token needs the scope mcp_read and the read scopes of the data you want. Leave out mcp_write and all other write scopes to keep the tools from changing anything; with them they can, for example, create, edit and delete notebooks. For another site, add an entry with another name, such as datadog-eu, to your ~/.mcp.json with type http, that site's url, such as https://mcp.datadoghq.eu/v1/mcp or https://mcp.us3.datadoghq.com/v1/mcp, and the header Authorization: Bearer ${DATADOG_EU_ACCESS_TOKEN}, with a variable name of your own. Datadog does not offer this server for its government sites"
+    server_card_url: "https://docs.datadoghq.com/mcp_server/setup/"
+    declared_capabilities: [tools]
 
   grafana:
     description: "Grafana dashboards - query metrics, logs, alerts, datasources, annotations"
@@ -1308,7 +1317,7 @@ servers:
     env_instructions: "Set GRAFANA_URL (e.g. http://localhost:3000) and GRAFANA_SERVICE_ACCOUNT_TOKEN"
 
   dynatrace:
-    description: "Dynatrace AIOps - metrics, logs, problems, synthetic tests, topology data"
+    description: "Dynatrace AIOps (deprecated local server) - metrics, logs, problems, synthetic tests, topology data"
     keywords: [dynatrace, observability, monitoring, apm, metrics, problems, aiops, logs, traces]
     install:
       mac: ["npx", "-y", "@dynatrace-oss/dynatrace-mcp-server"]
@@ -1319,37 +1328,41 @@ servers:
     args: ["-y", "@dynatrace-oss/dynatrace-mcp-server"]
     requires_api_key: true
     env_var: "DYNATRACE_ENV_URL"
-    env_instructions: "Set DYNATRACE_ENV_URL (https://xxx.live.dynatrace.com) and DYNATRACE_API_TOKEN"
+    env_instructions: "Dynatrace no longer maintains this package. It reads DT_ENVIRONMENT (https://xxx.apps.dynatrace.com), not DYNATRACE_ENV_URL or DYNATRACE_API_TOKEN, so it does not work as listed. Use the server that Dynatrace hosts in your environment: add an entry with another name, such as my-dynatrace, to your ~/.mcp.json with type http, url https://<environment>.apps.dynatrace.com/platform-reserved/mcp-gateway/v0.1/servers/dynatrace-mcp/mcp and the header Authorization: Bearer ${DT_PLATFORM_TOKEN}, and store a Dynatrace platform token under that name"
 
   langfuse:
-    description: "Langfuse LLM observability - prompts, traces, usage analytics, model performance"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://cloud.langfuse.com/api/public/mcp"
+    package: "langfuse-mcp"
+    headers:
+      Authorization: "Bearer ${LANGFUSE_EU_SECRET_KEY}"
+    description: "Langfuse LLM observability - prompts, traces, usage analytics, model performance (Langfuse Cloud EU as listed; can change prompts and other project data)"
     keywords: [langfuse, llm, observability, prompts, traces, analytics, monitoring, ai, evals]
-    install:
-      mac: ["npx", "-y", "langfuse-mcp"]
-      linux: ["npx", "-y", "langfuse-mcp"]
-      wsl: ["npx", "-y", "langfuse-mcp"]
-      windows: ["npx", "-y", "langfuse-mcp"]
-    command: "npx"
-    args: ["-y", "langfuse-mcp"]
     requires_api_key: true
-    env_var: "LANGFUSE_PUBLIC_KEY"
-    env_instructions: "Set LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASEURL from https://cloud.langfuse.com/settings"
+    env_var: "LANGFUSE_EU_SECRET_KEY"
+    env_instructions: "Only for Langfuse Cloud EU (cloud.langfuse.com): set LANGFUSE_EU_SECRET_KEY to a secret key (sk-lf-...) from the API keys in your project's settings. pmcp sends it to cloud.langfuse.com. LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY and LANGFUSE_BASE_URL are not used. The tools can read and write; to limit them, use a project key with restricted permissions, see https://langfuse.com/docs/administration/rbac#api-key-permissions. An organization key reaches all projects of the organization. For another region or your own Langfuse, add an entry with another name, such as langfuse-us, to your ~/.mcp.json with type http, url https://us.cloud.langfuse.com/api/public/mcp or https://<your-langfuse>/api/public/mcp and the header Authorization: Bearer ${LANGFUSE_US_SECRET_KEY}, with a variable name of your own"
+    server_card_url: "https://langfuse.com/docs/api-and-data-platform/features/mcp-server"
+    declared_capabilities: [tools]
 
   # === CMS & Content ===
 
   airtable:
-    description: "Airtable database/spreadsheet - read, create, update, delete records across bases"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.airtable.com/mcp"
+    package: "airtable-mcp-server"
+    headers:
+      Authorization: "Bearer ${AIRTABLE_API_KEY}"
+    description: "Airtable database/spreadsheet - read, create, update, delete records across bases (can also change tables, fields and automations)"
     keywords: [airtable, database, spreadsheet, records, bases, tables, no-code, data, grid]
-    install:
-      mac: ["npx", "-y", "airtable-mcp-server"]
-      linux: ["npx", "-y", "airtable-mcp-server"]
-      wsl: ["npx", "-y", "airtable-mcp-server"]
-      windows: ["npx", "-y", "airtable-mcp-server"]
-    command: "npx"
-    args: ["-y", "airtable-mcp-server"]
     requires_api_key: true
     env_var: "AIRTABLE_API_KEY"
-    env_instructions: "Create personal access token at https://airtable.com/create/tokens"
+    env_instructions: "Set AIRTABLE_API_KEY to a personal access token from https://airtable.com/create/tokens. pmcp sends it to mcp.airtable.com. The tools can do what the token's scopes allow, in the bases you give it: for read-only use leave out data.records:write and schema.bases:write. An admin of an Enterprise organization can block the MCP server"
+    server_card_url: "https://airtable.com/developers/agents/mcp/other"
+    declared_capabilities: [tools]
 
   contentful:
     description: "Contentful headless CMS - manage content types, entries, assets, spaces"
@@ -1363,10 +1376,10 @@ servers:
     args: ["-y", "@ivotoby/contentful-management-mcp-server"]
     requires_api_key: true
     env_var: "CONTENTFUL_MANAGEMENT_ACCESS_TOKEN"
-    env_instructions: "Create CMA token at https://app.contentful.com/account/profile/cma-tokens"
+    env_instructions: "Create CMA token at https://app.contentful.com/account/profile/cma-tokens. This is a community server; it can create, publish and delete content. Contentful's own is the npm package @contentful/mcp-server. It needs SPACE_ID as well as the token: to use it, add an entry with another name, such as contentful-official, to your ~/.mcp.json with its whole command and both values in env. PROTECTED_ENVIRONMENTS there keeps it from changing the environments you name"
 
   webflow:
-    description: "Webflow - manage sites, CMS collections, pages, and content via Webflow API"
+    description: "Webflow - manage sites, CMS collections, pages, and content via Webflow API (local server, no longer maintained by Webflow)"
     keywords: [webflow, cms, website, no-code, design, collections, pages, publishing, hosting]
     install:
       mac: ["npx", "-y", "webflow-mcp-server@latest"]
@@ -1377,10 +1390,10 @@ servers:
     args: ["-y", "webflow-mcp-server@latest"]
     requires_api_key: true
     env_var: "WEBFLOW_TOKEN"
-    env_instructions: "Create site API token at https://webflow.com/dashboard/account/integrations"
+    env_instructions: "Create site API token at https://webflow.com/dashboard/account/integrations. Webflow archived this local server in November 2026. Its hosted server, https://mcp.webflow.com/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   wordpress:
-    description: "WordPress CMS - publish posts, pages, categories, tags, media management"
+    description: "WordPress CMS (cannot reach your site as listed, do not use) - publish posts, pages, categories, tags, media management"
     keywords: [wordpress, cms, blogging, posts, pages, publishing, website, content, wp]
     install:
       mac: ["npx", "-y", "wordpress-mcp-server"]
@@ -1391,10 +1404,10 @@ servers:
     args: ["-y", "wordpress-mcp-server"]
     requires_api_key: true
     env_var: "WORDPRESS_SITE_URL"
-    env_instructions: "Set WORDPRESS_SITE_URL, WORDPRESS_USERNAME, WORDPRESS_PASSWORD (or app password)"
+    env_instructions: "Do not use this entry: its community package does not read WORDPRESS_SITE_URL, WORDPRESS_USERNAME or WORDPRESS_PASSWORD, so it cannot work with your site. Add wordpress to servers.denylist in your policy. For your own site, install the MCP Adapter plugin and add an entry with another name, such as my-wordpress, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@automattic/mcp-wordpress-remote@latest\"] and \"env\": {\"WP_API_URL\": \"https://your-site/wp-json/mcp/mcp-adapter-default-server\", \"WP_API_USERNAME\": \"your-user\", \"WP_API_PASSWORD\": \"an application password\"}"
 
   obsidian:
-    description: "Obsidian vault - read, write, search notes with links, tags, and backlinks"
+    description: "Obsidian vault (needs an entry of your own with the vault's path) - read, write, search notes with links, tags, and backlinks"
     keywords: [obsidian, notes, knowledge-base, vault, markdown, personal-knowledge, pkm, zettelkasten]
     install:
       mac: ["npx", "-y", "@mauricio.wolff/mcp-obsidian"]
@@ -1405,7 +1418,7 @@ servers:
     args: ["-y", "@mauricio.wolff/mcp-obsidian"]
     requires_api_key: true
     env_var: "OBSIDIAN_API_KEY"
-    env_instructions: "Enable Local REST API plugin in Obsidian; set OBSIDIAN_API_KEY and OBSIDIAN_VAULT_PATH"
+    env_instructions: "The server reads no key and no variable: it takes the path of the vault only as an argument, so this entry does not find yours. The package is now called @bitbonsai/mcpvault and needs Node.js 22.12 or later. Add an entry with another name, such as my-vault, to your ~/.mcp.json with \"command\": \"npx\", \"args\": [\"-y\", \"@bitbonsai/mcpvault@latest\", \"/path/to/vault\"]. The tools can change and delete the notes in that folder"
 
   # === Search & Data Enrichment ===
 
@@ -1438,18 +1451,20 @@ servers:
     env_instructions: "Get API token at https://console.apify.com/account/integrations"
 
   jina:
-    description: "Jina AI - web reading, URL to markdown conversion, neural document retrieval"
+    status: "active_vendor_remote"
+    source: "mcp_registry"
+    transport: "streamable-http"
+    url: "https://mcp.jina.ai/v1"
+    package: "jina-mcp-tools"
+    headers:
+      Authorization: "Bearer ${JINA_API_KEY}"
+    description: "Jina AI - web reading, URL to markdown conversion, web, paper and image search, reranking"
     keywords: [jina, search, web-reading, neural-search, markdown, documents, retrieval, ai, reader]
-    install:
-      mac: ["npx", "-y", "jina-mcp-tools"]
-      linux: ["npx", "-y", "jina-mcp-tools"]
-      wsl: ["npx", "-y", "jina-mcp-tools"]
-      windows: ["npx", "-y", "jina-mcp-tools"]
-    command: "npx"
-    args: ["-y", "jina-mcp-tools"]
     requires_api_key: true
     env_var: "JINA_API_KEY"
-    env_instructions: "Get API key at https://jina.ai/api-dashboard"
+    env_instructions: "Set JINA_API_KEY to a key from https://jina.ai/api-dashboard. pmcp sends it to mcp.jina.ai with the URLs and searches of the agent. The tools only read, and use up the tokens of your key"
+    server_card_url: "https://github.com/jina-ai/MCP"
+    declared_capabilities: [tools]
 
   hyperbrowser:
     description: "Hyperbrowser cloud browser - headless automation, web scraping at scale"
@@ -1616,7 +1631,7 @@ servers:
 
   snowflake:
     transport: "local"
-    description: "Snowflake Cortex - SQL, Cortex agents, semantic views, and data operations"
+    description: "Snowflake Cortex (deprecated local server) - SQL, Cortex agents, semantic views, and data operations"
     keywords: [snowflake, data warehouse, sql, cortex, analytics, semantic, lakehouse, queries]
     install:
       mac: ["uvx", "snowflake-labs-mcp"]
@@ -1627,7 +1642,7 @@ servers:
     args: ["snowflake-labs-mcp"]
     requires_api_key: true
     env_var: "SNOWFLAKE_PAT"
-    env_instructions: "Configure SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, and SNOWFLAKE_PAT; see github.com/Snowflake-Labs/mcp"
+    env_instructions: "Snowflake no longer maintains this local server. It needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER and SERVICE_CONFIG_FILE, the path of its configuration file, exported where the gateway starts, and SNOWFLAKE_PAT, the only one pmcp passes from its store. Better use the server that Snowflake hosts in your account: create it there, then add an entry with another name, such as my-snowflake, to your ~/.mcp.json with type http, url https://<account_url>/api/v2/databases/<database>/schemas/<schema>/mcp-servers/<name> and the header Authorization: Bearer ${SNOWFLAKE_PAT}. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
     package: "snowflake-labs-mcp"
 
   pinecone:
@@ -1683,7 +1698,7 @@ servers:
 
   elasticsearch:
     transport: "local"
-    description: "Elasticsearch - query indices, search, and inspect mappings"
+    description: "Elasticsearch (deprecated local server) - query indices, search, and inspect mappings"
     keywords: [elasticsearch, elastic, search, full text, indices, queries, observability, logs]
     install:
       mac: ["npx", "-y", "@elastic/mcp-server-elasticsearch"]
@@ -1694,7 +1709,7 @@ servers:
     args: ["-y", "@elastic/mcp-server-elasticsearch"]
     requires_api_key: true
     env_var: "ES_API_KEY"
-    env_instructions: "Set ES_URL and ES_API_KEY (or ES_USERNAME/ES_PASSWORD); see github.com/elastic/mcp-server-elasticsearch"
+    env_instructions: "Set ES_URL and ES_API_KEY (or ES_USERNAME/ES_PASSWORD); see github.com/elastic/mcp-server-elasticsearch. pmcp passes only ES_API_KEY from its store: export ES_URL where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.3 (preview in 9.2) and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
     package: "@elastic/mcp-server-elasticsearch"
 
   chroma:
@@ -1764,7 +1779,7 @@ servers:
 
   cloudinary:
     transport: "local"
-    description: "Cloudinary - media asset management, transformation, and upload"
+    description: "Cloudinary (community server, cannot start as listed) - media asset management, transformation, and upload"
     keywords: [cloudinary, media, images, video, cdn, assets, transformation, upload]
     install:
       mac: ["npx", "-y", "cloudinary-mcp-server"]
@@ -1775,7 +1790,7 @@ servers:
     args: ["-y", "cloudinary-mcp-server"]
     requires_api_key: true
     env_var: "CLOUDINARY_URL"
-    env_instructions: "Set CLOUDINARY_URL (cloudinary://<api_key>:<api_secret>@<cloud_name>)"
+    env_instructions: "This community package does not read CLOUDINARY_URL: it wants CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET, exported where the gateway starts. Cloudinary's own server does read CLOUDINARY_URL (cloudinary://<api_key>:<api_secret>@<cloud_name>): add an entry with another name, such as cloudinary-assets, to your ~/.mcp.json with type http, url https://asset-management.mcp.cloudinary.com/mcp and the header cloudinary-url: ${CLOUDINARY_URL}. Its tools can upload, change and delete assets"
     package: "cloudinary-mcp-server"
 
   # === Documentation (hosted by the vendor, no key) ===

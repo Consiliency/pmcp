@@ -564,6 +564,8 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or store a key for one | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | use `neon`, `storybook`, `paypal`, `azure` or `twilio` from the catalog, name their packages in a policy, or have a server of that name in an MCP config | [five more entries](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) |
+| use `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina` or `brave-search` from the catalog, or have a server of that name in an MCP config | [eight entries](#eight-catalog-servers-now-use-the-vendors-own-server) |
+| have a self-hosted CircleCI or Langfuse, or a Datadog site other than US1 | [eight entries](#eight-catalog-servers-now-use-the-vendors-own-server) |
 | have a Firebase or Netlify login or a connected phone on the computer that runs pmcp, or do not want agents to start servers that are new in the catalog | [new servers](#agents-can-start-12-new-catalog-servers) |
 | have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new servers](#agents-can-start-12-new-catalog-servers) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
@@ -981,6 +983,121 @@ Storybook must be running. As before, `pmcp secrets check` lists a
 variable that you set in an entry's own `env` as missing if your store does not have it. The
 server gets it all the same.
 
+### Eight catalog servers now use the vendor's own server
+
+**Am I affected?** You are if you use one of the servers in the table from pmcp's catalog, have
+one in `autoStart`, name one of their packages or tools in a policy, or have an entry with one of
+these names in an MCP config file.
+
+**What changed.** Up to 4.0.1 these entries ran a package on your computer.
+
+| Server | Up to 4.0.1 | After 4.0.1 | Key |
+|---|---|---|---|
+| `supabase` | `@supabase/mcp-server-supabase`, which could not start as listed | `https://mcp.supabase.com/mcp?read_only=true` | `SUPABASE_ACCESS_TOKEN`, as before |
+| `google-maps` | `@modelcontextprotocol/server-google-maps` | `https://mapstools.googleapis.com/mcp` | `GOOGLE_MAPS_API_KEY`, as before, but another Google API must be enabled for it |
+| `datadog` | `@winor30/mcp-server-datadog` | `https://mcp.datadoghq.com/v1/mcp`, only for the site US1 | `DATADOG_US1_ACCESS_TOKEN`, a personal or service access token. Was `DATADOG_API_KEY` |
+| `circleci` | `@circleci/mcp-server-circleci` | `https://mcp.circleci.com/v1/mcp`, only for CircleCI's cloud | `CIRCLECI_TOKEN`, as before |
+| `langfuse` | `langfuse-mcp` | `https://cloud.langfuse.com/api/public/mcp`, only for the EU region | `LANGFUSE_EU_SECRET_KEY`, a secret key. Was `LANGFUSE_PUBLIC_KEY` |
+| `airtable` | `airtable-mcp-server` | `https://mcp.airtable.com/mcp` | `AIRTABLE_API_KEY`, as before |
+| `jina` | `jina-mcp-tools` | `https://mcp.jina.ai/v1` | `JINA_API_KEY`, as before |
+| `brave-search` | `@modelcontextprotocol/server-brave-search` | `@brave/brave-search-mcp-server`, still on your computer | `BRAVE_API_KEY`, as before |
+
+The first seven are hosted. pmcp sends the key to the address in the table, and what the agent
+asks and gets goes through the vendor's server. Their tools have other names, and some old tools
+are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
+
+**What to do before you install.** 4.0.1 accepts each of these steps too:
+
+- **You do not want the hosted server:** deny its name in `~/.claude/gateway-policy.yaml`. This
+  also stops the server you use now:
+
+  <!-- snippet: policy -->
+  ```yaml
+  servers:
+    denylist: ["circleci"]
+  ```
+
+- **You have a self-hosted CircleCI server, or want to keep a local package:** write the whole
+  command in your `~/.mcp.json`. Your entry then takes the place of the catalog's, and gets the
+  same key from your store. An entry with only `env` or `args` does not:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "circleci": {
+        "command": "npx",
+        "args": ["-y", "@circleci/mcp-server-circleci@latest"],
+        "env": {"CIRCLECI_BASE_URL": "https://circleci.example.com"}
+      }
+    }
+  }
+  ```
+
+  For a local `datadog` or `langfuse`, also give the entry another name, such as `my-datadog`,
+  and write all its keys in `env`. After the upgrade pmcp gives an entry named `datadog` or
+  `langfuse` the new variable, not the old one.
+- **Another Datadog site, another Langfuse region or your own Langfuse:** the catalog's entry is
+  not for you. It does not send your old key, and starts nothing until the new variable is set.
+  Write an entry with a name and a variable of your own, and store the key with
+  `pmcp secrets set DATADOG_EU_ACCESS_TOKEN --scope user`:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "datadog-eu": {
+        "type": "http",
+        "url": "https://mcp.datadoghq.eu/v1/mcp",
+        "headers": {"Authorization": "Bearer ${DATADOG_EU_ACCESS_TOKEN}"}
+      }
+    }
+  }
+  ```
+
+- **`datadog` on US1 and `langfuse` in the EU:** store the new key with
+  `pmcp secrets set DATADOG_US1_ACCESS_TOKEN --scope user` or
+  `pmcp secrets set LANGFUSE_EU_SECRET_KEY --scope user`.
+- **Limit what the key can do:** the hosted tools can do what the key allows. For read-only use,
+  give `CIRCLECI_TOKEN` the Read level, leave `data.records:write` and `schema.bases:write` out of
+  the Airtable token, leave `mcp_write` and other write scopes out of the Datadog token, and
+  restrict the permissions of the Langfuse key. `supabase` is read-only as listed, but reads every
+  project its token reaches.
+- **`google-maps`:** enable the Maps Experience agent tools API in the key's Google Cloud project,
+  and add it to the key's API restrictions if it has any. Google bills the requests.
+- **A key stored as an `op://` reference:** store the key itself, for example with
+  `pmcp secrets set AIRTABLE_API_KEY --scope user`. pmcp puts no reference into a remote server's
+  header (`remote_reference_unsupported`). `BRAVE_API_KEY` can stay a reference.
+- **An entry of yours with a hosted name and no `command` or `url`:** complete or remove it, as
+  [below](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting).
+- **`packages.denylist`:** if your policy denies `@modelcontextprotocol/server-brave-search`, add
+  `@brave/brave-search-mcp-server` and keep the old name, which 4.0.1 still needs. A line for the
+  old package of a hosted server also stops the hosted one:
+
+  <!-- snippet: policy -->
+  ```yaml
+  packages:
+    denylist: ["@modelcontextprotocol/server-brave-search", "@brave/brave-search-mcp-server"]
+  ```
+
+- **`tools` lists in a policy, and permission rules in your host:** a rule for an old tool name
+  does not match the new tools. To keep an agent from all tools of a server until you have seen
+  them, deny the server's name.
+
+**What to do after the upgrade.** 4.0.1 still uses these, so change them only when the new
+version is installed:
+
+- Remove the `packages.denylist` line for the old package of a hosted server if you want to use
+  that server.
+- In `~/.pmcp/manifest.yaml`, remove `server_env` and `server_version` lines for the seven hosted
+  servers, which have no effect now. Remove a `server_version` for `brave-search`, or write a
+  version of the new package.
+- Remove `DATADOG_API_KEY` and `LANGFUSE_PUBLIC_KEY` from your store if nothing else uses them.
+
+**How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you use,
+and that the server is blocked by policy for each one you denied. `pmcp secrets check` lists no
+missing key for them.
+
 ### Agents can start 12 new catalog servers
 
 **Am I affected?** You are, unless your policy has a `servers.allowlist` that does not match the
@@ -1075,14 +1192,16 @@ blocked by policy. `pmcp config status` lists your own servers, and `pmcp doctor
 **Am I affected?** You are if one of your MCP config files has an entry with the name of a
 hosted catalog server that has no `command` and no `url`, or that pmcp cannot use for another
 reason. You are too if such a file cannot be read or parsed. The hosted names are
-`algolia-docsearch`, `atlassian-rovo`, `cloudflare`, `databricks`, `deepwiki`, `excalidraw`,
-`github-remote`, `gitlab-duo`, `hugging-face`, `linear`, `microsoft-learn`, `neon`,
-`openai-docs`, `sentry-remote`, `storybook`, `stripe`, `vercel` and `zapier`.
+`airtable`, `algolia-docsearch`, `atlassian-rovo`, `circleci`, `cloudflare`, `databricks`,
+`datadog`, `deepwiki`, `excalidraw`, `github-remote`, `gitlab-duo`, `google-maps`,
+`hugging-face`, `jina`, `langfuse`, `linear`, `microsoft-learn`, `neon`, `openai-docs`,
+`sentry-remote`, `storybook`, `stripe`, `supabase`, `vercel` and `zapier`.
 The files are `~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and the one from
 `-c` or `PMCP_CONFIG`.
 
 **What changed.** Up to 4.0.1 a `stripe`, `cloudflare`, `linear`, `neon` or `storybook` entry
-with only `env` or `args` was added to the command the catalog had. The catalog has no command
+with only `env` or `args`, or one of the seven [now hosted](#eight-catalog-servers-now-use-the-vendors-own-server)
+servers, was added to the command the catalog had. The catalog has no command
 for them now. pmcp does not start the hosted server in place of your entry either, because that
 would use the key from your store, not the one in `env`. So nothing starts under that name:
 
@@ -1556,6 +1675,13 @@ limit from this section work there too. These things do not:
   - An `azure` entry without a `command` needs `server` and `start` in its `args` there. One with
     the whole command works in both versions.
   - Put back the `packages.denylist` and `server_version` lines that you removed.
+- `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina` and
+  `brave-search` run their [old packages](#eight-catalog-servers-now-use-the-vendors-own-server) again,
+  on your computer. `datadog` asks for `DATADOG_API_KEY` and `langfuse` for `LANGFUSE_PUBLIC_KEY`,
+  so store them again if you removed them. Put back the `packages.denylist`, `server_env` and
+  `server_version` lines that you removed, and the old tool names in your `tools` lists. If you do
+  not want an old package to run, add its server to `servers.denylist` before you restart. Entries
+  of your own with a `command` or a `url` work in both versions.
 - The 12 [new servers](#agents-can-start-12-new-catalog-servers) are gone: calls answer that the
   server is not known, `autoStart` skips them, and entries of that name with only `args`, `env` or
   `cwd` are skipped too. To keep one, write an entry with its whole `command` and `args`. The
