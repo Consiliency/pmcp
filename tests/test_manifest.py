@@ -62,6 +62,7 @@ from pmcp.manifest.sync import sync_registry_to_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.secret_registry import register_secret_value
 from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
+from tests.test_catalog_replacements import MOVED
 from tests._timing import eventually
 
 #: Repo root, so repo-relative reads do not depend on the working directory
@@ -353,6 +354,11 @@ HOSTED_ENTRIES = {
     ),
     "gitlab-duo": ("https://gitlab.com/api/v4/mcp", "Bearer", "GITLAB_TOKEN"),
     "neon": ("https://mcp.neon.tech/mcp", "Bearer", "NEON_API_KEY"),
+    **{
+        name: (url, scheme.strip(), env_var)
+        for name, (url, (header, scheme), env_var, _) in MOVED.items()
+        if header == "Authorization"
+    },
     # A URL per workspace, which pmcp cannot fill in; the entry says so.
     "databricks": ("${DATABRICKS_MCP_URL}", "Bearer", "DATABRICKS_TOKEN"),
 }
@@ -364,7 +370,8 @@ def test_every_keyed_hosted_entry_is_listed_above() -> None:
         for name, server in load_manifest().servers.items()
         if server.url and server.requires_api_key
     }
-    assert keyed == set(HOSTED_ENTRIES)
+    # MOVED also has the one that takes its key in another header.
+    assert keyed == set(HOSTED_ENTRIES) | set(MOVED)
 
 
 @pytest.mark.parametrize("name", HOSTED_ENTRIES)
@@ -406,6 +413,7 @@ def test_a_remote_entry_names_no_package_that_npm_does_not_have() -> None:
         ("stripe", "@stripe/mcp"),
         ("neon", "neonctl"),
         ("storybook", "@storybook/mcp"),
+        *((name, package) for name, (_, _, _, package) in MOVED.items()),
     ],
 )
 def test_a_denylist_line_for_the_package_an_entry_ran_still_refuses_it(
@@ -710,6 +718,16 @@ def test_manifest_has_no_okta_entry() -> None:
     assert "okta" not in load_manifest().servers
 
 
+def test_manifest_has_no_wordpress_entry() -> None:
+    """The package it ran ignores the user's site settings."""
+    manifest = load_manifest()
+    assert "wordpress" not in manifest.servers
+    assert not any(
+        "wordpress-mcp-server" in (server.args or [])
+        for server in manifest.servers.values()
+    )
+
+
 def test_manifest_has_expected_servers():
     """Test that manifest has expected servers."""
     manifest = load_manifest()
@@ -757,16 +775,11 @@ def test_archived_reference_server_entries_are_explicitly_labeled() -> None:
     data = yaml.safe_load(manifest_path.read_text())
     audited_entries = {
         "github": "@modelcontextprotocol/server-github",
-        "brave-search": "@modelcontextprotocol/server-brave-search",
-        "filesystem": "@modelcontextprotocol/server-filesystem",
-        "memory": "@modelcontextprotocol/server-memory",
-        "sequential-thinking": "@modelcontextprotocol/server-sequential-thinking",
         "postgres": "@modelcontextprotocol/server-postgres",
         "puppeteer": "@modelcontextprotocol/server-puppeteer",
         "gitlab": "@modelcontextprotocol/server-gitlab",
         "slack": "@modelcontextprotocol/server-slack",
         "google-drive": "@modelcontextprotocol/server-gdrive",
-        "google-maps": "@modelcontextprotocol/server-google-maps",
         "everart": "@modelcontextprotocol/server-everart",
         "aws-kb-retrieval": "@modelcontextprotocol/server-aws-kb-retrieval",
     }
