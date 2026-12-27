@@ -1036,6 +1036,47 @@ def test_another_programs_exported_variable_is_not_overridden(
         assert (child[generic], child[stored]) == (EXPORTED, STORED)
 
 
+@pytest.mark.parametrize("given", [True, False])
+def test_the_exported_variable_is_judged_for_the_project_that_is_loaded(
+    box: Box, tmp_path: Path, given: bool
+) -> None:
+    """For the root the load was given, or the served one, wherever pmcp runs."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / ".env.pmcp").write_text("SQUARE_ACCESS_TOKEN=x\n")
+    box.monkeypatch.chdir(elsewhere)
+    box.monkeypatch.setattr(env_store, "_DEFAULT_ROOT", None if given else box.project)
+    asked: list[Any] = []
+    real = env_store.sanitized_subprocess_env
+
+    def spy(own: Any = None, project: Any = None, **more: Any) -> dict[str, str]:
+        asked.append(project)
+        return real(own, project, **more)
+
+    box.monkeypatch.setattr(env_store, "sanitized_subprocess_env", spy)
+    box.config({"square": {"command": "own-program", "args": []}})
+    box.store(SQUARE_ACCESS_TOKEN=STORED)
+    box.monkeypatch.setenv("ACCESS_TOKEN", EXPORTED)
+    configs = load_configs(project_root=box.project if given else None)
+    [config] = [c for c in configs if c.name == "square"]
+    assert config.config.env == {"SQUARE_ACCESS_TOKEN": STORED}
+    assert asked == [box.project]
+
+
+def test_an_unreadable_store_costs_only_the_entry_that_needs_it(box: Box) -> None:
+    """The exported variable is judged before anything is looked up."""
+    own = {"command": "own-program", "args": []}
+    box.config({"square": own, "other": own})
+    store = box.home / ".config" / "pmcp" / "pmcp.env"
+    store.mkdir(parents=True)  # in the place of the file
+    box.monkeypatch.setenv("ACCESS_TOKEN", EXPORTED)
+    unavailable = {
+        config.name: config.credential_unavailable
+        for config in load_configs(project_root=box.project)
+    }
+    assert unavailable == {"square": "store_unreadable", "other": None}
+
+
 def test_an_empty_exported_variable_does_not_keep_the_key_away(box: Box) -> None:
     box.config({"square": {"command": "own-program", "args": []}})
     box.store(SQUARE_ACCESS_TOKEN=STORED)

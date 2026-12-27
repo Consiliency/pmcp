@@ -78,8 +78,13 @@ class TestRealSymbolsRealArity:
             "env_lookup",
             # Out-parameter for provenance (Consiliency/pmcp#487 plan 3.2.3).
             "sources",
+            # Whether the entry's program inherits a value under the server's
+            # generic variable, judged for that same project; keyword-only.
+            "keeps_exported",
         ]
         assert sig.parameters["sources"].default is None
+        assert sig.parameters["keeps_exported"].kind is inspect.Parameter.KEYWORD_ONLY
+        assert sig.parameters["keeps_exported"].default is False
         # The credential lookup of the project the config is loaded for
         # (Consiliency/pmcp#372 round 9), required: no implicit project.
         assert sig.parameters["env_lookup"].default is inspect.Parameter.empty

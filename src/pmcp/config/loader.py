@@ -1450,32 +1450,43 @@ def _runs_the_catalogs_program(
     )
 
 
-def _may_set_generic(
-    manifest_server: "ManifestServerConfig", own: LocalMcpServerConfig
+def _keeps_exported_generic(
+    manifest_server: "ManifestServerConfig | None",
+    own: LocalMcpServerConfig,
+    project_root: Path | None,
 ) -> bool:
-    """May pmcp put the server's key under its generic variable in this entry?
+    """Does this entry run another program, which inherits an exported value of
+    the server's generic variable? That value is meant for it, and the server's
+    key is not, so pmcp leaves the variable alone.
 
-    Not if the entry runs another program and inherits an exported value: that
-    one is meant for it, and the key is not.
+    ``project_root``: the project the entry is loaded for (``None``: the served
+    one), as for its credential lookups.
     """
-    from pmcp.env_store import sanitized_subprocess_env
-    from pmcp.manifest.loader import is_usable_credential_value
+    from pmcp.env_store import resolve_project_root, sanitized_subprocess_env
+    from pmcp.manifest.loader import generic_env_var, is_usable_credential_value
 
-    return _runs_the_catalogs_program(
-        manifest_server, own
-    ) or not is_usable_credential_value(
-        sanitized_subprocess_env().get(manifest_server.env_var or "")
-    )
+    env_var = generic_env_var(manifest_server)
+    if (
+        manifest_server is None
+        or not env_var
+        or _runs_the_catalogs_program(manifest_server, own)
+    ):
+        return False
+    inherited = sanitized_subprocess_env(None, resolve_project_root(project_root))
+    return is_usable_credential_value(inherited.get(env_var))
 
 
 def _with_own_generic_key(
-    config: LocalMcpServerConfig, manifest_server: "ManifestServerConfig | None"
+    config: LocalMcpServerConfig,
+    manifest_server: "ManifestServerConfig | None",
+    keeps_exported: bool,
 ) -> LocalMcpServerConfig:
     """``config`` whose own key for a server with a generic variable is also set
     under that variable, the only one the server reads.
 
     The entry names the key as pmcp tells it to (``SQUARE_ACCESS_TOKEN``). It is
     the entry's own value from here on, so it wins over the store like any other.
+    ``keeps_exported``: :func:`_keeps_exported_generic`, here and below.
     """
     from pmcp.manifest.loader import generic_env_var, is_usable_credential_value
 
@@ -1487,7 +1498,7 @@ def _with_own_generic_key(
     if (
         is_usable_credential_value(env.get(env_var))
         or not is_usable_credential_value(own)
-        or not _may_set_generic(manifest_server, config)
+        or keeps_exported
     ):
         return config
     config = config.model_copy()
@@ -1496,7 +1507,9 @@ def _with_own_generic_key(
 
 
 def _missing_manifest_env(
-    manifest_server: "ManifestServerConfig | None", own: LocalMcpServerConfig
+    manifest_server: "ManifestServerConfig | None",
+    own: LocalMcpServerConfig,
+    keeps_exported: bool,
 ) -> dict[str, str]:
     """The manifest's ``extra_env`` values that a configured entry does not set."""
     extra = getattr(manifest_server, "extra_env", None) or {}
@@ -1505,14 +1518,16 @@ def _missing_manifest_env(
         manifest_server is not None
         and getattr(manifest_server, "generic_value_copied", False) is True
         and manifest_server.env_var in missing
-        and not _may_set_generic(manifest_server, own)
+        and keeps_exported
     ):
         del missing[manifest_server.env_var]
     return missing
 
 
 def _credential_variables(
-    manifest_server: "ManifestServerConfig", own: LocalMcpServerConfig
+    manifest_server: "ManifestServerConfig",
+    own: LocalMcpServerConfig,
+    keeps_exported: bool,
 ) -> tuple[str, ...]:
     """The variables a configured entry gets its looked-up key under: none if
     the entry, or the manifest for it, sets a key.
@@ -1528,7 +1543,8 @@ def _credential_variables(
     )
 
     env_var, specific = manifest_server.env_var or "", manifest_server.secret_key or ""
-    env = {**_missing_manifest_env(manifest_server, own), **(own.env or {})}
+    missing = _missing_manifest_env(manifest_server, own, keeps_exported)
+    env = {**missing, **(own.env or {})}
     if generic_env_var(manifest_server):
         # A key in a project overlay does not win over the store
         # (``own_overlay_key``).
@@ -1542,7 +1558,7 @@ def _credential_variables(
             name
             for name in (env_var, specific)
             if not is_usable_credential_value(env.get(name))
-            and (name != env_var or _may_set_generic(manifest_server, own))
+            and (name != env_var or not keeps_exported)
         )
     if is_usable_credential_value(env.get(env_var)):
         return ()
@@ -1557,6 +1573,8 @@ def _merge_manifest_defaults(
     manifest_servers: dict[str, "ManifestServerConfig"] | None,
     env_lookup: Callable[[str], str | None],
     sources: dict[str, str] | None = None,
+    *,
+    keeps_exported: bool = False,
 ) -> LocalMcpServerConfig | None:
     """Merge a partial config with manifest defaults when possible.
 
@@ -1595,7 +1613,7 @@ def _merge_manifest_defaults(
     # self-hosted endpoint is not lost just because the server is also listed in
     # .mcp.json. A value the config already sets wins — an explicit user entry is
     # a genuine override, same principle as the credential handling below.
-    missing = _missing_manifest_env(manifest_server, config)
+    missing = _missing_manifest_env(manifest_server, config, keeps_exported)
     if missing:
         if merged is config:
             merged = config.model_copy(deep=True)
@@ -1608,7 +1626,7 @@ def _merge_manifest_defaults(
     if manifest_server and manifest_server.env_var:
         from pmcp.manifest.loader import credential_lookup_keys
 
-        filled = _credential_variables(manifest_server, config)
+        filled = _credential_variables(manifest_server, config, keeps_exported)
         # A local stdio server's env is passed verbatim — ${VAR}/$VAR placeholders
         # are NOT expanded (only remote headers are). So a pmcp-init-style
         # {"API_TOKEN": "${API_TOKEN}"} (or a hand-authored "$API_TOKEN") is a
@@ -1786,12 +1804,18 @@ def load_configs(
             # entry long before this point.
             unavailable: str | None = None
             listed = manifest_servers.get(name) if manifest_servers else None
-            normalized = _with_own_generic_key(normalized, listed)
+            keeps_exported = _keeps_exported_generic(listed, normalized, project_root)
+            normalized = _with_own_generic_key(normalized, listed, keeps_exported)
             merge_sources: dict[str, str] = {}
             defaults_merged = True
             try:
                 local_merged = _merge_manifest_defaults(
-                    name, normalized, manifest_servers, credentials, merge_sources
+                    name,
+                    normalized,
+                    manifest_servers,
+                    credentials,
+                    merge_sources,
+                    keeps_exported=keeps_exported,
                 )
             except CredentialUnavailableError as exc:
                 # A typed credential failure is contained to THIS entry
@@ -1805,7 +1829,11 @@ def load_configs(
                     f"credential_unavailable ({exc.reason}); not started"
                 )
                 local_merged = _merge_manifest_defaults(
-                    name, normalized, manifest_servers, _no_credentials
+                    name,
+                    normalized,
+                    manifest_servers,
+                    _no_credentials,
+                    keeps_exported=keeps_exported,
                 )
             except Exception as exc:
                 logger.warning(
@@ -1853,7 +1881,7 @@ def load_configs(
             )
             if defaults_merged and manifest_servers:
                 entry.credential_lookup = _configured_credential_lookup(
-                    listed, normalized, entry
+                    listed, normalized, entry, keeps_exported
                 )
             return entry
         entry = ResolvedServerConfig(
@@ -2535,6 +2563,7 @@ def _configured_credential_lookup(
     manifest_server: "ManifestServerConfig | None",
     own: McpServerConfig,
     entry: ResolvedServerConfig,
+    keeps_exported: bool = False,
 ) -> CredentialLookup | None:
     """The credential lookup a configured entry gets from the manifest's
     same-named server (:func:`_merge_manifest_defaults`), if it gets one.
@@ -2557,12 +2586,15 @@ def _configured_credential_lookup(
     own_env = (own.env if isinstance(own, LocalMcpServerConfig) else None) or {}
     filled: tuple[str, ...] = ()
     if isinstance(own, LocalMcpServerConfig):
-        filled = _credential_variables(manifest_server, own)
+        filled = _credential_variables(manifest_server, own, keeps_exported)
         if not filled:
             return None
         # Not needed next to a project overlay's key, as for the manifest's own
         # server (`_manifest_server_to_config`).
-        own_env = {**_missing_manifest_env(manifest_server, own), **own_env}
+        own_env = {
+            **_missing_manifest_env(manifest_server, own, keeps_exported),
+            **own_env,
+        }
     required = (
         configured_requires_credential(manifest_server, entry)
         and not any(
