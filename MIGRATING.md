@@ -1053,8 +1053,8 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
   `my-datadog`, with all its variables in `env`: under the old name pmcp passes it the new
   variable, not the old one, and `gateway.connect_server` and `autoStart` ask for the new one.
   Add the old name to `servers.denylist` and restart the gateway before you rename the entry, or
-  4.0.1 runs its own catalog entry of that name with your stored key and the vendor's default
-  address.
+  4.0.1 runs its own catalog entry of that name with your stored key and without the address in
+  your entry. For `circleci` and `datadog` the key then goes to the vendor's default address.
 - **An entry you gave another name:** use that name in `autoStart` and in your policy too.
 - **Another Datadog site, another Langfuse region or your own Langfuse:** the catalog's entry is
   not for you. It does not send your old key, and starts nothing until the new variable is set.
@@ -1709,7 +1709,8 @@ limit from this section work there too. These things do not:
   on your computer. `datadog` asks for `DATADOG_API_KEY`, `circleci` for `CIRCLECI_TOKEN` and
   `langfuse` for `LANGFUSE_PUBLIC_KEY`, so store them again if you removed them. If you use one of
   these three under another name, such as `my-circleci`, keep the old name in `servers.denylist`,
-  and do not store the old key: 4.0.1 would send it to the vendor's default address. Put back the
+  and do not store the old key: 4.0.1 would start its own entry with it, and for `circleci` and
+  `datadog` send it to the vendor's default address. Put back the
   `packages.denylist`, `server_env` and `server_version` lines that you removed, and the old tool
   names in your `tools` lists. If you do
   not want an old package to run, add its server to `servers.denylist` before you restart. Entries
