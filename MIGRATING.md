@@ -564,6 +564,8 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or store a key for one | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | use `neon`, `storybook`, `paypal`, `azure` or `twilio` from the catalog, name their packages in a policy, or have a server of that name in an MCP config | [five more entries](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) |
+| have a Firebase or Netlify login or a connected phone on the computer that runs pmcp, or do not want agents to start servers that are new in the catalog | [new servers](#agents-can-start-12-new-catalog-servers) |
+| have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new servers](#agents-can-start-12-new-catalog-servers) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
@@ -980,15 +982,105 @@ Storybook must be running. As before, `pmcp secrets check` lists a
 variable that you set in an entry's own `env` as missing if your store does not have it. The
 server gets it all the same.
 
+### Agents can start 12 new catalog servers
+
+**Am I affected?** You are, unless your policy has a `servers.allowlist` that does not match the
+new names. You are too if an entry in one of your MCP config files has one of these names, or if
+one of them is in `autoStart`: `algolia-docsearch`, `aws-mcp`, `bigquery-toolbox`, `deepwiki`,
+`firebase`, `google-analytics`, `microsoft-learn`, `mobile-mcp`, `netlify`, `next-devtools`,
+`openai-docs` and `serena`.
+
+**What changed.** 4.0.1 does not know these names. After the upgrade an agent can start each of
+these servers without asking you: at the first tool call or with `gateway.connect_server`, and
+without any setup in pmcp. None has a required key.
+
+**`firebase` and `netlify` can change your live projects.** They use the login of the Firebase or
+Netlify command-line tool that they find on your computer, and act with the rights of that login.
+They can deploy, change settings, and change or delete data. Two more can change things outside
+pmcp:
+
+- `mobile-mcp` operates the simulators, emulators and connected phones that it finds. It can tap
+  and type in any app, and install or remove apps.
+- `serena` can edit files. The agent chooses the folder, and it can be any folder that the user who
+  runs pmcp can write to.
+
+`aws-mcp`, `google-analytics` and `bigquery-toolbox` use an AWS or Google login if they find one.
+They are read-only as listed. BigQuery queries are billed to your project.
+
+pmcp also combines an entry of yours with the catalog's entry of the same name:
+
+| Your entry | Up to 4.0.1 | Now |
+|---|---|---|
+| has a `command` | It runs | It still runs, with the same command and arguments. The variables in the next table are added if your entry does not set them |
+| has a `url` | It connects | The same |
+| has only `args`, `env` or `cwd`, and the catalog's server is local | Skipped with a warning | The catalog's command starts, with your `args` after its own and your `env` |
+| has only `args`, `env` or `cwd`, and the catalog's server is hosted | Skipped with a warning | Nothing starts, and the reason is [`command_required`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
+| is empty (`{}`), or its file cannot be parsed | Nothing starts | The catalog's server can start |
+| is unusable in another way, such as only `headers` or a list as `command`, and the catalog's server is local | Nothing starts | The catalog's server can start, with a key you stored for it |
+| is unusable in another way, and the catalog's server is hosted | Nothing starts | Nothing starts, and the reason is [`entry_unusable`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
+
+The hosted ones are `algolia-docsearch`, `deepwiki`, `microsoft-learn` and `openai-docs`. A name
+in `autoStart` that pmcp did not know now starts the catalog's server at launch.
+
+| Name | Variable added to an entry with a `command` |
+|---|---|
+| `bigquery-toolbox` | `BIGQUERY_READONLY=true`, and `BIGQUERY_PROJECT` if you stored it |
+| `netlify` | `NETLIFY_PERSONAL_ACCESS_TOKEN` if you stored it |
+
+Your own `bigquery-toolbox` entry with `BIGQUERY_WRITE_MODE` set to `allowed` and no
+`BIGQUERY_READONLY` would no longer start: Google's server refuses the two together.
+
+**What to do before you install.**
+
+- **Servers you do not want:** deny them in `~/.claude/gateway-policy.yaml`. 4.0.1 accepts these
+  lines too, so you can add them first:
+
+  <!-- snippet: policy -->
+  ```yaml
+  servers:
+    denylist: ["firebase", "netlify", "mobile-mcp", "serena"]
+  ```
+
+  A denied name also stops an entry of your own with that name, in 4.0.1 too. Give such an entry
+  another name first.
+- **If your policy has a `servers.allowlist`:** only the names and patterns in it can start, so a
+  new server is refused until you add its name. A pattern such as `*` matches the new names too. A
+  `denylist` line wins over the `allowlist`.
+- **An entry of your own that you want to keep:** give it the whole `command` and `args`. To keep
+  it apart from the catalog, give it another name, and use that name in your policy and in
+  `autoStart` too. If it needs another value for a variable in the table, set it in the entry's
+  `env`:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "bigquery-toolbox": {
+        "command": "npx",
+        "args": ["-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"],
+        "env": {"BIGQUERY_PROJECT": "my-project", "BIGQUERY_READONLY": "false"}
+      }
+    }
+  }
+  ```
+
+- **An entry without `command` and `url`:** remove it if you want the catalog's server as listed.
+  Remove a new name from `autoStart` if that server is not to start at launch.
+
+**How to verify.** `gateway.connect_server` for a name you denied answers that the server is
+blocked by policy. `pmcp config status` lists your own servers, and `pmcp doctor` prints no
+`[FAIL] config` line.
+
 ### An entry pmcp cannot use keeps a hosted server from starting
 
 **Am I affected?** You are if one of your MCP config files has an entry with the name of a
 hosted catalog server that has no `command` and no `url`, or that pmcp cannot use for another
 reason. You are too if such a file cannot be read or parsed. The hosted names are
-`atlassian-rovo`, `cloudflare`, `databricks`, `excalidraw`, `github-remote`, `gitlab-duo`,
-`hugging-face`, `linear`, `neon`, `sentry-remote`, `storybook`, `stripe`, `vercel` and
-`zapier`. The files are `~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and
-the one from `-c` or `PMCP_CONFIG`.
+`algolia-docsearch`, `atlassian-rovo`, `cloudflare`, `databricks`, `deepwiki`, `excalidraw`,
+`github-remote`, `gitlab-duo`, `hugging-face`, `linear`, `microsoft-learn`, `neon`,
+`openai-docs`, `sentry-remote`, `storybook`, `stripe`, `vercel` and `zapier`.
+The files are `~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and the one from
+`-c` or `PMCP_CONFIG`.
 
 **What changed.** Up to 4.0.1 a `stripe`, `cloudflare`, `linear`, `neon` or `storybook` entry
 with only `env` or `args` was added to the command the catalog had. The catalog has no command
@@ -1109,8 +1201,9 @@ denies. `gateway.health` shows a denied one as `offline`, with `policy_denied`.
 ### The key from your store is added to an entry with only the catalog's URL
 
 **Am I affected?** You are if an MCP config file has an entry with the name and exactly the
-URL of a hosted catalog server. `excalidraw`, `storybook` and `vercel` are not affected: the
-catalog has no key for them.
+URL of a hosted catalog server. `algolia-docsearch`, `deepwiki`, `excalidraw`,
+`microsoft-learn`, `openai-docs`, `storybook` and `vercel` are not affected: the catalog has no
+key for them.
 
 **What changed.** Up to 4.0.1 pmcp sent only the headers the entry had. Now it adds the
 catalog's header, with the key from your store, if the entry has:
@@ -1523,6 +1616,10 @@ limit from this section work there too. These things do not:
   - An `azure` entry without a `command` needs `server` and `start` in its `args` there. One with
     the whole command works in both versions.
   - Put back the `packages.denylist` and `server_version` lines that you removed.
+- The 12 [new servers](#agents-can-start-12-new-catalog-servers) are gone: calls answer that the
+  server is not known, `autoStart` skips them, and entries of that name with only `args`, `env` or
+  `cwd` are skipped too. To keep one, write an entry with its whole `command` and `args`. The
+  `servers.denylist` lines can stay.
 - 4.0.1 sends no key to the other hosted servers. `zapier` asks for `ZAPIER_MCP_URL` and
   `databricks` for `DATABRICKS_MCP_URL`, also when you have your own entry with that name:
   `gateway.connect_server` and `autoStart` then need the variable, a tool call does not. The
