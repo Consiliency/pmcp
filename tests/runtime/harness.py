@@ -265,7 +265,7 @@ def booted_gateway(
             "XDG_CONFIG_HOME": str(fake_home / ".config"),
         }
         # No PMCP_MANIFEST_PATH: the shipped manifest layers in additively
-        # regardless of --config, which is exactly what the ~117
+        # regardless of --config, which is exactly what the ~125
         # skipped/policy_denied entries in every boot log below prove.
 
         command = [

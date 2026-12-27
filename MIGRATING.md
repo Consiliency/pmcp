@@ -563,12 +563,13 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | have used `wordpress` from the catalog | [`wordpress`](#the-wordpress-catalog-entry-is-removed) |
-| use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or store a key for one | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
+| use another hosted server, `stripe`, `notion` or `salesforce` from the catalog, or have a key for one, also in a project's `.env` | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | use `neon`, `storybook`, `paypal`, `azure` or `twilio` from the catalog, name their packages in a policy, or have a server of that name in an MCP config | [five more entries](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) |
-| use `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina` or `brave-search` from the catalog, or have a server of that name in an MCP config | [eight entries](#eight-catalog-servers-now-use-the-vendors-own-server) |
-| have a self-hosted CircleCI or Langfuse, or a Datadog site other than US1 | [eight entries](#eight-catalog-servers-now-use-the-vendors-own-server) |
+| use `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina`, `brave-search`, `coinmarketcap` or `cloudinary` from the catalog, or have a server of that name in an MCP config | [ten entries](#ten-catalog-servers-now-use-the-vendors-own-server) |
+| have a self-hosted CircleCI or Langfuse, a Datadog site other than US1, or a Cloudinary account outside the US region | [ten entries](#ten-catalog-servers-now-use-the-vendors-own-server) |
 | have a Firebase or Netlify login or a connected phone on the computer that runs pmcp, or do not want agents to start servers that are new in the catalog | [new servers](#agents-can-start-12-new-catalog-servers) |
 | have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new servers](#agents-can-start-12-new-catalog-servers) |
+| have one of these keys in pmcp's store, in the environment, in `~/.env` or in a project's `.env` or `.env.pmcp`, also for your own app: `BUILDKITE_API_TOKEN`, `DIGITALOCEAN_API_TOKEN`, `MONDAY_TOKEN`, `MOTHERDUCK_TOKEN` or `RESEND_API_KEY`, or have a server of your own named `buildkite`, `digitalocean`, `intercom`, `monday-com`, `motherduck`, `posthog`, `resend-email` or `semgrep` | [new servers with a key](#eight-new-catalog-servers-start-once-their-key-is-there) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
@@ -583,6 +584,23 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | read gateway answers, error codes, logs or audit records in code | [answers](#answers-that-clients-may-depend-on) |
 | embed pmcp in your own program | [embedding](#code-that-embeds-pmcp) |
 | use a host that refuses names with a dot | [names without dots](#optional-tool-names-without-dots) |
+
+### Where pmcp finds a key
+
+An agent can start a catalog server without asking you once pmcp finds the server's key. pmcp takes
+the key from the first of these that has the variable:
+
+1. the environment the gateway is started from, and `~/.env` if pmcp is installed in your home
+   directory;
+2. pmcp's own store, `~/.config/pmcp/pmcp.env`, which `pmcp secrets set NAME --scope user` writes;
+3. the `.env` and then the `.env.pmcp` file of the project the gateway serves.
+
+So a key counts even if you never gave it to pmcp. **A common case is a project that already uses
+the vendor's API,** such as a web app with `RESEND_API_KEY` or `STRIPE_SECRET_KEY` in its `.env`:
+in that project, an agent can start `resend-email` or `stripe` with the app's key. 4.0.1 looks in
+the same places. Where a section below speaks of a key that you have or stored, it means all of
+them. To keep a server from starting, deny its name in `~/.claude/gateway-policy.yaml`, or give
+pmcp a key with fewer rights in its own store, which comes before the project's files.
 
 ### A tool call does not start a server without its required key
 
@@ -720,7 +738,8 @@ on your site. pmcp no longer offers it.
 - If you have an entry named `wordpress` that runs another server, give it another name first,
   because the next step stops it too. Up to 4.0.1 pmcp passed `WORDPRESS_SITE_URL` from its store
   to an entry of that name. It does not do so for another name, or after the upgrade: if your
-  server needs the variable, set it in the entry's `env`.
+  server needs the variable, set it in the entry's `env`. Do not refresh or restart the gateway
+  between this step and the next.
 - Stop the catalog's server: add `wordpress` to `servers.denylist` in
   `~/.claude/gateway-policy.yaml`, next to the names you have there, and restart the gateway:
 
@@ -764,9 +783,10 @@ longer has it.
 
 ### Hosted catalog servers use another address, header or key
 
-**Am I affected?** You are if you use one of the servers below from pmcp's catalog
-(its manifest), store one of these keys, or name one of the old packages in a policy.
-A hosted server runs at the vendor, and pmcp starts no program for it.
+**Am I affected?** You are if you use one of the servers below from pmcp's catalog (its manifest),
+have one of these keys [where pmcp finds it](#where-pmcp-finds-a-key), also in the `.env` file of a
+project, such as an app's `STRIPE_SECRET_KEY`, or name one of the old packages in a policy. A hosted
+server runs at the vendor, and pmcp starts no program for it.
 
 **What changed.** Up to 4.0.1 pmcp never sent a key to a hosted server of its catalog. Now
 it sends the key to the vendor, in the header the vendor documents. Two entries send none:
@@ -849,13 +869,13 @@ details, such as the permissions a key needs.
   }
   ```
 
-- **Keys for a self-hosted GitHub, Sentry or GitLab:** when `github-remote`,
-  `sentry-remote` or `gitlab-duo` starts, it sends `GITHUB_PERSONAL_ACCESS_TOKEN`,
-  `SENTRY_AUTH_TOKEN` or `GITLAB_TOKEN` to the vendor's cloud: `api.githubcopilot.com`,
-  `mcp.sentry.dev` or `gitlab.com`. If the variable holds a key for your own server, deny the
-  name in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys this too, so do it first. Leave out a
-  name that an MCP config entry of yours uses: the denylist would stop your entry too, and
-  your entry already takes the catalog server's place:
+- **Keys for a self-hosted GitHub, Sentry or GitLab:** when `github-remote`, `sentry-remote` or
+  `gitlab-duo` starts, it sends `GITHUB_PERSONAL_ACCESS_TOKEN`, `SENTRY_AUTH_TOKEN` or
+  `GITLAB_TOKEN` to the vendor's cloud: `api.githubcopilot.com`, `mcp.sentry.dev` or `gitlab.com`.
+  If the variable holds a key for your own server, in [any place where pmcp finds
+  it](#where-pmcp-finds-a-key), deny the name in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys this
+  too, so do it first. Leave out a name that an MCP config entry of yours uses: the denylist would
+  stop your entry too, and your entry already takes the catalog server's place:
 
   <!-- snippet: policy -->
   ```yaml
@@ -1045,7 +1065,7 @@ Storybook must be running. As before, `pmcp secrets check` lists a
 variable that you set in an entry's own `env` as missing if your store does not have it. The
 server gets it all the same.
 
-### Eight catalog servers now use the vendor's own server
+### Ten catalog servers now use the vendor's own server
 
 **Am I affected?** You are if you use one of the servers in the table from pmcp's catalog, have
 one in `autoStart`, name one of their packages or tools in a policy, or have an entry with one of
@@ -1062,9 +1082,11 @@ these names in an MCP config file.
 | `langfuse` | `langfuse-mcp` | `https://cloud.langfuse.com/api/public/mcp`, only for the EU region | `LANGFUSE_EU_SECRET_KEY`, a secret key. Was `LANGFUSE_PUBLIC_KEY` |
 | `airtable` | `airtable-mcp-server` | `https://mcp.airtable.com/mcp` | `AIRTABLE_API_KEY`, as before |
 | `jina` | `jina-mcp-tools` | `https://mcp.jina.ai/v1` | `JINA_API_KEY`, as before |
+| `coinmarketcap` | `@shinzolabs/coinmarketcap-mcp` | `https://mcp.coinmarketcap.com/mcp` | `COINMARKETCAP_API_KEY`, as before |
+| `cloudinary` | `cloudinary-mcp-server`, which could not start as listed | `https://asset-management.mcp.cloudinary.com/mcp`, only for accounts in the US region | `CLOUDINARY_US_URL`, the API environment variable value. Was `CLOUDINARY_URL` |
 | `brave-search` | `@modelcontextprotocol/server-brave-search` | `@brave/brave-search-mcp-server`, still on your computer | `BRAVE_API_KEY`, as before |
 
-The first seven are hosted. pmcp sends the key to the address in the table, and what the agent
+All but `brave-search` are hosted. pmcp sends the key to the address in the table, and what the agent
 asks and gets goes through the vendor's server. Their tools have other names, and some old tools
 are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
 
@@ -1080,13 +1102,13 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
     denylist: ["circleci"]
   ```
 
-- **You have a self-hosted CircleCI server:** the catalog's entry is not for you. It does not
-  send your `CIRCLECI_TOKEN`, and starts nothing until `CIRCLECI_CLOUD_TOKEN` is set. **First add
-  `circleci` to `servers.denylist` as above, take it out of `autoStart`, and restart the
-  gateway.** Without that, once no entry of yours has the name `circleci`, 4.0.1 runs its own
-  catalog entry of that name, with the token from your store and without your address: the token
-  goes to CircleCI's cloud. Only then write an entry with another name in your `~/.mcp.json`,
-  remove the old one, and call `gateway.refresh`:
+- **You have a self-hosted CircleCI server:** the catalog's entry is not for you. It does not send
+  your `CIRCLECI_TOKEN`, and starts nothing until `CIRCLECI_CLOUD_TOKEN` is set. **First add
+  `circleci` to `servers.denylist` as above, take it out of `autoStart`, and restart the gateway.**
+  Without that, once no entry of yours has the name `circleci`, 4.0.1 runs its own catalog entry of
+  that name, with the token [it finds](#where-pmcp-finds-a-key) and without your address: the token
+  goes to CircleCI's cloud. Only then write an entry with another name in your `~/.mcp.json`, remove
+  the old one, and call `gateway.refresh`:
 
   <!-- snippet: mcp-json -->
   ```json
@@ -1109,13 +1131,13 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
   token to CircleCI's cloud.** CircleCI no longer maintains this package and advises against
   running it with a token.
 - **You want to keep another local package:** write its whole command in your `~/.mcp.json`. An
-  entry with only `env` or `args` does not do it. For `supabase`, `google-maps`, `airtable` and
-  `jina`, an entry with the same name takes the place of the catalog's and gets the same key from
-  your store. A local `circleci`, `datadog` or `langfuse` needs another name, such as
-  `my-datadog`, with all its variables in `env`: under the old name pmcp passes it the new
-  variable, not the old one, and `gateway.connect_server` and `autoStart` ask for the new one.
+  entry with only `env` or `args` does not do it. For `supabase`, `google-maps`, `airtable`, `jina`
+  and `coinmarketcap`, an entry with the same name takes the place of the catalog's and gets the
+  same key from your store. A local `circleci`, `datadog`, `langfuse` or `cloudinary` needs another
+  name, such as `my-datadog`, with all its variables in `env`: under the old name pmcp passes it the
+  new variable, not the old one, and `gateway.connect_server` and `autoStart` ask for the new one.
   Add the old name to `servers.denylist` and restart the gateway before you rename the entry, or
-  4.0.1 runs its own catalog entry of that name with your stored key and without the address in
+  4.0.1 runs its own catalog entry of that name with the key it finds and without the address in
   your entry. For `circleci` and `datadog` the key then goes to the vendor's default address.
 - **An entry you gave another name:** use that name in `autoStart` and in your policy too.
 - **Another Datadog site, another Langfuse region or your own Langfuse:** the catalog's entry is
@@ -1138,16 +1160,43 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
   }
   ```
 
-- **`datadog` on US1, `circleci` in CircleCI's cloud and `langfuse` in the EU:** store the key
-  under the new name with `pmcp secrets set DATADOG_US1_ACCESS_TOKEN --scope user`,
-  `pmcp secrets set CIRCLECI_CLOUD_TOKEN --scope user` or
-  `pmcp secrets set LANGFUSE_EU_SECRET_KEY --scope user`. For `circleci` it can be the token you
-  have.
+- **A Cloudinary account in the EU or Asia-Pacific region:** the catalog's entry is not for you. It
+  does not send your `CLOUDINARY_URL`, and starts nothing until `CLOUDINARY_US_URL` is set. If you
+  replace an entry of your own named `cloudinary`, deny that name and restart the gateway first, as
+  above. Name the region in the entry, `api-eu` or `api-ap` ([Cloudinary's
+  list](https://github.com/cloudinary/mcp-servers)), and store the value with
+  `pmcp secrets set CLOUDINARY_EU_URL --scope user`:
+
+  <!-- snippet: mcp-json -->
+  ```json
+  {
+    "mcpServers": {
+      "cloudinary-eu": {
+        "type": "http",
+        "url": "https://asset-management.mcp.cloudinary.com/mcp",
+        "headers": {
+          "cloudinary-region": "api-eu",
+          "cloudinary-url": "${CLOUDINARY_EU_URL}"
+        }
+      }
+    }
+  }
+  ```
+
+- **`datadog` on US1, `circleci` in CircleCI's cloud, `langfuse` in the EU and `cloudinary` in the
+  US region:** store the key under the new name with
+  `pmcp secrets set DATADOG_US1_ACCESS_TOKEN --scope user`,
+  `pmcp secrets set CIRCLECI_CLOUD_TOKEN --scope user`,
+  `pmcp secrets set LANGFUSE_EU_SECRET_KEY --scope user` or
+  `pmcp secrets set CLOUDINARY_US_URL --scope user`. For `circleci` and `cloudinary` it can be the
+  value you have.
 - **Limit what the key can do:** the hosted tools can do what the key allows. For read-only use,
   give the CircleCI token the Read level, leave every scope that ends in `:write` out of the
   Airtable token, whose tools can otherwise delete whole tables, leave `mcp_write` and other write
   scopes out of the Datadog token, and restrict the permissions of the Langfuse key. `supabase` is
-  read-only as listed, but reads every project its token reaches.
+  read-only as listed, but reads every project its token reaches. `coinmarketcap` only reads
+  market data. `cloudinary` has no read-only form: its tools can change and delete your assets, so
+  do not store its key, or deny it, if you do not want that.
 - **`google-maps`:** enable the Maps Experience agent tools API in the key's Google Cloud project,
   and add it to the key's API restrictions if it has any. Google bills the requests.
 - **A key stored as an `op://` reference:** store the key itself, for example with
@@ -1179,8 +1228,8 @@ version is installed:
   server with an entry of your own under the same name, keep `server_env`, which still reaches it,
   and write the version in the entry's `args`. An entry with another name gets neither.
 - Remove a `server_version` for `brave-search`, or write a version of the new package.
-- Remove `DATADOG_API_KEY`, `CIRCLECI_TOKEN` and `LANGFUSE_PUBLIC_KEY` from your store if nothing
-  else uses them.
+- Remove `DATADOG_API_KEY`, `CIRCLECI_TOKEN`, `LANGFUSE_PUBLIC_KEY` and `CLOUDINARY_URL` from your
+  store if nothing else uses them.
 
 **How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you use,
 and that the server is blocked by policy for each one you denied. `pmcp secrets check` lists the
@@ -1222,8 +1271,8 @@ pmcp also combines an entry of yours with the catalog's entry of the same name:
 | has a `url` | It connects | The same |
 | has only `args`, `env` or `cwd`, and the catalog's server is local | Skipped with a warning | The catalog's command starts, with your `args` after its own and your `env` |
 | has only `args`, `env` or `cwd`, and the catalog's server is hosted | Skipped with a warning | Nothing starts, and the reason is [`command_required`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
-| is empty (`{}`), or its file cannot be parsed | Nothing starts | The catalog's server can start |
-| is unusable in another way, such as only `headers` or a list as `command`, and the catalog's server is local | Nothing starts | The catalog's server can start, with a key you stored for it |
+| is empty (`{}`), or its file cannot be parsed | Nothing starts | The catalog's server can start, with a key you have for it |
+| is unusable in another way, such as only `headers` or a list as `command`, and the catalog's server is local | Nothing starts | The catalog's server can start, with a key you have for it |
 | is unusable in another way, and the catalog's server is hosted | Nothing starts | Nothing starts, and the reason is [`entry_unusable`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
 
 The hosted ones are `algolia-docsearch`, `deepwiki`, `microsoft-learn` and `openai-docs`. A name
@@ -1231,8 +1280,8 @@ in `autoStart` that pmcp did not know now starts the catalog's server at launch.
 
 | Name | Variable added to an entry with a `command` |
 |---|---|
-| `bigquery-toolbox` | `BIGQUERY_READONLY=true`, and `BIGQUERY_PROJECT` if you stored it |
-| `netlify` | `NETLIFY_PERSONAL_ACCESS_TOKEN` if you stored it |
+| `bigquery-toolbox` | `BIGQUERY_READONLY=true`, and `BIGQUERY_PROJECT` if [pmcp finds it](#where-pmcp-finds-a-key) |
+| `netlify` | `NETLIFY_PERSONAL_ACCESS_TOKEN` if [pmcp finds it](#where-pmcp-finds-a-key) |
 
 Your own `bigquery-toolbox` entry with `BIGQUERY_WRITE_MODE` set to `allowed` and no
 `BIGQUERY_READONLY` would no longer start: Google's server refuses the two together.
@@ -1248,15 +1297,16 @@ Your own `bigquery-toolbox` entry with `BIGQUERY_WRITE_MODE` set to `allowed` an
     denylist: ["firebase", "netlify", "mobile-mcp", "serena"]
   ```
 
-  A denied name also stops an entry of your own with that name, in 4.0.1 too. Give such an entry
-  another name first.
+  A denied name also stops an entry of your own with that name, in 4.0.1 too. To keep such an
+  entry, give it another name after you denied the old one and restarted the gateway.
 - **If your policy has a `servers.allowlist`:** only the names and patterns in it can start, so a
   new server is refused until you add its name. A pattern such as `*` matches the new names too. A
   `denylist` line wins over the `allowlist`.
-- **An entry of your own that you want to keep:** give it the whole `command` and `args`. To keep
-  it apart from the catalog, give it another name, and use that name in your policy and in
-  `autoStart` too. If it needs another value for a variable in the table, set it in the entry's
-  `env`:
+- **An entry of your own that you want to keep:** give it the whole `command` and `args`. To keep it
+  apart from the catalog, give it another name, and use that name in your policy and in `autoStart`
+  too. The old name is then free for the catalog's server, so deny it and restart the gateway first
+  if you do not want that server. If it needs another value for a variable in the table, set it in
+  the entry's `env`:
 
   <!-- snippet: mcp-json -->
   ```json
@@ -1278,20 +1328,122 @@ Your own `bigquery-toolbox` entry with `BIGQUERY_WRITE_MODE` set to `allowed` an
 blocked by policy. `pmcp config status` lists your own servers, and `pmcp doctor` prints no
 `[FAIL] config` line.
 
+### Eight new catalog servers start once their key is there
+
+**Am I affected?** You are if one of the variables in the table is in pmcp's store, in the
+environment the gateway is started from, in `~/.env`, or in the `.env` or `.env.pmcp` file of a
+project you use pmcp in ([details](#where-pmcp-finds-a-key)). That holds also if you put it there for
+something else. **The common case is a project that already uses the vendor's API, such as a web app
+with `RESEND_API_KEY` in its `.env`:** after the upgrade, an agent in that project can send real
+e-mail with the app's key. You are affected too if an entry in one of your MCP config files has one
+of these names, or if one of them is in `autoStart`.
+
+**What changed.** 4.0.1 does not know these names. All eight are hosted by their vendors, and each
+needs a key. Once the key is in one of those places, an agent can start the server without asking
+you, at the first tool call or with `gateway.connect_server`. pmcp then sends the key to the address
+in the table.
+
+| Server | Address | Key | What its tools can change |
+|---|---|---|---|
+| `digitalocean` | `https://mcp.digitalocean.com/mcp` | `DIGITALOCEAN_API_TOKEN` | **Create, resize and delete servers, databases, clusters, apps and DNS records, which cost money** |
+| `resend-email` | `https://mcp.resend.com/mcp` | `RESEND_API_KEY` | **Send real e-mail, also to whole audiences.** Change contacts, domains, webhooks and API keys |
+| `monday-com` | `https://mcp.monday.com/mcp` | `MONDAY_TOKEN` | **Everything its user can:** create, change and delete boards, items, docs and automations. Send notifications to people |
+| `intercom` | `https://mcp.intercom.com/mcp`, only for US workspaces | `INTERCOM_US_ACCESS_TOKEN` | **Close and assign customer conversations, publish Help Center articles** |
+| `motherduck` | `https://api.motherduck.com/mcp` | `MOTHERDUCK_TOKEN` | **Change and delete data,** share it, schedule jobs that use billed compute |
+| `buildkite` | `https://mcp.buildkite.com/direct/readonly` | `BUILDKITE_API_TOKEN` | Nothing as listed |
+| `posthog` | `https://mcp.posthog.com/mcp?readonly=true`, only for PostHog Cloud | `POSTHOG_CLOUD_PERSONAL_API_KEY` | Nothing as listed. Some tools use a language model, which PostHog bills |
+| `semgrep` | `https://semgrep.dev/api/mcp/read-only`, not for single-tenant deployments | `SEMGREP_MULTI_TENANT_TOKEN` | Nothing as listed |
+
+A read-only address limits the tools, not the key. What the tools read, such as build logs,
+customer conversations or analytics data, goes to the agent.
+
+**What to do before you install.**
+
+- **Servers you do not want:** deny them in `~/.claude/gateway-policy.yaml` and restart the
+  gateway, which reads the policy only when it starts. 4.0.1 accepts these names too, so you can do
+  it first:
+
+  <!-- snippet: policy -->
+  ```yaml
+  servers:
+    denylist: ["digitalocean", "resend-email", "monday-com", "intercom", "motherduck"]
+  ```
+
+  A denied name also stops an entry of your own with that name, in 4.0.1 too; see below for how to
+  rename it. With a `servers.allowlist`, only the names and patterns in it can start.
+- **Servers you want:** store a key with only the rights the agent needs, for example with
+  `pmcp secrets set DIGITALOCEAN_API_TOKEN --scope user`. pmcp uses a key in its store before one in
+  a project's `.env` or `.env.pmcp`, but after one in the environment or `~/.env`. If the variable
+  there holds a key with more rights, replace it, or deny the server.
+  - `digitalocean`: a token with Read Only, or with Custom Scopes. A `tools` list in your policy
+    cannot allow reading alone: the server has one general tool, `invoke_tool`, that runs all others.
+  - `resend-email`: a key with Sending access can only send, and can be limited to one domain. One
+    with Full access can do everything in the account.
+  - `monday-com`: the token cannot be narrowed. Use one of a user who reaches only the boards the
+    agent needs. A `tools` list must also deny `all_monday_api`, which runs any change.
+  - `intercom`: an app without the permissions Write conversations, and Read and write articles.
+  - `motherduck`: a read scaling token, with which MotherDuck refuses SQL that writes. MotherDuck
+    does not say whether it also stops Flights and sharing.
+  - `buildkite`: a token with only read scopes.
+  - `posthog`: a key made with the MCP Server preset, for the projects you choose.
+  - `semgrep`: a token with the scope Read-only.
+- **A key stored as an `op://` reference:** store the key itself. pmcp puts no reference into a
+  remote server's header (`remote_reference_unsupported`).
+- **An entry of your own with one of these names:**
+
+  | Your entry | After the upgrade |
+  |---|---|
+  | has a `command` | A tool call starts it as before. It also gets the table's variable if [pmcp finds it](#where-pmcp-finds-a-key) and the entry's `env` does not set it. `autoStart` and `gateway.connect_server` ask for that variable, and without it `gateway.connect_server` also stops the server. Give the entry another name to avoid both |
+  | has a `url` | It connects as before. If it has exactly the catalog's URL and no header, it gets [the key from your store](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
+  | has only `args`, `env`, `cwd` or `headers`, or cannot be used for another reason | Nothing starts, as before. The reason is now [`command_required` or `entry_unusable`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
+  | is empty (`{}`) | The catalog's server can start with your key |
+
+  **To rename an entry, go in this order,** because the old name is then free for the vendor's
+  server, which starts with your key: add the old name to `servers.denylist`, restart the gateway,
+  and only then rename the entry and call `gateway.refresh`. Write every variable the entry needs in
+  its `env`, and use the new name in `autoStart` and in your policy too. Leave the old name denied
+  unless you want the vendor's server.
+- **A name in `autoStart`** that pmcp did not know now starts the catalog's server at launch if its
+  key is there. Remove it if you do not want that.
+
+**Another region or your own deployment.** The variables for `intercom`, `posthog` and `semgrep`
+have names of their own, so that a key you have for another region or for your own deployment is
+not sent to the address above. Do not store such a key under them. Write an entry with a name and a
+variable of your own instead, for example for Intercom in the EU:
+
+<!-- snippet: mcp-json -->
+```json
+{
+  "mcpServers": {
+    "intercom-eu": {
+      "type": "http",
+      "url": "https://mcp.eu.intercom.com/mcp",
+      "headers": {"Authorization": "Bearer ${INTERCOM_EU_ACCESS_TOKEN}"}
+    }
+  }
+}
+```
+
+**How to verify.** `gateway.connect_server` for a name you denied answers that the server is
+blocked by policy. For a server whose key is not there it answers `missing_auth` and names the
+variable.
+
 ### An entry pmcp cannot use keeps a hosted server from starting
 
 **Am I affected?** You are if one of your MCP config files has an entry with the name of a
 hosted catalog server that has no `command` and no `url`, or that pmcp cannot use for another
 reason. You are too if such a file cannot be read or parsed. The hosted names are
-`airtable`, `algolia-docsearch`, `atlassian-rovo`, `circleci`, `cloudflare`, `databricks`,
-`datadog`, `deepwiki`, `excalidraw`, `github-remote`, `gitlab-duo`, `google-maps`,
-`hugging-face`, `jina`, `langfuse`, `linear`, `microsoft-learn`, `neon`, `openai-docs`,
-`sentry-remote`, `storybook`, `stripe`, `supabase`, `vercel` and `zapier`.
+`airtable`, `algolia-docsearch`, `atlassian-rovo`, `buildkite`, `circleci`, `cloudflare`,
+`cloudinary`, `coinmarketcap`, `databricks`, `datadog`, `deepwiki`, `digitalocean`, `excalidraw`,
+`github-remote`, `gitlab-duo`, `google-maps`, `hugging-face`, `intercom`, `jina`, `langfuse`,
+`linear`, `microsoft-learn`, `monday-com`, `motherduck`, `neon`, `openai-docs`, `posthog`,
+`resend-email`, `semgrep`, `sentry-remote`, `storybook`, `stripe`, `supabase`, `vercel` and
+`zapier`.
 The files are `~/.mcp.json`, `~/.claude/.mcp.json`, the project's `.mcp.json`, and the one from
 `-c` or `PMCP_CONFIG`.
 
 **What changed.** Up to 4.0.1 a `stripe`, `cloudflare`, `linear`, `neon` or `storybook` entry
-with only `env` or `args`, or one of the seven [now hosted](#eight-catalog-servers-now-use-the-vendors-own-server)
+with only `env` or `args`, or one of the nine [now hosted](#ten-catalog-servers-now-use-the-vendors-own-server)
 servers, was added to the command the catalog had. The catalog has no command
 for them now. pmcp does not start the hosted server in place of your entry either, because that
 would use the key from your store, not the one in `env`. So nothing starts under that name:
@@ -1414,8 +1566,9 @@ URL of a hosted catalog server. `algolia-docsearch`, `deepwiki`, `excalidraw`,
 `microsoft-learn`, `openai-docs`, `storybook` and `vercel` are not affected: the catalog has no
 key for them.
 
-**What changed.** Up to 4.0.1 pmcp sent only the headers the entry had. Now it adds the
-catalog's header, with the key from your store, if the entry has:
+**What changed.** Up to 4.0.1 pmcp sent only the headers the entry had. Now it adds the catalog's
+header, with the key from your store or from [another place where pmcp finds
+it](#where-pmcp-finds-a-key), if the entry has:
 
 - the catalog's URL, character for character;
 - no header that the catalog does not have, and none with another value; and
@@ -1767,24 +1920,27 @@ limit from this section work there too. These things do not:
   - An `azure` entry without a `command` needs `server` and `start` in its `args` there. One with
     the whole command works in both versions.
   - Put back the `packages.denylist` and `server_version` lines that you removed.
-- `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina` and
-  `brave-search` run their [old packages](#eight-catalog-servers-now-use-the-vendors-own-server) again,
-  on your computer. `datadog` asks for `DATADOG_API_KEY`, `circleci` for `CIRCLECI_TOKEN` and
-  `langfuse` for `LANGFUSE_PUBLIC_KEY`, so store them again if you removed them. If you use one of
-  these three under another name, such as `my-circleci`, keep the old name in `servers.denylist`,
-  and do not store the old key: 4.0.1 would start its own entry with it, and for `circleci` and
-  `datadog` send it to the vendor's default address. Put back the
-  `packages.denylist`, `server_env` and `server_version` lines that you removed, and the old tool
-  names in your `tools` lists. If you do
-  not want an old package to run, add its server to `servers.denylist` before you restart. Entries
-  of your own with a `command` or a `url` start in both versions at a tool call. For one with the
-  name of a catalog server, `gateway.connect_server` and `autoStart` can also ask for that version's
-  catalog variable, such as `DATADOG_API_KEY` for your own `datadog` entry with a `url`. Give the
-  entry another name to avoid that.
-- The 12 [new servers](#agents-can-start-12-new-catalog-servers) are gone: calls answer that the
-  server is not known, `autoStart` skips them, and entries of that name with only `args`, `env` or
-  `cwd` are skipped too. To keep one, write an entry with its whole `command` and `args`. The
-  `servers.denylist` lines can stay.
+- `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina`, `brave-search`,
+  `coinmarketcap` and `cloudinary` run their [old
+  packages](#ten-catalog-servers-now-use-the-vendors-own-server) again, on your computer. `datadog`
+  asks for `DATADOG_API_KEY`, `circleci` for `CIRCLECI_TOKEN`, `langfuse` for `LANGFUSE_PUBLIC_KEY`
+  and `cloudinary` for `CLOUDINARY_URL`, so store them again if you removed them; `cloudinary` does
+  not start there all the same. If you use one of these four under another name, such as
+  `my-circleci`, keep the old name in `servers.denylist`, and do not store the old key: 4.0.1 would
+  start its own entry with it, and for `circleci` and `datadog` send it to the vendor's default
+  address. Put back the `packages.denylist`, `server_env` and `server_version` lines that you
+  removed, and the old tool names in your `tools` lists. If you do not want an old package to run,
+  add its server to `servers.denylist` before you restart. Entries of your own with a `command` or a
+  `url` start in both versions at a tool call. For one with the name of a catalog server,
+  `gateway.connect_server` and `autoStart` can also ask for that version's catalog variable, such as
+  `DATADOG_API_KEY` for your own `datadog` entry with a `url`. Give the entry another name to avoid
+  that.
+- The new servers, [12 without a required key](#agents-can-start-12-new-catalog-servers) and
+  [eight with one](#eight-new-catalog-servers-start-once-their-key-is-there), are gone. A tool
+  call for one answers `Tool not found`, and `gateway.connect_server` that the server is not
+  known. `autoStart` skips them, and entries of that name with only `args`, `env` or `cwd` are
+  skipped too. To keep one, write an entry with its whole `command` and `args`, or with its `url`
+  and `headers`. The `servers.denylist` lines can stay.
 - 4.0.1 sends no key to the other hosted servers. `zapier` asks for `ZAPIER_MCP_URL` and
   `databricks` for `DATABRICKS_MCP_URL`, also when you have your own entry with that name:
   `gateway.connect_server` and `autoStart` then need the variable, a tool call does not. The

@@ -1,6 +1,6 @@
 """Catalog entries that moved to the vendor's own server, or say what replaced it.
 
-Seven entries ran a local package and now connect to the vendor. What matters is
+Nine entries ran a local package and now connect to the vendor. What matters is
 which key goes where: the documented header carries the documented key, and a key
 that was stored for the old package or for another site is sent to nobody.
 """
@@ -68,10 +68,24 @@ MOVED: dict[str, tuple[str, tuple[str, str], str, str]] = {
         "airtable-mcp-server",
     ),
     "jina": ("https://mcp.jina.ai/v1", BEARER, "JINA_API_KEY", "jina-mcp-tools"),
+    "coinmarketcap": (
+        "https://mcp.coinmarketcap.com/mcp",
+        ("X-CMC-MCP-API-KEY", ""),
+        "COINMARKETCAP_API_KEY",
+        "@shinzolabs/coinmarketcap-mcp",
+    ),
+    "cloudinary": (
+        "https://asset-management.mcp.cloudinary.com/mcp",
+        ("cloudinary-url", ""),
+        "CLOUDINARY_US_URL",
+        "cloudinary-mcp-server",
+    ),
 }
 #: Variables of the old packages, or of the vendors' other tools and sites.
 OTHER_KEYS = (
     "CIRCLECI_TOKEN",
+    "CLOUDINARY_URL",
+    "CLOUDINARY_API_SECRET",
     "DATADOG_API_KEY",
     "DATADOG_APP_KEY",
     "DATADOG_ACCESS_TOKEN",
@@ -165,7 +179,7 @@ def test_the_vendor_gets_its_own_key_and_no_other(
         assert carrying == {header.lower(): f"{scheme}value-of-{env_var}"}
 
 
-@pytest.mark.parametrize("name", ["circleci", "datadog", "langfuse"])
+@pytest.mark.parametrize("name", ["circleci", "cloudinary", "datadog", "langfuse"])
 def test_a_key_stored_for_the_old_package_is_not_sent(
     project: Path, vendor: Vendor, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -188,6 +202,7 @@ def test_a_key_stored_for_the_old_package_is_not_sent(
     ("name", "env"),
     [
         ("circleci", {"CIRCLECI_BASE_URL": "https://circleci.example"}),
+        ("cloudinary", {"CLOUDINARY_URL": "cloudinary://key:secret@eu-cloud"}),
         ("datadog", {"DATADOG_SITE": "datadoghq.eu"}),
         ("langfuse", {"LANGFUSE_BASE_URL": "https://langfuse.example"}),
     ],
@@ -348,18 +363,32 @@ def test_brave_search_is_braves_own_package(tmp_path: Path) -> None:
             "Bearer ${LANGFUSE_US_SECRET_KEY}",
         ),
         (
-            "coinmarketcap",
-            "cmc",
-            "https://mcp.coinmarketcap.com/mcp",
-            "X-CMC-MCP-API-KEY",
-            "${COINMARKETCAP_API_KEY}",
+            "semgrep",
+            "my-semgrep",
+            "https://<your-tenant>.semgrep.dev/api/mcp/read-only",
+            "Authorization",
+            "Bearer ${SEMGREP_TENANT_TOKEN}",
         ),
         (
-            "cloudinary",
-            "cloudinary-assets",
-            "https://asset-management.mcp.cloudinary.com/mcp",
-            "cloudinary-url",
-            "${CLOUDINARY_URL}",
+            "buildkite",
+            "buildkite",
+            "https://mcp.buildkite.com/direct",
+            "Authorization",
+            "Bearer ${BUILDKITE_API_TOKEN}",
+        ),
+        (
+            "posthog",
+            "posthog",
+            "https://mcp.posthog.com/mcp",
+            "Authorization",
+            "Bearer ${POSTHOG_CLOUD_PERSONAL_API_KEY}",
+        ),
+        (
+            "intercom",
+            "intercom-eu",
+            "https://mcp.eu.intercom.com/mcp",
+            "Authorization",
+            "Bearer ${INTERCOM_EU_ACCESS_TOKEN}",
         ),
         (
             "elasticsearch",
@@ -397,7 +426,13 @@ def test_the_own_hosted_entry_the_instructions_describe_starts(
 ) -> None:
     text = load_manifest().servers[name].env_instructions or ""
     assert url in text and f"{header}: {value}" in text and own_name in text
-    for placeholder in ("project-ref", "your-kibana", "account_url", "environment"):
+    for placeholder in (
+        "project-ref",
+        "your-kibana",
+        "account_url",
+        "environment",
+        "your-tenant",
+    ):
         url = url.replace(f"<{placeholder}>", "x.example")
     url = url.replace("<", "").replace(">", "")
     _own({own_name: {"type": "http", "url": url, "headers": {header: value}}})
@@ -412,6 +447,26 @@ def test_the_own_hosted_entry_the_instructions_describe_starts(
     assert started.config.url == url
     assert _remote_headers(own_name, started.config) == {
         header: value.replace(f"${{{env_var}}}", "not-a-real-key")
+    }
+
+
+def test_the_guides_cloudinary_entry_for_the_eu_names_the_region(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guide = (Path(__file__).parents[1] / "MIGRATING.md").read_text()
+    written = guide[: guide.index('"cloudinary-region": "api-eu"')].rindex("```json\n")
+    config = json.loads(guide[written + len("```json\n") :].split("```")[0])
+    text = load_manifest().servers["cloudinary"].env_instructions or ""
+    for part in ("cloudinary-eu", "cloudinary-region: api-eu", "${CLOUDINARY_EU_URL}"):
+        assert part in text
+    _own(config["mcpServers"])
+    monkeypatch.setenv("CLOUDINARY_EU_URL", "eu")
+    monkeypatch.setenv("CLOUDINARY_US_URL", "us")
+    (started,) = _resolved(project, "cloudinary-eu", "CLOUDINARY_EU_URL").eager_configs
+    assert started.config.url == MOVED["cloudinary"][0]
+    assert _remote_headers("cloudinary-eu", started.config) == {
+        "cloudinary-region": "api-eu",
+        "cloudinary-url": "eu",
     }
 
 
@@ -514,7 +569,9 @@ def test_only_archived_servers_are_labeled_archived() -> None:
         ("snowflake", "env_instructions", "SNOWFLAKE_PASSWORD"),
         ("circleci", "env_instructions", "no longer maintains it"),
         ("elasticsearch", "env_instructions", "Agent Builder privileges"),
-        ("cloudinary", "description", "cannot start as listed"),
+        ("cloudinary", "description", "US region as listed"),
+        ("cloudinary", "env_instructions", "upload, change, rename and delete"),
+        ("coinmarketcap", "env_instructions", "cannot trade or change anything"),
     ],
 )
 def test_an_entry_says_what_a_user_has_to_know(
