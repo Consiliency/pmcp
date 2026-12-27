@@ -474,7 +474,11 @@ def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
         ("aws-mcp", "description", "uses the AWS login it finds on this computer"),
         ("aws-mcp", "env_instructions", "without --read-only to your ~/.mcp.json"),
         ("aws-mcp", "env_instructions", "with the rights of that login"),
-        ("serena", "description", "can change the files of the project"),
+        ("aws-mcp", "env_instructions", '"args": ["--disable-telemetry"]'),
+        ("serena", "description", "in any folder that the agent chooses"),
+        ("serena", "env_instructions", "only in a project where you have set it"),
+        ("serena", "env_instructions", "SERENA_USAGE_REPORTING=false"),
+        ("serena", "env_instructions", "servers.denylist"),
         ("serena", "env_instructions", "read_only: true"),
         ("firebase", "description", "can deploy, change and delete live data"),
         ("firebase", "env_instructions", "firebase-tools@latest login"),
@@ -485,7 +489,11 @@ def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
         ("next-devtools", "description", "needs a running Next.js 16"),
         ("mobile-mcp", "description", "on a real phone"),
         ("mobile-mcp", "env_instructions", "there is no read-only switch"),
+        ("mobile-mcp", "env_instructions", "servers.denylist"),
+        ("mobile-mcp", "env_instructions", "the agent's own description of its goal"),
         ("google-analytics", "description", "read-only as listed"),
+        ("google-analytics", "env_instructions", "GOOGLE_CLOUD_QUOTA_PROJECT"),
+        ("google-analytics", "env_instructions", "has a true value"),
         (
             "google-analytics",
             "env_instructions",
@@ -494,9 +502,6 @@ def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
         ("bigquery-toolbox", "description", "needs BIGQUERY_PROJECT"),
         ("bigquery-toolbox", "description", "queries are billed to your project"),
         ("bigquery-toolbox", "env_instructions", "no build for Linux on ARM"),
-        ("mcp-for-blender", "description", "runs Python code in Blender"),
-        ("mcp-for-blender", "env_instructions", "a guard, not a sandbox"),
-        ("mcp-for-blender", "env_instructions", "Not made by Blender"),
     ],
 )
 def test_an_entry_says_what_the_vendor_limits(name: str, field: str, text: str) -> None:
@@ -633,7 +638,6 @@ def test_storybook_is_the_server_of_the_running_dev_server() -> None:
     [
         ("paypal", {"PAYPAL_ENVIRONMENT": "PRODUCTION"}),
         ("bigquery-toolbox", {"BIGQUERY_READONLY": "false"}),
-        ("mcp-for-blender", {"BLENDER_MCP_SAFE_MODE": "0"}),
     ],
 )
 def test_the_overlay_the_instructions_describe_sets_the_variable(
@@ -3047,11 +3051,6 @@ class TestCatalogAdditions202612:
             "BIGQUERY_PROJECT",
             {"BIGQUERY_READONLY": "true"},
         ),
-        "mcp-for-blender": (
-            ["uvx", "mcp-for-blender"],
-            None,
-            {"BLENDER_MCP_SAFE_MODE": "1"},
-        ),
     }
 
     @staticmethod
@@ -3131,7 +3130,7 @@ class TestCatalogAdditions202612:
             ("deepwiki of a repository", "deepwiki"),
             ("openai api docs", "openai-docs"),
             ("algolia docsearch", "algolia-docsearch"),
-            ("manage aws resources ec2 s3", "aws-mcp"),
+            ("aws documentation", "aws-mcp"),
             ("find symbol references in code", "serena"),
             ("firebase firestore query", "firebase"),
             ("deploy a site to netlify", "netlify"),
@@ -3139,10 +3138,14 @@ class TestCatalogAdditions202612:
             ("test an android app", "mobile-mcp"),
             ("google analytics report", "google-analytics"),
             ("bigquery sql query", "bigquery-toolbox"),
-            ("blender 3d model", "mcp-for-blender"),
             # Requests that other entries answered before.
             ("library documentation lookup", "context7"),
             ("aws knowledge base retrieval", "aws-kb-retrieval"),
+            ("debugging errors", "sentry"),
+            ("docs documentation", "context7"),
+            ("website hosting", "webflow"),
+            ("sql analytics", "clickhouse"),
+            ("data warehouse datasets", "dbt"),
             ("semantic code search", "index-it-mcp"),
             ("kubernetes pods logs", "kubernetes"),
             ("react components", "storybook"),
@@ -3152,6 +3155,21 @@ class TestCatalogAdditions202612:
     def test_a_request_finds_the_entry_for_it(self, query: str, expected: str) -> None:
         result = _keyword_match(query, load_manifest(), detected_clis=set())
         assert result.matched and result.entry_name == expected
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "manage aws resources ec2 s3",
+            "list s3 buckets",
+            "aws lambda function",
+            "deploy a cloudformation stack",
+            "call the aws api",
+        ],
+    )
+    def test_aws_is_not_offered_for_work_on_an_account(self, query: str) -> None:
+        """As listed it runs with --read-only and offers documentation."""
+        server = load_manifest().servers["aws-mcp"]
+        assert _keyword_match_score(query, server.keywords) == 0
 
     def test_a_partial_own_entry_is_added_to_a_local_one(self, tmp_path: Path) -> None:
         text = load_manifest().servers["firebase"].env_instructions or ""
@@ -3181,6 +3199,33 @@ class TestCatalogAdditions202612:
         resolution = self._resolve("deepwiki", entry, tmp_path)
         assert resolution.eager_configs == []
         assert [skip.credential_reason for skip in resolution.skipped] == [reason]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{"mcpServers": {"netlify": {}}}',
+            '{"mcpServers": {"netlify": {"headers": {"A": "b"}}}}',
+            '{"mcpServers": {"netlify": {"command": ["node", "x"]}}}',
+            '{"mcpServers": // not JSON',
+        ],
+    )
+    def test_an_unusable_own_entry_leaves_the_name_to_a_local_one(
+        self, text: str, tmp_path: Path
+    ) -> None:
+        """MIGRATING.md says so: only a hosted server is held back."""
+        path = tmp_path / "own.json"
+        path.write_text(text)
+        resolution = resolve_startup_configs(
+            load_configs(project_root=tmp_path, custom_config_path=path),
+            manifest_servers=load_manifest(project_root=tmp_path).servers,
+            enabled_auto_start=["netlify"],
+            is_auth_available=lambda key: False,
+            project_root=tmp_path,
+        )
+        (started,) = resolution.eager_configs
+        assert isinstance(started.config, LocalMcpServerConfig)
+        argv = self.LOCAL["netlify"][0]
+        assert [started.config.command, *started.config.args] == argv
 
     @pytest.mark.parametrize(
         ("own_env", "expected"),

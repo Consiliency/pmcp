@@ -450,11 +450,6 @@ packages:
     publisher: "PyPI accounts mshustov, peerdb"
     reviewed: "2026-12-26"
     status: ok
-  - package: "mcp-for-blender"
-    registry: pypi
-    publisher: "PyPI accounts ahujasid"
-    reviewed: "2026-12-26"
-    status: ok
   - package: "mcp-grafana"
     registry: pypi
     publisher: "PyPI accounts grafana-machine-learning"

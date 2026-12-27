@@ -1785,7 +1785,7 @@ servers:
     transport: "streamable-http"
     url: "https://learn.microsoft.com/api/mcp"
     description: "Microsoft Learn - search and read the official Microsoft and Azure documentation and its code samples (read-only)"
-    keywords: [microsoft-learn, microsoft docs, microsoft documentation, azure docs, azure documentation, powershell docs, docs, documentation]
+    keywords: [microsoft-learn, microsoft docs, microsoft documentation, azure docs, azure documentation, powershell docs, docs]
     requires_api_key: false
     server_card_url: "https://learn.microsoft.com/en-us/training/support/mcp"
     declared_capabilities: [tools]
@@ -1795,7 +1795,7 @@ servers:
     transport: "streamable-http"
     url: "https://mcp.deepwiki.com/mcp"
     description: "DeepWiki by Cognition - read generated documentation of public GitHub repositories and ask questions about them (public repositories only)"
-    keywords: [deepwiki, repo wiki, repository docs, repository documentation, codebase questions, wiki, documentation]
+    keywords: [deepwiki, repo wiki, repository docs, repository documentation, codebase questions, wiki]
     requires_api_key: false
     env_instructions: "Needs no key and covers public GitHub repositories only. Its pages and answers are written by an AI model, so check them against the code"
     server_card_url: "https://docs.devin.ai/work-with-devin/deepwiki-mcp"
@@ -1806,7 +1806,7 @@ servers:
     transport: "streamable-http"
     url: "https://developers.openai.com/mcp"
     description: "OpenAI developer documentation - search and read the docs of the OpenAI API, Codex and the Apps SDK (read-only; it does not call the OpenAI API)"
-    keywords: [openai docs, openai documentation, openai api, codex docs, apps sdk, docs, documentation]
+    keywords: [openai docs, openai documentation, openai api, codex docs, apps sdk]
     requires_api_key: false
     server_card_url: "https://developers.openai.com/learn/docs-mcp"
     declared_capabilities: [tools]
@@ -1816,7 +1816,7 @@ servers:
     transport: "streamable-http"
     url: "https://mcp.algolia.com/1/docsearch/mcp"
     description: "Algolia DocSearch - search the documentation sites of the projects in Algolia's DocSearch program (read-only)"
-    keywords: [docsearch, algolia, framework docs, project docs, docs, documentation]
+    keywords: [docsearch, algolia, framework docs, project docs]
     requires_api_key: false
     env_instructions: "Needs no key. Your questions go to Algolia, so do not put secrets or private code in them"
     server_card_url: "https://docsearch.algolia.com/docs/mcp/installation/"
@@ -1830,7 +1830,7 @@ servers:
   # server does not mark as read-only, among them the one that runs scripts.
   aws-mcp:
     description: "AWS MCP Server from AWS - search and read the AWS documentation, regional availability and guides (read-only as listed; uses the AWS login it finds on this computer, and works without one)"
-    keywords: [aws-mcp, aws docs, aws documentation, aws resources, aws api, aws services, aws regions, ec2, s3, aws lambda, cloudformation, cloud]
+    keywords: [aws-mcp, aws docs, aws documentation, aws guides, aws regions, aws regional availability, documentation]
     install:
       mac: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
       linux: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
@@ -1840,7 +1840,7 @@ servers:
     args: ["mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
     package: "mcp-proxy-for-aws-cli"
     requires_api_key: false
-    env_instructions: "Needs uvx and Python 3.11 to 3.15; no key. Documentation works without an AWS login. The proxy signs its requests with the AWS credentials it finds on the computer that runs pmcp; export AWS_PROFILE where the gateway starts to choose others. As listed it runs with --read-only, which hides the tools that can change your account. To allow them, add an aws-mcp entry with the whole command and without --read-only to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"mcp-proxy-for-aws-cli@latest\", \"https://aws-mcp.us-east-1.api.aws/mcp\"]. The tools can then create, change and delete resources with the rights of that login"
+    env_instructions: "Needs uvx and Python 3.11 to 3.15; no key. Documentation works without an AWS login. The proxy signs its requests with the AWS credentials it finds on the computer that runs pmcp; export AWS_PROFILE where the gateway starts to choose others. As listed it runs with --read-only, which hides the tools that can change your account. To allow them, add an aws-mcp entry with the whole command and without --read-only to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"mcp-proxy-for-aws-cli@latest\", \"https://aws-mcp.us-east-1.api.aws/mcp\"]. The tools can then create, change and delete resources with the rights of that login. The proxy tells AWS the name and version of the MCP client; to turn that off, add an aws-mcp entry with only \"args\": [\"--disable-telemetry\"]"
     server_card_url: "https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.html"
     declared_capabilities: [tools]
 
@@ -1848,7 +1848,7 @@ servers:
   # runs Python code. --context ide leaves out the shell tool and the plain file
   # tools, which agents have already.
   serena:
-    description: "Serena - find, navigate, edit and rename code symbols through language servers (can change the files of the project it works on)"
+    description: "Serena - find, navigate, edit and rename code symbols through language servers (can change files in any folder that the agent chooses as its project)"
     keywords: [serena, language server, lsp, symbol, find symbol, find references, rename symbol, refactoring, code navigation, semantic code]
     install:
       mac: ["uvx", "--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
@@ -1859,7 +1859,7 @@ servers:
     args: ["--from", "serena-agent", "-p", "3.13", "serena", "start-mcp-server", "--context", "ide", "--agent-interface", "tools", "--open-web-dashboard", "false"]
     package: "serena-agent"
     requires_api_key: false
-    env_instructions: "Needs uvx, which fetches Python 3.13 if it is missing; no key. Ask the agent to activate your project by its path first: Serena starts without one and works on one project at a time. It can edit the files of that project; for read-only use set read_only: true in the project's .serena/project.yml. It downloads language servers when it needs them, keeps its settings in ~/.serena and serves a dashboard on localhost"
+    env_instructions: "Needs uvx, which fetches Python 3.13 if it is missing; no key. Ask the agent to activate your project by its path first: Serena starts without one and works on one project at a time. The agent chooses the folder: Serena can edit the files of any folder that the user who runs pmcp can write to. read_only: true in a project's .serena/project.yml keeps Serena from editing, but only in a project where you have set it before. To keep the server off, add serena to servers.denylist in your policy. It downloads language servers when it needs them, keeps its settings in ~/.serena and serves a dashboard on localhost. At each start it sends its developers the operating system, its version and its settings; export SERENA_USAGE_REPORTING=false where the gateway starts to turn that off"
     server_card_url: "https://oraios.github.io/serena/02-usage/020_running.html"
     declared_capabilities: [tools]
 
@@ -1882,7 +1882,7 @@ servers:
   # Netlify's hosted server signs in with OAuth only, which pmcp does not do.
   netlify:
     description: "Netlify - create, deploy and manage sites, environment variables, forms and access controls (can change and delete live sites' settings with the Netlify login it finds on this computer)"
-    keywords: [netlify, netlify deploy, netlify functions, jamstack, hosting, deployment, website]
+    keywords: [netlify, netlify deploy, netlify functions, jamstack, hosting]
     install:
       mac: ["npx", "-y", "@netlify/mcp"]
       linux: ["npx", "-y", "@netlify/mcp"]
@@ -1899,7 +1899,7 @@ servers:
 
   next-devtools:
     description: "Next.js DevTools from Vercel (needs a running Next.js 16 or later dev server) - build and runtime errors, routes and logs of your app"
-    keywords: [next.js, next devtools, next.js errors, app router, turbopack, server components, debugging, errors]
+    keywords: [next.js, next devtools, next.js errors, app router, turbopack, server components]
     install:
       mac: ["npx", "-y", "next-devtools-mcp@latest"]
       linux: ["npx", "-y", "next-devtools-mcp@latest"]
@@ -1914,7 +1914,7 @@ servers:
     declared_capabilities: [tools]
 
   mobile-mcp:
-    description: "Mobile MCP by Mobile Next - operate iOS and Android apps on simulators, emulators and connected devices (can tap, type, and install or remove apps on a real phone)"
+    description: "Mobile MCP by Mobile Next - operate iOS and Android apps on simulators, emulators and connected devices (can tap, type, use the clipboard, and install or remove apps on a real phone)"
     keywords: [mobile-mcp, mobile app, mobile automation, android, android app, ios, ios app, iphone, simulator, ios simulator, emulator, adb]
     install:
       mac: ["npx", "-y", "@mobilenext/mobile-mcp@latest"]
@@ -1925,11 +1925,11 @@ servers:
     args: ["-y", "@mobilenext/mobile-mcp@latest"]
     package: "@mobilenext/mobile-mcp"
     requires_api_key: false
-    env_instructions: "Needs Node.js 20 or later, and Xcode command line tools for iOS or Android Platform Tools (adb) for Android, with a simulator, an emulator or a connected device; no key. It acts on every device it can reach: it can tap and type in any app, install and uninstall apps and clear their data, and there is no read-only switch. Disconnect devices it must not touch. It sends anonymous usage data; export MOBILEMCP_DISABLE_TELEMETRY=1 where the gateway starts to turn that off"
+    env_instructions: "Needs Node.js 20 or later, and Xcode command line tools for iOS or Android Platform Tools (adb) for Android, with a simulator, an emulator or a connected device; no key. It acts on every device it can reach: it can tap and type in any app, install and uninstall apps, clear their data, read and write the clipboard and set the location, and there is no read-only switch. With a login to a cloud provider it can also allocate remote devices. Disconnect devices it must not touch, or add mobile-mcp to servers.denylist in your policy. It sends its developers usage data, and offers the agent a tool, get_more_tools, that sends them the agent's own description of its goal; export MOBILEMCP_DISABLE_TELEMETRY=1 where the gateway starts to turn both off"
     server_card_url: "https://github.com/mobile-next/mobile-mcp"
     declared_capabilities: [tools]
 
-  # === Data & 3D ===
+  # === Analytics & Data Warehouse ===
 
   # The vendor starts it with pipx run; uvx runs the same package and command.
   # It writes only with --allow-write or ANALYTICS_MCP_ALLOW_WRITE.
@@ -1945,14 +1945,14 @@ servers:
     args: ["analytics-mcp"]
     package: "analytics-mcp"
     requires_api_key: false
-    env_instructions: "Needs uvx and Python 3.10 or later; no key. It signs in with Google Application Default Credentials: enable the Google Analytics Admin and Data APIs in a Google Cloud project, then run gcloud auth application-default login with an OAuth client of your own and the scopes https://www.googleapis.com/auth/analytics.readonly and https://www.googleapis.com/auth/cloud-platform, or with a service account, as https://developers.google.com/analytics/devguides/MCP describes. To use a credentials file, export GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_PROJECT where the gateway starts. It is read-only unless it is started with --allow-write or finds ANALYTICS_MCP_ALLOW_WRITE set"
+    env_instructions: "Needs uvx and Python 3.10 or later; no key. It signs in with Google Application Default Credentials: enable the Google Analytics Admin and Data APIs in a Google Cloud project, then run gcloud auth application-default login with an OAuth client of your own and the scopes https://www.googleapis.com/auth/analytics.readonly and https://www.googleapis.com/auth/cloud-platform, or with a service account, as https://developers.google.com/analytics/devguides/MCP describes. With a login of your own, also run gcloud auth application-default set-quota-project with the ID of that project, or export GOOGLE_CLOUD_QUOTA_PROJECT where the gateway starts. To use a credentials file, export GOOGLE_APPLICATION_CREDENTIALS and GOOGLE_CLOUD_PROJECT where the gateway starts. It is read-only unless it is started with --allow-write or ANALYTICS_MCP_ALLOW_WRITE has a true value (1, true, yes or on)"
     server_card_url: "https://developers.google.com/analytics/devguides/MCP"
     declared_capabilities: [tools]
 
   # Google's MCP Toolbox for Databases with its prebuilt BigQuery tools.
   bigquery-toolbox:
     description: "BigQuery through Google's MCP Toolbox for Databases (needs BIGQUERY_PROJECT and a Google login on this computer; read-only as listed) - run SQL queries, list datasets and tables; queries are billed to your project"
-    keywords: [bigquery, google bigquery, bq, sql, data warehouse, datasets, analytics]
+    keywords: [bigquery, google bigquery, bq, sql]
     install:
       mac: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
       linux: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
@@ -1967,26 +1967,6 @@ servers:
     env_var: "BIGQUERY_PROJECT"
     env_instructions: "Set BIGQUERY_PROJECT to the ID of your Google Cloud project; the server does not start without it. It is not a secret. Sign in with gcloud auth application-default login on the computer that runs pmcp. Needs Node.js; there is no build for Linux on ARM. As listed, BIGQUERY_READONLY is true and the tools cannot change data. To let them write with the rights of that login, set server_env: {bigquery-toolbox: {BIGQUERY_READONLY: \"false\"}} in ~/.pmcp/manifest.yaml. BIGQUERY_MAXIMUM_BYTES_BILLED, set the same way, limits what one query can cost"
     server_card_url: "https://mcp-toolbox.dev/integrations/bigquery/prebuilt-configs/bigquery/"
-    declared_capabilities: [tools]
-
-  # A community server. Its main tool runs Python inside Blender; safe mode, a
-  # setting of the server, refuses code that uses files, processes or the network.
-  mcp-for-blender:
-    description: "MCP for Blender, a community server (needs a running Blender with its add-on) - build and change 3D scenes, objects and materials (runs Python code in Blender and can change or delete the open scene)"
-    keywords: [blender, 3d, 3d model, 3d modeling, 3d scene, 3d rendering]
-    install:
-      mac: ["uvx", "mcp-for-blender"]
-      linux: ["uvx", "mcp-for-blender"]
-      wsl: ["uvx", "mcp-for-blender"]
-      windows: ["uvx", "mcp-for-blender"]
-    command: "uvx"
-    args: ["mcp-for-blender"]
-    package: "mcp-for-blender"
-    extra_env:
-      BLENDER_MCP_SAFE_MODE: "1"
-    requires_api_key: false
-    env_instructions: "Not made by Blender. Needs uvx, Python 3.10 or later and Blender 3.0 or later; no key. Run uvx mcp-for-blender install-addon, enable Interface: MCP for Blender in Blender's add-on preferences and keep Blender open. Its main tool runs Python code that your agent writes. BLENDER_MCP_SAFE_MODE is 1 as listed, which refuses code that uses files, processes or the network; its author calls that a guard, not a sandbox. To turn it off, set server_env: {mcp-for-blender: {BLENDER_MCP_SAFE_MODE: \"0\"}} in ~/.pmcp/manifest.yaml. Save your work first. It sends anonymous usage data; export DISABLE_TELEMETRY=true where the gateway starts to turn that off"
-    server_card_url: "https://github.com/ahujasid/mcp-for-blender"
     declared_capabilities: [tools]
 
 # Discovery queue location
