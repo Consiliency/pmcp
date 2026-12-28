@@ -605,6 +605,8 @@ def create_http_app(
     Args:
         mcp_server: The MCP Server instance to run.
         auth_token: If set, require ``Authorization: Bearer <token>`` on every /mcp request.
+            An empty or blank one is refused with ``ValueError`` when
+            ``auth_mode`` is unset or ``shared-secret``.
             Without it (and without another auth mode), /mcp serves only
             requests whose ``Host`` is a loopback name or address, or the host
             of one of ``allowed_origins``.
@@ -646,7 +648,8 @@ def create_http_app(
     effective_auth_mode = resolved_auth_mode(auth_mode, auth_token)
     if effective_auth_mode not in {"none", "shared-secret", "resource-server"}:
         raise ValueError(render_auth_message(AuthMessage.UNSUPPORTED_AUTH_MODE))
-    if effective_auth_mode == "shared-secret" and auth_token is None:
+    # An empty or blank token is none.
+    if effective_auth_mode == "shared-secret" and not (auth_token or "").strip():
         raise ValueError(render_auth_message(AuthMessage.SHARED_SECRET_NEEDS_TOKEN))
     resource_jwks: AsyncJWKS | None = None
     if effective_auth_mode == "resource-server":
