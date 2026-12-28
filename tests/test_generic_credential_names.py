@@ -1832,7 +1832,7 @@ def test_an_overlay_key_is_enough_next_to_a_projects_old_entry(
     assert all(answer.ok for answer in answers)
     assert {env[generic] for _argv, env in box.spawns()} == {OWN}
     # It named the stored key's variable, which its program does not get.
-    assert f"the program gets it as {generic} only" in caplog.text
+    assert "only under the name that the catalog's program reads" in caplog.text
     assert name in [c.name for c in _startup(box, name).eager_configs]
 
 

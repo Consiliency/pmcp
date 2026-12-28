@@ -1642,8 +1642,8 @@ def _keep_generic_marking(
         logger.warning(
             f"{overlay} names another variable for the key of "
             f"{_server_label(entry.name)}: ignored. A project's overlay cannot "
-            f"choose the key, and the program gets it as {shipped.env_var} only. "
-            "An entry for something else needs a name of its own"
+            "choose the key, and the program gets it only under the name that the "
+            "catalog's program reads. An entry for something else needs a name of its own"
         )
     return replace(
         entry,
