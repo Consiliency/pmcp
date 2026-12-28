@@ -82,7 +82,7 @@ from pmcp.validation import (
     is_valid_package_version,
     parse_package_spec,
 )
-from pmcp.manifest.loader import load_manifest
+from pmcp.manifest.loader import ServerConfig, load_manifest
 from pmcp.manifest.refresher import DEFAULT_CACHE_DIR
 from pmcp.parsing import load_json, load_json_file
 from pmcp.child_output import run_captured, run_echoed
@@ -98,6 +98,7 @@ from pmcp.types import ResolvedServerConfig, StartupPolicyOperation
 
 if TYPE_CHECKING:
     from pmcp.policy.policy import PolicyManager
+    from pmcp.servers_off import ServersOff
 
 from logging.handlers import RotatingFileHandler
 
@@ -1217,9 +1218,15 @@ Used only when the flag is not given:
         "names", nargs="+", metavar="NAME", help="Catalog name of a server"
     )
 
-    trust_subparsers.add_parser(
+    trust_list_servers_parser = trust_subparsers.add_parser(
         "list-servers",
-        help="List the catalog servers that need an approval, on and off",
+        help="Show the catalog servers that you seem to use and that are off, with "
+        "the command that allows them, and those you allowed",
+    )
+    trust_list_servers_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Also list every other catalog server that is off, with what it can do",
     )
 
     trust_revoke_server_parser = trust_subparsers.add_parser(
@@ -1383,7 +1390,7 @@ async def run_refresh(args: argparse.Namespace) -> None:
             print("Run 'pmcp refresh --server <name>' to see why.")
         if off:
             print(f"\nNot refreshed: {len(off)} servers are off until you allow them.")
-            print("Run 'pmcp trust list-servers' to see them.")
+            print("Run 'pmcp trust list-servers --all' to see them.")
 
         if shown or cache_path.exists():
             print(f"\nCache saved to: {cache_path}")
@@ -1473,7 +1480,7 @@ async def run_update(args: argparse.Namespace) -> None:
             print(_format_update_result(item))
         if servers_off:
             print(f"\nNot updated: {servers_off} servers are off until you allow them.")
-            print("Run 'pmcp trust list-servers' to see them.")
+            print("Run 'pmcp trust list-servers --all' to see them.")
     finally:
         await client_manager.disconnect_all()
 
@@ -3043,6 +3050,24 @@ async def run_doctor(args: argparse.Namespace) -> None:
         )
     )
 
+    from pmcp.servers_off import servers_off_message
+
+    try:
+        off = _servers_off(args)
+    except Exception as exc:  # the other checks say what is wrong
+        checks.append(("servers", "warn", f"Not checked: {exception_text(exc)}"))
+    else:
+        if off.unread:
+            text = f"Could not read {', '.join(off.unread)}: servers can be missing."
+            checks.append(("servers", "warn", text))
+        if off.in_use:
+            checks.append(("servers", "warn", servers_off_message(off.in_use)))
+        elif apart := sorted({*off.unsure, *off.project_key}):
+            text = f"Off, with a key that may be for something else: {', '.join(apart)}"
+            checks.append(("servers", "ok", f"{text} (see pmcp trust list-servers)"))
+        elif not off.unread:
+            checks.append(("servers", "ok", "No server that you seem to use is off."))
+
     remote_checks = collect_remote_header_diagnostics(
         config_data, args.project if hasattr(args, "project") else None
     )
@@ -3743,10 +3768,9 @@ def _format_trust_record(rec: trust_store.TrustRecord) -> str:
     )
 
 
-def _name_marked_servers(content: bytes) -> None:
-    """Print the marked catalog servers a project file defines, by name, address
-    or package. Approving the file turns them on, so this comes before that."""
-    from pmcp.manifest.loader import ServerConfig
+def _marked_in_file(content: bytes) -> list[tuple[str, ServerConfig]]:
+    """The marked catalog servers a project file defines, by name, address or
+    package: the entry's name and the catalog's server."""
     from pmcp.parsing import load_json, load_yaml
 
     def words(value: object) -> list[str]:
@@ -3758,8 +3782,8 @@ def _name_marked_servers(content: bytes) -> None:
         try:
             data = load_yaml(content, source="project file")
         except ValueError:
-            return  # pmcp will load nothing from it either
-    found: list[str] = []
+            return []  # pmcp will load nothing from it either
+    found: list[tuple[str, ServerConfig]] = []
     # `.mcp.json` and the manifest overlay. An entry pmcp cannot use may be named
     # too; an empty one leaves its name to the catalog.
     for section in ("mcpServers", "servers"):
@@ -3783,13 +3807,13 @@ def _name_marked_servers(content: bytes) -> None:
                 args=args,
                 url=str(raw["url"]) if raw.get("url") else None,
             )
-            for server in marked_catalog_servers(entry):
-                same = "" if entry.name == server.name else f" ({server.name})"
-                why = server.risk.why if server.risk else ""
-                found.append(f"  {operator_safe(entry.name)}{same}: {why}")
-    if found:
-        print("This also turns on servers that pmcp keeps off until you allow them:")
-        print("\n".join(found))
+            found += [(entry.name, server) for server in marked_catalog_servers(entry)]
+    return found
+
+
+def _marked_name(entry_name: str, server: ServerConfig) -> str:
+    same = "" if entry_name == server.name else f" ({server.name})"
+    return f"{operator_safe(entry_name)}{same}"
 
 
 def _run_trust_approve(args: argparse.Namespace) -> None:
@@ -3806,7 +3830,12 @@ def _run_trust_approve(args: argparse.Namespace) -> None:
     # which `run_trust` maps to a non-zero exit -- the same contract as the
     # served/cwd residency guard in `trust_store_path`).
     trust_store.assert_store_outside_path_checkout(path)
-    _name_marked_servers(content)
+    # Approving the file turns these on, so this comes before that.
+    if marked := _marked_in_file(content):
+        print("This also turns on servers that pmcp keeps off until you allow them:")
+        for name, server in marked:
+            why = server.risk.why if server.risk else ""
+            print(f"  {_marked_name(name, server)}: {why}")
     rec = trust_store.record(
         path, content, trust_store.PROJECT_SCOPE, trust_store.APPROVED
     )
@@ -3937,14 +3966,131 @@ def _run_trust_approve_server(args: argparse.Namespace) -> None:
     print(f"Stored in {operator_safe(str(store))}, for every version of the server")
 
 
+def _servers_off(args: argparse.Namespace) -> "ServersOff":
+    """What `find_servers_off` says for the gateway that would start from here."""
+    from pmcp.config.loader import load_disabled_auto_start, load_enabled_auto_start
+    from pmcp.identity import filter_self_references
+    from pmcp.policy.policy import PolicyManager
+    from pmcp.servers_off import find_servers_off
+
+    args = argparse.Namespace(**vars(args))  # a caller's own stay as given
+    resolve_env_config_and_policy(args)
+    project, config = getattr(args, "project", None), getattr(args, "config", None)
+    try:
+        policy = PolicyManager(getattr(args, "policy", None), project_root=project)
+    except Exception:  # noqa: BLE001 - `pmcp doctor` and the gateway say what is wrong
+        policy = None
+    configs = filter_self_references(
+        load_configs(project_root=project, custom_config_path=config)
+    )
+    return find_servers_off(
+        load_manifest(),
+        configs,
+        load_enabled_auto_start(project, custom_config_path=config)
+        - load_disabled_auto_start(project, custom_config_path=config),
+        policy=policy,
+        project_root=project,
+    )
+
+
+def _print_earlier_approvals() -> None:
+    """The other approvals that let a marked server start, and how to withdraw
+    them: project files, and packages for a server that an agent registers."""
+    lines: list[str] = []
+    files: list[trust_store.TrustRecord] = []
+    packages: list[package_approvals.PackageApproval] = []
+    try:
+        files = trust_store.list_records()
+    except trust_store.TrustStoreError as exc:
+        print(f"\nApproved files are not listed: {exception_text(exc)}")
+    try:
+        packages = package_approvals.list_package_approvals()
+    except trust_store.TrustStoreError as exc:
+        print(f"\nApproved packages are not listed: {exception_text(exc)}")
+    for rec in files:
+        path = rec.absolute_path
+        try:
+            content = path.read_bytes() if path.is_file() else b""
+        except OSError:
+            continue
+        if not trust_store.is_approved(path, content, project_root=path.parent):
+            continue  # changed since: the approval counts for nothing now
+        if marked := _marked_in_file(content):
+            names = ", ".join(_marked_name(*found) for found in marked)
+            shown = operator_safe(str(path))
+            lines.append(f"{shown} turns on {names}\n    pmcp trust revoke {shown}")
+    for package in packages:
+        entry = ServerConfig("", "", [], {}, "", [], package=package.name)
+        servers = ", ".join(server.name for server in marked_catalog_servers(entry))
+        if servers and package.decision == package_approvals.APPROVED:
+            spec = operator_safe(f"{package.name}@{package.resolved_version}")
+            keys = ", ".join(operator_safe(key) for key in package.env_vars or ())
+            lines.append(
+                f"{spec} can start for an agent ({servers})"
+                + (f", with the keys {keys}" if keys else "")
+                + "\n"
+                f"    pmcp trust revoke-package {spec}"
+            )
+    if lines:
+        print("\nOn by an approval of a file or package, with the command that ends it")
+        print("(then call gateway.refresh, or restart pmcp):")
+        for line in lines:
+            print(f"  {line}")
+
+
 def _run_trust_list_servers(args: argparse.Namespace) -> None:
-    """Print the marked catalog servers: first those that are on."""
-    approved = server_approvals.server_approvals()
+    """Print the marked catalog servers: first those that are off and in use."""
+    from pmcp.servers_off import approve_command
+
+    approved: dict[str, server_approvals.ServerApproval] = {}
+    unusable: str | None = None
+    try:
+        approved = server_approvals.server_approvals()
+    except trust_store.TrustStoreError as exc:
+        unusable = exception_text(exc)
     marked = _marked_servers()
-    print("On:" if approved else "No server approvals.")
+    off = _servers_off(args)
+    if off.in_use:
+        print("Off, and you seem to use them:")
+        for name, why in off.in_use.items():
+            print(f"  {name}: {marked[name]} ({why})")
+        print("To allow them, run this without the names you do not use:")
+        print(f"  {approve_command(off.in_use)}")
+    elif not (off.unsure or off.project_key or off.unread):
+        print("No server that you seem to use is off.")
+    if off.unsure:
+        print(
+            "\nOff, with a key that could also be for something else. Allow only those"
+        )
+        print("you use:")
+        for key in sorted(set(off.unsure.values())):
+            names = [name for name, its_key in off.unsure.items() if its_key == key]
+            print(f"  {key} could also belong to: {', '.join(names)}")
+    if off.project_key:
+        print(
+            "\nOff, with a key only in this project's files. Allow them only if you use"
+        )
+        print("them; the key may be for the project's own app:")
+        for name, key in off.project_key.items():
+            print(f"  {name}: {marked[name]} ({key})")
+    if (off.unsure or off.project_key) and not off.in_use:
+        print("\nTo allow one: pmcp trust approve-server NAME")
+    if off.unread:
+        print(f"\nCould not read {', '.join(off.unread)}: servers can be missing here.")
+    print("\npmcp cannot recognise a server that needs no key and that only tool calls")
+    print("started, such as git: its next use answers with the command that allows it.")
+
+    if unusable:
+        print(f"\nApproved servers are not listed, and none counts: {unusable}")
+    else:
+        print("\nOn:" if approved else "\nNo server approvals.")
     for name, rec in approved.items():
         why = marked.get(name, "No server of this pmcp's catalog needs it.")
         print(f"  {operator_safe(name)}  {rec.recorded_at.isoformat()}  {why}")
+    _print_earlier_approvals()
+    if not args.all:
+        print("\nEvery server of this kind that is off: pmcp trust list-servers --all")
+        return
     print("\nOff until you run pmcp trust approve-server NAME:")
     for name in sorted(set(marked) - set(approved)):
         print(f"  {name}  {marked[name]}")
