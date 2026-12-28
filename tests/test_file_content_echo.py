@@ -506,6 +506,9 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     + "; the in-process branch is reported only because the walk is "
     "flow-insensitive and reuses the names `s` and `p`",
     ("cli.py", "run_auth_connect", "print"): _GATEWAY_ANSWER + _WRAPPED,
+    ("cli.py", "run_auth_connect", "_print_provision(provision)"): (
+        _GATEWAY_ANSWER + _WRAPPED
+    ),
     ("cli.py", "run_auth_acknowledge", "print"): _GATEWAY_ANSWER + _WRAPPED,
     ("cli.py", "run_update", "print"): _GATEWAY_ANSWER + _WRAPPED,
     ("cli.py", "_run_trust_list", "print"): (
