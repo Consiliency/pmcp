@@ -636,6 +636,9 @@ Claude uses: gateway.invoke {
 Returns: Screenshot of google.com
 ```
 
+`playwright` is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them). The
+first call answers with the command: `pmcp trust approve-server playwright`.
+
 ## Architecture
 
 ```
@@ -1261,13 +1264,20 @@ or delete your data, or reach widely into your computer: for example `playwright
 `slack` and `stripe`. Each of them stays off until you allow it once:
 
 ```bash
+pmcp trust list-servers                       # those you seem to use, and what is on
 pmcp trust approve-server playwright github   # one or more names
-pmcp trust list-servers                       # which are on and which are off
 pmcp trust revoke-server github               # then gateway.refresh, or restart pmcp
 ```
 
 `approve-server` prints what each server can do. It works at once, without a restart, and for
 every version of the server. The other catalog servers, such as `context7`, need no approval.
+
+`list-servers` shows the servers that are off and that you seem to use, with one finished command.
+It finds them by what `gateway.provision` installed, by `autoStart`, and by the keys in pmcp's
+store, `~/.env` and the environment; it prints names, never values. A key only in the project's
+files is shown apart. It also shows the project files and packages you approved that let such a
+server start, with the command that withdraws each. `--all` lists every server that is off. The
+log at start and `pmcp doctor` show the same command.
 
 - **Agents:** when an agent asks for a server that is off, the answer says what the server can
   do and which command turns it on, and tells the agent not to run it. It also has the fields
@@ -1346,7 +1356,7 @@ gateway.config_status({})
 gateway.get_startup_policy({})
 gateway.set_startup_policy({
   "operation": "add",
-  "names": ["playwright"],
+  "names": ["context7"],
   "source": "project"
 })
 ```
@@ -2224,8 +2234,8 @@ The same policy is available locally from the CLI:
 ```bash
 pmcp config status --json
 pmcp config startup-policy
-pmcp config set-startup-policy add playwright --source project
-pmcp config set-startup-policy add playwright --source project --apply
+pmcp config set-startup-policy add context7 --source project
+pmcp config set-startup-policy add context7 --source project --apply
 ```
 
 CLI mutation previews by default. `--apply` is required before writing.
@@ -3162,7 +3172,7 @@ pmcp logs --server github       # Filter by server name
 # Regenerate the cached tool descriptions the gateway uses for offline discovery
 # (default cache dir: .mcp-gateway, relative to the current directory)
 pmcp refresh
-pmcp refresh --server github    # Refresh specific server
+pmcp refresh --server context7  # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
 pmcp refresh --check-versions   # Report newer package versions without refreshing
                                 # (honours --cache-dir; a server whose package cannot
@@ -3170,7 +3180,7 @@ pmcp refresh --check-versions   # Report newer package versions without refreshi
                                 #  --server NAME checks only that one)
 
 # Update subordinate MCP server packages (needs a running HTTP gateway at PMCP_GATEWAY_URL)
-pmcp update github
+pmcp update context7
 pmcp update --all --json
 
 # Upgrade pmcp itself (detects uv tool vs pip --user)
@@ -3229,7 +3239,7 @@ pmcp trust approve-package @acme/example-server@1.4.2  # a discovered package, o
 pmcp trust list-packages
 pmcp trust revoke-package @acme/example-server         # every version, or name@version for one
 pmcp trust approve-server playwright                   # a catalog server that is off until you allow it
-pmcp trust list-servers
+pmcp trust list-servers                                # those off that you seem to use; --all for all
 pmcp trust revoke-server playwright
 ```
 
@@ -3634,7 +3644,8 @@ lists the keys your configured servers require and which are missing.
 # Set the key in the shell that starts pmcp...
 export GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...
 
-# ...or store it through a running HTTP gateway (prompts for the value)
+# ...or store it through a running HTTP gateway (prompts for the value). `github` is off
+# until you allow it, so run this first: pmcp trust approve-server github
 pmcp auth connect github --scope user
 ```
 

@@ -279,10 +279,10 @@ async def test_auto_start_at_launch(
     with caplog.at_level(logging.WARNING):
         await gateway.initialize()
     assert started == described == ["control"]
-    skipped = [m for m in caplog.messages if m.startswith("Skipping startup entry")]
-    assert len(skipped) == 1 and WHY in skipped[0]
-    # The log is for the person who runs pmcp.
-    assert f"run: {COMMAND}" in skipped[0] and "yourself" not in skipped[0]
+    # One line for all of them, for the person who runs pmcp.
+    (said,) = [m for m in caplog.messages if "off until" in m]
+    assert f"run: {COMMAND} (" in said and "yourself" not in said
+    assert not [m for m in caplog.messages if m.startswith("Skipping startup entry")]
     # It stays known, so a call after the approval starts it.
     assert "marked" in gateway._client_manager._lazy_configs
     tools = gateway._gateway_tools
@@ -1355,7 +1355,7 @@ def test_approve_list_and_revoke(capsys: pytest.CaptureFixture[str]) -> None:
     assert whys["github"] in out and whys["playwright"] in out
     assert set(server_approvals.server_approvals()) == {"github", "playwright"}
 
-    _run("trust", "list-servers")
+    _run("trust", "list-servers", "--all")
     on, off = capsys.readouterr().out.split("Off until")
     assert "github" in on and "playwright" in on
     assert "  stripe  " in off and "  playwright  " not in off

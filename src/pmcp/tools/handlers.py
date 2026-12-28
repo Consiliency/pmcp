@@ -84,13 +84,12 @@ from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.modern import ModernPeerConfig, effective_modern_peer
 from pmcp.config.loader import (
     begin_config_report_cycle,
-    startup_skip_level,
-    startup_skip_message,
     registry_allow_private_from_config,
     StartupObservationSnapshot,
     StartupResolution,
     StartupSkipReason,
     build_startup_observation_snapshot,
+    log_startup_skips,
     config_sources_usable,
     configured_requires_credential,
     get_startup_policy,
@@ -3525,11 +3524,7 @@ class GatewayTools:
                 f"credential_unavailable={counts['credential_unavailable']}, "
                 f"unknown_auto_start={counts['unknown_auto_start']}"
             )
-            for skipped in resolution.skipped:
-                logger.log(
-                    startup_skip_level(skipped),
-                    startup_skip_message("refresh", skipped),
-                )
+            log_startup_skips(logger, "refresh", resolution.skipped)
 
             pending_requests = self._client_manager.get_pending_requests()
             pending_seen = len(pending_requests)

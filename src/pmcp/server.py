@@ -87,10 +87,9 @@ from pmcp.client.result_guard import UnsupportedResult
 from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.config.guidance import GuidanceConfig, load_guidance_config
 from pmcp.config.loader import (
-    startup_skip_level,
-    startup_skip_message,
     build_startup_observation_snapshot,
     is_legacy_manifest_auto_start_enabled,
+    log_startup_skips,
     load_configs,
     load_disabled_auto_start,
     load_enabled_auto_start,
@@ -138,6 +137,7 @@ from pmcp.scoped_advisor_audit import (
 )
 from pmcp.skills.upstream import FirstPartyRoute, SkillsStatus
 from pmcp.subscriptions import BusCatalogEventSink
+from pmcp.servers_off import ServersOff, find_servers_off
 from pmcp.summary import generate_capability_summary
 from pmcp.sdk_rejections import (
     PMCP_HANDLER_MARK,
@@ -2080,10 +2080,21 @@ class GatewayServer:
             f"credential_unavailable={counts['credential_unavailable']}, "
             f"unknown_auto_start={counts['unknown_auto_start']}"
         )
-        for skipped in resolution.skipped:
-            logger.log(
-                startup_skip_level(skipped), startup_skip_message("startup", skipped)
-            )
+        servers_off = ServersOff()
+        if manifest is not None:
+            try:
+                servers_off = find_servers_off(
+                    manifest,
+                    {config.name for config in configs},
+                    enabled_auto_start - disabled_auto_start,
+                    policy=self._policy_manager,
+                    project_root=self._project_root,
+                )
+            except Exception as exc:  # only advice: it must not stop the start
+                logger.warning(
+                    f"Cannot list servers that are off: {type(exc).__name__}"
+                )
+        log_startup_skips(logger, "startup", resolution.skipped, servers_off.in_use)
 
         # Register lazy configs FIRST (before connecting auto-start)
         self._client_manager.register_lazy_configs(resolution.lazy_configs)
@@ -2135,7 +2146,7 @@ class GatewayServer:
                 custom_instructions=self._guidance_config.custom_instructions,
                 is_gateway_tool_allowed=self._policy_manager.is_gateway_tool_allowed,
                 spell_gateway_tools=self._advertised,
-                provisionable_categories=manifest.get_category_summary()
+                provisionable_categories=manifest.get_category_summary(servers_off.all)
                 if manifest
                 else None,
             )
