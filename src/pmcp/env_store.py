@@ -423,6 +423,8 @@ class _RootEntry:
     sources: tuple[tuple[str, object], ...]
     #: The root directory's ``st_ctime_ns`` when the entry was built.
     stamp: object = None
+    #: Every ``(name, value)`` of the files, also one an earlier file hides.
+    pairs: frozenset[tuple[str, str]] = frozenset()
 
 
 _REPO_CREDENTIALS: dict[object, _RootEntry] = {}
@@ -593,6 +595,7 @@ def _build_root_entry(root: Path) -> _RootEntry:
     changed in between is recorded as changed, so the next lookup rebuilds.
     """
     values: dict[str, str] = {}
+    pairs: set[tuple[str, str]] = set()
     sources: list[tuple[str, object]] = []
     stamp = _root_stamp(root)
     # In the home directory, or above it, a `.env` is the operator's own
@@ -619,7 +622,8 @@ def _build_root_entry(root: Path) -> _RootEntry:
                     store_path, describe_ignored_store_env_var(key, store_path.name)
                 )
             values.setdefault(key, value)
-    return _RootEntry(root=root, values=values, sources=tuple(sources), stamp=stamp)
+            pairs.add((key, value))
+    return _RootEntry(root, values, tuple(sources), stamp, frozenset(pairs))
 
 
 def _root_entry(root: Path | None) -> _RootEntry | None:
@@ -1328,7 +1332,8 @@ def credential_value_sourced(
 
 def package_key_values(package: str, variables: Iterable[str]) -> dict[str, str]:
     """The values stored for the npm ``package``, by ``variable``: THE lookup for
-    a server that an agent found. A variable with none is left out.
+    a server that an agent found. A variable with none is left out. For no
+    ``variables`` the store is not read.
 
     Only the user's store counts, as it is now. Nothing else is asked, and the
     plain name never. The value is taken as it is written: a ``${...}`` in it
@@ -1337,8 +1342,10 @@ def package_key_values(package: str, variables: Iterable[str]) -> dict[str, str]
     """
     from pmcp.manifest.loader import is_usable_credential_value
 
+    if not (names := tuple(variables)):
+        return {}
     stored = _read_user_store_live() or {}
-    found = {name: stored.get(storage_name(package, name)) for name in variables}
+    found = {name: stored.get(storage_name(package, name)) for name in names}
     if any(
         value is not None and _is_reference_shaped(value) for value in found.values()
     ):
@@ -1861,7 +1868,13 @@ def _operator_owned_directory(directory: Path) -> bool:
 
 
 def home_dotenv_names() -> frozenset[str]:
-    """The names the operator's ``~/.env`` sets NOW: never their values.
+    """The names the operator's ``~/.env`` sets NOW: never their values."""
+    return frozenset(name for name, _value in _home_dotenv_pairs())
+
+
+def _home_dotenv_pairs() -> set[tuple[str, str]]:
+    """What the operator's ``~/.env`` sets NOW, each value as it is written and
+    as a shell that loads the file has it.
 
     Read from the file, not from this process's environment (whose external
     values hide what the file sets): the file the startup load finds, when it
@@ -1877,7 +1890,7 @@ def home_dotenv_names() -> frozenset[str]:
     home = optional_home_path(".env")
     if home is not None and home not in candidates:
         candidates.append(home)
-    names: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
     for path in candidates:
         if not _operator_owned_directory(path.parent):
             continue  # a repository's: never loaded into the environment
@@ -1886,9 +1899,10 @@ def home_dotenv_names() -> frozenset[str]:
         except (OSError, ValueError) as exc:
             raise CredentialUnavailableError(STORE_UNREADABLE) from exc
         if text is not None:
-            parsed = dotenv_values(stream=io.StringIO(text), interpolate=False)
-            names.update(key for key in parsed if parsed[key] is not None)
-    return frozenset(names)
+            for expand in (False, True):
+                parsed = dotenv_values(stream=io.StringIO(text), interpolate=expand)
+                pairs.update((k, v) for k, v in parsed.items() if v is not None)
+    return pairs
 
 
 def load_discovered_dotenv(path: Path) -> None:
@@ -2594,13 +2608,21 @@ def managed_secret_keys_strict(project: Path | None = None) -> set[str]:
     return keys
 
 
-def _known_key_names(project: Path | None) -> set[str]:
-    """Every name that pmcp knows as the name of a key: a catalog server's, and
-    what ``~/.env`` and the project's files set.
+def _set_in_files(project: Path | None) -> set[tuple[str, str]]:
+    """What ``~/.env`` and the project's files set, without the names no project
+    file may set (``PATH``, a proxy): there a file would decide more than who
+    gets a key."""
+    pairs: set[tuple[str, str]] = set()
+    with contextlib.suppress(CredentialUnavailableError):
+        pairs |= _home_dotenv_pairs()
+    entry = _root_entry(project)
+    if entry is not None:
+        pairs |= entry.pairs
+    return {pair for pair in pairs if repository_may_supply(pair[0])}
 
-    From the two last without the names no project file may set (``PATH``, a
-    proxy): there a file would decide more than who gets a key.
-    """
+
+def _catalog_key_names(project: Path | None) -> set[str]:
+    """Every name that pmcp knows as the name of a catalog server's key."""
     from pmcp.manifest.loader import (
         child_credential_names,
         load_manifest,
@@ -2609,12 +2631,6 @@ def _known_key_names(project: Path | None) -> set[str]:
     from pmcp.remote_auth import collect_remote_header_env_vars
 
     names: set[str] = set()
-    with contextlib.suppress(CredentialUnavailableError):
-        names.update(home_dotenv_names())
-    entry = _root_entry(project)
-    if entry is not None:
-        names.update(entry.values)
-    names = {name for name in names if repository_may_supply(name)}
     servers = list(shipped_servers().values())
     # Without a readable overlay, pmcp's own catalog still counts.
     with contextlib.suppress(Exception):
@@ -2679,7 +2695,8 @@ def sanitized_subprocess_env(
         operator_managed_secret_keys() | pmcp_introduced_keys() | dotenv_sourced_keys()
     )
     if found:
-        strip = strip.union(withheld_from_found(env, _known_key_names(project)))
+        known, files = _catalog_key_names(project), _set_in_files(project)
+        strip = strip.union(withheld_from_found(env, known, files))
     for key in (*strip, *withheld):
         env.pop(key, None)
     if own_env:

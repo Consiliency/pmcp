@@ -2988,17 +2988,18 @@ starts when all the keys in its `env_vars` are stored, and gets all of them. The
 every discovered server that runs this package, whatever its name and version, and to no
 other server. A key that is stored for another server, stands in `~/.env` or a project's
 `.env`, or is exported does not count, and pmcp does not pass it on. `pmcp secrets check`
-lists the package and the name of each key, never its value. Such keys are kept in your
-user store only and cannot be `op://` references.
+lists the package and the name of each stored key, never its value. Such keys are kept in
+your user store only and cannot be `op://` references.
 
 Of the variables in pmcp's own environment, a discovered server does not get those that
 look like a key by their name (`..._TOKEN`, `..._KEY`, `SSH_AUTH_SOCK`), hold a URL with a
-login (proxy settings excepted), start with `PMCP_`, or that pmcp knows as the name of a
-key. It gets the others, so a secret under an ordinary name reaches it. It also runs under
-your account and can read your files: this is not a sandbox.
+login (proxy settings excepted), start with `PMCP_`, are the name of a catalog server's key,
+or have the same value in `~/.env` or a project's file. It gets the others, so a secret under
+an ordinary name can reach it. It also runs under your account and can read your files: this
+is not a sandbox.
 
-A discovered server may declare in `env_vars` only credential-shaped variable names:
-names ending in `_TOKEN`, `_KEY`, `_SECRET`,
+A discovered server may declare in `env_vars` up to 20 names of up to 100 characters each,
+and only credential-shaped ones: names ending in `_TOKEN`, `_KEY`, `_SECRET`,
 `_SECRETS`, `_PASSWORD`, `_CREDENTIAL`, `_CREDENTIALS`, `_PAT`, `_DSN` or `_AUTH`.
 Names that start with `NPM_CONFIG_`, `NODE_`, `COREPACK_`, `YARN_`, `PNPM_` or
 `BUN_` (in any case) and names that affect code loading are refused even when

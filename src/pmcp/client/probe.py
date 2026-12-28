@@ -396,7 +396,6 @@ async def _connection(
                     effective.env,
                     bind_project_root(project_root),
                     withheld=config.withheld_env,
-                    found=config.found,
                 ),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,

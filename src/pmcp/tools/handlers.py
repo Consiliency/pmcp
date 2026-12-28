@@ -419,23 +419,16 @@ _PROVISION_REFUSAL_SUMMARY = {
     ),
     "keys_not_approved": (
         "its npm package is approved, but not for every key it asks for. To approve "
-        "them, run:"
+        "it for these, run:"
     ),
 }
 
-#: Where the refusal of a found server says which keys it asks for.
-_BEFORE_COMMAND = " To approve"
-
-
-def _with_asked_keys(summary: str, keys: Collection[str]) -> str:
-    """The ``summary`` of a refusal with the ``keys`` the server asks for."""
-    if not keys:
-        return summary
-    what, _, command = summary.partition(_BEFORE_COMMAND)
-    return (
-        f"{what} It asks for these keys: {', '.join(keys)}. It gets only values "
-        f"that are stored for this package.{_BEFORE_COMMAND}{command}"
-    )
+#: Said after a remedy whose command names keys; a line of its own, so that the
+#: command can be copied.
+_ASKED_KEYS_NOTE = (
+    "\nThe names after --keys are the keys it asks for. It gets only values that "
+    "are stored for this package."
+)
 
 
 #: How a refused registration names the registry a package is in. The words are
@@ -510,9 +503,9 @@ def _package_refusal(
     summary = _PROVISION_REFUSAL_SUMMARY.get(
         decision.reason, "the provisioning gate refused it."
     )
-    summary = _with_asked_keys(summary, decision.keys)
     message = (
         f"Refused to {verb} {operator_safe(server_name)}: {summary} {decision.remedy}"
+        f"{_ASKED_KEYS_NOTE if decision.keys else ''}"
     )
     return message, ("policy_denied" if decision.reason == "denied" else "unknown")
 
@@ -8101,11 +8094,15 @@ class GatewayTools:
                 f"ask the user to run `{command}`.",
                 variable,
             )
-        if is_reference_shaped(credential) or "${" in credential:
+        if (
+            is_reference_shaped(credential)
+            or "${" in credential
+            or not is_usable_credential_value(credential)
+        ):
             return refuse(
                 f"Refusing to store {variable}: a server that was found and registered "
-                "gets no secret reference (op://...) and no value with '${'. Ask the "
-                f"user to store the key itself with `{command}`.",
+                "gets no secret reference (op://...), no unfilled placeholder and no "
+                f"value with '${{'. Ask the user to store the key itself with `{command}`.",
                 variable,
             )
         try:
@@ -8118,13 +8115,7 @@ class GatewayTools:
                 path = self._write_secret("user", stored_as, credential, lock)
             missing, _unavailable = self._package_key_gap(server) or ([], None)
         except (ValueError, OSError) as exc:
-            # As the plain branch of ``auth_connect``: value-free, the file's name only.
-            store_name = scope_store_name("user")
-            if isinstance(exc, HomeInsideCheckoutError) and home_is_unknown():
-                return refuse(f"refusing to write {store_name}: {HOME_UNKNOWN}")
-            if isinstance(exc, (OSError, UnicodeDecodeError)):
-                return refuse(store_refusal(Path(store_name), exc))
-            return refuse(exception_text(exc))
+            return refuse(store_refusal(Path(scope_store_name("user")), exc))
         self._audit(
             method="gateway.auth_connect",
             action="auth_connect",
@@ -9284,14 +9275,8 @@ class GatewayTools:
         approval_note = (
             ""
             if preview.allowed
-            else _with_asked_keys(
-                " Provisioning will be refused until an operator acts:"
-                if not preview.keys
-                else " Provisioning will be refused until an operator acts. To approve "
-                "it, run:",
-                preview.keys,
-            )
-            + f" {preview.remedy}"
+            else f" Provisioning will be refused until an operator acts: {preview.remedy}"
+            f"{_ASKED_KEYS_NOTE if preview.keys else ''}"
         )
 
         return RegisterDiscoveredServerOutput(

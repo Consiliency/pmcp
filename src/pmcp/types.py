@@ -2048,15 +2048,16 @@ class RegisterDiscoveredServerInput(GatewayArguments):
         min_length=1,
         description="Logical name for this server (e.g. 'github') used with gateway.connect_server",
     )
-    env_vars: list[str] = Field(
+    env_vars: list[Annotated[str, Field(max_length=100)]] = Field(
         default_factory=list,
+        max_length=20,
         description=(
             "Required credential variable names (e.g. "
             "['GITHUB_PERSONAL_ACCESS_TOKEN']). Each must end in _TOKEN, _KEY, "
             "_SECRET(S), _PASSWORD, _CREDENTIAL(S), _PAT, _DSN or _AUTH; any "
             "other name refuses the registration. Names starting with NODE_, "
             "NPM_CONFIG_, YARN_, PNPM_, BUN_, COREPACK_ or PMCP_ are refused too. "
-            "The user approves these names. The server starts only when a value "
+            "The user approves these names, at most 20. The server starts only when a value "
             "for each of them is stored for this package; keys stored for other "
             "servers do not count"
         ),

@@ -39,7 +39,6 @@ from pmcp.secret_refs import (
     resolve_spawn_env,
     static_failure,
 )
-from pmcp.package_keys import store_key_command
 from pmcp.secret_registry import redact_registered
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from pmcp.manifest.loader import (
@@ -960,18 +959,8 @@ async def check_api_key(
     if not env_var:
         return
 
-    found_keys = found_server_keys(server_config)
-    if found_keys is not None:
-        package = server_config.package or ""
-        stored = package_key_values(package, found_keys)
-        for name in found_keys:
-            if name not in stored:
-                raise MissingApiKeyError(
-                    env_var=name,
-                    env_instructions=f"Run {store_key_command(package, name)}",
-                    env_path=resolve_scope_path("user"),
-                )
-        return
+    if found_server_keys(server_config) is not None:
+        return  # the gateway tools ask for its keys, before and after the install
 
     # Resolve through the server's credential lookup keys (namespaced storage
     # key first, runtime env_var as legacy fallback) so a credential stored under

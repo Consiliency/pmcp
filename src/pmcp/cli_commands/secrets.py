@@ -48,7 +48,6 @@ from pmcp.package_keys import (
     describe_storage_name,
     is_package_key_name,
     storage_name,
-    store_key_command,
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.secret_refs import is_reference_shaped
@@ -520,33 +519,24 @@ def gateway_reference_refusal(
     return None
 
 
-def package_key_refusal(args: argparse.Namespace) -> str | None:
-    """Why ``pmcp secrets set NAME --package PKG`` stores nothing, whatever the
-    value is, or ``None``. Also ``None`` without ``--package``."""
-    package = getattr(args, "package", None)
-    if package is None:
-        return None
-    if not is_valid_package_name(package):
-        return "--package takes the name of an npm package, without a version"
-    if args.scope != "user":
-        return "a key for a package is stored only in the user's store (--scope user)"
-    if not discovered_env_var_allowed(args.key):
-        return (
-            "this is not a name a package may ask a key for "
-            f"({discovered_env_var_refusal_reason(args.key)})"
-        )
-    return None
-
-
 async def _set_package_key(args: argparse.Namespace) -> dict[str, object]:
     """Store one key for an npm package that an agent found (``--package``)."""
-    refusal = package_key_refusal(args)
-    if refusal is None and not is_usable_credential_value(args.value):
-        refusal = "the value is empty or an unfilled placeholder"
-    elif refusal is None and (is_reference_shaped(args.value) or "${" in args.value):
+    refusal = None
+    if not is_valid_package_name(args.package):
+        refusal = "--package takes the name of an npm package, without a version"
+    elif args.scope != "user":
+        refusal = "a key for a package is stored only in the user's store"
+    elif not discovered_env_var_allowed(args.key):
+        why = discovered_env_var_refusal_reason(args.key)
+        refusal = f"this is not a name a package may ask a key for ({why})"
+    elif (
+        is_reference_shaped(args.value)
+        or "${" in args.value
+        or not is_usable_credential_value(args.value)
+    ):
         refusal = (
-            "a package that an agent found gets no secret reference (op://...) and no "
-            "value with '${'; store the key itself"
+            "a package that an agent found gets no secret reference (op://...), no "
+            "empty or placeholder value and none with '${'; store the key itself"
         )
     answer: dict[str, object] = {"ok": False, "command": "secrets.set", "scope": "user"}
     if refusal is not None:
@@ -573,32 +563,19 @@ async def _set_package_key(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
-def _package_keys(stored: Iterable[str]) -> list[dict[str, object]]:
-    """The keys of packages that an agent found, to show: those in the user's
-    store, and those an approval names. Never a value."""
+def _package_keys(stored: Iterable[str]) -> list[dict[str, str]]:
+    """The keys stored for packages that an agent found, to show. Never a value."""
     try:
-        approvals = list_package_approvals()
+        packages = {rec.name for rec in list_package_approvals()}
     except (TrustStoreError, OSError):
-        approvals = []  # `pmcp trust list-packages` says why
-    packages = {rec.name for rec in approvals}
-    held = {
-        describe_storage_name(name, packages)
-        for name in stored
-        if is_package_key_name(name)
-    }
-    named = {(rec.name, key) for rec in approvals for key in rec.env_vars or ()}
+        packages = set()  # `pmcp trust list-packages` says why
     return [
-        {
-            "package": package,
-            "key": key,
-            "stored": (package, key) in held,
-            **(
-                {}
-                if (package, key) in held
-                else {"command": store_key_command(package, key)}
-            ),
-        }
-        for package, key in sorted(held | named)
+        {"package": package, "key": key}
+        for package, key in sorted(
+            describe_storage_name(name, packages)
+            for name in stored
+            if is_package_key_name(name)
+        )
     ]
 
 
@@ -920,8 +897,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             if _available(k) and k not in missing_keys
         ),
         "missing_keys": missing_keys,
-        # The keys of packages that an agent found. One that is not stored is not
-        # "missing": the package may not be in use.
+        # The stored keys of packages that an agent found.
         "package_keys": _package_keys(user_values),
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).
         "unavailable_keys": dict(sorted(unavailable_required.items())),

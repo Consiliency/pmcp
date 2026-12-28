@@ -47,7 +47,6 @@ from pmcp.cli_commands.secrets import (
     NoHealthReport,
     fetch_gateway_health,
     queried_gateway_url,
-    package_key_refusal,
     run_secrets_check,
     run_secrets_set,
     run_secrets_sync,
@@ -4647,9 +4646,7 @@ def main() -> None:
             getattr(args, "command", None) == "secrets"
             and getattr(args, "secrets_command", None) == "set"
         ):
-            # A command that is refused anyway asks for nothing.
-            refused = package_key_refusal(args) is not None
-            args.value = "" if refused else _resolve_secret_set_value(args)
+            args.value = _resolve_secret_set_value(args)
 
         asyncio.run(async_main(args))
     except KeyboardInterrupt:

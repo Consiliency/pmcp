@@ -2116,20 +2116,19 @@ registration of an `npm` one works as before.
 `gateway.register_discovered_server` and such a server uses a key. Servers from the catalog
 and servers in your own MCP config are not affected.
 
-**What changed.** The agent chooses the server's name and the names of its keys. Up to 4.0.1,
-pmcp gave the server what was stored or exported under the first of those names. Now it gives
-the server only values that are stored for its npm package:
+**What changed.** The keys of a registered server are now bound to its npm package. It gets only
+values that are stored for that package:
 
 - A key under its plain name in your store, in `~/.env`, in a project's `.env` or `.env.pmcp`,
   or in the shell does not count, and the server does not get it.
-- Every key that the registration asks for must be stored, not only the first. The server gets
-  all of them. `op://` references are refused, as before.
+- Every key that the registration asks for must be stored, and the server gets all of them. A
+  registration can ask for up to 20. `op://` references are refused.
 - An approval lists the keys: `pmcp trust approve-package NAME@VERSION --keys A_TOKEN`. A
   registration that asks for another one needs a new approval. Approvals you gave before stay
   valid for every name.
-- The server no longer inherits exported variables that look like a key (`..._TOKEN`, `..._KEY`,
-  `SSH_AUTH_SOCK`), hold a URL with a login, or start with `PMCP_`. It inherits other settings,
-  also `HTTPS_PROXY`.
+- The server does not inherit exported variables that look like a key (`..._TOKEN`, `..._KEY`,
+  `SSH_AUTH_SOCK`), hold a URL with a login, start with `PMCP_`, or have the same value in
+  `~/.env` or a project's file. It inherits other settings, also `HTTPS_PROXY`.
 
 **What to do.** Store each key once for the package. The command asks for the value, and a
 running gateway needs no restart:
@@ -2141,15 +2140,16 @@ pmcp secrets set EXAMPLE_TOKEN --package @acme/example-server
 The answer of a server that lacks a key prints this command with the right names.
 
 If npm gets its packages from a registry that needs a login, and your `~/.npmrc` takes the token
-from the environment (`_authToken=${NPM_TOKEN}`), `npx` no longer sees it for these servers.
+from the environment (`_authToken=${NPM_TOKEN}`), `npx` does not see it for these servers.
 Write the token itself into `~/.npmrc`, for example with `npm login`, or add the server to your
-own `~/.mcp.json`.
+own `~/.mcp.json`. An exported `NPM_CONFIG_REGISTRY` with a login in its address is left out too:
+`npx` then uses the registry from `~/.npmrc`, or the public one, without a message.
 
 **Going back to 4.0.1.** It reads your approvals, but does not use keys that are stored for a
 package: store them under their plain name again. If 4.0.1 changes an approval, the file loses
 the key names, and those approvals then count for every name.
 
-**How to verify.** `pmcp secrets check` lists the keys under `package_keys`, without values, and
+**How to verify.** `pmcp secrets check` lists the stored keys under `package_keys`, without values, and
 `pmcp trust list-packages` shows which keys each approval covers.
 
 ### `gateway.search_registry` sends its search words to the registry

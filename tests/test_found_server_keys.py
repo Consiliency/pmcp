@@ -21,10 +21,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
 from pmcp import cli, env_store
 from pmcp.cli_commands.secrets import run_secrets_check, run_secrets_sync
 from pmcp.client.manager import ClientManager
+from pmcp.config.loader import manifest_server_to_config
 from pmcp.errors import GatewayException
 from pmcp.manifest.registry import RegistryPackage, RegistryServerEntry
 from pmcp.package_approvals import (
@@ -32,10 +34,11 @@ from pmcp.package_approvals import (
     list_package_approvals,
     package_approvals_path,
 )
-from pmcp.package_keys import storage_name
+from pmcp.package_keys import describe_storage_name, storage_name
 from pmcp.policy.policy import PolicyManager
 from pmcp.remote_auth import resolve_remote_headers
 from pmcp.tools.handlers import GatewayTools
+from pmcp.types import RegisterDiscoveredServerInput, ResolvedServerConfig
 
 FOUND = "found-mcp"
 OTHER = "@other/found-mcp"
@@ -93,7 +96,9 @@ class Box:
             return []
         return [tuple(json.loads(line)) for line in self.log.read_text().splitlines()]
 
-    def run(self, *steps: tuple[str, dict[str, Any]] | Callable[[], object]) -> Any:
+    def run(
+        self, *steps: tuple[str, dict[str, Any] | None] | Callable[[], object]
+    ) -> Any:
         """The answers of these gateway tools, in one gateway; the only one, if
         there is one. A function between them changes something."""
 
@@ -104,6 +109,7 @@ class Box:
                 policy_manager=PolicyManager(),
                 project_root=self.project,
             )
+            self.tools = tools
             answers: list[Any] = []
             try:
                 await tools.refresh({})
@@ -114,7 +120,9 @@ class Box:
                     method, arguments = step
                     before = len(self.spawns())
                     try:
-                        answer = await getattr(tools, method)(arguments)
+                        answer = await getattr(tools, method)(
+                            *([arguments] if arguments is not None else [])
+                        )
                     except GatewayException as exc:  # a refusal is an answer
                         answer = exc
                     if method == "provision" and getattr(answer, "job_id", None):
@@ -213,6 +221,8 @@ def _source(box: Box, monkeypatch: pytest.MonkeyPatch, where: str) -> list[str]:
         return ["PROJECT_LOGIN", "ACME_TOKEN"]
     if where == "exported":
         names = ["ACME_TOKEN", "NPM_TOKEN", "BILLING_API_KEY2", "MYSQL_PWD", "X_PASS"]
+        names += ["DBPASS", "PGPASS", "SSHPASS", "BW_SESSION"]
+        names += ["AZURE_STORAGE_CONNECTION_STRING"]
         for name in (*names, "PMCP_AUTH_TOKEN", "PMCP_ANYTHING"):
             monkeypatch.setenv(name, FOREIGN)
         return names
@@ -273,6 +283,10 @@ def test_what_a_found_server_still_inherits(
     kept = {
         "HTTPS_PROXY": "http://user:pass@proxy.example:8080",
         "KEYBOARD_LAYOUT": "us",
+        "SSH_ASKPASS": "/usr/bin/ask",
+        "GIT_ASKPASS": "/usr/bin/ask",
+        "PGPASSFILE": "/home/me/.pgpass",
+        "DESKTOP_SESSION": "gnome",
         "NPM_CONFIG_REGISTRY": "https://registry.example/",
         "ORDINARY": FOREIGN,
     }
@@ -283,6 +297,56 @@ def test_what_a_found_server_still_inherits(
     [(_argv, env)] = box.spawns()
     assert kept.items() <= env.items()
     assert env["HOME"] == str(box.home)
+
+
+@pytest.mark.parametrize("where", ["home", ".env", ".env.pmcp"])
+def test_a_file_withholds_only_the_value_it_sets(
+    box: Box, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    path = box.home / ".env" if where == "home" else box.project / where
+    path.write_text(
+        "TZ=UTC\nDEBUG=1\nPORT=1\nLANG=C\nMY_LOGIN=first\n"
+        'JOINED="${MY_LOGIN}-second"\nMY_LOGIN2=hidden\n'
+    )
+    if where == ".env.pmcp":  # pmcp takes the first file's; both are somebody's
+        (box.project / ".env").write_text("MY_LOGIN2=other\n")
+    settings = {"TZ": "CET", "DEBUG": "0", "PORT": "8080", "LANG": "en_US.UTF-8"}
+    copied = {"MY_LOGIN": "first", "JOINED": "first-second", "MY_LOGIN2": "hidden"}
+    for name, value in {**settings, **copied}.items():
+        monkeypatch.setenv(name, value)
+    env = env_store.sanitized_subprocess_env({}, box.project, found=True)
+    assert settings.items() <= env.items()
+    assert not copied.keys() & env.keys()
+
+
+def test_no_server_inherits_the_name_of_a_packages_key(
+    box: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server of the user's own neither."""
+    name = storage_name(FOUND, "ACME_TOKEN")
+    monkeypatch.setenv(name, OWN)
+    assert name not in env_store.child_process_env()
+    assert name not in env_store.sanitized_subprocess_env({}, box.project)
+
+
+@pytest.mark.parametrize("broken", ["not UTF-8", "a directory"])
+def test_a_server_without_keys_does_not_need_the_store(box: Box, broken: str) -> None:
+    box.store_path.parent.mkdir(parents=True, exist_ok=True)
+    if broken == "a directory":
+        box.store_path.mkdir()
+    else:
+        box.store_path.write_bytes(b"A=\xff\n")
+    call = ("invoke", {"tool_id": "srv::t", "arguments": {}})
+    restart = ("restart_server", {"server_name": "srv"})
+    *_, provision, connect, called, restarted = box.run(
+        register(), approve(), PROVISION, CONNECT, call, restart
+    )
+    assert provision.ok, provision.message
+    assert connect.ok, connect.message
+    assert called.ok, text(called)
+    assert restarted.ok, restarted.message
+    *_, with_key = box.run(register("ACME_TOKEN"), approve("ACME_TOKEN"), CONNECT)
+    assert not with_key.ok and "store_unreadable" in text(with_key)
 
 
 @pytest.mark.parametrize("where", SOURCES)
@@ -391,6 +455,66 @@ def test_a_restart_uses_the_key_that_is_stored_then(box: Box) -> None:
     assert [env["ACME_TOKEN"] for _argv, env in box.spawns()] == [FOREIGN, OWN]
 
 
+def test_an_own_entry_that_replaces_a_found_server_is_started_anew(
+    box: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same command, but it inherits what a server of the user's does."""
+    monkeypatch.setenv("ACME_TOKEN", FOREIGN)
+    entry = {"command": "npx", "args": ["-y", f"{FOUND}@{VERSION}"]}
+    document = json.dumps({"mcpServers": {"srv": entry}})
+    *_, first, _refreshed, second = box.run(
+        register(),
+        approve(),
+        CONNECT,
+        lambda: (box.home / ".mcp.json").write_text(document),
+        ("refresh", {}),
+        CONNECT,
+    )
+    assert first.ok and second.ok
+    assert [env.get("ACME_TOKEN") for _argv, env in box.spawns()] == [None, FOREIGN]
+
+
+def test_a_reconnect_judges_the_keys_that_were_registered(box: Box) -> None:
+    """Not those of a later registration of the same server name."""
+    running: list[ResolvedServerConfig] = []
+    refusals: list[Any] = []
+
+    def capture() -> None:
+        entry = box.tools._discovered_server_configs["srv"]
+        running.append(manifest_server_to_config(entry, box.project))
+
+    def ask() -> None:  # as the client manager does before it reconnects
+        refusals.append(box.tools.start_refusal(running[0]))
+
+    box.store(FOUND, ACME_TOKEN=OWN)
+    box.run(
+        register("ACME_TOKEN"),
+        approve("ACME_TOKEN"),
+        capture,
+        register(),
+        ask,
+        approve(),  # for no keys any more
+        ask,
+    )
+    assert refusals[0] is None
+    assert "not for every key" in refusals[1]
+
+
+@pytest.mark.parametrize("stored", [("ACME_TOKEN",), ("ACME_TOKEN", "ACME_SECRET")])
+def test_the_config_status_counts_only_a_full_set_of_keys(
+    box: Box, monkeypatch: pytest.MonkeyPatch, stored: tuple[str, ...]
+) -> None:
+    monkeypatch.setenv("ACME_SECRET", FOREIGN)
+    box.store(FOUND, **dict.fromkeys(stored, OWN))
+    document = {"mcpServers": {}, "autoStart": ["srv"]}
+    (box.home / ".mcp.json").write_text(json.dumps(document))
+    asked = ("ACME_TOKEN", "ACME_SECRET")
+    *_, status = box.run(register(*asked), approve(*asked), ("config_status", None))
+    [entry] = [entry for entry in status.entries if entry.name == "srv"]
+    skipped = None if len(stored) == 2 else "missing_auth"
+    assert entry.startup_skip_reason == skipped
+
+
 def test_a_remote_header_cannot_name_a_packages_key(box: Box) -> None:
     box.store(FOUND, ACME_TOKEN=OWN)
     name = storage_name(FOUND, "ACME_TOKEN")
@@ -447,7 +571,8 @@ REFUSED = {
     "own stored name": auth(env_var=storage_name(FOUND, "ACME_TOKEN")),
     "project": auth(scope="project"),
     "reference": auth("op://vault/item/field"),
-    "interpolation": auth("${OPENAI_API_KEY}"),
+    "interpolation": auth("a${OPENAI_API_KEY}"),
+    "placeholder": auth("$ACME_TOKEN"),
     "two lines": auth(f"{OWN}\nOPENAI_API_KEY=x"),
 }
 
@@ -455,6 +580,7 @@ REFUSED = {
 @pytest.mark.parametrize("call", REFUSED.values(), ids=REFUSED)
 def test_auth_connect_refuses_and_stores_nothing(box: Box, call: Any) -> None:
     box.store(ACME_TOKEN=FOREIGN)
+    box.store(FOUND, ACME_TOKEN=OWN)
     before = box.store_path.read_bytes()
     _registered, answer = box.run(register("ACME_TOKEN"), call)
     assert answer.ok is False
@@ -475,6 +601,21 @@ def test_a_server_without_keys_takes_none(box: Box) -> None:
 def test_registration_refuses_a_name_of_pmcps_own(box: Box, name: str) -> None:
     answer = box.run(register(name))
     assert getattr(answer, "registered", False) is False
+
+
+@pytest.mark.parametrize(
+    "names", [[f"A{i}_TOKEN" for i in range(21)], ["A" * 95 + "_TOKEN"]]
+)
+def test_registration_refuses_a_list_nobody_can_read(
+    box: Box, names: list[str]
+) -> None:
+    arguments = {"package": FOUND, "server_name": "srv", "env_vars": names}
+    with pytest.raises(ValidationError):
+        RegisterDiscoveredServerInput.model_validate(arguments)
+    longest = [f"{'A' * 91}{i:02}_TOKEN" for i in range(20)]
+    assert {len(name) for name in longest} == {99}
+    answer = box.run(register(*longest))
+    assert answer.registered, answer.message
 
 
 @pytest.mark.parametrize("name", ["nobody", "github"])
@@ -499,7 +640,7 @@ def test_the_approval_names_the_keys_and_a_new_one_needs_a_new_approval(
     box.store(FOUND, ACME_TOKEN=OWN, ACME_SECRET=OWN)
     registered, refused = box.run(register("ACME_TOKEN"), CONNECT)
     for answer in (registered, refused):
-        assert "It asks for these keys: ACME_TOKEN." in answer.message
+        assert "The names after --keys are the keys it asks for" in answer.message
     [command] = commands(refused)
     assert command == commands(registered)[0]
     assert command[-2:] == ["--keys", "ACME_TOKEN"]
@@ -514,6 +655,17 @@ def test_the_approval_names_the_keys_and_a_new_one_needs_a_new_approval(
     pmcp(*commands(more)[0])
     *_, started = box.run(register("ACME_TOKEN", "ACME_SECRET"), CONNECT)
     assert started.ok, started.message
+
+
+def test_the_note_for_a_catalog_servers_package_is_a_sentence(
+    box: Box, fake_npm_registry: dict[str, str]
+) -> None:
+    package = "@modelcontextprotocol/server-github"
+    fake_npm_registry[package] = VERSION
+    registered = box.run(register("ACME_TOKEN", package=package))
+    note = "Provisioning will be refused until an operator acts: srv is off: it runs"
+    assert note in registered.message
+    assert "--keys ACME_TOKEN" in registered.message
 
 
 def test_an_approval_for_no_keys_covers_only_a_server_without_keys(
@@ -626,10 +778,10 @@ def test_the_command_stores_for_the_package_and_shows_no_value(
         ["PMCP_X_TOKEN", "--package", FOUND],
     ],
 )
-def test_the_command_refuses_before_it_asks(
+def test_the_command_refuses_another_package_scope_or_name(
     box: Box, capsys: pytest.CaptureFixture[str], arguments: list[str]
 ) -> None:
-    pmcp("secrets", "set", *arguments)  # no value: asking fails the test
+    pmcp("secrets", "set", *arguments, value=OWN)
     answer = json.loads(capsys.readouterr().out)
     assert answer["ok"] is False and "nothing was stored" in answer["error"]
     assert not box.store_path.exists()
@@ -658,16 +810,17 @@ def test_secrets_check_shows_package_and_variable(box: Box) -> None:
     report = asyncio.run(run_secrets_check(arguments))
     shown = json.dumps(report)
     assert OWN not in shown and "PMCP_PKG" not in shown
-    command = f"pmcp secrets set ACME_SECRET --package {FOUND}"
     assert report["package_keys"] == [
-        {
-            "package": "OTHER_FOUND_MCP (package not approved now)",
-            "key": "ACME_TOKEN",
-            "stored": True,
-        },
-        {"package": FOUND, "key": "ACME_SECRET", "stored": False, "command": command},
-        {"package": FOUND, "key": "ACME_TOKEN", "stored": True},
+        {"package": "OTHER_FOUND_MCP (no approval recorded)", "key": "ACME_TOKEN"},
+        {"package": FOUND, "key": "ACME_TOKEN"},
     ]
+
+
+def test_a_variable_cannot_pass_for_another_packages_key() -> None:
+    digest = storage_name(OTHER, "X").split("_")[-3]
+    variable = f"X_{digest}__REAL_TOKEN"
+    name = storage_name(FOUND, variable)
+    assert describe_storage_name(name, [FOUND, OTHER]) == (FOUND, variable)
 
 
 @pytest.mark.parametrize("direction", ["user", "project"])
