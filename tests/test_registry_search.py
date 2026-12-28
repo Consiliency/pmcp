@@ -494,8 +494,42 @@ async def test_a_package_of_a_catalog_server_that_is_off(
     assert "Do not register one with needs_user_approval" in advice
 
     # One that the policy refuses is not to be allowed.
-    denied = await told(serving("servers:\n  denylist: [playwright]\n"))
+    denied = [
+        await told(serving(body))
+        for body in (
+            "servers:\n  denylist: [playwright]\n",
+            'packages:\n  denylist: ["@playwright/mcp"]\n',
+        )
+    ]
     allow_servers("playwright")
-    for step, commands, advice in (denied, await told(gateway)):
+    for step, commands, advice in (*denied, await told(gateway)):
         assert "approve-server" not in step and "Do not register" not in step
         assert commands == {} and "needs_user_approval" not in advice
+
+
+@pytest.mark.parametrize(
+    ("identifier", "named"),
+    [
+        ("@playwright/mcp@1.2.3", True),
+        ("@playwright/mcp@1 and more words", True),
+        ("@playwright/mcp@1\nand more words", False),
+        ("@playwright/mcp@1`, and more words: `x", False),
+    ],
+)
+async def test_the_next_step_repeats_only_the_name_of_a_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_registry: _Registry,
+    identifier: str,
+    named: bool,
+) -> None:
+    mcp_registry.servers = {"com.x/browser-one": "npm"}
+    made = mcp_registry.entry("com.x/browser-one")
+    made["server"]["packages"][0]["identifier"] = identifier
+    monkeypatch.setattr(mcp_registry, "entry", lambda _name: made)
+    gateway = _gateway(monkeypatch, _policy(tmp_path, "servers: {}\n"))[0]
+    found = await gateway.search_registry({"query": "browser"})
+    assert found.results[0].package == identifier
+    assert "more words" not in found.next_step and "\n" not in found.next_step
+    command = "@playwright/mcp: `pmcp trust approve-server playwright`"
+    assert (command in found.next_step) is named

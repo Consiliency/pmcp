@@ -1034,6 +1034,24 @@ async def test_an_overlay_that_no_longer_counts_starts_nothing(
     assert refused.value.output.approve_command == COMMAND
 
 
+async def test_nor_with_the_catalogs_package_on_the_denylist(
+    world: _World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = _manifest()
+    body = 'packages:\n  denylist: ["@acme/marked"]\n'
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, manifest, auto_start=set(), body=body
+    )
+    own = dataclasses.replace(
+        manifest.servers["marked"], args=["-y", "@acme/own"], risk=None
+    )
+    world.manager.register_lazy_configs([manifest_server_to_config(own)])
+    with pytest.raises(handlers_module._LazyStartRefused) as refused:
+        await gateway._start_registered("marked")
+    assert world.spawned == []
+    assert "gateway.refresh" in refused.value.output.message
+
+
 def _unreadable_key(monkeypatch: pytest.MonkeyPatch, name: str = "marked") -> None:
     """The key of ``name`` cannot be looked up, so pmcp makes no config for it."""
     convert = loader_module._manifest_server_to_config
@@ -1103,13 +1121,12 @@ async def test_a_refresh_stops_a_revoked_server_whose_key_cannot_be_read(
     assert not world.manager.is_server_online("marked")
 
 
+@pytest.mark.parametrize("body", [NO_LISTS, "servers:\n  denylist: [marked]\n"])
 async def test_a_refresh_stops_the_unfinished_install_of_a_revoked_server(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Allow
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Allow, body: str
 ) -> None:
     allow_servers("marked")
-    gateway, _ = _refreshing(
-        tmp_path, monkeypatch, NO_LISTS, _manifest(), auto_start=set()
-    )
+    gateway, _ = _refreshing(tmp_path, monkeypatch, body, _manifest(), auto_start=set())
     jobs = [
         InstallJob("1", "marked", "installing", process=cast(Any, object())),
         InstallJob("2", "control", "installing", process=cast(Any, object())),

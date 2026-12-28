@@ -230,11 +230,13 @@ from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
     ServerOff,
+    _npm_package,
     catalog_server_off,
     evaluate_provision,
     manifest_refusal,
     npx_selected_command,
     operator_safe,
+    server_off,
 )
 from pmcp.redaction_additive import REDACTED
 from pmcp.resource_routing import listed_resource_uris
@@ -1990,7 +1992,7 @@ class GatewayTools:
         )
         if not decision.allowed:
             return self._note_refusal(verb, name, decision)
-        if not unchanged and config.risk is None and self._server_off(name, {}):
+        if not unchanged and config.risk is None and self._awaits_user(name, {}):
             # An overlay's entry was registered, and the catalog's own counts now.
             # An approval would be for that one, so only a refresh helps. While
             # the overlay is half-saved this is the answer too.
@@ -2007,6 +2009,15 @@ class GatewayTools:
         if isinstance(decision.remedy, ServerOff):
             self._refused_off.add(name)
         return _package_refusal(verb, name, decision)
+
+    def _awaits_user(
+        self, name: str, configured: Mapping[str, ResolvedServerConfig]
+    ) -> bool:
+        """Is ``name`` a marked server that the user has not allowed, whatever the
+        policy says about it?"""
+        entry = None if name in configured else self._read_manifest().get_server(name)
+        root = self._policy_manager.project_root
+        return entry is not None and server_off(entry, project_root=root) is not None
 
     def _server_off(
         self, name: str, configured: Mapping[str, ResolvedServerConfig]
@@ -2026,7 +2037,7 @@ class GatewayTools:
         installing = [job for job in jobs.get_all_jobs() if job.process is not None]
         configured = self._load_all_configured_servers() if installing else {}
         for job in installing:
-            if self._server_off(job.server_name, configured) is not None:
+            if self._awaits_user(job.server_name, configured):
                 await jobs.cancel_job(job.id)
 
     def _off_in_use(self) -> dict[str, ServerOff]:
@@ -5431,7 +5442,8 @@ class GatewayTools:
         found = catalog_server_off(entry, self._policy_manager)
         if found is None or not self._policy_manager.is_server_allowed(found[0].name):
             return None
-        return found[1]
+        refusal = self._manifest_refusal(found[0])  # its package can be denied too
+        return refusal if isinstance(refusal, ServerOff) else None
 
     def _registry_candidate_for_entry(
         self, entry: RegistryServerEntry, *, score: float = 0.7
@@ -8748,8 +8760,10 @@ class GatewayTools:
                 break
             seen_identities.add((registry_type, identity))
             refusal = self._registry_package_off(package)
-            if refusal is not None:
-                off[identity] = refusal.approve_command
+            # The name alone: the rest of an identifier is the registry's text.
+            off_name = _npm_package(identity) if refusal is not None else None
+            if refusal is not None and off_name is not None:
+                off[off_name] = refusal.approve_command
             env_vars = package.env_vars if package is not None else []
             remote_headers = remote.headers if remote is not None else []
             results.append(
