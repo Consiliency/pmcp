@@ -567,12 +567,16 @@ _TEXTS_BY_FIELD = {
     # `gateway.health` shows it as the server's error; a call whose start it
     # ended gets it in `message` and `errors`.
     ("manager", "_INTERRUPTED"): "error",
+    # So does the refusal of a server that was to be reconnected.
+    ("manager", "status.last_error"): "error",
     # Sent to the downstream server, not to the caller, so it stays dotted.
     ("manager", "self._schedule_cancelled_notification"): None,
     ("auth", "follow_up"): "next_step",
     ("credential_state", "_NEXT_STEPS"): "next_step",
     ("errors", "ERROR_SUGGESTIONS"): "errors",
     ("provision_gate", "return"): "message",
+    # A part of the refusal of a server that is off.
+    ("provision_gate", "also"): "message",
 }
 
 
