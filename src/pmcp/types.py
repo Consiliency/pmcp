@@ -626,8 +626,6 @@ class CredentialLookup:
     keys: tuple[str, ...]
     #: A tool call does not start the server without it.
     required: bool = False
-    #: Registered by an agent: a reference is never resolved for it.
-    discovered: bool = False
     #: The provider check for a credential this lookup finds.
     auth_check: AuthCheck | None = None
     #: The child's variables that get the value, first the one the server
@@ -636,6 +634,9 @@ class CredentialLookup:
     #: A blank or an unfilled placeholder that is found is no key
     #: (``manifest.loader.usable_lookup``).
     only_usable: bool = False
+    #: The npm package of a server that an agent found. Then each of
+    #: ``env_vars`` gets the value stored for this package, and is needed.
+    package: str | None = None
 
     @property
     def fills(self) -> tuple[str, ...]:
@@ -719,6 +720,9 @@ class ResolvedServerConfig(BaseModel):
     #: (``manifest.loader.withheld_env_vars``). A value in ``config.env`` is
     #: passed all the same. Not serialized.
     withheld_env: tuple[str, ...] = Field(default=(), exclude=True)
+    #: An agent found and registered this server: its process inherits no key
+    #: (``env_store.sanitized_subprocess_env``). Not serialized.
+    found: bool = Field(default=False, exclude=True)
     # Loader-derived authority bound to this effective operator definition.
     trust_tool_hints: bool = Field(default=False, exclude=True, strict=True)
     #: This entry's modern-peer opt-in, parsed by the loader from an operator
@@ -2044,15 +2048,18 @@ class RegisterDiscoveredServerInput(GatewayArguments):
         min_length=1,
         description="Logical name for this server (e.g. 'github') used with gateway.connect_server",
     )
-    env_vars: list[str] = Field(
+    env_vars: list[Annotated[str, Field(max_length=100)]] = Field(
         default_factory=list,
+        max_length=20,
         description=(
             "Required credential variable names (e.g. "
             "['GITHUB_PERSONAL_ACCESS_TOKEN']). Each must end in _TOKEN, _KEY, "
             "_SECRET(S), _PASSWORD, _CREDENTIAL(S), _PAT, _DSN or _AUTH; any "
             "other name refuses the registration. Names starting with NODE_, "
-            "NPM_CONFIG_, YARN_, PNPM_, BUN_ or COREPACK_ are refused too. pmcp "
-            "stores and passes only the first"
+            "NPM_CONFIG_, YARN_, PNPM_, BUN_, COREPACK_ or PMCP_ are refused too. "
+            "The user approves these names, at most 20. The server starts only when a value "
+            "for each of them is stored for this package; keys stored for other "
+            "servers do not count"
         ),
     )
     description: str = Field(
@@ -2228,7 +2235,8 @@ class AuthConnectInput(GatewayArguments):
         default=None,
         description=(
             "Environment variable to store it under. Needed only when the server "
-            "declares none; a different name is refused"
+            "declares none, or was registered with more than one; a different name "
+            "is refused"
         ),
     )
     scope: Literal["user", "project"] = Field(

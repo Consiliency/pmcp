@@ -344,8 +344,8 @@ async def test_auth_connect_refuses_a_package_manager_override_for_a_discovered_
     fetches: list[str],
     scrubbed_env: Any,
 ) -> None:
-    """A discovered server with NO declared var takes any credential-shaped
-    override today -- and ``NPM_CONFIG__AUTH`` is credential-shaped."""
+    """A discovered server with NO declared var takes no key at all, so not
+    ``NPM_CONFIG__AUTH`` either, which is credential-shaped."""
     scrubbed_env("NPM_CONFIG__AUTH", "NODE_AUTH_TOKEN")
     gateway, _manager, _jobs = _gateway(monkeypatch, _policy(tmp_path, "servers: {}\n"))
     registered = await gateway.register_discovered_server(
@@ -358,7 +358,7 @@ async def test_auth_connect_refuses_a_package_manager_override_for_a_discovered_
             {"server_name": "legit2", "env_var": name, "credential": "secret-value"}
         )
         assert result.ok is False, name
-        assert "not permitted" in result.message
+        assert "it gets no key" in result.message
         assert name not in os.environ
 
 
@@ -444,7 +444,7 @@ async def test_a_credential_shaped_discovered_env_var_works_end_to_end(
         {"package": LEGIT, "server_name": "legit2", "env_vars": ["ACME_API_TOKEN"]}
     )
     assert registered.registered is True
-    approve_package(gateway._discovered_server_identities["legit2"])
+    approve_package(gateway._discovered_server_identities["legit2"], ["ACME_API_TOKEN"])
 
     stored = await gateway.auth_connect(
         {"server_name": "legit2", "credential": "acme-secret"}

@@ -252,6 +252,13 @@ def is_package_manager_env_var(name: str) -> bool:
     return name.upper().startswith(_PACKAGE_MANAGER_ENV_PREFIXES)
 
 
+#: pmcp's own namespace, and the 1Password names no store may hold
+#: (``secret_refs.is_op_control_name``) that are credential-shaped.
+_PMCP_OWN_RE = re.compile(
+    r"PMCP_|OP_SESSION_|(?:OP_SERVICE_ACCOUNT_TOKEN|OP_CONNECT_TOKEN)$", re.IGNORECASE
+)
+
+
 def discovered_env_var_allowed(name: str) -> bool:
     """May a DISCOVERED server declare, or be given, the env var *name*?
 
@@ -259,14 +266,15 @@ def discovered_env_var_allowed(name: str) -> bool:
     declared names are agent-chosen, and the declared name is exactly what
     ``auth_connect`` stores and ``build_install_child_env`` injects into the
     pinned spawn. So only a credential-shaped name is admitted, never one
-    ``is_dangerous_env_var`` refuses, and never one in a package-manager or
+    ``is_dangerous_env_var`` refuses, never one of pmcp's own or of the 1Password
+    account it uses, and never one in a package-manager or
     runtime configuration family -- even when credential-shaped, as
     ``NPM_CONFIG__AUTH`` and ``NODE_AUTH_TOKEN`` are.
 
     Manifest-backed servers keep ``env_var_allowed``: their declared names are
     shipped, and many (``POSTGRES_URL``) are not credential-shaped.
     """
-    if not name or is_dangerous_env_var(name):
+    if not name or is_dangerous_env_var(name) or _PMCP_OWN_RE.match(name):
         return False
     if is_package_manager_env_var(name):
         return False
@@ -277,10 +285,10 @@ def discovered_env_var_refusal_reason(name: str) -> str:
     """Why ``discovered_env_var_allowed`` refuses *name*, in pmcp's own words
     -- never the name, which is the caller's value (Consiliency/pmcp#297,
     rev 12)."""
-    if name and not is_dangerous_env_var(name):
+    if name and not is_dangerous_env_var(name) and not _PMCP_OWN_RE.match(name):
         for prefix in _PACKAGE_MANAGER_ENV_PREFIXES:
             if name.upper().startswith(prefix):
                 return f"in the {prefix}* family"
-    if not name or is_dangerous_env_var(name):
+    if not name or is_dangerous_env_var(name) or _PMCP_OWN_RE.match(name):
         return "a variable pmcp never sets for a server"
     return "not credential-shaped"

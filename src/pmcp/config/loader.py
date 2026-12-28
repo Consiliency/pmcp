@@ -2461,7 +2461,9 @@ def _manifest_server_to_config(
     server: "ManifestServerConfig",
     env_lookup: Callable[[str], str | None],
 ) -> ResolvedServerConfig:
+    from pmcp.env_store import package_key_values
     from pmcp.manifest.loader import (
+        found_server_keys,
         own_overlay_key,
         usable_lookup,
         with_usable_key,
@@ -2471,8 +2473,16 @@ def _manifest_server_to_config(
     server = with_usable_key(server)
     lookup: CredentialLookup | None = None
     fallback: CredentialFallback | None = None
+    found_keys = found_server_keys(server)
+    if found_keys:
+        lookup = CredentialLookup(
+            tuple(found_keys.values()),
+            required=True,
+            env_vars=tuple(found_keys),
+            package=server.package or "",
+        )
     # The key in the operator's own overlay wins: nothing is looked up.
-    if server.env_var and own_overlay_key(server) is None:
+    elif server.env_var and own_overlay_key(server) is None:
         from pmcp.manifest.loader import (
             credential_lookup_keys,
             generic_env_var,
@@ -2487,7 +2497,6 @@ def _manifest_server_to_config(
             tuple(credential_lookup_keys(server)),
             required=requires_credential(server)
             and (bool(server.url) or not is_usable_credential_value(own)),
-            discovered=getattr(server, "entry_origin", None) == "discovered",
             auth_check=None if server.url else manifest_auth_check(server),
             env_vars=(server.env_var,) if generic_env_var(server) else (),
             only_usable=bool(markings(server)),
@@ -2544,7 +2553,11 @@ def _manifest_server_to_config(
         extra_sources = getattr(server, "extra_env_sources", {}) or {}
         for key in env:
             credential_sources[key] = extra_sources.get(key, "unknown")
-    if server.env_var and lookup is not None:
+    if lookup is not None and lookup.package is not None:
+        values = package_key_values(lookup.package, lookup.env_vars)
+        env.update(values)
+        credential_sources.update(dict.fromkeys(values, "discovered"))
+    elif server.env_var and lookup is not None:
         for lookup_key in lookup.keys:
             env_value = usable_lookup(server, env_lookup(lookup_key))
             if env_value:
@@ -2570,6 +2583,7 @@ def _manifest_server_to_config(
         credential_fallback=fallback,
         resolve_secret_refs=opted_in,
         withheld_env=withheld_env_vars(server, server.command, server.args),
+        found=found_keys is not None,
     )
     if looked_up and lookup is not None:
         resolved.auth_check = lookup.auth_check
@@ -2831,6 +2845,7 @@ def with_current_credential(
     Nothing else about it changes, and no config file or manifest is read: the
     same keys, in the same stores and order. A credential that is gone is taken
     out, and the operator's overlay value it had replaced, if any, is put back.
+    A server that an agent found has one only if every key it asks for is stored.
     Raises :class:`CredentialUnavailableError` when a store cannot be read.
     """
     from pmcp.manifest.loader import is_usable_credential_value
@@ -2838,6 +2853,21 @@ def with_current_credential(
     lookup = config.credential_lookup
     config = config.model_copy()  # shallow: only replace its attributes
     value: str | None = None
+    if (
+        lookup is not None
+        and lookup.package is not None
+        and isinstance(config.config, LocalMcpServerConfig)
+    ):
+        from pmcp.env_store import package_key_values
+
+        values = package_key_values(lookup.package, lookup.env_vars)
+        run = config.config.model_copy()
+        others = {k: v for k, v in (run.env or {}).items() if k not in lookup.env_vars}
+        run.env = {**others, **values} or None
+        config.config = run
+        config.credential_sources = dict.fromkeys(values, "discovered")
+        config.credential_unavailable = _static_reference_failure(config)
+        return config, len(values) == len(lookup.env_vars)
     if lookup is not None:
         find = _credential_value_for(project_root)
         for key in lookup.keys:  # as ``manifest.loader.usable_lookup``
@@ -2864,11 +2894,7 @@ def with_current_credential(
             if value:
                 for variable in lookup.fills:
                     env[variable] = str(value)
-                    sources[variable] = (
-                        "discovered"
-                        if lookup.discovered
-                        else getattr(value, "source", "unknown")
-                    )
+                    sources[variable] = getattr(value, "source", "unknown")
             run = config.config.model_copy()
             run.env = env or None
             config.config = run
@@ -3331,6 +3357,9 @@ def resolve_startup_configs(
                     is_usable_credential_value(own_env.get(key))
                     for key in child_credential_names(manifest_server)
                 )
+            own = config.credential_lookup
+            if own is not None and own.package is not None:
+                auth_available = set(own.env_vars) <= set(_local_env(config) or {})
             # Stops at the first typed answer: a predicate that raises
             # CredentialUnavailableError (an unreadable user store) is
             # contained to this entry, and the legacy key after it is never

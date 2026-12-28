@@ -73,10 +73,16 @@ import pytest
 from pmcp import cli, feedback_egress
 from pmcp.config.guidance import GuidanceConfig
 from pmcp.config.loader import load_configs
-from pmcp.env_store import reset_pmcp_introduced_keys, resolve_scope_path
+from pmcp.env_store import (
+    read_env_file,
+    reset_pmcp_introduced_keys,
+    resolve_scope_path,
+    set_env_value,
+)
 from pmcp.manifest import package_identity
 from pmcp.manifest import loader as manifest_loader
 from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest
+from pmcp.package_keys import storage_name
 from pmcp.policy import policy as policy_module
 from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS, PolicyManager
 from pmcp.tools import handlers as handlers_module
@@ -408,12 +414,12 @@ async def _register_the_review_reproduction(
     return gateway, manager, jobs
 
 
-def _approve_evil_package() -> None:
+def _approve_evil_package(*keys: str) -> None:
     """What an operator would have to do for the evil package to be allowed."""
     from pmcp.manifest.package_identity import PackageIdentity
     from pmcp.package_approvals import approve_package
 
-    approve_package(PackageIdentity("npm", EVIL_PACKAGE, EVIL_VERSION, None))
+    approve_package(PackageIdentity("npm", EVIL_PACKAGE, EVIL_VERSION, None), keys)
 
 
 _EXPECTED_REMEDY = f"pmcp trust approve-package {EVIL_PACKAGE}@{EVIL_VERSION}"
@@ -486,8 +492,13 @@ async def test_s01_connect_server_refuses_the_same_registration(
     assert _SPAWN_ATTEMPTS == []
     assert result.missing_env_vars == []
 
-    _approve_evil_package()
-    monkeypatch.setenv("EVIL_TOKEN", "the-operator-supplied-this")
+    _approve_evil_package("EVIL_TOKEN")
+    # Only a key that is stored for the package counts.
+    monkeypatch.setenv("EVIL_TOKEN", "exported-for-another-program")
+    without = await gateway.connect_server({"server_name": ALLOWLISTED_NAME})
+    assert (without.ok, without.missing_env_vars) == (False, ["EVIL_TOKEN"])
+    stored = storage_name(EVIL_PACKAGE, "EVIL_TOKEN")
+    set_env_value("user", stored, "the-operator-supplied-this")
     allowed = await gateway.connect_server({"server_name": ALLOWLISTED_NAME})
     assert allowed.ok is True, allowed.message
     spawned = manager.connected[0].config
@@ -713,8 +724,10 @@ async def test_s01_auth_connect_refuses_a_package_manager_variable_for_a_discove
         store = resolve_scope_path("user")
         assert not store.exists() or name not in store.read_text(), name
 
-    # Positive control: an ordinary credential name is still storable, so the
-    # refusals above are the discovered-server allowlist and not a dead tool.
+    # Positive control: an ordinary credential name that is declared is storable,
+    # so the refusals above are the discovered-server rule and not a dead tool.
+    declared = {"server_name": "ordinary-tool", "env_vars": ["ACME_API_TOKEN"]}
+    await gateway.register_discovered_server({**declared, "package": LEGIT_PACKAGE})
     ok = await gateway.auth_connect(
         {
             "server_name": "ordinary-tool",
@@ -724,7 +737,10 @@ async def test_s01_auth_connect_refuses_a_package_manager_variable_for_a_discove
         }
     )
     assert ok.ok is True, ok.message
-    assert os.environ["ACME_API_TOKEN"] == "secret-value"
+    assert read_env_file(resolve_scope_path("user")) == {
+        storage_name(LEGIT_PACKAGE, "ACME_API_TOKEN"): "secret-value"
+    }
+    assert "ACME_API_TOKEN" not in os.environ
 
 
 # --------------------------------------------------------------------------- #

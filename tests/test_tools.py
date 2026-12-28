@@ -4939,11 +4939,13 @@ class TestSearchRegistryAndRegister:
         # The package gate runs before the credential check (#230), so an
         # unapproved package is refused before any key is asked for. Approve
         # the registered identity so this flow reaches the credential check.
-        approve_package(gateway_tools._discovered_server_identities["github-ext"])
+        approve_package(
+            gateway_tools._discovered_server_identities["github-ext"], ["GITHUB_TOKEN"]
+        )
 
         result = await gateway_tools.provision({"server_name": "github-ext"})
 
-        # Should fail because GITHUB_TOKEN is not set
+        # Should fail because no GITHUB_TOKEN is stored for the package
         assert result.ok is False
         assert result.needs_api_key is True
         assert result.env_var == "GITHUB_TOKEN"

@@ -2669,8 +2669,8 @@ at the next restart of the server, without restarting the gateway.
 - **Remote servers**: a reference in a remote header is refused in this
   release.
 - **Agent-registered servers** (`gateway.register_discovered_server`) never
-  receive a resolved reference: their credential lookup refuses it
-  (`reference_not_allowed_here`). Plain values behave as before.
+  receive a resolved reference. They get only plain values that are
+  [stored for their package](#discovered-packages-need-an-operators-approval).
 - **Values**: a resolved value must be at least 8 characters, a single line
   (no newline or NUL) and not itself a reference; anything else is
   `output_invalid`. Multi-line secrets (PEM keys, JSON documents) cannot be
@@ -2965,7 +2965,9 @@ or an automatic reconnect) until one of these holds:
   ```
 
   Then provision again. The approval covers that one version: a registration that
-  resolves to a newer version needs a new approval.
+  resolves to a newer version needs a new approval. If the server asks for keys, the
+  command names them, for example `--keys EXAMPLE_TOKEN`, and the approval covers only
+  those: a registration that asks for another one needs a new approval.
 - **The operator's policy allowlists the package name** under
   `packages.allowlist`, as in the example above. That does not cover a package that
   pmcp's catalog lists for a server that is
@@ -2985,12 +2987,35 @@ can deny a package but cannot allow one the operator's policy does not.
 one to a newer version, call `gateway.register_discovered_server` again with the
 same `server_name` and `package`, approve the version it resolves, then connect it.
 
-A discovered server may declare, in `env_vars` or through `gateway.auth_connect`,
-only credential-shaped variable names: names ending in `_TOKEN`, `_KEY`, `_SECRET`,
+**A discovered server gets only keys that are stored for its npm package.** Store each
+one yourself; the command asks for the value:
+
+```bash
+pmcp secrets set EXAMPLE_TOKEN --package @acme/example-server
+```
+
+An agent can store one with `gateway.auth_connect`, if you give it the value. The server
+starts when all the keys in its `env_vars` are stored, and gets all of them. They go to
+every discovered server that runs this package, whatever its name and version, and to no
+other server. A key that is stored for another server, stands in `~/.env` or a project's
+`.env`, or is exported does not count, and pmcp does not pass it on. `pmcp secrets check`
+lists the package and the name of each stored key, never its value. Such keys are kept in
+your user store only and cannot be `op://` references.
+
+Of the variables in pmcp's own environment, a discovered server does not get those that
+look like a key by their name (`..._TOKEN`, `..._KEY`, `SSH_AUTH_SOCK`), hold a URL with a
+login (proxy settings excepted), start with `PMCP_`, are the name of a catalog server's key,
+or have the same value in `~/.env` or a project's file. It gets the others, so a secret under
+an ordinary name can reach it. It also runs under your account and can read your files: this
+is not a sandbox.
+
+A discovered server may declare in `env_vars` up to 20 names of up to 100 characters each,
+and only credential-shaped ones: names ending in `_TOKEN`, `_KEY`, `_SECRET`,
 `_SECRETS`, `_PASSWORD`, `_CREDENTIAL`, `_CREDENTIALS`, `_PAT`, `_DSN` or `_AUTH`.
 Names that start with `NPM_CONFIG_`, `NODE_`, `COREPACK_`, `YARN_`, `PNPM_` or
 `BUN_` (in any case) and names that affect code loading are refused even when
-credential-shaped, because they change what `npx` fetches or how it runs. Configure
+credential-shaped, because they change what `npx` fetches or how it runs. So are names
+that start with `PMCP_`, and those that control the 1Password CLI. Configure
 a server that needs any other variable in `.mcp.json` instead.
 
 `.mcp.json` servers need no package approval and keep their env var rules. Neither do
@@ -3214,6 +3239,7 @@ pmcp doctor --probe github     # Isolated protocol report for one eligible serve
 
 # Manage project/user secrets
 pmcp secrets set API_TOKEN --scope user   # prompts for the value
+pmcp secrets set API_TOKEN --package @acme/example-server   # for a discovered package only
 pmcp secrets sync --from-scope user --to-scope project --overwrite
 pmcp secrets check              # JSON: keys required by configured servers, present/missing
 
@@ -3237,6 +3263,7 @@ pmcp trust approve /abs/path/to/project/.mcp.json   # a project config file's cu
 pmcp trust list
 pmcp trust revoke /abs/path/to/project/.mcp.json
 pmcp trust approve-package @acme/example-server@1.4.2  # a discovered package, one exact version
+pmcp trust approve-package @acme/example-server@1.4.2 --keys API_TOKEN  # which may ask for this key
 pmcp trust list-packages
 pmcp trust revoke-package @acme/example-server         # every version, or name@version for one
 pmcp trust approve-server playwright                   # a catalog server that is off until you allow it

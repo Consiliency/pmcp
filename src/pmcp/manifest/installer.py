@@ -26,6 +26,7 @@ from pmcp.env_store import (
     credential_value,
     credential_value_sourced,
     resolve_scope_path,
+    package_key_values,
     sanitized_subprocess_env,
 )
 from pmcp.auth_check import SpawnEvidence, spawn_credential
@@ -45,6 +46,7 @@ from pmcp.manifest.loader import (
     auth_check_env_vars,
     credential_lookup_keys,
     credential_name,
+    found_server_keys,
     own_overlay_key,
     requires_credential,
     usable_lookup,
@@ -847,7 +849,9 @@ def build_install_child_env(
     )
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
-    env = sanitized_subprocess_env(own_env, project_root, withheld=spawn.withheld_env)
+    env = sanitized_subprocess_env(
+        own_env, project_root, withheld=spawn.withheld_env, found=spawn.found
+    )
     if captured is not None:
         # ``captured`` (an out-parameter) receives what exactly this
         # environment holds, for the provider check after the handoff.
@@ -882,8 +886,12 @@ def _install_spawn_config(
         sources.update({key: extra_sources.get(key, "unknown") for key in own_env})
     env_var = server_config.env_var
     looked_up = False
+    found_keys = found_server_keys(server_config)
+    if found_keys is not None:
+        own_env.update(package_key_values(server_config.package or "", found_keys))
+        sources.update(dict.fromkeys(own_env, "discovered"))
     # The key in the operator's own overlay wins, as in a later start.
-    if env_var and own_overlay_key(server_config) is None:
+    elif env_var and own_overlay_key(server_config) is None:
         # For the root the gateway serves, not the working directory
         # (Consiliency/pmcp#372 round 9). A typed answer (an unreadable user
         # store) raises CredentialUnavailableError out of the first key's
@@ -909,6 +917,7 @@ def _install_spawn_config(
         withheld_env=withheld_env_vars(
             server_config, server_config.command, server_config.args
         ),
+        found=found_keys is not None,
     )
     if looked_up:
         spawn.auth_check = manifest_auth_check(server_config)
@@ -949,6 +958,9 @@ async def check_api_key(
     env_var = server_config.env_var
     if not env_var:
         return
+
+    if found_server_keys(server_config) is not None:
+        return  # the gateway tools ask for its keys, before and after the install
 
     # Resolve through the server's credential lookup keys (namespaced storage
     # key first, runtime env_var as legacy fallback) so a credential stored under

@@ -18,12 +18,13 @@ resolved identity instead, and on nothing the agent can relabel.
 3. no usable identity -> deny (``unresolvable_identity``);
 4. the argv does not run exactly ``name@resolved_version`` -> deny
    (``unpinned_configured_argv``);
-5. an operator approval is recorded for the identity -> allow
-   (``package_approved``);
+5. an operator approval is recorded for the identity, and for every variable
+   the server asks a key for -> allow (``package_approved``);
 6. the composed package policy says ``"allowed"`` -> allow (``policy_allowed``),
    but not for the package of a marked catalog server that is off: a policy
    pattern is no answer to "may this server run", and an agent registers it;
-7. anything else, ``"unspecified"`` included -> deny (``not_approved``);
+7. anything else, ``"unspecified"`` included -> deny (``not_approved``, or
+   ``keys_not_approved`` when only a variable is missing in the approval);
 8. any exception along the way -> deny.
 
 Rule 4 precedes BOTH allow rules, and that placement is the rule. An approval
@@ -42,6 +43,7 @@ from __future__ import annotations
 import logging
 import re
 import shlex
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal
@@ -87,6 +89,7 @@ PROVISION_REASONS = frozenset(
         "unpinned_configured_argv",
         "package_approved",
         "policy_allowed",
+        "keys_not_approved",
         "not_approved",
     }
 )
@@ -136,6 +139,9 @@ class ProvisionDecision:
     reason: str
     remedy: str | None
     identity: PackageIdentity | None
+    #: The variables a found server asks a key for, when an approval would name
+    #: them.
+    keys: tuple[str, ...] = ()
 
 
 class ServerOff(str):
@@ -176,12 +182,22 @@ def operator_safe(value: str) -> str:
     return shlex.quote(display_safe(value))
 
 
-def approve_package_command(identity: PackageIdentity) -> str:
-    """The exact, paste-safe command that approves *identity*."""
+def approve_package_command(
+    identity: PackageIdentity, keys: Collection[str] = ()
+) -> str:
+    """The exact, paste-safe command that approves *identity*, with the variables
+    it asks a key for."""
     return (
         f"{APPROVE_PACKAGE_COMMAND} "
         f"{operator_safe(f'{identity.name}@{identity.resolved_version}')}"
-    )
+    ) + (f" --keys {operator_safe(','.join(keys))}" if keys else "")
+
+
+def _asked_keys(server_config: ServerConfig) -> tuple[str, ...]:
+    """The variables a server that an agent registered asks a key for."""
+    from pmcp.manifest.loader import found_server_keys
+
+    return tuple(found_server_keys(server_config) or ())
 
 
 def server_off(
@@ -282,7 +298,7 @@ def _package_off(
     server, off = found
     assert server.risk is not None
     name, catalog = operator_safe(entry.name), operator_safe(server.name)
-    command = package = approve_package_command(identity)
+    command = package = approve_package_command(identity, _asked_keys(entry))
     # Nobody is sent to allow a server that the policy refuses.
     usable = policy.is_server_allowed(server.name)
     why_not = " A package pattern in the policy does not change that." * listed
@@ -792,7 +808,9 @@ def _evaluate(
     # (5) The operator approved this exact identity.
     # Residency judged against the gateway's bound project too (the policy
     # manager's; Consiliency/pmcp#372 round 17).
-    if is_package_approved(identity, project_root=policy.project_root):
+    keys = _asked_keys(server_config)
+    root = policy.project_root
+    if is_package_approved(identity, project_root=root, env_vars=keys):
         return _allow("package_approved", identity)
 
     # (6) The policy names it. Only the exact verdict "allowed" grants, and not
@@ -803,7 +821,13 @@ def _evaluate(
         return _allow("policy_allowed", identity)
 
     # (7) "unspecified" is not permission.
-    return _deny("not_approved", off or approve_package_command(identity), identity)
+    known = bool(keys) and is_package_approved(identity, project_root=root)
+    refusal = _deny(
+        "keys_not_approved" if known else "not_approved",
+        off or approve_package_command(identity, keys),
+        identity,
+    )
+    return replace(refusal, keys=keys)
 
 
 def _fallback_remedy(
@@ -812,7 +836,7 @@ def _fallback_remedy(
     """A refusal message for rule 8 that itself cannot raise."""
     try:
         if identity is not None and _identity_is_argv_safe(identity):
-            return approve_package_command(identity)
+            return approve_package_command(identity, _asked_keys(server_config))
         return _unresolvable_remedy(server_config)
     except Exception:  # noqa: BLE001 -- the refusal must still be returned
         return "The provisioning gate could not evaluate this package; it was refused."
