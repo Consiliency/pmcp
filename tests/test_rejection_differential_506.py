@@ -32,7 +32,9 @@ on purpose since, each derived from its cause rather than recorded again:
   ``error`` on every path, and ``next_step`` names the command
   (Consiliency/pmcp#302);
 * the ``credential_unavailable`` hint in the diagnostics gives the two retry
-  tools their full names (Consiliency/pmcp#635).
+  tools their full names (Consiliency/pmcp#635);
+* the instructions of ``brightdata`` name only variables its package still reads
+  (Consiliency/pmcp#648).
 
 The servers no scenario drives come from ``rejection_differential_catalog.json``,
 the names and credential variables pmcp shipped at ``bb4d121`` and which of them

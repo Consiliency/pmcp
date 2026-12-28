@@ -1463,6 +1463,11 @@ agent, name all the tools you want in the `exa` entry of your `~/.mcp.json`:
 
 If you switched on another tool of the package, add its name to the list in the same way.
 
+**Do not leave the list empty.** With an empty `ENABLED_TOOLS`, or one that names no tool the
+package knows, the package offers its defaults again, and with them the paid agent. That also
+happens with a reference such as `"${MY_TOOLS}"`: pmcp passes that text on to a local server as it
+is.
+
 **How to verify.** Restart the gateway and connect the server with `gateway.connect_server`.
 `gateway.catalog_search` for `agent_run` then finds the tool only if you listed it.
 

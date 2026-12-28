@@ -67,8 +67,8 @@ _BY_KINDS = {
         motherduck mux neon pinecone railway snowflake vercel xero
     """,
     "delete": """
-        airtable argocd aws-mcp chroma datadog git langfuse mapbox meilisearch
-        neo4j obsidian postgres redis salesforce sqlite
+        airtable argocd chroma datadog git langfuse mapbox meilisearch neo4j
+        obsidian postgres redis salesforce sqlite
     """,
     "delete computer": """
         excel filesystem home-assistant kubernetes serena

@@ -668,7 +668,7 @@ servers:
     # collide with any other server using API_TOKEN in the flat secret store, so
     # PMCP persists/looks up the credential under a namespaced storage key.
     secret_key: "BRIGHTDATA_API_TOKEN"
-    env_instructions: "Set API_TOKEN to your Bright Data API key (optional: WEB_UNLOCKER_ZONE, BROWSER_ZONE, PRO_MODE, GROUPS, TOOLS)"
+    env_instructions: "Set API_TOKEN to your Bright Data API key (optional: BROWSER_ZONE, SERP_ZONE, RATE_LIMIT)"
     # One GET with the key in a header; 401 is Bright Data's documented answer
     # for a key that is not valid (observed 2026-11-08, Consiliency/pmcp#487).
     auth_check:
@@ -1953,7 +1953,7 @@ servers:
   aws-mcp:
     description: "AWS MCP Server from AWS - search and read the AWS documentation, regional availability and guides (read-only as listed; uses the AWS login it finds on this computer, and works without one)"
     keywords: [aws-mcp, aws docs, aws documentation, aws guides, aws regions, aws regional availability, documentation]
-    risk: {can: [delete], why: "It looks up AWS documentation, but may also make links that upload files over yours in S3."}
+    risk: {can: [], why: "It only looks up AWS documentation, because it starts with its read-only option."}
     install:
       mac: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
       linux: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
