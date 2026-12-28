@@ -1248,6 +1248,18 @@ class PolicyManager:
             for pattern in policy.resources.denylist
         )
 
+    def may_read_resource(self, server_name: str, uri: str, *, listed: bool) -> bool:
+        """May a client be given ``server_name``'s resource ``uri`` (the
+        server's own spelling)? ``listed``: does the server list it?
+
+        The one verdict for ``resources/read`` and for a resource embedded in a
+        prompt or a tool result."""
+        return (
+            self.is_server_allowed(server_name)
+            and self.is_resource_allowed(f"{server_name}::{uri}")
+            and (listed or self.is_unlisted_resource_allowed(server_name))
+        )
+
     def is_prompt_allowed(self, prompt_id: str) -> bool:
         """Check if prompt is allowed by policy.
 

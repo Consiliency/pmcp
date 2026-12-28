@@ -14,12 +14,18 @@ image, audio, a resource link or an embedded resource. Three steps, in order:
   message is wrong. Nothing becomes an empty text. An embedded resource must
   pass the policy as a read of it would, and the policy's own redaction
   patterns are applied to the text.
+
+A tool result has the same content types, but it stays the server's own data:
+`ToolResultResources` changes only its resource links and embedded
+resources, by the same two rules, and never refuses it. The tool already ran.
 """
 
 from __future__ import annotations
 
+import functools
 import json
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Collection
 from typing import Any
 
 import pydantic
@@ -38,6 +44,7 @@ from mcp.types import (
 
 from pmcp import secret_registry
 from pmcp.argument_errors import describe_model_error
+from pmcp.parsing import encodable, load_json
 from pmcp.resource_routing import (
     ResourceReadRefused,
     admit_resource_contents,
@@ -192,19 +199,21 @@ def redact_prompt_result(result: Any) -> Any:
 
 
 def _own_uri(
-    server_name: str, uri: Any, listed: dict[tuple[str, str], str]
+    server_name: str,
+    uri: Any,
+    listed: dict[tuple[str, str], str],
+    listed_uris: Collection[str],
 ) -> str | None:
     """The URI under which a client can read this resource through the gateway.
 
     The form ``resources/list`` gives it, else qualified with the server that
     sent it: a bare URI that another server lists would read that server's
     resource. A web address that no server lists stays as it is; a client may
-    open it itself. ``None`` for a value that is no usable URI."""
+    open it itself. ``listed_uris`` are the URIs in ``listed``. ``None`` for a
+    value that is no usable URI."""
     if not isinstance(uri, str) or not uri:
         return None
-    if uri.lower().startswith(("https://", "http://")) and not any(
-        entry_uri == uri for _server, entry_uri in listed
-    ):
+    if uri not in listed_uris and uri[:8].lower().startswith(("https://", "http://")):
         return uri
     try:
         return content_resource_uri(server_name, uri, listed)
@@ -252,6 +261,7 @@ def _build_message(
     message: Any,
     server_name: str,
     listed: dict[tuple[str, str], str],
+    listed_uris: Collection[str],
     may_read: Callable[[str, bool], bool],
 ) -> PromptMessage | str:
     """One message, or what is wrong with it."""
@@ -270,7 +280,9 @@ def _build_message(
         return "has an unknown content type"
     fields = {**content, "type": kind}
     if kind == "resource_link":
-        fields["uri"] = uri = _own_uri(server_name, content.get("uri"), listed)
+        fields["uri"] = uri = _own_uri(
+            server_name, content.get("uri"), listed, listed_uris
+        )
         if uri is None:
             return "has a resource link without a usable URI"
         fields = _with_usable_mime_type(fields)
@@ -280,7 +292,7 @@ def _build_message(
             "blob" in resource
         ):
             return "has an embedded resource without exactly one of text and blob"
-        uri = _own_uri(server_name, resource.get("uri"), listed)
+        uri = _own_uri(server_name, resource.get("uri"), listed, listed_uris)
         if uri is None:
             return "has an embedded resource without a usable URI"
         if not may_read(resource["uri"], (server_name, resource["uri"]) in listed):
@@ -324,9 +336,10 @@ def build_prompt_result(
     description = result.get("description")
     if not isinstance(description, (str, type(None))):
         raise PromptContentError("its description is not text")
+    listed_uris = {uri for _server, uri in listed}
     built: list[PromptMessage] = []
     for number, message in enumerate(messages, start=1):
-        converted = _build_message(message, server_name, listed, may_read)
+        converted = _build_message(message, server_name, listed, listed_uris, may_read)
         if isinstance(converted, str):
             raise PromptContentError(f"message {number} {converted}")
         built.append(converted)
@@ -338,3 +351,226 @@ def build_prompt_result(
         raise PromptContentError("it holds text that is not valid Unicode")
     _redact_texts(answer, redact)
     return answer
+
+
+#: What stands in for an embedded resource the policy denies.
+RESOURCE_WITHHELD = (
+    "[An embedded resource was withheld: the gateway's policy does not allow it]"
+)
+
+
+#: How deep a tool result can sit in an answer: `task`, then `result`.
+_MAX_RESULT_DEPTH = 3
+
+#: A `uri` member in JSON text: the text of an answer that was cut, or whose
+#: redaction broke the JSON. Group 1 is a quote as it is written there (JSON
+#: text inside JSON text has backslashes before it), group 2 the value, and
+#: group 3 is missing when the text ends in the value.
+_URI_IN_TEXT = re.compile(
+    r"""(?<!\\)(\\{0,3}")uri\1\s*:\s*\1((?:[^\\\n]|\\[^\n])*?)(?:(\1)|(?=\\?(?:\n|\Z)))"""
+)
+
+
+def decoded_payload(payload: Any) -> Any:
+    """A task result that the server sent as JSON text, once or twice encoded,
+    as the value it spells. Anything else is returned as it is."""
+    for _ in range(2):
+        if not isinstance(payload, str):
+            break
+        try:
+            payload = load_json(payload, source="tool result payload")
+        except json.JSONDecodeError:
+            break
+    return payload
+
+
+def _map_items(
+    value: Any,
+    change: Callable[[Any], Any],
+    text: Callable[[str], str],
+    depth: int = 0,
+) -> Any:
+    """``value`` with ``change`` applied to every content item in it; the very
+    object that was passed in when nothing changed.
+
+    ``value`` is a tool result, or a task answer that has one in its
+    ``result`` or ``task``. Two malformed shapes count as well: a single object
+    as ``content``, and a list of items (or of results) as the result. A result
+    sent as JSON text stays JSON text. ``text`` changes text that is no JSON."""
+    if isinstance(value, str):
+        if depth == 0:
+            return text(value)
+        try:
+            inner = load_json(value, source="tool result payload")
+        except json.JSONDecodeError:
+            return text(value)
+        new = _map_items(inner, change, text, depth)
+        if new is inner:
+            return value
+        # Compact, so that it is not longer than what the server sent.
+        return json.dumps(new, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(value, list):
+        items = []
+        for item in value:
+            new = change(item)
+            if new is item and isinstance(item, dict) and depth < _MAX_RESULT_DEPTH:
+                new = _map_items(item, change, text, depth + 1)
+            items.append(new)
+        return items if any(a is not b for a, b in zip(items, value)) else value
+    if not isinstance(value, dict):
+        return value
+    changed: dict[str, Any] = {}
+    content = value.get("content")
+    if isinstance(content, list):
+        items = [change(item) for item in content]
+        if any(a is not b for a, b in zip(items, content)):
+            changed["content"] = items
+    elif isinstance(content, dict) and (new := change(content)) is not content:
+        changed["content"] = new
+    if depth < _MAX_RESULT_DEPTH:
+        for name in ("task", "result"):
+            inner = value.get(name)
+            if isinstance(inner, (dict, list, str)):
+                new = _map_items(inner, change, text, depth + 1)
+                if new is not inner:
+                    changed[name] = new
+    return {**value, **changed} if changed else value
+
+
+def _is_link(item: dict[str, Any]) -> bool:
+    return item.get("type") == "resource_link"
+
+
+def _has_other_type(item: dict[str, Any]) -> bool:
+    """Whether a content item is of a known type other than ``resource``."""
+    kind = item.get("type")
+    return isinstance(kind, str) and kind != "resource" and kind in _CONTENT_MODELS
+
+
+def _embeds_resource(item: dict[str, Any]) -> bool:
+    """Whether a content item carries a resource. On an item of another known
+    type, a ``resource`` member is an extra field, unless it has contents."""
+    if "resource" not in item:
+        return False
+    resource = item["resource"]
+    return not _has_other_type(item) or (
+        isinstance(resource, dict) and ("text" in resource or "blob" in resource)
+    )
+
+
+class ToolResultResources:
+    """The links and embedded resources in one tool result.
+
+    :meth:`withhold` is for the server's answer, before redaction, because the
+    policy judges a URI as the server sent it. :meth:`address` is for the
+    output, after redaction and the size limit: the encoded part of a gateway
+    URI hides its text from every redaction rule, so only what the rules left
+    may be encoded.
+
+    ``listed`` and ``may_read`` are as in :func:`build_prompt_result`."""
+
+    def __init__(
+        self,
+        server_name: str,
+        listed: Callable[[], dict[tuple[str, str], str]],
+        may_read: Callable[[str, bool], bool],
+    ) -> None:
+        self._server_name = server_name
+        self._listed = listed
+        self._may_read = may_read
+        #: The URIs of the resources that were not withheld.
+        self.uris: list[str] = []
+        #: How many embedded resources the policy denies.
+        self.withheld = 0
+
+    @functools.cached_property
+    def _catalog(self) -> dict[tuple[str, str], str]:
+        return self._listed()
+
+    @functools.cached_property
+    def _listed_uris(self) -> frozenset[str]:
+        return frozenset(uri for _server, uri in self._catalog)
+
+    @staticmethod
+    def _known(uri: str) -> str:
+        """``uri`` as the catalog holds it: with registered secrets redacted."""
+        return secret_registry.redact_registered(encodable(uri))
+
+    def _own(self, uri: str) -> str:
+        own = _own_uri(self._server_name, uri, self._catalog, self._listed_uris)
+        return uri if own is None else own
+
+    def withhold(self, result: Any) -> Any:
+        """``result`` with a short text in place of each embedded resource the
+        policy denies. One without a URI is judged as one that the server does
+        not list."""
+        return _map_items(result, self._admitted, lambda text: text)
+
+    def _admitted(self, item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        if _embeds_resource(item):
+            resource = item["resource"]
+            sent = resource.get("uri") if isinstance(resource, dict) else None
+            sent = sent if isinstance(sent, str) else ""
+            known = self._known(sent)
+            listed = (self._server_name, known) in self._catalog
+            if not (self._may_read(sent, listed) and self._may_read(known, listed)):
+                self.withheld += 1
+                if not _has_other_type(item):
+                    return {"type": "text", "text": RESOURCE_WITHHELD}
+                item = {**item, "resource": RESOURCE_WITHHELD}
+            else:
+                self.uris.append(sent)
+        if _is_link(item) and isinstance(item.get("uri"), str):
+            self.uris.append(item["uri"])
+        return item
+
+    def address(self, output: Any, instead: str | None = None) -> Any:
+        """``output`` with each resource under the URI that reads it from the
+        server (:func:`_own_uri`), or with ``instead`` where that URI differs
+        from the one in the output."""
+
+        def own(uri: str) -> str:
+            new = self._own(self._known(uri))
+            return new if new == uri or instead is None else instead
+
+        def addressed(item: Any) -> Any:
+            if not isinstance(item, dict):
+                return item
+            if _is_link(item):
+                item = with_own_uri(item)
+            if _embeds_resource(item):
+                resource = with_own_uri(item["resource"])
+                if resource is not item["resource"]:
+                    item = {**item, "resource": resource}
+            return item
+
+        def with_own_uri(holder: Any) -> Any:
+            uri = holder.get("uri") if isinstance(holder, dict) else None
+            if not isinstance(uri, str) or (new := own(uri)) == uri:
+                return holder
+            return {**holder, "uri": new}
+
+        def in_text(match: re.Match[str]) -> str:
+            whole, value = match[0], match[2]
+            start = match.start(2) - match.start()
+            if match[3] is None:
+                # Cut inside the value: its start may be another URI. Or the
+                # closing quote was redacted with the end of the value.
+                redacted = secret_registry.REDACTION_MARKER in value
+                return whole if redacted else whole[:start]
+            uri = value
+            try:
+                for _ in range({1: 1, 2: 2}.get(len(match[1]), 3)):
+                    uri = load_json(f'"{uri}"', source="resource URI")
+            except ValueError:
+                return whole[:start] + (instead or "") + match[3]
+            # Every `uri` in the text: redaction can have turned one of this
+            # result into a URI that another server lists.
+            new = own(uri)
+            return whole if new == uri else whole[:start] + new + match[3]
+
+        return _map_items(
+            output, addressed, lambda text: _URI_IN_TEXT.sub(in_text, text)
+        )

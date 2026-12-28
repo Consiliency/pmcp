@@ -1733,9 +1733,9 @@ class GatewayServer:
             # modern resource the policy hides answers exactly what a
             # nonexistent one does; only its qualified form, which names the
             # origin itself, gets the adapter's access_denied.
-            resource_allowed = self._policy_manager.is_server_allowed(
-                resolved.server_name
-            ) and self._policy_manager.is_resource_allowed(resolved.resource_id)
+            resource_allowed = self._policy_manager.may_read_resource(
+                resolved.server_name, resolved.uri, listed=True
+            )
             if (
                 not resource_allowed
                 and decode_qualified_resource_uri(uri_str) is None
@@ -1757,11 +1757,8 @@ class GatewayServer:
             # (#522). After the stage above, which answers `unavailable` when
             # this caller's modern listing could not be fetched.
             if not resolved.listed:
-                resource_allowed = (
-                    resource_allowed
-                    and self._policy_manager.is_unlisted_resource_allowed(
-                        resolved.server_name
-                    )
+                resource_allowed = self._policy_manager.may_read_resource(
+                    resolved.server_name, resolved.uri, listed=False
                 )
                 _modern_stage(
                     self._client_manager,
@@ -1955,12 +1952,8 @@ class GatewayServer:
                 raise _RequestRefused(f"Prompt blocked by policy: {name}")
 
             def may_read(uri: str, listed: bool) -> bool:
-                # The rule of resources/read; the server passed its own above.
-                return self._policy_manager.is_resource_allowed(
-                    f"{prompt_server}::{uri}"
-                ) and (
-                    listed
-                    or self._policy_manager.is_unlisted_resource_allowed(prompt_server)
+                return self._policy_manager.may_read_resource(
+                    prompt_server, uri, listed=listed
                 )
 
             try:
