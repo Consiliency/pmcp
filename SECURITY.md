@@ -225,8 +225,10 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   a task's result, that the `resources` policy would refuse in `resources/read`
   is replaced by a text without its URI or content. The call itself does not
   fail. The policy looks where a tool result can be: in the answer, in its
-  `result` or `task`, also as JSON text, and at a single item or a list in the
-  wrong place. `structuredContent`, and text in which a tool repeats a resource, are
+  `result` or `task`, also as JSON text. It also looks at a single object as
+  `content` and at a list as the result, but not at other malformed shapes, such
+  as one content item in place of the result.
+  `structuredContent`, and text in which a tool repeats a resource, are
   **not** covered: the gateway cannot tell which resource they come from. A
   resource link is passed on, as in a prompt. Deny the tool or the server to
   keep such content from clients.

@@ -2123,8 +2123,9 @@ in an error.
   it to `resources/read` as it is; do not compare it with the server's own URI. An
   embedded resource that your `resources` policy denies is replaced by a text that
   says it was withheld. If you use a `resources` allowlist, add the `server::uri`
-  IDs that your tools embed. `structuredContent` does not change. A URI that does
-  not fit the output limit arrives as `[REDACTED]` or empty.
+  IDs that your tools embed. `structuredContent` does not change in a
+  result that arrives as an object. A URI that does not fit the output limit
+  arrives as `[REDACTED]` or empty.
 - **A server's answer whose `result` is not a JSON object is an error at once:**
   `downstream sent a result that is not a JSON object`. From a local server or over
   legacy SSE, the call used to end with a timeout. If you retry after a timeout, do

@@ -762,15 +762,17 @@ Resources in the `content` of a tool result follow the rules of
   finds it at the server that sent it, so it can be a `pmcp://resource/...` URI.
   A web address that no server lists stays as it is. Redaction comes first, so a
   URI with a redacted part cannot be read.
-- If the result does not fit the output limit with these URIs, or is cut and
-  redacted, they arrive as `[REDACTED]` or empty. Ask for fewer results, or raise
-  the limit, to get them.
+- If a result does not fit the output limit with these URIs, they arrive as
+  `[REDACTED]` or empty. This can also happen in a result that is cut and
+  redacted. Ask for fewer results, or raise the limit, to get them.
 - An embedded resource that `resources/read` would refuse with
   `Resource blocked by policy` is replaced by a short text that says it was
   withheld. The rest of the result is returned, because the tool already ran.
 - `structuredContent` and ordinary text have no fixed place for resources, so
   neither rule covers them. A server can repeat a resource there. Deny the tool
-  or the server if you must keep its content from clients.
+  or the server if you must keep its content from clients. In a redacted result
+  that arrives as text, because it was cut or is no longer valid JSON, a `uri` in
+  `structuredContent` can change like the others.
 
 A server that answers with a `result` that is not a JSON object gives an error at
 once: `downstream sent a result that is not a JSON object`.

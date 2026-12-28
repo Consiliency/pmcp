@@ -405,7 +405,10 @@ def _map_items(
         except json.JSONDecodeError:
             return text(value)
         new = _map_items(inner, change, text, depth)
-        return value if new is inner else json.dumps(new, ensure_ascii=False)
+        if new is inner:
+            return value
+        # Compact, so that it is not longer than what the server sent.
+        return json.dumps(new, ensure_ascii=False, separators=(",", ":"))
     if isinstance(value, list):
         items = []
         for item in value:
@@ -488,12 +491,6 @@ class ToolResultResources:
     def _listed_uris(self) -> frozenset[str]:
         return frozenset(uri for _server, uri in self._catalog)
 
-    @functools.cached_property
-    def _foreign(self) -> frozenset[str]:
-        """The URIs of this result that must not stay as they are."""
-        known = {self._known(uri) for uri in self.uris}
-        return frozenset(uri for uri in known if self._own(uri) != uri)
-
     @staticmethod
     def _known(uri: str) -> str:
         """``uri`` as the catalog holds it: with registered secrets redacted."""
@@ -569,9 +566,10 @@ class ToolResultResources:
                     uri = load_json(f'"{uri}"', source="resource URI")
             except ValueError:
                 return whole[:start] + (instead or "") + match[3]
-            if uri not in self._foreign:
-                return whole
-            return whole[:start] + own(uri) + match[3]
+            # Every `uri` in the text: redaction can have turned one of this
+            # result into a URI that another server lists.
+            new = own(uri)
+            return whole if new == uri else whole[:start] + new + match[3]
 
         return _map_items(
             output, addressed, lambda text: _URI_IN_TEXT.sub(in_text, text)

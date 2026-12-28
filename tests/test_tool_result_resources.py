@@ -487,6 +487,43 @@ def test_a_pattern_that_needs_the_text_around_a_uri_counts(
         assert B_WEB not in json.dumps(answer["result"])
 
 
+def test_a_uri_that_redaction_shortened_reads_from_its_own_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In text, redaction can leave a URI that another server lists."""
+    tools = Tools(tmp_path, monkeypatch, {"redaction": {"patterns": ["OPPAT-[0-9]"]}})
+    left, web = "https://docs.example/[REDACTED]", "https://docs.example/nobody"
+    tools.gw.manager._index_resources("B", [{"uri": left, "name": "b"}])
+    links = [_link("https://docs.example/OPPAT-1"), _link(web)]
+    for rest, limit in (
+        ({"type": "text", "text": "x" * 9000}, 1000),
+        (_link('https://h.example/k?x=password="hunter2hunter2abc"'), 9000),
+    ):
+        text = tools.call(
+            "invoke",
+            {"content": [*links, rest]},
+            tool_id="A::t",
+            options={"redact_secrets": True, "max_output_chars": limit},
+        )["result"]
+        assert isinstance(text, str)
+        assert left not in text and web in text
+        assert left in _shown(text) or '"uri": "[REDACTED]"' in text
+
+
+def test_json_text_near_the_limit_keeps_no_foreign_uri(tools: Tools) -> None:
+    inner = {"content": [_link("file:///b-only.txt")], "n": list(range(40))}
+    result = {"result": json.dumps(inner, separators=(",", ":"))}
+    policy = tools.gw.server._policy_manager
+    size = policy.process_output(result, redact=False)["raw_size"]
+    for limit in range(size, size + 60):
+        for redact in (False, True):
+            got = tools.gw.server._gateway_tools._process_tool_result(
+                "A", result, redact=redact, max_bytes=limit
+            )["result"]
+            assert "b-only" not in json.dumps(got), limit
+            assert policy.output_fits(got, limit), limit
+
+
 def test_a_result_that_redaction_leaves_as_text_has_no_foreign_uri(
     tools: Tools,
 ) -> None:
