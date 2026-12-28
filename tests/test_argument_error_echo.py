@@ -2136,6 +2136,8 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     # requested scope (a fixed set); any other error is rendered through the
     # registry (merged for the implementation, Consiliency/pmcp#297).
     ("auth_connect", "AuthConnectOutput.message"): _DERIVED,
+    # The approval command of a catalog server that is off, by its own name.
+    ("auth_connect", "AuthConnectOutput.next_step"): _CATALOG,
     ("auth_connect", "GatewayAuditEvent.error"): _DERIVED,
     ("auth_connect", "UrlElicitationInfo.elicitation_id"): _ACCEPTED,
     ("auth_connect", "UrlElicitationInfo.next_step"): _ACCEPTED,
@@ -2159,6 +2161,10 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("invoke", "InvokeOutput.task"): _DERIVED,
     ("provision", "ProvisionOutput.server"): _LOOKUP,
     ("update_server", "UpdateServerOutput.server"): _LOOKUP,
+    # The refusal of a catalog server that is off: the catalog's own words.
+    ("update_server", "UpdateServerOutput.message"): _CATALOG,
+    ("update_server", "UpdateServerOutput.refusal_reason"): _CATALOG,
+    ("update_server", "UpdateServerOutput.approve_command"): _CATALOG,
     ("provision_status", "ProvisionJobStatus.job_id"): _LOOKUP,
     ("register_discovered_server", "RegisterDiscoveredServerOutput.server_name"): (
         "accepted; the refusals are of the package and env vars, described (rev 12)"

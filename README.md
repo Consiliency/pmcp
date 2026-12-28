@@ -1192,7 +1192,9 @@ Returns (if not already configured):
     "is_running": false,
     "requires_api_key": true,
     "env_var": "GITHUB_PERSONAL_ACCESS_TOKEN",
-    "env_instructions": "Create at https://github.com/settings/tokens with repo scope"
+    "env_instructions": "Create at https://github.com/settings/tokens with repo scope",
+    "needs_user_approval": true,
+    "approve_command": "pmcp trust approve-server github"
   }]
 }
 ```
@@ -1206,6 +1208,13 @@ the underlying entry still has `requires_api_key: true`. See
 [Private manifest overlay](#private-manifest-overlay) below.
 
 ### Provisioning
+
+`github` is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them).
+Run this once in your own terminal:
+
+```bash
+pmcp trust approve-server github
+```
 
 If the operation needs a new server and you have approval to install and
 start it, use `gateway.provision` as a separate step.
@@ -1250,18 +1259,26 @@ every version of the server. The other catalog servers, such as `context7`, need
   not turn a server on.
 - **Project files** turn a server on only once you approve the file with `pmcp trust approve`,
   which prints the servers of this kind that it finds in the file.
+  The list can be incomplete: it knows the packages and addresses in pmcp's catalog. After
+  a `pmcp trust revoke` of the file, call `gateway.refresh`: until then its servers can start.
 - **What does not turn a server on:** `autoStart`, a `servers.allowlist` or
   `packages.allowlist`, a key that pmcp finds, or a server that was provisioned before. A
   `servers.denylist` or `packages.denylist` wins over an approval.
-- **A server that runs** when you revoke it stops at the next `gateway.refresh` or restart.
+- **A server that runs,** or that `gateway.provision` still installs, when you revoke it stops
+  at the next `gateway.refresh` or restart.
+- **What this does not stop.** Whoever can write your files can also write the approval file.
+  That is an agent with a shell of its own under your account, and also a server you allowed if
+  it can write files or run scripts, such as `filesystem`, `playwright` or `serena`: it could
+  allow the others too. pmcp also knows only the names, addresses and packages in its catalog.
+  The same software under another package name is not recognised, for example when a
+  `packages.allowlist` of yours permits it.
 
 The answers are in `~/.config/pmcp/server_approvals.json`. There is one such file for each
 account on the computer, and it counts for every client of a gateway that runs as this account.
 If pmcp cannot use the file, because it is damaged, lies in a project checkout, or belongs to
 or can be written by another user, all these servers are off, and `pmcp trust list-servers`
 says why. In a container or in CI, run the command during setup with the `HOME` the gateway
-has. An agent with a shell under your account can run the command too, so also limit
-[what such an agent may do](SECURITY.md).
+has. [SECURITY.md](SECURITY.md) lists the limits.
 
 ## Optional Eager Startup
 
@@ -2913,8 +2930,11 @@ or an automatic reconnect) until one of these holds:
   Then provision again. The approval covers that one version: a registration that
   resolves to a newer version needs a new approval.
 - **The operator's policy allowlists the package name** under
-  `packages.allowlist`, as in the example above. That does not cover the package of a
-  catalog server that is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them).
+  `packages.allowlist`, as in the example above. That does not cover a package that
+  pmcp's catalog lists for a server that is
+  [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them): allow that
+  server, or approve the exact version. 12 of these servers are hosted and have no package
+  in the catalog, so for a package of the same vendor the allowlist decides.
 
 A `packages.denylist` match refuses the package in every case, including when an
 approval is recorded; such a refusal reports `auth_state="policy_denied"`, and
@@ -3008,7 +3028,8 @@ pmcp \
 
 The profile exposes only `gateway.health`, `gateway.catalog_search`,
 `gateway.describe`, and `gateway.invoke`; downstream invocation is limited to
-the policy's Firecrawl and Bright Data research patterns. MCP resource and
+the policy's Firecrawl and Bright Data research patterns. Both servers are off until
+you run `pmcp trust approve-server firecrawl brightdata`. MCP resource and
 prompt surfaces are denied, and scoped catalog results omit native-CLI,
 registry, and provision candidates. Every invoke must
 supply `run_correlation_id`, `seat_correlation_id`, and a SHA-256

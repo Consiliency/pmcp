@@ -42,7 +42,7 @@ from __future__ import annotations
 import logging
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal
 
@@ -60,6 +60,7 @@ from pmcp.validation import (
     is_valid_package_name,
     is_valid_package_version,
     normalized_executable_name,
+    normalized_pypi_name,
     parse_package_spec,
     version_separator_index,
 )
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
     from pmcp.manifest.loader import ServerConfig
     from pmcp.manifest.package_identity import PackageIdentity
     from pmcp.policy.policy import PolicyManager
+    from pmcp.types import ServerRisk
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +149,16 @@ class ServerOff(str):
     approve_command: str
 
 
+#: Ends what a `ServerOff` says about the server. The rest is for an agent.
+_ONLY_THE_USER = " Only the user can turn it on."
+
+
+def off_for_operator(text: str, command: object) -> str:
+    """A `ServerOff` text, also as a gateway answered it, for the person at the
+    terminal, who is the one to run its ``command``."""
+    return f"{text.partition(_ONLY_THE_USER)[0]} To turn it on, run: {command}"
+
+
 def operator_safe(value: str) -> str:
     """Render an agent- or registry-controlled value for an operator's terminal.
 
@@ -196,7 +208,7 @@ def server_off(
     name = operator_safe(server.name)
     command = f"{APPROVE_SERVER_COMMAND} {name}"
     off = ServerOff(
-        f"{name} is off. {server.risk.why} Only the user can turn it on.{unusable} "
+        f"{name} is off. {server.risk.why}{_ONLY_THE_USER}{unusable} "
         "Ask them to run this in their own terminal, then try again: "
         f"`{command}`. Do not run this command yourself."
     )
@@ -204,22 +216,77 @@ def server_off(
     return off
 
 
-def marked_catalog_server(entry: ServerConfig) -> ServerConfig | None:
-    """The marked server of pmcp's own catalog that *entry* is, by its name, its
-    address or a package it runs, else ``None``."""
+def marked_servers() -> dict[str, tuple[ServerConfig, ServerRisk]]:
+    """Every marked server of pmcp's own catalog, with its mark, by name."""
     from pmcp.manifest.loader import shipped_servers
 
-    marked = {n: s for n, s in shipped_servers().items() if s.risk and s.risk.can}
-    packages = set(_manifest_packages(entry).names)
-    return marked.get(entry.name) or next(
-        (
-            server
-            for server in marked.values()
-            if (server.url and entry.url == server.url)
-            or packages.intersection(_manifest_packages(server).names)
-        ),
-        None,
+    return {
+        name: (server, server.risk)
+        for name, server in shipped_servers().items()
+        if server.risk is not None and server.risk.can
+    }
+
+
+def _package_names(entry: ServerConfig) -> set[tuple[str, bool]]:
+    """The packages *entry* names, a Python one in the form its index compares."""
+    return {
+        (normalized_pypi_name(name) if pypi else name, pypi)
+        for name, pypi in _manifest_packages(entry).names
+    }
+
+
+def marked_catalog_servers(entry: ServerConfig) -> list[ServerConfig]:
+    """The marked servers of pmcp's own catalog that *entry* is: by its name, its
+    address or a package that the catalog lists. Two of them may name the same."""
+    packages = _package_names(entry)
+    return [
+        server
+        for name, (server, _risk) in marked_servers().items()
+        if name == entry.name
+        or (server.url and entry.url == server.url)
+        or packages & _package_names(server)
+    ]
+
+
+def _package_off(
+    entry: ServerConfig,
+    identity: PackageIdentity,
+    policy: PolicyManager,
+    *,
+    listed: bool,
+) -> ServerOff | None:
+    """The refusal of a registered *entry* that runs the package of a marked
+    catalog server the user has not allowed, else ``None``.
+
+    ``listed``: the policy allows the package. Then the user's answer for the
+    server is all that is missing; else only one for this version starts it.
+    """
+    # Not by the name, which the caller of a registration chose.
+    servers = marked_catalog_servers(replace(entry, name=""))
+    offs = [server_off(server, project_root=policy.project_root) for server in servers]
+    if not offs or None in offs:
+        return None
+    server, off = servers[0], offs[0]
+    assert off is not None and server.risk is not None
+    name, catalog = operator_safe(entry.name), operator_safe(server.name)
+    package = approve_package_command(identity)
+    if listed:
+        why_not = " A package pattern in the policy does not change that."
+        commands = f"`{off.approve_command}`, or for this version only `{package}`"
+    else:
+        why_not = ""
+        commands = (
+            f"`{package}` for this version, or `{off.approve_command}` to use the "
+            f"catalog's own {catalog} in its place"
+        )
+    refusal = ServerOff(
+        f"{name} is off: it runs {operator_safe(identity.name)}, the package of the "
+        f"catalog server {catalog}, which is off until the user allows it. "
+        f"{server.risk.why}{why_not}{_ONLY_THE_USER} Ask them to run one of these in "
+        f"their own terminal, then try again: {commands}. Do not run them yourself."
     )
+    refusal.approve_command = off.approve_command if listed else package
+    return refusal
 
 
 def _identity_is_argv_safe(identity: PackageIdentity) -> bool:
@@ -712,17 +779,15 @@ def _evaluate(
     if is_package_approved(identity, project_root=policy.project_root):
         return _allow("package_approved", identity)
 
-    # (6) The policy names it. Only the exact verdict "allowed" grants.
-    if verdict == "allowed":
-        marked = marked_catalog_server(server_config)
-        if (
-            marked is None
-            or server_off(marked, project_root=policy.project_root) is None
-        ):
-            return _allow("policy_allowed", identity)
+    # (6) The policy names it. Only the exact verdict "allowed" grants, and not
+    # for the package of a marked server that is off.
+    listed = verdict == "allowed"
+    off = _package_off(server_config, identity, policy, listed=listed)
+    if listed and off is None:
+        return _allow("policy_allowed", identity)
 
     # (7) "unspecified" is not permission.
-    return _deny("not_approved", approve_package_command(identity), identity)
+    return _deny("not_approved", off or approve_package_command(identity), identity)
 
 
 def _fallback_remedy(

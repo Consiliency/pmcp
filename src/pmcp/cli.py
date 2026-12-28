@@ -80,7 +80,13 @@ from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import DEFAULT_CACHE_DIR
 from pmcp.parsing import load_json, load_json_file
 from pmcp.child_output import run_captured, run_echoed
-from pmcp.provision_gate import operator_safe
+from pmcp.provision_gate import (
+    ServerOff,
+    marked_catalog_servers,
+    marked_servers,
+    off_for_operator,
+    operator_safe,
+)
 from pmcp.types import ResolvedServerConfig, StartupPolicyOperation
 
 
@@ -1230,7 +1236,6 @@ async def run_refresh(args: argparse.Namespace) -> None:
         refused_targets,
     )
     from pmcp.policy.policy import PolicyManager
-    from pmcp.provision_gate import ServerOff, operator_safe
 
     setup_logging(args.log_level)
     logger = logging.getLogger(__name__)
@@ -1306,9 +1311,11 @@ async def run_refresh(args: argparse.Namespace) -> None:
         sys.exit(1)
     refused = refused_targets(manifest, servers or list(manifest.servers), policy)
     if args.server in refused:
+        reason = refused[args.server]
+        if isinstance(reason, ServerOff):
+            reason = off_for_operator(reason, reason.approve_command)
         print(
-            f"Error: refused to refresh {operator_safe(args.server)}: "
-            f"{refused[args.server]}",
+            f"Error: refused to refresh {operator_safe(args.server)}: {reason}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1408,22 +1415,36 @@ async def run_update(args: argparse.Namespace) -> None:
         # Keep insertion order but dedupe
         deduped_targets = list(dict.fromkeys(targets))
         results: list[dict[str, object]] = []
+        servers_off = 0
         for server_name in deduped_targets:
             result = await _call("gateway.update_server", {"server_name": server_name})
-            results.append(result)
+            if server_name != args.server and _is_off(result):
+                servers_off += 1  # nobody asked for this one
+            else:
+                results.append(result)
 
         if args.json:
-            print(json.dumps({"results": results}, indent=2))
+            told: dict[str, object] = {"results": results}
+            if args.all:
+                told["servers_off"] = servers_off
+            print(json.dumps(told, indent=2))
             return
 
         if not results:
             print("No servers found to update.")
-            return
 
         for item in results:
             print(_format_update_result(item))
+        if servers_off:
+            print(f"\nNot updated: {servers_off} servers are off until you allow them.")
+            print("Run 'pmcp trust list-servers' to see them.")
     finally:
         await client_manager.disconnect_all()
+
+
+def _is_off(answer: dict[str, object]) -> bool:
+    """Did the gateway refuse a server because the user has not allowed it?"""
+    return answer.get("refusal_reason") == ServerOff.refusal_reason
 
 
 def _format_update_result(item: dict[str, object]) -> str:
@@ -1438,7 +1459,10 @@ def _format_update_result(item: dict[str, object]) -> str:
     if pinned:
         return f"[PINNED] {server}: pinned at {pinned}"
     status = "OK" if bool(item.get("ok")) else "FAILED"
-    return f"[{status}] {server}: {item.get('message', '')}"
+    message = str(item.get("message", ""))
+    if _is_off(item):
+        message = off_for_operator(message, item.get("approve_command"))
+    return f"[{status}] {server}: {message}"
 
 
 def _get_gateway_url() -> str:
@@ -3665,7 +3689,6 @@ def _name_marked_servers(content: bytes) -> None:
     or package. Approving the file turns them on, so this comes before that."""
     from pmcp.manifest.loader import ServerConfig
     from pmcp.parsing import load_json, load_yaml
-    from pmcp.provision_gate import marked_catalog_server
 
     def words(value: object) -> list[str]:
         return [str(word) for word in value] if isinstance(value, list) else []
@@ -3687,19 +3710,24 @@ def _name_marked_servers(content: bytes) -> None:
                 continue
             install = raw.get("install")
             installs = install.items() if isinstance(install, dict) else ()
+            command, args = str(raw.get("command") or ""), words(raw.get("args"))
+            if command.lower() in ("cmd", "cmd.exe") and len(args) > 1:
+                # `cmd /c npx ...`, as many Windows guides write it.
+                if args[0].lower() == "/c":
+                    command, args = args[1], args[2:]
             entry = ServerConfig(
                 name=str(name),
                 description="",
                 keywords=[],
                 install={platform: words(argv) for platform, argv in installs},
-                command=str(raw.get("command") or ""),
-                args=words(raw.get("args")),
+                command=command,
+                args=args,
                 url=str(raw["url"]) if raw.get("url") else None,
             )
-            server = marked_catalog_server(entry)
-            if server is not None and server.risk is not None:
+            for server in marked_catalog_servers(entry):
                 same = "" if entry.name == server.name else f" ({server.name})"
-                found.append(f"  {operator_safe(entry.name)}{same}: {server.risk.why}")
+                why = server.risk.why if server.risk else ""
+                found.append(f"  {operator_safe(entry.name)}{same}: {why}")
     if found:
         print("This also turns on servers that pmcp keeps off until you allow them:")
         print("\n".join(found))
@@ -3805,13 +3833,7 @@ def _run_trust_revoke_package(args: argparse.Namespace) -> None:
 
 def _marked_servers() -> dict[str, str]:
     """What each marked server of pmcp's own catalog can do, by name."""
-    from pmcp.manifest.loader import shipped_servers
-
-    return {
-        name: server.risk.why
-        for name, server in shipped_servers().items()
-        if server.risk is not None and server.risk.can
-    }
+    return {name: risk.why for name, (_server, risk) in marked_servers().items()}
 
 
 def _run_trust_approve_server(args: argparse.Namespace) -> None:
@@ -3990,6 +4012,15 @@ async def run_auth_connect(args: argparse.Namespace) -> None:
                 if next_step:
                     print(f"Next step: {next_step}")
             return
+
+        if _is_off(first):
+            if args.json:
+                print(json.dumps(first, indent=2))
+            told = off_for_operator(
+                str(first.get("message", "")), first.get("approve_command")
+            )
+            print(f"No credential was stored. {told}", file=sys.stderr)
+            sys.exit(1)
 
         if not needs_auth:
             if args.json:

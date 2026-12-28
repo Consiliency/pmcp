@@ -615,8 +615,12 @@ These stay on without this:
 - the other catalog servers, such as `context7`.
 
 A `packages.allowlist` also no longer lets an agent start a package that it registered itself if
-the package belongs to one of the 88. Allow the server, or approve the exact version with
-`pmcp trust approve-package`.
+it is a package that pmcp's catalog lists for one of the 88. Allow the server, or approve the
+exact version with `pmcp trust approve-package`. A version you approved that way before stays
+allowed; `pmcp trust list-packages` shows them. For 12 of the 88, which are hosted, the catalog
+lists no package, so for a package of the same vendor your allowlist decides as before: `linear`,
+`vercel`, `github-remote`, `atlassian-rovo`, `hugging-face`, `gitlab-duo`, `databricks`,
+`digitalocean`, `resend-email`, `monday-com`, `intercom` and `motherduck`.
 
 **What to do.** 4.0.1 does not have the commands, so do this after the upgrade:
 
@@ -630,6 +634,10 @@ runs under your account. A server in `autoStart` that was skipped starts at its 
 the next `gateway.refresh`. In a container or in CI, run the command during setup, with the same
 `HOME` as the gateway. To turn a server off again, run `pmcp trust revoke-server NAME`, then call
 `gateway.refresh` or restart pmcp.
+
+**Before you allow a server** that can write files or run scripts, such as `filesystem`,
+`playwright` or `serena`: it could also write the file with your approvals, and so allow the
+others.
 
 **How to verify.** `pmcp trust list-servers` shows the servers you allowed under `On:`. For one
 that is off, `gateway.connect_server` answers `refusal_reason: "server_not_allowed"` with the

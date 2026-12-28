@@ -126,6 +126,9 @@ class _JobManager:
         self.project_roots.append(project_root)
         return f"job-{len(self.calls)}"
 
+    def get_all_jobs(self) -> list[Any]:
+        return []  # none is still installing
+
 
 def _policy(tmp_path: Path, body: str) -> PolicyManager:
     path = tmp_path / "gateway-policy.yaml"

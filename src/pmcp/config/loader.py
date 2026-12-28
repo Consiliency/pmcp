@@ -9,7 +9,7 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -2320,6 +2320,7 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
         entry_log_name,
         shipped_env_var,
     )
+    from pmcp.provision_gate import ServerOff, off_for_operator
 
     manifest_derived = skipped.source in ("manifest", "provisioned")
     who = entry_log_name(skipped.name, manifest_derived=manifest_derived)
@@ -2345,8 +2346,11 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
             f"{head}credential_unavailable ({reason}); not started", reason
         )
     if skipped.remedy is not None:
+        remedy = skipped.remedy
+        if isinstance(remedy, ServerOff):
+            remedy = off_for_operator(remedy, remedy.approve_command)
         shown = (
-            skipped.remedy
+            remedy
             if skipped.remedy_loggable
             else "gateway.health shows the server and the remedy"
         )
@@ -3392,7 +3396,10 @@ def resolve_startup_configs(
                 f"({_server_label(name)}): {type(exc).__name__}"
             )
         if off is not None:
-            skipped.append(off)  # last, so that no key problem hides it
+            # Last, so that no key problem hides it. What it is stays known.
+            if skipped and skipped[-1].name == name:
+                off = replace(off, credential_reason=skipped[-1].credential_reason)
+            skipped.append(off)
 
     known_names = configured_names | set(manifest_by_name)
     for name in sorted(enabled - known_names):

@@ -459,6 +459,10 @@ def _package_refusal(
     return message, ("policy_denied" if decision.reason == "denied" else "unknown")
 
 
+#: What helps against the refusal of a server that is off. The same call again
+#: does not, so the error is not retryable.
+_TURN_ON = "Ask the user to turn the server on"
+
 #: What the manager leaves in ``last_error`` of a server whose spawn it refused
 #: for a failed credential lookup.
 _LOOKUP_FAILED = re.compile(
@@ -1937,8 +1941,10 @@ class GatewayTools:
             run, command, args = config.config, "", list[str]()
             if isinstance(run, LocalMcpServerConfig):
                 command, args = run.command, run.args
-            # With the mark of what was registered: the entry may have changed.
-            judged = ServerConfig(name, "", [], {}, command, args, risk=config.risk)
+            # With the mark of what was registered, and with that of the entry:
+            # an overlay that took the mark's place may no longer count.
+            risk = config.risk or (entry.risk if entry is not None else None)
+            judged = ServerConfig(name, "", [], {}, command, args, risk=risk)
         decision = evaluate_provision(
             judged,
             self._discovered_server_identities.get(name)
@@ -1965,6 +1971,17 @@ class GatewayTools:
         entry = None if name in configured else self._read_manifest().get_server(name)
         root = self._policy_manager.project_root
         return None if entry is None else server_off(entry, project_root=root)
+
+    async def _stop_installs_of_off_servers(self) -> None:
+        """End the ``gateway.provision`` jobs of servers that are off by now."""
+        jobs = get_job_manager()
+        installing = [job for job in jobs.get_all_jobs() if job.process is not None]
+        configured = self._load_all_configured_servers() if installing else {}
+        for job in installing:
+            off = self._server_off(job.server_name, configured)
+            if off is not None:
+                await jobs.cancel_job(job.id)
+                job.error = off
 
     def _off_in_use(self) -> dict[str, ServerOff]:
         """The marked servers somebody wanted to start and that are off now:
@@ -2620,7 +2637,7 @@ class GatewayTools:
                 cached_description = True
                 tool_info = self._get_cached_tool(parsed.tool_id)
             if not tool_info and refusal is not None:
-                raise GatewayException(
+                refused_start = GatewayException(
                     refusal_code,
                     message=refusal.message,
                     details={
@@ -2628,8 +2645,13 @@ class GatewayTools:
                         "auth_state": refusal.auth_state,
                         "missing_env_vars": refusal.missing_env_vars,
                     },
-                    suggestion=refusal.next_step,
+                    suggestion=_TURN_ON
+                    if refusal.approve_command
+                    else refusal.next_step,
                 )
+                if refusal.approve_command:
+                    refused_start.retryable = False
+                raise refused_start
             if not tool_info:
                 raise GatewayException(
                     ErrorCode.E301_TOOL_NOT_FOUND,
@@ -2874,13 +2896,15 @@ class GatewayTools:
                             message=refusal.message,
                             # That code's own advice is to look for the tool.
                             # An off server's needs no other text than its own.
-                            suggestion="Ask the user to turn the server on"
+                            suggestion=_TURN_ON
                             if refusal.approve_command
                             else refusal.next_step
                             if refused.code == ErrorCode.E301_TOOL_NOT_FOUND
                             else None,
                             tool_id=parsed.tool_id,
                         )
+                        if refusal.approve_command:
+                            error.retryable = False
                         self._audit(
                             method="gateway.invoke",
                             action="invoke",
@@ -3702,6 +3726,7 @@ class GatewayTools:
                     config for config in to_connect if config.name not in prepare_failed
                 ]
 
+            await self._stop_installs_of_off_servers()
             disconnect_errors: list[str] = list(prepare_errors)
             reconnected = {config.name for config in to_connect}
             superseded: set[str] = set()
@@ -3749,7 +3774,12 @@ class GatewayTools:
             # The connection attempt clears superseded lazy hint authority;
             # discovery uses the published definition even if preparation
             # fails before a new connection can be attempted.
-            self._client_manager.prune_lazy_configs(set(keep_by_name) | off)
+            # Of those that are off, only what was registered just now: an older
+            # registration may be of an entry that is gone.
+            registered = {config.name for config in resolution.lazy_configs}
+            self._client_manager.prune_lazy_configs(
+                set(keep_by_name) | (off & registered)
+            )
 
             errors: list[str] = modern_errors + disconnect_errors
             to_connect = [
@@ -4101,8 +4131,22 @@ class GatewayTools:
                 info.startup_skip_reason = StartupSkipReason.NOT_ALLOWED.value
                 info.next_step = offs[info.name]
             elif info.startup_skip_reason == StartupSkipReason.NOT_ALLOWED.value:
-                # Allowed since: the first use starts it.
-                info.startup_policy, info.startup_skip_reason = "lazy", None
+                reason = observation and observation.credential_reason
+                if (
+                    observation is not None
+                    and reason
+                    and not self._client_manager.is_server_online(info.name)
+                ):
+                    # Allowed since, but its key could not be read.
+                    unavailable = StartupSkipReason.CREDENTIAL_UNAVAILABLE.value
+                    info.startup_skip_reason = unavailable
+                    self._apply_credential_observation(
+                        info,
+                        replace(observation, startup_skip_reason=unavailable),
+                    )
+                else:
+                    # Allowed since: the first use starts it.
+                    info.startup_policy, info.startup_skip_reason = "lazy", None
             elif observation is not None and observation.remedy is not None:
                 info.next_step = info.next_step or observation.remedy
 
@@ -6585,10 +6629,11 @@ class GatewayTools:
             c for c in startable if c.requires_api_key and not c.api_key_available
         ]
 
-        parts: list[str] = [
-            f"{len(all_candidates)} options in '{cat_name}' category. "
-            "Review and call gateway.provision(server_name='...') with your choice."
-        ]
+        parts: list[str] = [f"{len(all_candidates)} options in '{cat_name}' category."]
+        if startable:
+            parts.append(
+                "Review and call gateway.provision(server_name='...') with your choice."
+            )
         if free:
             names = ", ".join(c.name for c in free)
             parts.append(f"No API key required: {names}.")
@@ -6620,8 +6665,12 @@ class GatewayTools:
             candidates=all_candidates,
             category_name=cat_name,
             recommendation=(
-                "Choose based on your needs and API key availability. "
-                "Call gateway.provision(server_name='<chosen>') to install."
+                "Ask the user which of these to turn on. When they have, call "
+                "gateway.provision(server_name='<chosen>')."
+                if not startable
+                else "Choose based on your needs and API key availability. "
+                "Call gateway.provision(server_name='<chosen>') to install"
+                + (" one that is on." if off_names else ".")
             ),
         )
 
@@ -7698,7 +7747,9 @@ class GatewayTools:
             approve_command=off and off.approve_command,
             env_var=env_var,
             env_path=str(path),
-            next_step=f"{start_tool}(server_name='{server_name}')",
+            next_step=f"{start_tool}(server_name='{server_name}')"
+            if off is None
+            else f"Ask the user to run: {off.approve_command}",
         )
 
     async def submit_feedback(self, input_data: dict[str, Any]) -> SubmitFeedbackOutput:
@@ -8004,6 +8055,25 @@ class GatewayTools:
         # them, which is why the restart below re-resolves and verifies rather
         # than assuming this one still holds (Consiliency/pmcp#151).
         prior_status = self._status_value(server_name)
+        # Answered here, so that nothing is noted: `pmcp update --all` asks for
+        # every server, and the status answers name only those somebody uses.
+        entry = self._read_manifest().get_server(server_name)
+        off = (
+            self._manifest_refusal(entry)  # the denylist of packages comes first
+            if entry is not None
+            and self._policy_manager.is_server_allowed(server_name)
+            and server_name not in self._load_all_configured_servers()
+            else None
+        )
+        if isinstance(off, ServerOff):
+            return UpdateServerOutput(
+                ok=False,
+                server=server_name,
+                package_type="unknown",
+                message=off,
+                refusal_reason=off.refusal_reason,
+                approve_command=off.approve_command,
+            )
         resolved_config, resolve_failure, lookup = self._resolve_lifecycle_target(
             server_name, action="restart", prior_status=prior_status
         )

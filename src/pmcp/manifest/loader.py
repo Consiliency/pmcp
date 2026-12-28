@@ -13,6 +13,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypeVar, cast
 
 import yaml
@@ -946,7 +947,9 @@ class Manifest:
 
         if not parts:
             return ""
-        return f"Provisionable ({total} servers): {'; '.join(parts)}"
+        off = any(s.risk is not None and s.risk.can for s in self.servers.values())
+        asked = ", some only after the user allows them" if off else ""
+        return f"Provisionable ({total} servers{asked}): {'; '.join(parts)}"
 
     def get_servers_in_category(
         self, query: str
@@ -2588,10 +2591,16 @@ def load_manifest(
         return manifest
 
 
-def shipped_servers() -> dict[str, ServerConfig]:
+def shipped_servers() -> Mapping[str, ServerConfig]:
     """The entries of pmcp's own catalog, without any overlay."""
-    base = _SHIPPED_MANIFEST_PATH.read_bytes()
-    return _build_manifest(_SHIPPED_MANIFEST_PATH, base, [], trusted=True)[0].servers
+    return _shipped_servers(_SHIPPED_MANIFEST_PATH)
+
+
+@functools.lru_cache(maxsize=1)
+def _shipped_servers(path: Path) -> Mapping[str, ServerConfig]:
+    """Read once: the file comes with the package."""
+    manifest = _build_manifest(path, path.read_bytes(), [], trusted=True)[0]
+    return MappingProxyType(manifest.servers)
 
 
 #: Overlay label -> source kind (Consiliency/pmcp#487 plan 3.2.2). The env

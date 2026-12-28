@@ -15,31 +15,40 @@ import logging
 import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 
-from pmcp import cli, server_approvals, trust_store
+from pmcp import cli, package_approvals, server_approvals, trust_store
+from pmcp.config import loader as loader_module
 from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
     resolve_startup_configs,
 )
 from pmcp.client.manager import ClientManager
+from pmcp.credential_state import CredentialUnavailableError
+from pmcp.errors import GatewayException
 from pmcp.manifest import loader as manifest_loader
 from pmcp.manifest import refresher
+from pmcp.manifest.installer import InstallJob
 from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest
 from pmcp.manifest.package_identity import PackageIdentity
 from pmcp.provision_gate import (
     ServerOff,
     evaluate_provision,
     manifest_refusal,
-    marked_catalog_server,
+    marked_catalog_servers,
     server_off,
 )
 from pmcp.tools import handlers as handlers_module
-from pmcp.types import ServerRisk, ServerStatus, ServerStatusEnum
+from pmcp.types import (
+    DescriptionsCache,
+    ServerRisk,
+    ServerStatus,
+    ServerStatusEnum,
+)
 from tests.test_lifecycle_supersession import _HANG_GUARD_S, _patched, _World
 from tests.test_pkgid_panel_fixes import _gateway, _manifest_server, _policy
 from tests.test_policy_at_automatic_start import (
@@ -47,6 +56,7 @@ from tests.test_policy_at_automatic_start import (
     _real_refreshing,
     _refreshing,
 )
+from tests.test_summary import make_tool
 
 NO_LISTS = "servers: {}\n"
 WHY = "It can send messages in your name."
@@ -153,7 +163,16 @@ async def test_the_first_call_a_reconnect_and_an_adoption(
     answer = await gateway.invoke({"tool_id": "marked::tool", "arguments": {}})
     assert answer.ok is False and answer.approve_command == COMMAND
     assert answer.refusal_reason == "server_not_allowed"
-    _says_what_to_do(json.loads((answer.errors or [""])[0])["message"])
+    error = json.loads((answer.errors or [""])[0])
+    _says_what_to_do(error["message"])
+    # Only the user can change it, so the same call is not to be repeated.
+    assert error["retryable"] is False
+    with pytest.raises(GatewayException) as undescribed:
+        await gateway.describe({"tool_id": "marked::tool"})
+    assert undescribed.value.retryable is False
+    _says_what_to_do(undescribed.value.message)
+    refusal = gateway.start_refusal(config)
+    assert refusal is not None and refusal.approve_command == COMMAND
 
     async def no_wait(*_: Any) -> None: ...
 
@@ -206,6 +225,26 @@ async def test_the_mark_that_was_registered_counts_after_the_entry_changed(
     assert world.spawned == []
 
 
+async def test_a_provision_of_what_is_registered_carries_the_command(
+    world: _World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The catalog's entry is another one now, so what is registered starts."""
+    manifest = _manifest()
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, manifest, auto_start=set(), body=NO_LISTS
+    )
+    world.manager.register_lazy_configs(
+        [manifest_server_to_config(manifest.servers["marked"])]
+    )
+    manifest.servers["marked"] = dataclasses.replace(
+        manifest.servers["marked"], args=["-y", "@acme/newer"]
+    )
+    answer = await gateway.provision({"server_name": "marked"})
+    assert answer.ok is False and world.spawned == []
+    assert answer.refusal_reason == "server_not_allowed"
+    assert answer.approve_command == COMMAND
+
+
 async def test_auto_start_at_launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -235,7 +274,9 @@ async def test_auto_start_at_launch(
         await gateway.initialize()
     assert started == described == ["control"]
     skipped = [m for m in caplog.messages if m.startswith("Skipping startup entry")]
-    assert len(skipped) == 1 and COMMAND in skipped[0]
+    assert len(skipped) == 1 and WHY in skipped[0]
+    # The log is for the person who runs pmcp.
+    assert f"run: {COMMAND}" in skipped[0] and "yourself" not in skipped[0]
     # It stays known, so a call after the approval starts it.
     assert "marked" in gateway._client_manager._lazy_configs
     tools = gateway._gateway_tools
@@ -368,8 +409,11 @@ async def test_a_key_can_be_stored_while_the_server_is_off(
     assert stored.ok is True and stored.approve_command == COMMAND
     assert "Stored" in stored.message
     _says_what_to_do(stored.message)
+    assert stored.next_step and COMMAND in stored.next_step
     allow_servers("marked")
-    assert (await gateway.auth_connect(asked)).approve_command is None
+    stored = await gateway.auth_connect(asked)
+    assert stored.approve_command is None and stored.next_step
+    assert stored.next_step.startswith("gateway.provision")
 
 
 # --- what is wrong with the approvals means "off" ---------------------------------
@@ -415,6 +459,8 @@ def test_a_good_file_turns_the_server_on() -> None:
         '{"version": 1, "records": {"marked": true}}',
         _store(_record(), version=2),
         _store(_record(), version=None),
+        _store(_record(), version=True),
+        _store(_record(), version=1.0),
         _store(_record(), "marked"),
         _store(_record(), _record(name="")),
         _store(_record(), _record(name=["other"])),
@@ -463,6 +509,8 @@ def test_something_that_is_no_file_turns_nothing_on_and_does_not_hang() -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.mkfifo(path, 0o600)
     assert _off() is not None
+    with pytest.raises(trust_store.TrustStoreError, match="not a regular file"):
+        server_approvals.server_approvals()
     path.unlink()
     path.mkdir()
     assert _off() is not None
@@ -479,6 +527,11 @@ def test_a_file_in_a_checkout_turns_nothing_on(tmp_path: Path) -> None:
     marked = _manifest().servers["marked"]
     assert server_off(marked, project_root=tmp_path / "other") is None
     assert server_off(marked, project_root=repo) is not None
+    # Also through the gate and the gateway, which know the project they serve.
+    policy = _policy(tmp_path, NO_LISTS)
+    assert manifest_refusal(marked, policy) is None
+    policy._project_root = repo
+    assert manifest_refusal(marked, policy) is not None
 
 
 def test_without_posix_owners_the_file_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -638,31 +691,98 @@ def _playwright(name: str) -> tuple[ServerConfig, PackageIdentity]:
     return entry, identity
 
 
+ANY_PACKAGE = 'packages:\n  allowlist: ["*"]\n'
+APPROVE_PLAYWRIGHT = "`pmcp trust approve-server playwright`"
+APPROVE_VERSION = "`pmcp trust approve-package @playwright/mcp@0.0.41`"
+
+
 @pytest.mark.parametrize("name", ["playwright", "playwright-2", "browser"])
 def test_a_registered_server_with_the_package_of_a_marked_one(
     tmp_path: Path, allow_servers: Allow, name: str
 ) -> None:
     """A policy pattern lets an agent register packages, not these."""
-    policy = _policy(tmp_path, 'packages:\n  allowlist: ["*"]\n')
+    policy = _policy(tmp_path, ANY_PACKAGE)
     entry, identity = _playwright(name)
-    marked = marked_catalog_server(entry)
-    assert marked is not None and marked.name == "playwright"
+    assert [s.name for s in marked_catalog_servers(entry)] == ["playwright"]
+
+    def decide() -> Any:
+        return evaluate_provision(entry, identity, source="discovered", policy=policy)
+
+    refused = decide()
+    assert refused.reason == "not_approved" and isinstance(refused.remedy, ServerOff)
+    assert refused.remedy.approve_command == APPROVE_PLAYWRIGHT.strip("`")
+    allow_servers("playwright")
+    assert decide().reason == "policy_allowed"
+    server_approvals.revoke_servers(["playwright"])
+    package_approvals.approve_package(identity)
+    assert decide().reason == "package_approved"
+
+
+@pytest.mark.parametrize(
+    ("body", "first"), [(ANY_PACKAGE, "server"), (NO_LISTS, "package")]
+)
+async def test_its_refusal_says_why_and_what_the_server_can_do(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_servers: Allow,
+    body: str,
+    first: str,
+) -> None:
+    gateway, manager, jobs = _gateway(monkeypatch, _policy(tmp_path, body))
+    entry, identity = _playwright("browser")
+    gateway._discovered_server_configs["browser"] = entry
+    gateway._discovered_server_identities["browser"] = identity
+    risk = load_manifest().servers["playwright"].risk
+    assert risk is not None
+    command = {"server": APPROVE_PLAYWRIGHT, "package": APPROVE_VERSION}[first]
+    for start in (gateway.provision, gateway.connect_server):
+        refused: Any = await start({"server_name": "browser"})
+        assert refused.ok is False
+        assert "@playwright/mcp" in refused.message and risk.why in refused.message
+        assert APPROVE_PLAYWRIGHT in refused.message
+        assert APPROVE_VERSION in refused.message
+        assert "Do not run" in refused.message
+        assert ("package pattern" in refused.message) is (body == ANY_PACKAGE)
+        assert refused.refusal_reason == "server_not_allowed"
+        # The command that lets this start, and not only the catalog's server.
+        assert refused.approve_command == command.strip("`")
+    assert (jobs.calls, manager.connected) == ([], [])
+    await asyncio.to_thread(_run, *command.strip("`").split()[1:])
+    assert (await gateway.connect_server({"server_name": "browser"})).ok is True
+
+
+def test_one_of_two_catalog_servers_with_the_package_is_enough(
+    tmp_path: Path, allow_servers: Allow
+) -> None:
+    """`sentry` and `sentry-remote` name the same package."""
+    entry = _manifest_server("errors", args=["-y", "@sentry/mcp-server@1.0.0"])
+    identity = PackageIdentity("npm", "@sentry/mcp-server", "1.0.0", None)
+    policy = _policy(tmp_path, ANY_PACKAGE)
 
     def reason() -> str:
-        decision = evaluate_provision(
+        return evaluate_provision(
             entry, identity, source="discovered", policy=policy
-        )
-        return decision.reason
+        ).reason
 
+    assert len(marked_catalog_servers(entry)) == 2
     assert reason() == "not_approved"
-    allow_servers("playwright")
+    allow_servers("sentry")
     assert reason() == "policy_allowed"
 
 
 def test_every_marked_server_is_found_by_its_own_entry() -> None:
     for name, server in manifest_loader.shipped_servers().items():
-        found = marked_catalog_server(server)
-        assert (found is not None) == bool(server.risk and server.risk.can), name
+        is_marked = bool(server.risk and server.risk.can)
+        assert (name in {s.name for s in marked_catalog_servers(server)}) == is_marked
+        # Under another name too, by its address or package, if it has one.
+        renamed = dataclasses.replace(server, name="another-name")
+        found = {s.name for s in marked_catalog_servers(renamed)}
+        assert (name in found) == is_marked, name
+
+
+def test_a_python_package_is_found_however_it_is_written() -> None:
+    entry = _manifest_server("mine", command="uvx", args=["MCP_Server.Git"])
+    assert [s.name for s in marked_catalog_servers(entry)] == ["git"]
 
 
 # --- what an agent is told --------------------------------------------------------
@@ -696,6 +816,72 @@ async def test_catalog_search_and_request_capability(
     assert on.provisionable is True
     asked = await gateway.request_capability({"query": "marked"})
     assert "approve-server" not in asked.model_dump_json()
+
+
+async def _category(gateway: Any) -> Any:
+    found = await gateway.request_capability({"query": "browser automation"})
+    assert found.status == "pick_from_category" and found.recommendation
+    return found
+
+
+async def test_a_category_that_is_all_off_is_a_question_for_the_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Allow
+) -> None:
+    gateway, _, _ = _gateway(
+        monkeypatch, _policy(tmp_path, NO_LISTS), load_manifest().servers
+    )
+    found = await _category(gateway)
+    names = [c.name for c in found.candidates]
+    assert len(names) > 2 and all(c.needs_user_approval for c in found.candidates)
+    assert found.recommendation.startswith("Ask the user")
+    assert "gateway.provision" not in found.message
+    assert all(name in found.message for name in names)
+
+    # One is on: it comes first, and only it is to be provisioned.
+    allow_servers(names[-1])
+    found = await _category(gateway)
+    assert [c.name for c in found.candidates][0] == names[-1]
+    assert not found.candidates[0].needs_user_approval
+    assert "gateway.provision" in found.message
+    assert "that is on" in found.recommendation
+    assert "gateway.provision" in found.recommendation
+    assert "Off until the user turns them on" in found.message
+
+    allow_servers(*names)
+    found = await _category(gateway)
+    assert "approve" not in found.message and "that is on" not in found.recommendation
+
+
+async def test_catalog_search_beside_cached_tools_and_an_entry_of_the_users_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Allow
+) -> None:
+    """Cached tools hide the candidate of a server that can start, no other one."""
+    gateway, _ = _refreshing(
+        tmp_path, monkeypatch, NO_LISTS, _manifest(), auto_start=set()
+    )
+    monkeypatch.setattr(
+        gateway,
+        "_get_cached_tools_for_offline_servers",
+        lambda: [make_tool("marked", "marked_do")],
+    )
+
+    async def candidates() -> list[str]:
+        found = await gateway.catalog_search(
+            {"query": "marked", "include_offline": True}
+        )
+        assert [card.server for card in found.results] == ["marked"]
+        return [c.name for c in found.manifest_candidates or []]
+
+    assert await candidates() == ["marked"]
+    own = manifest_server_to_config(_manifest_server("marked", args=["-y", "@me/x"]))
+    own = own.model_copy(update={"source": "user"})
+    with monkeypatch.context() as patched:
+        patched.setattr(handlers_module, "load_configs", lambda **_: [own])
+        assert await candidates() == []
+        told = await gateway.request_capability({"query": "marked"})
+        assert "approve-server" not in told.model_dump_json()
+    allow_servers("marked")
+    assert await candidates() == []
 
 
 async def test_status_answers_name_only_servers_somebody_wanted(
@@ -741,6 +927,254 @@ def test_the_startup_policy_answer_says_that_the_server_is_off(
     assert "server_not_allowed" in asyncio.run(codes())
     allow_servers("marked")
     assert "server_not_allowed" not in asyncio.run(codes())
+
+
+# --- what a refresh and a withdrawn overlay leave behind --------------------------
+
+
+@pytest.mark.parametrize("package", ["@acme/own", "@acme/marked"])
+async def test_an_overlay_that_no_longer_counts_starts_nothing(
+    world: _World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package: str
+) -> None:
+    """The user's whole entry was registered, then the catalog's took its place."""
+    manifest = _manifest()
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, manifest, auto_start=set(), body=NO_LISTS
+    )
+    own = dataclasses.replace(
+        manifest.servers["marked"], args=["-y", package], risk=None
+    )
+    world.manager.register_lazy_configs([manifest_server_to_config(own)])
+    with pytest.raises(handlers_module._LazyStartRefused) as refused:
+        await gateway._start_registered("marked")
+    assert refused.value.output.approve_command == COMMAND
+    assert world.spawned == []
+
+
+def _unreadable_key(monkeypatch: pytest.MonkeyPatch, name: str = "marked") -> None:
+    """The key of ``name`` cannot be looked up, so pmcp makes no config for it."""
+    convert = loader_module._manifest_server_to_config
+
+    def converting(server: ServerConfig, *args: Any, **kwargs: Any) -> Any:
+        if server.name == name:
+            raise CredentialUnavailableError("store_unreadable")
+        return convert(server, *args, **kwargs)
+
+    monkeypatch.setattr(loader_module, "_manifest_server_to_config", converting)
+
+
+async def test_a_refresh_keeps_no_old_registration_of_a_server_that_is_off(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_servers: Allow,
+) -> None:
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, _manifest(), auto_start={"marked"}, body=NO_LISTS
+    )
+    manager = world.manager
+    old = dataclasses.replace(_manifest_server("marked", args=["-y", "@acme/old"]))
+    manager.register_lazy_configs([manifest_server_to_config(old)])
+    _unreadable_key(monkeypatch)
+
+    assert (await gateway.refresh({"reason": "the entry is gone"})).ok is True
+    assert "marked" not in manager._lazy_configs
+    answer = await gateway.invoke({"tool_id": "marked::tool", "arguments": {}})
+    assert answer.ok is False and world.spawned == []
+
+    async def seen() -> list[tuple[Any, ...]]:
+        servers = (await gateway.health()).servers
+        entries = (await gateway.config_status()).entries
+        return [
+            (one.startup_policy, one.startup_skip_reason, one.credential_reason)
+            for one in (*servers, *entries)
+            if one.name == "marked"
+        ]
+
+    assert [state[:2] for state in await seen()] == [("skipped", "not_allowed")] * 2
+    # Once it is allowed, what still keeps it from starting is said.
+    allow_servers("marked")
+    problem = ("skipped", "credential_unavailable", "store_unreadable")
+    assert await seen() == [problem] * 2
+
+
+@pytest.mark.allow_servers("marked")
+@pytest.mark.parametrize("auto_start", [{"marked"}, set[str]()])
+async def test_a_refresh_stops_a_revoked_server_whose_key_cannot_be_read(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auto_start: set[str],
+) -> None:
+    manifest = _manifest()
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, manifest, auto_start=auto_start, body=NO_LISTS
+    )
+    await world.start(manifest_server_to_config(manifest.servers["marked"]))
+    _unreadable_key(monkeypatch)
+    # Allowed, it keeps running: the key is a problem of the store.
+    assert (await gateway.refresh({"reason": "x"})).ok is True
+    assert world.manager.is_server_online("marked")
+    server_approvals.revoke_servers(["marked"])
+    assert (await gateway.refresh({"reason": "x"})).ok is True
+    assert not world.manager.is_server_online("marked")
+
+
+async def test_a_refresh_stops_the_unfinished_install_of_a_revoked_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Allow
+) -> None:
+    allow_servers("marked")
+    gateway, _ = _refreshing(
+        tmp_path, monkeypatch, NO_LISTS, _manifest(), auto_start=set()
+    )
+    jobs = [
+        InstallJob("1", "marked", "installing", process=cast(Any, object())),
+        InstallJob("2", "control", "installing", process=cast(Any, object())),
+        InstallJob("3", "marked", "complete"),
+    ]
+    cancelled: list[str] = []
+
+    class Jobs:
+        def get_all_jobs(self) -> list[InstallJob]:
+            return jobs
+
+        async def cancel_job(self, job_id: str) -> bool:
+            cancelled.append(job_id)
+            return True
+
+    monkeypatch.setattr(handlers_module, "get_job_manager", Jobs)
+    assert (await gateway.refresh({"reason": "on"})).ok is True
+    assert cancelled == []
+    server_approvals.revoke_servers(["marked"])
+    assert (await gateway.refresh({"reason": "off"})).ok is True
+    assert cancelled == ["1"]
+    _says_what_to_do(jobs[0].error)
+
+
+# --- `pmcp update` and `pmcp refresh` ---------------------------------------------
+
+
+async def test_an_update_of_an_off_server_leaves_no_trace_in_the_status_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pmcp update --all` asks for every server pmcp knows."""
+    gateway, _ = _refreshing(
+        tmp_path, monkeypatch, NO_LISTS, load_manifest(), auto_start=set()
+    )
+    answer = await gateway.update_server({"server_name": "playwright"})
+    assert answer.ok is False
+    assert answer.refusal_reason == "server_not_allowed"
+    assert answer.approve_command == "pmcp trust approve-server playwright"
+    for told in (await gateway.health(), await gateway.config_status()):
+        assert "approve-server" not in told.model_dump_json()
+
+
+@pytest.mark.parametrize("body", [NO_LISTS, 'packages:\n  denylist: ["@acme/*"]\n'])
+async def test_an_update_asks_the_denylist_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    gateway, _, _ = _gateway(monkeypatch, _policy(tmp_path, body), _manifest().servers)
+    answer = await gateway.update_server({"server_name": "marked"})
+    assert (answer.approve_command == COMMAND) is (body == NO_LISTS)
+    assert ("denied by policy" in answer.message) is (body != NO_LISTS)
+
+
+def _answering(
+    monkeypatch: pytest.MonkeyPatch, answers: Callable[[str, dict[str, Any]], Any]
+) -> None:
+    """`ClientManager` as the CLI uses it, with a gateway that says ``answers``."""
+
+    async def connect_all(*_: Any, **__: Any) -> list[str]:
+        return []
+
+    async def call_tool(_self: Any, tool: str, arguments: Any, **_: Any) -> Any:
+        return answers(tool.rsplit("::", 1)[-1], arguments)
+
+    monkeypatch.setattr(ClientManager, "connect_all", connect_all)
+    monkeypatch.setattr(ClientManager, "call_tool", call_tool)
+    monkeypatch.setattr(cli, "_gateway_tool_id", lambda _manager, name: name)
+    monkeypatch.setattr(cli, "_extract_tool_payload", lambda raw: raw)
+
+
+def _off_answer(name: str) -> dict[str, Any]:
+    command = f"pmcp trust approve-server {name}"
+    return {
+        "ok": False,
+        "server": name,
+        "message": f"{name} is off. {WHY} Only the user can turn it on. Ask them "
+        f"to run this in their own terminal, then try again: `{command}`. Do not "
+        "run this command yourself.",
+        "refusal_reason": "server_not_allowed",
+        "approve_command": command,
+    }
+
+
+def test_pmcp_update_all_counts_the_servers_that_are_off(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def answers(tool: str, arguments: dict[str, Any]) -> Any:
+        if tool == "gateway.health":
+            return {"servers": [{"name": n} for n in ("one", "two", "mine")]}
+        name = arguments["server_name"]
+        if name == "mine":
+            return {"ok": True, "server": name, "message": "updated"}
+        return _off_answer(name)
+
+    _answering(monkeypatch, answers)
+    _run("update", "--all")
+    out = capsys.readouterr().out
+    assert "[OK] mine" in out and "FAILED" not in out
+    assert "Not updated: 2 servers are off until you allow them." in out
+    assert "approve-server" not in out and "one" not in out.split()
+
+    _run("update", "--all", "--json")
+    told = json.loads(capsys.readouterr().out)
+    assert [result["server"] for result in told["results"]] == ["mine"]
+    assert told["servers_off"] == 2
+
+    # One that is named is answered, in words for the person at the terminal.
+    _run("update", "one")
+    out = capsys.readouterr().out
+    assert WHY in out and "run: pmcp trust approve-server one" in out
+    assert "yourself" not in out and "Ask them" not in out
+
+
+def test_pmcp_auth_connect_says_that_nothing_was_stored(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    called: list[str] = []
+
+    def answers(tool: str, arguments: dict[str, Any]) -> Any:
+        called.append(tool)
+        return _off_answer(arguments["server_name"])
+
+    _answering(monkeypatch, answers)
+    with pytest.raises(SystemExit) as stopped:
+        _run("auth", "connect", "one", "--credential", "a-value")
+    assert stopped.value.code == 1 and called == ["gateway.provision"]
+    err = capsys.readouterr().err
+    assert "No credential was stored" in err
+    assert "run: pmcp trust approve-server one" in err and "yourself" not in err
+
+
+def test_pmcp_refresh_counts_the_servers_that_are_off(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def refresh_all(**_: Any) -> Any:
+        return DescriptionsCache(generated_at="x", gateway_version="x", servers={})
+
+    monkeypatch.setattr(refresher, "refresh_all", refresh_all)
+    _run("refresh")
+    out = capsys.readouterr().out
+    marked = [s for s in load_manifest().servers.values() if s.risk and s.risk.can]
+    assert f"Not refreshed: {len(marked)} servers are off until you allow them." in out
+    assert "playwright" not in out and "refused by policy" not in out
+
+    with pytest.raises(SystemExit):
+        _run("refresh", "--server", "playwright")
+    err = capsys.readouterr().err
+    assert "run: pmcp trust approve-server playwright" in err
+    assert "yourself" not in err
 
 
 # --- the commands -----------------------------------------------------------------
@@ -799,6 +1233,12 @@ def test_a_command_does_all_or_nothing(
             ".mcp.json",
             '{"mcpServers": {"web": {"command": "npx",'
             ' "args": ["-y", "@playwright/mcp"]}, "mine": {"command": "x"}}}',
+            "web (playwright)",
+        ),
+        (
+            ".mcp.json",
+            '{"mcpServers": {"web": {"command": "cmd",'
+            ' "args": ["/c", "npx", "-y", "@playwright/mcp"]}}}',
             "web (playwright)",
         ),
         ("manifest.yaml", WHOLE, "playwright"),

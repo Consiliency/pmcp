@@ -131,7 +131,8 @@ def _read_store(path: Path) -> dict[str, ServerApproval]:
         failure = exception_text(exc)
     if failure is not None:
         raise ServerApprovalError(f"Cannot parse server approvals {path}: {failure}")
-    if not isinstance(data, dict) or data.get("version") != _STORE_VERSION:
+    version = data.get("version") if isinstance(data, dict) else None
+    if type(version) is not int or version != _STORE_VERSION:  # not true, not 1.0
         raise ServerApprovalError(f"Server approvals {path} has an unknown form")
     entries = data.get("records")
     if not isinstance(entries, list):
