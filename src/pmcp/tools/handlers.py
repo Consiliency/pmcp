@@ -7319,7 +7319,7 @@ class GatewayTools:
         header_vars = collect_remote_header_env_vars(
             getattr(entry.config if entry else server_config, "headers", None)
         )
-        if entry and header_vars and declared_env_var not in header_vars:
+        if entry and header_vars and declared_storage_key not in header_vars:
             # Your own server with a catalog's name does not read that one's key.
             declared_env_var = declared_storage_key = None
         # Persist under the (optionally namespaced) storage key so generic runtime
@@ -7580,8 +7580,9 @@ class GatewayTools:
                 "and the gateway restarted."
             )
         elif env_var in (
-            declared_storage_key,
-            *header_vars,
+            header_vars
+            if entry and isinstance(entry.config, RemoteMcpServerConfig)
+            else (declared_storage_key, *header_vars)
         ) and self._client_manager.is_server_online(server_name):
             message += (
                 ". The server still runs with the key it was started with. Call "

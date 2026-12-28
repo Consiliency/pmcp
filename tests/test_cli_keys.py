@@ -405,6 +405,49 @@ def test_a_restart_is_advised_only_where_it_brings_the_new_key(
     assert ("gateway.restart_server" in capsys.readouterr().out) is used
 
 
+@pytest.mark.parametrize(
+    ("name", "header", "more", "stored"),
+    [
+        ("brightdata", "BRIGHTDATA_API_TOKEN", [], "BRIGHTDATA_API_TOKEN"),
+        (
+            "brightdata",
+            "BRIGHTDATA_API_TOKEN",
+            ["--env-var", "API_TOKEN"],
+            "BRIGHTDATA_API_TOKEN",
+        ),
+        (
+            "line",
+            "CHANNEL_ACCESS_TOKEN",
+            ["--env-var", "CHANNEL_ACCESS_TOKEN"],
+            "CHANNEL_ACCESS_TOKEN",
+        ),
+    ],
+)
+def test_a_hosted_entry_of_a_server_with_two_names_gets_the_one_it_sends(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    header: str,
+    more: list[str],
+    stored: str,
+) -> None:
+    """The catalog's program reads one name, and pmcp stores by another."""
+    _user_config({name: _hosted(header)})
+    _real_gateway(monkeypatch, project)
+    _connect(monkeypatch, name, *more)
+    assert read_store("user") == {stored: "k-1"}
+
+
+def test_no_restart_is_advised_for_a_hosted_entry_that_sends_a_fixed_key(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _user_config({"zapier": {**_hosted(), "headers": {"Authorization": "own"}}})
+    tools = _real_gateway(monkeypatch, project)
+    monkeypatch.setattr(tools._client_manager, "is_server_online", lambda _name: True)
+    _connect(monkeypatch, "zapier")
+    assert "gateway.restart_server" not in capsys.readouterr().out
+
+
 def test_a_fork_with_its_own_key_does_not_use_the_stored_one(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
