@@ -492,14 +492,14 @@ def parse_json_file(file_path: Path) -> McpConfigFile | None:
             return None
         content = file_path.read_bytes()
     except Exception as e:
-        _warn_unparsed(file_path, e)
+        _warn_unparsed(file_path, exception_text(e))
         return None
     return parse_config_bytes(content, file_path)
 
 
-def _warn_unparsed(file_path: Path, error: Exception) -> None:
-    """Once for each file and error: one command reads a file several times."""
-    text = f"Failed to parse config file {file_path}: {exception_text(error)}"
+def _warn_unparsed(file_path: Path, reason: str) -> None:
+    """Once for each file and reason: one command reads a file several times."""
+    text = f"Failed to parse config file {file_path}: {reason}"
     _report_unusable(text, text)
 
 
@@ -532,7 +532,7 @@ def parse_config_bytes(content: bytes, file_path: Path) -> McpConfigFile | None:
 
         return McpConfigFile.model_validate(data, context={"unusable": unusable})
     except Exception as e:
-        _warn_unparsed(file_path, e)
+        _warn_unparsed(file_path, exception_text(e))
         return None
 
 
