@@ -4009,7 +4009,9 @@ async def test_the_managers_own_failures_keep_their_reason() -> None:
     }
     assert await reason("acme::p") == "Server acme is not connected"
 
-    managed = MagicMock(is_remote=True, sse_overflow_limit=None, pending_requests={})
+    managed = MagicMock(
+        is_remote=True, sse_overflow_limit=None, pending_requests={}, answered=None
+    )
     managed.config.name = "acme"
     manager._clients["acme"] = managed
     managed.status.status = ServerStatusEnum.OFFLINE
