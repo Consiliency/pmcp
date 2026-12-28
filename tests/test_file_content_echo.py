@@ -505,9 +505,12 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
     + _WRAPPED
     + "; the in-process branch is reported only because the walk is "
     "flow-insensitive and reuses the names `s` and `p`",
-    ("cli.py", "run_auth_connect", "print"): _GATEWAY_ANSWER + _WRAPPED,
-    ("cli.py", "run_auth_connect", "_print_provision(provision)"): (
+    ("cli.py", "_store_key", "print"): _GATEWAY_ANSWER + _WRAPPED,
+    ("cli.py", "_store_key", "_print_provision(provision)"): (
         _GATEWAY_ANSWER + _WRAPPED
+    ),
+    ("cli.py", "_store_key", "raise"): (
+        _GATEWAY_ANSWER + "; `run_auth_connect` renders it with `exception_text`"
     ),
     ("cli.py", "run_auth_acknowledge", "print"): _GATEWAY_ANSWER + _WRAPPED,
     ("cli.py", "run_update", "print"): _GATEWAY_ANSWER + _WRAPPED,
