@@ -454,7 +454,7 @@ def test_secrets_check_reports_the_typed_state(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: (
+        lambda *_: (
             [NAMESPACED],
             {"brightdata": [NAMESPACED]},
             {},
