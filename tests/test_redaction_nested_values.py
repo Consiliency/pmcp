@@ -167,10 +167,12 @@ def test_a_value_is_judged_alone_and_with_what_follows() -> None:
 class _Urls:
     """Random URLs with a secret at a random place: relative and absolute ones,
     in a value, as a whole query, or right behind other text, with any number of
-    `?`, `&`, `;` and fragments."""
+    `?`, `&`, `&amp;`, `;` and fragments. An address can stand right behind the
+    secret."""
 
     HOSTS = ["/a", "/proxy", "https://b.test/f", "https://b.test", "//h.test/x", "wss://h.test/a", "HTTPS://h.test/a", "", "https://c.test/(x)", "a/b"]  # fmt: skip
     PLAIN = ["1", "red", "a/b", "x?y", "(z)", "what?", "a;b", "b=c", "", "x-y"]
+    GLUED = ",https://c.test/"
 
     def __init__(self, seed: int) -> None:
         self.random = random.Random(seed)
@@ -188,7 +190,8 @@ class _Urls:
                 url = _encoded(self.url(depth - 1, here), pick([0, 1, 1, 1, 2, 3, 4]))
                 parts.append(pick(["to=", "u=", "next=", "", "q=?", "q=/s?"]) + url)
             elif here:
-                parts.append(here + pick(["", "", "?z", "&z=1", ";z=1"]))
+                here = pick(["", "", "amp;"]) + here
+                parts.append(here + pick(["", "", "?z", "&z=1", ";z=1", self.GLUED]))
             else:
                 name = pick(["page=", "q=", "id=", "ref=", "a?b=", "flag", "x?"])
                 parts.append(name + pick(self.PLAIN))
@@ -216,7 +219,8 @@ def test_a_secret_in_a_random_url_is_withheld() -> None:
     for _ in range(1_000):
         name = urls.random.choice(["sig", "X-Amz-Signature", "sig[]", "api.key"])
         value = urls.random.choice(VALUES)
-        url = urls.url(urls.random.choice([1, 1, 2, 3]), f"{name}={value}")
+        pair = f"{name}={urls.random.choice(['', '', 'ab?'])}{value}"
+        url = urls.url(urls.random.choice([1, 1, 2, 3]), pair)
         text = f"/go?page=2&to={_encoded(url, urls.random.randrange(1, 4))} end"
         for surface, run in SURFACES.items():
             out = run(text)
@@ -230,8 +234,11 @@ def test_the_reader_finds_what_it_found_before() -> None:
     values = ["fakeQuokka9", "0a1b2c3d4e5f60718293a4b5c6d7e8f9"]
     found = more = 0
     for _ in range(6_000):
-        pair = f"{urls.random.choice(names)}={urls.random.choice(values)}"
-        url = urls.url(urls.random.choice([1, 2, 3]), pair)
+        depth = urls.random.choice([1, 2, 3])
+        # Behind many a `?`, a value is read up to the next one only.
+        opening = urls.random.choice(["", "ab?"]) if depth == 1 else ""
+        pair = f"{urls.random.choice(names)}={opening}{urls.random.choice(values)}"
+        url = urls.url(depth, pair)
         value = _encoded(url, urls.random.randrange(3))
         former, now = _former_reader(value), A._holds_a_named_secret(value)
         assert now or not former, value
@@ -442,6 +449,7 @@ COSTLY: dict[str, Callable[[int], str]] = {
     "URLs as queries": lambda n: "/go?to=%2F" + "?https://h/a" * n + "?q=1",
     "pairs in one value": lambda n: "/go?to=%2F" + "?access_key=red" * n,
     "marks that open none": lambda n: "/go?to=%2F" + "(?a" * 4 * n,
+    "queries in one value": lambda n: "/go?to=%2F" + "?q=%zz" * n,
     "many short links": lambda n: f"/go?to={_encoded('/f?a=1', 3)} " * n,
     "keywords": lambda n: '"' + "password\\n" * n + '"',
     "keywords and words": lambda n: '"' + "password\\tquokka " * n + '"',

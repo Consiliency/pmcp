@@ -590,9 +590,10 @@ took 3.8 to 4.2 times as long. Against the version before, `redact_secrets` took
 8 to 14% longer on ordinary JSON text at 128 KiB, and up to about 45% on text
 made of nothing but matches or backslashes. An anchored pattern on text escaped
 three times added about 30%. The rule for a keyword and white space and the
-reads of nested URLs added 3 to 5% on ordinary JSON text, up to about 20% on text
-made of keywords or of parameters that each hold an encoded URL, and up to about a
-third on a value made of nothing but nested queries. Peak memory was 11 bytes per
+reads of nested URLs added 4 to 5% on ordinary JSON text, up to about 20% on text
+made of keywords, up to about 40% on a value made of nothing but nested queries or
+on parameters that each hold an encoded URL, and up to about 75% on text made of
+nothing but encoded URLs as bare parameters. Peak memory was 11 bytes per
 character on ordinary JSON text, and up to about 120 with an anchored pattern.
 **pmcp does not limit how long an operator's own pattern backtracks**: one that is
 slow on a text is slow on each of its views.

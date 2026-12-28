@@ -1051,12 +1051,13 @@ def _names_a_secret(key: str, value: str, *, nested: bool = False) -> bool:
     decoded = _decoded_name(key).removeprefix("amp;")
     decoded = _QUERY_NAME_INDEX_RE.sub("", decoded)  # for every rule below
     name = _joined_name(decoded)
-    for alone in {decoded, _INNER_QUERY_RE.split(decoded)[-1]}:
+    for alone in {decoded, _INNER_QUERY_RE.split(decoded)[-1].removeprefix("amp;")}:
         if (
             _SIGNED_URL_NAME_RE.fullmatch(_joined_name(alone)) is not None
             or alone.lower() == _AKAMAI_GDA_NAME
         ):
             return True
+    work(len(value))
     shown = unquote(value)
     if _DIGEST_NAME_RE.search(name) and _HEX_DIGEST_RE.search(shown):
         return True
@@ -2230,6 +2231,7 @@ def _holds_a_named_secret(value: str) -> bool:
 
 #: Where a value may end before its pair does.
 _VALUE_END_RE = re.compile(r"[?#]|https?://", re.IGNORECASE)
+_ADDRESS_RE = re.compile(r"https?://", re.IGNORECASE)
 
 
 def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
@@ -2238,9 +2240,10 @@ def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
     does each `?` or `#` in the value of one: a URL there brings its own.
 
     A value can hold a `?`, a `#` or an address, or end before it, and the rules
-    for a name can tell the two apart. So a value is given up to the next of them
-    and up to the next `&`; the latter for the first `_MAX_DECODE_DEPTH` pairs
-    inside another one only, so that many of them take no longer."""
+    for a name can tell the two apart. So a value is given up to the next of them,
+    up to the next address and up to the next `&`; the last two for the first
+    `_MAX_DECODE_DEPTH` pairs inside another one only, so that many of them take
+    no longer."""
     if "?" not in text:
         return
     for match in _counted(_URL_TEXT_RE.finditer(text)):
@@ -2257,6 +2260,9 @@ def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
             alone = _VALUE_END_RE.split(inner, maxsplit=1)[0]
             if alone and alone != inner:
                 yield key, alone
+            before = _ADDRESS_RE.split(inner, maxsplit=1)[0]
+            if before and before not in (alone, inner):
+                yield key, before
             for i, (at, end) in enumerate(zip(ends, [*ends[1:], len(inner)])):
                 key, equals, held = inner[at + 1 : end].partition("=")
                 if held or (equals and end < len(inner)):
@@ -2265,7 +2271,11 @@ def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
                 if alone and alone != held:
                     yield key, alone
                 if held and end < len(inner) and i < _MAX_DECODE_DEPTH:
-                    yield key, inner[at + 2 + len(key) :]
+                    rest = inner[at + 2 + len(key) :]
+                    yield key, rest
+                    before = _ADDRESS_RE.split(rest, maxsplit=1)[0]
+                    if before and before not in (alone, rest):
+                        yield key, before
 
 
 def _plus_text_is_secret(decoded: str, covers: Covers | None, rewritten: bool) -> bool:
