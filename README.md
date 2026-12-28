@@ -1962,7 +1962,9 @@ only add `env`, `args` or `cwd`. If the catalog's server of that name is hosted,
 under the name: the server reports `credential_unavailable` with the reason
 `command_required`. The same happens, with `entry_unusable`, for an entry of a hosted
 server's name that pmcp cannot use, and with `config_unreadable`, for the hosted servers that send a key, while a config file
-cannot be read or parsed. Each answer says what to write; so does `pmcp doctor`. An empty
+cannot be read or parsed. `overlay_reference_unused` is for `square` and `line`: your overlay
+opts in to resolving an `op://` key, and the MCP config entry of that name does not. Each answer
+says what to write; so does `pmcp doctor`. An empty
 entry (`{}`) leaves the name to the catalog's server.
 
 **Where a local server starts.** A server without `cwd` starts in the gateway's

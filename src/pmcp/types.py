@@ -123,7 +123,8 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
             "server's credential (for example its user store exists but cannot be "
             "read), and starts nothing without the credential or with a fallback "
             "value; or the server's MCP config entry cannot be used "
-            "(command_required, entry_unusable, config_unreadable), and nothing "
+            "(command_required, entry_unusable, config_unreadable, "
+            "overlay_reference_unused), and nothing "
             "else is started under its name."
         ),
         primary_next_action=(

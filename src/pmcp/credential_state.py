@@ -61,9 +61,16 @@ ENTRY_UNUSABLE = "entry_unusable"
 #: of this name, so the hosted server would get the store's key instead.
 CONFIG_UNREADABLE = "config_unreadable"
 
-#: The reasons for which a name is held and the manifest's hosted server does
-#: not stand in for it. No key helps: the config has to be edited.
-HELD_NAME_REASONS = frozenset({COMMAND_REQUIRED, ENTRY_UNUSABLE, CONFIG_UNREADABLE})
+#: The operator's overlay sets an ``op://`` key and opts in to resolving it, but
+#: the configured entry of that name does not, and only that one is asked. The
+#: stored key may be another account's (live, not test), so it does not stand in.
+OVERLAY_REFERENCE_UNUSED = "overlay_reference_unused"
+
+#: The reasons for which a name is held and nothing of the manifest's stands in
+#: for it. No key helps: the config has to be edited.
+HELD_NAME_REASONS = frozenset(
+    {COMMAND_REQUIRED, ENTRY_UNUSABLE, CONFIG_UNREADABLE, OVERLAY_REFERENCE_UNUSED}
+)
 
 #: Every reason a credential lookup or a reference resolution can fail with.
 REASONS = frozenset(
@@ -105,7 +112,7 @@ _NEXT_STEPS = {
         "nothing. To use this server, store the plain value with `pmcp secrets "
         "set`, or use a server that runs locally."
     ),
-    # These three are shown by `pmcp status`, which cuts at 400 characters.
+    # These four are shown by `pmcp status`, which cuts at 400 characters.
     COMMAND_REQUIRED: (
         "The entry of this name in your MCP config has no command, and pmcp's "
         "catalog has only a hosted server of that name, which the entry's env and "
@@ -125,6 +132,14 @@ _NEXT_STEPS = {
         "of this name, so pmcp does not start its catalog's hosted server with "
         "the key from your store. Fix the file, then run gateway.refresh. `pmcp "
         "doctor` and the gateway log name the file."
+    ),
+    OVERLAY_REFERENCE_UNUSED: (
+        "Your manifest overlay sets an op:// key for this server. pmcp does not "
+        "resolve it, because the entry of this name in an MCP config has no "
+        '"resolve_secret_refs": true, and does not use the stored key instead: that '
+        "may be another account. Add the line to the entry in your own MCP config, "
+        "or remove that entry; or remove the op:// key from the overlay. Then run "
+        "gateway.refresh."
     ),
 }
 

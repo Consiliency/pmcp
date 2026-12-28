@@ -32,6 +32,7 @@ from pmcp.credential_state import (
     CONFIG_UNREADABLE,
     ENTRY_UNUSABLE,
     HELD_NAME_REASONS,
+    OVERLAY_REFERENCE_UNUSED,
     CredentialUnavailableError,
     with_next_step,
 )
@@ -1689,10 +1690,12 @@ def load_configs(
     from pmcp.identity import is_self_reference
     from pmcp.manifest.loader import (
         generic_env_var,
+        own_overlay_key,
         usable_key_env,
         with_declared_names,
         withheld_env_vars,
     )
+    from pmcp.secret_refs import is_reference_shaped
 
     configs: list[ResolvedServerConfig] = []
     seen_servers: set[str] = set()
@@ -1727,8 +1730,8 @@ def load_configs(
         reason: str,
         config: LocalMcpServerConfig | None = None,
     ) -> ResolvedServerConfig:
-        """An entry that holds its name, and is never started: the manifest's
-        hosted server would run with the store's key in its place."""
+        """An entry that holds its name, and is never started: it, or the
+        manifest's server in its place, would run with the store's key."""
         return ResolvedServerConfig(
             name=name,
             source=source,
@@ -1807,9 +1810,16 @@ def load_configs(
                 normalized = normalized.model_copy()
                 normalized.env = with_declared_names(listed, normalized.env or {})
             opted_in = _opted_in(name, normalized, source)
+            overlay_key = None if opted_in else own_overlay_key(listed)
             normalized, listed, fills = _settle_own_key(
                 normalized, listed, opted_in, project_root
             )
+            if is_reference_shaped(overlay_key) and generic_env_var(listed) in (
+                fills or ()
+            ):
+                entry = held(name, source, OVERLAY_REFERENCE_UNUSED, normalized)
+                entry.auth_check_refused = _refused_auth_check(name, config)
+                return entry
             defaults = manifest_servers
             if listed is not None and fills is not None:
                 defaults = {name: listed}
@@ -2289,7 +2299,7 @@ def startup_skip_level(skipped: StartupSkip) -> int:
     """The level of that line: a warning when only an edit of the entry helps
     and nothing else would tell the operator why the server stopped working."""
     # The load warned about an unusable entry or file, with what is wrong.
-    held = skipped.credential_reason == COMMAND_REQUIRED
+    held = skipped.credential_reason in (COMMAND_REQUIRED, OVERLAY_REFERENCE_UNUSED)
     return logging.WARNING if held else logging.INFO
 
 
@@ -2391,9 +2401,10 @@ def _credential_value_for(root: Path | None) -> Callable[[str], str | None]:
 
 
 def looked_up_key_is_usable(server: Any, project_root: Path | None) -> bool:
-    """``False`` if what the lookup finds for *server*'s key is no key
-    (``manifest.loader.usable_lookup``). For a gate that asked by name whether
-    there is any value. Raises :class:`CredentialUnavailableError`."""
+    """``False`` if all that the lookup finds for *server*'s key is no key
+    (``manifest.loader.usable_lookup``): the first usable value is the key, as at
+    a start. For a gate that asked by name whether there is any value. Raises
+    :class:`CredentialUnavailableError`."""
     from pmcp.manifest.loader import (
         credential_lookup_keys,
         markings,
@@ -2403,8 +2414,13 @@ def looked_up_key_is_usable(server: Any, project_root: Path | None) -> bool:
     if not markings(server):
         return True
     find = _credential_value_for(project_root)
-    found = [value for key in credential_lookup_keys(server) if (value := find(key))]
-    return all(usable_lookup(server, value) for value in found)
+    found = False
+    for key in credential_lookup_keys(server):
+        if value := find(key):
+            if usable_lookup(server, value):
+                return True
+            found = True
+    return not found
 
 
 def _manifest_server_to_config(
@@ -2790,9 +2806,11 @@ def with_current_credential(
     value: str | None = None
     if lookup is not None:
         find = _credential_value_for(project_root)
-        value = next((found for key in lookup.keys if (found := find(key))), None)
-        if lookup.only_usable and not is_usable_credential_value(value):
-            value = None  # as ``manifest.loader.usable_lookup``
+        for key in lookup.keys:  # as ``manifest.loader.usable_lookup``
+            value = find(key) or None
+            if value and (not lookup.only_usable or is_usable_credential_value(value)):
+                break
+            value = None
         if isinstance(config.config, LocalMcpServerConfig):
             env_var = lookup.fills[0]
             env = {**(config.config.env or {})}

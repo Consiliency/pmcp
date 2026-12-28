@@ -26,6 +26,7 @@ import yaml
 from pmcp import env_store
 from pmcp.cli import run_init
 from pmcp.cli_commands.doctor import (
+    collect_config_entry_diagnostics,
     collect_credential_diagnostics,
     collect_credential_sources,
 )
@@ -36,6 +37,7 @@ from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
     resolve_startup_configs,
+    startup_skip_level,
     startup_skip_message,
     with_current_credential,
 )
@@ -2123,6 +2125,116 @@ def test_doctor_says_that_a_placeholder_is_no_key(box: Box) -> None:
 
 
 # --- a reference that is dropped -----------------------------------------------
+
+
+@pytest.mark.parametrize("source", ["user", "project"])
+@pytest.mark.parametrize("own_line", [False, True])
+@pytest.mark.parametrize("name", NAMES)
+def test_the_stored_key_does_not_stand_in_for_a_reference_of_the_overlay(
+    box: Box,
+    name: str,
+    own_line: bool,
+    source: str,
+    approve_project_file: Callable[[Path], None],
+) -> None:
+    """It may be the live key, and the reference a test key."""
+    generic, stored, package = SERVERS[name]
+    reference = "op://vault/item/field"
+    more = {"env_var": generic, "secret_key": stored, "env_var_generic": True}
+    entry = {**ENTRY, "args": ["-y", package], **more, "resolve_secret_refs": True}
+    box.overlay(servers={name: {**entry, "extra_env": {stored: reference}}})
+    box.store(**{stored: STORED})
+    server = load_manifest(project_root=box.project).servers[name]
+    assert (manifest_server_to_config(server).config.env or {})[generic] == reference
+    own: dict[str, Any] = {"env": {"LOG": "1"}}
+    if own_line:
+        own |= {"command": "npx", "args": ["-y", package]}
+
+    def write(entry: dict[str, Any]) -> None:
+        if source == "user":
+            box.config({name: entry})
+            return
+        path = box.project / ".mcp.json"
+        path.write_text(json.dumps({"mcpServers": {name: entry}}))
+        approve_project_file(path)
+
+    write(own)
+    held = _load(box, name)
+    reason = "overlay_reference_unused"
+    assert held.credential_unavailable == reason
+    given = {"server_name": name}
+    answers = box.run(
+        _invoke(name),
+        ("connect_server", given),
+        ("provision", given),
+        ("restart_server", given),
+        ("config_status", None),
+        ("auth_connect", {**given, "credential": STORED, "scope": "user"}),
+        ("connect_server", given),
+    )
+    assert box.spawns() == []
+    for answer in answers[:4]:
+        assert answer.ok is False
+        text = _text(answer)
+        assert reason in text and name in text
+        assert "manifest overlay" in text and "MCP config" in text
+        assert "resolve_secret_refs" in text
+    [row] = [entry for entry in answers[4].entries if entry.name == name]
+    assert row.credential_reason == reason
+    assert not answers[6].ok
+    startup = _startup(box, name)
+    assert name not in [c.name for c in startup.eager_configs]
+    [skipped] = [skip for skip in startup.skipped if skip.name == name]
+    assert skipped.credential_reason == reason
+    assert startup_skip_level(skipped) == logging.WARNING
+    report = asyncio.run(run_secrets_check(argparse.Namespace(project=box.project)))
+    assert report["ok"] is False
+    assert name in report["unavailable_servers"]
+    told = [
+        text
+        for _what, level, text in collect_config_entry_diagnostics(box.project)
+        if level == "fail" and name in text
+    ]
+    assert told and reason in told[0]
+    for text in (*map(_text, answers), *told, json.dumps(report)):
+        assert reference not in text and STORED not in text
+    # A key in the entry wins anyway, and an entry that opts in is asked.
+    write({**own, "env": {generic: OWN}})
+    assert (_load(box, name).config.env or {})[generic] == OWN
+    if source == "user":
+        write({**own, "resolve_secret_refs": True})
+        assert (_load(box, name).config.env or {})[generic] == reference
+
+
+@pytest.mark.parametrize("keys", ["first", "second", "neither"])
+@pytest.mark.parametrize("own_entry", [False, True])
+@pytest.mark.parametrize("name", NAMES)
+def test_only_the_key_that_is_used_has_to_be_usable(
+    box: Box, name: str, own_entry: bool, keys: str
+) -> None:
+    """An own entry with another variable has two names that are looked up."""
+    more = {"env_var": "MY_VARIABLE", "secret_key": "MY_STORED_KEY"}
+    box.overlay(servers={name: {**ENTRY, **more}})
+    if own_entry:
+        box.config({name: {"args": []}})
+    blank = "${SOME_KEY}"
+    box.store(
+        MY_STORED_KEY=STORED if keys == "first" else blank,
+        MY_VARIABLE=STORED if keys == "second" else blank,
+    )
+    given = {"server_name": name}
+    for method in ("connect_server", "restart_server"):
+        box.log.unlink(missing_ok=True)
+        [answer] = box.run((method, given))
+        assert answer.ok is (keys != "neither")
+        if answer.ok:
+            assert box.child()["MY_VARIABLE"] == STORED
+    called = box.call(name)
+    assert called.ok is (keys != "neither")
+    assert (name in [c.name for c in _startup(box, name).eager_configs]) is called.ok
+    report = asyncio.run(run_secrets_check(argparse.Namespace(project=box.project)))
+    if own_entry:
+        assert (report["missing_keys"] == []) is called.ok
 
 
 # --- was the key looked up as the manifest says now? ----------------------------

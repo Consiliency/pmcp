@@ -1681,13 +1681,17 @@ send a message to every follower of your account.
   `LINE_CHANNEL_ACCESS_TOKEN` in `server_env`, so delete an old key there.
   `gateway.auth_connect` still stores a key then, and says that the server does not use it.
   If you have a second overlay in `PMCP_MANIFEST_PATH`, a whole entry there replaces that of
-  `~/.pmcp/manifest.yaml`, with its key.
+  `~/.pmcp/manifest.yaml`, with its key. If the two set different names in `server_env`, both count
+  as set together, so the one the server reads is used.
 - **What does not count as a key:** an empty value, a placeholder such as `${MY_KEY}` that is not
   filled in, and `op://` text in an entry without `"resolve_secret_refs": true`. pmcp then uses
   the next key in that order. `op://` text does count if the entry's command is `op run`, or if
   the entry runs another program, which may resolve it itself. If the server has an entry in an
   MCP config, only `resolve_secret_refs` in that entry counts, not the one in your overlay's
-  entry: pmcp then uses the stored key, and logs nothing about it.
+  entry. If the overlay's entry has it and the other does not, pmcp starts nothing under that name:
+  the stored key may be that of another account. The reason is `overlay_reference_unused`. Add
+  `"resolve_secret_refs": true` to the entry in your own MCP config, or remove that entry, or
+  remove the `op://` key from the overlay to use the stored key.
 - **An empty value or a placeholder that you export or store** as `SQUARE_ACCESS_TOKEN` or
   `LINE_CHANNEL_ACCESS_TOKEN` is no key either: pmcp asks for the key. Up to 4.0.1 a placeholder
   counted. An exported one hides a stored key, so remove it from the environment pmcp starts in.

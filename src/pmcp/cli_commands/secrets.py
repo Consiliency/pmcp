@@ -729,14 +729,19 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
     }
 
     def _satisfied(key: str) -> bool:
-        if _available(key):
-            return usable_lookup(strict.get(key), lookup(key)) is not None
+        server = strict.get(key)
+        if _available(key) and usable_lookup(server, lookup(key)):
+            return True
         if key in unavailable:
             # The lookup stops at the first typed answer: the legacy key is
             # never consulted after it.
             return False
         fallback = credential_fallbacks.get(key)
-        return bool(fallback and _available(fallback))
+        return bool(
+            fallback
+            and _available(fallback)
+            and usable_lookup(server, lookup(fallback))
+        )
 
     missing_keys = sorted(
         key for key in required_keys if not _satisfied(key) and key not in unavailable
