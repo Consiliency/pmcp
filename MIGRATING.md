@@ -570,6 +570,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | have a Firebase or Netlify login or a connected phone on the computer that runs pmcp, or do not want agents to start servers that are new in the catalog | [new servers](#agents-can-start-12-new-catalog-servers) |
 | have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new servers](#agents-can-start-12-new-catalog-servers) |
 | have one of these keys in pmcp's store, in the environment, in `~/.env` or in a project's `.env` or `.env.pmcp`, also for your own app: `BUILDKITE_API_TOKEN`, `DIGITALOCEAN_API_TOKEN`, `MONDAY_TOKEN`, `MOTHERDUCK_TOKEN` or `RESEND_API_KEY`, or have a server of your own named `buildkite`, `digitalocean`, `intercom`, `monday-com`, `motherduck`, `posthog`, `resend-email` or `semgrep` | [new servers with a key](#eight-new-catalog-servers-start-once-their-key-is-there) |
+| use `exa` from the catalog, or have a server of that name in an MCP config | [`exa`](#exa-no-longer-offers-its-paid-agent) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
@@ -1429,6 +1430,46 @@ variable of your own instead, for example for Intercom in the EU:
 **How to verify.** `gateway.connect_server` for a name you denied answers that the server is
 blocked by policy. For a server whose key is not there it answers `missing_auth` and names the
 variable.
+
+### `exa` no longer offers its paid agent
+
+**Am I affected?** You are if you use the tool `agent_run` of `exa`, from pmcp's catalog or from an
+entry named `exa` in an MCP config file.
+
+**What changed.** Exa's package offers `agent_run` by default. One run can cost up to 100 dollars.
+The catalog's entry now starts the package with `ENABLED_TOOLS=web_search_exa,web_fetch_exa`, which
+is Exa's own list of tools to offer. These two stay; `agent_run` is gone, and so is every tool that
+is not in the list.
+
+pmcp adds the variable to an `exa` entry of yours too, if the entry does not set it. It then also
+wins over `TOOLS`, the package's other name for the same list, and over an `ENABLED_TOOLS` in the
+environment the gateway is started from.
+
+**What to do before you install.** Nothing, if search and page reading are enough. To keep the
+agent, name all the tools you want in the `exa` entry of your `~/.mcp.json`:
+
+<!-- snippet: mcp-json -->
+```json
+{
+  "mcpServers": {
+    "exa": {
+      "command": "npx",
+      "args": ["-y", "exa-mcp-server"],
+      "env": {"ENABLED_TOOLS": "web_search_exa,web_fetch_exa,agent_run"}
+    }
+  }
+}
+```
+
+If you switched on another tool of the package, add its name to the list in the same way.
+
+**Do not leave the list empty.** With an empty `ENABLED_TOOLS`, or one that names no tool the
+package knows, the package offers its defaults again, and with them the paid agent. That also
+happens with a reference such as `"${MY_TOOLS}"`: pmcp passes that text on to a local server as it
+is.
+
+**How to verify.** Restart the gateway and connect the server with `gateway.connect_server`.
+`gateway.catalog_search` for `agent_run` then finds the tool only if you listed it.
 
 ### An entry pmcp cannot use keeps a hosted server from starting
 

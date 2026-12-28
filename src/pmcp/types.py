@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import Enum
 import math
 import re
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     AfterValidator,
@@ -644,6 +644,25 @@ class CredentialFallback:
     source: str
 
 
+#: What a catalog server can do that its user may not expect. ``computer`` is
+#: wide access to the files or the system of the computer pmcp runs on, to real
+#: devices, or to a browser that can use the user's own logins.
+RiskKind = Literal["send", "spend", "delete", "computer"]
+RISK_KINDS: tuple[str, ...] = get_args(RiskKind)
+
+
+@dataclass(frozen=True)
+class ServerRisk:
+    """The ``risk`` decision of one entry of pmcp's shipped manifest.
+
+    An empty ``can`` is a decision too: somebody looked, and found nothing.
+    """
+
+    can: list[RiskKind]
+    #: One sentence for the user. It starts with "It".
+    why: str
+
+
 class ResolvedServerConfig(BaseModel):
     """A server config resolved from a config file."""
 
@@ -663,6 +682,11 @@ class ResolvedServerConfig(BaseModel):
     #: Why an ``auth_check`` in this entry's config file was refused (always
     #: ``auth_check_not_allowed_here``). Not serialized.
     auth_check_refused: str | None = Field(default=None, exclude=True)
+    #: What pmcp's shipped catalog says this server can do. ``None`` when the
+    #: definition is not the catalog's own. Only information so far: nothing
+    #: is refused because of it, and it is not part of what makes two configs
+    #: the same spawn. Not serialized.
+    risk: ServerRisk | None = Field(default=None, exclude=True)
     #: Where each env value pmcp may resolve came from (plan 3.2.3):
     #: ``env key -> source kind`` (``secret_refs.SOURCE_KINDS``). A credential
     #: lookup's key always has an entry; an opted-in server's own-env keys do
