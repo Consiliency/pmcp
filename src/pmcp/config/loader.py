@@ -1825,8 +1825,8 @@ def load_configs(
             unavailable: str | None = None
             listed = manifest_servers.get(name) if manifest_servers else None
             if normalized.env:
-                env = with_declared_names(listed, normalized.env)
-                normalized = normalized.model_copy(update={"env": env})
+                normalized = normalized.model_copy()
+                normalized.env = with_declared_names(listed, normalized.env or {})
             opted_in = _opted_in(name, normalized, source)
             note_dropped_reference(name, normalized, listed, opted_in, path)
             normalized, listed, fills = _settle_own_key(
