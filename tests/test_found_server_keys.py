@@ -350,6 +350,18 @@ def test_a_value_is_passed_as_it_is_written(box: Box) -> None:
     assert FOREIGN not in text(answer) + json.dumps(box.spawns())
 
 
+def test_a_stored_reference_is_refused_and_not_passed_on(box: Box) -> None:
+    """Nothing writes one there; somebody can by hand."""
+    box.store(FOUND, ACME_TOKEN="op://vault/item/field")
+    *_, provision, connect = box.run(
+        register("ACME_TOKEN"), approve("ACME_TOKEN"), PROVISION, CONNECT
+    )
+    for answer in (provision, connect):
+        assert not answer.ok and "reference_not_allowed_here" in text(answer)
+        assert "op://vault" not in text(answer)
+    assert box.spawns() == []
+
+
 def test_a_deleted_key_stops_the_next_start(box: Box) -> None:
     box.store(FOUND, ACME_TOKEN=OWN)
     *_, first, _stopped, second = box.run(

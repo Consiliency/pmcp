@@ -1333,12 +1333,16 @@ def package_key_values(package: str, variables: Iterable[str]) -> dict[str, str]
     Only the user's store counts, as it is now. Nothing else is asked, and the
     plain name never. The value is taken as it is written: a ``${...}`` in it
     would bring in another key. Raises :class:`CredentialUnavailableError` when
-    the store cannot be read.
+    the store cannot be read, or holds a secret reference for one of them.
     """
     from pmcp.manifest.loader import is_usable_credential_value
 
     stored = _read_user_store_live() or {}
     found = {name: stored.get(storage_name(package, name)) for name in variables}
+    if any(
+        value is not None and _is_reference_shaped(value) for value in found.values()
+    ):
+        raise CredentialUnavailableError(REFERENCE_NOT_ALLOWED_HERE)
     return {
         name: value
         for name, value in found.items()
