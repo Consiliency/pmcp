@@ -110,6 +110,31 @@ Without `--write`, `pmcp setup` prints the config so you can paste it into:
 
 Use shared-service HTTP mode when running one PMCP service for multiple sessions or clients. Use single-process stdio mode for local testing.
 
+#### What Claude Code loads at the start of a session
+
+Claude Code [defers MCP tools](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search):
+it loads only their names and the server's instructions, and fetches a tool's definition
+with its own tool search when it needs it. PMCP
+[marks four tools](https://code.claude.com/docs/en/mcp#per-tool-alwaysload) to load at the
+start instead, so that finding and calling a downstream tool needs no tool search first:
+`gateway.catalog_search`, `gateway.describe`, `gateway.invoke` and
+`gateway.request_capability`. You can change this with `alwaysLoad` in your `pmcp` entry:
+
+| `alwaysLoad` | Loaded at the start of every session | Size of the definitions |
+|---|---|---|
+| not set (default) | the four tools above | about 7 KB |
+| `true` | all 26 tools | about 24 KB |
+| `false` | none | 0 |
+
+- `true` needs Claude Code 2.1.121 or later. A non-interactive session then also waits up
+  to 5 seconds at startup for PMCP to connect, so that the tools are there for its first
+  request.
+- `false` defers the four marked tools only in Claude Code 2.1.287 or later.
+- `pmcp setup` does not write the field. `pmcp setup --write` keeps a `true` or `false`
+  that is already there, and removes any other value.
+- Do not add the field for other clients: some, such as OpenCode, do not allow unknown
+  fields.
+
 ### Shared Service Mode (Manual)
 
 If you prefer manual config, point each client to the shared HTTP endpoint:
@@ -720,8 +745,8 @@ get them. Values PMCP resolved from `op://` references are always removed.
 | `gateway.auth_connect` | Store API-key credentials or acknowledge URL-mode elicitation and retry provisioning |
 | `gateway.submit_feedback` | Preview/submit technical PMCP feedback issues to GitHub |
 | `gateway.provision_status` | Check installation progress |
-| `gateway.search_registry` | Search MCP Registry metadata for external servers |
-| `gateway.register_discovered_server` | Register a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
+| `gateway.search_registry` | Search MCP Registry metadata for external servers; each result names the registry its package is in (`registry_type`) |
+| `gateway.register_discovered_server` | Register an npm package from a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
 
 ### Monitoring Tools
 
@@ -1604,8 +1629,9 @@ starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
 `linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
 vendors: pmcp runs no package for them and sends the key to the vendor. A key in
-PMCP's environment, in its store or in the project's `.env` or `.env.pmcp` is enough
-for an agent to start one; `servers.denylist` in the policy keeps one off. The table
+PMCP's environment, in `~/.env` (if PMCP is installed in your home directory), in its
+store or in the project's `.env` or `.env.pmcp` is enough for an agent to start one;
+`servers.denylist` in the policy keeps one off. The table
 shows only some servers. Others that are hosted include `supabase`, `google-maps`,
 `circleci` (`CIRCLECI_CLOUD_TOKEN`), `langfuse` (`LANGFUSE_EU_SECRET_KEY`), `jina`,
 `neon`, `coinmarketcap`, `cloudinary` (`CLOUDINARY_US_URL`), `buildkite`, `digitalocean`,
@@ -2091,7 +2117,7 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 
 - `url` should be the full remote endpoint for that server.
 - `headers` values support `${ENV_VAR}` interpolation (Consiliency/pmcp#40).
-- They are looked up in PMCP's environment, then `~/.config/pmcp/pmcp.env`, then the project's `.env` and `.env.pmcp`.
+- They are looked up in PMCP's environment and `~/.env` (if PMCP is installed in your home directory), then `~/.config/pmcp/pmcp.env`, then the project's `.env` and `.env.pmcp`.
 - `env` is not used for a remote server. Put its key in `headers`.
 - An entry with the name and exactly the URL of a hosted server in the manifest, and no field but `type`, `url`, `headers` and `trust_tool_hints`, also gets the manifest's header with the key from your store. An entry with another header, or another value for that one, does not, nor does one with any other field or one that the file has twice.
 
@@ -2637,7 +2663,7 @@ tools:
     - "*::delete_*"
     - "*::drop_*"
 
-packages:  # npm packages; globs match the package NAME only
+packages:  # npm and Python packages; globs match the package NAME only
   allowlist:
     - "@acme/*"  # Discovered servers provision without a per-version approval
   denylist:
@@ -2657,7 +2683,9 @@ Every section except `limits` and `redaction` has an `allowlist` and a
 `denylist` of glob patterns; a denylist match always refuses, and a non-empty
 allowlist admits only what it matches. In `packages`, a name the allowlist does
 not match is not refused outright: a discovered server's package then needs an
-approval (see [below](#discovered-packages-need-an-operators-approval)).
+approval (see [below](#discovered-packages-need-an-operators-approval)). A
+`packages.allowlist` therefore keeps no manifest server from starting, whether it
+runs `npx` or `uvx`.
 
 A non-empty `redaction.patterns` replaces pmcp's default patterns for that
 policy file, so repeat any default you want to keep. PMCP's built-in credential
@@ -2712,7 +2740,30 @@ package an agent chose, so it does not start until an operator opts that package
 in. Registration resolves the package in the npm registry and pins the resolved
 version into the server's install command and its `args` (`npx -y
 name@version`); a package that does not resolve to one exact version is refused
-at registration. After that, pmcp refuses every start of the server
+at registration.
+
+Only npm packages can be registered. `gateway.search_registry` shows the registry of
+each package as `registry_type`, for example `npm`, `pypi` or `oci`. Before pmcp looks a
+name up on npm, it checks how the MCP Registry lists it:
+
+- Listed as an npm package: it is registered.
+- Listed as anything else, or without a type: it is refused, and pmcp does not ask npm.
+  To use such a server, add its own command, such as `uvx`, to your `.mcp.json`. This
+  includes an npm package that the registry lists on another npm server
+  (`registryBaseUrl`): pmcp takes packages from `registry.npmjs.org` only, and shows
+  `npm on another server` as the type.
+- Listed as an npm package in other upper or lower case letters: it is refused. Use the
+  name as the registry writes it.
+- Listed for several servers, for one as npm and for another as something else: the
+  agent must pass `registry_type="npm"` to say that it chose the npm one, and the answer then names the other listing. Any other
+  `registry_type` is always refused.
+- Not listed, for example because the agent typed the name itself: it is taken as an npm
+  name, and the answer says that the registry does not list it. pmcp reads only the first
+  pages of the MCP Registry, and npm packages need not be in it.
+- The registry cannot be read: the name is taken as an npm name, and the answer says that
+  pmcp could not check it. What a search has shown since pmcp started still counts.
+
+After registration, pmcp refuses every start of the server
 (`gateway.provision`, `gateway.connect_server`, `gateway.restart_server`, a tool call
 or an automatic reconnect) until one of these holds:
 
@@ -2731,8 +2782,8 @@ or an automatic reconnect) until one of these holds:
 A `packages.denylist` match refuses the package in every case, including when an
 approval is recorded; such a refusal reports `auth_state="policy_denied"`, and
 every other package refusal reports `auth_state="unknown"`. Package globs match the
-name alone. A version-bearing entry such as `pkg@1.2.3` is rejected when the
-policy loads, because it could never match. A project `.mcp-gateway-policy.yaml`
+name alone. A version-bearing entry such as `pkg@1.2.3` or `pkg==1.2.3` is rejected
+when the policy loads, because it could never match. A project `.mcp-gateway-policy.yaml`
 can deny a package but cannot allow one the operator's policy does not.
 
 `gateway.update_server` never updates a discovered server, approved or not. To move
@@ -2749,17 +2800,29 @@ a server that needs any other variable in `.mcp.json` instead.
 
 Manifest-backed and `.mcp.json` servers need no approval and keep their env var
 rules. The one exception is the denylist: a `packages.denylist` entry also refuses
-a **manifest-backed** server whose package it names (its `package` field, or a
-package its `npx` command or install command runs, including one chosen with `-p` or
-`--package`). This is checked at `gateway.update_server`, in `pmcp refresh` and at
+a **manifest-backed** server whose package it names: in its `package` field, or in its
+command or install command. pmcp reads these commands:
+
+- `npx`: the package it runs, and those chosen with `-p` or `--package`.
+- `uvx` and `uv tool run`: the package it runs (`name`, `name@version`, `name==version`),
+  or the one in `--from` (`--from name[extra]==version command`), and those in `--with`.
+  These names are compared as PyPI compares them: `Mcp_Server.Git` and `mcp-server-git`
+  are one name, and `mcp[_.]server-git` matches it too. npm names stay case-sensitive.
+
+An entry applies to npm and Python packages alike. Write the name without a version or
+extras. Other commands, such as `uv run`, `uv tool install`, `python -m uv`, `env uvx`,
+`pipx`, `bunx` or `docker`, are not read; give
+such an entry in your overlay a `package` field, or deny it under `servers`. The denylist
+is checked at `gateway.update_server`, in `pmcp refresh` and at
 every start: at launch, `gateway.refresh`, `gateway.provision`,
 `gateway.connect_server`, `gateway.restart_server`, a tool call that starts the
 server, and an automatic reconnect. A server refused at launch or by
 `gateway.refresh` is skipped with `policy_denied`, `gateway.health` shows the
 remedy, and `gateway.refresh` stops one that is already running.
-While any `packages.denylist` is in force, a manifest entry whose npx packages pmcp
-cannot determine (an unrecognised npx option such as `--registry` or `-c`, or a
-package selected as `github:owner/repo` or `./dir`) is refused too, and the refusal
+While any `packages.denylist` is in force, a manifest entry whose npx or uvx packages
+pmcp cannot determine (an unrecognised option, such as `--registry` or `-c` for npx, or
+`--with-requirements` or `--with-editable` for uvx, or a package given as
+`github:owner/repo`, `git+https://...`, `name @ https://...` or `./dir`) is refused too, and the refusal
 names the argument; without a denylist it starts as before. `.mcp.json` servers
 are not checked against the package lists.
 
