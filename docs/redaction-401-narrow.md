@@ -306,7 +306,9 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   another one, so a query value is percent-decoded until it stops changing, up
   to three times, and read each time. When a URL in it has one of these names
   with a value, the outer value is withheld whole; the outer name and the other
-  parameters stay. In an encoded URL the plain names `token`, `api_key`,
+  parameters stay. This holds in a proxy link too, where a URL is the whole query
+  of another one (`https://p.test/?https://h.test/f?...`), encoded or not. In an
+  encoded URL the plain names `token`, `api_key`,
   `password`, `passwd`, `pwd`, `secret`, `jwt` and `private_key` count too, alone
   or as a part of a name, by the rules below, but not over a number
   (`max_tokens=512`). `code`, `session`, `sid`, `key` and `ticket` do not in this
@@ -551,8 +553,8 @@ write markers over text that would have been returned, and:
 
 **A keyword and escaped white space.** The base pass withholds the word after a
 keyword and white space in plain text. In a view the same is read for `password`,
-`secret`, `api_key` (`apikey`, `api-key`), `token` and `bearer`, alone or at the end
-of a name (`db_password`): an escaped tab, space or line break counts like the
+`secret`, `secret_key`, `api_key` (`apikey`, `api-key`), `token` and `bearer`, alone
+or at the end of a name (`db_password`): an escaped tab, space or line break counts like the
 character itself. The word has three characters or more of `A-Za-z0-9._~+/=-`, one
 of them a letter or a digit. This does not depend on the policy's patterns, and it
 is read in keys too. As in plain text, it takes the first word of the next line
@@ -588,11 +590,12 @@ took 3.8 to 4.2 times as long. Against the version before, `redact_secrets` took
 8 to 14% longer on ordinary JSON text at 128 KiB, and up to about 45% on text
 made of nothing but matches or backslashes. An anchored pattern on text escaped
 three times added about 30%. The rule for a keyword and white space and the
-reads of nested URLs added 3 to 5% on ordinary JSON text, up to 18% on text made
-of keywords, and up to 40% on a value made of nothing but nested queries. Peak
-memory was 11 bytes per character on ordinary JSON text, and up to about 120 with
-an anchored pattern. **pmcp does not limit how long an operator's own pattern
-backtracks**: one that is slow on a text is slow on each of its views.
+reads of nested URLs added 3 to 5% on ordinary JSON text, up to about 20% on text
+made of keywords or of parameters that each hold an encoded URL, and up to about a
+third on a value made of nothing but nested queries. Peak memory was 11 bytes per
+character on ordinary JSON text, and up to about 120 with an anchored pattern.
+**pmcp does not limit how long an operator's own pattern backtracks**: one that is
+slow on a text is slow on each of its views.
 
 Not covered:
 

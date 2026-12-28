@@ -10,8 +10,9 @@ redactor prints them. Every value is invented.
 from __future__ import annotations
 
 import json
+import random
 from collections.abc import Callable
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pytest
 
@@ -40,7 +41,16 @@ OUTER = [
     "wss://h.test/go?page=2&to={}&size=10",
     "//h.test/go?page=2&to={}&size=10",
 ]
-INNER = ["https://b.test/f?a=1&{}={}", "/f?{}={}&a=1", "https://b.test?{}={}"]
+INNER = [
+    "https://b.test/f?a=1&{}={}",
+    "/f?{}={}&a=1",
+    "https://b.test?{}={}",
+    # a URL that is the whole query of another one
+    "/proxy?https://b.test/f?{}={}",
+    "https://p.test/?https://b.test/f?{}={}&a=1",
+    "/proxy?/f?{}={}",
+    "//p.test/?//b.test/f?{}={}",
+]
 
 
 @pytest.mark.parametrize("depth", DEPTHS)
@@ -92,6 +102,132 @@ def test_a_neighbour_does_not_hide_a_named_value() -> None:
             text = "/go?to=" + _encoded(inner, 1)
             for surface, run in SURFACES.items():
                 assert "quokka" not in run(text), (surface, text)
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+def test_an_encoded_url_that_is_the_query_itself(depth: int) -> None:
+    for host in ("https://p.test/", "/proxy", "wss://p.test/a"):
+        for times in range(4):
+            url = _encoded("https://b.test/f?sig=quokka", times)
+            text = f"GET {host}?{url}\nnext line"
+            for surface, run in SURFACES.items():
+                out = run(dumps(text, depth))
+                assert "quokka" not in out, (surface, text)
+                # the base pass may spell the line break between them `%5Cn`
+                assert "GET " in out and "next" in out and "line" in out, text
+            harmless = f"GET {host}?{_encoded('https://b.test/f?page=2', times)}"
+            assert "REDACTED" not in E(dumps(harmless, depth)), harmless
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        "/a?x=1#sig=quokka",  # after a `#`
+        "ready?/a?sig=quokka",  # after a `?` that opens no query
+        "https://b.test/(x)?sig=quokka",  # after an address that ends in a bracket
+        "/a?x=1?sig=?quokka",  # a value that opens with a `?`
+        "/a?" + "?x=1" * 9 + "?sig=quokka",  # far in
+    ],
+)
+def test_where_the_query_of_an_inner_url_opens(inner: str) -> None:
+    for times in (1, 2, 3):
+        text = f"/go?to={_encoded(inner, times)}&size=10"
+        for surface, run in SURFACES.items():
+            out = run(text)
+            assert "quokka" not in out and "size=10" in out, (surface, text)
+
+
+def test_an_unencoded_inner_url_loses_only_the_value() -> None:
+    for run in SURFACES.values():
+        out = run("/go?to=/docs%20a/b?token=quokka&size=10")
+        assert "quokka" not in out
+        assert "/go?to=/docs%20a/b?token=" in out and "size=10" in out
+
+
+def test_a_value_is_judged_alone_and_with_what_follows() -> None:
+    """A credential-shaped value before another URL, and one that holds a `?`."""
+    for value in ("fakeQuokka9#z?u=https://c.test/", "ab?cd9Quokka"):
+        for text in (f"/a?x=1&token.x={value}", f"/a?q=/b?token.x={value}"):
+            assert A._holds_a_named_secret(_encoded(text, 1)), text
+
+
+# ------------------------------------------------- URLs made from structure -- #
+
+
+class _Urls:
+    """Random URLs with a secret at a random place: relative and absolute ones,
+    in a value, as a whole query, or right behind other text, with any number of
+    `?`, `&`, `;` and fragments."""
+
+    HOSTS = ["/a", "/proxy", "https://b.test/f", "https://b.test", "//h.test/x", "wss://h.test/a", "HTTPS://h.test/a", "", "https://c.test/(x)", "a/b"]  # fmt: skip
+    PLAIN = ["1", "red", "a/b", "x?y", "(z)", "what?", "a;b", "b=c", "", "x-y"]
+
+    def __init__(self, seed: int) -> None:
+        self.random = random.Random(seed)
+
+    def url(self, depth: int, secret: str | None) -> str:
+        """``secret`` is a pair. A URL without one can also have a fragment,
+        and a `#` or a `;` between its pairs."""
+        pick = self.random.choice
+        count = self.random.randrange(1, 4)
+        at = self.random.randrange(count) if secret else -1
+        parts = []
+        for i in range(count):
+            here = secret if i == at else None
+            if depth and self.random.random() < (0.8 if here else 0.3):
+                url = _encoded(self.url(depth - 1, here), pick([0, 1, 1, 1, 2, 3, 4]))
+                parts.append(pick(["to=", "u=", "next=", "", "q=?", "q=/s?"]) + url)
+            elif here:
+                parts.append(here + pick(["", "", "?z", "&z=1", ";z=1"]))
+            else:
+                name = pick(["page=", "q=", "id=", "ref=", "a?b=", "flag", "x?"])
+                parts.append(name + pick(self.PLAIN))
+        joiners = ["&"] if secret else ["&", "&", "?", ";", "#"]
+        out = pick(self.HOSTS) + "?" + parts[0]
+        for part in parts[1:]:
+            out += pick(joiners) + part
+        return out + pick(["", "", "#top"] if secret else ["", "#top", "#/r?a=1"])
+
+
+def _former_reader(value: str, depth: int = 0) -> bool:
+    """`_holds_a_named_secret` before it decoded a value to the end."""
+    decoded = unquote(value)
+    if "?" not in decoded or depth >= A._MAX_DECODE_DEPTH:
+        return False
+    return any(
+        inner and (A._names_a_secret(key, inner) or _former_reader(inner, depth + 1))
+        for _, query, _ in A._queries(decoded)
+        for key, _, inner in (pair.partition("=") for pair in query.split("&"))
+    )
+
+
+def test_a_secret_in_a_random_url_is_withheld() -> None:
+    urls = _Urls(645)
+    for _ in range(1_000):
+        name = urls.random.choice(["sig", "X-Amz-Signature", "sig[]", "api.key"])
+        value = urls.random.choice(VALUES)
+        url = urls.url(urls.random.choice([1, 1, 2, 3]), f"{name}={value}")
+        text = f"/go?page=2&to={_encoded(url, urls.random.randrange(1, 4))} end"
+        for surface, run in SURFACES.items():
+            out = run(text)
+            assert value not in out and "end" in out, (surface, text)
+
+
+def test_the_reader_finds_what_it_found_before() -> None:
+    """Whatever surrounds it, and under names that count for some values only."""
+    urls = _Urls(646)
+    names = ["sig", "api.key", "token.x", "access_key", "credential", "hmac"]
+    values = ["fakeQuokka9", "0a1b2c3d4e5f60718293a4b5c6d7e8f9"]
+    found = more = 0
+    for _ in range(6_000):
+        pair = f"{urls.random.choice(names)}={urls.random.choice(values)}"
+        url = urls.url(urls.random.choice([1, 2, 3]), pair)
+        value = _encoded(url, urls.random.randrange(3))
+        former, now = _former_reader(value), A._holds_a_named_secret(value)
+        assert now or not former, value
+        found += former
+        more += now and not former
+    assert found > 1_000 and more > 1_000
 
 
 def test_what_is_still_encoded_after_the_bound_is_withheld() -> None:
@@ -171,7 +307,7 @@ def test_a_login_chain_is_kept() -> None:
 
 # =============================== a keyword and escaped white space =========== #
 
-KEYWORDS = ["password", "secret", "api_key", "apikey", "api-key", "db_password", "PASSWORD", "aws_secret", "token", "bearer"]  # fmt: skip
+KEYWORDS = ["password", "secret", "secret_key", "secret-key", "SecretKey", "api_key", "apikey", "api-key", "db_password", "PASSWORD", "aws_secret", "token", "bearer"]  # fmt: skip
 #: White space, as `json.dumps` spells it and as a `\\u` escape of any of it.
 SPACES = ["\t", "\n", "\r\n", "\n\n", " \t", "\t  ", "\u00a0", "\u2003", "\f", "\v"]
 
@@ -291,6 +427,10 @@ COSTLY: dict[str, Callable[[int], str]] = {
     "encoded query": lambda n: "/go?to=" + _encoded("/f?a=1&b=2&" * n, 3),
     "encoded percent": lambda n: "/go?to=" + "%25" * 4 * n + "3Fx",
     "queries in queries": lambda n: "/go?to=%2F" + "?u=/" * 3 * n,
+    "a URL in each value": lambda n: f"/go?a={_encoded('/f?b=1', 1)}"
+    + f"&a={_encoded('/f?b=1', 1)}" * n,
+    "URLs as queries": lambda n: "/go?to=%2F" + "?https://h/a" * n + "?q=1",
+    "pairs in one value": lambda n: "/go?to=%2F" + "?access_key=red" * n,
     "marks that open none": lambda n: "/go?to=%2F" + "(?a" * 4 * n,
     "many short links": lambda n: f"/go?to={_encoded('/f?a=1', 3)} " * n,
     "keywords": lambda n: '"' + "password\\n" * n + '"',

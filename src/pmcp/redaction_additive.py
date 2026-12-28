@@ -1008,6 +1008,10 @@ _SHAPED_QUERY_FAMILY_RE = re.compile(
 )
 
 
+#: Where the query of a URL inside a name or a value starts.
+_INNER_QUERY_RE = re.compile(r"[?#]")
+
+
 def _decoded_name(key: str) -> str:
     """``key`` percent-decoded until nothing changes, at most
     `_MAX_DECODE_DEPTH` times: a URL that was encoded twice on its way into a
@@ -1036,7 +1040,10 @@ def _names_a_secret(key: str, value: str, *, nested: bool = False) -> bool:
     `api_key`, whose value is withheld whatever it is. A name with a suffix
     (`token.x`) counts only when its value looks like a credential:
     `token.x=quokka` and `token.type=bearer` are kept, although the base pass
-    withholds `token_x=quokka`. A leading `amp;` is an HTML-escaped `&`.
+    withholds `token_x=quokka`. A leading `amp;` is an HTML-escaped `&`. When a
+    URL is itself the query of another one (`?https://h.test/f?sig=x`), the
+    name is what stands after the last `?` or `#`: the signature names are read
+    there too. The other names count at the end of a longer one in any case.
 
     ``nested``: the pair stood encoded in the value of another query, where the
     base pass does not read it. So a plain `token=` counts here as well, but not
@@ -1044,11 +1051,12 @@ def _names_a_secret(key: str, value: str, *, nested: bool = False) -> bool:
     decoded = _decoded_name(key).removeprefix("amp;")
     decoded = _QUERY_NAME_INDEX_RE.sub("", decoded)  # for every rule below
     name = _joined_name(decoded)
-    if (
-        _SIGNED_URL_NAME_RE.fullmatch(name) is not None
-        or decoded.lower() == _AKAMAI_GDA_NAME
-    ):
-        return True
+    for alone in {decoded, _INNER_QUERY_RE.split(decoded)[-1]}:
+        if (
+            _SIGNED_URL_NAME_RE.fullmatch(_joined_name(alone)) is not None
+            or alone.lower() == _AKAMAI_GDA_NAME
+        ):
+            return True
     shown = unquote(value)
     if _DIGEST_NAME_RE.search(name) and _HEX_DIGEST_RE.search(shown):
         return True
@@ -2137,6 +2145,12 @@ def _queries(text: str) -> Iterator[tuple[int, str, int | None]]:
             yield match.start() + run.index("?") + 1, query, None
 
 
+def _up_to_an_escape(text: str) -> str:
+    """``text`` before its first JSON escape."""
+    escape = _JSON_DECODABLE_ESCAPE_RE.search(text)
+    return text[: escape.start()] if escape else text
+
+
 def _query_value_spans(
     text: str, covers: Covers | None, string_start: int
 ) -> list[tuple[int, int]]:
@@ -2163,10 +2177,12 @@ def _query_value_spans(
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
             start = position + len(key) + 1
-            named = value
-            if in_a_string:
-                escape = _JSON_DECODABLE_ESCAPE_RE.search(value)
-                named = value[: escape.start()] if escape else value
+            if not value and "%" in key:
+                # an encoded URL can be the query itself (`?https%3A%2F%2F...`)
+                url = _up_to_an_escape(key) if in_a_string else key
+                if _holds_a_named_secret(url):
+                    spans.append((position, position + len(url)))
+            named = _up_to_an_escape(value) if in_a_string else value
             if named and (_names_a_secret(key, named) or _holds_a_named_secret(named)):
                 spans.append((start, start + len(named)))
             if rewritten_from is not None:
@@ -2193,13 +2209,18 @@ def _holds_a_named_secret(value: str) -> bool:
     and read each time. After `_MAX_DECODE_DEPTH` times, what would still change
     is taken to hold one."""
     read = value
-    plain = set(_nested_pairs(value))  # these the base pass reads
-    for _ in range(_MAX_DECODE_DEPTH):
+    plain: set[tuple[str, str]] | None = None  # the pairs the base pass reads
+    for number in range(_MAX_DECODE_DEPTH):
         work(len(read))
         decoded = unquote(read)
+        if decoded == read and number:
+            return False  # read already
         for pair in _nested_pairs(decoded):
-            if _names_a_secret(*pair, nested=pair not in plain):
-                return True
+            if _names_a_secret(*pair, nested=True):
+                if plain is None:
+                    plain = set(_nested_pairs(value))
+                if pair not in plain or _names_a_secret(*pair):
+                    return True
         if decoded == read:
             return False
         read = decoded
@@ -2210,9 +2231,12 @@ def _holds_a_named_secret(value: str) -> bool:
 def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
     """The query pairs with a value of the URLs in ``text``, a decoded query
     value. A query opens as in `_queries`. In it each `&` starts a pair, and so
-    does each `?` or `#` in the value of one: a URL there brings its own. One
-    pass, however many there are, so the value of such an inner pair ends at
-    the next `?` or `#`."""
+    does each `?` or `#` in the value of one: a URL there brings its own.
+
+    A value can hold a `?` or a `#`, or end before it, and the rules for a name
+    can tell the two apart. So a value is given up to the next one and up to the
+    next `&`; the latter for the first `_MAX_DECODE_DEPTH` pairs inside another
+    one only, so that many of them take no longer."""
     if "?" not in text:
         return
     for match in _counted(_URL_TEXT_RE.finditer(text)):
@@ -2222,16 +2246,18 @@ def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
             start, mark = mark + 1, run.find("?", mark + 1)
         for pair in run[mark + 1 :].split("&") if mark >= 0 else ():
             key, _, inner = pair.partition("=")
-            if inner:
-                yield key, inner
-            parts = _INNER_QUERY_RE.split(inner)
-            for i, part in enumerate(parts[1:], start=2):
-                key, equals, inner = part.partition("=")
-                if inner or (equals and i < len(parts)):
-                    yield key, inner or "?"  # `sig=?x`: the value opens with it
-
-
-_INNER_QUERY_RE = re.compile(r"[?#]")
+            if not inner:
+                continue
+            ends = [end.start() for end in _INNER_QUERY_RE.finditer(inner)]
+            yield key, inner
+            if ends and ends[0]:
+                yield key, inner[: ends[0]]
+            for i, (at, end) in enumerate(zip(ends, [*ends[1:], len(inner)])):
+                key, equals, held = inner[at + 1 : end].partition("=")
+                if held or (equals and end < len(inner)):
+                    yield key, held or "?"  # `sig=?x`: the value opens with it
+                if held and end < len(inner) and i < _MAX_DECODE_DEPTH:
+                    yield key, inner[at + 2 + len(key) :]
 
 
 def _plus_text_is_secret(decoded: str, covers: Covers | None, rewritten: bool) -> bool:
@@ -2461,7 +2487,7 @@ def may_hold_escaped_text(raw: str) -> bool:
 #: a keyword (`passwords`, `secretary`), after `code` or `session`, and a word
 #: without a letter or digit (`---`).
 _KEYWORD_THEN_WORD_RE = re.compile(
-    r"(?:api[_-]?key|password|secret|token|bearer)\s+"
+    r"(?:api[_-]?key|password|secret(?:[_-]?key)?|token|bearer)\s+"
     r"(?P<value>(?=[._~+/=-]*[A-Za-z0-9])[A-Za-z0-9._~+/=-]{3,})",
     re.IGNORECASE,
 )
