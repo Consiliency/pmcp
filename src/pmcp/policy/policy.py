@@ -1890,7 +1890,7 @@ class PolicyManager:
         """Do the configured patterns take ``parts`` of ``token``, a string as JSON
         spells it, in the string itself too? Where matches overlap, one can keep
         another from matching, so then the string must also read as in a result."""
-        string = json.loads(token)
+        string = load_json(token, source="redacted field")
         spans = self._configured_spans(string)
         at, last = {0: 1}, 0  # where each end of a span is in ``token``
         for end in sorted({end for span in spans for end in span} - {0}):
