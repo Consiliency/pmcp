@@ -573,7 +573,8 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
-| have a `packages.denylist` | [package lists](#package-lists-in-the-policy-apply-to-every-start) |
+| have a `packages.denylist`, or a version in either package list | [package lists](#package-lists-in-the-policy-apply-to-every-start), [`uvx`](#the-packages-denylist-also-covers-uvx) |
+| let agents register servers from the MCP Registry | [npm only](#only-npm-packages-can-be-registered) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
 | have a `resources` deny pattern (4.0.x only) | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
 | use a host or script that adds arguments of its own | [undeclared arguments](#gateway-tools-refuse-arguments-they-do-not-declare) |
@@ -1613,8 +1614,96 @@ Remove a pattern that names a package you want to run. For an entry pmcp cannot
 determine, take the argument out, or move the server to your user MCP config
 (`~/.mcp.json`).
 
-**How to verify.** `gateway.health` lists the servers you expect as online. For a
-refused one, it shows why and what to change.
+**How to verify.** `gateway.health` shows a server in `autoStart` that was refused as
+`policy_denied`, with what to change. It shows any other server as `lazy`, refused or not:
+call `gateway.connect_server` for it, which answers `policy_denied` if it is refused.
+
+### The `packages` denylist also covers `uvx`
+
+**Am I affected?** You are if your policy, or an approved project policy, has a
+`packages.denylist`, and you use a server from pmcp's manifest or your overlay that runs
+`uvx` or `uv tool run`. A policy with only a `packages.allowlist` stops no such server,
+before or after the upgrade: that list only lets agents start packages they registered. You
+are also affected if either list has an entry with a version, such as `pkg==1.2.3`.
+
+**What changed.** Up to 4.0.1 pmcp read package names from the manifest's `package` field
+and from `npx` commands. It now reads them from `uvx` and `uv tool run` commands too. These
+catalog servers started before whatever the denylist said, and now stop if a pattern
+matches the package:
+
+| Server | Package |
+|---|---|
+| `fetch` | `mcp-server-fetch` |
+| `git` | `mcp-server-git` |
+| `sqlite` | `mcp-server-sqlite` |
+| `time` | `mcp-server-time` |
+| `qdrant` | `mcp-server-qdrant` |
+| `browser-use` | `browser-use` |
+| `pangram` | `pangram-mcp` |
+| `clickhouse` | `mcp-clickhouse` |
+| `neo4j` | `mcp-neo4j-cypher` |
+| `meilisearch` | `meilisearch-mcp` |
+| `index-it-mcp` | `index-it-mcp` |
+| `plane` | `plane-mcp-server` |
+| `elevenlabs` | `elevenlabs-mcp` |
+| `grafana` | `mcp-grafana` |
+| `dbt` | `dbt-mcp` |
+| `home-assistant` | `hass-mcp` |
+
+- A pattern meant for npm packages can match one of these: `*` stops them all, `*-mcp` stops
+  `pangram`, `dbt` and others, and `mcp-server-*` stops `fetch`, `git`, `sqlite`, `time` and
+  `qdrant`.
+- Python names are compared as PyPI compares them, so `MCP_Server_*` matches these too. This
+  also holds for `excel`, `snowflake`, `chroma`, `redis` and the other `uvx` servers with a
+  `package` field, whose names had to be written exactly before.
+- An overlay entry stops if pmcp cannot determine its uvx packages while any
+  `packages.denylist` is in force: one with an option pmcp does not know, with
+  `--with-requirements` or `--with-editable`, with an empty value such as `-p=`, or with a
+  package given as `git+https://...`, `name @ https://...`, a file or a folder. No entry that
+  pmcp ships is like that.
+- An entry of `packages.denylist` or `packages.allowlist` that names a version as
+  `pkg==1.2.3` or `pkg>=1` makes the policy file invalid, as `pkg@1.2.3` did before, and
+  pmcp does not start with an invalid policy. 4.0.1 loaded it, but it matched nothing.
+
+Servers in an MCP config are not checked against the package lists.
+
+**What to do before you install.** Compare your denylist with the table and with the `uvx`
+entries of your overlay. Make a pattern narrower if it matches a package you want to run.
+Take the version out of an entry such as `pkg==1.2.3`.
+For an overlay entry pmcp cannot determine, take the argument out, or move the server to
+your user MCP config (`~/.mcp.json`).
+
+**How to verify.** `gateway.health` shows a server in `autoStart` that was refused as
+`policy_denied`, with the package and what to change. It shows any other server as `lazy`,
+refused or not: call `gateway.connect_server` for it, which answers `policy_denied` with the
+same details if it is refused.
+
+### Only npm packages can be registered
+
+**Am I affected?** You are if agents register servers with
+`gateway.register_discovered_server`. Servers in the manifest or an MCP config are not
+affected.
+
+**What changed.** pmcp now checks how the MCP Registry lists a package before it looks the
+name up on npm. A package listed as anything other than npm, or without a type, is refused,
+and so is an npm package listed on another server than `registry.npmjs.org`.
+If the registry lists a name for several servers, once as npm and once as something else, the
+call needs `registry_type="npm"`. A name the registry does not list still counts as an npm
+name, and every package still needs your approval or a `packages.allowlist` match.
+
+For this check, a registration reads the MCP Registry's server list, also when no search came
+before it. The request does not contain the package's name. A list that was read is kept for
+five minutes. If the registry does not answer, each registration waits about 5 seconds, then
+goes on and says that pmcp could not check the name.
+
+Discovered servers are registered anew after each restart, so a server that was registered
+before is checked again too. Approvals you have given stay as they are.
+
+**What to do.** For an npm package, nothing. To use a server whose package is in another
+registry, add it to `~/.mcp.json` with its own command, such as `uvx`.
+
+**How to verify.** `gateway.search_registry` shows `registry_type` for each result. A
+registration of an `npm` one works as before.
 
 ### Auth URLs with port 0 or a loopback name are refused
 
@@ -1958,6 +2047,9 @@ limit from this section work there too. These things do not:
   in `gateway.refresh`, at a first tool call or in an automatic reconnect. Deny such
   a server under `servers` before you restart. Taking it out of `autoStart` is not
   enough.
+- `packages.denylist` does not stop the 16 catalog servers that run [`uvx`
+  packages](#the-packages-denylist-also-covers-uvx), or an overlay entry with `uvx`, and Python
+  names must be written exactly. Deny such a server under `servers` too.
 - A `gateway_tools` denylist entry that starts with `gateway_` denies nothing
   there. Write it with the dot.
 - A `resources` deny pattern stops only the spelling it matches there.

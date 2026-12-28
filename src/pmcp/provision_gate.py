@@ -10,7 +10,7 @@ resolved identity instead, and on nothing the agent can relabel.
 
 1. the composed package policy says ``"denied"`` -> deny (``denied``) -- for
    the resolved identity, or, for a manifest lookup (which has none), for any
-   package name the trusted manifest config names;
+   npm or Python package name the trusted manifest config names;
 2. the config came from the shipped manifest -> allow (``manifest_backed``);
 3. no usable identity -> deny (``unresolvable_identity``);
 4. the argv does not run exactly ``name@resolved_version`` -> deny
@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pmcp.argument_errors import exception_text
 from pmcp.package_approvals import is_package_approved
+from pmcp.uv_command import requirement_name, uv_tool_requirements
 from pmcp.validation import (
     is_valid_package_name,
     is_valid_package_version,
@@ -288,75 +289,99 @@ def npx_single_package(args: list[str]) -> tuple[str, str] | None:
     return None if name is None else (specs[0], name)
 
 
-def _manifest_package_names(
-    server_config: ServerConfig,
-) -> tuple[list[str], str | None]:
-    """The npm package names a manifest config names, and what hid the rest.
+@dataclass(frozen=True)
+class _ManifestPackages:
+    """What a manifest config's own fields and commands say it fetches."""
 
-    Names, in order and once each, from: the ``package`` field; and, for
-    ``args`` when the command is npx and for every platform ``install`` argv
-    whose executable is npx, every spec `_npx_selected_specs` reads: every
-    package selector's value, and the positional slot only when no selector
-    came before it -- after a selector the slot is the command npx runs, not a
-    package. Only a manifest config is read this way: its fields are shipped,
-    not agent-composed.
+    #: Each package name once, in order, and whether it is a Python package's.
+    names: list[tuple[str, bool]]
+    #: The first argument that hid a package, and the program that reads it.
+    undetermined: tuple[str, str] | None = None
 
-    The second value is the first npx argument that stopped the reading, or
-    that selected something that is not a valid package spec (``github:x/y``,
-    ``./dir``) -- in either case npx may fetch a package no name here stands
-    for. ``None`` when every selected package was named. The ``package`` field
-    is metadata rather than argv, so an unparseable one names nothing and hides
-    nothing.
+
+def _manifest_packages(server_config: ServerConfig) -> _ManifestPackages:
+    """The packages a manifest config names, and what hid the rest.
+
+    Names, in order and once each, from: the ``package`` field; and, from the
+    command with its ``args`` and from every platform ``install`` argv,
+
+    * under npx, every spec `_npx_selected_specs` reads: every package
+      selector's value, and the positional slot only when no selector came
+      before it -- after a selector the slot is the command npx runs, not a
+      package;
+    * under ``uvx`` and ``uv tool run``, every requirement
+      `uv_tool_requirements` reads, by the same rule for ``--from``.
+
+    Only a manifest config is read this way: its fields are shipped, not
+    agent-composed.
+
+    ``undetermined`` is the first argument that stopped the reading, or that
+    selected something that is not a valid package spec (``github:x/y``,
+    ``./dir``) -- in either case a package no name here stands for may be
+    fetched. ``None`` when every selected package was named. The ``package``
+    field is metadata rather than argv, so an unparseable one names nothing and
+    hides nothing.
     """
-    specs: list[str] = []
-    undetermined: str | None = None
+    names: list[tuple[str, bool]] = []
+    hidden: list[tuple[str, str]] = []
+    runs_uv = False
 
-    def read(npx_args: list[str]) -> None:
-        nonlocal undetermined
-        selected, stopped_at = _npx_selected_specs(npx_args)
-        for spec in selected:
-            if _spec_name(spec) is None and undetermined is None:
-                undetermined = spec
-        specs.extend(selected)
-        if stopped_at is not None and undetermined is None:
-            undetermined = stopped_at
+    argvs = [[server_config.command, *server_config.args]]
+    argvs.extend(list(argv) for argv in server_config.install.values() if argv)
+    for command, *args in argvs:
+        if _is_npx_named(command):
+            pypi = False
+            specs, stopped_at = _npx_selected_specs(args)
+        elif (read := uv_tool_requirements(command, args)) is not None:
+            pypi = runs_uv = True
+            specs, stopped_at = read
+        else:
+            continue
+        for spec in specs:
+            name = requirement_name(spec) if pypi else _spec_name(spec)
+            if name is None:
+                hidden.append((spec, "uvx" if pypi else "npx"))
+            else:
+                names.append((name, pypi))
+        if stopped_at is not None:
+            hidden.append((stopped_at, "uvx" if pypi else "npx"))
 
-    if _is_npx_named(server_config.command):
-        read(list(server_config.args))
-    for argv in server_config.install.values():
-        if argv and _is_npx_named(argv[0]):
-            read(list(argv[1:]))
-
-    names: list[str] = []
-    for spec in ([server_config.package] if server_config.package else []) + specs:
-        name = _spec_name(spec)
-        if name is not None and name not in names:
-            names.append(name)
-    return names, undetermined
+    if server_config.package:
+        # The field does not say which registry it means; the command does.
+        name = requirement_name(server_config.package) if runs_uv else None
+        name = name or _spec_name(server_config.package)
+        if name is not None:
+            names.insert(0, (name, runs_uv))
+    return _ManifestPackages(list(dict.fromkeys(names)), next(iter(hidden), None))
 
 
 def _manifest_denial(server_config: ServerConfig, policy: PolicyManager) -> str | None:
     """The remedy for refusing a manifest config under rule 1, or ``None``.
 
     Refused when policy denies any package name the config names, or -- only
-    when a ``packages.denylist`` is in force -- when some package npx would
-    fetch could not be named, since that one cannot be checked against it.
-    Without a denylist an unreadable entry loses nothing, and is left alone.
+    when a ``packages.denylist`` is in force -- when some package npx or uvx
+    would fetch could not be named, since that one cannot be checked against
+    it. Without a denylist an unreadable entry loses nothing, and is left alone.
 
     A policy object without the name-level predicates answers as it did before
     names were read: every name ``"unspecified"``, no denylist. `PolicyManager`
-    always has both, and a predicate that is present and raises still fails
+    always has them, and a predicate that is present and raises still fails
     closed through rule 8.
     """
-    names, undetermined = _manifest_package_names(server_config)
-    evaluate_name = getattr(policy, "evaluate_package_name_policy", None)
-    if evaluate_name is not None:
-        for name in names:
-            if evaluate_name(name) == "denied":
-                return _denied_remedy(name)
+    packages = _manifest_packages(server_config)
+    evaluate_npm = getattr(policy, "evaluate_package_name_policy", None)
+    evaluate_pypi = getattr(policy, "evaluate_pypi_package_name_policy", None)
+    for name, pypi in packages.names:
+        evaluate_name = evaluate_pypi if pypi else evaluate_npm
+        if evaluate_name is not None and evaluate_name(name) == "denied":
+            return _denied_remedy(name)
     has_denylist = getattr(policy, "has_package_denylist", None)
-    if undetermined is not None and has_denylist is not None and has_denylist():
-        return _undetermined_remedy(undetermined)
+    if (
+        packages.undetermined is not None
+        and has_denylist is not None
+        and has_denylist()
+    ):
+        return _undetermined_remedy(*packages.undetermined)
     return None
 
 
@@ -400,7 +425,7 @@ _SPEC_SCHEME = re.compile(
 
 
 def _argument_without_values(argument: str) -> str:
-    """An npx *argument* pmcp could not place, fit to show to anyone.
+    """An npx or uvx *argument* pmcp could not place, fit to show to anyone.
 
     It comes from the manifest or an overlay and may carry a credential
     (``--registry=https://user:password@host``, ``git+https://token@host/x``),
@@ -419,11 +444,11 @@ def _argument_without_values(argument: str) -> str:
     return argument if kept == argument else f"{kept}{_WITHHELD}"
 
 
-def _undetermined_remedy(argument: str) -> str:
+def _undetermined_remedy(argument: str, runner: str) -> str:
     # No name, so nothing to take off a denylist; say what hid it instead.
     argument = _argument_without_values(argument)
     return (
-        "The packages this manifest entry's npx command would fetch could not be "
+        f"The packages this manifest entry's {runner} command would fetch could not be "
         f"determined: pmcp cannot place the argument {operator_safe(argument)}. "
         "A packages.denylist is in force in the gateway policy, and it cannot be "
         "checked against a package that cannot be named. To start this server, "
