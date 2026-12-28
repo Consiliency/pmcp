@@ -402,7 +402,8 @@ def test_a_missing_dotdot_link_never_lands_on_the_unrelated_file(
     unrelated = DRIVERS[caller](home, project)
     planted = (
         b'{"version": 1, "records": []}\n'
-        if caller == ("trust_store.py", "_write_store")
+        if caller
+        in (("trust_store.py", "_write_store"), ("server_approvals.py", "_write_store"))
         else UNRELATED
     )
     assert unrelated.read_bytes() == planted

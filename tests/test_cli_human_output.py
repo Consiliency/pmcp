@@ -103,6 +103,9 @@ _COMMANDS: dict[tuple[str, ...], tuple[list[str], str]] = {
     ("trust", "approve-package"): (["a@1.0.0"], "run_trust"),
     ("trust", "list-packages"): ([], "run_trust"),
     ("trust", "revoke-package"): (["a@1.0.0"], "run_trust"),
+    ("trust", "approve-server"): (["a"], "run_trust"),
+    ("trust", "list-servers"): ([], "run_trust"),
+    ("trust", "revoke-server"): (["a"], "run_trust"),
 }
 
 

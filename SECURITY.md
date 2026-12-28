@@ -456,9 +456,6 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - An agent-supplied package-manager variable is part of a package's identity and is refused at registration and at `auth_connect` for a discovered server [C-05].
 - The install argv is logged before the spawn with credentials redacted and the package identity left intact [C-06].
 - A denylisted manifest package is refused at every spawning door, `autoStart` at launch and at `gateway.refresh` and the description refresh included, and so is one named only by its install argv, selected by an `npx` option, or run by `uvx` or `uv tool run` [C-07].
-
-#### Catalog servers that need the user's answer
-
 - A catalog server that the shipped manifest marks as able to send, spend, delete or reach widely into the computer starts at no spawning door until the user has allowed it with `pmcp trust approve-server`, and a denylist outranks that answer [C-42].
 - No policy allowlist, `autoStart` entry, provisioning record, unapproved project file, overlay patch or registered server with the package of a marked one stands in for that answer [C-43].
 - An approval file that is unreadable, malformed, in a checkout, or owned or writable by another user allows nothing [C-44].
