@@ -2128,6 +2128,18 @@ in an error.
   embeds a resource that your `resources` policy does not let a client read, and
   your `redaction.patterns` redact its text. If you use a `resources` allowlist,
   add the `server::uri` IDs that your prompts embed.
+- **Resources in a tool result follow the same rules.** The `uri` of a resource
+  link or embedded resource in `content` can be a `pmcp://resource/...` URI. Pass
+  it to `resources/read` as it is; do not compare it with the server's own URI. An
+  embedded resource that your `resources` policy denies is replaced by a text that
+  says it was withheld. If you use a `resources` allowlist, add the `server::uri`
+  IDs that your tools embed. `structuredContent` does not change in a
+  result that arrives as an object. A URI that does not fit the output limit
+  arrives as `[REDACTED]` or empty.
+- **A server's answer whose `result` is not a JSON object is an error at once:**
+  `downstream sent a result that is not a JSON object`. From a local server or over
+  legacy SSE, the call used to end with a timeout. If you retry after a timeout, do
+  not expect a retry to help here; the server has to be corrected.
 - **More text is redacted**, and your own `redaction.patterns` now also match
   JSON-escaped text. The [CHANGELOG](CHANGELOG.md) lists harmless values that are
   now withheld. A signed URL in a result loses its signature or token in more
