@@ -37,6 +37,10 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 
 - **Bind address**: `127.0.0.1` (loopback only). The HTTP port is not exposed to external
   networks unless you explicitly bind to `0.0.0.0` or place it behind a reverse proxy.
+- **Requests without a login**: a gateway without an auth mode serves `/mcp` only for
+  requests addressed to this computer (`localhost`, `127.0.0.0/8`, `[::1]`) or to a host the
+  operator lists with `--allowed-origin`. This is not a login: whoever can reach the port
+  can address a request that way. Set an auth mode before you let others reach it.
 - **Trust boundary**: processes running on the same host as PMCP are trusted. Remote clients
   (via reverse proxy) are untrusted and must present a valid Bearer token when
   `shared-secret` or `resource-server` auth is configured.
@@ -77,7 +81,11 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   forwarding. Any other `_meta` entry is forwarded as given or withheld
   whole, never rewritten.
 - Unauthenticated tool invocations via Bearer token guard on `/mcp`, once a
-  token or an auth mode is configured (without one, HTTP auth is off)
+  token or an auth mode is configured (without one, HTTP auth is off, and only requests
+  addressed to this computer or a listed host are served)
+- Running without the operator's policy by mistake: a user-scoped or explicitly named
+  policy file that cannot be read or parsed stops the start, and a running gateway keeps
+  the policy it started with
 - AS-issued access tokens in `resource-server` mode via JWKS signature,
   issuer, expiry, not-before, and audience validation. The audience is bound to
   the operator-configured canonical resource URI (`resource_server_audience`,
@@ -237,7 +245,7 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   (Consiliency/pmcp#501). They send it no credential, and name the URL they asked
   in their results and refusals. A wrong answer can make a name unusable until it is
   restored; it does not disclose a value. While HTTP auth is off, `/health` also
-  lists credential variable names (never values): those remote servers use in
+  lists, to requests addressed to this computer or a listed host, credential variable names (never values): those remote servers use in
   headers, stored ones that arrived from the environment, and ones the
   environment or `~/.env` answers instead of the store. `migrate-op --backup` leaves a 0600
   copy of the plain values for you to delete. The user store's writer lock

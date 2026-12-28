@@ -111,11 +111,17 @@ def encodable(text: str) -> str:
     return text
 
 
-def _yaml_position(error: BaseException) -> tuple[int | None, int | None]:
+def _yaml_position(
+    error: BaseException, stream: object
+) -> tuple[int | None, int | None]:
     if isinstance(error, yaml.MarkedYAMLError):
         mark = error.problem_mark or error.context_mark
         if mark is not None:
             return mark.line + 1, mark.column + 1
+    if isinstance(error, yaml.reader.ReaderError) and isinstance(stream, str):
+        # A character YAML does not allow: the reader has its index only.
+        before = stream[: error.position]
+        return before.count("\n") + 1, len(before) - (before.rfind("\n") + 1) + 1
     return None, None
 
 
@@ -142,7 +148,7 @@ def load_yaml(stream: str | bytes | IO[Any], *, source: str, loader: Any = None)
             return yaml.load(stream, Loader=loader)  # noqa: S506 -- safe loaders only
         return yaml.safe_load(stream)
     except Exception as error:  # noqa: BLE001 -- classified by origin
-        line, column = _yaml_position(error)
+        line, column = _yaml_position(error, stream)
         failure = (line, column, type(error).__name__)
     line, column, cause = failure
     raise YAMLParseError("YAML", source, line, column, cause=cause)

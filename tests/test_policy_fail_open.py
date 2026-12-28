@@ -9,7 +9,7 @@ These tests pin the split the fix introduces, by *failure mode* rather than by
 file shape:
 
 * the file does not exist          -> no policy, silent (unchanged)
-* the parser **raises**            -> warn and continue (unchanged, deliberate;
+* the parser **raises**, project   -> warn and continue (unchanged, deliberate;
   `tests/test_scoped_advisor_audit.py` pins that case from the other side)
 * it **parses** but is not a valid policy -> refuse to start
 
@@ -28,8 +28,11 @@ out to be wrong, and this file still pins the second question.
 
 The one case consent genuinely takes over is an unreadable file: the gate now
 fronts the read, so a permissions failure is a consent refusal rather than a
-parse warning. That case asserts the new contract, and the old one is preserved
-one scope over, on a user-scoped policy, which is never gated.
+parse warning.
+
+**The operator's own file is held to more.** A user-scoped policy that is there
+but cannot be read or parsed refuses to start too: only a missing one means "no
+policy". Those tests use the real default locations under a HOME of their own.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -59,12 +63,6 @@ def _discovery_paths(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
     module has always been exercising, now named explicitly.
     """
     monkeypatch.setattr("pmcp.policy.policy.DEFAULT_POLICY_PATHS", list(paths))
-
-
-def _user_discovery_path(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
-    """Discover `path` as a **user-scoped** policy: ungated, no trust record."""
-    monkeypatch.setattr("pmcp.policy.policy.USER_POLICY_PATHS", [path])
-    monkeypatch.setattr("pmcp.policy.policy.DEFAULT_POLICY_PATHS", [path])
 
 
 def _is_readable(path: Path) -> bool:
@@ -234,7 +232,7 @@ def test_higher_priority_invalid_policy_does_not_fall_through(
     assert str(first) in str(excinfo.value)
 
 
-# === the parser raises -> warn and continue (unchanged) ===
+# === the parser raises on a project file -> warn and continue (unchanged) ===
 
 
 def test_unparseable_discovered_policy_warns_and_continues(
@@ -327,37 +325,263 @@ def test_unreadable_project_policy_is_a_consent_refusal_and_continues(
     ), warnings
 
 
-def test_unreadable_user_policy_still_warns_and_continues(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+# === the operator's own file: read and parsed, or no start ===
+
+
+def _home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: Any) -> Path:
+    """HOME, with the real default locations: nothing about discovery patched."""
+    home = tmp_path_factory.mktemp("operator-home")
+    (home / ".claude").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "reason"),
+    [
+        ("yaml", b"servers:\n  denylist: [deny-me\nlimits: {}\n", "at line 3, column"),
+        ("yaml", b"servers:\n\tdenylist: [deny-me]\n", "at line 2, column 1"),
+        ("yaml", b"servers: {}\n# \x07\n", "at line 2, column 3"),
+        ("yaml", b"servers: {}\n\n# \xff\n", "not UTF-8 text at line 3"),
+        ("json", b'{\n  "servers": {},\n}\n', "at line 3, column 1"),
+        ("json", b"", "at line 1, column 1"),
+    ],
+)
+def test_a_user_policy_that_does_not_parse_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    name: str,
+    content: bytes,
+    reason: str,
 ) -> None:
-    """The coverage the test above used to carry, kept where it still applies.
+    if b"\xff" in content:
+        monkeypatch.setattr("locale.getpreferredencoding", lambda _=True: "utf-8")
+    policy = _home(monkeypatch, tmp_path_factory) / f".claude/gateway-policy.{name}"
+    policy.write_bytes(content)
 
-    A user-scoped policy is operator-supplied and never gated, so its read is
-    still the loader's own and a permissions failure still takes the
-    `Could not parse policy file ...` warn path. Without this, moving the
-    project case to the consent wording would have deleted the only test that
-    an unreadable *ungated* policy warns rather than raising.
-    """
-    locked = tmp_path / "gateway-policy.yaml"
-    locked.write_text(json.dumps(_VALID_POLICY))
-    locked.chmod(0o000)
-    if _is_readable(locked):
-        locked.chmod(0o644)
-        pytest.skip("running as a user that ignores file permissions (e.g. root)")
-    _user_discovery_path(monkeypatch, locked)
+    with pytest.raises(ValueError) as refused:
+        PolicyManager()
 
+    text = str(refused.value)
+    assert text.startswith(f"Could not load policy file {policy}: ")
+    assert reason in text
+    assert "Refusing to start" in text and "move it away" in text
+
+
+@pytest.mark.parametrize("kind", ["no permission", "directory", "dangling link"])
+def test_a_user_policy_that_cannot_be_read_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    kind: str,
+) -> None:
+    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    if kind == "directory":
+        policy.mkdir()
+    elif kind == "dangling link":
+        policy.symlink_to(policy.parent / "moved-away.yaml")
+    else:
+        policy.write_text(json.dumps(_VALID_POLICY))
+        policy.chmod(0o000)
+        if _is_readable(policy):
+            pytest.skip("running as a user that ignores file permissions (e.g. root)")
+
+    with pytest.raises(ValueError, match="Could not load policy file") as refused:
+        PolicyManager()
+    assert str(policy) in str(refused.value)
+
+
+def test_a_user_policy_folder_that_may_not_be_searched_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Whether a policy is there cannot be told, so it is not taken for absent."""
+    folder = _home(monkeypatch, tmp_path_factory) / ".claude"
+    (folder / "gateway-policy.yaml").write_text(json.dumps(_VALID_POLICY))
+    folder.chmod(0o000)
     try:
-        with caplog.at_level(logging.WARNING, logger="pmcp.policy.policy"):
-            manager = PolicyManager()
+        if _is_readable(folder / "gateway-policy.yaml"):
+            pytest.skip("running as a user that ignores file permissions (e.g. root)")
+        with pytest.raises(ValueError, match="Could not load policy file"):
+            PolicyManager()
     finally:
-        locked.chmod(0o644)
+        folder.chmod(0o755)
 
-    assert manager.is_server_allowed("deny-me") is True
-    assert any(
-        "No policy is in effect" in r.getMessage()
-        for r in caplog.records
-        if r.levelno >= logging.WARNING
+
+def test_a_broken_user_policy_does_not_fall_through_to_the_other_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    folder = _home(monkeypatch, tmp_path_factory) / ".claude"
+    (folder / "gateway-policy.yaml").write_text("servers: [\n")
+    (folder / "gateway-policy.json").write_text(json.dumps(_VALID_POLICY))
+    with pytest.raises(ValueError, match="gateway-policy.yaml"):
+        PolicyManager()
+
+
+@pytest.mark.parametrize("folder_there", [True, False])
+def test_a_missing_default_policy_is_no_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    caplog: pytest.LogCaptureFixture,
+    folder_there: bool,
+) -> None:
+    home = _home(monkeypatch, tmp_path_factory)
+    if not folder_there:
+        (home / ".claude").rmdir()
+    with caplog.at_level(logging.WARNING, logger="pmcp.policy.policy"):
+        assert PolicyManager().is_server_allowed("deny-me") is True
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-8", "cp1252"])
+def test_a_user_policy_applies_whatever_the_locale(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    encoding: str,
+) -> None:
+    """A Windows code page cannot read every UTF-8 file, which is no reason to
+    refuse one; a file in that code page loads as it did."""
+    monkeypatch.setattr("locale.getpreferredencoding", lambda _=True: "cp1252")
+    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    comment = "caf\u00e9" if encoding == "cp1252" else "caf\u00e9 \u274c"
+    policy.write_bytes(
+        f"# {comment}\nservers: {{denylist: [deny-me]}}\n".encode(encoding)
     )
+    assert PolicyManager().is_server_allowed("deny-me") is False
+
+
+@pytest.mark.parametrize("project", ["{", '{"servers": {"allowlist": ["deny-me"]}}'])
+def test_a_project_policy_never_weakens_the_users(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    caplog: pytest.LogCaptureFixture,
+    approve_project_file: Callable[[Path], None],
+    project: str,
+) -> None:
+    """Broken or wider, approved or not: what the user denies stays denied, and
+    a broken user policy is refused whatever the project ships."""
+    home = _home(monkeypatch, tmp_path_factory)
+    user = home / ".claude/gateway-policy.yaml"
+    user.write_text(json.dumps(_VALID_POLICY))
+    overlay = tmp_path / ".mcp-gateway-policy.json"
+    overlay.write_text(project)
+    monkeypatch.chdir(tmp_path)
+
+    assert PolicyManager().is_server_allowed("deny-me") is False
+    approve_project_file(overlay)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="pmcp.policy.policy"):
+        assert PolicyManager().is_server_allowed("deny-me") is False
+    if project == "{":
+        assert "Continuing with the user-scoped policy only." in caplog.text
+
+    user.write_text("servers: [\n")
+    with pytest.raises(ValueError, match="gateway-policy.yaml"):
+        PolicyManager()
+
+
+async def test_a_running_gateway_keeps_its_policy_when_the_file_breaks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The policy is read at the start only: a refresh neither drops it nor
+    fails, and the next start refuses."""
+    from pmcp.server import GatewayServer
+
+    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    policy.write_text(json.dumps(_VALID_POLICY))
+    gateway = GatewayServer()
+    policy.write_text("servers: [\n")
+    monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda *a, **k: [])
+    await gateway._gateway_tools.refresh({})
+    assert gateway._policy_manager.is_server_allowed("deny-me") is False
+    assert gateway._gateway_tools._policy_manager is gateway._policy_manager
+    with pytest.raises(ValueError, match="Could not load policy file"):
+        GatewayServer()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        [],
+        ["--transport", "http"],
+        ["status"],
+        ["refresh"],
+        ["update", "--all"],
+        ["auth", "connect", "github"],
+        ["doctor", "--probe", "github"],
+    ],
+    ids=lambda command: " ".join(command) or "gateway",
+)
+def test_every_command_that_uses_the_policy_stops_and_names_the_line(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+) -> None:
+    from pmcp import cli
+
+    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    policy.write_text("servers:\n  denylist: [deny-me\nlimits: {}\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["pmcp", *command])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 1
+    error = capsys.readouterr().err
+    assert f"Fatal error: Could not load policy file {policy}: " in error
+    assert "at line 3" in error
+
+
+@pytest.mark.parametrize(
+    ("user", "project", "expected", "exit_code"),
+    [
+        ("servers: [\n", None, "[FAIL] policy: pmcp does not start: Could not", 1),
+        ("servers: 5\n", None, "[FAIL] policy: pmcp does not start: Invalid", 1),
+        ("servers: {}\n", None, "[OK] policy: Policy in effect: ", 0),
+        ("servers: {}\n", "{", ".mcp-gateway-policy.json is ignored: ", 0),
+        (None, None, "[OK] policy: No policy file is in effect", 0),
+    ],
+)
+def test_doctor_reports_the_policy_a_gateway_would_start_with(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    capsys: pytest.CaptureFixture[str],
+    approve_project_file: Callable[[Path], None],
+    user: str | None,
+    project: str | None,
+    expected: str,
+    exit_code: int,
+) -> None:
+    import asyncio
+
+    from pmcp import cli
+
+    home = _home(monkeypatch, tmp_path_factory)
+    if user is not None:
+        (home / ".claude/gateway-policy.yaml").write_text(user)
+    if project is not None:
+        overlay = tmp_path / ".mcp-gateway-policy.json"
+        overlay.write_text(project)
+        approve_project_file(overlay)
+    monkeypatch.chdir(tmp_path)
+
+    async def no_gateway(*args: object, **kwargs: object) -> tuple[bool, str, None]:
+        return False, "not asked", None
+
+    monkeypatch.setattr(cli, "_probe_http_health", no_gateway)
+    monkeypatch.setattr(cli, "_is_pmcp_system_service_active", lambda: False)
+    monkeypatch.setattr("sys.argv", ["pmcp", "doctor"])
+    code = 0
+    try:
+        asyncio.run(cli.run_doctor(cli.parse_args()))
+    except SystemExit as stopped:
+        code = int(stopped.code or 0)
+    out = capsys.readouterr().out
+    assert expected in out, out
+    assert "[OK] install" in out or "[WARN] install" in out  # it went on to the end
+    assert code == exit_code
 
 
 # === a valid policy still loads AND enforces ===

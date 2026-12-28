@@ -2022,7 +2022,7 @@ def test_health_lists_remote_names_only_while_names_are_visible(
         auth_token="x" * 32 if auth else None,
         remote_header_names=lambda: list(names),
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
 
         def report() -> dict[str, Any]:
             return client.get("/health").json()["gateway_diagnostics"]["secret_refs"]

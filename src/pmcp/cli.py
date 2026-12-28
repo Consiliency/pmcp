@@ -30,6 +30,7 @@ from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
     collect_credential_sources,
     collect_gateway_secret_refs,
+    collect_policy_diagnostics,
     collect_project_consent_diagnostics,
     collect_token_diagnostics,
     collect_remote_header_diagnostics,
@@ -442,8 +443,10 @@ Used only when the flag is not given:
         default=None,
         dest="allowed_origins",
         metavar="ORIGIN",
-        help="Allowed browser Origin for /mcp (repeatable). Also enables Host "
-        "header validation. Also read from PMCP_ALLOWED_ORIGINS (comma-separated).",
+        help="Allowed browser Origin for /mcp, such as https://pmcp.example.com "
+        "(repeatable). Its host is then also accepted in the Host header: without "
+        "a login, only this computer's own addresses and the listed hosts are. "
+        "Also read from PMCP_ALLOWED_ORIGINS (comma-separated).",
     )
     parser.add_argument(
         "--version",
@@ -1304,6 +1307,9 @@ async def run_update(args: argparse.Namespace) -> None:
         print("Error: provide a server name or --all", file=sys.stderr)
         sys.exit(2)
 
+    # The policy an exported PMCP_POLICY names, as every other command: a broken
+    # default file the gateway never reads must not stop this one.
+    resolve_env_config_and_policy(args)
     policy_path = args.policy if hasattr(args, "policy") else None
     policy_manager = PolicyManager(
         policy_path, project_root=getattr(args, "project", None)
@@ -2871,6 +2877,10 @@ async def run_doctor(args: argparse.Namespace) -> None:
         )
 
     checks.extend(
+        collect_policy_diagnostics(args.project if hasattr(args, "project") else None)
+    )
+
+    checks.extend(
         collect_project_consent_diagnostics(
             args.project if hasattr(args, "project") else None
         )
@@ -3085,12 +3095,12 @@ def resolve_env_config_and_policy(args: argparse.Namespace) -> None:
     ``--config``/``--policy`` on the command line already takes precedence here --
     and the refusal is logged operator-safe, naming the variable and path.
     """
-    if not args.config and os.environ.get("PMCP_CONFIG"):
+    if not getattr(args, "config", None) and os.environ.get("PMCP_CONFIG"):
         if env_key_is_operator_supplied("PMCP_CONFIG"):
             args.config = Path(os.environ["PMCP_CONFIG"])
         else:
             _drop_ignored_trust_env_var("PMCP_CONFIG")
-    if not args.policy and os.environ.get("PMCP_POLICY"):
+    if not getattr(args, "policy", None) and os.environ.get("PMCP_POLICY"):
         if env_key_is_operator_supplied("PMCP_POLICY"):
             args.policy = Path(os.environ["PMCP_POLICY"])
         else:
@@ -3678,6 +3688,7 @@ def _build_gateway_auth_client(args: argparse.Namespace) -> tuple[Any, Any]:
 
     setup_logging(args.log_level)
 
+    resolve_env_config_and_policy(args)  # as `run_update` does, and why
     policy_path = args.policy if hasattr(args, "policy") else None
     policy_manager = PolicyManager(
         policy_path, project_root=getattr(args, "project", None)

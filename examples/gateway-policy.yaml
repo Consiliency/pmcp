@@ -7,6 +7,8 @@
 # ~/.claude/gateway-policy.yaml (all projects) or .mcp-gateway-policy.yaml in
 # one project (ignored until you run `pmcp trust approve <file>`).
 # Other sections: gateway_tools, resources, prompts, packages.
+# pmcp does not start with a ~/.claude/gateway-policy.yaml it cannot read, so run
+# `pmcp doctor` after each edit: it names the file and the line.
 
 servers:
   # Allowlist: If specified, ONLY these servers are allowed

@@ -1732,7 +1732,7 @@ def test_health_endpoint_reports_the_capability_per_request(host: Host) -> None:
     _start(host)
     server = MagicMock()
     app = create_http_app(server)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         body = client.get("/health").json()["gateway_diagnostics"]
         assert "secret_refs" not in body["capabilities"]
         host.write_token()

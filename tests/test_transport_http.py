@@ -51,7 +51,9 @@ def _make_app(
             declared_scopes=["read"] if protected_resource_metadata_url else None,
             resource_server_audience=resource_server_audience,
         )
-        return TestClient(app, raise_server_exceptions=False)
+        return TestClient(
+            app, base_url="http://127.0.0.1", raise_server_exceptions=False
+        )
 
 
 @pytest.mark.parametrize("ending", ["delete", "refused-open"])
@@ -78,7 +80,7 @@ def test_legacy_sessions_reclaim_capacity(
             "clientInfo": {"name": "session-proof", "version": "1.0"},
         },
     }
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         if ending == "delete":
             first = client.post("/mcp", headers=headers, json=initialize)
             assert first.status_code == 200
@@ -667,7 +669,9 @@ class TestRequestTimeout:
             instance.handle_request = slow_handler
 
             app = create_http_app(mcp_server, request_timeout=request_timeout)
-            return TestClient(app, raise_server_exceptions=False)
+            return TestClient(
+                app, base_url="http://127.0.0.1", raise_server_exceptions=False
+            )
 
     def test_slow_request_returns_504(self) -> None:
         """Request that exceeds timeout → 504 Gateway Timeout."""
@@ -728,7 +732,9 @@ class TestRequestTimeout:
             instance.handle_request = started_then_slow_handler
 
             app = create_http_app(mcp_server, request_timeout=0.05)
-            client = TestClient(app, raise_server_exceptions=False)
+            client = TestClient(
+                app, base_url="http://127.0.0.1", raise_server_exceptions=False
+            )
 
         r = client.post(
             "/mcp",

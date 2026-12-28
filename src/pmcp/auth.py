@@ -258,6 +258,15 @@ class AuthMessage:
     # -- HTTP 401/403/503 response bodies (`_auth_response`) --
     UNAUTHORIZED = AuthText("Unauthorized")
     FORBIDDEN = AuthText("Forbidden")
+    # The 403 body of an HTTP gateway without a login, for a request addressed
+    # to anything but this computer or a listed host. Fixed text: it never
+    # repeats the Host the caller sent.
+    HOST_NEEDS_LOGIN = AuthText(
+        "Forbidden: this gateway has no login, so it accepts only requests "
+        "addressed to this computer (localhost, 127.0.0.1 or [::1]); to use "
+        "another address, set PMCP_AUTH_TOKEN on the gateway, or list the address "
+        "with --allowed-origin http://HOST."
+    )
     SERVICE_UNAVAILABLE = AuthText("Service Unavailable")
 
 

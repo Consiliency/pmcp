@@ -608,8 +608,8 @@ class TestHttpObservabilityContracts:
         assert loopback.status_code == 202
         assert same_origin.status_code == 202
 
-    def test_host_validation_enforced_only_when_origins_configured(self) -> None:
-        """A foreign Host is rejected once allowed_origins opts Host checking in."""
+    def test_a_listed_origin_lists_its_host(self) -> None:
+        """A foreign Host is rejected and the listed origin's host is served."""
         client = _make_contract_client(allowed_origins=["https://app.example"])
 
         foreign_host = client.post(
@@ -626,13 +626,17 @@ class TestHttpObservabilityContracts:
         assert foreign_host.status_code == 403
         assert allowlisted_host.status_code == 202
 
-    def test_host_not_validated_without_allowlist(self) -> None:
-        """Without allowed_origins, an arbitrary Host still works (proxy-friendly)."""
-        client = _make_contract_client()
+    def test_host_not_validated_with_a_login_and_no_allowlist(self) -> None:
+        """With a login and no allowed_origins, an arbitrary Host still works
+        (proxy-friendly); tests/test_http_host_without_login.py has the rest."""
+        client = _make_contract_client(auth_token="gateway-token")
 
         response = client.post(
             "/mcp",
-            headers={"Host": "pmcp.public.example"},
+            headers={
+                "Host": "pmcp.public.example",
+                "Authorization": "Bearer gateway-token",
+            },
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
 
@@ -4390,6 +4394,8 @@ _REQUEST_PROPAGATORS: dict[str, str] = {
     "scope and receive are transport plumbing, not response fields",
     "_bearer_token": "returns the token, used only for validation",
     "_split_host_port": "splits a Host for the comparison above",
+    "_requested_host_name": "parses the Host fields for the comparison above",
+    "_HOST_VALUE.fullmatch": "matches a Host against its fixed shape",
     "_origin_host_port": "parses an Origin for the comparison above",
     "_is_loopback_host": "a bool on a parsed host",
     "int": "a Content-Length for the cap comparison",

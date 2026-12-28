@@ -107,7 +107,9 @@ class Wire:
         if server._server is None:
             server._create_server()
         assert server._server is not None
-        self.client = TestClient(create_http_app(server._server))
+        self.client = TestClient(
+            create_http_app(server._server), base_url="http://127.0.0.1"
+        )
         self.client.__enter__()
         _OPEN_WIRES.append(self.client)
         self._legacy: dict[str, str] | None = None
