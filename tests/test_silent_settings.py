@@ -426,7 +426,7 @@ def test_an_ignored_reference_in_a_pmcp_variable_is_in_the_log(
     tmp_path: Path,
 ) -> None:
     done, log = _start(tmp_path, PMCP_TRANSPORT="op://v/i/hunter2-sentinel")
-    said = "refusing PMCP_TRANSPORT: pmcp's own variables are never secret references"
+    said = "never secret references (op://...): ignoring PMCP_TRANSPORT"
     assert done.stderr.count(said) == log.count(said) == 1
     assert "hunter2" not in done.stderr + log
 

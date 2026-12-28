@@ -3285,7 +3285,8 @@ async def run_server(args: argparse.Namespace) -> None:
             args.auth_token = Path(auth_token_file).read_text().strip()
         except OSError as e:
             _refuse_to_start(
-                f"Cannot read --auth-token-file: {e.strerror or type(e).__name__}."
+                "Cannot read --auth-token-file: "
+                f"{os.strerror(e.errno) if e.errno else type(e).__name__}."
             )
         except UnicodeDecodeError:
             _refuse_to_start("Cannot read --auth-token-file: it is not a text file.")
@@ -4178,15 +4179,15 @@ def _refuse_reference_shaped_pmcp_variables() -> None:
             # Printed, and copied to gateway.log when the gateway starts.
             env_store._warn_store_refused(
                 Path(name),
-                f"refusing {operator_safe(name)}: pmcp's own variables are "
-                "never secret references (op://...)",
+                "pmcp's own variables are never secret references (op://...): "
+                f"ignoring {operator_safe(name)}",
             )
     for name in sorted(skipped_references()):
         if is_pmcp_environment_name(name):
             env_store._warn_store_refused(
                 Path(name),
-                f"refusing {operator_safe(name)} from a file: pmcp's own "
-                "variables are never secret references (op://...)",
+                "pmcp's own variables are never secret references (op://...): "
+                f"ignoring {operator_safe(name)} from a file",
             )
 
 
