@@ -8,13 +8,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from pmcp import cli
+from pmcp import cli, trust_store
 from pmcp.config import loader as config_loader
 from pmcp.manifest.loader import credential_lookup_keys, load_manifest
 from pmcp.provision_gate import marked_servers
@@ -358,6 +359,30 @@ def test_what_was_approved_earlier_is_listed_with_the_way_back(
     capsys.readouterr()
     file.write_text(file.read_text() + "\n")  # the approval counts for nothing now
     assert "On by an approval" not in listed()
+
+
+@pytest.mark.parametrize("folder", ["my app", "it's", 'a"b', "$HOME", "$(id)", "-x"])
+def test_the_command_that_withdraws_a_file_is_quoted_for_the_shell(
+    listed: Callable[..., str],
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    folder: str,
+) -> None:
+    file = project / folder / ".mcp.json"
+    file.parent.mkdir()
+    entry = {"command": "npx", "args": ["-y", "@playwright/mcp"]}
+    file.write_text(json.dumps({"mcpServers": {"web": entry}}))
+    trust_store.record(file, file.read_bytes(), "project", trust_store.APPROVED)
+
+    lines = [line.strip() for line in listed().splitlines()]
+    (command,) = [li for li in lines if li.startswith("pmcp trust revoke ")]
+    argv = shlex.split(command)
+    assert argv == ["pmcp", "trust", "revoke", str(file)]
+    assert command == shlex.join(argv)  # `shlex.split` expands no `$`, a shell does
+    # It works as printed.
+    monkeypatch.setattr("sys.argv", argv)
+    cli.main()
+    assert "pmcp trust revoke " not in listed()
 
 
 @pytest.mark.parametrize("auto_start", [False, True])
