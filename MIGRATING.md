@@ -578,6 +578,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
+| use `square` or `line` from the catalog, or have a server of that name in an MCP config or manifest overlay | [`square` and `line`](#the-square-and-line-catalog-servers-get-their-key) |
 | have a `packages.denylist`, or a version in either package list | [package lists](#package-lists-in-the-policy-apply-to-every-start), [`uvx`](#the-packages-denylist-also-covers-uvx) |
 | let agents register servers from the MCP Registry | [npm only](#only-npm-packages-can-be-registered) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
@@ -1814,6 +1815,114 @@ entry another name.
 **How to verify.** `gateway.connect_server` answers `ok: true`. `pmcp secrets check` lists the
 catalog's variable under the server's name only if the entry needs it.
 
+### The `square` and `line` catalog servers get their key
+
+**Am I affected?** You are if you use `square` or `line` from pmcp's catalog, or have a server
+of that name in an MCP config or in `~/.pmcp/manifest.yaml`.
+
+**What changed.** Square's server reads its key only from `ACCESS_TOKEN`, and LINE's only from
+`CHANNEL_ACCESS_TOKEN`. Up to 4.0.1 pmcp passed the key under the name you store it by, so calls
+failed unless you also exported the other name. Now pmcp passes it under the name the server
+reads:
+
+| Server | Store the key as | The server reads |
+|---|---|---|
+| `square` | `SQUARE_ACCESS_TOKEN`, as before | `ACCESS_TOKEN` |
+| `line` | `LINE_CHANNEL_ACCESS_TOKEN`, as before | `CHANNEL_ACCESS_TOKEN` |
+
+Other services use the names on the right too. So pmcp never takes a key stored or exported as
+`ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` for these two servers, and their programs no longer
+inherit such a variable. This protection belongs to the catalog's entry: a server that you add
+under another name still inherits what you export.
+
+**These servers can now change live data.** `square` can take and refund payments. `line` can
+send a message to every follower of your account.
+
+**What to do before you install.**
+
+- To keep them off, add `square` and `line` to `servers.denylist` in your policy.
+- To use Square's sandbox, store a sandbox token and set `SANDBOX`. `DISALLOW_WRITES` makes the
+  server read-only. Set them in `~/.pmcp/manifest.yaml`:
+
+  <!-- snippet: manifest-overlay -->
+  ```yaml
+  server_env:
+    square:
+      SANDBOX: "true"
+      DISALLOW_WRITES: "true"
+  ```
+
+- If you exported `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` to make one of them work, store that
+  key with `pmcp secrets set SQUARE_ACCESS_TOKEN --scope user` or
+  `pmcp secrets set LINE_CHANNEL_ACCESS_TOKEN --scope user`.
+- **A key that you write yourself,** in the `env` of an MCP config entry or in `server_env` in
+  `~/.pmcp/manifest.yaml`, is used under either name and wins over the store. The entry's `env`
+  comes first, then `server_env`, then the store. If one of them sets both names, the one the
+  server reads counts. Up to 4.0.1 a stored key replaced `SQUARE_ACCESS_TOKEN` or
+  `LINE_CHANNEL_ACCESS_TOKEN` in `server_env`, so delete an old key there.
+  `gateway.auth_connect` still stores a key then, and says that the server does not use it.
+  If you have a second overlay in `PMCP_MANIFEST_PATH`, a whole entry there replaces that of
+  `~/.pmcp/manifest.yaml`, with its key. If the two set different names in `server_env`, both count
+  as set together, so the one the server reads is used.
+- **What does not count as a key:** an empty value, a placeholder such as `${MY_KEY}` that is not
+  filled in, and `op://` text in an entry without `"resolve_secret_refs": true`. pmcp then uses
+  the next key in that order. `op://` text does count if the entry's command is `op run`, or if
+  the entry runs another program, which may resolve it itself. If the server has an entry in an
+  MCP config, only `resolve_secret_refs` in that entry counts, not the one in your overlay's
+  entry. If the overlay's entry has it and the other does not, pmcp starts nothing under that name:
+  the stored key may be that of another account. The reason is `overlay_reference_unused`. Add
+  `"resolve_secret_refs": true` to the entry in your own MCP config, or remove that entry, or
+  remove the `op://` key from the overlay to use the stored key.
+- **An empty value or a placeholder that you export or store** as `SQUARE_ACCESS_TOKEN` or
+  `LINE_CHANNEL_ACCESS_TOKEN` is no key either: pmcp asks for the key. Up to 4.0.1 a placeholder
+  counted. An exported one hides a stored key, so remove it from the environment pmcp starts in.
+  `gateway.connect_server` says so.
+- **A project's overlay cannot give or choose the key.** pmcp ignores a key for these two servers
+  in the `.pmcp/manifest.yaml` of a project, in whatever form, also after you approve the file and
+  also if you have no key. It logs a warning. Up to 4.0.1 such a key was used. An approved overlay
+  can still change the settings with `server_env`, `SANDBOX` and `DISALLOW_WRITES` among them, or
+  replace the whole entry. The server then runs with the project's command and settings, and your
+  own settings are gone unless the project sets them. So read the file before you approve it.
+- **The names in a project's entry do not count.** Whatever `env_var`, `secret_key` and
+  `env_var_generic` such an entry has, pmcp looks the key up and passes it on as for the entry it
+  replaces: your own key stays. (If your own overlay's entry has another `env_var`, the project's
+  entry gets pmcp's names, not yours.) If the entry has other names, pmcp logs a warning. An entry for
+  another program that reads its key from another variable, `SQUARE_ACCESS_TOKEN` for example,
+  no longer gets it there: give the entry a name of its own. For a hosted entry (one with a `url`)
+  this is the same, but it sends what its `headers` name, as every hosted server does. It cannot
+  use a key from your overlay, and pmcp logs a warning then. The same warning comes if the key in
+  your overlay is an `op://` reference: pmcp resolves none for a project's entry, and uses the
+  stored key, if there is one.
+- **A key in the project's own env files is used if you have set none.** `<project>/.env` and
+  `<project>/.env.pmcp`, where `pmcp secrets set --scope project` writes, need no approval, as for
+  every server. Up to 4.0.1 the server could not read a `SQUARE_ACCESS_TOKEN` or
+  `LINE_CHANNEL_ACCESS_TOKEN` from there; now it gets it. Your own key wins over it: in the entry,
+  in your overlay, exported or stored. To keep a project's key out when you have none, start pmcp
+  with an empty `SQUARE_ACCESS_TOKEN` or `LINE_CHANNEL_ACCESS_TOKEN` exported, or deny the server
+  in your policy.
+- **An approved project `.mcp.json`** with a `square` or `line` entry takes the place of the entry
+  in your own config, as for every server. A key in it is then used instead of yours. Without one,
+  your `server_env` key or your stored key is used. pmcp logs a warning if the entry it replaces
+  has a key.
+- **Your own entry that runs another program:** it still gets the old name from your store, and
+  now the key under the other name too. If you export that other name, or set it in the entry's
+  `env`, your value stays; an exported one does not if your overlay's entry has a `secret_key` of
+  its own, which then says which key to use. Without a key in the store or in the entry, `gateway.connect_server`,
+  `gateway.provision` and `autoStart` do not start such an entry, nor one that adds arguments to
+  the catalog's; a tool call does, because pmcp cannot tell whether it needs the key.
+- **Your own `servers:` entry in a manifest overlay:** if it is a copy of the 4.0.1 entry, delete
+  it. Or replace its `env_var` line with `env_var: ACCESS_TOKEN`,
+  `secret_key: SQUARE_ACCESS_TOKEN` and `env_var_generic: true` (for `line`:
+  `CHANNEL_ACCESS_TOKEN` and `LINE_CHANNEL_ACCESS_TOKEN`). With the old line the server starts,
+  but does not get the key under the name it reads, also when you exported it. To have pmcp look
+  up a key stored as `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN`, give the entry a name of its own.
+- **On Windows** upper and lower case do not matter in these names, in your MCP config and in your
+  overlay. Elsewhere, write them as they are here.
+
+**How to verify.** With only `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` set,
+`gateway.connect_server` answers `missing_auth` and names the variable to store. With that one
+stored, it answers `ok: true`.
+
 ### Package lists in the policy apply to every start
 
 **Am I affected?** You are if your policy, or an approved project policy, has a
@@ -2318,6 +2427,12 @@ limit from this section work there too. These things do not:
   names must be written exactly. Deny such a server under `servers` too.
 - A `gateway_tools` denylist entry that starts with `gateway_` denies nothing
   there. Write it with the dot.
+- `square` and `line` get their key only as `SQUARE_ACCESS_TOKEN` and
+  `LINE_CHANNEL_ACCESS_TOKEN` again, which their servers do not read, and inherit an exported
+  `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` again, whichever service it is for. 4.0.1 also
+  ignores `env_var_generic` in an overlay. For a key in your own entry's `env` that works in both
+  versions, write it under both names: with only the one the server reads,
+  `gateway.connect_server` answers `missing_auth` there and `autoStart` skips the server.
 - A `resources` deny pattern stops only the spelling it matches there.
 - `pmcp refresh` reads no policy there and starts every manifest server it can, so do
   not run it if you rely on a policy. Otherwise pass `--cache-dir .mcp-gateway`: it

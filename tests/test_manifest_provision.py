@@ -21,7 +21,7 @@ import pytest
 import pmcp.manifest.loader as _loader_module
 from pmcp.cli import parse_args
 from pmcp.manifest.installer import JobManager
-from pmcp.manifest.loader import load_manifest
+from pmcp.manifest.loader import credential_name, load_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
 
@@ -270,8 +270,10 @@ class TestProvisionRoutingAllServers:
         assert result.needs_api_key is True, (
             f"[{server.name}] expected needs_api_key=True"
         )
-        assert result.env_var == server.env_var, (
-            f"[{server.name}] env_var mismatch: {result.env_var!r} != {server.env_var!r}"
+        # The name to store the key under: not a variable other services use too.
+        asked = credential_name(server)
+        assert result.env_var == asked, (
+            f"[{server.name}] env_var mismatch: {result.env_var!r} != {asked!r}"
         )
         assert result.status == "failed", (
             f"[{server.name}] expected status='failed', got {result.status!r}"

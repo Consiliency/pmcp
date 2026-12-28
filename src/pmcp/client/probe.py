@@ -393,7 +393,9 @@ async def _connection(
                 *effective.args,
                 cwd=effective.cwd,
                 env=sanitized_subprocess_env(
-                    effective.env, bind_project_root(project_root)
+                    effective.env,
+                    bind_project_root(project_root),
+                    withheld=config.withheld_env,
                 ),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,

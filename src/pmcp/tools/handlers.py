@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import os
 import re
@@ -100,6 +100,7 @@ from pmcp.config.loader import (
     load_disabled_auto_start,
     load_enabled_auto_start,
     load_provisioned_registry,
+    looked_up_key_is_usable,
     manifest_headers_in_use,
     manifest_server_to_config,
     provisioned_registry_path,
@@ -134,6 +135,7 @@ from pmcp.env_store import (
     bind_project_root,
     check_store_write,
     child_process_env,
+    credential_layers,
     credential_unavailable_reason,
     credential_value,
     env_origin,
@@ -314,9 +316,15 @@ from pmcp.tools.schema import input_schema_for
 from pmcp.manifest.loader import (
     Manifest,
     ServerConfig,
+    child_credential_names,
     credential_lookup_keys,
+    credential_name,
     credential_storage_key,
+    generic_env_var,
     is_usable_credential_value,
+    markings,
+    operator_key,
+    own_overlay_key,
     requires_credential,
 )
 from pmcp.auth_check import SpawnEvidence
@@ -493,16 +501,38 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     if isinstance(run, RemoteMcpServerConfig):
         return entry.url == run.url and (entry.headers or {}) == (run.headers or {})
     env, declared = dict(run.env or {}), dict(entry.extra_env)
-    if entry.env_var:
-        env.pop(entry.env_var, None)
-        declared.pop(entry.env_var, None)
-    keys = config.credential_lookup.keys if config.credential_lookup else ()
+    for name in (entry.env_var, generic_env_var(entry) and entry.secret_key):
+        if name:
+            env.pop(name, None)
+            declared.pop(name, None)
+    lookup = config.credential_lookup
+    keys = lookup.keys if lookup else ()
+    looked_up = entry.env_var and own_overlay_key(entry) is None
     return (
         not entry.url
         and [entry.command, *entry.args] == [run.command, *run.args]
         and env == declared
-        and tuple(credential_lookup_keys(entry) if entry.env_var else ()) == keys
+        and tuple(credential_lookup_keys(entry) if looked_up else ()) == keys
+        and (lookup is None or entry.env_var in lookup.fills)
     )
+
+
+def _looked_up_differently(
+    entry: ServerConfig | None, config: ResolvedServerConfig
+) -> bool:
+    """Was ``config``'s key looked up, or passed on, under other names than the
+    manifest's ``entry`` says now?"""
+    lookup = config.credential_lookup
+    if lookup is None:
+        # Given a credential, but not under which keys it was looked up.
+        return bool(config.credential_sources) and not config.resolve_secret_refs
+    if entry is None or entry.env_var is None:
+        return False
+    if tuple(credential_lookup_keys(entry)) != lookup.keys:
+        return True
+    # An own entry of another program may get the key only under the specific name.
+    only_specific = lookup.env_vars == (entry.secret_key,)
+    return entry.env_var not in lookup.fills and not only_specific
 
 
 def _reports_rejection(
@@ -572,6 +602,7 @@ def _refresh_config_unchanged(
     if isinstance(old_cfg, LocalMcpServerConfig) and isinstance(
         new_cfg, LocalMcpServerConfig
     ):
+        withheld = {*old.withheld_env, *new.withheld_env}
 
         def _effective_env(env: dict[str, str] | None) -> dict[str, str]:
             # Only overrides that actually change the spawned environment.
@@ -585,7 +616,9 @@ def _refresh_config_unchanged(
             return {
                 key: value
                 for key, value in (env or {}).items()
-                if env_origin(key) == "user_store" or os.environ.get(key) != value
+                if env_origin(key) == "user_store"
+                or key in withheld  # never inherited, whatever is exported
+                or os.environ.get(key) != value
             }
 
         return (
@@ -593,6 +626,7 @@ def _refresh_config_unchanged(
             and old_cfg.args == new_cfg.args
             and old_cfg.cwd == new_cfg.cwd
             and _effective_env(old_cfg.env) == _effective_env(new_cfg.env)
+            and set(old.withheld_env) == set(new.withheld_env)
         )
     if isinstance(old_cfg, RemoteMcpServerConfig) and isinstance(
         new_cfg, RemoteMcpServerConfig
@@ -1955,15 +1989,7 @@ class GatewayTools:
             return config, denied(*refusal)
 
         lookup = config.credential_lookup
-        changed = (
-            entry is not None
-            and entry.env_var is not None
-            and tuple(credential_lookup_keys(entry)) != lookup.keys
-            if lookup is not None
-            # Given a credential, but not under which keys it was looked up.
-            else bool(config.credential_sources) and not config.resolve_secret_refs
-        )
-        if changed:
+        if _looked_up_differently(entry, config):
             failure = unavailable(CONFIG_CHANGED)
             failure.next_step = (
                 "The keys this server's credential is stored under have changed. "
@@ -2004,7 +2030,7 @@ class GatewayTools:
                     prior_status=status,
                     message=(
                         f"Server '{name}' requires authentication. "
-                        f"Set one of: {env_names}"
+                        f"Set one of: {env_names}{self._hidden_key_hint(name)}"
                     ),
                     errors=[
                         f"Missing authentication environment variable for '{name}': {env_names}"
@@ -2275,8 +2301,8 @@ class GatewayTools:
                     candidate_type="server",
                     relevance_score=min(1.0, score),
                     requires_api_key=requires_api_key,
-                    api_key_available=self._check_any_api_key_available(
-                        self._auth_env_options(name, env_var)
+                    api_key_available=self._server_key_available(
+                        name, self._auth_env_options(name, env_var)
                     ),
                     env_var=env_var,
                     env_instructions=env_instructions,
@@ -4659,10 +4685,14 @@ class GatewayTools:
 
         Includes the server's namespaced storage key (``secret_key``) ahead of
         the runtime ``env_var`` legacy fallback so availability checks stay
-        correct after a credential is migrated to the namespaced key.
+        correct after a credential is migrated to the namespaced key. A generic
+        ``env_var`` is never one, whoever passes it: it may be another
+        service's key.
         """
         options: list[str] = []
         manifest_server = self._read_manifest().get_server(server_name)
+        if env_var in {marking.generic for marking in markings(manifest_server)}:
+            env_var = None
         for key in credential_lookup_keys(manifest_server):
             if key not in options:
                 options.append(key)
@@ -4672,6 +4702,63 @@ class GatewayTools:
             if key not in options:
                 options.append(key)
         return options
+
+    def _has_own_key(self, server_name: str) -> bool:
+        """Does a server with a generic variable have a key that wins over the
+        store: in its MCP config entry, or in the operator's overlay?"""
+        server = self._read_manifest().get_server(server_name)
+        marked = markings(server)
+        if server is None or not marked:
+            return False
+        configured = self._load_configured_servers().get(server_name)
+        if configured is None:
+            if generic_env_var(server) is None:
+                # Its other name is then a variable of its own, which the stored
+                # key replaces, as for any server.
+                generics = {marking.generic for marking in marked}
+                env = {k: v for k, v in server.extra_env.items() if k in generics}
+                server = replace(server, extra_env=env)
+            return operator_key(server) is not None
+        run = configured.config
+        lookup = configured.credential_lookup
+        # Of the names the catalog's program reads, those no lookup fills.
+        own = [
+            marking.generic
+            for marking in marked
+            if lookup is None
+            or (
+                marking.generic in configured.withheld_env
+                and marking.generic not in lookup.fills
+            )
+        ]
+        return isinstance(run, LocalMcpServerConfig) and any(
+            is_usable_credential_value((run.env or {}).get(name)) for name in own
+        )
+
+    def _server_key_available(self, server_name: str, env_vars: list[str]) -> bool:
+        """:meth:`_check_any_api_key_available` for *server_name*, whose key is
+        no blank or placeholder if it has a generic variable. Never raises."""
+        if not self._check_any_api_key_available(env_vars):
+            return False
+        server = self._read_manifest().get_server(server_name)
+        try:
+            return looked_up_key_is_usable(server, self._project_root)
+        except CredentialUnavailableError:
+            return False
+
+    def _hidden_key_hint(self, server_name: str) -> str:
+        """Said where a server with a generic variable has no key, and a value in
+        pmcp's own environment, which is none, hides one that is set below it."""
+        server = self._read_manifest().get_server(server_name)
+        for key in credential_lookup_keys(server) if markings(server) else ():
+            first, *hidden = credential_layers(key, root=self._project_root) or [""]
+            if hidden and first.startswith("environment"):
+                return (
+                    f". {key} is set in pmcp's own environment (or ~/.env) to a "
+                    "value that is no key, which hides the stored one: remove it "
+                    "there and restart pmcp"
+                )
+        return ""
 
     @staticmethod
     def _other_credential_options(server_name: str) -> list[str]:
@@ -4714,6 +4801,7 @@ class GatewayTools:
             return None
 
         auth_env_options = self._auth_env_options(server_name, manifest_server.env_var)
+        child_names = [*auth_env_options, *child_credential_names(manifest_server)]
 
         # The store lookups only check process env and the PMCP secret stores
         # BY VARIABLE NAME — they cannot see a concrete credential the user
@@ -4726,14 +4814,14 @@ class GatewayTools:
             isinstance(configured.config, LocalMcpServerConfig)
             and configured.config.env
         ):
-            for key in auth_env_options:
+            for key in child_names:
                 if is_usable_credential_value(configured.config.env.get(key)):
                     return None
 
         unavailable = self._credential_unavailable_reason(auth_env_options)
         if unavailable is not None:
             return (manifest_server, auth_env_options, unavailable)
-        if self._check_any_api_key_available(auth_env_options):
+        if self._server_key_available(server_name, auth_env_options):
             return None
 
         return (manifest_server, auth_env_options, None)
@@ -5123,6 +5211,16 @@ class GatewayTools:
         env_vars = package.env_vars if package is not None else []
         remote_headers = remote.headers if remote is not None else []
         auth_vars = env_vars or remote_headers
+        catalog_entry = self._read_manifest().get_server(entry.name)
+        generic_names = {marking.generic for marking in markings(catalog_entry)}
+        if generic_names.intersection(auth_vars):
+            # The catalog's server of this name: its key has one name.
+            auth_vars = [
+                (credential_name(catalog_entry) or name)
+                if name in generic_names
+                else name
+                for name in auth_vars
+            ]
         env_var = auth_vars[0] if auth_vars else None
         # Include the server's namespaced storage key (when the registry entry
         # name matches a manifest server declaring a secret_key) so a credential
@@ -5137,7 +5235,7 @@ class GatewayTools:
             relevance_score=score,
             reasoning=entry.description or "MCP Registry candidate",
             requires_api_key=bool(auth_vars),
-            api_key_available=self._check_any_api_key_available(availability_keys),
+            api_key_available=self._server_key_available(entry.name, availability_keys),
             env_var=env_var,
             is_running=False,
             source="registry",
@@ -5453,6 +5551,7 @@ class GatewayTools:
                         message=(
                             f"Server '{server_name}' requires authentication. "
                             f"Set one of: {env_names}"
+                            f"{self._hidden_key_hint(server_name)}"
                         ),
                         errors=[
                             f"Missing authentication environment variable for '{server_name}': {env_names}"
@@ -5547,8 +5646,8 @@ class GatewayTools:
                             ),
                             source,
                         )
-                elif action != "disconnect" and not self._check_any_api_key_available(
-                    auth_env_options
+                elif action != "disconnect" and not self._server_key_available(
+                    server_name, auth_env_options
                 ):
                     # Disconnect is exempt, as it is from the typed failure
                     # above (Consiliency/pmcp#489 round 1, GROK-B1).
@@ -5563,6 +5662,7 @@ class GatewayTools:
                             message=(
                                 f"Server '{server_name}' requires authentication. "
                                 f"Set one of: {env_names}"
+                                f"{self._hidden_key_hint(server_name)}"
                             ),
                             errors=[
                                 f"Missing authentication environment variable for '{server_name}': {env_names}"
@@ -5843,7 +5943,7 @@ class GatewayTools:
             )
             return (
                 requires_api_key,
-                manifest_server.env_var,
+                credential_name(manifest_server),
                 manifest_server.env_instructions,
             )
 
@@ -6250,8 +6350,8 @@ class GatewayTools:
             requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
                 name_match, manifest, configured_servers
             )
-            api_key_available = self._check_any_api_key_available(
-                self._auth_env_options(name_match, env_var)
+            api_key_available = self._server_key_available(
+                name_match, self._auth_env_options(name_match, env_var)
             )
             candidate = CapabilityCandidate(
                 name=name_match,
@@ -6333,8 +6433,8 @@ class GatewayTools:
                         scfg.name, manifest, configured_servers
                     )
                 )
-                api_key_available = self._check_any_api_key_available(
-                    self._auth_env_options(scfg.name, env_var)
+                api_key_available = self._server_key_available(
+                    scfg.name, self._auth_env_options(scfg.name, env_var)
                 )
                 category_candidate = CapabilityCandidate(
                     name=scfg.name,
@@ -6458,8 +6558,8 @@ class GatewayTools:
         requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
             server_name, manifest, configured_servers
         )
-        api_key_available = self._check_any_api_key_available(
-            self._auth_env_options(server_name, env_var)
+        api_key_available = self._server_key_available(
+            server_name, self._auth_env_options(server_name, env_var)
         )
         return CapabilityResolution(
             status="candidates",
@@ -6616,7 +6716,7 @@ class GatewayTools:
                         f"Set one of: {', '.join(auth_env_options)}"
                     ),
                     needs_api_key=True,
-                    env_var=manifest_server.env_var,
+                    env_var=credential_name(manifest_server),
                     env_instructions=manifest_server.env_instructions,
                     auth_required=True,
                     auth_mode="api_key",
@@ -6760,7 +6860,7 @@ class GatewayTools:
                 return self._credential_unavailable_provision_output(
                     server_name, unavailable
                 )
-            if not self._check_any_api_key_available(auth_env_options):
+            if not self._server_key_available(server_name, auth_env_options):
                 return ProvisionOutput(
                     ok=False,
                     server=server_name,
@@ -6770,7 +6870,7 @@ class GatewayTools:
                         f"Set one of: {', '.join(auth_env_options)}"
                     ),
                     needs_api_key=True,
-                    env_var=server_config.env_var,
+                    env_var=credential_name(server_config),
                     env_instructions=server_config.env_instructions,
                     auth_required=True,
                     auth_mode="api_key",
@@ -6868,7 +6968,7 @@ class GatewayTools:
 
                 self._register_provisioned_server(
                     server_name,
-                    server_config.env_var if server_config else None,
+                    credential_name(server_config),
                 )
                 tools = [
                     t
@@ -7356,6 +7456,7 @@ class GatewayTools:
             # overwritten. The environment write below is in the same step.
             # Judged first, so a refused write creates no lock file.
             validate_env_entry(env_var, parsed.credential)
+            unused = self._has_own_key(server_name)
             check_store_write(
                 parsed.scope,
                 resolve_scope_path(parsed.scope, self._project_root),
@@ -7454,7 +7555,12 @@ class GatewayTools:
             ok=True,
             server=server_name,
             message=(
-                f"Stored credential for '{server_name}' in {parsed.scope} scope. "
+                f"Stored credential for '{server_name}' in {parsed.scope} scope, but "
+                "the server does not use it: your MCP config entry or manifest "
+                "overlay sets a key, which wins over the store. Change or remove "
+                "that one, then run gateway.refresh."
+                if unused
+                else f"Stored credential for '{server_name}' in {parsed.scope} scope. "
                 f"You can now call {start_tool}."
                 if not shadowed
                 else f"Stored credential for '{server_name}' in {parsed.scope} "
@@ -7924,6 +8030,7 @@ class GatewayTools:
                 if isinstance(resolved_config.config, LocalMcpServerConfig)
                 else None,
                 self._project_root,
+                withheld=resolved_config.withheld_env,
             )
             del probe_overlay
             ok, output = await self._run_update_probe_command(update_cmd, env=probe_env)
@@ -8044,7 +8151,12 @@ class GatewayTools:
                 if isinstance(candidate.config, LocalMcpServerConfig)
                 else None
             )
-            return {**stripped_base, **(own or {})}
+            inherited = {
+                key: value
+                for key, value in stripped_base.items()
+                if key not in candidate.withheld_env
+            }
+            return {**inherited, **(own or {})}
 
         probe_child_env = _child_env(resolved_config)
         restart_child_env = _child_env(recheck_config)
@@ -8749,8 +8861,9 @@ class GatewayTools:
             self._provision_finalized.add(job_id)
 
             # Persist to provisioned registry so refresh() can reconnect it
-            env_var = server_config.env_var if server_config else None
-            self._register_provisioned_server(job_server_name, env_var)
+            self._register_provisioned_server(
+                job_server_name, credential_name(server_config)
+            )
 
             # Get the new tools
             tools = [

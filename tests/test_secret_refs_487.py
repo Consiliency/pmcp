@@ -1246,9 +1246,9 @@ def test_the_child_gets_the_value_and_nothing_else_does(
 
     real_env = manager_module.sanitized_subprocess_env
 
-    def capture(own: Any, project: Any = None) -> dict[str, str]:
+    def capture(own: Any, project: Any = None, **more: Any) -> dict[str, str]:
         seen["own"] = dict(own or {})
-        return real_env(own, project)
+        return real_env(own, project, **more)
 
     monkeypatch.setattr(manager_module, "sanitized_subprocess_env", capture)
     monkeypatch.setattr(manager_module, "spawn_owned", fake_spawn)

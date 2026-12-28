@@ -123,7 +123,8 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
             "server's credential (for example its user store exists but cannot be "
             "read), and starts nothing without the credential or with a fallback "
             "value; or the server's MCP config entry cannot be used "
-            "(command_required, entry_unusable, config_unreadable), and nothing "
+            "(command_required, entry_unusable, config_unreadable, "
+            "overlay_reference_unused), and nothing "
             "else is started under its name."
         ),
         primary_next_action=(
@@ -620,8 +621,8 @@ class CredentialLookup:
     the credential up again without reading a definition again.
     """
 
-    #: The store keys, in the order they were tried. The last one is the
-    #: variable the server reads (``manifest.loader.credential_lookup_keys``).
+    #: The store keys, in the order they were tried
+    #: (``manifest.loader.credential_lookup_keys``).
     keys: tuple[str, ...]
     #: A tool call does not start the server without it.
     required: bool = False
@@ -629,6 +630,16 @@ class CredentialLookup:
     discovered: bool = False
     #: The provider check for a credential this lookup finds.
     auth_check: AuthCheck | None = None
+    #: The child's variables that get the value, first the one the server
+    #: reads. Empty: that variable is the last of ``keys``.
+    env_vars: tuple[str, ...] = ()
+    #: A blank or an unfilled placeholder that is found is no key
+    #: (``manifest.loader.usable_lookup``).
+    only_usable: bool = False
+
+    @property
+    def fills(self) -> tuple[str, ...]:
+        return self.env_vars or self.keys[-1:]
 
 
 @dataclass(frozen=True)
@@ -703,6 +714,11 @@ class ResolvedServerConfig(BaseModel):
     #: The server opted in to own-env resolution from an operator source
     #: (plan 3.2.4). Not serialized.
     resolve_secret_refs: bool = Field(default=False, exclude=True)
+    #: Variables the child does not inherit from pmcp's environment, because
+    #: their generic name may hold another service's key
+    #: (``manifest.loader.withheld_env_vars``). A value in ``config.env`` is
+    #: passed all the same. Not serialized.
+    withheld_env: tuple[str, ...] = Field(default=(), exclude=True)
     # Loader-derived authority bound to this effective operator definition.
     trust_tool_hints: bool = Field(default=False, exclude=True, strict=True)
     #: This entry's modern-peer opt-in, parsed by the loader from an operator
