@@ -73,6 +73,9 @@ def _packages(argv: list[str]) -> list[tuple[str, str]]:
             raise ValueError(f"cannot read the npx packages of {argv}")
         return [("npm", _npm_name(spec)) for spec in specs]
     if launcher == "uvx":
+        if args[:2] == ["--with", "mcp<2"]:
+            # A limit on the MCP SDK, which every such server needs anyway.
+            args = args[2:]
         return [("pypi", _pypi_name(args[1] if args[0] == "--from" else args[0]))]
     raise ValueError(f"unknown launcher in {argv}")
 

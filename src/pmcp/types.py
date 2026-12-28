@@ -860,6 +860,9 @@ class ServerStatus(BaseModel):
     #: Where the last start of a local server failed; None when it did not, or
     #: was refused before it began (Consiliency/pmcp#302).
     startup_phase: StartupPhase | None = None
+    #: What to do when a remote server refused the connection. pmcp's own words,
+    #: set only where it raises `ConnectionRefused`.
+    refusal_advice: str | None = None
     last_connected_at: float | None = None
     # Health monitoring fields
     pending_request_count: int = 0  # Number of in-flight requests

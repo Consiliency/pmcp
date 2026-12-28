@@ -245,8 +245,10 @@ def test_every_catalog_uvx_server_is_stopped_by_its_package(
     allow_servers(name)
     server = _python_servers()[name]
     read = uv_tool_requirements(server.command, list(server.args))
-    assert read is not None and read[1] is None and len(read[0]) == 1
-    package = requirement_name(read[0][0])
+    assert read is not None and read[1] is None
+    # `mcp<2` only limits the MCP SDK.
+    (requirement,) = [text for text in read[0] if text != "mcp<2"]
+    package = requirement_name(requirement)
     assert package is not None
 
     def refusal(pattern: str) -> str | None:

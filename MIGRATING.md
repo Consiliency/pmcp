@@ -301,8 +301,8 @@ a task answer from a server that does not declare task support.
 initialization and refuses every version outside those four. The server does
 not connect, and the error is `UnsupportedProtocolVersion: downstream protocol is unsupported`.
 pmcp does not retry it, even through `gateway.connect_server`. 3.1.0 accepted
-any string. A server that omits the version still falls back to the requested
-one.
+any string. In 4.0.x a server that omits the version falls back to the requested
+one; after 4.0.1 it [does not connect](#answers-that-clients-may-depend-on) either.
 
 A tool, resource or prompt result of an unsupported type now fails with
 `UnsupportedResult` and one of `interaction_required`, `unknown_result_type`,
@@ -572,8 +572,8 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use `neon`, `storybook`, `paypal`, `azure` or `twilio` from the catalog, name their packages in a policy, or have a server of that name in an MCP config | [five more entries](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) |
 | use `supabase`, `google-maps`, `datadog`, `circleci`, `langfuse`, `airtable`, `jina`, `brave-search`, `coinmarketcap` or `cloudinary` from the catalog, or have a server of that name in an MCP config | [ten entries](#ten-catalog-servers-now-use-the-vendors-own-server) |
 | have a self-hosted CircleCI or Langfuse, a Datadog site other than US1, or a Cloudinary account outside the US region | [ten entries](#ten-catalog-servers-now-use-the-vendors-own-server) |
-| have a Firebase or Netlify login or a connected phone on the computer that runs pmcp, or do not want agents to start servers that are new in the catalog | [new servers](#agents-can-start-12-new-catalog-servers) |
-| have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new servers](#agents-can-start-12-new-catalog-servers) |
+| have a Firebase or Netlify login or a connected phone on the computer that runs pmcp, or do not want agents to start servers that are new in the catalog | [new servers](#agents-can-start-11-new-catalog-servers) |
+| have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new servers](#agents-can-start-11-new-catalog-servers) |
 | have one of these keys in pmcp's store, in the environment, in `~/.env` or in a project's `.env` or `.env.pmcp`, also for your own app: `BUILDKITE_API_TOKEN`, `DIGITALOCEAN_API_TOKEN`, `MONDAY_TOKEN`, `MOTHERDUCK_TOKEN` or `RESEND_API_KEY`, or have a server of your own named `buildkite`, `digitalocean`, `intercom`, `monday-com`, `motherduck`, `posthog`, `resend-email` or `semgrep` | [new servers with a key](#eight-new-catalog-servers-start-once-their-key-is-there) |
 | use `exa` from the catalog, or have a server of that name in an MCP config | [`exa`](#exa-no-longer-offers-its-paid-agent) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
@@ -591,6 +591,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | set `max_output_chars` | [output limit](#max_output_chars-cannot-raise-the-output-limit) |
 | copied a file from `examples/` or `config/`, or `.env.example` | [example files](#copied-example-files-may-need-a-new-copy) |
 | run `pmcp` commands from scripts | [commands](#commands-that-scripts-may-depend-on) |
+| use a server of your own that may not follow the MCP specification in its answer to `initialize` | [answers](#answers-that-clients-may-depend-on) |
 | read gateway answers, error codes, logs or audit records in code | [answers](#answers-that-clients-may-depend-on) |
 | embed pmcp in your own program | [embedding](#code-that-embeds-pmcp) |
 | use a host that refuses names with a dot | [names without dots](#optional-tool-names-without-dots) |
@@ -1512,15 +1513,15 @@ variable of a hosted server in `autoStart`, and `DATADOG_EU_ACCESS_TOKEN` of the
 missing until you store it. For the `my-circleci` example it lists nothing, because the entry
 sets both values itself.
 
-### Agents can start 12 new catalog servers
+### Agents can start 11 new catalog servers
 
 **Am I affected?** You are, unless your policy has a `servers.allowlist` that does not match the
 new names. You are too if an entry in one of your MCP config files has one of these names, or if
-one of them is in `autoStart`: `algolia-docsearch`, `aws-mcp`, `bigquery-toolbox`, `deepwiki`,
-`firebase`, `google-analytics`, `microsoft-learn`, `mobile-mcp`, `netlify`, `next-devtools`,
-`openai-docs` and `serena`.
+one of them is in `autoStart`: `aws-mcp`, `bigquery-toolbox`, `deepwiki`, `firebase`,
+`google-analytics`, `microsoft-learn`, `mobile-mcp`, `netlify`, `next-devtools`, `openai-docs` and
+`serena`.
 
-**What changed.** 4.0.1 does not know these names. After the upgrade an agent can start eight of
+**What changed.** 4.0.1 does not know these names. After the upgrade an agent can start seven of
 these servers without asking you: at the first tool call or with `gateway.connect_server`, and
 without any setup in pmcp. The other four, `firebase`, `netlify`, `mobile-mcp` and `serena`, can
 change things and are [off until you allow them](#some-catalog-servers-are-off-until-you-allow-them). None has a
@@ -1551,7 +1552,7 @@ pmcp also combines an entry of yours with the catalog's entry of the same name:
 | is unusable in another way, such as only `headers` or a list as `command`, and the catalog's server is local | Nothing starts | The catalog's server can start, with a key you have for it |
 | is unusable in another way, and the catalog's server is hosted | Nothing starts | Nothing starts, and the reason is [`entry_unusable`](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) |
 
-The hosted ones are `algolia-docsearch`, `deepwiki`, `microsoft-learn` and `openai-docs`. A name
+The hosted ones are `deepwiki`, `microsoft-learn` and `openai-docs`. A name
 in `autoStart` that pmcp did not know now starts the catalog's server at launch.
 
 | Name | Variable added to an entry with a `command` |
@@ -1750,7 +1751,7 @@ is.
 **Am I affected?** You are if one of your MCP config files has an entry with the name of a
 hosted catalog server that has no `command` and no `url`, or that pmcp cannot use for another
 reason. You are too if such a file cannot be read or parsed. The hosted names are
-`airtable`, `algolia-docsearch`, `atlassian-rovo`, `buildkite`, `circleci`, `cloudflare`,
+`airtable`, `atlassian-rovo`, `buildkite`, `circleci`, `cloudflare`,
 `cloudinary`, `coinmarketcap`, `databricks`, `datadog`, `deepwiki`, `digitalocean`, `excalidraw`,
 `github-remote`, `gitlab-duo`, `google-maps`, `hugging-face`, `intercom`, `jina`, `langfuse`,
 `linear`, `microsoft-learn`, `monday-com`, `motherduck`, `neon`, `openai-docs`, `posthog`,
@@ -1878,10 +1879,9 @@ denies. `gateway.health` shows a denied one as `offline`, with `policy_denied`.
 
 ### The key from your store is added to an entry with only the catalog's URL
 
-**Am I affected?** You are if an MCP config file has an entry with the name and exactly the
-URL of a hosted catalog server. `algolia-docsearch`, `deepwiki`, `excalidraw`,
-`microsoft-learn`, `openai-docs`, `storybook` and `vercel` are not affected: the catalog has no
-key for them.
+**Am I affected?** You are if an MCP config file has an entry with the name and exactly the URL of
+a hosted catalog server. `deepwiki`, `excalidraw`, `microsoft-learn`, `openai-docs`, `storybook`
+and `vercel` are not affected: the catalog has no key for them.
 
 **What changed.** Up to 4.0.1 pmcp sent only the headers the entry had. Now it adds the catalog's
 header, with the key from your store or from [another place where pmcp finds
@@ -2069,7 +2069,7 @@ matches the package:
 |---|---|
 | `fetch` | `mcp-server-fetch` |
 | `git` | `mcp-server-git` |
-| `sqlite` | `mcp-server-sqlite` |
+| `sqlite` | `mcp-server-sqlite`, and `mcp`, of which it needs version 1 |
 | `time` | `mcp-server-time` |
 | `qdrant` | `mcp-server-qdrant` |
 | `browser-use` | `browser-use` |
@@ -2500,6 +2500,11 @@ in an error.
 - **A local server that fails to start has `auth_state: "unknown"`**, not `none`, in
   `gateway.connect_server`, `gateway.restart_server` and `gateway.health`. Read the
   error, which now names the failed phase; do not treat it as a missing login.
+- **A server whose answer to `initialize` has no `protocolVersion` does not connect.**
+  The error is `The server's answer to initialize has no protocolVersion.` 4.0.1
+  assumed the version it had asked for, so an error in another form counted as
+  "connected with 0 tools". If the server needs a key, check the key. Otherwise ask
+  the server's maintainer to send the field, which MCP requires.
 - **`gateway.refresh` can answer `ok: false`** with
   `superseded by another disconnect, restart, refresh or shutdown`. Run it
   again. A tool call whose first start was ended that way fails with `E201`,
@@ -2623,7 +2628,7 @@ limit from this section work there too. These things do not:
   `gateway.connect_server` and `autoStart` can also ask for that version's catalog variable, such as
   `DATADOG_API_KEY` for your own `datadog` entry with a `url`. Give the entry another name to avoid
   that.
-- The new servers, [12 without a required key](#agents-can-start-12-new-catalog-servers) and
+- The new servers, [11 without a required key](#agents-can-start-11-new-catalog-servers) and
   [eight with one](#eight-new-catalog-servers-start-once-their-key-is-there), are gone. A tool
   call for one answers `Tool not found`, and `gateway.connect_server` that the server is not
   known. `autoStart` skips them, and entries of that name with only `args`, `env` or `cwd` are
