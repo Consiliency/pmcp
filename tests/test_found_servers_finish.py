@@ -7,15 +7,18 @@ the npm registry are stand-ins.
 # ruff: noqa: F811 - the fixture is imported
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
+from pmcp.client.manager import ClientManager
 from pmcp.manifest import installer
 from pmcp.package_keys import storage_name
 from pmcp.policy.policy import PolicyManager
+from pmcp.tools.handlers import GatewayTools
 from tests.test_found_server_keys import (  # noqa: F401 - box is a fixture
     CONNECT,
     FINISH,
@@ -257,6 +260,25 @@ def test_a_key_that_changes_during_the_installation_is_a_change(
     assert [env["ACME_TOKEN"] for _argv, env in box.spawns()] == ["the-old-value", OWN]
 
 
+def test_a_key_added_during_the_installation_is_not_recorded_as_given(
+    box: Box,
+) -> None:
+    """Neither its value nor where it came from: its deletion takes nothing away."""
+    _catalog_entry(box, env_var="ACME_TOKEN", requires_api_key=False)
+    recorded: list[Any] = []
+    *_, done = box.run(
+        PROVISION,
+        lambda: box.store(ACME_TOKEN=OWN),
+        FINISH,
+        lambda: recorded.append(
+            box.tools._client_manager.get_connected_configs()["srv"]
+        ),
+    )
+    assert done.status == "complete", text(done)
+    [config] = recorded
+    assert (config.config.env, config.credential_sources) == (None, {})
+
+
 # --- gateway.refresh ----------------------------------------------------------
 
 
@@ -491,3 +513,44 @@ def test_a_refresh_after_a_new_key_leaves_the_server_startable(
     )
     assert seen == [False, True]
     assert [env["ACME_TOKEN"] for _argv, env in box.spawns()] == ["the-old-value", OWN]
+
+
+def test_a_refresh_leaves_a_start_in_flight_alone(
+    box: Box,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server has no client yet, and is known only as one that starts."""
+    connect = ClientManager._connect_server
+    begun: list[asyncio.Task[Any]] = []
+    released: list[bool] = []
+
+    async def held(self: ClientManager, config: Any, secrets: Any = None) -> None:
+        while not released:  # `Box.run` has a time limit
+            await asyncio.sleep(0.01)
+        await connect(self, config, secrets)
+
+    async def begin(self: GatewayTools, arguments: dict[str, Any]) -> None:
+        begun.append(asyncio.create_task(self.connect_server(arguments)))
+        while "srv" not in self._starting_configs():
+            await asyncio.sleep(0.01)
+
+    async def end(self: GatewayTools, _arguments: dict[str, Any]) -> Any:
+        released.append(True)
+        return await begun[0]
+
+    monkeypatch.setattr(ClientManager, "_connect_server", held)
+    monkeypatch.setattr(GatewayTools, "begin", begin, raising=False)
+    monkeypatch.setattr(GatewayTools, "end", end, raising=False)
+    seen: list[bool] = []
+    *_, refreshed, started = box.run(
+        register(),
+        approve(),
+        ("begin", CONNECT[1]),
+        REFRESH,
+        ("end", {}),
+        status(box, seen),
+    )
+    assert refreshed.ok, refreshed.errors
+    assert started.ok, started.message
+    assert seen == [True]
+    assert len(box.spawns()) == 1

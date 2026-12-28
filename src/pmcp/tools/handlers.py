@@ -965,8 +965,10 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "or changed, or to recover from connection errors. Servers whose "
             "config is unchanged keep running; removed or changed ones are "
             "stopped, and auto-start ones are reconnected. A server added with "
-            "gateway.register_discovered_server is also stopped if its approval "
-            "or a key was removed. Refuses while downstream requests or "
+            "gateway.register_discovered_server is also stopped when its "
+            "approval is withdrawn, the policy denies it, a key it was started "
+            "with is deleted or changed, or it was registered again with a new "
+            "version. Refuses while downstream requests or "
             "MCP tasks are active; set force=true to cancel them."
         ),
     ),
