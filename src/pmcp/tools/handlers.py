@@ -2032,10 +2032,19 @@ class GatewayTools:
     async def _stop_installs_of_off_servers(self) -> None:
         """End the ``gateway.provision`` jobs of servers that are off by now."""
         jobs = get_job_manager()
-        installing = [job for job in jobs.get_all_jobs() if job.process is not None]
-        configured = self._load_all_configured_servers() if installing else {}
-        for job in installing:
-            if self._awaits_user(job.server_name, configured):
+        for job in [job for job in jobs.get_all_jobs() if job.process is not None]:
+            name = job.server_name
+            try:
+                off = self._awaits_user(name, self._load_all_configured_servers())
+            except Exception as e:
+                # What cannot be judged counts as off, and the refresh goes on.
+                off = True
+                logger.warning(
+                    f"Stopping the install of '{operator_safe(name)}': whether it is "
+                    f"allowed could not be checked ({type(e).__name__}). "
+                    "It can be started again."
+                )
+            if off:
                 await jobs.cancel_job(job.id)
 
     def _off_in_use(self) -> dict[str, ServerOff]:

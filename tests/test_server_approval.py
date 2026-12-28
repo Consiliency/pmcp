@@ -1121,17 +1121,8 @@ async def test_a_refresh_stops_a_revoked_server_whose_key_cannot_be_read(
     assert not world.manager.is_server_online("marked")
 
 
-@pytest.mark.parametrize("body", [NO_LISTS, "servers:\n  denylist: [marked]\n"])
-async def test_a_refresh_stops_the_unfinished_install_of_a_revoked_server(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Allow, body: str
-) -> None:
-    allow_servers("marked")
-    gateway, _ = _refreshing(tmp_path, monkeypatch, body, _manifest(), auto_start=set())
-    jobs = [
-        InstallJob("1", "marked", "installing", process=cast(Any, object())),
-        InstallJob("2", "control", "installing", process=cast(Any, object())),
-        InstallJob("3", "marked", "complete"),
-    ]
+def _jobs(monkeypatch: pytest.MonkeyPatch, jobs: list[InstallJob]) -> list[str]:
+    """``jobs`` as the installs of this process; the ids of those cancelled."""
     cancelled: list[str] = []
 
     class Jobs:
@@ -1143,11 +1134,64 @@ async def test_a_refresh_stops_the_unfinished_install_of_a_revoked_server(
             return True
 
     monkeypatch.setattr(handlers_module, "get_job_manager", Jobs)
+    return cancelled
+
+
+@pytest.mark.parametrize("body", [NO_LISTS, "servers:\n  denylist: [marked]\n"])
+async def test_a_refresh_stops_the_unfinished_install_of_a_revoked_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Allow, body: str
+) -> None:
+    allow_servers("marked")
+    gateway, _ = _refreshing(tmp_path, monkeypatch, body, _manifest(), auto_start=set())
+    jobs = [
+        InstallJob("1", "marked", "installing", process=cast(Any, object())),
+        InstallJob("2", "control", "installing", process=cast(Any, object())),
+        InstallJob("3", "marked", "complete"),
+    ]
+    cancelled = _jobs(monkeypatch, jobs)
     assert (await gateway.refresh({"reason": "on"})).ok is True
     assert cancelled == []
     server_approvals.revoke_servers(["marked"])
     assert (await gateway.refresh({"reason": "off"})).ok is True
     assert cancelled == ["1"]
+
+
+@pytest.mark.allow_servers("marked")
+async def test_a_refresh_goes_on_when_the_catalog_cannot_be_read_during_an_install(
+    world: _World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    own = manifest_server_to_config(_manifest_server("own", args=["-y", "@acme/own"]))
+    own = own.model_copy(update={"source": "user"})
+    await world.start(own)
+    body = "servers:\n  denylist: [own]\n"
+    gateway = _real_refreshing(
+        world, tmp_path, monkeypatch, _manifest(), auto_start=set(), body=body
+    )
+
+    def unreadable(**_: Any) -> Manifest:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(handlers_module, "load_configs", lambda **_: [own])
+    monkeypatch.setattr(handlers_module, "load_manifest", unreadable)
+    process = cast(Any, object())
+    cancelled = _jobs(
+        monkeypatch,
+        [
+            InstallJob("1", "marked", "installing", process=process),
+            # The user's own entry is on, whatever the catalog says.
+            InstallJob("2", "own", "installing", process=process),
+        ],
+    )
+    assert world.manager.is_server_online("own")
+    with caplog.at_level(logging.WARNING):
+        assert (await gateway.refresh({"reason": "x"})).ok is True
+    assert not world.manager.is_server_online("own")
+    assert cancelled == ["1"]
+    said = [r.getMessage() for r in caplog.records if "install of" in r.getMessage()]
+    assert len(said) == 1 and "'marked'" in said[0] and "PermissionError" in said[0]
 
 
 # --- `pmcp update` and `pmcp refresh` ---------------------------------------------
