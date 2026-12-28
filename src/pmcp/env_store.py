@@ -1478,6 +1478,7 @@ def reset_startup_load() -> None:
     _ENV_ORIGINS.clear()
     _SKIPPED_REFERENCES.clear()
     _STARTUP_USER_STORE_NAMES.clear()
+    _PASSED_OVER.clear()
     _LIVE_USER_STORE = None
 
 
@@ -1745,6 +1746,17 @@ _SKIPPED_REFERENCES: dict[str, EnvOrigin] = {}
 _STARTUP_USER_STORE_NAMES: set[str] = set()
 
 
+#: Names the startup load found with a value in an operator file but did not
+#: take, because the variable was set already (also when it is set but empty),
+#: with the first such file.
+_PASSED_OVER: dict[str, EnvOrigin] = {}
+
+
+def passed_over(name: str) -> EnvOrigin | None:
+    """The operator file whose value for ``name`` the environment hides, if any."""
+    return _PASSED_OVER.get(name)
+
+
 def startup_user_store_names() -> frozenset[str]:
     """Names (never values) the startup load found in the user store."""
     return frozenset(_STARTUP_USER_STORE_NAMES)
@@ -1775,6 +1787,8 @@ def _load_operator_text(text: str, name: str, origin: EnvOrigin) -> None:
         if origin == "user_store" and value is not None:
             _STARTUP_USER_STORE_NAMES.add(key)
         if value is None or key in os.environ:
+            if value and value.strip():
+                _PASSED_OVER.setdefault(key, origin)
             continue
         if _SKIPPED_REFERENCES.get(key) == "home_dotenv":
             continue  # a skipped ``~/.env`` reference still shadows the store
@@ -2453,6 +2467,15 @@ def first_party_skills_switch_on() -> bool:
     return switch is not None and switch != "0"
 
 
+def describe_operator_file(origin: EnvOrigin | None) -> str:
+    """The file behind an origin (:func:`env_origin`), for a person to find."""
+    if origin == "user_store":
+        return "your credential store (~/.config/pmcp/pmcp.env)"
+    if origin == "home_dotenv":
+        return "~/.env (or a .env in a folder above your home directory)"
+    return "a file that pmcp loaded"
+
+
 def describe_ignored_trust_env_var(variable: str, path: str) -> str:
     """Operator-safe log line: a trust-bearing env var from a loaded file was ignored.
 
@@ -2467,13 +2490,7 @@ def describe_ignored_trust_env_var(variable: str, path: str) -> str:
     """
     from pmcp.provision_gate import operator_safe
 
-    origin = env_origin(variable)
-    if origin == "user_store":
-        file = "your credential store (~/.config/pmcp/pmcp.env)"
-    elif origin == "home_dotenv":
-        file = "~/.env (or a .env in a folder above your home directory)"
-    else:
-        file = "a file that pmcp loaded"
+    file = describe_operator_file(env_origin(variable))
     return (
         f"Ignoring {variable}={operator_safe(path)}: it was set by {file}. pmcp takes "
         f"this setting only from the environment it is started in, so export it in "

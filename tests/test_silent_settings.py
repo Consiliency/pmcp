@@ -6,6 +6,7 @@ matters is what lands on stdout, on stderr and in ``gateway.log``.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
@@ -14,6 +15,8 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -24,6 +27,13 @@ from pmcp.policy.policy import PolicyManager
 from pmcp.templates.code_snippets_loader import CodeSnippetsLoader
 
 _ISSUERS = "PMCP_AUTHORIZATION_SERVER_ISSUERS"
+_RESOURCE_SERVER = (
+    *("--transport", "http", "--auth-mode", "resource-server"),
+    *("--oauth-issuer", "https://issuer.example"),
+    *("--oauth-audience", "https://pmcp.example/mcp"),
+    *("--oauth-jwks-url", "https://hunter2-sentinel@127.0.0.1/jwks"),
+)
+_NOT_AN_AUTH_URL = "Public auth URL host is a non-public IP literal or loopback name."
 _INITIALIZE = {
     "jsonrpc": "2.0",
     "id": 1,
@@ -88,8 +98,34 @@ def _start(
             {},
             "--auth-token and --auth-token-file are mutually exclusive",
         ),
+        # The argument can be the token itself, given here by mistake.
+        (
+            ("--auth-token-file", "hunter2-sentinel"),
+            {},
+            "Cannot read --auth-token-file: No such file or directory.",
+        ),
+        (
+            ("--transport", "http", "--auth-token", "op://v/i/f"),
+            {},
+            "PMCP_AUTH_TOKEN (or --auth-token/--auth-token-file) is a secret "
+            "reference (op://...); pmcp's own token is never resolved. Refusing "
+            "to start.",
+        ),
+        (
+            _RESOURCE_SERVER,
+            {},
+            _NOT_AN_AUTH_URL,
+        ),
     ],
-    ids=["transport", "port", "issuers", "token"],
+    ids=[
+        "transport",
+        "port",
+        "issuers",
+        "both tokens",
+        "token file",
+        "reference",
+        "jwks",
+    ],
 )
 def test_a_refused_setting_is_on_stderr_and_in_the_log_once(
     tmp_path: Path,
@@ -117,7 +153,8 @@ def test_an_unknown_transport_does_not_start(
     with pytest.raises(SystemExit) as stopped:
         _run_server(monkeypatch, tmp_path, PMCP_TRANSPORT=value)
     assert stopped.value.code == 1
-    assert value not in capsys.readouterr().err.splitlines()[-1].split()
+    said = capsys.readouterr().err.splitlines()[-1]
+    assert said == "error: PMCP_TRANSPORT must be stdio or http, in lower case."
 
 
 @pytest.mark.parametrize(
@@ -135,8 +172,155 @@ def test_an_empty_issuer_list_is_not_read_for_stdio(
     assert _run_server(monkeypatch, tmp_path, **{_ISSUERS: ""}) == "stdio"
 
 
+# --- an empty login token --------------------------------------------------------
+
+
+@pytest.mark.parametrize("transport", ["http", "stdio"])
+@pytest.mark.parametrize(
+    ("argv", "variable", "reason"),
+    [
+        (("--auth-token", ""), None, "--auth-token is empty. "),
+        (("--auth-token", " \t"), None, "--auth-token is empty. "),
+        # It stops the start also where the variable could stand in.
+        (("--auth-token", ""), "sesame", "--auth-token is empty. "),
+        (("--auth-token-file", "empty"), None, "--auth-token-file names is empty. "),
+        (("--auth-token-file", "blank"), "sesame", "--auth-token-file names is empty"),
+        (("--auth-token-file", "binary"), None, "it is not a text file."),
+        ((), " \n", "PMCP_AUTH_TOKEN has only white space in it. "),
+    ],
+)
+def test_an_empty_token_stops_the_start_over_http(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: tuple[str, ...],
+    variable: str | None,
+    reason: str,
+    transport: str,
+) -> None:
+    (tmp_path / "empty").write_text("")
+    (tmp_path / "blank").write_text(" \n\n")
+    (tmp_path / "binary").write_bytes(b"\xff\xfe\x00")
+    settings = {} if variable is None else {"PMCP_AUTH_TOKEN": variable}
+    start = ("--transport", transport, *argv)
+    if transport == "stdio" and "binary" not in argv:
+        assert _run_server(monkeypatch, tmp_path, *start, **settings) == "stdio"
+        return
+    with pytest.raises(SystemExit) as stopped:
+        _run_server(monkeypatch, tmp_path, *start, **settings)
+    assert stopped.value.code == 1
+    assert reason in capsys.readouterr().err.splitlines()[-1]
+    log = (tmp_path / ".pmcp" / "logs" / "gateway.log").read_text()
+    assert reason in log.splitlines()[-1]
+
+
+@pytest.mark.parametrize(
+    ("argv", "variable", "warnings"),
+    [
+        ((), "", 1),
+        (("--host", "0.0.0.0"), "", 1),
+        ((), None, 0),
+        ((), "sesame", 0),
+        (("--auth-token", "sesame"), "", 0),
+        (("--auth-mode", "resource-server"), "", 0),
+        (("--transport", "stdio"), "", 0),
+    ],
+)
+def test_an_empty_variable_starts_without_a_login_and_warns_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    argv: tuple[str, ...],
+    variable: str | None,
+    warnings: int,
+) -> None:
+    settings = {} if variable is None else {"PMCP_AUTH_TOKEN": variable}
+    _run_server(monkeypatch, tmp_path, "--transport", "http", *argv, **settings)
+    log = (tmp_path / ".pmcp" / "logs" / "gateway.log").read_text()
+    said = "PMCP_AUTH_TOKEN is empty, so this gateway runs without a login. Set it"
+    assert log.count(said) == warnings
+
+
+@pytest.mark.parametrize(
+    ("exported", "stored", "hides"),
+    [("", "sesame", True), ("", "' '", False), ("other", "sesame", False)],
+)
+def test_the_warning_says_that_a_stored_token_is_hidden(
+    monkeypatch: pytest.MonkeyPatch, exported: str, stored: str, hides: bool
+) -> None:
+    monkeypatch.setenv("PMCP_AUTH_TOKEN", exported)
+    for origin, named in (
+        ("user_store", "your credential store (~/.config/pmcp/pmcp.env)"),
+        ("home_dotenv", "~/.env (or a .env in a folder above your home directory)"),
+    ):
+        monkeypatch.setattr(env_store, "_PASSED_OVER", {})
+        env_store._load_operator_text(
+            f"PMCP_AUTH_TOKEN={stored}\n",
+            "file",
+            origin,  # type: ignore[arg-type]
+        )
+        records: list[str] = []
+        logger = logging.getLogger("pmcp.cli")
+        monkeypatch.setattr(
+            logger, "warning", lambda text, *args: records.append(text % args)
+        )
+        cli._warn_empty_auth_token(
+            argparse.Namespace(auth_mode=None, auth_token=exported or None)
+        )
+        if exported:
+            assert records == []
+            continue
+        (said,) = records
+        assert (f"hides the token in {named}" in said) is hides
+        assert "sesame" not in said
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
+async def test_an_app_never_accepts_an_empty_token(blank: str) -> None:
+    """Called below any HTTP client and server, with exactly these bytes."""
+    from mcp.server import Server
+
+    from pmcp.transport.http import create_http_app
+
+    async def post(app: Any) -> int:
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def send(message: Any) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"localhost"),
+                (b"authorization", b"Bearer " + blank.encode()),
+            ],
+            "client": ("127.0.0.1", 1),
+            "server": ("127.0.0.1", 3344),
+        }
+        with patch("pmcp.transport.http.StreamableHTTPSessionManager.handle_request"):
+            await app(scope, receive, send)
+        return int(sent[0]["status"]) if sent else 200
+
+    for mode in (None, "shared-secret"):
+        with pytest.raises(ValueError, match="auth_token is required"):
+            app = create_http_app(Server("t"), auth_token=blank, auth_mode=mode)
+            pytest.fail(f"accepted, and answered {await post(app)}")
+    # With a real token, as many bytes are no login.
+    assert await post(create_http_app(Server("t"), auth_token="sesame")) == 401
+
+
 def _run_server(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **settings: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *argv: str, **settings: str
 ) -> str:
     """The transport ``run_server`` starts a stand-in gateway with."""
     started: list[str] = []
@@ -155,7 +339,7 @@ def _run_server(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("pmcp.server.GatewayServer", Gateway)
     monkeypatch.setattr(cli, "install_shutdown_signals", lambda loop, handle: None)
-    monkeypatch.setattr("sys.argv", ["pmcp"])
+    monkeypatch.setattr("sys.argv", ["pmcp", *argv])
     root = logging.getLogger()
     before, level = list(root.handlers), root.level
     try:
@@ -238,6 +422,15 @@ def test_a_config_named_in_the_user_store_is_not_blamed_on_the_project(
 # --- doctor -----------------------------------------------------------------------
 
 
+def test_an_ignored_reference_in_a_pmcp_variable_is_in_the_log(
+    tmp_path: Path,
+) -> None:
+    done, log = _start(tmp_path, PMCP_TRANSPORT="op://v/i/hunter2-sentinel")
+    said = "refusing PMCP_TRANSPORT: pmcp's own variables are never secret references"
+    assert done.stderr.count(said) == log.count(said) == 1
+    assert "hunter2" not in done.stderr + log
+
+
 def test_doctor_warns_of_a_missing_file_that_pmcp_config_names(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -293,7 +486,7 @@ def test_a_projects_invalid_pattern_does_not_read_as_an_ignored_file(
     approve_project_file(policy)
     (warning,) = PolicyManager(project_root=tmp_path).file_warnings
     assert warning == (
-        f"Policy file {policy}: only this is ignored, because it is not a valid "
-        "regular expression: entry 2 of redaction.patterns (at character 4). "
-        "The rest of the file applies."
+        f"Policy file {policy}: ignoring only what is not a valid regular "
+        "expression: entry 2 of redaction.patterns (at character 4). The rest of "
+        "the file applies."
     )

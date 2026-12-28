@@ -877,9 +877,8 @@ class PolicyManager:
                 ]
                 self._warn_in_effect(
                     policy_path,
-                    "only this is ignored, because it is not a valid regular "
-                    f"expression: {', '.join(invalid.values())}. The rest of the "
-                    "file applies.",
+                    "ignoring only what is not a valid regular expression: "
+                    f"{', '.join(invalid.values())}. The rest of the file applies.",
                 )
             return policy
         if fatal:

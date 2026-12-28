@@ -1757,7 +1757,7 @@ guidance:
   # custom_instructions: "..."     # optional: replaces the default L0 workflow text
 ```
 
-If the file is invalid, PMCP warns in its log and on stderr, and uses the defaults for every setting.
+If the file is invalid, PMCP warns in its log and on stderr, and uses the defaults for every setting. With `-q` or `-l error` you do not see the warning.
 
 The default `minimal` preset enables L0, L1 and L3. The `standard` preset adds L2.
 The `off` preset clears all four layer flags. In ordinary profiles the
@@ -3124,7 +3124,7 @@ Options for the gateway itself (`pmcp` with no subcommand):
 
 | Flag | Env var | Default | Purpose |
 | --- | --- | --- | --- |
-| `--transport {stdio,http}` | `PMCP_TRANSPORT` | `stdio` | Transport to serve. pmcp does not start with any other value. |
+| `--transport {stdio,http}` | `PMCP_TRANSPORT` | `stdio` | Transport to serve. Empty counts as unset; pmcp does not start with any other value. |
 | `--host` | `PMCP_HOST` | `127.0.0.1` | HTTP bind address. Any other than this computer's own needs [a login](#security). |
 | `--port` | `PMCP_PORT` | `3344` | HTTP port. |
 | `-l`, `--log-level` | `PMCP_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`; `--debug` and `-q` are shorthands. |
@@ -3134,8 +3134,8 @@ Options for the gateway itself (`pmcp` with no subcommand):
 | `--policy` | `PMCP_POLICY` | discovered | Policy file (YAML or JSON). |
 | `--lock-dir` | `PMCP_LOCK_DIR` | `~/.pmcp` | Singleton lock directory. |
 | `--audit-jsonl` | `PMCP_AUDIT_JSONL` | — | Scoped-advisor audit sink. |
-| `--auth-token` | `PMCP_AUTH_TOKEN` | — | Shared-secret bearer token (HTTP only). |
-| `--auth-token-file` | — | — | Read the token from a file (whitespace stripped); cannot be combined with `--auth-token`. |
+| `--auth-token` | `PMCP_AUTH_TOKEN` | — | Shared-secret bearer token (HTTP only). Over HTTP, pmcp does not start with an empty `--auth-token` or a variable that has only white space in it. An empty `PMCP_AUTH_TOKEN` means no login, and pmcp logs a warning. |
+| `--auth-token-file` | — | — | Read the token from a file (whitespace stripped; over HTTP, pmcp does not start with an empty file); cannot be combined with `--auth-token`. |
 | `--max-concurrent-spawns` | `PMCP_MAX_SPAWNS` | `8` | Child MCP server processes spawned at once. |
 | `--rate-limit` | `PMCP_RATE_LIMIT` | `0` (unlimited) | Requests per minute per client IP on `/mcp`. |
 | `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP control timeout, in seconds: bounds reading a request body and then the wait for the request to start being served. It does not cut a request that has started; that is bounded by the cap under [Downstream call tunables](#downstream-call-tunables), which is 600 seconds by default. |

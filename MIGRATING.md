@@ -562,6 +562,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 |---|---|
 | run pmcp over HTTP without a login, and reach it by another address than `localhost` or `127.0.0.1` | [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) |
 | have a policy file, `~/.claude/gateway-policy.yaml` or `.json` | [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) |
+| give the gateway its login token with `--auth-token`, `--auth-token-file` or `PMCP_AUTH_TOKEN` | [empty login token](#an-empty-login-token-stops-the-start-over-http) |
 | set `PMCP_TRANSPORT` or `PMCP_AUTHORIZATION_SERVER_ISSUERS` | [transport and issuer list](#an-unknown-transport-or-an-empty-issuer-list-stops-the-start) |
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
@@ -698,19 +699,59 @@ some correct files. They load now, so their rules take effect.
 **How to verify.** The gateway starts, and `pmcp doctor` prints a `policy` line with
 `Policy in effect` and your file.
 
+### An empty login token stops the start over HTTP
+
+**Am I affected?** You are if pmcp runs with `--transport http` and one of these holds:
+
+- it gets `--auth-token` with an empty value, for example from a variable that is not set;
+- the file that `--auth-token-file` names is empty, or has only white space in it;
+- `PMCP_AUTH_TOKEN` has only white space in it.
+
+Check the file with your own path. This prints one word, not the token:
+
+```bash
+grep -q '[^[:space:]]' /path/to/token-file && echo filled || echo empty
+```
+
+An exactly empty `PMCP_AUTH_TOKEN`, as Compose passes for `${PMCP_AUTH_TOKEN:-}` when you have
+not set it, does not stop the start.
+
+**What changed.** 4.0.1 started with such a token. Now pmcp exits 1 and names the option or the
+variable. An empty `PMCP_AUTH_TOKEN` still means that the gateway has no login, so it serves
+[only this computer](#an-http-gateway-without-a-login-serves-only-this-computer). New is one warning
+in the log at each start. It also says if the empty variable hides a token that you have in `~/.env`
+or in `~/.config/pmcp/pmcp.env`. A gateway over stdio does not use the token, and nothing changes
+for it.
+
+**What to do.** Give a real token, or leave the option or variable out if you want no login.
+4.0.1 accepts both, so do it before the upgrade:
+
+```bash
+(umask 077; openssl rand -hex 32 > ~/.pmcp-token)
+pmcp --transport http --auth-token-file ~/.pmcp-token
+```
+
+If a service already starts again and again, end the restarts
+[as for a broken policy file](#a-policy-file-pmcp-cannot-read-stops-the-start).
+
+**How to verify.** The gateway starts, and since that start `gateway.log` has no new line that
+says the token is empty or has only white space in it.
+
 ### An unknown transport or an empty issuer list stops the start
 
 **Am I affected?** You are if the gateway's environment sets `PMCP_TRANSPORT` to anything
 but `stdio` or `http`, such as `HTTP` or `sse`, or, for a gateway over HTTP, sets
-`PMCP_AUTHORIZATION_SERVER_ISSUERS` to nothing. Look in the service, in the files its
-`EnvironmentFile=` lines name, and in `~/.env` and `~/.config/pmcp/pmcp.env`:
+`PMCP_AUTHORIZATION_SERVER_ISSUERS` to an empty value. The list `[]` is not an empty value.
+Look in the service and in your own files, and add the files that the service's
+`EnvironmentFile=` lines name to the second command:
 
 ```bash
 systemctl --user cat pmcp | grep -E 'PMCP_TRANSPORT|PMCP_AUTHORIZATION_SERVER_ISSUERS'
+grep -nE 'PMCP_(TRANSPORT|AUTHORIZATION_SERVER_ISSUERS)=' ~/.env ~/.config/pmcp/pmcp.env 2>/dev/null
 ```
 
 **What changed.** 4.0.1 served stdio for an unknown transport, so nothing listened on the
-port, and took an empty issuer list as not set. Now pmcp exits 1 and names the variable.
+port, and took an empty issuer value as not set. Now pmcp exits 1 and names the variable.
 An empty `PMCP_TRANSPORT` still counts as not set, and a gateway over stdio does not read
 the issuer list.
 
@@ -721,8 +762,11 @@ the issuer list.
 Environment=PMCP_TRANSPORT=http
 ```
 
-**How to verify.** The gateway starts, and `gateway.log` has no `[ERROR]` line that names
-one of the two variables.
+If a service already starts again and again, end the restarts
+[as for a broken policy file](#a-policy-file-pmcp-cannot-read-stops-the-start).
+
+**How to verify.** The gateway starts, and since that start `gateway.log` has no new line that
+names one of the two variables. Lines of earlier starts stay in the log.
 
 ### Where pmcp finds a key
 
@@ -2188,6 +2232,8 @@ in an error.
 - `OP_SERVICE_ACCOUNT_TOKEN` and the other 1Password control variables no longer
   reach a server when your program sets them after pmcp loaded its environment. Put
   the value in that server's own `env`.
+- `create_http_app` raises `ValueError` for an empty or blank `auth_token`. Pass a token, or
+  `None` for no login.
 
 ### Optional: tool names without dots
 

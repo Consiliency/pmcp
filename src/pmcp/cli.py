@@ -3272,14 +3272,36 @@ async def run_server(args: argparse.Namespace) -> None:
     auth_token_file = getattr(args, "auth_token_file", None)
     if auth_token_file and args.auth_token:
         _refuse_to_start("--auth-token and --auth-token-file are mutually exclusive")
+    # Over HTTP a token that is given must be one (stdio ignores it). Only an
+    # exactly empty PMCP_AUTH_TOKEN means "no login": templates pass it.
+    http = args.transport == "http"
+    if http and args.auth_token is not None and not args.auth_token.strip():
+        _refuse_to_start(
+            "--auth-token is empty. Give it a token, or leave the option out."
+        )
     if auth_token_file:
+        # Never the argument: it can be the token, given here by mistake.
         try:
             args.auth_token = Path(auth_token_file).read_text().strip()
         except OSError as e:
-            _refuse_to_start(f"Cannot read --auth-token-file: {exception_text(e)}")
+            _refuse_to_start(
+                f"Cannot read --auth-token-file: {e.strerror or type(e).__name__}."
+            )
+        except UnicodeDecodeError:
+            _refuse_to_start("Cannot read --auth-token-file: it is not a text file.")
+        if http and not args.auth_token:
+            _refuse_to_start(
+                "The file that --auth-token-file names is empty. Write the token to "
+                "it, or leave the option out."
+            )
     elif not args.auth_token and os.environ.get("PMCP_AUTH_TOKEN"):
         args.auth_token = os.environ["PMCP_AUTH_TOKEN"]
         auth_token_from_cli = False
+        if http and not args.auth_token.strip():
+            _refuse_to_start(
+                "PMCP_AUTH_TOKEN has only white space in it. Set it to a token, or "
+                "unset it to run without a login."
+            )
     _refuse_reference_auth_token(args)
 
     # Resolve tunables with a clear precedence: an explicitly-passed CLI flag
@@ -3312,6 +3334,8 @@ async def run_server(args: argparse.Namespace) -> None:
     # Auth / Origin env fallbacks (CLI flags take precedence).
     if not getattr(args, "auth_mode", None) and os.environ.get("PMCP_AUTH_MODE"):
         args.auth_mode = os.environ["PMCP_AUTH_MODE"]
+    if http and os.environ.get("PMCP_AUTH_TOKEN") == "":
+        _warn_empty_auth_token(args)
     if not getattr(args, "oauth_issuer", None) and os.environ.get("PMCP_OAUTH_ISSUER"):
         args.oauth_issuer = os.environ["PMCP_OAUTH_ISSUER"]
     if not getattr(args, "oauth_jwks_url", None) and os.environ.get(
@@ -4151,17 +4175,18 @@ def _refuse_reference_shaped_pmcp_variables() -> None:
                 # reference string (#499 r1 G2).
                 _AUTH_TOKEN_WAS_REFERENCE = True
             os.environ.pop(name, None)
-            print(
-                f"pmcp: refusing {operator_safe(name)}: pmcp's own variables are "
+            # Printed, and copied to gateway.log when the gateway starts.
+            env_store._warn_store_refused(
+                Path(name),
+                f"refusing {operator_safe(name)}: pmcp's own variables are "
                 "never secret references (op://...)",
-                file=sys.stderr,
             )
     for name in sorted(skipped_references()):
         if is_pmcp_environment_name(name):
-            print(
-                f"pmcp: refusing {operator_safe(name)} from a file: pmcp's own "
+            env_store._warn_store_refused(
+                Path(name),
+                f"refusing {operator_safe(name)} from a file: pmcp's own "
                 "variables are never secret references (op://...)",
-                file=sys.stderr,
             )
 
 
@@ -4193,6 +4218,23 @@ def _refuse_reference_auth_token(args: argparse.Namespace) -> None:
             "secret reference (op://...); pmcp's own token is never resolved. "
             "Refusing to start."
         )
+
+
+def _warn_empty_auth_token(args: argparse.Namespace) -> None:
+    """Say that the HTTP gateway has no login because PMCP_AUTH_TOKEN is empty."""
+    from pmcp.env_store import describe_operator_file, passed_over
+    from pmcp.transport.http import resolved_auth_mode
+
+    if resolved_auth_mode(getattr(args, "auth_mode", None), args.auth_token) != "none":
+        return
+    hidden = passed_over("PMCP_AUTH_TOKEN")
+    logging.getLogger(__name__).warning(
+        "PMCP_AUTH_TOKEN is empty, so this gateway runs without a login. %s",
+        "Set it to a token to have one."
+        if hidden is None
+        else "The empty variable hides the token in "
+        f"{describe_operator_file(hidden)}: remove it to use that token.",
+    )
 
 
 def _load_project_store_at_startup(path: Path) -> None:
