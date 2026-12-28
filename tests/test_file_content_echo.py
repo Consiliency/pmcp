@@ -560,6 +560,10 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
         "`_EntryRejected` names the entry's culprit fields, which are keys of "
         "the schema (`_schema_fields`), never a value or an unknown key"
     ),
+    ("manifest/installer.py", "_monitor_install", "logger.error"): (
+        "not a file: the message of a server that answered `initialize` with an "
+        "error, redacted and cut by `sanitize_auth_diagnostic`"
+    ),
 }
 
 
