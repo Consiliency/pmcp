@@ -1098,7 +1098,8 @@ Registry** (`registry.modelcontextprotocol.io`, or your
 [private registry](#private-registry-debugging-opt-in)), and nothing else about you, your
 keys or your project; no other tool sends its query there. A word is letters a-z, digits
 and hyphens inside it: at least 3 characters, and at most 32, or 12 if a digit is in it.
-Common words such as "server" or "for" are left out. At the first thing in the query that
+Common words such as "server" or "for" are left out. Shorter words, numbers and words with
+other letters or an apostrophe are passed over. At the first other thing in the query that
 is not an ordinary word, such as a path, `NAME=value`, an address or most keys, pmcp stops
 and sends nothing of it or after it. This is no filter for secrets: an ordinary word, such
 as a name or a password made of letters, is sent as typed. To switch the search off,

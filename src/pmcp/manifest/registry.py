@@ -535,8 +535,8 @@ _ORDINARY = re.compile(
 _SENDABLE = re.compile(r"(?=.*[a-z])[a-z0-9-]{3,}")
 #: Words that say nothing about a server, or that most names contain.
 _COMMON_WORDS = frozenset(
-    "and can find for from get how into mcp need server servers some that the "
-    "this tool tools use using want with".split()
+    "a an and at by can find for from get how i in into is it mcp me my need of on "
+    "or server servers some that the this to tool tools use using want we with".split()
 )
 
 
@@ -564,15 +564,10 @@ def registry_search_words(query: str) -> tuple[tuple[str, ...], bool]:
             left_out = True
             break
         words += found
-    telling = dict.fromkeys(
-        word
-        for word in words
-        if word not in _COMMON_WORDS and _SENDABLE.fullmatch(word)
-    )
-    return (
-        tuple(telling)[:REGISTRY_MAX_PAGES],
-        left_out or len(telling) > REGISTRY_MAX_PAGES,
-    )
+    telling = dict.fromkeys(word for word in words if word not in _COMMON_WORDS)
+    sendable = [word for word in telling if _SENDABLE.fullmatch(word)]
+    taken = tuple(sendable[:REGISTRY_MAX_PAGES])
+    return taken, left_out or len(taken) < len(telling)
 
 
 def registry_was_cut(cache: RegistryCache) -> bool:

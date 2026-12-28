@@ -435,14 +435,14 @@ _REGISTRY_UNREAD = (
     "be missing. Try later."
 )
 _REGISTRY_NO_WORDS = (
-    "The query has no word to search for, so none was sent, and pmcp looked only at "
-    "the first pages of the registry's list. Search with words of at least 3 letters "
-    "that a server name can contain; words such as 'server' do not count."
+    "The query has only common words such as 'server', so none was sent, and pmcp "
+    "looked only at the first pages of the registry's list. Search again with a word "
+    "that a server name can contain."
 )
 _REGISTRY_LEFT_OUT = (
-    "Not the whole query was searched for, only searched_words: pmcp takes at most "
-    "five words, and stops at the first thing that is not an ordinary word, such as a "
-    "path, an address or a key."
+    "Part of the query was left out: pmcp takes at most five plain words of 3 to 32 "
+    "characters (12 with a digit), and stops at a word with any symbol but a hyphen. "
+    "Search again with plain words of letters and digits."
 )
 _REGISTRY_PRIVATE = (
     "pmcp did not search, and sent nothing to the public registry: a private registry "
@@ -8533,11 +8533,11 @@ class GatewayTools:
         notes = []
         if registry_fetch_failed(registry):
             notes.append(_REGISTRY_UNREAD)
-        elif not words:
-            notes.append(_REGISTRY_NO_WORDS)
-        elif cut:
+        elif words and cut:
             notes.append(_REGISTRY_CUT)
-        if words and left_out:
+        elif not words and not left_out:
+            notes.append(_REGISTRY_NO_WORDS)
+        if left_out:
             notes.append(_REGISTRY_LEFT_OUT)
         if more:
             notes.append(_REGISTRY_MORE)

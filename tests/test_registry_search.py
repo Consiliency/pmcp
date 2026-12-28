@@ -149,8 +149,8 @@ async def test_only_the_words_of_the_query_are_sent(
             ("browser", "automation", "context7"),
             False,
         ),
-        ("weather WEATHER what's 24 s3", ("weather",), False),
-        ("météo weather", ("weather",), False),
+        ("weather WEATHER what's 24 s3", ("weather",), True),
+        ("météo weather", ("weather",), True),
         ("mcp server", (), False),
         ("one1 two2 four five six", ("one1", "two2", "four", "five", "six"), False),
         ("ab1 cd2 ef3 gh4 ij5 kl6", ("ab1", "cd2", "ef3", "gh4", "ij5"), True),
@@ -248,10 +248,10 @@ async def test_words_left_out_are_said(
         {"query": "alpha bravo charlie delta echo weather"}
     )
     assert (found.results, found.truncated) == ([], True)
-    assert "at most five words" in (found.note or "")
+    assert "at most five plain words" in (found.note or "")
     found = await gateway.search_registry({"query": "weather /home/canary map"})
     assert (len(found.results), found.truncated) == (1, True)
-    assert "not an ordinary word" in (found.note or "")
+    assert "Part of the query was left out" in (found.note or "")
 
 
 async def test_a_redirect_is_not_followed_with_the_words(
@@ -377,7 +377,48 @@ async def test_a_query_without_a_word_to_send_reads_the_first_pages(
     assert [result.name for result in found.results] == ["a/s3"]
     assert mcp_registry.searches == [None] * 5
     assert (found.searched_words, found.truncated) == ([], True)
-    assert "none was sent" in (found.note or "")
+    assert "Part of the query was left out" in (found.note or "")
+
+
+@pytest.mark.parametrize(
+    ("query", "words"),
+    [
+        ("Next.js docs", []),
+        ("CI/CD pipelines", []),
+        ("web3-ethereum", []),
+        ("s3", []),
+        ("погода", []),
+        ("canary's issues", ["issues"]),
+        ("météo forecast", ["forecast"]),
+        ("s3 bucket", ["bucket"]),
+    ],
+)
+@pytest.mark.parametrize("failing", [False, True])
+async def test_the_note_says_that_a_word_was_left_out(
+    gateway: GatewayTools,
+    mcp_registry: _Registry,
+    query: str,
+    words: list[str],
+    failing: bool,
+) -> None:
+    mcp_registry.failing = failing
+    found = await gateway.search_registry({"query": query})
+    note = found.note or ""
+    assert (found.searched_words, found.truncated) == (words, True)
+    assert "Part of the query was left out" in note
+    assert "Search again with plain words of letters and digits" in note
+    assert "only common words" not in note
+    assert query.split()[0] not in note
+    assert ("could not read the MCP Registry" in note) is failing
+
+
+async def test_a_query_of_common_words_says_so(
+    gateway: GatewayTools, mcp_registry: _Registry
+) -> None:
+    found = await gateway.search_registry({"query": "I need a tool"})
+    assert found.searched_words == []
+    assert "only common words" in (found.note or "")
+    assert "left out" not in (found.note or "")
 
 
 @pytest.mark.parametrize("searched", [True, False])
