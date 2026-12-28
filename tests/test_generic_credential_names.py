@@ -1793,6 +1793,36 @@ def test_no_field_of_a_project_entry_changes_the_key(
     assert compared > 60
 
 
+@pytest.mark.parametrize("opted_in", ["entry", "overlay", "nobody"])
+def test_a_project_entry_and_a_reference_in_the_operators_overlay(
+    box: Box,
+    opted_in: str,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The operator's own config entry still has it resolved. An entry of the
+    project never does, and that is said."""
+    reference = "op://vault/item/field"
+    more = {"env_var": "ACCESS_TOKEN", "secret_key": "SQUARE_ACCESS_TOKEN"}
+    entry = {**ENTRY, **more, "env_var_generic": True}
+    entry["extra_env"] = {"SQUARE_ACCESS_TOKEN": reference}
+    entry["resolve_secret_refs"] = opted_in == "overlay"
+    box.overlay(servers={"square": entry})
+    box.store(SQUARE_ACCESS_TOKEN=STORED)
+    if opted_in == "entry":
+        box.config({"square": {"args": [], "resolve_secret_refs": True}})
+    approve_project_file(_project_overlay(box, servers={"square": entry}))
+    if opted_in == "entry":
+        config = _load(box, "square")
+    else:
+        server = load_manifest(project_root=box.project).servers["square"]
+        config = manifest_server_to_config(server, box.project)
+    wanted = reference if opted_in == "entry" else STORED
+    assert (config.config.env or {})["ACCESS_TOKEN"] == wanted
+    said = "cannot use the key your own overlay sets" in caplog.text
+    assert said is (opted_in == "overlay")
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_an_overlay_key_is_enough_next_to_a_projects_old_entry(
     box: Box, name: str, approve_project_file: Callable[[Path], None]

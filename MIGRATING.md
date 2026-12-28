@@ -1661,8 +1661,9 @@ send a message to every follower of your account.
   another program that reads its key from another variable, `SQUARE_ACCESS_TOKEN` for example,
   no longer gets it there: give the entry a name of its own. For a hosted entry (one with a `url`)
   this is the same, but it sends what its `headers` name, as every hosted server does. It cannot
-  use a key from your overlay, and pmcp logs a warning then. Nor can any entry of a project use an
-  `op://` key from your overlay: pmcp logs the warning and uses the stored key, if there is one.
+  use a key from your overlay, and pmcp logs a warning then. The same warning comes if the key in
+  your overlay is an `op://` reference: pmcp resolves none for a project's entry, and uses the
+  stored key, if there is one.
 - **A key in the project's own env files is used if you have set none.** `<project>/.env` and
   `<project>/.env.pmcp`, where `pmcp secrets set --scope project` writes, need no approval, as for
   every server. Up to 4.0.1 the server could not read a `SQUARE_ACCESS_TOKEN` or

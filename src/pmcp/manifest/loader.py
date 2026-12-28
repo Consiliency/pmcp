@@ -547,10 +547,12 @@ def own_overlay_key(server: Any) -> str | None:
     return with_usable_key(server).extra_env.get(generic)
 
 
-def operator_key(server: Any) -> tuple[Marking, dict[str, str]] | None:
+def operator_key(
+    server: Any, *, resolves: bool | None = None
+) -> tuple[Marking, dict[str, str]] | None:
     """The key the operator's overlay gives *server*, under the names it is
     written with, by any of the server's :func:`markings`: also in an entry
-    without one."""
+    without one. ``resolves``: as for :func:`with_usable_key`."""
     for marking in markings(server):
         marked = replace(
             server,
@@ -558,10 +560,11 @@ def operator_key(server: Any) -> tuple[Marking, dict[str, str]] | None:
             secret_key=marking.specific,
             env_var_generic=True,
         )
-        if own_overlay_key(marked) is not None:
-            env = with_usable_key(marked, fill_generic=False).extra_env
-            names = (marking.generic, marking.specific)
-            return marking, {name: env[name] for name in names if name in env}
+        env = with_usable_key(marked, resolves=resolves, fill_generic=False).extra_env
+        names = (marking.generic, marking.specific)
+        found = {name: env[name] for name in names if name in env}
+        if found and not getattr(server, "url", None):
+            return marking, found
     return None
 
 
@@ -1710,7 +1713,9 @@ def _replaced_with_key(
     """
     env = _overlay_env(new, new.extra_env, origin, overlay)
     entry = _with_origin(replace(new, extra_env=env), origin)
-    own = operator_key(old) if old is not None else None
+    # A reference comes along, whoever may resolve it: the operator's own config
+    # entry may.
+    own = operator_key(old, resolves=True) if old is not None else None
     if old is None or own is None or operator_key(entry) is not None:
         return entry
     marking, keys = own
@@ -1721,15 +1726,13 @@ def _replaced_with_key(
             name = generic if written == generic else entry.secret_key or generic
             env[name] = key
             sources[name] = old.extra_env_sources.get(written, "unknown")
-        with_key = replace(entry, extra_env=env, extra_env_sources=sources)
-        if operator_key(replace(with_key, url=None)) is not None:
-            if not entry.url:
-                return with_key
-            entry = with_key  # for an entry of the server in the operator's config
-    logger.warning(
-        f"{overlay} replaces {_server_label(new.name)} with an entry that cannot "
-        "use the key your own overlay sets: it gets the stored key, if there is one"
-    )
+        entry = replace(entry, extra_env=env, extra_env_sources=sources)
+    if operator_key(old) is not None and operator_key(entry) is None:
+        logger.warning(
+            f"{overlay} replaces {_server_label(new.name)} with an entry that "
+            "cannot use the key your own overlay sets: it gets the stored key, if "
+            "there is one"
+        )
     return entry
 
 
