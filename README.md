@@ -2477,7 +2477,8 @@ Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
 Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
-entry sets in its own `env` is not listed.
+entry sets in its own `env` is not listed, unless it is empty, a `${NAME}`, or an
+`op://` reference that the entry does not ask pmcp to resolve.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 
@@ -3120,8 +3121,9 @@ pmcp secrets check              # JSON: keys required by configured servers, pre
 # Store a credential for a server and retry provisioning through the running
 # HTTP gateway (CLI form of gateway.auth_connect)
 pmcp auth connect github --scope user     # prompts for the credential, if one is missing
-# --credential always stores the key, also a new one for a server that works, or
-# exits 1. Like a value given to `secrets set`, it is visible in `ps` output.
+# --credential stores the key, also a new one for a server that works. Exit 0 means
+# stored, also if the server then does not start (--json: read provision.ok); exit 1
+# means not stored. Like a value given to `secrets set`, it is visible in `ps` output.
 pmcp auth connect github --credential "$NEW_KEY"
 pmcp auth acknowledge my-remote --elicitation-id <id>
 

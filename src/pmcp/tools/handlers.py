@@ -4705,13 +4705,16 @@ class GatewayTools:
         return options
 
     def _has_own_key(self, server_name: str) -> bool:
-        """Does a server with a generic variable have a key that wins over the
-        store: in its MCP config entry, or in the operator's overlay?"""
+        """Does the server have a key that wins over the store: in its MCP config
+        entry, or in the operator's overlay?"""
         server = self._read_manifest().get_server(server_name)
-        marked = markings(server)
-        if server is None or not marked:
+        if server is None:
             return False
         configured = self._load_configured_servers().get(server_name)
+        marked = markings(server)
+        if not marked:
+            # Without an entry the stored key replaces what an overlay sets.
+            return configured is not None and own_key(server, configured) is not None
         if configured is None:
             if generic_env_var(server) is None:
                 # Its other name is then a variable of its own, which the stored
@@ -7601,19 +7604,14 @@ class GatewayTools:
             auth_event="credential_stored",
         )
         stored = f"Stored credential for '{server_name}' in {parsed.scope} scope"
-        if (
-            entry is not None
-            and server_config is not None
-            and own_key(server_config, entry) is not None
-        ):
+        if unused:
             return AuthConnectOutput(
                 ok=True,
                 server=server_name,
                 message=(
                     f"{stored}, but the server does not use it: your MCP config "
-                    f"entry or manifest overlay sets {server_config.env_var}, which "
-                    "wins over the store. Change or remove that one, then run "
-                    "gateway.refresh."
+                    "entry or manifest overlay sets a key, which wins over the "
+                    "store. Change or remove that one, then run gateway.refresh."
                 ),
                 env_var=env_var,
                 env_path=str(path),
@@ -7634,16 +7632,9 @@ class GatewayTools:
             ok=True,
             server=server_name,
             message=(
-                f"Stored credential for '{server_name}' in {parsed.scope} scope, but "
-                "the server does not use it: your MCP config entry or manifest "
-                "overlay sets a key, which wins over the store. Change or remove "
-                "that one, then run gateway.refresh."
-                if unused
-                else f"Stored credential for '{server_name}' in {parsed.scope} scope. "
-                f"You can now call {start_tool}."
+                f"{stored}. You can now call {start_tool}."
                 if not shadowed
-                else f"Stored credential for '{server_name}' in {parsed.scope} "
-                f"scope, but {env_var} is also set in the gateway's own "
+                else f"{stored}, but {env_var} is also set in the gateway's own "
                 "environment (or ~/.env), which takes precedence over pmcp's "
                 "stores: the stored value is not used until that is removed "
                 "and the gateway restarted."

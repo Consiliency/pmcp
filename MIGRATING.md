@@ -1169,9 +1169,8 @@ version is installed, and before you use the server:
 
 **How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you
 use, except the catalog's `twilio`, which still cannot start as listed. For `storybook`, your
-Storybook must be running. As before, `pmcp secrets check` lists a
-variable that you set in an entry's own `env` as missing if your store does not have it. The
-server gets it all the same.
+Storybook must be running. `pmcp secrets check` no longer lists a variable to which you give a
+value in an entry's own `env`: the server gets that value.
 
 ### Ten catalog servers now use the vendor's own server
 
@@ -1342,9 +1341,8 @@ version is installed:
 **How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you use,
 and that the server is blocked by policy for each one you denied. `pmcp secrets check` lists the
 variable of a hosted server in `autoStart`, and `DATADOG_EU_ACCESS_TOKEN` of the example above, as
-missing until you store it. For the `my-circleci` example it answers `ok: false` with
-`CIRCLECI_BASE_URL` and `CIRCLECI_TOKEN` under `missing_keys` if your store does not have them,
-because it does not count values in the entry's `env`. The server gets both all the same.
+missing until you store it. For the `my-circleci` example it lists nothing, because the entry
+sets both values itself.
 
 ### Agents can start 12 new catalog servers
 
@@ -2149,12 +2147,32 @@ in an error.
 - **`pmcp refresh --check-versions` uses `--server`.** It checks only that server and
   exits 1 for a name that is not in the manifest. An empty name (`--server ""`) is
   refused too, also without `--check-versions`: leave `--server` out to mean all servers.
-- **`pmcp auth connect` exits 1 when the key was not stored.** With `--credential` it
-  stores the key before it provisions the server, also in place of one that works, so
-  check that your script passes the key you want to keep. `--no-provision` only
-  stores. A remote server of your own whose header names a variable needs
-  `--env-var NAME`. A server that runs already uses the new key after
-  `gateway.restart_server` or a restart of the gateway.
+  Its messages then speak of that server only.
+- **`pmcp auth connect --credential`: the exit status says whether the key was stored.**
+  - 0: it was stored. 1: it was not, or the gateway did not confirm it, for example
+    because it refused the key or could not be reached. If the server then does not start,
+    because the key is wrong, the policy blocks the server or it is slow, the status is
+    still 0: a line on stderr says so, and with `--json` the field `provision.ok` is not
+    `true`.
+  - With `--json` it always prints one object: `stored` (true or false), `auth` (the answer
+    about storing), `provision` (the answer about the start), the last two `null` if there
+    is none, and with exit status 1 `error`. It used to print the answer about the start
+    alone, at the top level.
+  - It stores the key before it provisions the server, also in place of one that works. It
+    used to drop the key then. So check that your script passes the key you want to keep.
+    With `--no-provision` it only stores.
+  - It refuses a key that nothing would use: for a local server of your own (write the key
+    in the entry's `env`), and for a remote one whose headers name no variable. For a remote
+    server of your own it takes the variable that the headers name. If they name several,
+    choose one with `--env-var`.
+  - Its message says when the server does not use the new key yet, or not at all because
+    your entry, your overlay or the gateway's environment sets another one.
+  - Without `--credential`, it now also asks for the variable that a header of your own
+    remote server is missing. The exit status and the output are otherwise as before.
+- **`pmcp config` reads the file you give with `-c`.** `pmcp -c FILE config
+  set-startup-policy --source custom --apply` now writes FILE and exits 0; it used to exit
+  1 and write nothing. `pmcp config status` shows `lazy` for a server that is in both
+  `autoStart` and `disableAutoStart`, as the gateway treats it; it used to show `eager`.
 - **`pmcp doctor` exits 1 when a config file cannot be read or is not valid JSON**:
   your user config, the file `PMCP_CONFIG` names, or a project's file you approved.
   An empty or missing file does not count. Until you fix your user config or that
@@ -2167,8 +2185,18 @@ in an error.
   hosted catalog server that is in `autoStart` or that you provisioned. As before, it has
   the header key of a server you added in a manifest overlay, and the key of a local
   server in your MCP config that has not started yet. It also reads the file you give
-  with `-c`. A value that an entry sets in its own `env` is no longer listed. The exit
-  status stays 0, so read `ok`.
+  with `-c`. An entry whose key cannot be read, for example because the store cannot, is
+  in `unavailable_servers` too. The exit status stays 0, so read `ok`.
+- **`pmcp secrets check` can also answer `ok: true` where it said `false`.** It no longer
+  lists two things:
+  - a variable to which an entry gives a value in its own `env`. An empty value, a
+    `${NAME}` and an `op://` reference that the entry does not ask pmcp to resolve are still
+    listed, and so is a key that the entry sets only under the name pmcp stores it by, when
+    the server reads another (`BRIGHTDATA_API_TOKEN` instead of `API_TOKEN`).
+  - the catalog's key for an entry of that name that runs `mcp-remote` without a header,
+    such as `linear` through `npx mcp-remote`, which signs in by OAuth. A tool call starts
+    it without the key. `autoStart`, `gateway.connect_server` and `gateway.provision` still
+    ask for the key, so in `autoStart` it is still listed.
 - **`pmcp secrets migrate-op` refuses the key of a hosted catalog server you use**, with
   `remote_reference_unsupported`: one that is in `autoStart`, provisioned or
   running, or that has an entry with only the catalog's URL. In 4.0.1 the catalog
