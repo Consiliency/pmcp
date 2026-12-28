@@ -101,7 +101,7 @@ def test_every_diagnostic_agrees_with_the_runtime(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: ([KEY], {"brave-search": [KEY]}, {}, {}),
+        lambda *_: ([KEY], {"brave-search": [KEY]}, {}, {}),
     )
 
     # What a real process does first: the walk finds the checkout `.env`.
@@ -157,7 +157,7 @@ def test_the_boards_falsifier_secrets_check_honours_an_exported_empty_value(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: ([KEY], {"brave-search": [KEY]}, {}, {}),
+        lambda *_: ([KEY], {"brave-search": [KEY]}, {}, {}),
     )
     assert build_remote_header_env_lookup(tmp_path)(KEY) is None
     result = asyncio.run(
@@ -178,7 +178,7 @@ def test_secrets_check_sees_an_exported_key_with_no_store_entry(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: ([KEY], {"brave-search": [KEY]}, {}, {}),
+        lambda *_: ([KEY], {"brave-search": [KEY]}, {}, {}),
     )
     result = asyncio.run(
         secrets.run_secrets_check(argparse.Namespace(project=tmp_path))
@@ -206,7 +206,7 @@ def test_a_diagnostic_without_a_startup_load_builds_the_same_map(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: ([KEY], {"brave-search": [KEY]}, {}, {}),
+        lambda *_: ([KEY], {"brave-search": [KEY]}, {}, {}),
     )
     report = asyncio.run(secrets.run_secrets_check(argparse.Namespace(project=root)))
     assert report["missing_keys"] == [KEY]
@@ -254,7 +254,7 @@ def test_parity_for_a_second_root(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: ([KEY], {"brave-search": [KEY]}, {}, {}),
+        lambda *_: ([KEY], {"brave-search": [KEY]}, {}, {}),
     )
     cli.load_startup_env(dotenv_path=str(base / "no-such.env"))
     winner = _winner(shell, user, "absent", project_b)

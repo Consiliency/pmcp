@@ -492,9 +492,15 @@ def parse_json_file(file_path: Path) -> McpConfigFile | None:
             return None
         content = file_path.read_bytes()
     except Exception as e:
-        logger.warning(f"Failed to parse config file {file_path}: {exception_text(e)}")
+        _warn_unparsed(file_path, e)
         return None
     return parse_config_bytes(content, file_path)
+
+
+def _warn_unparsed(file_path: Path, error: Exception) -> None:
+    """Once for each file and error: one command reads a file several times."""
+    text = f"Failed to parse config file {file_path}: {exception_text(error)}"
+    _report_unusable(text, text)
 
 
 def parse_config_bytes(content: bytes, file_path: Path) -> McpConfigFile | None:
@@ -526,7 +532,7 @@ def parse_config_bytes(content: bytes, file_path: Path) -> McpConfigFile | None:
 
         return McpConfigFile.model_validate(data, context={"unusable": unusable})
     except Exception as e:
-        logger.warning(f"Failed to parse config file {file_path}: {exception_text(e)}")
+        _warn_unparsed(file_path, e)
         return None
 
 
@@ -2774,6 +2780,48 @@ def configured_requires_credential(
         ) and _runs_the_manifests_server(manifest_server, config)
 
     return requires_credential(manifest_server, child_env=_local_env(config))
+
+
+def may_need_stored_key(
+    manifest_server: "ManifestServerConfig",
+    config: ResolvedServerConfig,
+    *,
+    auto_started: bool,
+) -> bool:
+    """Can a local entry need the key of the manifest's server of its name from
+    pmcp's stores? For ``pmcp secrets check``.
+
+    Not if the entry, or the operator's overlay, sets the key itself. Nor if it
+    runs another command (``npx mcp-remote ...``): it only shares the name, and
+    a tool call starts it without the key. Launch still skips an auto-started
+    one that has no key, so for that one the answer is yes.
+    """
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        is_usable_credential_value,
+    )
+    from pmcp.secret_refs import is_reference_shaped
+
+    env = _local_env(config) or {}
+    own = [
+        env[key]
+        for key in credential_lookup_keys(manifest_server)
+        if is_usable_credential_value(env.get(key))
+        # A value without a source, or with one of these, was not looked up.
+        and config.credential_sources.get(key, "shipped_manifest") in _DEFINITION_KINDS
+    ]
+    if own and config.credential_unavailable is None:
+        # A reference nothing resolves is a key only for another command, which
+        # may resolve it itself (``op run -- ...``).
+        if config.resolve_secret_refs or not all(map(is_reference_shaped, own)):
+            return False
+    elif auto_started:
+        return True
+    # Only the command counts here: another ``env`` value is no key for sure.
+    bare = config.model_copy(
+        update={"config": config.config.model_copy(update={"env": None})}
+    )
+    return _runs_the_manifests_server(manifest_server, bare)
 
 
 def manifest_headers_in_use(

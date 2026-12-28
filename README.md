@@ -2445,6 +2445,8 @@ is listed under `"refused"`; the other keys still sync. Set one yourself with
 Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
+Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
+entry sets in its own `env` is not listed.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 
@@ -3044,7 +3046,8 @@ pmcp refresh --server github    # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
 pmcp refresh --check-versions   # Report newer package versions without refreshing
                                 # (honours --cache-dir; a server whose package cannot
-                                #  be looked up is listed as not confirmed)
+                                #  be looked up is listed as not confirmed;
+                                #  --server NAME checks only that one)
 
 # Update subordinate MCP server packages (needs a running HTTP gateway at PMCP_GATEWAY_URL)
 pmcp update github
@@ -3069,6 +3072,7 @@ pmcp setup --client opencode --mode http --write
 # Show the effective config, startup policy and guidance settings
 pmcp config status --json
 pmcp config startup-policy
+pmcp -c FILE config status      # with the gateway's own -c file, if it has one
 pmcp guidance
 
 # Run diagnostics for lock/mode/http checks
@@ -3084,7 +3088,10 @@ pmcp secrets check              # JSON: keys required by configured servers, pre
 
 # Store a credential for a server and retry provisioning through the running
 # HTTP gateway (CLI form of gateway.auth_connect)
-pmcp auth connect github --scope user     # prompts for the credential
+pmcp auth connect github --scope user     # prompts for the credential, if one is missing
+# --credential always stores the key, also a new one for a server that works, or
+# exits 1. Like a value given to `secrets set`, it is visible in `ps` output.
+pmcp auth connect github --credential "$NEW_KEY"
 pmcp auth acknowledge my-remote --elicitation-id <id>
 
 # Approve, list and revoke trust decisions

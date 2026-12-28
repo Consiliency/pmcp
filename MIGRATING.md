@@ -2037,6 +2037,15 @@ in an error.
 
   With nothing to describe and no cache yet, it writes no file. Fix the server name or
   the policy that your script passes before you upgrade.
+- **`pmcp refresh --check-versions` uses `--server`.** It checks only that server and
+  exits 1 for a name that is not in the manifest. An empty name (`--server ""`) is
+  refused too, also without `--check-versions`: leave `--server` out to mean all servers.
+- **`pmcp auth connect` exits 1 when the key was not stored.** With `--credential` it
+  stores the key before it provisions the server, also in place of one that works, so
+  check that your script passes the key you want to keep. `--no-provision` only
+  stores. A remote server of your own whose header names a variable needs
+  `--env-var NAME`. A server that runs already uses the new key after
+  `gateway.restart_server` or a restart of the gateway.
 - **`pmcp doctor` exits 1 when a config file cannot be read or is not valid JSON**:
   your user config, the file `PMCP_CONFIG` names, or a project's file you approved.
   An empty or missing file does not count. Until you fix your user config or that
@@ -2048,7 +2057,8 @@ in an error.
   entry or file, with `reason` and `next_step`. `missing_keys` now also has the key of a
   hosted catalog server that is in `autoStart` or that you provisioned. As before, it has
   the header key of a server you added in a manifest overlay, and the key of a local
-  server in your MCP config that has not started yet. The exit
+  server in your MCP config that has not started yet. It also reads the file you give
+  with `-c`. A value that an entry sets in its own `env` is no longer listed. The exit
   status stays 0, so read `ok`.
 - **`pmcp secrets migrate-op` refuses the key of a hosted catalog server you use**, with
   `remote_reference_unsupported`: one that is in `autoStart`, provisioned or
