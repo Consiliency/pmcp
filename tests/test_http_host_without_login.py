@@ -145,7 +145,7 @@ def test_an_origin_that_equals_the_host_does_not_replace_the_check(scheme: str) 
 
 def test_the_refusal_says_in_one_sentence_what_to_do() -> None:
     assert "PMCP_AUTH_TOKEN" in REFUSAL
-    assert "--allowed-origin http://HOST" in REFUSAL
+    assert "--allowed-origin http://host" in REFUSAL
     assert REFUSAL.count(". ") == 0 and REFUSAL.endswith(".")
     # What the operator reads is what is written here.
     assert sanitize_auth_diagnostic(REFUSAL) == REFUSAL

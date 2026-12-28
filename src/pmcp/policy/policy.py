@@ -472,13 +472,19 @@ def _read_policy_text(path: Path) -> str:
     UTF-8 file), and a byte order mark is dropped. The error names the line.
     """
     raw = path.read_bytes()
-    line = 0
     for encoding in ("utf-8-sig", locale.getpreferredencoding(False)):
         try:
             return raw.decode(encoding)
-        except UnicodeDecodeError as error:
-            line = line or error.object.count(b"\n", 0, error.start) + 1
-    raise ValueError(f"not UTF-8 text at line {line}")
+        except UnicodeDecodeError:
+            continue
+    # No UTF-8 sequence contains a newline byte, so each line decodes alone.
+    number = 0
+    for number, line in enumerate(raw.split(b"\n"), start=1):
+        try:
+            line.decode("utf-8")
+        except UnicodeDecodeError:
+            break
+    raise ValueError(f"not UTF-8 text at line {number}")
 
 
 class PolicyManager:

@@ -1220,6 +1220,8 @@ _NOT_HTTP_CLIENTS = frozenset(
         "ipaddress",
         "itertools",
         "json",
+        # the encoding of a policy file that is not UTF-8
+        "locale",
         "logging",
         "math",
         "msvcrt",
