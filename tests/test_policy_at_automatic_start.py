@@ -1098,7 +1098,7 @@ async def test_description_caching_with_only_configured_servers_writes_no_cache(
         ("https://r.test/tool.tgz?token=hunter2", "https://<redacted>"),
         ("github:user:hunter2@acme/tool", "github:<redacted>"),
         ("user:hunter2@r.test:acme/tool", "<redacted>"),
-        ("tool@https://user:hunter2@r.test/", "<redacted>"),
+        ("tool@https://user:hunter2@r.test/", "tool@<redacted>"),
         ("acme/tool#hunter2", "acme/tool<redacted>"),
         ("file:///tmp/hunter2", "file://<redacted>"),
         ("hunter2//r.test", "<redacted>"),

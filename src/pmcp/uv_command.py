@@ -22,6 +22,10 @@ _WITH_OPTIONS = frozenset({"--with", "-w"})
 #: Each value is a file or folder that decides what else is installed.
 _UNREADABLE_OPTIONS = frozenset({"--with-requirements", "--with-editable"})
 
+#: Programs that fetch and run packages. Where npx or uvx starts one of them,
+#: that program chooses the packages, from arguments that are not read here.
+PACKAGE_RUNNERS = frozenset({"npm", "npx", "uv", "uvw", "uvx"})
+
 #: uv reads a bare ``name.whl`` as a file, not as a package of that name.
 _ARCHIVE_SUFFIXES = (
     ".whl",
@@ -64,6 +68,15 @@ def _is_version(text: str) -> bool:
         return text == "latest" or bool(Version(text))
     except InvalidVersion:
         return False
+
+
+def is_package_runner(command: str) -> bool:
+    """Does *command* start one of `PACKAGE_RUNNERS`?
+
+    By name, by path, or with a version as uvx takes one (``uv@0.5``, ``uv==0.5``).
+    """
+    named = (command, requirement_name(command) or "")
+    return any(normalized_executable_name(name) in PACKAGE_RUNNERS for name in named)
 
 
 def _split_requirements(value: str) -> list[str]:
@@ -167,7 +180,8 @@ def uv_tool_requirements(
     command to run, not a package, and all that follows belongs to the server.
 
     The second value is the first option pmcp cannot place, or one that takes
-    its packages from a file or folder; ``None`` when all could be read.
+    its packages from a file or folder, or a command that is itself a package
+    runner (``uvx uv tool run x``); ``None`` when all could be read.
     """
     args, hidden = _tool_run_args(command, list(args))
     if hidden is not None:
@@ -192,6 +206,9 @@ def uv_tool_requirements(
                     hidden = hidden or part
     if index < len(args) and args[index] == "--":
         index += 1
-    if not from_given and index < len(args):
-        requirements.append(args[index])
+    if index < len(args):
+        if not from_given:
+            requirements.append(args[index])
+        if hidden is None and is_package_runner(args[index]):
+            hidden = args[index]
     return requirements, hidden
