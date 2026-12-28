@@ -464,6 +464,16 @@ def _provision_cases(tmp_path: Path) -> list[Case]:
     assert (decision.allowed, decision.reason) == (True, "package_approved")
     cases.append(_provision_case("provision:package_approved", decision))
 
+    # (5b) The same package, asking for a key that the approval does not list.
+    asking = dataclasses.replace(
+        _server("pinned", ["-y", "good-pkg@1.2.3"], package="good-pkg"),
+        entry_origin="discovered",
+        package_env_vars=["GOOD_TOKEN"],
+    )
+    decision = evaluate_provision(asking, good, source="configured", policy=empty)
+    assert (decision.allowed, decision.reason) == (False, "keys_not_approved")
+    cases.append(_provision_case("provision:keys_not_approved", decision))
+
     # (6) The policy names it. Recorded approvals are dropped first so this is
     # the rule under test and not rule 5 answering again.
     package_approvals_path().unlink(missing_ok=True)

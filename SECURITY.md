@@ -255,8 +255,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   transforms (base64, split across messages) is not redacted. Windows is
   unsupported (`platform_unsupported`). A reference in a remote header is
   refused, not resolved. An agent-registered (discovered) server never
-  receives a resolved reference, whatever store holds it; it receives plain
-  values as any other server does. Whether it may start at all is decided by
+  receives a resolved reference, whatever store holds it; it receives only
+  plain values that are stored for its npm package (C-47). Whether it may start at all is decided by
   the policy's `servers` and `packages` rules and by the controls that C-01,
   C-02 and C-05 below describe.
   `pmcp secrets migrate-op` and `pmcp secrets set NAME op://...` ask the gateway
@@ -454,6 +454,7 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - A `packages.denylist` entry outranks an operator approval, so a package the operator trusted is still refused when policy denies it [C-03].
 - An approved pin still refuses an unpinned argv, so an approved server whose command is a bare `npx -y pkg` cannot re-resolve a floating version at spawn [C-04].
 - An agent-supplied package-manager variable is part of a package's identity and is refused at registration and at `auth_connect` for a discovered server [C-05].
+- A discovered server receives a declared key only from the user's store and only if it was stored for the npm package the server runs, so a key of another server, of another package, of `~/.env`, of a project or of the shell is neither used nor passed on under a declared name, during installation and at every start; `auth_connect` for such a server neither reads nor writes the plain name [C-47]. An approval records the names of the keys the package asks for, and a registration that asks for another one is refused until the user approves it [C-47].
 - The install argv is logged before the spawn with credentials redacted and the package identity left intact [C-06].
 - A denylisted manifest package is refused at every spawning door, `autoStart` at launch and at `gateway.refresh` and the description refresh included, and so is one named only by its install argv, selected by an `npx` option, or run by `uvx` or `uv tool run` [C-07].
 - A catalog server that the shipped manifest marks as able to send, spend, delete or reach widely into the computer starts at no spawning door until the user has allowed it with `pmcp trust approve-server`, and a denylist outranks that answer; a server that the operator's own configuration or an approved project file defines is not a catalog server in this sense and is on [C-43].
@@ -499,7 +500,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - **Limitation.** For a server name in neither the manifest nor the discovered table, `auth_connect` admits a credential-shaped override whose value is written to a gateway-managed store and inherited by no spawned server, though the gateway process itself holds it [C-29].
 - **Limitation.** No per-socket timeout bounds a whole request, so a feedback worker abandoned by a cancelled handler can outlive it, although it is forbidden to send by then [C-30].
 - **Limitation.** A credential store written and removed out of band, that this process never read, is invisible to every provenance source [C-31].
-- **Limitation.** Secrets the operator exports into the shell that starts the gateway are still inherited by spawned servers, deliberately and out of scope [C-32].
+- **Limitation.** Secrets the operator exports into the shell that starts the gateway are still inherited by spawned servers, deliberately and out of scope; a discovered server is the exception, within the limits below [C-32].
+- **Limitation.** What a discovered server inherits is filtered by name and shape: variables that look like a key, hold a URL with a login, start with `PMCP_`, or are known to pmcp as the name of a key are withheld, and an exported secret under an ordinary name with an ordinary value is not [C-48]. This is no sandbox: the server runs under the user's account and can read the user's files, the credential store included [C-48]. An approval recorded before the names were kept, or rewritten by an earlier release, covers every name, and the policy's `packages.allowlist` always does; the value still has to be stored for the package [C-48]. An agent can register a package again and replace the key stored for it through `auth_connect` [C-48].
 - **Limitation.** A store resident in the served checkout is genuinely refused, but the refusal is raised per read and surfaces through the consent gate's not-approved message naming `pmcp trust approve`, rather than as a distinct abort at startup [C-33].
 - **Limitation.** The MCP registry identity (the README `mcp-name` comment and the `name` in `server.json`) still uses the pre-rename namespace, tracked as a follow-up rather than as a trust-boundary property [C-34].
 - **Limitation.** The `pmcp trust approve` verb now also refuses a store resident in the checkout containing the file being approved -- closing the case where approve wrote into a checkout-resident store that `pmcp --project` then refused, and aligning nested and sibling checkout layouts of that shape through the shared enclosing-checkout walk -- leaving a narrow residual only because serve treats the served root itself as a boundary verbatim while approve keys on the checkout enclosing the approved path, so the two are not guaranteed identical for a served root that is not itself a marked checkout [C-36].
@@ -555,6 +557,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 | C-44 | guarantee | `tests/test_server_approval.py::test_no_allowlist_is_an_approval`, `tests/test_server_approval.py::test_auto_start_and_a_provisioned_record_turn_nothing_on`, `tests/test_server_approval.py::test_a_whole_entry_of_a_project_is_on_only_once_the_file_is_approved`, `tests/test_server_approval.py::test_an_entry_in_a_config_file`, `tests/test_server_approval.py::test_a_patch_in_an_overlay_turns_nothing_on`, `tests/test_server_approval.py::test_a_registered_server_with_the_package_of_a_marked_one` |
 | C-45 | guarantee | `tests/test_server_approval.py::test_a_malformed_file_turns_nothing_on`, `tests/test_server_approval.py::test_a_file_others_can_write_turns_nothing_on`, `tests/test_server_approval.py::test_a_file_of_another_user_turns_nothing_on`, `tests/test_server_approval.py::test_something_that_is_no_file_turns_nothing_on_and_does_not_hang`, `tests/test_server_approval.py::test_a_file_in_a_checkout_turns_nothing_on` |
 | C-46 | limitation | — |
+| C-47 | guarantee | `tests/test_found_server_keys.py::test_no_other_key_reaches_the_process`, `tests/test_found_server_keys.py::test_no_other_key_counts_as_the_servers_own`, `tests/test_found_server_keys.py::test_another_package_under_the_same_server_name_does_not_get_the_key`, `tests/test_found_server_keys.py::test_auth_connect_stores_for_the_package_and_leaves_the_plain_name`, `tests/test_found_server_keys.py::test_auth_connect_refuses_and_stores_nothing`, `tests/test_found_server_keys.py::test_the_approval_names_the_keys_and_a_new_one_needs_a_new_approval` |
+| C-48 | limitation | characterizes: `tests/test_found_server_keys.py::test_a_record_without_names_stays_valid_and_gives_only_the_packages_keys`, `tests/test_found_server_keys.py::test_what_a_found_server_still_inherits` |
 <!-- CLAIM-LEDGER: END -->
 <!-- TRUST-MODEL-CLAIMS: END -->
 

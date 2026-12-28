@@ -139,6 +139,7 @@ from pmcp.env_store import (
     credential_layers,
     credential_unavailable_reason,
     credential_value,
+    package_key_values,
     env_origin,
     publish_auth_connect_value,
     read_store_for_update,
@@ -238,6 +239,7 @@ from pmcp.provision_gate import (
     operator_safe,
     server_off,
 )
+from pmcp.package_keys import store_key_command
 from pmcp.redaction_additive import REDACTED
 from pmcp.resource_routing import listed_resource_uris
 from pmcp.remote_auth import (
@@ -331,6 +333,7 @@ from pmcp.manifest.loader import (
     credential_lookup_keys,
     credential_name,
     credential_storage_key,
+    found_server_keys,
     generic_env_var,
     is_usable_credential_value,
     markings,
@@ -414,7 +417,25 @@ _PROVISION_REFUSAL_SUMMARY = {
     "not_approved": (
         "its npm package has not been approved by an operator. To approve it, run:"
     ),
+    "keys_not_approved": (
+        "its npm package is approved, but not for every key it asks for. To approve "
+        "them, run:"
+    ),
 }
+
+#: Where the refusal of a found server says which keys it asks for.
+_BEFORE_COMMAND = " To approve"
+
+
+def _with_asked_keys(summary: str, keys: Collection[str]) -> str:
+    """The ``summary`` of a refusal with the ``keys`` the server asks for."""
+    if not keys:
+        return summary
+    what, _, command = summary.partition(_BEFORE_COMMAND)
+    return (
+        f"{what} It asks for these keys: {', '.join(keys)}. It gets only values "
+        f"that are stored for this package.{_BEFORE_COMMAND}{command}"
+    )
 
 
 #: How a refused registration names the registry a package is in. The words are
@@ -489,6 +510,7 @@ def _package_refusal(
     summary = _PROVISION_REFUSAL_SUMMARY.get(
         decision.reason, "the provisioning gate refused it."
     )
+    summary = _with_asked_keys(summary, decision.keys)
     message = (
         f"Refused to {verb} {operator_safe(server_name)}: {summary} {decision.remedy}"
     )
@@ -546,7 +568,8 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     if isinstance(run, RemoteMcpServerConfig):
         return entry.url == run.url and (entry.headers or {}) == (run.headers or {})
     env, declared = dict(run.env or {}), dict(entry.extra_env)
-    for name in (entry.env_var, generic_env_var(entry) and entry.secret_key):
+    asked = found_server_keys(entry) or ()
+    for name in (entry.env_var, generic_env_var(entry) and entry.secret_key, *asked):
         if name:
             env.pop(name, None)
             declared.pop(name, None)
@@ -672,6 +695,7 @@ def _refresh_config_unchanged(
             and old_cfg.cwd == new_cfg.cwd
             and _effective_env(old_cfg.env) == _effective_env(new_cfg.env)
             and set(old.withheld_env) == set(new.withheld_env)
+            and old.found == new.found
         )
     if isinstance(old_cfg, RemoteMcpServerConfig) and isinstance(
         new_cfg, RemoteMcpServerConfig
@@ -1982,6 +2006,12 @@ class GatewayTools:
                 command, args = run.command, run.args
             # With the mark of what was registered: the entry may have changed.
             judged = ServerConfig(name, "", [], {}, command, args, risk=config.risk)
+            lookup = config.credential_lookup
+            if lookup is not None and lookup.package is not None:
+                # And with the keys it asks for.
+                judged.entry_origin = "discovered"
+                judged.package = lookup.package
+                judged.package_env_vars = [*lookup.env_vars]
         decision = evaluate_provision(
             judged,
             self._discovered_server_identities.get(name)
@@ -2132,6 +2162,12 @@ class GatewayTools:
             # What the gate refuses to start is not left running either: a
             # refresh during the start may have registered it without its key.
             needed = lookup.required or gone
+            if lookup.package is not None:
+                stored = getattr(current.config, "env", None) or {}
+                missing = [name for name in lookup.env_vars if name not in stored]
+                return config, self._package_keys_missing_lifecycle_output(
+                    name, lookup.package, missing, action="connect", prior_status=status
+                )
             others = self._other_credential_options(name)
             if needed and not self._check_any_api_key_available(others):
                 options = list(dict.fromkeys([*lookup.keys, *others]))
@@ -4945,6 +4981,70 @@ class GatewayTools:
         except CredentialUnavailableError:
             return False
 
+    @staticmethod
+    def _package_key_gap(
+        server_config: ServerConfig,
+    ) -> tuple[list[str], str | None] | None:
+        """The keys that a server which an agent registered still needs, and why
+        they cannot be read; ``None`` for any other server. Only what is stored for
+        its npm package counts."""
+        asked = found_server_keys(server_config)
+        if asked is None:
+            return None
+        try:
+            stored = package_key_values(server_config.package or "", asked)
+        except CredentialUnavailableError as exc:
+            return [], exc.reason
+        return [name for name in asked if name not in stored], None
+
+    @staticmethod
+    def _package_keys_missing_message(
+        server_name: str, package: str, missing: list[str]
+    ) -> str:
+        commands = "; ".join(
+            f"`{store_key_command(package, name)}`" for name in missing
+        )
+        return (
+            f"Server {operator_safe(server_name)} requires authentication. It needs "
+            f"keys that are stored for its npm package {operator_safe(package)}: "
+            f"{', '.join(missing)}. A key that is stored for another server or "
+            "exported does not count. Ask the user to run this in their own "
+            f"terminal, it asks for the value: {commands}. Then try again."
+        )
+
+    @staticmethod
+    def _package_key_next_step(server_name: str, missing: list[str]) -> str:
+        return (
+            f"gateway.auth_connect(server_name='{server_name}', "
+            f"env_var='{missing[0]}') if the user gives you the key. If the server "
+            "works without one of its keys, register it again with "
+            "gateway.register_discovered_server and only the env_vars it needs."
+        )
+
+    def _package_keys_missing_lifecycle_output(
+        self,
+        server_name: str,
+        package: str,
+        missing: list[str],
+        *,
+        action: Literal["connect", "disconnect", "restart"],
+        prior_status: str,
+    ) -> LifecycleServerOutput:
+        message = self._package_keys_missing_message(server_name, package, missing)
+        return self._lifecycle_output(
+            ok=False,
+            server=server_name,
+            action=action,
+            prior_status=prior_status,
+            message=message,
+            errors=[message],
+            missing_env_vars=missing,
+            auth_state="missing_auth",
+            auth_event="missing_credential",
+            auth_methods=["api_key"],
+            next_step=self._package_key_next_step(server_name, missing),
+        )
+
     def _hidden_key_hint(self, server_name: str) -> str:
         """Said where a server with a generic variable has no key, and a value in
         pmcp's own environment, which is none, hides one that is set below it."""
@@ -5475,6 +5575,14 @@ class GatewayTools:
         for key in self._auth_env_options(entry.name, env_var):
             if key not in availability_keys:
                 availability_keys.append(key)
+        available = self._server_key_available(entry.name, availability_keys)
+        if catalog_entry is None and package_registry(package) == "npm" and package:
+            # Registered, it gets only what is stored for its package.
+            try:
+                stored = package_key_values(package.identifier, env_vars)
+            except CredentialUnavailableError:
+                stored = {}
+            available = bool(env_vars) and set(env_vars) <= set(stored)
         off = self._registry_package_off(package)
         return CapabilityCandidate(
             name=entry.name,
@@ -5484,7 +5592,7 @@ class GatewayTools:
             approve_command=off and off.approve_command,
             reasoning=entry.description or "MCP Registry candidate",
             requires_api_key=bool(auth_vars),
-            api_key_available=self._server_key_available(entry.name, availability_keys),
+            api_key_available=available,
             env_var=env_var,
             is_running=False,
             source="registry",
@@ -5881,7 +5989,33 @@ class GatewayTools:
                         source,
                     )
 
-            if requires_credential(server_config) and server_config.env_var:
+            gap = self._package_key_gap(server_config)
+            if gap is not None:
+                missing, unavailable = gap
+                if action != "disconnect" and unavailable is not None:
+                    return (
+                        None,
+                        self._credential_unavailable_lifecycle_output(
+                            server_name,
+                            unavailable,
+                            action=action,
+                            prior_status=prior_status,
+                        ),
+                        source,
+                    )
+                if action != "disconnect" and missing:
+                    return (
+                        None,
+                        self._package_keys_missing_lifecycle_output(
+                            server_name,
+                            server_config.package or "",
+                            missing,
+                            action=action,
+                            prior_status=prior_status,
+                        ),
+                        source,
+                    )
+            elif requires_credential(server_config) and server_config.env_var:
                 auth_env_options = self._auth_env_options(
                     server_name, server_config.env_var
                 )
@@ -6034,11 +6168,6 @@ class GatewayTools:
         next_step = f"gateway.auth_connect(server_name='{name}')"
         if config.credential_lookup is None or entry is None:
             return next_step
-        if config.credential_lookup.discovered:
-            return (
-                f"{next_step}. If the server works without the key, register it "
-                "again with gateway.register_discovered_server without env_vars."
-            )
         if entry.api_key_optional_when and not entry.url:
             variable = entry.api_key_optional_when[0]
             declaration = f"`server_env: {{{name}: {{{variable}: <value>}}}}`"
@@ -7149,7 +7278,32 @@ class GatewayTools:
             )
 
         # Check API key if required
-        if requires_credential(server_config) and server_config.env_var:
+        gap = self._package_key_gap(server_config)
+        if gap is not None:
+            missing, unavailable = gap
+            if unavailable is not None:
+                return self._credential_unavailable_provision_output(
+                    server_name, unavailable
+                )
+            if missing:
+                return ProvisionOutput(
+                    ok=False,
+                    server=server_name,
+                    status="failed",
+                    message=self._package_keys_missing_message(
+                        server_name, server_config.package or "", missing
+                    ),
+                    needs_api_key=True,
+                    env_var=missing[0],
+                    auth_required=True,
+                    auth_mode="api_key",
+                    auth_methods=["api_key"],
+                    missing_env_vars=missing,
+                    auth_state="missing_auth",
+                    next_step=self._package_key_next_step(server_name, missing),
+                    feedback_hint=self._feedback_hint(),
+                )
+        elif requires_credential(server_config) and server_config.env_var:
             auth_env_options = self._auth_env_options(
                 server_name, server_config.env_var
             )
@@ -7589,25 +7743,19 @@ class GatewayTools:
 
         manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
-        # Resolve the server's declared credential variable from both the
-        # manifest and the discovered-server registry: discovered servers
-        # (register_discovered_server) never land in the manifest, so relying on
-        # manifest.get_server alone would break their register→auth→provision
-        # flow.
+        found = self._discovered_server_configs.get(server_name)
+        if (
+            found is not None
+            and server_config is None
+            and server_name not in configured
+        ):
+            return await self._store_package_key(
+                parsed, found, parsed.credential, audit_started_at
+            )
         declared_env_var = server_config.env_var if server_config else None
         declared_storage_key = (
             credential_storage_key(server_config) if server_config else None
         )
-        # Which lookup supplied the declared name, never a field on the config:
-        # a discovered config's names are agent-chosen (see the allowlist check
-        # below).
-        from_discovered = False
-        if declared_env_var is None:
-            discovered = self._discovered_server_configs.get(server_name)
-            if discovered is not None:
-                from_discovered = True
-                declared_env_var = discovered.env_var
-                declared_storage_key = credential_storage_key(discovered)
         entry = configured.get(server_name)
         header_vars = collect_remote_header_env_vars(
             getattr(entry.config if entry else server_config, "headers", None)
@@ -7661,23 +7809,14 @@ class GatewayTools:
         # declared) is permitted; loader-influencing variables such as
         # LD_PRELOAD / NODE_OPTIONS / PATH / PYTHON* are refused outright.
         #
-        # A discovered server's names are held to the allowlist as well, the
-        # declared one included: registration refuses a disallowed name, but
-        # this door must not trust the config registration left, and with no
-        # declared name any credential-shaped override passed -- including
-        # NPM_CONFIG__AUTH, which the pinned `npx -y` spawn would then read
-        # (Consiliency/pmcp#230).
-        #
         # The same rule a repository file is held to (env_store.
         # repository_may_supply) applies on top: the value lands in a store pmcp
         # loads into its own environment, so pmcp's own variables, `*_proxy` in
         # any case and the package-manager families are refused here too
         # (Consiliency/pmcp#372 round 5).
-        if (
-            not env_var_allowed(env_var, declared_storage_key)
-            or (from_discovered and not discovered_env_var_allowed(env_var))
-            or not repository_may_supply(env_var)
-        ):
+        if not env_var_allowed(
+            env_var, declared_storage_key
+        ) or not repository_may_supply(env_var):
             self._audit(
                 method="gateway.auth_connect",
                 action="auth_connect",
@@ -7898,6 +8037,124 @@ class GatewayTools:
             message=message,
             approve_command=off and off.approve_command,
             env_var=env_var,
+            env_path=str(path),
+            next_step=next_step,
+        )
+
+    async def _store_package_key(
+        self,
+        parsed: AuthConnectInput,
+        server: ServerConfig,
+        credential: str,
+        started_at: float,
+    ) -> AuthConnectOutput:
+        """``gateway.auth_connect`` for a server that an agent registered.
+
+        The key is stored for the server's npm package, under one of the names
+        the registration declared. What is stored or exported under the plain
+        name is neither read nor written.
+        """
+        name = parsed.server_name
+        package = server.package or ""
+        asked = found_server_keys(server) or {}
+        variable = parsed.env_var or (next(iter(asked)) if len(asked) == 1 else None)
+
+        def refuse(message: str, env_var: str | None = None) -> AuthConnectOutput:
+            self._audit(
+                method="gateway.auth_connect",
+                action="auth_connect",
+                outcome="refused",
+                started_at=started_at,
+                server_name=name,
+                auth_state="missing_auth",
+                auth_event="policy_denied",
+                error=message,
+            )
+            return AuthConnectOutput(
+                ok=False,
+                server=name,
+                message=message,
+                auth_state="missing_auth",
+                env_var=env_var,
+            )
+
+        shown = f"Server {operator_safe(name)} (npm package {operator_safe(package)})"
+        if not asked:
+            return refuse(
+                f"{shown} was registered without env_vars, so it gets no key. If it "
+                "needs one, register it again with its name in env_vars."
+            )
+        if variable is None or variable not in asked:
+            # The caller's rejected value is described, not echoed (rev 12).
+            what = (
+                "asks for more than one key; pass env_var"
+                if variable is None
+                else f"does not ask for that env var ({describe_value(variable)}); "
+                "nothing was stored. Pass one of these as env_var"
+            )
+            return refuse(f"{shown} {what}: {', '.join(asked)}.")
+        command = store_key_command(package, variable)
+        if parsed.scope != "user":
+            return refuse(
+                f"Refusing to store {variable}: a key for a server that was found and "
+                "registered is stored only in the user's store. Use scope='user', or "
+                f"ask the user to run `{command}`.",
+                variable,
+            )
+        if is_reference_shaped(credential) or "${" in credential:
+            return refuse(
+                f"Refusing to store {variable}: a server that was found and registered "
+                "gets no secret reference (op://...) and no value with '${'. Ask the "
+                f"user to store the key itself with `{command}`.",
+                variable,
+            )
+        try:
+            stored_as = asked[variable]
+            validate_env_entry(stored_as, credential)
+            check_store_write(
+                "user", resolve_scope_path("user"), {stored_as: credential}
+            )
+            async with self._auth_connect_lock("user") as lock:
+                path = self._write_secret("user", stored_as, credential, lock)
+            missing, _unavailable = self._package_key_gap(server) or ([], None)
+        except (ValueError, OSError) as exc:
+            # As the plain branch of ``auth_connect``: value-free, the file's name only.
+            store_name = scope_store_name("user")
+            if isinstance(exc, HomeInsideCheckoutError) and home_is_unknown():
+                return refuse(f"refusing to write {store_name}: {HOME_UNKNOWN}")
+            if isinstance(exc, (OSError, UnicodeDecodeError)):
+                return refuse(store_refusal(Path(store_name), exc))
+            return refuse(exception_text(exc))
+        self._audit(
+            method="gateway.auth_connect",
+            action="auth_connect",
+            outcome="success",
+            started_at=started_at,
+            server_name=name,
+            auth_state="none",
+            auth_event="credential_stored",
+        )
+        message = (
+            f"Stored {variable} for the npm package {operator_safe(package)}. Only a "
+            "server that runs this package gets it."
+        )
+        if missing:
+            message += f" Still missing: {', '.join(missing)}."
+            next_step = self._package_key_next_step(name, missing)
+        elif self._client_manager.is_server_online(name):
+            message += (
+                " The server still runs with the key it was started with. Call "
+                "gateway.restart_server to use the new one."
+            )
+            next_step = f"gateway.restart_server(server_name='{name}')"
+        else:
+            message += " You can now call gateway.connect_server."
+            next_step = f"gateway.connect_server(server_name='{name}')"
+        return AuthConnectOutput(
+            ok=True,
+            server=name,
+            message=message,
+            env_var=variable,
             env_path=str(path),
             next_step=next_step,
         )
@@ -8983,18 +9240,7 @@ class GatewayTools:
         # would approve this version and run `latest`.
         install_command = ["npx", "-y", spec]
 
-        requires_api_key = len(parsed.env_vars) > 0
-        # Primary env var used for availability checks and auth_connect prompt
-        env_var = parsed.env_vars[0] if parsed.env_vars else None
-        # Build instructions for any additional required env vars
-        extra_vars = parsed.env_vars[1:] if len(parsed.env_vars) > 1 else []
-        env_instructions: str | None = None
-        if extra_vars:
-            vars_list = ", ".join(f"${v}" for v in extra_vars)
-            env_instructions = (
-                f"Also export {vars_list} in the shell that starts pmcp; "
-                "gateway.auth_connect stores only the first."
-            )
+        asked = list(dict.fromkeys(parsed.env_vars))
 
         server_config = ServerConfig(
             name=server_name,
@@ -9008,16 +9254,16 @@ class GatewayTools:
             },
             command="npx",
             args=["-y", spec],
-            requires_api_key=requires_api_key,
-            env_var=env_var,
-            env_instructions=env_instructions,
+            requires_api_key=bool(asked),
+            env_var=asked[0] if asked else None,
+            package_env_vars=asked,
             package=package,
             declared_capabilities=["discovered"],
             discovery_diagnostics=[
                 "registered_discovery_metadata_is_read_only_until_provisioned"
             ],
-            # Agent-registered: never a consumer of a resolved op:// reference
-            # (Consiliency/pmcp#487, #499 r1 N3); plain values as before.
+            # Agent-registered: it gets only the keys stored for its package, and
+            # never a resolved op:// reference (Consiliency/pmcp#487, #499 r1 N3).
             entry_origin="discovered",
         )
         self._discovered_server_configs[server_name] = server_config
@@ -9038,7 +9284,14 @@ class GatewayTools:
         approval_note = (
             ""
             if preview.allowed
-            else f" Provisioning will be refused until an operator acts: {preview.remedy}"
+            else _with_asked_keys(
+                " Provisioning will be refused until an operator acts:"
+                if not preview.keys
+                else " Provisioning will be refused until an operator acts. To approve "
+                "it, run:",
+                preview.keys,
+            )
+            + f" {preview.remedy}"
         )
 
         return RegisterDiscoveredServerOutput(

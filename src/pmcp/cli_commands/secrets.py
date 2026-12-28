@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
@@ -42,11 +43,25 @@ from pmcp.manifest.loader import (
     markings,
     usable_lookup,
 )
+from pmcp.package_approvals import list_package_approvals
+from pmcp.package_keys import (
+    describe_storage_name,
+    is_package_key_name,
+    storage_name,
+    store_key_command,
+)
 from pmcp.remote_auth import collect_remote_header_env_vars
+from pmcp.secret_refs import is_reference_shaped
+from pmcp.trust_store import TrustStoreError
 from pmcp.types import (
     LocalMcpServerConfig,
     RemoteMcpServerConfig,
     ResolvedServerConfig,
+)
+from pmcp.validation import (
+    discovered_env_var_allowed,
+    discovered_env_var_refusal_reason,
+    is_valid_package_name,
 )
 
 ENV_REF_PATTERN = re.compile(
@@ -505,11 +520,95 @@ def gateway_reference_refusal(
     return None
 
 
+def package_key_refusal(args: argparse.Namespace) -> str | None:
+    """Why ``pmcp secrets set NAME --package PKG`` stores nothing, whatever the
+    value is, or ``None``. Also ``None`` without ``--package``."""
+    package = getattr(args, "package", None)
+    if package is None:
+        return None
+    if not is_valid_package_name(package):
+        return "--package takes the name of an npm package, without a version"
+    if args.scope != "user":
+        return "a key for a package is stored only in the user's store (--scope user)"
+    if not discovered_env_var_allowed(args.key):
+        return (
+            "this is not a name a package may ask a key for "
+            f"({discovered_env_var_refusal_reason(args.key)})"
+        )
+    return None
+
+
+async def _set_package_key(args: argparse.Namespace) -> dict[str, object]:
+    """Store one key for an npm package that an agent found (``--package``)."""
+    refusal = package_key_refusal(args)
+    if refusal is None and not is_usable_credential_value(args.value):
+        refusal = "the value is empty or an unfilled placeholder"
+    elif refusal is None and (is_reference_shaped(args.value) or "${" in args.value):
+        refusal = (
+            "a package that an agent found gets no secret reference (op://...) and no "
+            "value with '${'; store the key itself"
+        )
+    answer: dict[str, object] = {"ok": False, "command": "secrets.set", "scope": "user"}
+    if refusal is not None:
+        return {**answer, "error": f"nothing was stored: {refusal}"}
+    name = storage_name(args.package, args.key)
+    path = Path(scope_store_name("user"))
+    try:
+        path = resolve_scope_path("user")
+        validate_env_entry(name, args.value)
+        check_store_write("user", path, {name: args.value})
+        with scope_write_lock("user", path) as lock:
+            changed = read_store_for_update("user", path).get(name) != args.value
+            path = set_env_value("user", name, args.value, held=lock)
+    except (OSError, ValueError) as exc:
+        return {**answer, "error": store_refusal(path, exc)}
+    return {
+        **answer,
+        "ok": True,
+        "path": str(path),
+        "package": args.package,
+        "key": args.key,
+        "changed": changed,
+        "value": _mask(args.value),
+    }
+
+
+def _package_keys(stored: Iterable[str]) -> list[dict[str, object]]:
+    """The keys of packages that an agent found, to show: those in the user's
+    store, and those an approval names. Never a value."""
+    try:
+        approvals = list_package_approvals()
+    except (TrustStoreError, OSError):
+        approvals = []  # `pmcp trust list-packages` says why
+    packages = {rec.name for rec in approvals}
+    held = {
+        describe_storage_name(name, packages)
+        for name in stored
+        if is_package_key_name(name)
+    }
+    named = {(rec.name, key) for rec in approvals for key in rec.env_vars or ()}
+    return [
+        {
+            "package": package,
+            "key": key,
+            "stored": (package, key) in held,
+            **(
+                {}
+                if (package, key) in held
+                else {"command": store_key_command(package, key)}
+            ),
+        }
+        for package, key in sorted(held | named)
+    ]
+
+
 async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
     """Set one secret in user or project PMCP env file."""
     from pmcp.env_store import is_pmcp_environment_name
-    from pmcp.secret_refs import is_op_control_name, is_reference_shaped
+    from pmcp.secret_refs import is_op_control_name
 
+    if getattr(args, "package", None) is not None:
+        return await _set_package_key(args)
     project = getattr(args, "project", None)
     path = Path(scope_store_name(args.scope))
     # ``gateway_url``, when a gateway was asked: in every answer after that.
@@ -624,12 +723,16 @@ async def run_secrets_sync(args: argparse.Namespace) -> dict[str, object]:
     # Secret references and the 1Password control names never move between
     # stores (Consiliency/pmcp#487 plan 3.1, 3.2.5): a reference is written
     # only by `pmcp secrets set --scope user`, behind the gateway's gate.
-    from pmcp.secret_refs import is_op_control_name, is_reference_shaped
+    from pmcp.secret_refs import is_op_control_name
 
     reference_refused = sorted(
         key
         for key, value in source_values.items()
-        if is_op_control_name(key) or is_reference_shaped(value)
+        # Nor a key of a package that an agent found: only the user's store
+        # counts for one.
+        if is_op_control_name(key)
+        or is_reference_shaped(value)
+        or is_package_key_name(key)
     )
     for key in reference_refused:
         source_values.pop(key, None)
@@ -798,7 +901,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "user_scope": {
             "path": str(user_path),
             "exists": user_path.exists(),
-            "keys": sorted(user_values.keys()),
+            "keys": sorted(k for k in user_values if not is_package_key_name(k)),
         },
         "project_scope": {
             "path": str(project_path),
@@ -817,6 +920,9 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             if _available(k) and k not in missing_keys
         ),
         "missing_keys": missing_keys,
+        # The keys of packages that an agent found. One that is not stored is not
+        # "missing": the package may not be in use.
+        "package_keys": _package_keys(user_values),
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).
         "unavailable_keys": dict(sorted(unavailable_required.items())),
         # Why, and what to write.

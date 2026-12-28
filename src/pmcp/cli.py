@@ -47,6 +47,7 @@ from pmcp.cli_commands.secrets import (
     NoHealthReport,
     fetch_gateway_health,
     queried_gateway_url,
+    package_key_refusal,
     run_secrets_check,
     run_secrets_set,
     run_secrets_sync,
@@ -75,7 +76,13 @@ from pmcp.env_store import (
     serve_project_root,
     record_pmcp_introduced_keys,
 )
-from pmcp.validation import is_valid_package_version, parse_package_spec
+from pmcp.package_keys import store_key_command
+from pmcp.validation import (
+    discovered_env_var_allowed,
+    discovered_env_var_refusal_reason,
+    is_valid_package_version,
+    parse_package_spec,
+)
 from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import DEFAULT_CACHE_DIR
 from pmcp.parsing import load_json, load_json_file
@@ -938,8 +945,15 @@ Used only when the flag is not given:
     secrets_set_parser.add_argument(
         "--scope",
         choices=["user", "project"],
-        default="project",
-        help="Where to store the secret (default: project)",
+        default=None,
+        help="Where to store the secret (default: project; with --package: user)",
+    )
+    secrets_set_parser.add_argument(
+        "--package",
+        metavar="PKG",
+        default=None,
+        help="Store it for this npm package, which an agent found and registered. "
+        "Only a server that runs the package gets it",
     )
     secrets_set_parser.add_argument(
         "--project",
@@ -1172,6 +1186,12 @@ Used only when the flag is not given:
         "spec",
         help="Package and exact resolved version, e.g. @scope/server@1.2.3",
     )
+    trust_approve_package_parser.add_argument(
+        "--keys",
+        metavar="NAME[,NAME...]",
+        default=None,
+        help="The variables the package may ask a key for (default: none)",
+    )
 
     trust_subparsers.add_parser(
         "list-packages",
@@ -1214,6 +1234,9 @@ Used only when the flag is not given:
     args = parser.parse_args()
     if args.command == "doctor" and args.probe is None and (args.config or args.policy):
         parser.error("doctor --config and --policy require --probe")
+    if args.command == "secrets" and args.secrets_command == "set":
+        if args.scope is None:
+            args.scope = "project" if args.package is None else "user"
     if args.log_level is None:
         args.log_level = _default_log_level(args.command)
     return args
@@ -3832,12 +3855,27 @@ def _run_trust_approve_package(args: argparse.Namespace) -> None:
     from pmcp.manifest.package_identity import NPM_REGISTRY, PackageIdentity
 
     name, version = _exact_package_spec(args.spec)
+    keys = [] if args.keys is None else [k.strip() for k in args.keys.split(",")]
+    for key in keys:
+        if not discovered_env_var_allowed(key):
+            raise ValueError(
+                f"--keys: {operator_safe(key)} is not a name a package may ask a key "
+                f"for ({discovered_env_var_refusal_reason(key)}); nothing was stored"
+            )
     rec = package_approvals.approve_package(
         PackageIdentity(
             registry=NPM_REGISTRY, name=name, resolved_version=version, integrity=None
-        )
+        ),
+        keys,
     )
     print(f"Approved {rec.registry} package {rec.name}@{rec.resolved_version}")
+    if not rec.env_vars:
+        print("  for no keys: a server that asks for one is refused")
+        return
+    print(f"  It may ask for these keys: {', '.join(rec.env_vars)}")
+    print("  It gets only values that are stored for this package. To store one:")
+    for key in rec.env_vars:
+        print(f"    {store_key_command(rec.name, key)}")
 
 
 def _run_trust_list_packages(args: argparse.Namespace) -> None:
@@ -3852,7 +3890,12 @@ def _run_trust_list_packages(args: argparse.Namespace) -> None:
         print(
             f"{rec.decision:<8}  {rec.recorded_at.isoformat()}  "
             f"{rec.registry}:{rec.name}@{rec.resolved_version}  "
-            f"{rec.integrity or '-'}"
+            f"{rec.integrity or '-'}  keys: "
+            + (
+                "not recorded"
+                if rec.env_vars is None
+                else ", ".join(rec.env_vars) or "none"
+            )
         )
 
 
@@ -4003,7 +4046,9 @@ def _resolve_secret_set_value(args: argparse.Namespace) -> str:
         line = sys.stdin.readline()
         return line.rstrip("\r\n")
 
-    return getpass.getpass(f"Enter value for {args.key}: ")
+    package = getattr(args, "package", None)
+    whose = f" (npm package {operator_safe(package)})" if package else ""
+    return getpass.getpass(f"Enter value for {args.key}{whose}: ")
 
 
 def _is_elicitation(provision: dict[str, object]) -> bool:
@@ -4602,7 +4647,9 @@ def main() -> None:
             getattr(args, "command", None) == "secrets"
             and getattr(args, "secrets_command", None) == "set"
         ):
-            args.value = _resolve_secret_set_value(args)
+            # A command that is refused anyway asks for nothing.
+            refused = package_key_refusal(args) is not None
+            args.value = "" if refused else _resolve_secret_set_value(args)
 
         asyncio.run(async_main(args))
     except KeyboardInterrupt:

@@ -5272,6 +5272,7 @@ class ClientManager:
             _secret_refs.apply_overlay(local_config.env, overlay),
             self._project_root,
             withheld=config.withheld_env,
+            found=config.found,
         )
         del overlay
         # The exact value this child is given, for the provider check.
