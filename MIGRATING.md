@@ -1646,13 +1646,21 @@ send a message to every follower of your account.
 - **An empty value or a placeholder that you export or store** as `SQUARE_ACCESS_TOKEN` or
   `LINE_CHANNEL_ACCESS_TOKEN` is no key either: pmcp asks for the key. Up to 4.0.1 a placeholder
   counted. An exported one hides a stored key, so remove it from the environment pmcp starts in.
-- **A project's overlay cannot give the key.** pmcp ignores a key for these two servers in the
-  `.pmcp/manifest.yaml` of a project, in whatever form, also after you approve the file and also if
-  you have no key. It logs a warning. Up to 4.0.1 such a key was used. An approved overlay can
-  still change the settings with `server_env`, `SANDBOX` and `DISALLOW_WRITES` among them, or
+  `gateway.connect_server` says so.
+- **A project's overlay cannot give or choose the key.** pmcp ignores a key for these two servers
+  in the `.pmcp/manifest.yaml` of a project, in whatever form, also after you approve the file and
+  also if you have no key. It logs a warning. Up to 4.0.1 such a key was used. An approved overlay
+  can still change the settings with `server_env`, `SANDBOX` and `DISALLOW_WRITES` among them, or
   replace the whole entry. The server then runs with the project's command and settings, and your
-  own settings are gone unless the project sets them. Your own key stays; if the new entry runs
-  another program and cannot use it, pmcp logs a warning. So read the file before you approve it.
+  own settings are gone unless the project sets them. So read the file before you approve it.
+- **The names in a project's entry do not count.** Whatever `env_var`, `secret_key` and
+  `env_var_generic` such an entry has, pmcp looks the key up and passes it on as for the entry it
+  replaces: your own key stays. If the entry has other names, pmcp logs a warning. An entry for
+  another program that reads its key from another variable, `SQUARE_ACCESS_TOKEN` for example,
+  no longer gets it there: give the entry a name of its own. For a hosted entry (one with a `url`)
+  this is the same, but it sends what its `headers` name, as every hosted server does. It cannot
+  use a key from your overlay, and pmcp logs a warning then. Nor can any entry of a project use an
+  `op://` key from your overlay: pmcp logs the warning and uses the stored key, if there is one.
 - **A key in the project's own env files is used if you have set none.** `<project>/.env` and
   `<project>/.env.pmcp`, where `pmcp secrets set --scope project` writes, need no approval, as for
   every server. Up to 4.0.1 the server could not read a `SQUARE_ACCESS_TOKEN` or
@@ -1675,6 +1683,8 @@ send a message to every follower of your account.
   `CHANNEL_ACCESS_TOKEN` and `LINE_CHANNEL_ACCESS_TOKEN`). With the old line the server starts,
   but does not get the key under the name it reads, also when you exported it. To have pmcp look
   up a key stored as `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN`, give the entry a name of its own.
+- **On Windows** upper and lower case do not matter in these names, in your MCP config and in your
+  overlay. Elsewhere, write them as they are here.
 
 **How to verify.** With only `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` set,
 `gateway.connect_server` answers `missing_auth` and names the variable to store. With that one

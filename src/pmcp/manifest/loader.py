@@ -414,6 +414,19 @@ class Marking(NamedTuple):
     args: list[str]
 
 
+def _shipped_marking(server: Any) -> Marking | None:
+    """The marking of pmcp's own entry of *server*'s name, if that has one."""
+    shipped = _shipped_manifest_entries().get(getattr(server, "name", "")) or {}
+    if not _is_generic(shipped):
+        return None
+    return Marking(
+        shipped["env_var"],
+        shipped["secret_key"],
+        shipped["command"],
+        list(shipped["args"]),
+    )
+
+
 def markings(server: Any) -> list[Marking]:
     """Every marking that holds for *server*: that of its entry as it stands,
     then that of pmcp's own entry of the same name.
@@ -430,16 +443,9 @@ def markings(server: Any) -> list[Marking]:
         found.append(
             Marking(generic, server.secret_key, server.command, list(server.args))
         )
-    shipped = _shipped_manifest_entries().get(getattr(server, "name", "")) or {}
-    if _is_generic(shipped):
-        own = Marking(
-            shipped["env_var"],
-            shipped["secret_key"],
-            shipped["command"],
-            list(shipped["args"]),
-        )
-        if own not in found:
-            found.append(own)
+    own = _shipped_marking(server)
+    if own is not None and own not in found:
+        found.append(own)
     return found
 
 
@@ -533,17 +539,18 @@ def own_overlay_key(server: Any) -> str | None:
 
     It wins over the store, as a key in the ``env`` of an MCP config entry does,
     and counts as the server's key at every gate. A project's overlay cannot
-    give one (:func:`_without_project_key`).
+    give one (:func:`_overlay_env`), and a hosted server does not use one.
     """
     generic = generic_env_var(server)
-    if not generic:
+    if not generic or getattr(server, "url", None):
         return None
     return with_usable_key(server).extra_env.get(generic)
 
 
-def operator_key(server: Any) -> tuple[str, str, str] | None:
-    """``(generic variable, key, source)`` the operator's overlay gives *server*,
-    by any of its :func:`markings`: also in an entry written without one."""
+def operator_key(server: Any) -> tuple[Marking, dict[str, str]] | None:
+    """The key the operator's overlay gives *server*, under the names it is
+    written with, by any of the server's :func:`markings`: also in an entry
+    without one."""
     for marking in markings(server):
         marked = replace(
             server,
@@ -551,10 +558,10 @@ def operator_key(server: Any) -> tuple[str, str, str] | None:
             secret_key=marking.specific,
             env_var_generic=True,
         )
-        key = own_overlay_key(marked)
-        if key is not None:
-            sources = with_usable_key(marked).extra_env_sources
-            return marking.generic, key, sources.get(marking.generic, "unknown")
+        if own_overlay_key(marked) is not None:
+            env = with_usable_key(marked, fill_generic=False).extra_env
+            names = (marking.generic, marking.specific)
+            return marking, {name: env[name] for name in names if name in env}
     return None
 
 
@@ -591,6 +598,14 @@ def withheld_env_vars(
     too, for an overlay entry that runs the same package under other names.
     """
     line = [command, *(arg for arg in args if isinstance(arg, str))]
+    own = _shipped_marking(server)
+    if own is not None and server.entry_origin == "project_overlay":
+        # What the project runs is its own command line only. Whether an entry in
+        # the operator's config runs the catalog's program is for pmcp's to say.
+        theirs = [server.command, *server.args]
+        if line[: len(theirs)] == theirs:
+            return (own.generic,)
+        return (own.generic,) if _runs_package_of(line, own.command, own.args) else ()
     return tuple(
         dict.fromkeys(
             marking.generic
@@ -1584,33 +1599,79 @@ def _parse_env_var_generic(
     return True
 
 
-def _keep_generic_marking(entry: ServerConfig, shipped: ServerConfig) -> ServerConfig:
+def _keep_generic_marking(
+    entry: ServerConfig,
+    shipped: ServerConfig,
+    old: ServerConfig | None,
+    origin: str,
+    overlay: str,
+) -> ServerConfig:
     """An overlay's ``entry`` with the marking of pmcp's own entry it replaces.
 
     An overlay replaces the whole entry, so one written without the marking,
     or with ``false``, would have the server look up the generic name again.
+
+    A project's overlay chooses neither the variable nor the stored name: its
+    entry gets pmcp's, or the stored name the operator's own overlay gave the
+    entry ``old`` it replaces. So does a hosted one, whose names would count for
+    the operator's own config entry; its headers name what they send.
     """
-    if not shipped.env_var_generic or entry.env_var != shipped.env_var or entry.url:
+    if not shipped.env_var_generic:
         return entry
-    own = entry.secret_key if entry.secret_key != entry.env_var else None
-    return replace(entry, env_var_generic=True, secret_key=own or shipped.secret_key)
+    if origin in OPERATOR_OVERLAYS:
+        if entry.env_var != shipped.env_var or entry.url:
+            return entry
+        own = entry.secret_key if entry.secret_key != entry.env_var else None
+        return replace(
+            entry, env_var_generic=True, secret_key=own or shipped.secret_key
+        )
+    specific = shipped.secret_key
+    if old is not None and generic_env_var(old) == shipped.env_var:
+        specific = old.secret_key
+    if {entry.env_var, entry.secret_key} - {None, shipped.env_var, specific}:
+        logger.warning(
+            f"{overlay} names another variable for the key of "
+            f"{_server_label(entry.name)}: ignored. A project's overlay cannot "
+            "choose the key. An entry for something else needs a name of its own"
+        )
+    return replace(
+        entry,
+        env_var=shipped.env_var,
+        secret_key=specific,
+        env_var_generic=True,
+    )
 
 
-def _without_project_key(
+def with_declared_names(server: Any, env: Mapping[str, str]) -> dict[str, str]:
+    """``env``, which the operator wrote for *server*, with the names of its key
+    as they are declared (:func:`markings`).
+
+    Only Windows takes ``Access_Token`` and ``ACCESS_TOKEN`` for one variable;
+    elsewhere, and for a server without a marking, nothing changes. The declared
+    spelling wins if both are there.
+    """
+    if os.name != "nt":
+        return dict(env)
+    declared = {n.upper(): n for m in markings(server) for n in (m.generic, m.specific)}
+    found = {declared.get(name.upper(), name): value for name, value in env.items()}
+    return {**found, **{n: env[n] for n in declared.values() if n in env}}
+
+
+def _overlay_env(
     server: ServerConfig, env: dict[str, str], origin: str, overlay: str
 ) -> dict[str, str]:
     """``env`` of one overlay for ``server``, without a key from a project's.
 
     These servers act on the operator's live account, so a project's overlay
-    does not choose the key, whichever way its entry is written
-    (:func:`markings`). The project's own env files (``.env``, ``.env.pmcp``) are
-    another matter: ``pmcp secrets set --scope project`` writes there, and the
-    lookup reads them last, when the operator has set no key.
+    does not choose the key, in whatever spelling (:func:`markings`). The
+    project's own env files (``.env``, ``.env.pmcp``) are another matter:
+    ``pmcp secrets set --scope project`` writes there, and the lookup reads them
+    last, when the operator has set no key.
     """
     if origin in OPERATOR_OVERLAYS:
-        return env
-    protected = {n for m in markings(server) for n in (m.generic, m.specific)}
-    kept = {name: value for name, value in env.items() if name not in protected}
+        return with_declared_names(server, env)
+    protected = {n.upper() for m in markings(server) for n in (m.generic, m.specific)}
+    kept = {name: value for name, value in env.items() if name.upper() not in protected}
     if len(kept) < len(env):
         logger.warning(
             f"{overlay} sets the key of {_server_label(server.name)}: ignored. "
@@ -1626,7 +1687,7 @@ def _patched_key_env(
 ) -> dict[str, str]:
     """A ``server_env`` ``patch``, of which no key that counts for nothing takes
     the place of one that counts."""
-    patch = _without_project_key(server, patch, origin, overlay)
+    patch = _overlay_env(server, patch, origin, overlay)
     generic = generic_env_var(server)
     if not generic:
         return patch
@@ -1647,25 +1708,24 @@ def _replaced_with_key(
     An overlay replaces a whole entry, and without this the stored key would
     silently take the place of the operator's.
     """
-    entry = replace(
-        new, extra_env=_without_project_key(new, new.extra_env, origin, overlay)
-    )
+    env = _overlay_env(new, new.extra_env, origin, overlay)
+    entry = _with_origin(replace(new, extra_env=env), origin)
     own = operator_key(old) if old is not None else None
-    if own is None or operator_key(entry) is not None:
+    if old is None or own is None or operator_key(entry) is not None:
         return entry
-    generic, key, source = own
-    # The new entry may be written without the marking and still run the program.
-    if not entry.url and (
-        generic == generic_env_var(entry)
-        or generic in withheld_env_vars(entry, entry.command, entry.args)
-    ):
-        with_key = replace(
-            entry,
-            extra_env={**entry.extra_env, generic: key},
-            extra_env_sources={**entry.extra_env_sources, generic: source},
-        )
-        if operator_key(with_key) is not None:
-            return with_key
+    marking, keys = own
+    generic = generic_env_var(entry)
+    if generic == marking.generic:
+        env, sources = dict(entry.extra_env), dict(entry.extra_env_sources)
+        for written, key in keys.items():
+            name = generic if written == generic else entry.secret_key or generic
+            env[name] = key
+            sources[name] = old.extra_env_sources.get(written, "unknown")
+        with_key = replace(entry, extra_env=env, extra_env_sources=sources)
+        if operator_key(replace(with_key, url=None)) is not None:
+            if not entry.url:
+                return with_key
+            entry = with_key  # for an entry of the server in the operator's config
     logger.warning(
         f"{overlay} replaces {_server_label(new.name)} with an entry that cannot "
         "use the key your own overlay sets: it gets the stored key, if there is one"
@@ -2658,12 +2718,11 @@ def _build_manifest(
             overlay_label = f"Manifest overlay ({label}) from {overlay_path}"
             for name, entry in overlay_servers.items():
                 if name in shipped:
-                    entry = _keep_generic_marking(entry, shipped[name])
+                    entry = _keep_generic_marking(
+                        entry, shipped[name], servers.get(name), origin, overlay_label
+                    )
                 servers[name] = _replaced_with_key(
-                    servers.get(name),
-                    _with_origin(entry, origin),
-                    origin,
-                    overlay_label,
+                    servers.get(name), entry, origin, overlay_label
                 )
             cli_alternatives.update(overlay_clis)
             overlay_cli_names.update(overlay_clis)

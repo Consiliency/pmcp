@@ -763,11 +763,12 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "required_by_server": required_by_server,
         "auth_metadata_by_server": auth_metadata_by_server,
         # Every name the stores hold or a server requires, that the runtime's
-        # lookup would answer -- an exported credential counts.
+        # lookup would answer -- an exported credential counts, and what is
+        # listed as missing does not.
         "available_keys": sorted(
             k
             for k in set(user_values) | set(project_values) | set(required_keys)
-            if _available(k)
+            if _available(k) and k not in missing_keys
         ),
         "missing_keys": missing_keys,
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).

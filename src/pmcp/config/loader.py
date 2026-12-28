@@ -1682,6 +1682,7 @@ def load_configs(
         generic_env_var,
         own_overlay_key,
         usable_key_env,
+        with_declared_names,
         withheld_env_vars,
     )
     from pmcp.secret_refs import is_reference_shaped
@@ -1748,7 +1749,8 @@ def load_configs(
         generic = generic_env_var(listed)
         if not generic or not isinstance(config, LocalMcpServerConfig):
             return
-        if generic in usable_key_env(listed, config.env or {}, resolves=True):
+        env = with_declared_names(listed, config.env or {})
+        if generic in usable_key_env(listed, env, resolves=True):
             used = next((c.source for c in configs if c.name == name), "other")
             _report_unusable(
                 f"The entry '{display_safe(name)}' in {path} sets a key and is not "
@@ -1822,6 +1824,9 @@ def load_configs(
             # entry long before this point.
             unavailable: str | None = None
             listed = manifest_servers.get(name) if manifest_servers else None
+            if normalized.env:
+                env = with_declared_names(listed, normalized.env)
+                normalized = normalized.model_copy(update={"env": env})
             opted_in = _opted_in(name, normalized, source)
             note_dropped_reference(name, normalized, listed, opted_in, path)
             normalized, listed, fills = _settle_own_key(

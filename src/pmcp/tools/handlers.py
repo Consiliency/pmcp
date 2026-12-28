@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import os
 import re
@@ -135,6 +135,7 @@ from pmcp.env_store import (
     bind_project_root,
     check_store_write,
     child_process_env,
+    credential_layers,
     credential_unavailable_reason,
     credential_value,
     env_origin,
@@ -1970,7 +1971,7 @@ class GatewayTools:
                     prior_status=status,
                     message=(
                         f"Server '{name}' requires authentication. "
-                        f"Set one of: {env_names}"
+                        f"Set one of: {env_names}{self._hidden_key_hint(name)}"
                     ),
                     errors=[
                         f"Missing authentication environment variable for '{name}': {env_names}"
@@ -4652,6 +4653,12 @@ class GatewayTools:
             return False
         configured = self._load_configured_servers().get(server_name)
         if configured is None:
+            if generic_env_var(server) is None:
+                # Its other name is then a variable of its own, which the stored
+                # key replaces, as for any server.
+                generics = {marking.generic for marking in marked}
+                env = {k: v for k, v in server.extra_env.items() if k in generics}
+                server = replace(server, extra_env=env)
             return operator_key(server) is not None
         run = configured.config
         lookup = configured.credential_lookup
@@ -4660,8 +4667,10 @@ class GatewayTools:
             marking.generic
             for marking in marked
             if lookup is None
-            or marking.generic in configured.withheld_env
-            and marking.generic not in lookup.fills
+            or (
+                marking.generic in configured.withheld_env
+                and marking.generic not in lookup.fills
+            )
         ]
         return isinstance(run, LocalMcpServerConfig) and any(
             is_usable_credential_value((run.env or {}).get(name)) for name in own
@@ -4677,6 +4686,20 @@ class GatewayTools:
             return looked_up_key_is_usable(server, self._project_root)
         except CredentialUnavailableError:
             return False
+
+    def _hidden_key_hint(self, server_name: str) -> str:
+        """Said where a server with a generic variable has no key, and a value in
+        pmcp's own environment, which is none, hides one that is set below it."""
+        server = self._read_manifest().get_server(server_name)
+        for key in credential_lookup_keys(server) if markings(server) else ():
+            first, *hidden = credential_layers(key, root=self._project_root) or [""]
+            if hidden and first.startswith("environment"):
+                return (
+                    f". {key} is set in pmcp's own environment (or ~/.env) to a "
+                    "value that is no key, which hides the stored one: remove it "
+                    "there and restart pmcp"
+                )
+        return ""
 
     @staticmethod
     def _other_credential_options(server_name: str) -> list[str]:
@@ -5395,6 +5418,7 @@ class GatewayTools:
                         message=(
                             f"Server '{server_name}' requires authentication. "
                             f"Set one of: {env_names}"
+                            f"{self._hidden_key_hint(server_name)}"
                         ),
                         errors=[
                             f"Missing authentication environment variable for '{server_name}': {env_names}"
@@ -5505,6 +5529,7 @@ class GatewayTools:
                             message=(
                                 f"Server '{server_name}' requires authentication. "
                                 f"Set one of: {env_names}"
+                                f"{self._hidden_key_hint(server_name)}"
                             ),
                             errors=[
                                 f"Missing authentication environment variable for '{server_name}': {env_names}"

@@ -2582,8 +2582,14 @@ def sanitized_subprocess_env(
     )
     for key in (*strip, *withheld):
         env.pop(key, None)
-    if own_env:
-        env.update(own_env)
+    own = dict(own_env or {})
+    if os.name == "nt":
+        # There ``Access_Token`` is ``ACCESS_TOKEN``: one spelling reaches the
+        # child, that of its own value.
+        own = dict({key.upper(): (key, value) for key, value in own.items()}.values())
+        taken = {key.upper() for key in (*withheld, *own)}
+        env = {key: value for key, value in env.items() if key.upper() not in taken}
+    env.update(own)
     return env
 
 
