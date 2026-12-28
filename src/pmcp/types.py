@@ -10,6 +10,7 @@ import re
 from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     BaseModel,
     ConfigDict,
@@ -1739,9 +1740,16 @@ class PromptPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-def names_a_package_version(entry: str) -> bool:
-    """Does a ``packages`` policy entry name a version, as ``pkg==1.2.3`` does?"""
-    return version_separator_index(entry) != -1 or bool(re.search(r"[<>=;]", entry))
+def _reject_version(entry: str) -> str:
+    if version_separator_index(entry) != -1 or re.search(r"[<>=;]", entry):
+        # Fixed text: the entry is the operator's own value, and the error's
+        # path names it by its place in the list (Consiliency/pmcp#297 rev 20).
+        raise argument_error(PACKAGE_PATTERN_VERSIONED)
+    return entry
+
+
+#: A glob that is matched against a package's name.
+_PackagePattern = Annotated[str, AfterValidator(_reject_version)]
 
 
 class PackagePolicy(BaseModel):
@@ -1758,20 +1766,10 @@ class PackagePolicy(BaseModel):
     is a denial that fails open.
     """
 
-    allowlist: list[str] = Field(default_factory=list)  # Glob patterns (name)
-    denylist: list[str] = Field(default_factory=list)  # Glob patterns (name)
+    allowlist: list[_PackagePattern] = Field(default_factory=list)
+    denylist: list[_PackagePattern] = Field(default_factory=list)
 
     model_config = ConfigDict(extra="forbid")
-
-    @field_validator("allowlist", "denylist")
-    @classmethod
-    def _reject_version_qualified_entries(cls, value: list[str]) -> list[str]:
-        for entry in value:
-            if names_a_package_version(entry):
-                # Fixed text: the entry is the operator's own value, and the
-                # error's path names it (Consiliency/pmcp#297 rev 20).
-                raise argument_error(PACKAGE_PATTERN_VERSIONED)
-        return value
 
 
 class LimitsPolicy(BaseModel):

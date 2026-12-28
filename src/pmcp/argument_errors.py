@@ -87,7 +87,7 @@ _PMCP_MESSAGES: dict[str, str] = {
     ),
     PACKAGE_PATTERN_VERSIONED: (
         "a package pattern names a version; package patterns match the "
-        "package name only"
+        "package name only, so remove the version from this entry"
     ),
     AUTH_CHECK_ARGUMENT: ("auth_check is accepted only from pmcp's shipped manifest"),
 }
@@ -1086,10 +1086,11 @@ def _chain(error: BaseException, *, suppressed: bool = True) -> Iterator[BaseExc
             pending.extend(m for m in members if isinstance(m, BaseException))
 
 
-def _validation_text(error: BaseException) -> str:
+def _validation_text(error: BaseException, content: Any = None) -> str:
     """A validation error described without the schema that raised it: the
     path (names pmcp's models declare, list indexes, ``*``) and a phrase
     without constraints, since the schema is not known here (rev 2, N6).
+    A list index is shown only if ``content``, what was validated, is given.
     A parse error is described by :func:`_parse_text` (rev 6)."""
     if _is_parse_error(error):
         return _parse_text(error)
@@ -1124,7 +1125,7 @@ def _validation_text(error: BaseException) -> str:
         plural = "" if count == 1 else "s"
         return (
             f"{count} validation error{plural} for {_model_title(error)}: "
-            f"{describe_model_error(error, None, None)}"
+            f"{describe_model_error(error, None, content)}"
         )
     assert isinstance(error, (jsonschema.ValidationError, jsonschema.SchemaError))
     try:
@@ -1146,7 +1147,7 @@ def _validation_text(error: BaseException) -> str:
         return f"schema validation error: {_UNDESCRIBED}"
 
 
-def exception_text(error: BaseException) -> str:
+def exception_text(error: BaseException, content: Any = None) -> str:
     """``str(error)``, unless ``error``'s chain holds a value-bearing error.
 
     A value-bearing error (a registered type, :func:`_value_bearing_types`)
@@ -1166,9 +1167,12 @@ def exception_text(error: BaseException) -> str:
     (``tests/test_exception_text_sinks.py`` flags the construction site) and
     replaces the SDK's stringified parse errors where it receives them
     (``pmcp.client.manager._downstream_error``).
+
+    ``content`` is what a model refused, if the caller has it. Nothing of it is
+    shown; with it, the path can say which entry of a list was refused.
     """
     if _is_validation_error(error):
-        return _validation_text(error)
+        return _validation_text(error, content)
     linked = _chained_value_bearing(error)
     if linked is not None:
         return f"{type(error).__name__}: {_validation_text(linked)}"

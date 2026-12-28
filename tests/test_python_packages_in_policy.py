@@ -324,9 +324,17 @@ def test_no_spelling_passes_a_pattern_that_covers_the_name() -> None:
 
 
 @pytest.mark.parametrize("entry", ["pkg==1.0", "pkg>=1", "pkg<2", "pkg@1.0"])
-def test_an_entry_with_a_version_is_refused_at_load(entry: str) -> None:
+def test_an_entry_with_a_version_is_refused_at_load(tmp_path: Path, entry: str) -> None:
     with pytest.raises(ValidationError, match="names a version"):
         PackagePolicy(denylist=[entry])
+    # By its place in the list: an entry's own text is never repeated.
+    body = f"packages:\n  denylist: [fine-*, '{entry}', '{entry}']\n"
+    with pytest.raises(ValueError, match="remove the version") as refused:
+        _policy(tmp_path, body)
+    message = str(refused.value)
+    assert "entry 2 of packages.denylist: " in message
+    assert "entry 3 of packages.denylist: " in message
+    assert "entry 1 of" not in message and entry not in message
 
 
 def test_npm_names_stay_case_sensitive(tmp_path: Path) -> None:
@@ -441,6 +449,15 @@ _UNREADABLE = [
     (["--with", "a[b,pkg", "other"], "<redacted>"),
     (["--from", "a,pkg", "other"], "<redacted>"),
     (["--from", "a b", "other"], "a<redacted>"),
+    # uv, or npm, chooses the packages then, from arguments that are not read.
+    (["uv", "tool", "run", "denied-server"], "uv"),
+    (["uv==0.5", "tool", "run", "denied-server"], "<redacted>"),
+    (["--from", "uv", "uvw", "tool", "run", "denied-server"], "uvw"),
+    (["uvx@latest", "denied-server"], "uvx@<redacted>"),
+    (["--from", "uv", "uvx", "denied-server"], "uvx"),
+    (["--from=uv[x]>=0.5", "UVX.exe", "denied-server"], "UVX.exe"),
+    (["--with", "uv", "--from", "pkg", "--", "/usr/bin/uv", "x"], "/usr/bin/uv"),
+    (["--from", "nodejs-wheel", "npx", "denied-server"], "npx"),
     ([""], "''"),
 ]
 

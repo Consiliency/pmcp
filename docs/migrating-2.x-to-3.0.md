@@ -779,7 +779,8 @@ pmcp status --policy ~/.claude/gateway-policy.yaml 2>&1 | head -n 3
 
 An invalid file fails with `Fatal error: Failed to load explicit policy …` and
 names the list holding the bad entry
-(`$.packages.denylist: a package pattern names a version; …`), not its value;
+(`$.packages.denylist: a package pattern names a version; …`; later versions add its
+place in the list, `$.packages.denylist[0]`), not its value;
 3.0.0 itself also prints the value. Before 4.0.0, pass `--policy` after
 `status`: the gateway's own `--policy` before a subcommand did not reach
 `status`. Once the file

@@ -2813,8 +2813,8 @@ name up on npm, it checks how the MCP Registry lists it:
 - Listed as anything else, or without a type: it is refused, and pmcp does not ask npm.
   To use such a server, add its own command, such as `uvx`, to your `.mcp.json`. This
   includes an npm package that the registry lists on another npm server
-  (`registryBaseUrl`): pmcp takes packages from `registry.npmjs.org` only, and shows
-  `npm on another server` as the type.
+  (`registryBaseUrl`), or with an address that is empty or not text: pmcp takes packages from
+  `registry.npmjs.org` only, and shows `npm on another server` as the type.
 - Listed as an npm package in other upper or lower case letters: it is refused. Use the
   name as the registry writes it.
 - Listed for several servers, for one as npm and for another as something else: the
@@ -2846,7 +2846,8 @@ A `packages.denylist` match refuses the package in every case, including when an
 approval is recorded; such a refusal reports `auth_state="policy_denied"`, and
 every other package refusal reports `auth_state="unknown"`. Package globs match the
 name alone. A version-bearing entry such as `pkg@1.2.3` or `pkg==1.2.3` is rejected
-when the policy loads, because it could never match. A project `.mcp-gateway-policy.yaml`
+when the policy loads, because it could never match; the message says which entry it is,
+such as `entry 2 of packages.denylist`. A project `.mcp-gateway-policy.yaml`
 can deny a package but cannot allow one the operator's policy does not.
 
 `gateway.update_server` never updates a discovered server, approved or not. To move
@@ -2866,7 +2867,9 @@ rules. The one exception is the denylist: a `packages.denylist` entry also refus
 a **manifest-backed** server whose package it names: in its `package` field, or in its
 command or install command. pmcp reads these commands:
 
-- `npx`: the package it runs, and those chosen with `-p` or `--package`.
+- `npx` and `npm exec` (or `npm x`): the package it runs, and those chosen with `--package`
+  (for `npx` also `-p`). For an alias such as `short@npm:pkg@1.0` that is the package behind
+  it, `pkg`.
 - `uvx` and `uv tool run`: the package it runs (`name`, `name@version`, `name==version`),
   or the one in `--from` (`--from name[extra]==version command`), and those in `--with`.
   These names are compared as PyPI compares them: `Mcp_Server.Git` and `mcp-server-git`
@@ -2882,12 +2885,22 @@ every start: at launch, `gateway.refresh`, `gateway.provision`,
 server, and an automatic reconnect. A server refused at launch or by
 `gateway.refresh` is skipped with `policy_denied`, `gateway.health` shows the
 remedy, and `gateway.refresh` stops one that is already running.
-While any `packages.denylist` is in force, a manifest entry whose npx or uvx packages
-pmcp cannot determine (an unrecognised option, such as `--registry` or `-c` for npx, or
-`--with-requirements` or `--with-editable` for uvx, or a package given as
-`github:owner/repo`, `git+https://...`, `name @ https://...` or `./dir`) is refused too, and the refusal
-names the argument; without a denylist it starts as before. `.mcp.json` servers
-are not checked against the package lists.
+While any `packages.denylist` is in force, a manifest entry whose npm or uvx packages
+pmcp cannot determine is refused too, and the refusal names the argument; without a denylist
+it starts as before. These cannot be determined:
+
+- an option pmcp does not know there. Before the package, `npx` may have `-y`, `--yes`, `-q`,
+  `--quiet`, `-s`, `--silent`, `--no-install`, `--offline`, `--prefer-offline`,
+  `--prefer-online`, `--ignore-scripts`, `--loglevel`, `-p` and `--package`, but not, for
+  example, `--registry` or `-c`. `npm exec` may have the same without `-p`;
+  write `--` before the server's own options, as in `npm exec -y pkg -- --port 80`. For uvx,
+  `--with-requirements` and `--with-editable` are refused;
+- a package given as a URL, a git repository, a file or a folder, such as `github:owner/repo`,
+  `pkg@https://...`, `name @ https://...` or `./dir`;
+- a command that starts `npm`, `npx`, `uv` or `uvx` through `npx` or `uvx`, such as
+  `uvx uv tool run pkg`. Write the inner command alone.
+
+`.mcp.json` servers are not checked against the package lists.
 
 Approvals live in `~/.config/pmcp/package_approvals.json`, beside the trust
 store. Review and remove them with:

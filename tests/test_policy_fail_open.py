@@ -389,11 +389,9 @@ def test_a_package_entry_with_a_version_is_named_by_its_position(
 
     text = str(refused.value)
     assert str(policy) in text
-    assert (
-        "package patterns match the package name only (entry 2 of packages.allowlist, "
-        "entry 2 of packages.denylist, entry 3 of packages.denylist: write the name "
-        "without the version)" in text
-    )
+    for place in ("2 of packages.allowlist", "2 of packages.denylist", "3 of pack"):
+        assert f"entry {place}" in text
+    assert "remove the version from this entry" in text and "$" not in text
     assert "deny-me" not in text and "ok-1" not in text
 
 

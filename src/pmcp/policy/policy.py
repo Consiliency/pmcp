@@ -26,7 +26,6 @@ from pmcp.types import (
     ResourcePolicy,
     ServerPolicy,
     ToolPolicy,
-    names_a_package_version,
 )
 from pmcp.auth import (
     _URL_TAIL_RECORD,
@@ -564,26 +563,14 @@ def _read_policy_text(path: Path) -> str:
     raise ValueError(f"not UTF-8 text at line {number}")
 
 
-def _versioned_package_entries(data: object) -> str:
-    """Which ``packages`` entries of a policy name a version, by position.
-
-    The refusal names the list only, and never a value of the file, so the
-    position is what leads the operator to the entry.
-    """
-    packages = data.get("packages") if isinstance(data, dict) else None
-    if not isinstance(packages, dict):
-        return ""
-    places = [
-        f"entry {index + 1} of packages.{name}"
-        for name in ("allowlist", "denylist")
-        if isinstance(packages.get(name), list)
-        for index in range(len(packages[name]))
-        if isinstance(packages[name][index], str)
-        and names_a_package_version(packages[name][index])
-    ]
-    if not places:
-        return ""
-    return f" ({', '.join(places)}: write the name without the version)"
+def _plain_places(description: str) -> str:
+    """``$.packages.denylist[1]`` in a refusal, as an operator counts: ``entry 2
+    of packages.denylist``. Every policy message names an entry this way."""
+    return re.sub(
+        r"\$\.([\w.]+)\[(\d+)\](?=:)",
+        lambda place: f"entry {int(place[2]) + 1} of {place[1]}",
+        description,
+    )
 
 
 def _invalid_patterns(patterns: list[str]) -> dict[int, str]:
@@ -877,7 +864,7 @@ class PolicyManager:
                     f"not a valid regular expression: {', '.join(invalid.values())}"
                 )
         except Exception as e:
-            failure = exception_text(e) + _versioned_package_entries(data)
+            failure = _plain_places(exception_text(e, data))
         else:
             logger.info(f"Loaded policy from {policy_path}")
             self.loaded_files.append(policy_path)
