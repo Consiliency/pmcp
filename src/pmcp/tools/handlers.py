@@ -9422,8 +9422,8 @@ class GatewayTools:
                 kill_tree(process)
                 release(process)
                 job.process = None
-            refusal = refusal_in(getattr(job, "answered", None))
-            why = f": {refusal}" if refusal else ""
+            said = refusal_in(getattr(job, "answered", None))
+            why = f": {said}" if said else ""
             job.spawn_evidence = None
             job.answered = None
             job.status = "failed"
