@@ -541,6 +541,11 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
         "envelope failure is the fixed `malformed_peer`, a peer error keeps "
         "only its integer code"
     ),
+    ("server.py", "get_prompt", "build_prompt_result(result)"): (
+        "a server's prompt (a downstream frame, not a file): "
+        "`PromptContentError` gives a message number, a content type of the "
+        "protocol and `describe_model_error`'s text, never what the server sent"
+    ),
     ("manifest/loader.py", "_parse_overlay_document", "_checked_entry(kept)"): (
         "`_EntryRejected` names the entry's culprit fields, which are keys of "
         "the schema (`_schema_fields`), never a value or an unknown key"
