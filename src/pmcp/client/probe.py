@@ -336,8 +336,8 @@ class _Connection(ClientManager):
             result = frame["result"]
             if not isinstance(result, dict):
                 raise ValueError("malformed probe result")
-            # R6 permits omitted selections for ordinary connections. Evidence
-            # cannot: its default is our offer, not a revision observed on wire.
+            # Evidence cannot be an omitted selection: pmcp's offer is not a
+            # revision observed on the wire.
             if method == "initialize" and not isinstance(
                 result.get("protocolVersion"), str
             ):

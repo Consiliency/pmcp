@@ -21,10 +21,11 @@ import yaml
 from pmcp.client.manager import ClientManager, _remote_headers
 from pmcp.config.loader import load_configs, resolve_startup_configs
 from pmcp.manifest import loader
-from pmcp.manifest.loader import load_manifest
+from pmcp.manifest.loader import ServerConfig, load_manifest
+from pmcp.manifest.version_checker import detect_package_type
 from pmcp.policy.policy import PolicyManager
-from pmcp.provision_gate import manifest_refusal
-from pmcp.tools.handlers import GatewayTools
+from pmcp.provision_gate import manifest_refusal, marked_catalog_servers
+from pmcp.tools.handlers import GatewayTools, _detect_effective_version_pin
 from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
 from tests.test_configured_hosted_names import Vendor, _run
 
@@ -518,6 +519,52 @@ def test_only_the_whole_command_limits_the_filesystem_server(project: Path) -> N
     _own({"filesystem": {"args": ["/data"]}})
     (started,) = _resolved(project, "filesystem").eager_configs
     assert started.config.args[-2:] == ["/", "/data"]
+
+
+@pytest.mark.allow_servers("sqlite")
+def test_sqlite_runs_with_version_1_of_the_mcp_package(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """And whatever reads the command line still finds the server's own package."""
+    sqlite = load_manifest().servers["sqlite"]
+    line = ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+    assert [sqlite.command, *sqlite.args] == line
+    assert all(argv == line for argv in sqlite.install.values())
+    # The package and its pin, for the version check and an update.
+    assert detect_package_type("uvx", line[1:], None, None)[1] == line[3]
+    pinned = [*line[1:3], "mcp-server-sqlite==2025.4.25"]
+    pin = _detect_effective_version_pin("pypi", "uvx", pinned, None, None)
+    assert pin == "2025.4.25"
+    probes: list[list[str]] = []
+
+    async def probe(command: list[str], env: Any = None) -> tuple[bool, str]:
+        probes.append(command)
+        return False, ""
+
+    async def update(tools: GatewayTools, _: ClientManager) -> Any:
+        monkeypatch.setattr(tools, "_run_update_probe_command", probe)
+        return await tools.update_server({"server_name": "sqlite"})
+
+    assert _run(project, update).package_name == line[3]
+    assert probes == [["uvx", "--refresh", line[3], "--help"]]
+    # The policy: both packages can be denied; an allowlist stops no catalog server.
+    for lists, refused in {
+        "denylist: [mcp-server-sqlite]": True,
+        "denylist: [mcp]": True,
+        "denylist: [other]": False,
+        "allowlist: [other]": False,
+    }.items():
+        policy = tmp_path / "policy.yaml"
+        policy.write_text(f"packages:\n  {lists}\n")
+        assert bool(manifest_refusal(sqlite, PolicyManager(policy))) == refused, lists
+    # The server is known by its own package, not by the one it limits.
+    for args, known in ((line[1:], ["sqlite"]), ([*line[1:3], "own-server"], [])):
+        own = ServerConfig("own", "", [], {}, "uvx", args)
+        assert [server.name for server in marked_catalog_servers(own)] == known
+    # An entry with only `args` adds them; the last `--db-path` counts.
+    _own({"sqlite": {"args": ["--db-path", "/data/own.db"]}})
+    (started,) = _resolved(project, "sqlite").eager_configs
+    assert started.config.args == [*line[1:], "--db-path", "/data/own.db"]
 
 
 def test_memory_takes_its_file_from_an_entry_with_only_env(project: Path) -> None:

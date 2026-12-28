@@ -64,7 +64,7 @@ from pmcp.client.result_guard import (
     _classify_complete_result,
     sanitize_files_metadata,
 )
-from pmcp.auth import sanitize_auth_diagnostic
+from pmcp.auth import parse_url_elicitation_error, sanitize_auth_diagnostic
 from pmcp.config.loader import make_tool_id
 from pmcp.credential_state import (
     CONFIG_CHANGED,
@@ -92,6 +92,7 @@ from pmcp.parsing import load_json
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
     build_remote_header_env_lookup,
+    collect_remote_header_env_vars,
     resolve_remote_headers,
 )
 from pmcp.client.sse_limits import (
@@ -543,6 +544,79 @@ class DownstreamError(Exception):
         self.message = message
         self.code = code
         self.data = data
+
+
+class ConnectionRefused(Exception):
+    """A remote server did not let pmcp connect: it answered ``initialize`` with
+    HTTP 400, 401 or 403, or with something that is no answer to it.
+
+    The text names the variables of the entry's headers, never a value, and
+    nothing of what the server sent. ``advice`` is its part on what to do.
+    """
+
+    STATUSES = frozenset({400, 401, 403})
+    NO_VERSION = "The server's answer to initialize has no protocolVersion."
+
+    def __init__(self, config: RemoteMcpServerConfig, status: int | None) -> None:
+        names = collect_remote_header_env_vars(config.headers)
+        if names:
+            # No colon and no "and" after a name: the redactor would take the
+            # next word for the value of a name like `API_KEY`.
+            advice = (
+                f"Check the key in {', '.join(names)}. It may be wrong, expired or "
+                "without the rights this server needs."
+            )
+        elif status is None:
+            advice = (
+                "Check the address of its entry, and the login in the entry's "
+                "headers or URL if it has one."
+            )
+        else:
+            advice = (
+                f"It {'asks' if status == 401 else 'may ask'} for a login. Check the "
+                "login in the entry's headers or URL, or add one."
+            )
+        if status == 400:
+            advice += " The request may also lack something else that it needs."
+        found = self.NO_VERSION
+        if status is not None:
+            found = f"The server refused the connection (HTTP {status})."
+        self.advice = advice
+        super().__init__(f"{found} {advice}")
+
+
+def _refused_connection(
+    config: ResolvedServerConfig, exc: Exception, answered: int | None
+) -> ConnectionRefused | None:
+    """``exc``, which ended a remote handshake, as a refusal, if it is one.
+
+    ``answered``: the HTTP status of the last answer. The SDK reports it only
+    over SSE. A server that sends its sign-in data keeps its own error, which
+    `gateway.provision` reads.
+    """
+    if not isinstance(config.config, RemoteMcpServerConfig):
+        return None
+    if isinstance(exc, MissingProtocolVersion):
+        return ConnectionRefused(config.config, None)
+    for leaf in _iter_leaf_exceptions(exc):
+        if isinstance(leaf, httpx2.HTTPStatusError):
+            answered = leaf.response.status_code
+        elif not isinstance(leaf, DownstreamError):
+            continue
+        elif (
+            leaf.code == -32042
+            or "www-authenticate" in leaf.message.lower()
+            or parse_url_elicitation_error(leaf.message)
+        ):
+            return None
+        if answered in ConnectionRefused.STATUSES:
+            return ConnectionRefused(config.config, answered)
+    return None
+
+
+class MissingProtocolVersion(Exception):
+    """The answer to ``initialize`` names no protocol version, which MCP
+    requires: it is an error in another form, or not from an MCP server."""
 
 
 #: JSON-RPC's parse-error code. The SDK's HTTP transports synthesise it for a
@@ -1553,6 +1627,18 @@ def _schema_dialect(*schemas: dict[str, Any] | None) -> str:
     return DEFAULT_SCHEMA_DIALECT
 
 
+def _usable_names(tools: list[dict[str, Any]]) -> set[str]:
+    """The distinct names in a tool listing, without entries that lack one of
+    the two members a tool must have."""
+    return {
+        tool["name"]
+        for tool in tools
+        if isinstance(tool, dict)
+        and isinstance(tool.get("name"), str)
+        and isinstance(tool.get("inputSchema"), dict)
+    }
+
+
 def _distinct_indexed(name: str, kind: str, entries: list[tuple[str, Any]]) -> int:
     """How many catalog keys `entries` actually occupies, logging collisions.
 
@@ -2156,6 +2242,7 @@ class ClientManager:
         self._revision_id: str = _generate_revision_id()
         self._last_refresh_ts: float = time.time()
         self._max_tools_per_server = max_tools_per_server
+        self._tools_left_out: dict[str, int] = {}
         # The project this object serves, BOUND at construction: the explicit
         # root, else the served one, else the one discovered from the working
         # directory NOW. Everything it loads (configs, endpoints) and every
@@ -2480,7 +2567,7 @@ class ClientManager:
                 self._servers[name] = status
             status.status = ServerStatusEnum.ERROR
             status.last_error = state
-            status.startup_phase = None
+            status.startup_phase = status.refusal_advice = None
         logger.warning(message)
         return message
 
@@ -4127,7 +4214,7 @@ class ClientManager:
         previous = self._servers.get(config.name)
         if previous is not None:
             # This attempt may be refused before it makes a status of its own.
-            previous.startup_phase = None
+            previous.startup_phase = previous.refusal_advice = None
         if isinstance(config.config, RemoteMcpServerConfig):
             if config.config.type in ("http", "streamable-http"):
                 await self._connect_streamable_http(config)
@@ -4618,6 +4705,11 @@ class ClientManager:
                         counts.skipped += 1
         return cancelled
 
+    def tools_left_out(self, name: str) -> tuple[int, int]:
+        """How many of the tools ``name`` offered last are not listed because of
+        ``max_tools_per_server``, and that limit."""
+        return self._tools_left_out.get(name, 0), self._max_tools_per_server
+
     def _index_tools(
         self,
         name: str,
@@ -4662,6 +4754,9 @@ class ClientManager:
         for tool_id, tool_info in entries:
             self._tools[tool_id] = tool_info
         indexed = _distinct_indexed(name, "tool", entries)
+        # Below the limit, what is missing is what pmcp could not read.
+        cut = len(entries) >= self._max_tools_per_server
+        self._tools_left_out[name] = len(_usable_names(tools)) - indexed if cut else 0
         if indexed and not self._catalog_publishing_suppressed(name):
             self._catalog_events.note_tools_changed()
         return indexed
@@ -5614,6 +5709,11 @@ class ClientManager:
         # These are client defaults; SDK 2.2+ enforces same-origin redirects
         # itself rather than allowing this client to follow arbitrary targets.
         remote_timeout = httpx2.Timeout(30.0, read=300.0)
+        answered: list[int] = []
+
+        async def note_status(response: httpx2.Response) -> None:
+            answered[:] = [response.status_code]
+
         if headers is not None:
             http_client = httpx2.AsyncClient(
                 follow_redirects=True, timeout=remote_timeout, headers=headers
@@ -5622,6 +5722,8 @@ class ClientManager:
             http_client = httpx2.AsyncClient(
                 follow_redirects=True, timeout=remote_timeout
             )
+        # The SDK drops the status of a refused request.
+        http_client.event_hooks = {"response": [note_status]}
         report = enforcement_report("streamable-http", limit, supported)
         logger.info(f"[{config.name}] {report}")
         await self._connect_remote_stream(
@@ -5633,6 +5735,7 @@ class ClientManager:
             resolved_headers=headers,
             remote_http_client=http_client,
             sse_event_limit=limit if supported else None,
+            answered=answered,
         )
 
     async def _own_remote_transport(
@@ -5780,8 +5883,10 @@ class ClientManager:
         resolved_headers: dict[str, str] | None = None,
         remote_http_client: httpx2.AsyncClient | None = None,
         sse_event_limit: int | None = None,
+        answered: list[int] | None = None,
     ) -> None:
-        """Connect to a remote MCP server using a read/write stream transport."""
+        """Connect to a remote MCP server using a read/write stream transport.
+        ``answered`` holds the HTTP status of its last answer, if any."""
         name = config.name
 
         if name in self._clients:
@@ -5818,6 +5923,9 @@ class ClientManager:
             lambda t: self._on_transport_owner_done(name, shutdown, t)
         )
 
+        # Raised OUTSIDE the handlers: the error it replaces would stay attached
+        # as `__context__`, and `exception_text` then describes that one.
+        refused: ConnectionRefused | None = None
         try:
             read_stream, write_stream = await ready
             managed = ManagedClient(
@@ -5834,7 +5942,7 @@ class ClientManager:
             )
             # `ready` awaited: a refusal here unwinds the owner below.
             self._register_or_kill(name, managed)
-        except BaseException:
+        except BaseException as e:
             # BaseException, not Exception: cancellation is the case that
             # bites here, and it is a BaseException. Cancel rather than
             # signal-and-wait -- a cancelled caller must not linger, and the
@@ -5843,7 +5951,13 @@ class ClientManager:
             # from this task. Not awaited either (Consiliency/pmcp#324): an
             # owner whose enter ignores cancellation must not hold us.
             _abandon_owner(owner_task, shutdown)
-            raise
+            if isinstance(e, Exception):
+                refused = _refused_connection(config, e, None)
+            if refused is None:
+                raise
+        if refused is not None:
+            status.refusal_advice = refused.advice
+            raise refused
 
         try:
             managed.read_task = self._track_background_task(
@@ -5851,7 +5965,16 @@ class ClientManager:
                 name,
             )
 
-            await self._send_initialize(managed)
+            try:
+                await self._send_initialize(managed)
+            except Exception as e:
+                status_code = answered[-1] if answered else None
+                refused = _refused_connection(config, e, status_code)
+                if refused is None:
+                    raise
+            if refused is not None:
+                status.refusal_advice = refused.advice
+                raise refused
 
             # Fails with `SseEventLimitExceeded`, before it indexes anything,
             # when an SSE event passed the size limit during the handshake.
@@ -6926,7 +7049,6 @@ class ClientManager:
         if refused:
             raise UnsupportedProtocolVersion()
         if fallback is not None:
-            requested_protocol_version = fallback
             try:
                 result = await self._send_request(
                     managed,
@@ -6941,12 +7063,11 @@ class ClientManager:
                 raise UnsupportedProtocolVersion()
 
         protocol_version = result.get("protocolVersion")
-        if isinstance(protocol_version, str):
-            if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
-                raise UnsupportedProtocolVersion()
-            managed.status.protocol_version = protocol_version
-        else:
-            managed.status.protocol_version = requested_protocol_version
+        if not isinstance(protocol_version, str):
+            raise MissingProtocolVersion(ConnectionRefused.NO_VERSION)
+        if protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
+            raise UnsupportedProtocolVersion()
+        managed.status.protocol_version = protocol_version
 
         capabilities = result.get("capabilities")
         if isinstance(capabilities, dict):

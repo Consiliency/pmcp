@@ -1635,20 +1635,34 @@ class GatewayTools:
             ServerStatusEnum.CONNECTING,
         )
 
+    def _left_out_note(self, server_name: str) -> str:
+        """What to add to "connected" when the tool limit cut the server's list."""
+        probe = getattr(self._client_manager, "tools_left_out", None)
+        left_out, limit = probe(server_name) if callable(probe) else (0, 0)
+        if not left_out:
+            return ""
+        return (
+            f" pmcp lists at most {limit} tools per server and left out {left_out}. "
+            "To see them all, raise limits.max_tools_per_server in the user's policy "
+            "file, and in the project's if that sets it, and restart pmcp."
+        )
+
     def _failed_start(self, server_name: str) -> tuple[str, str] | None:
         """``(error, next_step)`` when the last start of a local server failed,
-        else ``None`` (Consiliency/pmcp#302). Whether the server lacks a login
+        or a remote one refused the connection, else ``None``
+        (Consiliency/pmcp#302). Whether the server lacks a login
         is then not known: ``auth_state`` is ``unknown``, not ``none``."""
         status = self._client_manager.get_server_status(server_name)
         phase = getattr(status, "startup_phase", None)
-        if (
-            status is None
-            or status.status is not ServerStatusEnum.ERROR
-            or phase is None
-        ):
+        if status is None or status.status is not ServerStatusEnum.ERROR:
+            return None
+        advice = getattr(status, "refusal_advice", None)
+        if phase is None and advice is None:
             return None
         connect = f"gateway.connect_server(server_name='{server_name}')"
-        if phase == "spawn":
+        if advice is not None:
+            next_step = f"{advice} Then {connect}."
+        elif phase == "spawn":
             next_step = (
                 f"Check that the command configured for '{server_name}' exists and "
                 f"that pmcp may run it, then {connect}."
@@ -4604,6 +4618,7 @@ class GatewayTools:
             action="connect",
             prior_status=prior_status,
             message=f"Server '{server_name}' connected."
+            + self._left_out_note(server_name)
             if not errors
             else f"Server '{server_name}' could not be connected.",
             errors=errors or None,
@@ -7441,6 +7456,7 @@ class GatewayTools:
                             feedback_hint=self._feedback_hint(),
                         )
                     auth_challenge = self._auth_challenge_from_message(message)
+                    failed = self._failed_start(server_name)
                     auth_state = "missing_auth" if auth_challenge else "unknown"
                     if auth_challenge and auth_challenge.missing_scopes:
                         auth_state = "insufficient_scope"
@@ -7463,6 +7479,8 @@ class GatewayTools:
                         next_step=(
                             "Resolve remote authorization out of band, then retry gateway.provision."
                             if auth_challenge
+                            else failed[1]
+                            if failed is not None
                             else "Check the error and the server's URL, then retry gateway.provision."
                         ),
                         feedback_hint=self._feedback_hint(),
@@ -7481,7 +7499,8 @@ class GatewayTools:
                     ok=True,
                     server=server_name,
                     status="complete",
-                    message=f"Remote server '{server_name}' connected with {len(tools)} tools.",
+                    message=f"Remote server '{server_name}' connected with {len(tools)} tools."
+                    + self._left_out_note(server_name),
                     new_tools=[self._provision_card(t) for t in tools[:10]],
                     feedback_hint=None,
                 )

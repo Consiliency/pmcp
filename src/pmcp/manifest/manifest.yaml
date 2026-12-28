@@ -260,14 +260,14 @@ servers:
     keywords: [sqlite, database, sql, query, db, table]
     risk: {can: [delete], why: "It can change and delete data in a database file on this computer."}
     install:
-      mac: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      linux: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      wsl: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      windows: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
+      mac: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      linux: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      wsl: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      windows: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
     command: "uvx"
-    args: ["mcp-server-sqlite", "--db-path", "./data.db"]
+    args: ["--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
     requires_api_key: false
-    env_instructions: "Needs uvx; no key. The Model Context Protocol project archived this server in 2025 and names no replacement. It opens, or creates, data.db in the folder it starts in and can change and delete its data. For another file, add a sqlite entry with the whole command to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"mcp-server-sqlite\", \"--db-path\", \"/path/to/file.db\"]"
+    env_instructions: "Needs uvx; no key. The Model Context Protocol project archived this server in 2025 and names no replacement. It opens, or creates, data.db in the folder it starts in and can change and delete its data. For another file, add a sqlite entry with the whole command to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"--with\", \"mcp<2\", \"mcp-server-sqlite\", \"--db-path\", \"/path/to/file.db\"]"
 
   time:
     description: "Time and timezone operations - current time, timezone conversion"
@@ -1940,18 +1940,6 @@ servers:
     server_card_url: "https://developers.openai.com/learn/docs-mcp"
     declared_capabilities: [tools]
 
-  algolia-docsearch:
-    status: "active_vendor_remote"
-    transport: "streamable-http"
-    url: "https://mcp.algolia.com/1/docsearch/mcp"
-    description: "Algolia DocSearch - search the documentation sites of the projects in Algolia's DocSearch program (read-only)"
-    keywords: [docsearch, algolia, framework docs, project docs]
-    risk: {can: [], why: "It only looks up documentation."}
-    requires_api_key: false
-    env_instructions: "Needs no key. Your questions go to Algolia, so do not put secrets or private code in them"
-    server_card_url: "https://docsearch.algolia.com/docs/mcp/installation/"
-    declared_capabilities: [tools]
-
   # === Cloud & Code Tools ===
 
   # AWS's own MCP Server is hosted and wants requests signed with an AWS login;
@@ -2034,7 +2022,7 @@ servers:
   next-devtools:
     description: "Next.js DevTools from Vercel (needs a running Next.js 16 or later dev server) - build and runtime errors, routes and logs of your app"
     keywords: [next.js, next devtools, next.js errors, app router, turbopack, server components]
-    risk: {can: [], why: "It only reads errors, routes and logs of your running app."}
+    risk: {can: [], why: "It reads errors, routes and logs of your running app, and can clear its caches."}
     install:
       mac: ["npx", "-y", "next-devtools-mcp@latest"]
       linux: ["npx", "-y", "next-devtools-mcp@latest"]
