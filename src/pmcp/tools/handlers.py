@@ -14,7 +14,7 @@ import asyncio
 import inspect
 import time
 import platform
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import (
@@ -202,6 +202,9 @@ from pmcp.manifest.registry import (
     load_registry_cache,
     main_package,
     package_registry,
+    registry_fetch_failed,
+    registry_search_words,
+    registry_was_cut,
 )
 from pmcp.manifest.refresher import save_descriptions_cache
 from pmcp.manifest.npm_resolver import get_resolver
@@ -425,6 +428,22 @@ _ONLY_NPM = (
 #: An npm package whose listed name differs in upper and lower case only.
 _OTHER_CASE = "npm in other letters"
 _OTHER_CASE_WORDS = "as an npm package, but in other upper or lower case letters"
+_REGISTRY_UNREAD = (
+    "pmcp could not read the MCP Registry, so servers can be missing. Try later."
+)
+_REGISTRY_NO_WORDS = (
+    "The query has no word that a server name can contain (at least 3 of a-z, 0-9, "
+    "'.', '_' and '-'), so none was sent, and pmcp looked only at the first pages of "
+    "the registry's list."
+)
+_REGISTRY_CUT = (
+    "The registry has more matches than pmcp reads for one search, so servers can be "
+    "missing. Search again with a more specific word."
+)
+_REGISTRY_MORE = (
+    "More servers match than are shown: raise limit, at most 20, or use a more "
+    "specific word."
+)
 _UNLISTED_NOTE = (
     "The part of the MCP Registry that pmcp reads does not list this package; "
     "pmcp took the name as an npm one. "
@@ -1074,9 +1093,11 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         input_model=SearchRegistryInput,
         description=(
             "Search the public MCP Registry for external servers. Use this when "
-            "gateway.request_capability returns not_available. It searches only "
-            "the first pages of the registry, so an empty result does not prove "
-            "a server is absent, and results may repeat manifest servers. "
+            "gateway.request_capability returns not_available. The registry "
+            "searches server names, not descriptions, so give one to five words "
+            "that a name can contain; they are sent to the registry. An empty "
+            "result does not prove a server is absent: truncated and note say "
+            "when servers can be missing. Results may repeat manifest servers. "
             "registry_type says which registry has a result's package; only "
             "npm packages can be registered. Call "
             "gateway.register_discovered_server, then gateway.connect_server to "
@@ -5070,8 +5091,11 @@ class GatewayTools:
         """Normalize user query tokens for matching/discovery."""
         return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
 
-    async def _load_registry_candidates(self) -> RegistryCache:
-        """Load the registry cache, falling back to a bounded live fetch."""
+    async def _load_registry_candidates(self, *search: str) -> RegistryCache:
+        """Load the registry cache, falling back to a bounded live fetch.
+
+        Only `search`, the words of a gateway.search_registry call, is sent.
+        """
         cached = load_registry_cache()
         if cached is not None and cached.servers:
             return cached
@@ -5087,22 +5111,20 @@ class GatewayTools:
         )
         # Draft-schema tolerance applies only when actually using a private
         # endpoint, so enabling the flag never changes public-registry results.
-        fetched = await fetch_registry_servers(
+        return await fetch_registry_servers(
             endpoint,
             allow_draft_schema=endpoint != DEFAULT_REGISTRY_ENDPOINT,
+            search=search,
         )
-        if fetched.servers:
-            return fetched
-        return cached or fetched
 
-    async def _registry_servers(self) -> list[RegistryServerEntry]:
-        """The registry's servers, noting which packages each one lists."""
-        servers = (await self._load_registry_candidates()).servers
+    async def _read_registry(self, *search: str) -> RegistryCache:
+        """The registry's answer, noting which packages each server lists."""
+        cache = await self._load_registry_candidates(*search)
         listed: dict[str, list[RegistryPackage]] = {}
-        for entry in servers:
+        for entry in cache.servers:
             listed.setdefault(entry.name, []).extend(entry.packages)
         self._registry_listed.update(listed)
-        return servers
+        return cache
 
     async def _registry_type_refusal(
         self, package: str, stated: str | None
@@ -5120,7 +5142,8 @@ class GatewayTools:
             return "registry_type is not npm, and " + _ONLY_NPM, ""
         read = False
         try:
-            read = bool(await self._registry_servers())
+            # The whole list, never a search: the name is not sent.
+            read = bool((await self._read_registry()).servers)
         except Exception as exc:  # the packages listed earlier still count
             logger.warning("MCP Registry lookup failed: %s", exception_text(exc))
         found = [
@@ -5171,12 +5194,29 @@ class GatewayTools:
     async def _registry_matches(
         self, query: str, *, limit: int = 8
     ) -> list[RegistryServerEntry]:
+        if not self._normalize_token(query):
+            return []
+        servers = (await self._read_registry()).servers
+        return self._rank_registry(query, servers)[:limit]
+
+    def _rank_registry(
+        self,
+        query: str,
+        servers: list[RegistryServerEntry],
+        words: tuple[str, ...] = (),
+    ) -> list[RegistryServerEntry]:
+        """The servers that match, best first. `words` were searched for in
+        names, so they count as part of a longer word too, and once more in
+        the server's own part of its name. Of two equal servers, the one with
+        the word that fewer servers have comes first."""
         normalized = self._normalize_token(query)
         if not normalized:
             return []
         query_words = set(normalized.split())
-        scored: list[tuple[int, str, RegistryServerEntry]] = []
-        for entry in await self._registry_servers():
+        parts = [self._normalize_token(word) for word in words]
+        having: Counter[str] = Counter()
+        scored: list[tuple[int, list[str], RegistryServerEntry]] = []
+        for entry in servers:
             package_text = " ".join(pkg.identifier for pkg in entry.packages)
             remote_text = " ".join(remote.url or "" for remote in entry.remotes)
             haystack = self._normalize_token(
@@ -5192,12 +5232,22 @@ class GatewayTools:
             )
             hay_words = set(haystack.split())
             score = len(query_words & hay_words)
+            own_name = self._normalize_token(entry.name.rpartition("/")[2])
+            present = [part for part in parts if part in haystack]
+            having.update(present)
+            score += sum(1 + (part in own_name) for part in present)
             if normalized in haystack:
                 score += 3
             if score:
-                scored.append((score, entry.name, entry))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        return [entry for _, _, entry in scored[:limit]]
+                scored.append((score, present, entry))
+        scored.sort(
+            key=lambda item: (
+                -item[0],
+                min((having[part] for part in item[1]), default=0),
+                item[2].name,
+            )
+        )
+        return [entry for _, _, entry in scored]
 
     def _registry_candidate_for_entry(
         self, entry: RegistryServerEntry, *, score: float = 0.7
@@ -8388,8 +8438,10 @@ class GatewayTools:
 
         results: list[SearchRegistryResult] = []
         seen_identities: set[tuple[str | None, str]] = set()
-        entries = await self._registry_matches(parsed.query, limit=parsed.limit * 2)
-        for entry in entries:
+        words = registry_search_words(parsed.query)
+        registry = await self._read_registry(*words)
+        more = False
+        for entry in self._rank_registry(parsed.query, registry.servers, words):
             package = main_package(entry)
             registry_type = package_registry(package)
             remote = entry.remotes[0] if entry.remotes else None
@@ -8402,6 +8454,9 @@ class GatewayTools:
             )
             if not identity or (registry_type, identity) in seen_identities:
                 continue
+            if len(results) >= parsed.limit:
+                more = True
+                break
             seen_identities.add((registry_type, identity))
             env_vars = package.env_vars if package is not None else []
             remote_headers = remote.headers if remote is not None else []
@@ -8445,12 +8500,23 @@ class GatewayTools:
                     diagnostics=entry.diagnostics,
                 )
             )
-            if len(results) >= parsed.limit:
-                break
 
+        cut = registry_was_cut(registry)
+        notes = []
+        if registry_fetch_failed(registry):
+            notes.append(_REGISTRY_UNREAD)
+        elif not words:
+            notes.append(_REGISTRY_NO_WORDS)
+        elif cut:
+            notes.append(_REGISTRY_CUT)
+        if more:
+            notes.append(_REGISTRY_MORE)
         return SearchRegistryOutput(
             query=parsed.query,
             results=results,
+            searched_words=list(words),
+            truncated=cut or more,
+            note=" ".join(notes) or None,
             next_step=(
                 "For a result with registry_type npm, call "
                 "gateway.register_discovered_server(package=<package>, "

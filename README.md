@@ -799,7 +799,7 @@ leaving `task` out. A tool that requires tasks runs as one either way.
 | `gateway.auth_connect` | Store API-key credentials or acknowledge URL-mode elicitation and retry provisioning |
 | `gateway.submit_feedback` | Preview/submit technical PMCP feedback issues to GitHub |
 | `gateway.provision_status` | Check installation progress |
-| `gateway.search_registry` | Search MCP Registry metadata for external servers; each result names the registry its package is in (`registry_type`) |
+| `gateway.search_registry` | Search the MCP Registry for external servers by words in their names, which are sent to the registry; each result names the registry its package is in (`registry_type`), and `truncated` and `note` say when servers can be missing |
 | `gateway.register_discovered_server` | Register an npm package from a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
 
 ### Monitoring Tools
@@ -1088,6 +1088,15 @@ the latest published version. PMCP does not install, connect, or pass
 credentials for a registry result until you explicitly register and provision
 the selected server.
 
+These two tools look only at the first five pages of the registry's list.
+`gateway.search_registry` searches the whole registry for up to five words of its
+query. The registry looks for them in server names, not in descriptions, and pmcp reads
+five pages of matches per call. **pmcp sends these words, as the agent typed them but in
+lower case, to the MCP Registry** (`registry.modelcontextprotocol.io`, or your
+[private registry](#private-registry-debugging-opt-in)), and nothing else about you, your
+keys or your project; no other tool sends its query there. Words that cannot be in a
+server's name, such as a file path from the root or `NAME=value`, are not sent.
+
 ### Step 3: Check the Argument Summary if Needed
 
 ```
@@ -1140,7 +1149,8 @@ A query with `include_offline=true` may also return `manifest_candidates`
 separately from tool cards. Check `provisionable`, `provision_tool`,
 `requires_api_key`, `api_key_available` and `env_var` when evaluating setup.
 
-PMCP fetches MCP Registry metadata live and keeps it in memory for five minutes.
+PMCP fetches the first pages of the MCP Registry live and keeps them in memory for five
+minutes; a search is sent each time.
 A non-empty `$XDG_CACHE_HOME/pmcp/registry-cache.json`
 (`~/.cache/pmcp/registry-cache.json` when `XDG_CACHE_HOME` is unset) is used
 instead of any live registry, public or private; PMCP neither writes nor expires
@@ -2852,8 +2862,9 @@ name up on npm, it checks how the MCP Registry lists it:
   agent must pass `registry_type="npm"` to say that it chose the npm one, and the answer then names the other listing. Any other
   `registry_type` is always refused.
 - Not listed, for example because the agent typed the name itself: it is taken as an npm
-  name, and the answer says that the registry does not list it. pmcp reads only the first
-  pages of the MCP Registry, and npm packages need not be in it.
+  name, and the answer says that the registry does not list it. For this check pmcp reads
+  only the first pages of the MCP Registry, without sending the package's name, and npm
+  packages need not be in it.
 - The registry cannot be read: the name is taken as an npm name, and the answer says that
   pmcp could not check it. What a search has shown since pmcp started still counts.
 
