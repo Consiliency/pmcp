@@ -57,6 +57,12 @@ def test_a_named_value_is_withheld_alone(url: str, name: str) -> None:
     _assert_withheld(f"GET {url.format(name)} end", "size", "10", "end", "GET")
 
 
+@pytest.mark.parametrize("name", NAMES)
+def test_one_pair_is_enough_after_a_file_or_an_address(name: str) -> None:
+    for link in ("page.html", "h.test:8080", "mailto:ann@localhost"):
+        _assert_withheld(f"GET {link}?{name}=quokka end", "end")
+
+
 def test_a_name_of_a_plain_url_counts_after_a_semicolon() -> None:
     for name in ("code", "key", "ticket"):
         _assert_withheld(f"https://h.test/f?page=2;{name}=quokka;size=10 end", "size")
@@ -125,8 +131,14 @@ def test_a_url_in_a_value_is_read_like_a_plain_one(inner: str, times: int) -> No
         _assert_withheld(text, "page=2")
 
 
+def test_an_unencoded_url_in_a_rewritten_one() -> None:
+    _assert_withheld("https://h.test/go?page=2&to=/f?code=quokka&size=10", "page=2")
+
+
 def test_a_later_query_is_read_as_well() -> None:
     """A query that opens early does not end the reading of the one behind it."""
+    url = "page.html?a=1?b=2?c=3?d=4?u=/f?access_key=ab?cd9quokka"
+    assert A._holds_a_named_secret(_encoded(url, 1))
     urls = _Urls(700)
     read = 0
     for _ in range(3_000):
@@ -256,10 +268,11 @@ def test_a_task_follows_a_pattern_that_reads_a_key() -> None:
     policy = PolicyManager()
     policy._policy.redaction.patterns = [r'"pin": "?\w+"?']
     policy._compile_redaction_patterns()
-    raw = {"pin": "quokka", "a": [{"pin": 1234, "b": 'x "y"'}]}
+    link = '<a href="https://h.test/f?sig={}">x</a>'
+    raw = {"pin": "quokka", "a": [{"pin": 1234, "b": link.format("quokka")}]}
     out = policy.redact_fields(raw)
     assert "quokka" not in json.dumps(out) and "1234" not in json.dumps(out)
-    assert out["a"][0]["b"] == 'x "y"'
+    assert out["a"][0]["b"] == link.format("[REDACTED]")
 
 
 # ==================================================================== cost === #
