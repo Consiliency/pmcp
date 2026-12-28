@@ -2552,7 +2552,7 @@ def test_a_numeric_secret_in_task_metadata_is_redacted() -> None:
     secret_registry.register_secret_value(NUMERIC)
     gt, _cm = _task_gateway()
     task = McpTaskInfo(task_id="t", raw={"credential": int(NUMERIC)})
-    assert NUMERIC not in gt._sanitize_task_for_output(task).model_dump_json()
+    assert NUMERIC not in gt._sanitize_task_for_output(task, "srv").model_dump_json()
 
 
 def _dispatch(srv: Any, name: str, arguments: dict[str, Any]) -> str:
