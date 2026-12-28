@@ -242,10 +242,10 @@ def _redact_texts(answer: GetPromptResult, redact: Callable[[str], str]) -> None
                 content.resource.text = redact(content.resource.text)
         elif isinstance(content, ResourceLink):
             content.name = redact(content.name)
-            content.title = redact(content.title) if content.title else None
-            content.description = (
-                redact(content.description) if content.description else None
-            )
+            if content.title:
+                content.title = redact(content.title)
+            if content.description:
+                content.description = redact(content.description)
 
 
 def _build_message(

@@ -664,6 +664,9 @@ def test_a_wrong_mime_type_of_a_resource_is_left_out(
 ) -> None:
     link = {"type": "resource_link", "uri": "file:///listed.txt", "name": "n"}
     resource = {"uri": "file:///listed.txt", "text": "t"}
+    # An empty text is a text: it is passed on.
+    empty = {**link, "title": "", "description": ""}
+    assert prompts.contents(empty, era=era) == [empty]
     assert prompts.contents(
         {**link, "mimeType": 7},
         {"type": "resource", "resource": {**resource, "mimeType": ["x"]}},
