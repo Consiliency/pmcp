@@ -214,6 +214,12 @@ from pmcp.manifest.version_checker import (
     get_package_version,
 )
 from pmcp.policy.policy import PolicyManager
+from pmcp.prompt_content import (
+    AddressedResult,
+    address_tool_result,
+    decoded_payload,
+    restore_resource_uris,
+)
 from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
@@ -222,6 +228,7 @@ from pmcp.provision_gate import (
     npx_selected_command,
     operator_safe,
 )
+from pmcp.resource_routing import listed_resource_uris
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
     build_remote_header_env_lookup,
@@ -313,7 +320,6 @@ from pmcp.manifest.loader import (
     is_usable_credential_value,
     requires_credential,
 )
-from pmcp.parsing import load_json
 from pmcp.auth_check import SpawnEvidence
 from pmcp.secret_refs import (
     apply_health_capability,
@@ -2978,11 +2984,11 @@ class GatewayTools:
                 else task_info is not None
             )
 
-            processed = self._policy_manager.process_output(
-                result, redact=redact, max_bytes=max_bytes
+            processed = self._process_tool_result(
+                tool_info.server_name, result, redact=redact, max_bytes=max_bytes
             )
             public_task = (
-                self._sanitize_task_for_output(task_info)
+                self._sanitize_task_for_output(task_info, tool_info.server_name)
                 if task_info is not None
                 else None
             )
@@ -9070,7 +9076,9 @@ class GatewayTools:
                         continue
                     # The listed entry is the record list_tasks built from this
                     # reply. Never re-read by key after the await (rev 6).
-                    tasks.append(self._sanitize_task_for_output(McpTaskInfo(**task)))
+                    tasks.append(
+                        self._sanitize_task_for_output(McpTaskInfo(**task), task_server)
+                    )
             output = TasksListOutput(
                 ok=True,
                 tasks=tasks,
@@ -9126,7 +9134,9 @@ class GatewayTools:
                 server_name=parsed.server_name,
                 task_id=parsed.task_id,
             )
-            return TasksGetOutput(ok=True, task=self._sanitize_task_for_output(task))
+            return TasksGetOutput(
+                ok=True, task=self._sanitize_task_for_output(task, parsed.server_name)
+            )
         except Exception as e:
             self._audit(
                 method="gateway.tasks_get",
@@ -9169,17 +9179,7 @@ class GatewayTools:
             result_payload = (
                 result.get("result", result) if isinstance(result, dict) else result
             )
-            if isinstance(result_payload, str):
-                for _ in range(2):
-                    try:
-                        decoded = load_json(
-                            result_payload, source="tool result payload"
-                        )
-                    except json.JSONDecodeError:
-                        break
-                    result_payload = decoded
-                    if not isinstance(result_payload, str):
-                        break
+            result_payload = decoded_payload(result_payload)
             result_payload, dropped = sanitize_files_metadata(result_payload)
             if dropped:
                 status = self._client_manager.get_server_status(parsed.server_name)
@@ -9199,12 +9199,14 @@ class GatewayTools:
             if parsed.options and parsed.options.max_output_chars:
                 max_bytes = parsed.options.max_output_chars * 4
             redact = parsed.options.redact_secrets if parsed.options else True
-            processed = self._policy_manager.process_output(
-                result_payload, redact=redact, max_bytes=max_bytes
+            processed = self._process_tool_result(
+                parsed.server_name, result_payload, redact=redact, max_bytes=max_bytes
             )
             output = TasksResultOutput(
                 ok=True,
-                task=self._sanitize_task_for_output(task) if task is not None else None,
+                task=self._sanitize_task_for_output(task, parsed.server_name)
+                if task is not None
+                else None,
                 result=processed["result"],
                 truncated=processed["truncated"],
                 summary=processed["summary"],
@@ -9231,18 +9233,68 @@ class GatewayTools:
             )
             return TasksResultOutput(ok=False, errors=[self._sanitize_error(e)])
 
-    def _sanitize_task_for_output(self, task: McpTaskInfo) -> McpTaskInfo:
+    def _address_tool_result(
+        self, server_name: str, result: Any, *, redact: bool
+    ) -> AddressedResult:
+        """`address_tool_result` with this gateway's catalog and policy."""
+
+        def may_read(uri: str, listed: bool) -> bool:
+            return self._policy_manager.may_read_resource(
+                server_name, uri, listed=listed
+            )
+
+        addressed = address_tool_result(
+            result,
+            server_name,
+            lambda: listed_resource_uris(self._client_manager.get_all_resources()),
+            may_read=may_read,
+            redact=self._policy_manager.redact_secrets if redact else str,
+        )
+        if addressed.withheld:
+            logger.warning(
+                f"[{server_name}] withheld {addressed.withheld} embedded "
+                "resource(s) of a tool result: the policy denies them"
+            )
+        return addressed
+
+    def _process_tool_result(
+        self, server_name: str, result: Any, *, redact: bool, max_bytes: int | None
+    ) -> dict[str, Any]:
+        """`process_output` for the answer of a downstream tool, after the
+        resources in it got their gateway URIs and passed the policy."""
+        addressed = self._address_tool_result(server_name, result, redact=redact)
+        processed = self._policy_manager.process_output(
+            addressed.value, redact=redact, max_bytes=max_bytes
+        )
+        if redact and addressed.uris and not processed["truncated"]:
+            restored = restore_resource_uris(processed["result"], addressed.uris)
+            if self._policy_manager.output_fits(restored, max_bytes):
+                processed["result"] = restored
+        return processed
+
+    def _sanitize_task_for_output(
+        self, task: McpTaskInfo, server_name: str
+    ) -> McpTaskInfo:
         # Exact-value redaction of resolved secrets FIRST, over the whole
         # task -- every string, keys and values, recursively -- before the
         # pattern rules (Consiliency/pmcp#487 plan 3.7, #499 r1 A1/F2): a
         # child may echo its credential into statusMessage or raw.
         task_data = task.model_dump(mode="json")
+        # `raw` is the whole answer when the server put the task's members
+        # beside the tool result, so it can hold that result.
+        raw = self._address_tool_result(
+            server_name, task_data.get("raw", {}), redact=True
+        )
+        task_data["raw"] = raw.value
         redact_registered_in_place(task_data)
         if isinstance(task_data.get("status_message"), str):
             task_data["status_message"] = self._policy_manager.redact_secrets(
                 task_data["status_message"]
             )
-        task_data["raw"] = self._sanitize_task_raw(task_data.get("raw", {}))
+        clean = self._sanitize_task_raw(task_data.get("raw", {}))
+        if raw.uris:
+            clean = restore_resource_uris(clean, raw.uris)
+        task_data["raw"] = clean
         return McpTaskInfo.model_validate(task_data)
 
     def _sanitize_task_raw(self, value: Any) -> Any:
@@ -9287,7 +9339,7 @@ class GatewayTools:
             # Sanitized like every other task surface, before it is audited
             # (#499 r1 A1/F2, r2 R2-3).
             if task is not None:
-                task = self._sanitize_task_for_output(task)
+                task = self._sanitize_task_for_output(task, parsed.server_name)
             message = redact_registered(message)
             self._audit(
                 method="gateway.tasks_cancel",

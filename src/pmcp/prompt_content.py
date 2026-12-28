@@ -14,13 +14,18 @@ image, audio, a resource link or an embedded resource. Three steps, in order:
   message is wrong. Nothing becomes an empty text. An embedded resource must
   pass the policy as a read of it would, and the policy's own redaction
   patterns are applied to the text.
+
+A tool result has the same content types, but it stays the server's own data:
+:func:`address_tool_result` changes only its resource links and embedded
+resources, by the same two rules, and never refuses it. The tool already ran.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import pydantic
 from mcp.shared.exceptions import MCPError
@@ -38,7 +43,9 @@ from mcp.types import (
 
 from pmcp import secret_registry
 from pmcp.argument_errors import describe_model_error
+from pmcp.parsing import encodable, load_json
 from pmcp.resource_routing import (
+    QUALIFIED_RESOURCE_PREFIX,
     ResourceReadRefused,
     admit_resource_contents,
     content_resource_uri,
@@ -338,3 +345,145 @@ def build_prompt_result(
         raise PromptContentError("it holds text that is not valid Unicode")
     _redact_texts(answer, redact)
     return answer
+
+
+#: What stands in for an embedded resource the policy denies.
+RESOURCE_WITHHELD = (
+    "[An embedded resource was withheld: the gateway's policy does not allow it]"
+)
+
+
+#: Where a value sits in a result: member names and list positions.
+_Path = tuple[str | int, ...]
+
+#: How deep a tool result can sit in an answer: `task`, then `result`.
+_MAX_RESULT_DEPTH = 3
+
+
+class AddressedResult(NamedTuple):
+    """A tool result as :func:`address_tool_result` gives it."""
+
+    #: The result; the very object that was passed in when nothing changed.
+    value: Any
+    #: The gateway URIs in it.
+    uris: dict[_Path, str]
+    #: How many embedded resources the policy withheld.
+    withheld: int
+
+
+def decoded_payload(payload: Any) -> Any:
+    """A task result that the server sent as JSON text, once or twice encoded,
+    as the value it spells. Anything else is returned as it is."""
+    for _ in range(2):
+        if not isinstance(payload, str):
+            break
+        try:
+            payload = load_json(payload, source="tool result payload")
+        except json.JSONDecodeError:
+            break
+    return payload
+
+
+def _known_uri(uri: str) -> str:
+    """``uri`` as the catalog holds it: with registered secrets redacted."""
+    return secret_registry.redact_registered_in(encodable(uri))
+
+
+def address_tool_result(
+    result: Any,
+    server_name: str,
+    listed: Callable[[], dict[tuple[str, str], str]],
+    *,
+    may_read: Callable[[str, bool], bool],
+    redact: Callable[[str], str],
+) -> AddressedResult:
+    """``result`` with every link and embedded resource in its ``content``
+    under the URI that reads it from ``server_name`` (:func:`_own_uri`), and
+    with a short text in place of an embedded resource that ``may_read``
+    denies.
+
+    ``result`` is a tool result, or a task answer that has one in its
+    ``result``, as JSON text or not, or in its ``task``. It is the server's
+    answer before any redaction: the policy judges a URI as the server sent it
+    and as the catalog holds it. An embedded resource without a URI is judged
+    as one that the server does not list. ``redact`` is the redaction of the
+    output. It is applied to a URI before the URI is encoded, because a secret
+    could not be found in it afterwards. Malformed items and everything outside
+    ``content`` are left alone.
+    """
+    uris: dict[_Path, str] = {}
+    withheld = 0
+    catalog: dict[tuple[str, str], str] | None = None
+
+    def addressed(item: Any, path: _Path) -> Any:
+        nonlocal withheld, catalog
+        is_link = isinstance(item, dict) and item.get("type") == "resource_link"
+        if not is_link and not (isinstance(item, dict) and "resource" in item):
+            return item
+        if catalog is None:
+            catalog = listed()
+        if "resource" in item:
+            resource = item["resource"]
+            sent = resource.get("uri") if isinstance(resource, dict) else None
+            sent = sent if isinstance(sent, str) else ""
+            known = _known_uri(sent)
+            is_listed = (server_name, known) in catalog
+            if not (may_read(sent, is_listed) and may_read(known, is_listed)):
+                withheld += 1
+                return {"type": "text", "text": RESOURCE_WITHHELD}
+            new = with_own_uri(resource, (*path, "resource"))
+            if new is not resource:
+                item = {**item, "resource": new}
+        return with_own_uri(item, path) if is_link else item
+
+    def with_own_uri(holder: Any, path: _Path) -> Any:
+        sent = holder.get("uri") if isinstance(holder, dict) else None
+        if not isinstance(sent, str):
+            return holder
+        uri = _own_uri(server_name, redact(_known_uri(sent)), catalog or {})
+        if uri is None or uri == sent:
+            return holder
+        if uri.startswith(QUALIFIED_RESOURCE_PREFIX):
+            uris[(*path, "uri")] = uri
+        return {**holder, "uri": uri}
+
+    def visit(value: Any, path: _Path) -> Any:
+        if not isinstance(value, dict):
+            return value
+        items = value.get("content")
+        if isinstance(items, list):
+            content = [
+                addressed(item, (*path, "content", index))
+                for index, item in enumerate(items)
+            ]
+            if any(new is not old for new, old in zip(content, items)):
+                value = {**value, "content": content}
+        if len(path) < _MAX_RESULT_DEPTH:
+            for name in ("task", "result"):
+                inner = decoded_payload(value.get(name))
+                new = visit(inner, (*path, name))
+                if new is not inner:
+                    value = {**value, name: new}
+        return value
+
+    value = visit(result, ())
+    return AddressedResult(value, uris, withheld)
+
+
+def restore_resource_uris(result: Any, uris: dict[_Path, str]) -> Any:
+    """A copy of ``result`` with the gateway URIs of
+    :func:`address_tool_result` again.
+
+    To the rules that look for secrets in tool output, the encoded part of a
+    gateway URI looks like one. What it encodes was redacted before."""
+    result = copy.deepcopy(result)
+    for (*path, last), uri in uris.items():
+        holder = result
+        try:
+            for key in path:
+                holder = holder[key]
+            if isinstance(holder[last], str):
+                holder[last] = uri
+        except (KeyError, IndexError, TypeError):
+            continue  # The redaction changed the shape: a name was a secret.
+    return result

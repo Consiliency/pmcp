@@ -45,6 +45,7 @@ from pmcp.child_output import (
     watch_group,
 )
 from pmcp.argument_errors import (
+    answer_for_non_object_result,
     describe_value,
     exception_text,
     jsonrpc_envelope_problem,
@@ -5996,6 +5997,12 @@ class ClientManager:
         alternative, failing it with fixed text, would let any line that
         parses with a colliding id end a caller's request.
 
+        One malformed frame is answered: a response that is valid except that
+        its `result` is not an object. It is a response to the request it
+        names, as a valid one would be, so the caller gets a fixed, value-free
+        error instead of a timeout (`answer_for_non_object_result`; the remote
+        transports apply it in their message adapter).
+
         The envelope rules also give the dispatcher what its accesses need: a
         JSON object; an id that is a string or an integer, so a bool or float
         cannot resolve request 1 by numeric equality. `set_result` /
@@ -6003,6 +6010,10 @@ class ClientManager:
         already settled (a caller cancelled it, and the response raced its
         `finally` pop), which is checked below.
         """
+        answer = answer_for_non_object_result(frame)
+        if answer is not None:
+            logger.debug(f"[{name}] a response's result is not a JSON object")
+            frame = answer
         problem = jsonrpc_envelope_problem(frame)
         if problem is not None:
             logger.debug(f"[{name}] dropped invalid frame: {problem}")

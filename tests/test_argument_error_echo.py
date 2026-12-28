@@ -2157,7 +2157,6 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("admit_modern_invoke", "GatewayAuditEvent.tool_id"): _LOOKUP,
     ("invoke", "GatewayAuditEvent.error"): _LOOKUP,
     ("invoke", "InvokeOutput.task"): _DERIVED,
-    ("invoke", "process_output.redact"): _DERIVED,
     ("provision", "ProvisionOutput.server"): _LOOKUP,
     ("update_server", "UpdateServerOutput.server"): _LOOKUP,
     ("provision_status", "ProvisionJobStatus.job_id"): _LOOKUP,
@@ -2189,7 +2188,9 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("tasks_result", "GatewayAuditEvent.server_name"): _LOOKUP,
     ("tasks_result", "ResultGuardObservation.server_name"): _LOOKUP,
     ("tasks_result", "GatewayAuditEvent.task_id"): _LOOKUP,
-    ("tasks_result", "process_output.redact"): _DERIVED,
+    # The server name selects the policy and the catalog entries; it is not in
+    # the task.
+    ("tasks_result", "TasksResultOutput.task"): _DERIVED,
     ("tasks_cancel", "GatewayAuditEvent.server_name"): _LOOKUP,
     ("tasks_cancel", "GatewayAuditEvent.task_id"): _LOOKUP,
 }

@@ -213,6 +213,13 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   patterns the policy's `redaction.patterns` lists, and, like resource text, not
   the built-in rules. The patterns are not applied to URIs, MIME types,
   annotations or `_meta`. Prompt text is not cut at the output size cap.
+- **Tool results**: an embedded resource in the `content` of a tool result, or of
+  a task's result, that the `resources` policy would refuse in `resources/read`
+  is replaced by a text without its URI or content. The call itself does not
+  fail. `structuredContent`, and text in which a tool repeats a resource, are
+  **not** covered: the gateway cannot tell which resource they come from. A
+  resource link is passed on, as in a prompt. Deny the tool or the server to
+  keep such content from clients.
 - **`Unknown resource: <uri>`** repeats the URI the caller sent. It is the one
   resource failure pmcp words itself that carries a URI, and that URI is the
   caller's own. A server's own error message is passed on to a handshake-era
