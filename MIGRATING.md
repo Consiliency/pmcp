@@ -652,9 +652,10 @@ file`. These count too:
 
 If you have no such file and no such link, you are not affected.
 
-**What changed.** 4.0.1 went on without a policy, so nothing in the file was in force.
-Now pmcp does not start. It prints `Could not load policy file`, the file, the line and
-the reason. The commands `status`, `refresh`, `update`, `auth` and `doctor --probe` stop
+**What changed.** 4.0.1 went on without a policy, so nothing in the file was in force; of
+an invalid `redaction.patterns` list it skipped the invalid entries. Now pmcp does not
+start. It prints `Could not load policy file` or `Invalid policy file`, the file, the
+reason, and the line or the entry's place. The commands `status`, `refresh`, `update`, `auth` and `doctor --probe` stop
 in the same way. A file named with `--policy` or `PMCP_POLICY` did this before, except
 for an invalid `redaction.patterns` entry. A missing default file still means no policy.
 
@@ -663,9 +664,9 @@ parse only logs a warning, and one that you approved and that parses, but is not
 policy, stops the start. An invalid `redaction.patterns` entry in it only logs a warning.
 
 **What a service shows.** A systemd service with `Restart=on-failure` starts again and
-again, until systemd gives up and shows it as `failed`. The reason is in
-`journalctl --user -u pmcp` and in `~/.pmcp/logs/gateway.log`, as `Fatal error: Could not
-load policy file`. To end the restarts, run `systemctl --user stop pmcp`. Correct the
+again. Mostly systemd soon gives up and shows it as `failed`; on a slow computer it can go
+on. The reason is in `journalctl --user -u pmcp` and in `~/.pmcp/logs/gateway.log`, in a
+line that starts with `Fatal error:`. To end the restarts, run `systemctl --user stop pmcp`. Correct the
 file, then run `systemctl --user reset-failed pmcp` and `systemctl --user start pmcp`.
 
 **What to do before you install.** Check the file you have with the version you have. Use

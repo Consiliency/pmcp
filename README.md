@@ -547,7 +547,8 @@ in `~/.pmcp/logs/gateway.log`. If pmcp refuses to start, for example because of 
 broken policy file, the reason is there too. A refusal before the log is open, such as a
 setting that is not a number, goes to stderr only: read `~/pmcp-stderr.log`, or
 `journalctl --user -u pmcp` for the service. Don't redirect stderr onto `gateway.log`
-itself: every line would be written twice.
+itself: every line would be written twice. `~/pmcp-stderr.log` is not rotated; each
+start begins it anew.
 
 ### TLS / Reverse Proxy
 

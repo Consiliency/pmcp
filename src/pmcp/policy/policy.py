@@ -512,6 +512,7 @@ def _truncation_marker(size: int, limit: int) -> str:
     return marker if len(marker.encode("utf-8")) <= limit else ""
 
 
+#: How a refusal of a discovered policy file goes on.
 _NO_FALLBACK = "Refusing to start rather than fall back to an unrestricted gateway."
 #: The next step after a refusal, for a file of the operator's own.
 _CORRECT_IT = "Correct the file, or move it away if you want no policy."
@@ -940,7 +941,7 @@ class PolicyManager:
                 self._redaction_regexes.append(re.compile(pattern, re.IGNORECASE))
             except (re.error, OverflowError, RecursionError):
                 # A file's own were checked when it was read (`_parse_policy`).
-                logger.warning("Ignored an invalid redaction pattern.")
+                logger.warning("Invalid redaction pattern ignored.")
 
         # The patterns a policy file actually spells out: the user policy's
         # and the project policy's own lists, without the defaults an empty
