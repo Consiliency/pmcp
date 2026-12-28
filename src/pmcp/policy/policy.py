@@ -563,11 +563,12 @@ def _versioned_package_entries(data: object) -> str:
     if not isinstance(packages, dict):
         return ""
     places = [
-        f"entry {number} of packages.{name}"
+        f"entry {index + 1} of packages.{name}"
         for name in ("allowlist", "denylist")
         if isinstance(packages.get(name), list)
-        for number, entry in enumerate(packages[name], start=1)
-        if isinstance(entry, str) and names_a_package_version(entry)
+        for index in range(len(packages[name]))
+        if isinstance(packages[name][index], str)
+        and names_a_package_version(packages[name][index])
     ]
     if not places:
         return ""
