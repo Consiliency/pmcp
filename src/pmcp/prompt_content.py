@@ -566,7 +566,7 @@ class ToolResultResources:
             uri = value
             try:
                 for _ in range({1: 1, 2: 2}.get(len(match[1]), 3)):
-                    uri = json.loads(f'"{uri}"')
+                    uri = load_json(f'"{uri}"', source="resource URI")
             except ValueError:
                 return whole[:start] + (instead or "") + match[3]
             if uri not in self._foreign:
