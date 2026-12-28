@@ -2200,10 +2200,14 @@ def test_the_stored_key_does_not_stand_in_for_a_reference_of_the_overlay(
         assert reference not in text and STORED not in text
     # A key in the entry wins anyway, and an entry that opts in is asked.
     write({**own, "env": {generic: OWN}})
-    assert (_load(box, name).config.env or {})[generic] == OWN
+    config = _load(box, name)
+    assert config.credential_unavailable is None
+    assert (config.config.env or {})[generic] == OWN
     if source == "user":
         write({**own, "resolve_secret_refs": True})
-        assert (_load(box, name).config.env or {})[generic] == reference
+        config = _load(box, name)
+        assert config.credential_unavailable != reason
+        assert (config.config.env or {})[generic] == reference
 
 
 @pytest.mark.parametrize("keys", ["first", "second", "neither"])
@@ -2217,11 +2221,11 @@ def test_only_the_key_that_is_used_has_to_be_usable(
     box.overlay(servers={name: {**ENTRY, **more}})
     if own_entry:
         box.config({name: {"args": []}})
-    blank = "${SOME_KEY}"
-    box.store(
-        MY_STORED_KEY=STORED if keys == "first" else blank,
-        MY_VARIABLE=STORED if keys == "second" else blank,
-    )
+    names = {"first": "MY_STORED_KEY", "second": "MY_VARIABLE"}
+    for which, variable in names.items():
+        # Exported: the store itself drops a placeholder that nothing fills.
+        value = STORED if keys == which else "${SOME_KEY}"
+        box.monkeypatch.setenv(variable, value)
     given = {"server_name": name}
     for method in ("connect_server", "restart_server"):
         box.log.unlink(missing_ok=True)
