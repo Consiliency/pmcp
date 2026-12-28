@@ -176,7 +176,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 
 ### Known limitations
 
-- **Binary resource contents**: a `resources/read` blob is scanned for the
+- **Binary resource contents**: a `resources/read` blob, and binary data in a
+  prompt (image, audio or an embedded resource's blob), is scanned for the
   registered secret values (the service-account token and every value an
   `op://` reference resolved to) in two representations, its base64 text and
   its decoded bytes, against the UTF-8 encoding of each value and of its
@@ -212,6 +213,14 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
   a secret that is not a registered value passes through a text resource
   unchanged. Text is not delivered byte-exact, and resource directory methods
   are not provided.
+- **Prompts**: a prompt with an embedded resource that the `resources` policy
+  would refuse in `resources/read`, listed or not, is refused as a whole, and
+  the error does not name the resource. A resource link is passed on, so it can
+  show the name and URI of a resource that `resources/list` hides; reading it is
+  checked. Prompt text gets exact-value redaction of registered secrets and the
+  patterns the policy's `redaction.patterns` lists, and, like resource text, not
+  the built-in rules. The patterns are not applied to URIs, MIME types,
+  annotations or `_meta`. Prompt text is not cut at the output size cap.
 - **`Unknown resource: <uri>`** repeats the URI the caller sent. It is the one
   resource failure pmcp words itself that carries a URI, and that URI is the
   caller's own. A server's own error message is passed on to a handshake-era

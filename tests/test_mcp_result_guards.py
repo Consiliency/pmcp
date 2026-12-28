@@ -545,8 +545,11 @@ async def test_server_conversion_follows_manager_guard(wired, method, refuse, mo
         payload["requestState"] = "transfer-token-sentinel"
     manager._send_request = AsyncMock(return_value=payload)
     converter = mocker.spy(
-        sys.modules["pmcp.server"],
-        "TextResourceContents" if method == "resources/read" else "PromptMessage",
+        *(
+            (sys.modules["pmcp.server"], "TextResourceContents")
+            if method == "resources/read"
+            else (sys.modules["pmcp.prompt_content"], "PromptMessage")
+        ),
     )
 
     async def dispatch():
