@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import shlex
 import time
@@ -53,7 +54,12 @@ from pmcp.manifest.loader import (
     with_usable_key,
     withheld_env_vars,
 )
-from pmcp.validation import is_valid_package_version, parse_package_spec
+from pmcp.parsing import load_json
+from pmcp.validation import (
+    is_valid_package_version,
+    normalized_executable_name,
+    parse_package_spec,
+)
 from pmcp.waits import bounded_wait
 
 logger = logging.getLogger(__name__)
@@ -61,7 +67,11 @@ logger = logging.getLogger(__name__)
 # Heartbeat timeout - kill if no output for this long
 HEARTBEAT_TIMEOUT = 120  # seconds
 
-# Time to wait before assuming uvx server is ready (they don't output startup messages)
+# How long an npx job may take in all until its server answers. It ends one that
+# keeps writing output and never answers.
+NPX_ANSWER_SECONDS = 600.0
+
+# Time to wait before assuming uvx server is ready (it is not asked, as npx is)
 UVX_STARTUP_SECONDS = 3
 
 # How often the monitor looks at the process and its timers while the output is
@@ -115,6 +125,57 @@ def _pinned_package_spec(arg: str) -> str | None:
     if version is None or not is_valid_package_version(version):
         return None
     return arg
+
+
+#: Ends the error of an npx job that ran out of time.
+_NO_ANSWER = (
+    ": the server did not answer pmcp's `initialize` request. If the package was "
+    "still being downloaded, try again."
+)
+
+
+def _runs_npx(command: str) -> bool:
+    return normalized_executable_name(command) == "npx"
+
+
+def _read_limit(command: str) -> int:
+    """How long a line of a job's output may be: an npx server's answer is read
+    under the limit of the client that would otherwise read it."""
+    from pmcp.client.manager import _stdio_read_limit
+
+    return _stdio_read_limit() if _runs_npx(command) else 64 * 1024
+
+
+def _ask(process: asyncio.subprocess.Process) -> int | None:
+    """Send the server ``initialize``; the request's id. It is random, so that
+    printed text cannot pass for the answer (Consiliency/pmcp#328)."""
+    from pmcp.client.manager import initialize_params, new_request_id
+
+    if process.stdin is None:
+        return None
+    request_id = new_request_id()
+    request = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "initialize",
+        "params": initialize_params(),
+    }
+    process.stdin.write(json.dumps(request).encode() + b"\n")
+    return request_id
+
+
+def _is_answer(line: bytes, request_id: int) -> bool:
+    """Does ``line`` answer the request? The client that adopts the process
+    checks and reads it, an error included."""
+    try:
+        frame = load_json(line.decode("utf-8", "replace"), source="initialize answer")
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(frame, dict)
+        and frame.get("id") == request_id
+        and "method" not in frame
+    )
 
 
 def _render_install_argv(argv: list[str]) -> str:
@@ -202,6 +263,9 @@ class InstallJob:
     # What the spawned server was really started with, for the provider check,
     # kept until the handoff (Consiliency/pmcp#487 plan 3.8).
     spawn_evidence: SpawnEvidence | None = field(default=None, repr=False)
+    # An npx server's answer to the `initialize` that the job sent: the request's
+    # id and the line, for the client that adopts the process.
+    answered: tuple[int, bytes] | None = field(default=None, repr=False)
     _monitor_task: asyncio.Task | None = field(default=None, repr=False)
     _handoff_deadline: asyncio.Task | None = field(default=None, repr=False)
 
@@ -290,6 +354,7 @@ class JobManager:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=child_env,
+                    limit=_read_limit(job.command),
                     # No controlling terminal (Consiliency/pmcp#388 round 5).
                     **detached(),
                 )
@@ -360,6 +425,11 @@ class JobManager:
         Reads from both stdout and stderr - npx writes progress to stderr,
         but the MCP server writes startup message to stdout.
 
+        An npx command downloads a package and runs its server, and neither has
+        to say so. It is asked with `initialize`, as a server that the client
+        manager starts is: the request waits in the pipe until the server reads
+        it, and its answer, not a text, says that the server is ready.
+
         This method is fully isolated - all exceptions are caught and logged,
         never propagated to crash the gateway.
         """
@@ -371,6 +441,7 @@ class JobManager:
 
         # Detect uvx-based servers (they don't output startup messages)
         is_uvx = "uvx" in job.command.lower()
+        asked = _ask(process) if _runs_npx(job.command) else None
         # Durations are monotonic: after a suspend or a clock change, wall time
         # would make a healthy installer look stalled.
         start_time = last_output = time.monotonic()
@@ -425,6 +496,9 @@ class JobManager:
             # Got output - update heartbeat
             job.last_heartbeat = time.time()
             last_output = time.monotonic()
+            if asked is not None and name == "stdout" and _is_answer(line, asked):
+                job.answered = (asked, line)
+                return None
             try:
                 decoded = line.decode().strip()
             except Exception:
@@ -499,14 +573,35 @@ class JobManager:
                             finally:  # also when this wait is cancelled
                                 job.status = "timeout"
                                 job.error = f"Installation stalled (no output for {HEARTBEAT_TIMEOUT}s)"
+                                if asked is not None:
+                                    job.error += _NO_ANSWER
                             return
+
+                    if (
+                        asked is not None
+                        and time.monotonic() - start_time >= NPX_ANSWER_SECONDS
+                    ):
+                        try:
+                            await self._safe_terminate_process(
+                                process, job.id, force=True
+                            )
+                        finally:
+                            job.status = "timeout"
+                            job.error = (
+                                f"Not ready after {NPX_ANSWER_SECONDS:.0f}s{_NO_ANSWER}"
+                            )
+                        return
 
                     # Process completed reads
                     for name in [n for n, read in reads.items() if read in done]:
                         decoded = take_line(name)
                         # Check both stdout AND stderr for server started
                         # (some servers like memory-mcp write startup to stderr)
-                        if decoded and self._is_server_started(decoded):
+                        if job.answered or (
+                            asked is None
+                            and decoded
+                            and self._is_server_started(decoded)
+                        ):
                             logger.info(
                                 f"Install {job.id}: Server started on {name}, ready for handoff"
                             )
@@ -691,8 +786,8 @@ class JobManager:
     def _is_server_started(self, line: str) -> bool:
         """Detect if an MCP server has started running.
 
-        For npx-based packages, the install command also runs the server.
-        We detect common startup patterns to know when to stop monitoring.
+        For an install command that also runs the server, and is neither npx
+        nor uvx, common startup patterns tell when to stop monitoring.
         """
         line_lower = line.lower()
 

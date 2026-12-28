@@ -491,6 +491,18 @@ class OutboundFrameNotJson(ValueError):
 _OUTBOUND_NOT_JSON = "outbound frame is not strict JSON"
 
 
+def new_request_id() -> int:
+    return randbelow(MAX_REQUEST_ID) + 1
+
+
+def initialize_params() -> dict[str, Any]:
+    return {
+        "protocolVersion": PREFERRED_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "pmcp", "version": pmcp.__version__},
+    }
+
+
 def _encode_outbound_frame(payload: dict[str, Any]) -> str:
     """One JSON-RPC frame as strict JSON, or a value-free refusal.
 
@@ -1956,6 +1968,9 @@ class ManagedClient:
     )
     #: By the id on the wire, which stays in here (see `PendingRequest`).
     pending_requests: dict[int, PendingRequest] = field(default_factory=dict)
+    # For an adopted process that was sent `initialize` already: that request's
+    # id and the line that answers it. The first request here takes both.
+    answered: tuple[int, bytes] | None = field(default=None, repr=False)
     read_task: asyncio.Task[None] | None = None
     # stderr reader task for stdio servers; tracked so a failed/replaced connect
     # can cancel it directly instead of relying on server-name-scoped cancellation.
@@ -3171,7 +3186,7 @@ class ClientManager:
         about 1 in 2 billion. That makes a guess unlikely, not impossible:
         each further frame is another try."""
         while True:
-            request_id = randbelow(MAX_REQUEST_ID) + 1
+            request_id = new_request_id()
             if request_id not in managed.pending_requests:
                 return request_id
 
@@ -6704,7 +6719,8 @@ class ClientManager:
             # (`_fail_sse_overflow`): a request sent now could be carried out
             # by the server, and its answer would never be read.
             raise SseEventLimitExceeded(managed.sse_overflow_limit)
-        request_id = self._next_request_id(managed)
+        answered, managed.answered = managed.answered, None
+        request_id = answered[0] if answered else self._next_request_id(managed)
         now = self._clock()
 
         request = {
@@ -6779,9 +6795,13 @@ class ClientManager:
                 if not managed.process or not managed.process.stdin:
                     raise RuntimeError("Process not running")
 
-                data = _encode_outbound_frame(request) + "\n"
-                managed.process.stdin.write(data.encode())
-                await managed.process.stdin.drain()
+                if answered:
+                    name = managed.config.name
+                    self._handle_stdout_line(name, managed, answered[1], now)
+                else:
+                    data = _encode_outbound_frame(request) + "\n"
+                    managed.process.stdin.write(data.encode())
+                    await managed.process.stdin.drain()
 
             result = await self._await_with_idle_timeout(
                 managed,
@@ -6861,11 +6881,7 @@ class ClientManager:
 
     async def _send_initialize(self, managed: ManagedClient) -> None:
         """Negotiate once, with at most one compatible legacy fallback."""
-        params = {
-            "protocolVersion": PREFERRED_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "pmcp", "version": pmcp.__version__},
-        }
+        params = initialize_params()
         requested_protocol_version = PREFERRED_PROTOCOL_VERSION
         fallback: str | None = None
         refused = False
@@ -7310,6 +7326,7 @@ class ClientManager:
         config: ResolvedServerConfig,
         *,
         evidence: _auth_check.SpawnEvidence | None = None,
+        answered: tuple[int, bytes] | None = None,
     ) -> None:
         """Adopt an already-running subprocess as a managed MCP client.
 
@@ -7324,6 +7341,8 @@ class ClientManager:
                 provider checks name, and the credential to check;
                 Consiliency/pmcp#487 plan 3.8), captured when it was spawned;
                 never looked up again here. ``None``: unknown
+            answered: The id of an ``initialize`` request that the process was
+                sent, and the line it answered with. ``None``: it is sent here
 
         Adoption registers a client outside a start, so it holds the lifecycle
         lock until it is over, its handshake included: it waits for a
@@ -7385,6 +7404,7 @@ class ClientManager:
                 evidence,
                 request=request,
                 group_pgid=group_pgid,
+                answered=answered,
             )
         finally:
             self._lifecycle_lock.release()
@@ -7444,6 +7464,7 @@ class ClientManager:
         *,
         request: int,
         group_pgid: int | None = None,
+        answered: tuple[int, bytes] | None = None,
     ) -> None:
         """`adopt_process` with the lifecycle lock held. ``group_pgid``: the
         group the process led when it was handed over."""
@@ -7524,6 +7545,7 @@ class ClientManager:
             # now; `None` unless the process leads its own (it was validated
             # as running above).
             group_pgid=_own_group_pgid(process),
+            answered=answered,
         )
         # The same-name teardown above awaited: a `disconnect_all` cancelled
         # meanwhile ran `abandon_all_now()` (round 12, codex F001).

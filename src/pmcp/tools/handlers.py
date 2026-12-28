@@ -1084,7 +1084,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "the last 5 output lines, and the tools when complete. Keep polling "
             "until status is complete, failed, timeout or not_found: the poll "
             "connects the server, and a ready server left unpolled for 10 "
-            "minutes is stopped."
+            "minutes is stopped. An npx server counts as ready when it answers "
+            "pmcp; it is stopped after 2 minutes without any output, or 10 "
+            "minutes in all, without an answer."
         ),
     ),
     _GatewayToolSpec(
@@ -9469,15 +9471,17 @@ class GatewayTools:
             )
 
             # Adopt the process into ClientManager
-            if evidence is None:
-                await self._client_manager.adopt_process(
-                    job_server_name, process, resolved_config
-                )
-            else:
-                await self._client_manager.adopt_process(
-                    job_server_name, process, resolved_config, evidence=evidence
-                )
+            known: dict[str, Any] = {}
+            if evidence is not None:
+                known["evidence"] = evidence
+            answered = getattr(job, "answered", None)
+            if answered is not None:
+                known["answered"] = answered
+            await self._client_manager.adopt_process(
+                job_server_name, process, resolved_config, **known
+            )
             evidence = None
+            known.clear()
 
             # Mark job complete and clear process reference
             job.status = "complete"

@@ -1257,6 +1257,10 @@ gateway.provision({ server_name: "github" })
 If the result has `status: "started"`, poll `gateway.provision_status` with its
 `job_id`. To store the key without restarting PMCP, use `gateway.auth_connect`.
 
+A server that runs with `npx` is ready when it answers pmcp, whether or not it prints a
+start message. pmcp stops the installation if there is no answer and no output for 2 minutes,
+or no answer after 10 minutes. If a large package was still being downloaded, try again.
+
 ## Some Catalog Servers Are Off Until You Allow Them
 
 pmcp's catalog marks the servers that can send something in your name, spend money, change
