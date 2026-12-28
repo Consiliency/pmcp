@@ -532,7 +532,13 @@ def collect_credential_diagnostics(
         tenant_store_names,
         user_store_state,
     )
-    from pmcp.manifest.loader import credential_lookup_keys, load_manifest
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        own_overlay_key,
+        credential_name,
+        generic_env_var,
+        load_manifest,
+    )
 
     checks: list[tuple[str, str, str]] = []
 
@@ -568,8 +574,11 @@ def collect_credential_diagnostics(
 
     user_names = operator_managed_secret_keys()
     leaking: dict[str, list[str]] = {}
+    stored_only: set[str] = set()
     for name, server in sorted(servers.items()):
-        env_var = getattr(server, "env_var", None)
+        env_var = credential_name(server)
+        if env_var and generic_env_var(server):
+            stored_only.add(env_var)
         if (
             isinstance(env_var, str)
             and environment_holds(env_var) == "external"
@@ -581,7 +590,9 @@ def collect_credential_diagnostics(
             (
                 "credentials",
                 "warn",
-                f"{plain_name(env_var)} (the runtime variable of {', '.join(names)}) "
+                f"{plain_name(env_var)} (the "
+                f"{'stored key' if env_var in stored_only else 'runtime variable'} of "
+                f"{', '.join(names)}) "
                 "is set in pmcp's environment from outside pmcp and is not a "
                 "user-store name, so every server pmcp starts inherits it. Store it "
                 "with `pmcp secrets set` and remove it from the launcher's "
@@ -682,7 +693,7 @@ def collect_credential_diagnostics(
         )
     for name, server in sorted(servers.items()):
         keys = credential_lookup_keys(server)
-        if not keys:
+        if not keys or own_overlay_key(server) is not None:
             continue
         label = _manifest_name(name)
         layers = {
@@ -893,7 +904,11 @@ def collect_credential_sources(
         credential_layers,
         credential_value_sourced,
     )
-    from pmcp.manifest.loader import credential_lookup_keys
+    from pmcp.manifest.loader import (
+        credential_lookup_keys,
+        own_overlay_key,
+        usable_lookup,
+    )
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
     checks: list[tuple[str, str, str]] = []
@@ -904,7 +919,7 @@ def collect_credential_sources(
         if config.credential_unavailable in HELD_NAME_REASONS
     }
     for name, server in sorted(_manifest_servers(project_root).items()):
-        if name in held:
+        if name in held or own_overlay_key(server) is not None:
             continue
         for key in credential_lookup_keys(server):
             try:
@@ -927,7 +942,10 @@ def collect_credential_sources(
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level = "ok"
-                if not _reference_shaped(value):
+                if usable_lookup(server, value) is None:
+                    level = "warn"
+                    what = "blank or an unfilled placeholder, which is no key"
+                elif not _reference_shaped(value):
                     what = "a plain value"
                 elif not source_is_trusted(value.source):
                     level = "fail"

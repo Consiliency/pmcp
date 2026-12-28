@@ -2533,7 +2533,10 @@ def managed_secret_keys_strict(project: Path | None = None) -> set[str]:
 
 
 def sanitized_subprocess_env(
-    own_env: Mapping[str, str] | None = None, project: Path | None = None
+    own_env: Mapping[str, str] | None = None,
+    project: Path | None = None,
+    *,
+    withheld: Collection[str] = (),
 ) -> dict[str, str]:
     """Build the environment for a downstream server subprocess.
 
@@ -2553,7 +2556,10 @@ def sanitized_subprocess_env(
     after the strip.
 
     Note: secrets the operator exported into their shell are still inherited --
-    deliberately, and out of scope here.
+    deliberately, and out of scope here -- except the names in ``withheld``
+    (``ResolvedServerConfig.withheld_env``): the generic variable this server
+    reads its key from (``ACCESS_TOKEN``), where an exported value may be another
+    service's key and the server would send it to its own vendor.
 
     No repository file decides what is stripped (Consiliency/pmcp#372 round
     11, board round 10 grok F001). The strip used to include every NAME the
@@ -2574,7 +2580,7 @@ def sanitized_subprocess_env(
     strip = (
         operator_managed_secret_keys() | pmcp_introduced_keys() | dotenv_sourced_keys()
     )
-    for key in strip:
+    for key in (*strip, *withheld):
         env.pop(key, None)
     if own_env:
         env.update(own_env)

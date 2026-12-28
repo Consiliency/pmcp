@@ -2013,7 +2013,9 @@ only add `env`, `args` or `cwd`. If the catalog's server of that name is hosted,
 under the name: the server reports `credential_unavailable` with the reason
 `command_required`. The same happens, with `entry_unusable`, for an entry of a hosted
 server's name that pmcp cannot use, and with `config_unreadable`, for the hosted servers that send a key, while a config file
-cannot be read or parsed. Each answer says what to write; so does `pmcp doctor`. An empty
+cannot be read or parsed. `overlay_reference_unused` is for `square` and `line`: your overlay
+opts in to resolving an `op://` key, and the MCP config entry of that name does not. Each answer
+says what to write; so does `pmcp doctor`. An empty
 entry (`{}`) leaves the name to the catalog's server.
 
 **Where a local server starts.** A server without `cwd` starts in the gateway's
@@ -2091,6 +2093,13 @@ Notes:
   `gateway.restart_server` answer `missing_auth` and stop the server if it runs,
   and `gateway.provision` answers `missing_auth` if it is not running. For a
   server like this one, put its env in the `.mcp.json` `mcpServers` entry.
+  The exception is a server whose manifest entry has `env_var_generic: true` (in
+  the catalog `square` and `line`): a key in your own overlay, under its
+  `env_var` or its `secret_key`, wins over the store and is enough for all of
+  these, as it is in an MCP config entry. For `square` and `line`, a project's
+  overlay cannot give or choose the key, also when it is approved. A key in the
+  project's own `.env` or `.env.pmcp` is used if you have set none, as for every
+  server.
 - **Pin the Python interpreter** with `"args": ["--python", "3.12", "--from", …]`.
   `index-it-mcp==1.2.0` depends on `tree-sitter-languages`, which has no wheel for
   CPython 3.13; without the pin, `uvx` may pick 3.13 and fail to launch.

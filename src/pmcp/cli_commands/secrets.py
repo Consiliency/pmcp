@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
-from pmcp.config.loader import load_configs, manifest_servers_in_use
+from pmcp.config.loader import (
+    configured_requires_credential,
+    load_configs,
+    manifest_servers_in_use,
+)
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
     CredentialUnavailableError,
@@ -30,10 +34,12 @@ from pmcp.env_store import (
     write_env_file,
 )
 from pmcp.manifest.loader import (
+    child_credential_names,
     credential_lookup_keys,
     credential_storage_key,
     load_manifest,
-    requires_credential,
+    markings,
+    usable_lookup,
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
@@ -144,7 +150,7 @@ def _extract_required_keys(
         env_map = cfg.config.env or {}
         server_keys: set[str] = set()
         credential_names = (
-            set(credential_lookup_keys(manifest_server)) if manifest_server else set()
+            set(child_credential_names(manifest_server)) if manifest_server else set()
         )
 
         # The credential requirement is INTRINSIC to a configured server that
@@ -157,13 +163,13 @@ def _extract_required_keys(
         if (
             manifest_server
             and manifest_server.env_var
-            and requires_credential(manifest_server, child_env=cfg.config.env)
+            and configured_requires_credential(manifest_server, cfg)
         ):
             credential_var = manifest_server.env_var
             storage_key = credential_storage_key(manifest_server) or credential_var
             server_keys.add(storage_key)
             all_keys.add(storage_key)
-            if storage_key != credential_var:
+            if credential_var in credential_lookup_keys(manifest_server)[1:]:
                 credential_fallbacks[storage_key] = credential_var
 
         # Manifest-supplied non-secrets (e.g. a self-hosted base URL from
@@ -712,15 +718,31 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         if config.credential_unavailable in HELD_NAME_REASONS
     }
 
+    # The keys for which a blank or an unfilled placeholder is none.
+    try:
+        listed = _manifest_for(project_root).servers
+    except Exception:
+        listed = {}
+    strict = {
+        credential_storage_key(listed.get(name)): listed.get(name)
+        for name in required_by_server
+        if markings(listed.get(name))
+    }
+
     def _satisfied(key: str) -> bool:
-        if _available(key):
+        server = strict.get(key)
+        if _available(key) and usable_lookup(server, lookup(key)):
             return True
         if key in unavailable:
             # The lookup stops at the first typed answer: the legacy key is
             # never consulted after it.
             return False
         fallback = credential_fallbacks.get(key)
-        return bool(fallback and _available(fallback))
+        return bool(
+            fallback
+            and _available(fallback)
+            and usable_lookup(server, lookup(fallback))
+        )
 
     missing_keys = sorted(
         key for key in required_keys if not _satisfied(key) and key not in unavailable
@@ -747,11 +769,12 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "required_by_server": required_by_server,
         "auth_metadata_by_server": auth_metadata_by_server,
         # Every name the stores hold or a server requires, that the runtime's
-        # lookup would answer -- an exported credential counts.
+        # lookup would answer -- an exported credential counts, and what is
+        # listed as missing does not.
         "available_keys": sorted(
             k
             for k in set(user_values) | set(project_values) | set(required_keys)
-            if _available(k)
+            if _available(k) and k not in missing_keys
         ),
         "missing_keys": missing_keys,
         # ``credential_unavailable`` keys and their reason (``store_unreadable``).

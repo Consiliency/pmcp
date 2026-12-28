@@ -44,7 +44,12 @@ from pmcp.manifest.loader import (
     ServerConfig,
     auth_check_env_vars,
     credential_lookup_keys,
+    credential_name,
+    own_overlay_key,
     requires_credential,
+    usable_lookup,
+    with_usable_key,
+    withheld_env_vars,
 )
 from pmcp.validation import is_valid_package_version, parse_package_spec
 from pmcp.waits import bounded_wait
@@ -842,7 +847,7 @@ def build_install_child_env(
     )
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
-    env = sanitized_subprocess_env(own_env, project_root)
+    env = sanitized_subprocess_env(own_env, project_root, withheld=spawn.withheld_env)
     if captured is not None:
         # ``captured`` (an out-parameter) receives what exactly this
         # environment holds, for the provider check after the handoff.
@@ -865,6 +870,7 @@ def _install_spawn_config(
     :class:`CredentialUnavailableError` for a typed lookup failure or a static
     reference failure (grammar, source, token file).
     """
+    server_config = with_usable_key(server_config)
     own_env: dict[str, str] = dict(getattr(server_config, "extra_env", {}) or {})
     sources: dict[str, str] = {}
     opted_in = bool(getattr(server_config, "resolve_secret_refs", False)) and (
@@ -876,14 +882,17 @@ def _install_spawn_config(
         sources.update({key: extra_sources.get(key, "unknown") for key in own_env})
     env_var = server_config.env_var
     looked_up = False
-    if env_var:
+    # The key in the operator's own overlay wins, as in a later start.
+    if env_var and own_overlay_key(server_config) is None:
         # For the root the gateway serves, not the working directory
         # (Consiliency/pmcp#372 round 9). A typed answer (an unreadable user
         # store) raises CredentialUnavailableError out of the first key's
         # lookup: the spawn is refused, never made without the credential or
         # with the legacy key's (Consiliency/pmcp#487).
         for key in credential_lookup_keys(server_config):
-            value = credential_value_sourced(key, root=project_root)
+            value = usable_lookup(
+                server_config, credential_value_sourced(key, root=project_root)
+            )
             if value:
                 own_env[env_var] = str(value)
                 sources[env_var] = consumer_source_kind(server_config, value.source)
@@ -897,6 +906,9 @@ def _install_spawn_config(
         ),
         credential_sources=sources,
         resolve_secret_refs=opted_in,
+        withheld_env=withheld_env_vars(
+            server_config, server_config.command, server_config.args
+        ),
     )
     if looked_up:
         spawn.auth_check = manifest_auth_check(server_config)
@@ -943,7 +955,11 @@ async def check_api_key(
     # a namespaced secret_key satisfies the provision gate. Checking only the raw
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
-    if not any(credential_value(key, root=project_root) for key in lookup_keys):
+    env_var = credential_name(server_config) or env_var
+    if not any(
+        usable_lookup(server_config, credential_value(key, root=project_root))
+        for key in lookup_keys
+    ):
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(
             env_var=env_var,
