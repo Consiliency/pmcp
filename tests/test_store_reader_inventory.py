@@ -84,9 +84,10 @@ ENTRY_POINT_INTERNALS = frozenset(
         # _read_user_store_live's own judgement.
         ("pmcp.env_store", "user_store_snapshot"),
         ("pmcp.env_store", "store_entries"),
-        # The NAMES the operator's own ~/.env sets, for migrate-op's shadow
-        # refusal: the file load_discovered_dotenv loads, behind its judgement.
-        ("pmcp.env_store", "home_dotenv_names"),
+        # What the operator's own ~/.env sets: the names for migrate-op's shadow
+        # refusal, the values only to compare with the environment. The file
+        # load_discovered_dotenv loads, behind its judgement.
+        ("pmcp.env_store", "_home_dotenv_pairs"),
     }
 )
 
