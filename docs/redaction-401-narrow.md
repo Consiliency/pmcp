@@ -308,12 +308,13 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   and a `=` follow; any other `;` belongs to the value before it. After a `;` in
   an `http(s)://` URL the base pass's own names (`code`, `key`, ...) count too.
   The fragment of a relative URL is read as its query is (`/a#sig=...`); that of
-  an `http(s)://` one is dropped, as before. In a text on its own, what stands in
-  quotes right behind the last name of a link is that name's value.
+  an `http(s)://` one is dropped, as before. What stands in quotes
+  right behind a name with a keyword and its `=` (`?token="..."`) is that name's
+  value.
 - **A URL that is encoded as a whole.** In a text, a path or a form
   (`https%3A%2F%2Fh.test%2Ff%3F...`, `%2Ff%3F...`, `mailto%3A...`) it is read as one
   in a query value is, by the next rule, and withheld whole when it holds a
-  secret. It ends at the first character that such a URL does not hold.
+  secret. It ends at white space, a quote or one of `<>&\|,;?#]}` and a backtick.
 - **A URL in a query value.** A URL is encoded again each time it is put into
   another one, so a query value is percent-decoded until it stops changing, up
   to three times, and read each time. When a URL in it has one of these names
@@ -323,9 +324,10 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   encoded URL the plain names `token`, `api_key`,
   `password`, `passwd`, `pwd`, `secret`, `jwt` and `private_key` count too, alone
   or as a part of a name, by the rules below, but not over a number
-  (`max_tokens=512`). So do `session`, `sid` and a `code` of three characters or
-  more; and in an inner `http(s)://` URL, whatever the value, a login in the
-  address and all of the base pass's names (`code`, `key`, `ticket`, ...). A value
+  (`max_tokens=512`). The whole names `session` and `sid` count over any value,
+  and `code` over three characters or more; and in an inner `http(s)://` URL,
+  whatever the value, a login in the address and all of the base pass's names
+  (`code`, `key`, `ticket`, ...). A value
   that would still change after the third time is withheld, whatever it holds, so
   an ordinary link that was encoded four times is too.
 - **Query names with other joiners (#422).** A name is percent-decoded up to
@@ -502,17 +504,22 @@ A task's `raw` withholds what a tool result with the same content does, but valu
 by value, so its objects and lists stay what they are:
 
 - a string under a key that holds a keyword is judged with that key, in the JSON
-  text that a result would have. So is each string in a list under such a key;
+  text that a result would have, as a value or as an item of a list. Under such a
+  key of more than 128 characters every string is withheld;
 - keys are judged together, as the keys of one JSON object, so an ID that is a key
   stays, as in a result;
-- the configured patterns read the whole text of `raw`. Each value that a match
-  reaches is withheld whole, a number too. A match inside one string withholds
-  that part only.
+- the configured patterns read the whole text of `raw`. A match inside one string
+  withholds that part only, where the patterns find it in the string on its own
+  too. Where they do not, because a pattern reads the JSON around the string or its
+  escapes, the whole string is withheld. So is each number that a match reaches,
+  and each name inside an object that a match takes.
 
-This does not depend on `options.redact_secrets`, as before. It costs more time than
-before where many keys are read: a small task took 0.4 ms rather than 0.25 ms, an
-object with 400 IDs as keys 15 ms rather than 0.1 ms, and objects made of nothing
-but fields under secret keys about four to five times as long.
+This does not depend on `options.redact_secrets`, as before. The time grows with
+the size of `raw`. It is more than before where many keys are read: a small task
+took 0.4 ms rather than 0.2 ms, an object with 400 IDs as keys 16 ms rather than
+0.1 ms, records whose strings mostly stand under keys with a keyword about four
+times as long, and a list of short strings under a key of 100 characters about nine
+times.
 
 ## Quoted values in a structured result (Consiliency/pmcp#290)
 
@@ -624,8 +631,8 @@ made of keywords, up to about 40% on a value made of nothing but nested queries 
 on parameters that each hold an encoded URL, and up to about 75% on text made of
 nothing but encoded URLs as bare parameters. The names after a `;`, in fragments
 and in lone encoded URLs added about 0 to 2% on ordinary JSON text, and up to about
-65% on text made of nothing but such names. Peak memory was 11 bytes per
-character on ordinary JSON text, and up to about 120 with an anchored pattern.
+95% on text made of nothing but such names or short encoded URLs. Peak memory was
+11 bytes per character on ordinary JSON text, and up to about 120 with an anchored pattern.
 **pmcp does not limit how long an operator's own pattern backtracks**: one that is
 slow on a text is slow on each of its views.
 

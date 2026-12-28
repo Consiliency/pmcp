@@ -502,6 +502,9 @@ def _every_pair(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return keep_every_entry([(key, item, False) for key, item in pairs])
 
 
+#: A longer key with a keyword in it withholds every string under it.
+_MAX_KEY_READ_PER_VALUE = 128
+
 #: A string or another scalar of a JSON text, keys included.
 _JSON_TOKEN_RE = re.compile(r"\"[^\"\\]*(?:\\.[^\"\\]*)*\"|[^\s\"{}\[\],:]+")
 
@@ -1770,7 +1773,8 @@ class PolicyManager:
         string. Here each string and key is replaced on its own, so the containers
         stay what they are."""
         distinct: dict[str, int] = {}
-        judged: dict[tuple[str, str], str] = {}  # rows repeat their values
+        # rows repeat their values
+        judged: dict[tuple[str, str, bool], str] = {}
 
         def find_keys(item: Any) -> None:
             for part in item.values() if isinstance(item, dict) else item:
@@ -1779,35 +1783,44 @@ class PolicyManager:
             if isinstance(item, dict):
                 distinct.update(dict.fromkeys(item, 0))
 
-        def walk(item: Any, key: str = "") -> Any:
+        def walk(item: Any, key: str = "", listed: bool = False) -> Any:
             if isinstance(item, dict):
-                return keep_every_entry(
-                    [(shown[k], walk(v, k), shown[k] == k) for k, v in item.items()]
-                )
+                entries = []
+                for name, part in item.items():
+                    clean = REDACTED if next(number) in taken else shown[name]
+                    entries.append((clean, walk(part, name), clean == name))
+                return keep_every_entry(entries)
             if isinstance(item, list):
-                return [walk(p, "" if isinstance(p, list) else key) for p in item]
+                return [walk(p, "" if isinstance(p, list) else key, True) for p in item]
             if next(number) in taken:
                 return REDACTED
             if not isinstance(item, str):
                 return item
-            key = key if _may_hold_a_key(key) else ""
-            if (key, item) not in judged:
-                held = self._as_shown_under(key, item) if key else item
-                judged[key, item] = self.redact_secrets(held)
-            return judged[key, item]
+            seen = (key, item, listed) if key in keywords else ("", item, False)
+            if seen not in judged:
+                held = self._as_shown_under(*seen) if seen[0] else item
+                judged[seen] = self.redact_secrets(held)
+            return judged[seen]
 
         find_keys([value])
+        keywords = {key for key in distinct if _may_hold_a_key(key)}
         shown = self._shown_keys(distinct)
-        taken = self._scalars_the_patterns_take(value)
+        taken = self._what_the_patterns_take(value)
         number = itertools.count()
         return walk(value)
 
-    def _as_shown_under(self, key: str, value: str) -> str:
-        """``value`` as a result shows it under ``key``, or the marker when
-        redaction breaks the JSON."""
-        text = self.redact_secrets(_output_text({key: value}), json_text=True)
+    def _as_shown_under(self, key: str, value: str, listed: bool) -> str:
+        """``value`` as a result shows it under ``key``, in a list if ``listed``,
+        or the marker when redaction breaks the JSON. Also under a long key, which
+        would be read again for each value."""
+        if len(key) > _MAX_KEY_READ_PER_VALUE:
+            return REDACTED
+        text = _output_text({key: [value] if listed else value})
         try:
-            [held] = load_json(text, source="redacted field").values()
+            [held] = load_json(
+                self.redact_secrets(text, json_text=True), source="redacted field"
+            ).values()
+            [held] = held if listed else [held]
         except ValueError:
             return REDACTED
         return str(held)
@@ -1830,12 +1843,38 @@ class PolicyManager:
             return {k: v for key in keys for k, v in self._shown_keys({key: 0}).items()}
         return dict(zip(keys, shown, strict=True))
 
-    def _scalars_the_patterns_take(self, value: Any) -> set[int]:
-        """Which scalars of ``value``, counted in order, a configured pattern
-        takes in the text of a result: a pattern can read a key, a bracket or the
-        next field too. A match inside one string is left to `redact_secrets`."""
+    def _what_the_patterns_take(self, value: Any) -> set[int]:
+        """Which keys and scalars of ``value``, counted in order, a configured
+        pattern takes in the text of a result: it can read a bracket, the next
+        field or an escape too. A string where the patterns find the same on its
+        own is left to `redact_secrets`."""
+        taken: set[int] = set()
         if not self._configured_redaction_regexes:
-            return set()
+            return taken
+        text = _output_text(value)
+        tokens = [token.span() for token in _JSON_TOKEN_RE.finditer(text)]
+        parts: dict[int, set[tuple[int, int]]] = {}  # of strings, inside the quotes
+        for start, end in self._configured_spans(text):
+            i = bisect.bisect_right(tokens, (start, len(text))) - 1
+            i += i < 0 or tokens[i][1] <= start
+            while i < len(tokens) and tokens[i][0] < end:
+                first, last = tokens[i]
+                part = max(start - first, 1), min(end, last - 1) - first
+                is_key = text[last : last + 1] == ":"
+                if is_key and (part[0] >= part[1] or first <= start and last < end):
+                    pass  # a pattern that starts with a key is about its value
+                elif text[first] == '"' and part[0] < part[1]:
+                    parts.setdefault(i, set()).add(part)
+                else:
+                    taken.add(i)
+                i += 1
+        for i, found in parts.items():
+            if not self._found_alone(text[slice(*tokens[i])], found):
+                taken.add(i)
+        return taken
+
+    def _configured_spans(self, text: str) -> set[tuple[int, int]]:
+        """What the configured patterns match in ``text`` and its decoded views."""
 
         def matches(view: str) -> list[Span]:
             return [
@@ -1844,24 +1883,29 @@ class PolicyManager:
                 for match in regex.finditer(view)
             ]
 
-        text = _output_text(value)
-        scalars = [
-            token.span()
-            for token in _JSON_TOKEN_RE.finditer(text)
-            if text[token.end() : token.end() + 1] != ":"
-        ]
         found = {(start, end) for start, end, _ in matches(text)}
-        found.update(*escaped_spans(text, [matches], after_keywords=False))
-        taken = set()
-        for start, end in found:
-            i = bisect.bisect_right(scalars, (start, 0))
-            i -= i > 0 and scalars[i - 1][1] > start
-            while i < len(scalars) and scalars[i][0] < end:
-                first, last = scalars[i]
-                if not (text[first] == '"' and first < start and end < last):
-                    taken.add(i)
-                i += 1
-        return taken
+        return found.union(*escaped_spans(text, [matches], after_keywords=False))
+
+    def _found_alone(self, token: str, parts: set[tuple[int, int]]) -> bool:
+        """Do the configured patterns take ``parts`` of ``token``, a string as JSON
+        spells it, in the string itself too? Where matches overlap, one can keep
+        another from matching, so then the string must also read as in a result."""
+        string = json.loads(token)
+        spans = self._configured_spans(string)
+        at, last = {0: 1}, 0  # where each end of a span is in ``token``
+        for end in sorted({end for span in spans for end in span} - {0}):
+            at[end] = at[last] + len(json.dumps(string[last:end])) - 2
+            last = end
+        marks, total = bytearray(len(token)), 0
+        for start, end in spans:
+            size = at[end] - at[start]
+            marks[at[start] : at[end]] = b"\1" * size
+            total += size
+        if any(marks.find(0, *part) >= 0 for part in parts):
+            return False
+        return total == marks.count(1) or (
+            self._as_shown_under("", string, False) == self.redact_secrets(string)
+        )
 
     def process_output(
         self,

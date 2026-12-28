@@ -85,6 +85,8 @@ def test_the_quote_that_closes_a_link_opens_no_value() -> None:
     for rest in ('" + token + "&a=1"', '">two words</a> <a href="/g">', '", "n": "x"'):
         out = P(f'x = "https://h.test/f?token={rest}')
         assert out.endswith(rest), out
+    out = P('x = "/f?token="quokka and two, words')  # nothing closes this one
+    assert out.endswith(" and two, words"), out
 
 
 @pytest.mark.parametrize("name", [*NAMES, "access_key", "token.x", "session.id"])
@@ -101,6 +103,15 @@ def test_the_plain_names_count_in_a_relative_url_in_a_value() -> None:
             _assert_withheld(
                 f"/go?to={_encoded(f'/f?a=1&{name}={value}', 1)}&b=2", "b=2"
             )
+
+
+def test_a_fragment_behind_a_query_or_in_markup() -> None:
+    _assert_withheld("see page.html?a=1#sig=quokka end", "?a=1#sig=", "end")
+    _assert_withheld("(see `/a#sig=quokka`). end", "/a#sig=", "`). end", depths=(0,))
+    _assert_withheld("(see /a#sig=quokka). end", "/a#sig=", "). end", depths=(0,))
+    # escaped in JSON that holds no query
+    _assert_withheld("GET \\/a#s\\u0069g=quokka", "GET", depths=(0,))
+    _assert_withheld("https://h.test/f?a=1;KEY=quokka&b=2", "a=1", "b=2")
 
 
 def test_an_encoded_url_behind_an_escape() -> None:
@@ -163,12 +174,14 @@ OUTER = ["/go?page=2&to={}&size=10", "https://h.test/go?page=2&to={}&size=10"]
         "/f#sig=quokka",
         "/f#token=quokka",
         "/f?a=1#token=quokka",
+        "/f#a=1&sig=quokka",
         # as in a plain URL
         "/f?code=quokka",
         "/f?session=quokka",
         "/proxy?/f?code=quokka",
         "https://h.test/f?code=quokka",
         "https://h.test/f?key=quokka",
+        "https://h.test/f?page=2&Key=quokka",
         "https://ann:quokka@h.test/f",
         "https://quokka@h.test/f",
         # a value that opens with a `?`, in a URL that was not encoded again
@@ -288,6 +301,11 @@ TOKEN = "ghp_" + "a1B2" * 9
         {"text": 'see https://h.test/f?token="quokka" now'},
         {"content": [{"type": "text", "password": "quokka"}]},
         {"password\tquokka": 1},
+        {"password_hash": ["quokka"]},
+        {"token_list": ["quokka", "a"], "rows": [{"token_url": ["quokka"]}]},
+        {"nextPageToken": ["quokka", "quokka"]},
+        {"words": ["wombat"], "secret_values": ["wombat", "quokka"]},
+        {"x" * 5_000 + "_token": ["quokka", "ab quokka"]},
     ],
 )
 def test_a_task_withholds_what_a_result_does(field: dict[str, Any]) -> None:
@@ -317,6 +335,27 @@ def test_a_task_keeps_ordinary_fields() -> None:
     assert _raw_of(raw) == raw
 
 
+def test_a_task_judges_a_value_with_its_own_key() -> None:
+    marker = "[REDACTED]"
+    raw = {
+        "name": "quokka",
+        "password": "quokka",
+        "token_url": "wombat",
+        "rows": {"token_url": ["wombat"]},
+        # also what the string shows without its key
+        "status_code": 'password="quokka"',
+        "exit_code": "/f?credential=ab12#u=1",
+    }
+    assert PolicyManager().redact_fields(raw) == {
+        "name": "quokka",
+        "password": marker,
+        "token_url": "wombat",
+        "rows": {"token_url": [marker]},
+        "status_code": f'password= {marker}"{marker}"',
+        "exit_code": f"/f?credential={marker}",
+    }
+
+
 def test_a_task_keeps_ids_that_are_keys() -> None:
     ids = {f"ch_3MmlLrLkdIwHu7ix0snN0B{n}": {"amount": n} for n in range(10, 15)}
     raw = {"charges": ids, "01HZX9V7Q8K3M5N2P4R6T8W0YB": [1]}
@@ -329,6 +368,13 @@ def test_a_task_keeps_ids_that_are_keys() -> None:
         "password\t[REDACTED]": 1,
         "password\t[REDACTED] (2)": 1,
     }
+    quoted = {'password="quokka" end': 1}
+    result = PolicyManager().process_output(quoted, redact=True)["result"]
+    assert _raw_of(quoted) == result == {'password= [REDACTED]"[REDACTED]" end': 1}
+    # and beside keys whose redaction breaks the JSON
+    broken = {"password:": 1, "Bearer quokka": 1}
+    want = {**raw, "password:": 1, "Bearer [REDACTED]": 1}
+    assert _raw_of({**raw, **broken}) == want
 
 
 def test_containers_in_a_task_stay_what_they_are() -> None:
@@ -376,7 +422,7 @@ def test_a_task_follows_configured_patterns_value_by_value() -> None:
     }
     assert policy.redact_fields(raw) == {
         "pin": [marker, marker],
-        "box": {"a": marker, "b": marker},
+        "box": {marker: marker, f"{marker} (2)": marker},
         "rows": [{"code": marker, "n": 7}, {"code": marker, "n": "red"}],
         "path": marker,
         "text": f"by {marker} today",
@@ -385,6 +431,50 @@ def test_a_task_follows_configured_patterns_value_by_value() -> None:
         "name": marker,
         "end": [3, marker],
     }
+
+
+@pytest.mark.parametrize(
+    ("patterns", "raw", "want"),
+    [
+        # a pattern reads the JSON around a value
+        ([r'(?<="pin": ")[^"]+'], {"pin": "1-2", "n": 5}, {"pin": "*", "n": 5}),
+        ([r'\w+(?=",)'], {"a": "1-quokka", "n": 5}, {"a": "*", "n": 5}),
+        ([r'"pin": "\w{2}'], {"pin": "quokka"}, {"pin": "*"}),
+        ([r'\w+(?=": "red")'], {"quokka": "red", "n": 5}, {"*": "red", "n": 5}),
+        ([r'"ann_\w+"'], {"ann_quokka": "ann"}, {"*": "ann"}),
+        # or only what stands next to it
+        ([r"\s5"], {"n": [7, 5]}, {"n": [7, "*"]}),
+        ([r'\{\s*"'], {"a": {"b": 1}}, {"a": {"b": 1}}),
+        # or its escapes
+        ([r"a\\nq\w+"], {"t": "a\nquokka", "n": 5}, {"t": "*", "n": 5}),
+        ([r"C:\\\\\w+"], {"p": "C:\\quokka"}, {"p": "*"}),
+        ([r'\\"quokka\\"'], {"t": 'a "quokka"'}, {"t": "*"}),
+        # it runs over the end of a string, or takes a part of a number
+        ([r"pin=\S+"], {"t": "a pin=quokka", "n": 5}, {"t": "a pin= *", "n": 5}),
+        ([r"\d{3}"], {"n": 12345, "t": "a 123 b"}, {"n": "*", "t": "a * b"}),
+        # a string before it holds quotes and commas
+        ([r'"n": \d+'], {"t": 'a "b, c" \\', "n": 5}, {"t": 'a "b, c" \\', "n": "*"}),
+        # an object is taken with the names in it, and only there
+        (
+            [r'"box": \{[^}]*\}'],
+            {"box": {"quokka": [1]}, "quokka": 2},
+            {"box": {"*": ["*"]}, "quokka": 2},
+        ),
+        # one match spoils another, in a string on its own
+        ([r"^red", r"red \w+"], {"t": "red quokka, blue"}, {"t": "*"}),
+        ([r"\d{4}", r'\w+(?=",)'], {"t": '["quokka1234", 1]'}, {"t": "*"}),
+        # or does not
+        ([r"to=\w+", r"ghp\w+"], {"t": "a to=ghp1 b"}, {"t": "a to= * b"}),
+    ],
+)
+def test_a_pattern_that_reads_more_than_a_string(
+    patterns: list[str], raw: dict[str, Any], want: dict[str, Any]
+) -> None:
+    policy = PolicyManager()
+    policy._policy.redaction.patterns = patterns
+    policy._compile_redaction_patterns()
+    shown = json.dumps(policy.redact_fields(raw))
+    assert shown.replace("[REDACTED]", "*") == json.dumps(want)
 
 
 # ==================================================================== cost === #
@@ -415,3 +505,27 @@ def test_the_names_take_linear_work(name: str, monkeypatch: pytest.MonkeyPatch) 
         return counts[0]
 
     assert cost(2_000) < 5 * cost(500)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        lambda n: {"x" * 8 * n + "_token": [f"{i:x}" for i in range(n)]},
+        lambda n: {"x" * 8 * n: [f"{i:x}" for i in range(n)]},
+        lambda n: {"x" * 120 + "_token": [f"{i:x}" for i in range(n)]},
+        lambda n: [{f"{i:x}" + "x" * 100 + "_token": f"{i:x}"} for i in range(n)],
+        lambda n: {"token": [["a b"], "a b" * n] * 9},
+    ],
+)
+def test_a_task_takes_linear_work(
+    shape: Callable[[int], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = PolicyManager()
+
+    def cost(count: int) -> int:
+        counts = [0]
+        monkeypatch.setattr(A, "WORK", counts)
+        policy.redact_fields(shape(count))
+        return counts[0]
+
+    assert cost(400) < 5 * cost(100)
