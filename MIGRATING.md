@@ -301,8 +301,8 @@ a task answer from a server that does not declare task support.
 initialization and refuses every version outside those four. The server does
 not connect, and the error is `UnsupportedProtocolVersion: downstream protocol is unsupported`.
 pmcp does not retry it, even through `gateway.connect_server`. 3.1.0 accepted
-any string. A server that omits the version still falls back to the requested
-one.
+any string. In 4.0.x a server that omits the version falls back to the requested
+one; after 4.0.1 it [does not connect](#answers-that-clients-may-depend-on) either.
 
 A tool, resource or prompt result of an unsupported type now fails with
 `UnsupportedResult` and one of `interaction_required`, `unknown_result_type`,
@@ -591,6 +591,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | set `max_output_chars` | [output limit](#max_output_chars-cannot-raise-the-output-limit) |
 | copied a file from `examples/` or `config/`, or `.env.example` | [example files](#copied-example-files-may-need-a-new-copy) |
 | run `pmcp` commands from scripts | [commands](#commands-that-scripts-may-depend-on) |
+| use a server of your own that may not follow the MCP specification in its answer to `initialize` | [answers](#answers-that-clients-may-depend-on) |
 | read gateway answers, error codes, logs or audit records in code | [answers](#answers-that-clients-may-depend-on) |
 | embed pmcp in your own program | [embedding](#code-that-embeds-pmcp) |
 | use a host that refuses names with a dot | [names without dots](#optional-tool-names-without-dots) |
@@ -2068,7 +2069,7 @@ matches the package:
 |---|---|
 | `fetch` | `mcp-server-fetch` |
 | `git` | `mcp-server-git` |
-| `sqlite` | `mcp-server-sqlite` |
+| `sqlite` | `mcp-server-sqlite`, and `mcp`, of which it needs version 1 |
 | `time` | `mcp-server-time` |
 | `qdrant` | `mcp-server-qdrant` |
 | `browser-use` | `browser-use` |
@@ -2499,6 +2500,11 @@ in an error.
 - **A local server that fails to start has `auth_state: "unknown"`**, not `none`, in
   `gateway.connect_server`, `gateway.restart_server` and `gateway.health`. Read the
   error, which now names the failed phase; do not treat it as a missing login.
+- **A server whose answer to `initialize` has no `protocolVersion` does not connect.**
+  The error is `The server's answer to initialize has no protocolVersion.` 4.0.1
+  assumed the version it had asked for, so an error in another form counted as
+  "connected with 0 tools". If the server needs a key, check the key. Otherwise ask
+  the server's maintainer to send the field, which MCP requires.
 - **`gateway.refresh` can answer `ok: false`** with
   `superseded by another disconnect, restart, refresh or shutdown`. Run it
   again. A tool call whose first start was ended that way fails with `E201`,

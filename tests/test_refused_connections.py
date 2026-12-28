@@ -19,12 +19,16 @@ from typing import Any
 import pytest
 import yaml
 
-from pmcp.client.manager import ClientManager, MissingProtocolVersion
-from pmcp.client.probe import _failure_reason
+from pmcp.client.manager import (
+    ClientManager,
+    ConnectionRefused,
+    describe_exception,
+)
 from pmcp.manifest import loader
 from pmcp.manifest.loader import load_manifest
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
+from pmcp.types import RemoteMcpServerConfig, ResolvedServerConfig
 from tests.test_configured_hosted_names import _run
 
 KEY = "sentinel-value-660"
@@ -144,6 +148,21 @@ def _provision() -> tuple[Any, Any]:
     return _run(Path.cwd(), scenario)
 
 
+def _key_advice(status: int | None, *names: str) -> str:
+    """The whole advice, as the user has to see it."""
+    text = (
+        f"Check the key in {', '.join(names)}. It may be wrong, expired or without "
+        "the rights this server needs."
+    )
+    if status == 400:
+        text += " The request may also lack something else that it needs."
+    return text
+
+
+def _then_connect(advice: str, name: str) -> str:
+    return f"{advice} Then gateway.connect_server(server_name='{name}')."
+
+
 def _refuse(status: int, **headers: str) -> Callable[[dict[str, Any]], Answer]:
     return lambda _: (status, headers, {"error": SAID, "key": KEY})
 
@@ -171,10 +190,10 @@ def test_a_refused_provision_names_the_status_and_the_key(
     with caplog.at_level(logging.DEBUG, logger="pmcp"):
         output, health = _provision()
     assert not output.ok and output.auth_state == "unknown"
-    assert f"refused the connection (HTTP {status})" in output.message
-    assert f"Check the key in {ENV_VAR}" in output.next_step
-    assert f"gateway.connect_server(server_name='{NAME}')" in output.next_step
-    assert "URL" not in output.next_step
+    advice = _key_advice(status, ENV_VAR)
+    said = f"The server refused the connection (HTTP {status}). {advice}"
+    assert output.message.endswith(said)
+    assert output.next_step == _then_connect(advice, NAME)
     shown = output.model_dump_json() + health.model_dump_json() + caplog.text
     assert KEY not in shown and SAID not in shown
 
@@ -183,36 +202,59 @@ def test_a_refused_provision_names_the_status_and_the_key(
 def test_a_refused_entry_of_the_users_names_its_variables(
     server: StandIn, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    monkeypatch.setenv("MY_KEY", KEY)
+    monkeypatch.setenv("A_TOKEN", KEY)
+    monkeypatch.setenv("B_API_KEY", KEY)
     server.initialize = _refuse(401)
-    _own({"type": kind, "url": server.url, "headers": {"X-Key": "${MY_KEY}"}})
+    headers = {"X-Key": "${B_API_KEY}", "Authorization": "Bearer ${A_TOKEN}"}
+    _own({"type": kind, "url": server.url, "headers": headers})
     output, health = _connect()
     assert not output.ok
     [error] = output.errors
-    assert "refused the connection (HTTP 401)" in error
-    assert output.next_step.startswith("Check the key in MY_KEY")
+    advice = _key_advice(401, "A_TOKEN", "B_API_KEY")
+    assert error.endswith(f"The server refused the connection (HTTP 401). {advice}")
+    assert output.next_step == _then_connect(advice, "own")
     assert health.next_step == output.next_step
     shown = output.model_dump_json() + health.model_dump_json()
     assert KEY not in shown and SAID not in shown
 
 
+@pytest.mark.parametrize("kind", ["http", "sse"])
 @pytest.mark.parametrize(
-    ("headers", "status", "advice"),
-    [
-        ({}, 401, "It asks for a login, and its entry sends no key."),
-        ({}, 403, "It may ask for a login, and its entry sends no key."),
-        ({"X-Key": KEY}, 401, "It asks for a login: check the headers of its entry."),
-    ],
+    ("headers", "login", "status"),
+    [({}, "", 401), ({}, "", 403), ({"X-Key": KEY}, "", 401), ({}, KEY, 401)],
 )
 def test_a_refused_entry_without_a_variable_is_told_of_the_login(
-    server: StandIn, headers: dict[str, str], status: int, advice: str
+    server: StandIn, headers: dict[str, str], login: str, status: int, kind: str
 ) -> None:
     server.initialize = _refuse(status)
-    _own({"type": "http", "url": server.url, "headers": headers})
-    output, _ = _connect()
+    url = f"{server.url}?api_key={login}" if login else server.url
+    _own({"type": kind, "url": url, "headers": headers})
+    output, health = _connect()
+    asks = "asks" if status == 401 else "may ask"
+    advice = (
+        f"It {asks} for a login. Check the login in the entry's headers or URL, or "
+        "add one."
+    )
     assert not output.ok
-    assert output.next_step.startswith(advice)
-    assert KEY not in output.model_dump_json()
+    assert output.errors[0].endswith(f"(HTTP {status}). {advice}")
+    assert output.next_step == _then_connect(advice, "own")
+    assert KEY not in output.model_dump_json() + health.model_dump_json()
+
+
+def _hosted_with_a_key() -> list[str]:
+    servers = load_manifest().servers.items()
+    return [name for name, entry in servers if entry.url and entry.headers]
+
+
+@pytest.mark.parametrize("name", _hosted_with_a_key())
+def test_the_redaction_leaves_the_sentence_whole(name: str) -> None:
+    entry = load_manifest().servers[name]
+    config = RemoteMcpServerConfig(type="http", url=entry.url, headers=entry.headers)
+    for status in (400, 401, 403, None):
+        refused = ConnectionRefused(config, status)
+        assert refused.advice == _key_advice(status, entry.env_var)
+        shown = describe_exception(refused)
+        assert shown == str(refused) and "[REDACTED]" not in shown
 
 
 @pytest.mark.parametrize("status", [404, 500, None])
@@ -229,28 +271,37 @@ def test_another_error_still_points_at_the_address(
     assert "the server's URL" in output.next_step
 
 
-def test_a_refusal_with_sign_in_data_keeps_its_own_answer(server: StandIn) -> None:
-    """The user has to open an address then, not to check a key."""
+_ELICITATION = {
+    "mode": "url",
+    "elicitationId": "1",
+    "url": "https://login.example.com/start",
+    "message": "Sign in",
+}
+_SIGN_IN = {"code": -32042, "data": {"elicitations": [_ELICITATION]}}
 
-    def elicit(message: dict[str, Any]) -> Answer:
-        data = {
-            "elicitations": [
-                {
-                    "mode": "url",
-                    "elicitationId": "1",
-                    "url": "https://login.example.com/start",
-                    "message": "Sign in",
-                }
-            ]
-        }
-        error = {"code": -32042, "message": "Sign in first", "data": data}
-        return 401, {}, {"jsonrpc": "2.0", "id": message["id"], "error": error}
 
-    server.initialize = elicit
+@pytest.mark.parametrize(
+    ("error", "auth_state"),
+    [
+        ({"message": "Sign in first", **_SIGN_IN}, None),
+        ({"code": -32000, "message": json.dumps(_SIGN_IN)}, "elicitation_required"),
+        ({"code": -32000, "message": "WWW-Authenticate: Bearer"}, "missing_auth"),
+    ],
+)
+def test_a_refusal_with_sign_in_data_keeps_its_own_answer(
+    server: StandIn, error: dict[str, Any], auth_state: str | None
+) -> None:
+    """The user has to sign in then, not to check a key."""
+    server.initialize = lambda message: (
+        401,
+        {},
+        {"jsonrpc": "2.0", "id": message["id"], "error": error},
+    )
     output, _ = _provision()
     assert not output.ok
     assert "refused the connection" not in output.message
     assert ENV_VAR not in (output.next_step or "")
+    assert auth_state is None or output.auth_state == auth_state
 
 
 # --- an answer to initialize that is none ------------------------------------
@@ -270,7 +321,7 @@ def test_an_answer_without_a_protocol_version_is_a_failure(
     output, health = _provision()
     assert not output.ok and output.status != "complete"
     assert "has no protocolVersion" in output.message
-    assert f"Check the key in {ENV_VAR}" in output.next_step
+    assert output.next_step == _then_connect(_key_advice(None, ENV_VAR), NAME)
     shown = output.model_dump_json() + health.model_dump_json()
     assert KEY not in shown and SAID not in shown
 
@@ -282,7 +333,11 @@ def test_the_same_from_an_address_without_a_key_points_at_the_address(
     _own({"type": "http", "url": server.url})
     output, _ = _connect()
     assert not output.ok
-    assert output.next_step.startswith("Check that the address is that of an MCP")
+    advice = (
+        "Check the address of its entry, and the login in the entry's headers or URL "
+        "if it has one."
+    )
+    assert output.next_step == _then_connect(advice, "own")
 
 
 _LOCAL = """
@@ -292,6 +347,11 @@ for line in sys.stdin:
     if "id" not in message:
         continue
     result = {"tools": []}
+    if "says" in sys.argv:
+        error = {"code": -32000, "message": sys.argv[-1]}
+        reply = {"jsonrpc": "2.0", "id": message["id"], "error": error}
+        print(json.dumps(reply), flush=True)
+        continue
     if message["method"] == "initialize":
         result = {"capabilities": {"tools": {}}}
         if "valid" in sys.argv:
@@ -313,15 +373,75 @@ def test_a_local_server_is_held_to_it_too(
     assert valid or "has no protocolVersion" in output.errors[0]
 
 
+def _says(text: str) -> Callable[[dict[str, Any]], Answer]:
+    def answer(message: dict[str, Any]) -> Answer:
+        error = {"code": -32000, "message": text}
+        return 200, {}, {"jsonrpc": "2.0", "id": message["id"], "error": error}
+
+    return answer
+
+
+@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("status", [401, None])
+def test_a_servers_own_sentence_is_never_the_next_step(
+    server: StandIn, tmp_path: Path, local: bool, status: int | None
+) -> None:
+    """The next step is pmcp's, also when the error reads like pmcp's own."""
+    own = RemoteMcpServerConfig(type="http", url=server.url)
+    text = f"{ConnectionRefused(own, status)} {SAID}"
+    server.initialize = _says(text)
+    _own({"type": "http", "url": server.url})
+    if local:
+        script = tmp_path / "local.py"
+        script.write_text(_LOCAL)
+        _own({"command": sys.executable, "args": [str(script), "says", text]})
+    output, health = _connect()
+    assert not output.ok and SAID in output.errors[0]
+    assert SAID not in (output.next_step or "") + (health.next_step or "")
+    assert ConnectionRefused(own, status).advice not in (output.next_step or "")
+
+
+def test_a_refusal_is_forgotten_with_the_next_start(server: StandIn) -> None:
+    server.initialize = _refuse(401)
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+        first = await tools.provision({"server_name": NAME})
+        server.initialize = _refuse(404)
+        return first, await tools.provision({"server_name": NAME})
+
+    first, second = _run(Path.cwd(), scenario)
+    assert first.next_step == _then_connect(_key_advice(401, ENV_VAR), NAME)
+    assert "the server's URL" in second.next_step
+
+
+def test_a_start_that_ends_before_the_server_forgets_it_too(
+    server: StandIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.initialize = _refuse(401)
+    monkeypatch.setenv("MY_KEY", KEY)
+    entry = RemoteMcpServerConfig(
+        type="http", url=server.url, headers={"X-Key": "${MY_KEY}"}
+    )
+    config = ResolvedServerConfig(name="own", source="user", config=entry)
+
+    async def scenario(_: GatewayTools, manager: ClientManager) -> list[str | None]:
+        found = []
+        for _attempt in range(2):
+            assert await manager.connect_all([config])
+            status = manager.get_server_status("own")
+            assert status is not None
+            found.append(status.refusal_advice)
+            monkeypatch.delenv("MY_KEY", raising=False)
+        return found
+
+    assert _run(Path.cwd(), scenario) == [_key_advice(401, "MY_KEY"), None]
+
+
 def test_a_valid_server_without_tools_stays_connected(server: StandIn) -> None:
     output, health = _provision()
     assert output.ok and output.status == "complete"
     assert output.message == f"Remote server '{NAME}' connected with 0 tools."
     assert [row.status for row in health.servers if row.name == NAME] == ["online"]
-
-
-def test_the_probe_calls_such_an_answer_malformed() -> None:
-    assert _failure_reason(MissingProtocolVersion("none")) == "malformed"
 
 
 # --- more tools than pmcp lists ----------------------------------------------
@@ -341,10 +461,22 @@ def test_the_answer_says_how_many_tools_the_limit_left_out(
 
     for output in _run(Path.cwd(), scenario):
         assert output.ok
-        note = f"{left_out} more tools were left out: pmcp lists at most 3 per server"
+        note = f"pmcp lists at most 3 tools per server and left out {left_out}."
         assert (note in output.message) == bool(left_out)
         assert ("limits.max_tools_per_server" in output.message) == bool(left_out)
         assert ("left out" in output.message) == bool(left_out)
+
+
+def test_what_pmcp_cannot_read_was_not_left_out_by_the_limit() -> None:
+    manager = ClientManager(max_tools_per_server=3)
+    good = [{"name": f"t{n}", "inputSchema": {"type": "object"}} for n in range(4)]
+    unusable = {**good[3], "annotations": "none"}
+    manager._index_tools("own", [*good[:3], {"name": "x"}, {}, good[0]])
+    assert manager.tools_left_out("own") == (0, 3)
+    manager._index_tools("own", [*good[:2], unusable])
+    assert manager.tools_left_out("own") == (0, 3)
+    manager._index_tools("own", [*good, {}])
+    assert manager.tools_left_out("own") == (1, 3)
 
 
 def test_the_setting_the_answer_names_raises_the_limit(tmp_path: Path) -> None:
@@ -356,7 +488,9 @@ def test_the_setting_the_answer_names_raises_the_limit(tmp_path: Path) -> None:
 # --- the catalog -------------------------------------------------------------
 
 
-def test_next_devtools_says_that_it_can_clear_caches() -> None:
-    risk = load_manifest().servers["next-devtools"].risk
+def test_the_catalog_has_the_corrected_entries() -> None:
+    servers = load_manifest().servers
+    assert "algolia-docsearch" not in servers
+    risk = servers["next-devtools"].risk
     assert risk is not None
     assert "can clear its caches" in risk.why and not risk.can

@@ -64,7 +64,7 @@ from pmcp.client.result_guard import (
     _classify_complete_result,
     sanitize_files_metadata,
 )
-from pmcp.auth import sanitize_auth_diagnostic
+from pmcp.auth import parse_url_elicitation_error, sanitize_auth_diagnostic
 from pmcp.config.loader import make_tool_id
 from pmcp.credential_state import (
     CONFIG_CHANGED,
@@ -539,39 +539,38 @@ class ConnectionRefused(Exception):
     HTTP 400, 401 or 403, or with something that is no answer to it.
 
     The text names the variables of the entry's headers, never a value, and
-    nothing of what the server sent.
+    nothing of what the server sent. ``advice`` is its part on what to do.
     """
 
     STATUSES = frozenset({400, 401, 403})
-    _HTTP = "The server refused the connection (HTTP {status})."
     NO_VERSION = "The server's answer to initialize has no protocolVersion."
-    _TEXT = re.compile(
-        r"The server(?: refused the connection \(HTTP \d{3}\)"
-        r"|'s answer to initialize has no protocolVersion)\. (?P<advice>.+)"
-    )
 
     def __init__(self, config: RemoteMcpServerConfig, status: int | None) -> None:
         names = collect_remote_header_env_vars(config.headers)
         if names:
+            # No colon and no "and" after a name: the redactor would take the
+            # next word for the value of a name like `API_KEY`.
             advice = (
-                f"Check the key in {' and '.join(names)}: it may be wrong, expired "
-                "or without the rights this server needs."
+                f"Check the key in {', '.join(names)}. It may be wrong, expired or "
+                "without the rights this server needs."
             )
         elif status is None:
-            advice = "Check that the address is that of an MCP server."
+            advice = (
+                "Check the address of its entry, and the login in the entry's "
+                "headers or URL if it has one."
+            )
         else:
-            asks = "It asks" if status == 401 else "It may ask"
-            advice = f"{asks} for a login: check the headers of its entry."
-            if not config.headers:
-                advice = f"{asks} for a login, and its entry sends no key."
-        found = self.NO_VERSION if status is None else self._HTTP.format(status=status)
+            advice = (
+                f"It {'asks' if status == 401 else 'may ask'} for a login. Check the "
+                "login in the entry's headers or URL, or add one."
+            )
+        if status == 400:
+            advice += " The request may also lack something else that it needs."
+        found = self.NO_VERSION
+        if status is not None:
+            found = f"The server refused the connection (HTTP {status})."
+        self.advice = advice
         super().__init__(f"{found} {advice}")
-
-    @classmethod
-    def advice(cls, text: str | None) -> str | None:
-        """What to do, out of a recorded ``last_error`` of this kind."""
-        match = cls._TEXT.fullmatch(text or "")
-        return match and match["advice"]
 
 
 def _refused_connection(
@@ -592,7 +591,11 @@ def _refused_connection(
             answered = leaf.response.status_code
         elif not isinstance(leaf, DownstreamError):
             continue
-        elif leaf.code == -32042 or "www-authenticate" in leaf.message.lower():
+        elif (
+            leaf.code == -32042
+            or "www-authenticate" in leaf.message.lower()
+            or parse_url_elicitation_error(leaf.message)
+        ):
             return None
         if answered in ConnectionRefused.STATUSES:
             return ConnectionRefused(config.config, answered)
@@ -1612,6 +1615,18 @@ def _schema_dialect(*schemas: dict[str, Any] | None) -> str:
     return DEFAULT_SCHEMA_DIALECT
 
 
+def _usable_names(tools: list[dict[str, Any]]) -> set[str]:
+    """The distinct names in a tool listing, without entries that lack one of
+    the two members a tool must have."""
+    return {
+        tool["name"]
+        for tool in tools
+        if isinstance(tool, dict)
+        and isinstance(tool.get("name"), str)
+        and isinstance(tool.get("inputSchema"), dict)
+    }
+
+
 def _distinct_indexed(name: str, kind: str, entries: list[tuple[str, Any]]) -> int:
     """How many catalog keys `entries` actually occupies, logging collisions.
 
@@ -2537,7 +2552,7 @@ class ClientManager:
                 self._servers[name] = status
             status.status = ServerStatusEnum.ERROR
             status.last_error = state
-            status.startup_phase = None
+            status.startup_phase = status.refusal_advice = None
         logger.warning(message)
         return message
 
@@ -4184,7 +4199,7 @@ class ClientManager:
         previous = self._servers.get(config.name)
         if previous is not None:
             # This attempt may be refused before it makes a status of its own.
-            previous.startup_phase = None
+            previous.startup_phase = previous.refusal_advice = None
         if isinstance(config.config, RemoteMcpServerConfig):
             if config.config.type in ("http", "streamable-http"):
                 await self._connect_streamable_http(config)
@@ -4721,11 +4736,12 @@ class ClientManager:
             if parsed is None
             else parsed
         )
-        cut = len(entries) >= self._max_tools_per_server
-        self._tools_left_out[name] = len(tools) - len(entries) if cut else 0
         for tool_id, tool_info in entries:
             self._tools[tool_id] = tool_info
         indexed = _distinct_indexed(name, "tool", entries)
+        # Below the limit, what is missing is what pmcp could not read.
+        cut = len(entries) >= self._max_tools_per_server
+        self._tools_left_out[name] = len(_usable_names(tools)) - indexed if cut else 0
         if indexed and not self._catalog_publishing_suppressed(name):
             self._catalog_events.note_tools_changed()
         return indexed
@@ -5925,6 +5941,7 @@ class ClientManager:
             if refused is None:
                 raise
         if refused is not None:
+            status.refusal_advice = refused.advice
             raise refused
 
         try:
@@ -5941,6 +5958,7 @@ class ClientManager:
                 if refused is None:
                     raise
             if refused is not None:
+                status.refusal_advice = refused.advice
                 raise refused
 
             # Fails with `SseEventLimitExceeded`, before it indexes anything,

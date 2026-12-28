@@ -260,14 +260,14 @@ servers:
     keywords: [sqlite, database, sql, query, db, table]
     risk: {can: [delete], why: "It can change and delete data in a database file on this computer."}
     install:
-      mac: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      linux: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      wsl: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
-      windows: ["uvx", "mcp-server-sqlite", "--db-path", "./data.db"]
+      mac: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      linux: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      wsl: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
+      windows: ["uvx", "--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
     command: "uvx"
-    args: ["mcp-server-sqlite", "--db-path", "./data.db"]
+    args: ["--with", "mcp<2", "mcp-server-sqlite", "--db-path", "./data.db"]
     requires_api_key: false
-    env_instructions: "Needs uvx; no key. The Model Context Protocol project archived this server in 2025 and names no replacement. It opens, or creates, data.db in the folder it starts in and can change and delete its data. For another file, add a sqlite entry with the whole command to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"mcp-server-sqlite\", \"--db-path\", \"/path/to/file.db\"]"
+    env_instructions: "Needs uvx; no key. The Model Context Protocol project archived this server in 2025 and names no replacement. It opens, or creates, data.db in the folder it starts in and can change and delete its data. For another file, add a sqlite entry with the whole command to your ~/.mcp.json: \"command\": \"uvx\", \"args\": [\"--with\", \"mcp<2\", \"mcp-server-sqlite\", \"--db-path\", \"/path/to/file.db\"]"
 
   time:
     description: "Time and timezone operations - current time, timezone conversion"

@@ -41,7 +41,6 @@ from pmcp.client.manager import (
     ClientManager,
     DownstreamError,
     ManagedClient,
-    MissingProtocolVersion,
     _is_protocol_version_initialize_error,
     _PACKAGE_RUNNER_EXECUTABLES,
 )
@@ -337,8 +336,8 @@ class _Connection(ClientManager):
             result = frame["result"]
             if not isinstance(result, dict):
                 raise ValueError("malformed probe result")
-            # R6 permits omitted selections for ordinary connections. Evidence
-            # cannot: its default is our offer, not a revision observed on wire.
+            # Evidence cannot be an omitted selection: pmcp's offer is not a
+            # revision observed on the wire.
             if method == "initialize" and not isinstance(
                 result.get("protocolVersion"), str
             ):
@@ -585,7 +584,7 @@ def _failure_reason(error: Exception) -> Reason:
                 reasons.add("timeout")
             elif leaf.code in (-32700, -32600):
                 reasons.add("malformed")
-        elif isinstance(leaf, (ValueError, MissingProtocolVersion)):
+        elif isinstance(leaf, ValueError):
             reasons.add("malformed")
     for reason in ("timeout", "malformed", "unsupported"):
         if reason in reasons:

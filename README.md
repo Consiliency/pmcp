@@ -3663,7 +3663,8 @@ pmcp logs --level error
 
 If a hosted server refuses the connection with HTTP 400, 401 or 403, the answer
 of `gateway.connect_server` or `gateway.provision`, and `gateway.health`, name the
-status and the variable whose key to check.
+status and the variable whose key to check. For an entry without such a variable
+they say to check the login in its headers or URL.
 
 Then reconnect it with `gateway.restart_server` or `gateway.connect_server`.
 (`pmcp refresh` regenerates cached tool descriptions; it does not reconnect a

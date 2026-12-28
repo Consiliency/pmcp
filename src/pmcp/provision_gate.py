@@ -254,7 +254,8 @@ def _package_names(entry: ServerConfig) -> set[tuple[str, bool]]:
 def marked_catalog_servers(entry: ServerConfig) -> list[ServerConfig]:
     """The marked servers of pmcp's own catalog that *entry* is: by its name, its
     address or a package that the catalog lists. Two of them may name the same."""
-    packages = _package_names(entry)
+    # Not by the MCP SDK, which an entry names only to limit its version.
+    packages = _package_names(entry) - {("mcp", True)}
     return [
         server
         for name, (server, _risk) in marked_servers().items()

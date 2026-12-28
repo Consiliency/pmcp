@@ -67,7 +67,6 @@ from pmcp.client.manager import (
     DownstreamError,
     RESERVED_NAME_REFUSAL,
     ClientManager,
-    ConnectionRefused,
     StartOvertakenError,
     StartRefusal,
     StartRefusedError,
@@ -1624,9 +1623,9 @@ class GatewayTools:
         if not left_out:
             return ""
         return (
-            f" {left_out} more tools were left out: pmcp lists at most {limit} per "
-            "server. To see them all, raise limits.max_tools_per_server in the "
-            "user's own policy file and restart pmcp."
+            f" pmcp lists at most {limit} tools per server and left out {left_out}. "
+            "To see them all, raise limits.max_tools_per_server in the user's policy "
+            "file, and in the project's if that sets it, and restart pmcp."
         )
 
     def _failed_start(self, server_name: str) -> tuple[str, str] | None:
@@ -1638,7 +1637,7 @@ class GatewayTools:
         phase = getattr(status, "startup_phase", None)
         if status is None or status.status is not ServerStatusEnum.ERROR:
             return None
-        advice = ConnectionRefused.advice(status.last_error)
+        advice = getattr(status, "refusal_advice", None)
         if phase is None and advice is None:
             return None
         connect = f"gateway.connect_server(server_name='{server_name}')"
