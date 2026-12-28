@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
+import re
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -199,6 +201,7 @@ def test_every_task_tool_follows_the_same_rules(
     assert "SENTINEL" not in text and "file:///" not in text
     held = seen[-1]["tasks"][0]["raw"] if named else {}
     held = held.get("result", held)
+    held = json.loads(held) if isinstance(held, str) else held
     if "content" in held:
         assert held["content"] == safe["content"]
 
@@ -283,8 +286,59 @@ def test_structured_content_and_other_items_are_left_alone(
     }
     answer = tools.call("invoke", result, tool_id="A::t")
     assert answer["result"] == result
-    for odd in ([_link("file:///x")], "text", {"content": _link("file:///x")}):
+    for odd in ([1], "text", {"content": "text"}, {"content": {"text": "t"}}):
         assert tools.call("invoke", odd, tool_id="A::t")["result"] == odd
+
+
+def test_a_result_of_another_shape_follows_the_rules_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One object where a list belongs, or a list where a result belongs."""
+    policy = {"resources": {"denylist": ["A::file:///other/*"]}}
+    tools = Tools(tmp_path, monkeypatch, policy)
+    link, denied = _link("file:///b-only.txt"), _embedded("file:///other/k")
+    safe = _link(LINKS["file:///b-only.txt"])
+    for sent, expected in (
+        ({"content": denied}, {"content": WITHHELD}),
+        ({"content": link}, {"content": safe}),
+        ([link, denied], [safe, WITHHELD]),
+        ([{"content": [link, denied]}], [{"content": [safe, WITHHELD]}]),
+    ):
+        for answer in (sent, json.dumps(sent)):
+            got = tools.call(
+                "tasks_result",
+                {"task": TASK, "result": answer},
+                server_name="A",
+                task_id="k",
+            )
+            assert got["result"] == expected
+
+
+def test_a_result_sent_as_json_text_stays_json_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = {"resources": {"denylist": ["A::file:///other/*"]}}
+    tools = Tools(tmp_path, monkeypatch, policy)
+    safe = {"content": [_link(LINKS["file:///b-only.txt"]), WITHHELD]}
+    once, twice = json.dumps(_CONTENT), json.dumps(json.dumps(_CONTENT))
+    plain = tools.call("invoke", {"result": once}, tool_id="A::t")["result"]["result"]
+    assert isinstance(plain, str) and json.loads(plain) == safe
+    task = tools.call(
+        "tasks_get", {**TASK, "result": twice}, server_name="A", task_id="k"
+    )["task"]
+    assert json.loads(json.loads(task["raw"]["result"])) == safe
+
+
+@pytest.mark.parametrize("extra", ["db", None, 5, {"id": 5}, {"uri": "file:///x"}])
+def test_an_extra_resource_field_does_not_withhold_an_ordinary_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: Any
+) -> None:
+    tools = Tools(tmp_path, monkeypatch, {"resources": {"denylist": ["A::*"]}})
+    item = {"type": "text", "text": "hi", "resource": extra}
+    assert tools.invoke(item) == [item]
+    # Contents of a resource in that field are judged; the text is still text.
+    held = {**item, "resource": {"uri": "file:///x", "text": "SENTINEL"}}
+    assert tools.invoke(held) == [{**item, "resource": RESOURCE_WITHHELD}]
 
 
 @pytest.mark.parametrize(
@@ -301,7 +355,10 @@ def test_malformed_embedded_content_does_not_pass_a_policy_on_its_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, item: Any
 ) -> None:
     tools = Tools(tmp_path, monkeypatch, {"resources": {"denylist": ["A::file:*"]}})
-    assert tools.invoke(item) == [WITHHELD]
+    expected: Any = WITHHELD
+    if item.get("type") == "resource_link":
+        expected = {**item, "resource": RESOURCE_WITHHELD}
+    assert tools.invoke(item) == [expected]
 
 
 def test_a_link_with_an_embedded_resource_gets_both_uris(tools: Tools) -> None:
@@ -332,21 +389,122 @@ def test_a_cut_result_holds_no_withheld_content_and_no_foreign_uri(
         assert B_WEB not in text
 
 
-def test_restored_uris_never_pass_the_output_limit(tools: Tools) -> None:
-    """The redacted result fits; with its URIs back it would not."""
-    result = {"content": [_link(f"file:///{'d' * 60}/{n}") for n in range(20)]}
+def test_uris_that_do_not_fit_are_left_out(tools: Tools) -> None:
+    """The result with the server's own URIs fits; with the gateway's it would
+    not. No URI that could read another server's resource stays."""
+    result = {"content": [_link(f"file:///d/{n}") for n in range(20)]}
+    policy = tools.gw.server._policy_manager
     seen = set()
-    for limit in range(300, 1500, 50):
+    for limit in range(300, 900, 5):
+        for redact in (False, True):
+            answer = tools.call(
+                "invoke",
+                result,
+                tool_id="A::t",
+                options={"max_output_chars": limit, "redact_secrets": redact},
+            )
+            text = json.dumps(answer["result"])
+            assert policy.output_fits(answer["result"], limit * 4), limit
+            assert "file:" not in text, limit
+            seen.add((answer["truncated"], "pmcp://" in text, "[REDACTED]" in text))
+    assert {(False, True, False), (False, False, True), (True, False, True)} <= seen
+
+
+def _shown(output: Any) -> str:
+    """Everything a reader of ``output`` can learn: its text, with the text of
+    each gateway URI in it."""
+    text = output if isinstance(output, str) else json.dumps(output)
+
+    def decoded(match: re.Match[str]) -> str:
+        pair = decode_qualified_resource_uri(match[0])
+        return pair[1] if pair is not None else match[0]
+
+    return re.sub(r"pmcp://resource/[\w-]+/[\w-]+", decoded, text)
+
+
+def _uris_with_secrets(count: int) -> Iterator[tuple[str, str]]:
+    """URIs with a value in every part, from a fixed seed."""
+    rng = random.Random(651)
+    names = ["password", "api_key", "token", "secret", "client_secret", "x"]
+    names += ["Authorization: Bearer", "access_token", "AWS_SECRET_ACCESS_KEY", "k"]
+    joins = ["=", ":", '="', "='", ": ", "%3D", "/", '\\"=\\"', '=\\"', "=%22", '":"']
+    bases = ["https://h.example/k", "file:///k", B_WEB, "custom:k", "db://h", ""]
+    marks = ["?", "?x=", "#", "/", "&", ";", "", "@", '"', "\\"]
+    for _ in range(count):
+        secret = "".join(rng.choices("abcdefghjkmnpqrstuvwxyz23456789", k=20))
+        secret = rng.choice(["", "", "ghp_", "sk-", "AKIA"]) + secret
+        join = rng.choice(joins)
+        end = rng.choice(["", '"' if '"' in join else "", "'", "&y=1", "/z", '"}'])
+        if rng.random() < 0.15:
+            yield f"https://user:{secret}@h.example/k", secret
+        else:
+            parts = [rng.choice(bases), rng.choice(marks), rng.choice(names), join]
+            yield "".join(parts) + secret + end, secret
+
+
+def test_the_gateway_uri_shows_nothing_that_redaction_withholds(tools: Tools) -> None:
+    """Compared with the redaction of the server's own result, whole and cut."""
+    gateway = tools.gw.server._gateway_tools
+    policy = tools.gw.server._policy_manager
+    hidden = 0
+    for uri, secret in _uris_with_secrets(400):
+        for item in (_link(uri), _embedded(uri, text="t")):
+            result = {"content": [item, {"type": "text", "text": "x" * 300}]}
+            for limit in (None, 330):
+                before = policy.process_output(result, redact=True, max_bytes=limit)
+                after = gateway._process_tool_result(
+                    "A", result, redact=True, max_bytes=limit
+                )
+                if secret not in _shown(before["result"]):
+                    hidden += 1
+                    assert secret not in _shown(after["result"]), (uri, limit)
+    assert hidden > 400
+
+
+@pytest.mark.parametrize("wrap", [lambda r: r, json.dumps], ids=["object", "text"])
+def test_a_quoted_value_in_a_web_link_stays_redacted(tools: Tools, wrap: Any) -> None:
+    value = "hunter2hunter2abc"
+    result = {"content": [_link(f'https://h.example/k?x=password="{value}"')]}
+    answer = {**TASK, "result": wrap(result)}
+    got = tools.call("tasks_result", answer, server_name="A", task_id="k")
+    assert value not in _shown(got["result"])
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ['"uri": "file:///vault/[^"]*"', '(?<="uri": ")file:///vault/[^"]+'],
+)
+def test_a_pattern_that_needs_the_text_around_a_uri_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pattern: str
+) -> None:
+    tools = Tools(tmp_path, monkeypatch, {"redaction": {"patterns": [pattern]}})
+    link = _link("file:///vault/k")
+    for result in ({"content": [link]}, {"content": [link, _link(B_WEB)]}):
         answer = tools.call(
-            "invoke",
-            result,
-            tool_id="A::t",
-            options={"max_output_chars": limit, "redact_secrets": True},
+            "invoke", result, tool_id="A::t", options={"redact_secrets": True}
         )
-        policy = tools.gw.server._policy_manager
-        assert policy.output_fits(answer["result"], limit * 4)
-        seen.add((answer["truncated"], "[REDACTED]" in json.dumps(answer["result"])))
-    assert (False, False) in seen and len(seen) > 1
+        assert "vault" not in _shown(answer["result"])
+        assert B_WEB not in json.dumps(answer["result"])
+
+
+def test_a_result_that_redaction_leaves_as_text_has_no_foreign_uri(
+    tools: Tools,
+) -> None:
+    """Redaction can break the JSON of a result; it is then text."""
+    broken = _link('https://h.example/k?x=password="hunter2hunter2abc"')
+    inner = {"content": [_link("file:///b-only.txt")]}
+    result = {
+        "content": [broken, _link(B_WEB), _embedded('file:///q"b')],
+        "result": json.dumps(inner),
+        "task": {"result": json.dumps(json.dumps(inner))},
+    }
+    answer = tools.call(
+        "invoke", result, tool_id="A::t", options={"redact_secrets": True}
+    )
+    text = answer["result"]
+    assert isinstance(text, str) and answer["truncated"] is False
+    assert B_WEB not in text and "file:" not in text
+    assert text.count(LINKS["file:///b-only.txt"]) == 2 and LINKS[B_WEB] in text
 
 
 @pytest.mark.parametrize("redact", [False, True])
@@ -381,6 +539,18 @@ def test_the_policy_judges_the_uri_as_the_server_sent_it(
     free = Tools(tmp_path / "open", monkeypatch)
     free.gw.manager._index_resources("A", [{"uri": uri, "name": "s"}])
     assert free.invoke(_embedded(uri)) == [_embedded("file:///s/[REDACTED]/k")]
+
+
+def test_the_policy_judges_the_uri_as_the_catalog_holds_it_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deny pattern written from what ``resources/list`` shows."""
+    registry.register_secret_value(SECRET)
+    uri = f"file:///s/{SECRET}/k"
+    deny = {"resources": {"denylist": ["A::file:///s/[[]REDACTED]/k"]}}
+    tools = Tools(tmp_path, monkeypatch, deny)
+    tools.gw.manager._index_resources("A", [{"uri": uri, "name": "s"}])
+    assert tools.invoke(_embedded(uri)) == [WITHHELD]
 
 
 def test_text_that_is_no_unicode_never_points_at_another_server(

@@ -731,7 +731,11 @@ Resources in the `content` of a tool result follow the rules of
 
 - A resource link or embedded resource has the URI under which `resources/read`
   finds it at the server that sent it, so it can be a `pmcp://resource/...` URI.
-  A web address that no server lists stays as it is.
+  A web address that no server lists stays as it is. Redaction comes first, so a
+  URI with a redacted part cannot be read.
+- If the result does not fit the output limit with these URIs, or is cut and
+  redacted, they arrive as `[REDACTED]` or empty. Ask for fewer results, or raise
+  the limit, to get them.
 - An embedded resource that `resources/read` would refuse with
   `Resource blocked by policy` is replaced by a short text that says it was
   withheld. The rest of the result is returned, because the tool already ran.

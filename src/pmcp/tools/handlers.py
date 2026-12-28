@@ -215,10 +215,8 @@ from pmcp.manifest.version_checker import (
 )
 from pmcp.policy.policy import PolicyManager
 from pmcp.prompt_content import (
-    AddressedResult,
-    address_tool_result,
+    ToolResultResources,
     decoded_payload,
-    restore_resource_uris,
 )
 from pmcp.provision_gate import (
     ProvisionDecision,
@@ -228,6 +226,7 @@ from pmcp.provision_gate import (
     npx_selected_command,
     operator_safe,
 )
+from pmcp.redaction_additive import REDACTED
 from pmcp.resource_routing import listed_resource_uris
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
@@ -9233,43 +9232,51 @@ class GatewayTools:
             )
             return TasksResultOutput(ok=False, errors=[self._sanitize_error(e)])
 
-    def _address_tool_result(
-        self, server_name: str, result: Any, *, redact: bool
-    ) -> AddressedResult:
-        """`address_tool_result` with this gateway's catalog and policy."""
+    def _withhold_resources(
+        self, server_name: str, result: Any
+    ) -> tuple[Any, ToolResultResources]:
+        """A downstream answer without the embedded resources the policy
+        denies, and the resources that are left in it."""
 
         def may_read(uri: str, listed: bool) -> bool:
             return self._policy_manager.may_read_resource(
                 server_name, uri, listed=listed
             )
 
-        addressed = address_tool_result(
-            result,
+        resources = ToolResultResources(
             server_name,
             lambda: listed_resource_uris(self._client_manager.get_all_resources()),
-            may_read=may_read,
-            redact=self._policy_manager.redact_secrets if redact else str,
+            may_read,
         )
-        if addressed.withheld:
+        admitted = resources.withhold(result)
+        if resources.withheld:
             logger.warning(
-                f"[{server_name}] withheld {addressed.withheld} embedded "
+                f"[{server_name}] withheld {resources.withheld} embedded "
                 "resource(s) of a tool result: the policy denies them"
             )
-        return addressed
+        return admitted, resources
 
     def _process_tool_result(
         self, server_name: str, result: Any, *, redact: bool, max_bytes: int | None
     ) -> dict[str, Any]:
-        """`process_output` for the answer of a downstream tool, after the
-        resources in it got their gateway URIs and passed the policy."""
-        addressed = self._address_tool_result(server_name, result, redact=redact)
-        processed = self._policy_manager.process_output(
-            addressed.value, redact=redact, max_bytes=max_bytes
-        )
-        if redact and addressed.uris and not processed["truncated"]:
-            restored = restore_resource_uris(processed["result"], addressed.uris)
-            if self._policy_manager.output_fits(restored, max_bytes):
-                processed["result"] = restored
+        """`process_output` for the answer of a downstream tool, whose
+        resources pass the policy and get their gateway URIs."""
+        policy = self._policy_manager
+        admitted, resources = self._withhold_resources(server_name, result)
+        processed = policy.process_output(admitted, redact=redact, max_bytes=max_bytes)
+        if not resources.uris:
+            return processed
+        if processed["truncated"] and not redact:
+            # Only exact values are redacted, and `address` does that for each
+            # URI, so the result can be cut with its gateway URIs in it.
+            return policy.process_output(
+                resources.address(admitted), redact=False, max_bytes=max_bytes
+            )
+        for instead in (None, REDACTED, ""):
+            addressed = resources.address(processed["result"], instead)
+            if policy.output_fits(addressed, max_bytes):
+                processed["result"] = addressed
+                break
         return processed
 
     def _sanitize_task_for_output(
@@ -9282,19 +9289,16 @@ class GatewayTools:
         task_data = task.model_dump(mode="json")
         # `raw` is the whole answer when the server put the task's members
         # beside the tool result, so it can hold that result.
-        raw = self._address_tool_result(
-            server_name, task_data.get("raw", {}), redact=True
+        task_data["raw"], resources = self._withhold_resources(
+            server_name, task_data.get("raw", {})
         )
-        task_data["raw"] = raw.value
         redact_registered_in_place(task_data)
         if isinstance(task_data.get("status_message"), str):
             task_data["status_message"] = self._policy_manager.redact_secrets(
                 task_data["status_message"]
             )
         clean = self._sanitize_task_raw(task_data.get("raw", {}))
-        if raw.uris:
-            clean = restore_resource_uris(clean, raw.uris)
-        task_data["raw"] = clean
+        task_data["raw"] = resources.address(clean) if resources.uris else clean
         return McpTaskInfo.model_validate(task_data)
 
     def _sanitize_task_raw(self, value: Any) -> Any:

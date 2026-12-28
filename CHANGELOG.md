@@ -50,6 +50,7 @@ Things 4.0.1 accepted that this release refuses, and defaults or output that cha
   - Some scoped-advisor audit fields are `null` except for `gateway.invoke`.
   - `prompts/get` can answer with images, audio, resource links and embedded resources, and with an error for a prompt that is not valid or whose binary data is refused. Both used to arrive as empty text. Your `resources` policy can refuse a prompt, and your `redaction.patterns` apply to its text.
   - A resource link or embedded resource in a tool result can have a `pmcp://resource/...` URI, and an embedded resource that your `resources` policy denies arrives as a short text instead.
+  - A server's answer whose `result` is not a JSON object is an error at once, not a timeout.
   - Redaction withholds more text.
 - **Code that embeds pmcp** needs new keywords, `is_outranked`, `can_list_tasks` and `set_start_check` where it overrides or fakes `ClientManager`, and `_lifecycle_lock` is no longer held while a server starts. A 1Password control variable your program sets late no longer reaches a server. [Steps](MIGRATING.md#code-that-embeds-pmcp)
 
