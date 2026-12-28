@@ -149,19 +149,20 @@ def _options(args: list[str]) -> Iterator[tuple[str, str | None, int]]:
         yield name, value, index
 
 
-def uvx_run_args(args: list[str]) -> list[str] | None:
+def uvx_run_args(args: list[str]) -> tuple[list[str], str | None]:
     """The arguments of ``uvx`` that say what to install and run: its options and
     the package, or with ``--from`` the command. None of the server's own.
 
-    ``None`` when they name nothing to run, or hold an option pmcp cannot place.
+    ``[]`` when they name nothing to run, or hold an option pmcp cannot place.
+    That option is the second value.
     """
     index = 0
-    for _name, _value, index in _options(args):
+    for name, _value, index in _options(args):
         if index < 0:
-            return None
+            return [], name
     if index < len(args) and args[index] == "--":
         index += 1
-    return args[: index + 1] if index < len(args) else None
+    return (args[: index + 1] if index < len(args) else []), None
 
 
 def _tool_run_args(command: str, args: list[str]) -> tuple[list[str], str | None]:

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import os
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,14 @@ from pmcp.manifest.version_checker import _UVX_BOOLEAN_FLAGS, _UVX_VALUE_FLAGS
 from pmcp.policy.policy import PolicyManager, _matches_pypi_name
 from pmcp.provision_gate import evaluate_provision, manifest_refusal
 from pmcp.tools import handlers as handlers_module
-from pmcp.types import PackagePolicy, ServerStatus, ServerStatusEnum
+from pmcp.types import (
+    LocalMcpServerConfig,
+    PackagePolicy,
+    RefreshOutput,
+    ResolvedServerConfig,
+    ServerStatus,
+    ServerStatusEnum,
+)
 from pmcp.uv_command import (
     _split_requirements,
     requirement_name,
@@ -274,9 +283,10 @@ async def _updated(
     )
     ran: list[list[str]] = []
 
-    async def probe(command: list[str], env: Any = None) -> tuple[bool, str]:
+    async def probe(command: list[str], env: Any = None, cwd: Any = None) -> Any:
         ran.append(command)
-        return False, "no answer from https://user:sentinel-login@index.example/simple"
+        login = "https://user:" + "sentinel-login" * 40
+        return False, f"no answer from {login}@index.example/simple"
 
     monkeypatch.setattr(gateway, "_run_update_probe_command", probe)
     return await gateway.update_server({"server_name": server.name}), ran
@@ -327,15 +337,16 @@ async def test_an_update_runs_a_catalog_server_as_its_entry_does(
             ["--from=name[cli]>=1", "--", "tool", "--key", "x"],
             ["--from=name[cli]>=1", "--", "tool"],
         ),
-        (["--from", "name"], None),
-        (["--unknown", "name"], None),
-        ([], None),
+        (["--from", "name"], []),
+        (["--unknown", "name"], []),
+        ([], []),
     ],
 )
 def test_the_run_arguments_end_with_what_uvx_runs(
-    args: list[str], run: list[str] | None
+    args: list[str], run: list[str]
 ) -> None:
-    assert uvx_run_args(args) == run
+    unread = "--unknown" if "--unknown" in args else None
+    assert uvx_run_args(args) == (run, unread)
 
 
 @pytest.mark.asyncio
@@ -350,6 +361,110 @@ async def test_an_update_refreshes_once_and_moves_no_version(
         own = _manifest_server("own", command="uvx", args=args)
         answer, ran = await _updated(monkeypatch, policy, own)
         assert (answer.ok, ran) == (False, []), args
+
+
+_INDEX = ["--index", "https://user:sentinel-login@index.example/simple"]
+_KEY = ["--api-key", "sentinel-login", "-ksentinel-login"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "args", "said"),
+    [
+        ("uvx", [*_INDEX, "name==1.2.3", *_KEY], "is pinned to '1.2.3'"),
+        ("uvx", [*_INDEX, "name@1.2.3", *_KEY], "is pinned to '1.2.3'"),
+        ("npx", ["-y", "name@1.2.3", *_KEY], "is pinned to '1.2.3'"),
+        ("uvx", [*_INDEX, "--from", "name"], "`uvx ...`: it names nothing to run"),
+        ("uvx", ["--odd=sentinel-login", "name"], "its option `--odd<redacted>`"),
+        ("uvx", ["--odd", "name", *_KEY], "its option `--odd`"),
+        ("uvx", ["-wsentinel-login", "-", "name"], "from `uvx ...`"),
+        ("npm", ["run", "mcp", *_KEY], "from `npm run ...`"),
+        ("npx", ["-y", "git+https://sentinel-login@host.example/x"], "`npx ...`"),
+        ("npx", ["-y", "a@https://u:sentinel-login@host.example/x"], "`npx ...`"),
+        ("npm run mcp --key sentinel-login", [], "from `npm run ...`"),
+        ("my-server", ["sentinel-login"], "from `my-server ...`"),
+        ("uvx", ["git+https://sentinel-login@host.example/x"], "Update command failed"),
+        ("uvx", ["--with", "name", "python@3.12", *_KEY], "Update command failed"),
+    ],
+)
+async def test_an_answer_of_an_update_holds_no_argument_that_may_be_a_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    command: str,
+    args: list[str],
+    said: str,
+) -> None:
+    own = _manifest_server("own", command=command, args=args)
+    with caplog.at_level("DEBUG"):
+        answer, ran = await _updated(monkeypatch, _policy(tmp_path, NO_LISTS), own)
+    assert not answer.ok and said in answer.message
+    assert bool(ran) == ("failed" in said)
+    assert "sentinel-login" not in answer.model_dump_json() + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "login", ["https://sentinel-login", "ssh://git:sentinel-login"]
+)
+async def test_a_done_update_names_an_address_without_its_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    login: str,
+) -> None:
+    address = f"git+{login}@host.example/x"
+    own = _manifest_server("own", command="uvx", args=[address])
+    gateway, _, _ = _gateway(
+        monkeypatch, _policy(tmp_path, NO_LISTS), manifest_servers={"own": own}
+    )
+
+    async def probe(*_: Any, **__: Any) -> tuple[bool, str]:
+        return True, ""
+
+    async def refresh(_: Any) -> Any:
+        return RefreshOutput(
+            ok=True, servers_seen=1, servers_online=1, tools_indexed=0, revision_id="1"
+        )
+
+    monkeypatch.setattr(gateway, "_run_update_probe_command", probe)
+    monkeypatch.setattr(gateway, "refresh", refresh)
+    with caplog.at_level("DEBUG"):
+        answer = await gateway.update_server({"server_name": "own"})
+    assert answer.ok and "host.example/x" in answer.message
+    assert "sentinel-login" not in answer.model_dump_json() + caplog.text
+
+
+@pytest.mark.asyncio
+async def test_an_update_runs_in_the_folder_of_the_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a stand-in for uvx that reads the file its option names."""
+    folder, programs = tmp_path / "server", tmp_path / "bin"
+    programs.mkdir()
+    uvx = programs / "uvx"
+    uvx.write_text(
+        f"#!{sys.executable}\nimport pathlib, sys\n"
+        "print('read', pathlib.Path(sys.argv[3]).read_text())\nsys.exit(1)\n"
+    )
+    uvx.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{programs}{os.pathsep}{os.environ['PATH']}")
+    entry = LocalMcpServerConfig(
+        command="uvx", args=["--with-requirements", "own.txt", "name"], cwd=str(folder)
+    )
+    gateway, _, _ = _gateway(monkeypatch, _policy(tmp_path, NO_LISTS))
+    monkeypatch.setattr(
+        gateway,
+        "_load_all_configured_servers",
+        lambda: {"own": ResolvedServerConfig(name="own", source="user", config=entry)},
+    )
+    missing = await gateway.update_server({"server_name": "own"})
+    assert not missing.ok and "Nothing was run" in missing.message
+    assert "cwd" in missing.message
+    folder.mkdir()
+    (folder / "own.txt").write_text("its own list")
+    answer = await gateway.update_server({"server_name": "own"})
+    assert answer.message == "Update command failed: read its own list"
 
 
 def test_an_allowlist_stops_no_catalog_server(

@@ -230,6 +230,7 @@ from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
     ServerOff,
+    _argument_without_values,
     _npm_package,
     catalog_server_off,
     evaluate_provision,
@@ -779,6 +780,26 @@ def _materialised_pin(
     return manifest_server.version if pinned_to == manifest_server.version else None
 
 
+def _without_login(text: str) -> str:
+    """Text from an entry or its package manager, without a login or key in it."""
+    text = sanitize_auth_diagnostic(text, max_length=None)
+    # That reads http addresses only, and pip and uvx take `git+ssh://` too.
+    return re.sub(r"://[^/\s]*@", "://", text)
+
+
+def _command_start(command: str, args: list[str]) -> str:
+    """An entry's command for an answer. What follows may hold a key, so of the
+    arguments only the first: with a package manager, a subcommand or package."""
+    words = [*command.split(), *args]
+    shown, rest = words[:1], words[1:]
+    if rest and not rest[0].startswith("-") and shown[0] in _PACKAGE_MANAGERS:
+        shown.append(_argument_without_values(rest.pop(0)))
+    return " ".join([*shown, "..."] if rest else shown)
+
+
+_PACKAGE_MANAGERS = frozenset({"npx", "npm", "uvx", "uv", "pip", "cargo", "docker"})
+
+
 def _detect_effective_version_pin(
     package_type: Literal["npm", "pypi", "cargo", "docker", "unknown"],
     command: str,
@@ -851,8 +872,9 @@ def _detect_effective_version_pin(
             _, _, version = raw.partition("==")
             return version or None
         # The other way uvx takes a version: `pkg@1.2.3`.
-        _, _, version = (raw or "").partition("@")
-        if version != "latest" and is_version(version):
+        # Not of `python@3.12`: uvx runs that Python, and no package.
+        name, _, version = (raw or "").partition("@")
+        if name != "python" and version != "latest" and is_version(version):
             return version
     if package_type == "docker":
         raw_image = _docker_image_arg(args)
@@ -6407,7 +6429,10 @@ class GatewayTools:
         return self._discovered_server_configs.get(server_name)
 
     async def _run_update_probe_command(
-        self, command: list[str], env: dict[str, str] | None = None
+        self,
+        command: list[str],
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
     ) -> tuple[bool, str]:
         """Run an update probe command and return (ok, output).
 
@@ -6438,6 +6463,7 @@ class GatewayTools:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=child_process_env(base=env),
+                cwd=cwd,
                 **detached(),
             )
         )
@@ -8480,7 +8506,18 @@ class GatewayTools:
         )
 
     async def update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
-        """gateway.update_server - Update a subordinate MCP package and restart it.
+        """gateway.update_server - Update a subordinate MCP package and restart it."""
+        answer = await self._update_server(input_data)
+        # A package given as an address may hold a login. Only here, on the way
+        # out: the update itself and the descriptions cache need the name.
+        name = answer.package_name
+        if name is not None:
+            answer.package_name = _without_login(name)
+            answer.message = answer.message.replace(name, answer.package_name)
+        return answer
+
+    async def _update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
+        """`update_server`, with the package's name as the entry has it.
 
         The probe below is a 60-second await, and the config is re-resolved
         after it before anything restarts. Two DIFFERENT things happen to the
@@ -8599,21 +8636,23 @@ class GatewayTools:
         package_type, package_name = detect_package_type(
             command, args, server_env, server_cwd
         )
-        uvx_args = uvx_run_args(args) if command == "uvx" else None
-        if (
-            package_type == "unknown"
-            or not package_name
-            or (command == "uvx" and uvx_args is None)
-        ):
-            # Name the actual command line. Without it, a server launched as
+        is_uvx = command == "uvx"
+        uvx_args, unread = uvx_run_args(args) if is_uvx else ([], None)
+        if package_type == "unknown" or not package_name or (is_uvx and not uvx_args):
+            # Name the start of the command line. Without it, a server launched as
             # `npm run mcp` reads "could not determine package manager" and
             # then "Supported managers: npm (npx)" -- which looks like a
             # contradiction, since npm plainly IS supported. The real reason is
             # narrower: that command line names no *registry package* to update
             # (a package.json script is not one), so there is nothing for this
             # tool to fetch (ah board review, correctness seat).
-            invocation = " ".join([command, *args]).strip() if command else ""
+            invocation = _command_start(command, args)
             detail = f" from `{invocation}`" if invocation else ""
+            if unread is not None:
+                option = _argument_without_values(unread)
+                detail += f": pmcp cannot read its option `{option}`"
+            elif is_uvx and not uvx_args:
+                detail += ": it names nothing to run"
             return UpdateServerOutput(
                 ok=False,
                 server=server_name,
@@ -8641,10 +8680,23 @@ class GatewayTools:
                     server_name, resolved_config, pinned_to, self._project_root
                 ),
                 message=(
-                    f"'{server_name}' is pinned to '{pinned_to}' in {source_desc} "
-                    f"({command} {' '.join(args)}). gateway.update_server will not "
-                    "move a pinned server to the latest version -- edit or remove "
-                    "the pin in that config to allow updates."
+                    f"'{server_name}' is pinned to '{_without_login(pinned_to)}' in "
+                    f"{source_desc}. gateway.update_server will not move a pinned "
+                    "server to the latest version -- edit or remove the pin in that "
+                    "config to allow updates."
+                ),
+            )
+
+        if server_cwd is not None and not os.path.isdir(server_cwd):
+            return UpdateServerOutput(
+                ok=False,
+                server=server_name,
+                package_type=package_type,
+                package_name=package_name,
+                message=(
+                    f"'{server_name}' was not updated: the folder that its entry "
+                    "names as cwd does not exist, or pmcp may not open it. Nothing "
+                    "was run. Create the folder or correct cwd, then try again."
                 ),
             )
 
@@ -8662,7 +8714,7 @@ class GatewayTools:
             update_cmd = ["cargo", "install", package_name]
         elif package_type == "docker":
             update_cmd = ["docker", "pull", f"{package_name}:latest"]
-        elif uvx_args is not None:
+        elif uvx_args:
             # As the entry starts it: `--with`, `--python` or `--from` decide
             # whether it runs at all. uvx refuses a second `--refresh`.
             refresh = ["--refresh"] if "--refresh" not in uvx_args else []
@@ -8711,7 +8763,11 @@ class GatewayTools:
                 withheld=resolved_config.withheld_env,
             )
             del probe_overlay
-            ok, output = await self._run_update_probe_command(update_cmd, env=probe_env)
+            run_probe = self._run_update_probe_command
+            if server_cwd is not None:
+                # As a start does: an option may name a file or folder there.
+                run_probe = functools.partial(run_probe, cwd=server_cwd)
+            ok, output = await run_probe(update_cmd, env=probe_env)
         except (asyncio.TimeoutError, TimeoutError):
             # Both classes, though the helper normalises to the builtin: on the
             # 3.10 floor they are unrelated types, and this `except` must not
@@ -8739,8 +8795,7 @@ class GatewayTools:
             # Exact-value redaction BEFORE the slice (plan 3.7): a cut value
             # must not survive half-shown.
             # uvx may name an index or git address of the entry, with its login.
-            shown = sanitize_auth_diagnostic(redact_registered(output), max_length=None)
-            short_output = shown[-300:] or "no output"
+            short_output = _without_login(output)[-300:] or "no output"
             return UpdateServerOutput(
                 ok=False,
                 server=server_name,
