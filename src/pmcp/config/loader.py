@@ -2818,9 +2818,11 @@ def may_need_stored_key(
     elif auto_started:
         return True
     # Only the command counts here: another ``env`` value is no key for sure.
-    bare = config.model_copy(
-        update={"config": config.config.model_copy(update={"env": None})}
-    )
+    bare = config.model_copy()  # shallow: only replace its attributes
+    if isinstance(config.config, LocalMcpServerConfig):
+        run = config.config.model_copy()
+        run.env = None
+        bare.config = run
     return _runs_the_manifests_server(manifest_server, bare)
 
 
