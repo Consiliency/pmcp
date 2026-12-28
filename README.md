@@ -799,7 +799,7 @@ leaving `task` out. A tool that requires tasks runs as one either way.
 | `gateway.auth_connect` | Store API-key credentials or acknowledge URL-mode elicitation and retry provisioning |
 | `gateway.submit_feedback` | Preview/submit technical PMCP feedback issues to GitHub |
 | `gateway.provision_status` | Check installation progress |
-| `gateway.search_registry` | Search the MCP Registry for external servers by words in their names, which are sent to the registry; each result names the registry its package is in (`registry_type`), and `truncated` and `note` say when servers can be missing |
+| `gateway.search_registry` | Search the MCP Registry for external servers by words that a server's name contains; the words are sent to the registry. Each result names the registry its package is in (`registry_type`), and `truncated` and `note` say when servers can be missing |
 | `gateway.register_discovered_server` | Register an npm package from a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
 
 ### Monitoring Tools
@@ -1091,11 +1091,18 @@ the selected server.
 These two tools look only at the first five pages of the registry's list.
 `gateway.search_registry` searches the whole registry for up to five words of its
 query. The registry looks for them in server names, not in descriptions, and pmcp reads
-five pages of matches per call. **pmcp sends these words, as the agent typed them but in
-lower case, to the MCP Registry** (`registry.modelcontextprotocol.io`, or your
+at most five pages of matches per call.
+
+**pmcp sends these words, as the agent typed them but in lower case, to the MCP
+Registry** (`registry.modelcontextprotocol.io`, or your
 [private registry](#private-registry-debugging-opt-in)), and nothing else about you, your
-keys or your project; no other tool sends its query there. Words that cannot be in a
-server's name, such as a file path from the root or `NAME=value`, are not sent.
+keys or your project; no other tool sends its query there. A word is letters a-z, digits
+and hyphens inside it: at least 3 characters, and at most 32, or 12 if a digit is in it.
+Common words such as "server" or "for" are left out. At the first thing in the query that
+is not an ordinary word, such as a path, `NAME=value`, an address or most keys, pmcp stops
+and sends nothing of it or after it. This is no filter for secrets: an ordinary word, such
+as a name or a password made of letters, is sent as typed. To switch the search off,
+[deny the tool](MIGRATING.md#gatewaysearch_registry-sends-its-search-words-to-the-registry).
 
 ### Step 3: Check the Argument Summary if Needed
 
@@ -1154,8 +1161,8 @@ minutes; a search is sent each time.
 A non-empty `$XDG_CACHE_HOME/pmcp/registry-cache.json`
 (`~/.cache/pmcp/registry-cache.json` when `XDG_CACHE_HOME` is unset) is used
 instead of any live registry, public or private; PMCP neither writes nor expires
-that file. Registry candidates can coexist with cached offline tool cards
-without changing `total_available`.
+that file. A search then sends nothing. Registry candidates can coexist with cached
+offline tool cards without changing `total_available`.
 
 #### Private registry (debugging, opt-in)
 
@@ -1172,8 +1179,10 @@ The opt-in can also be set with a top-level `"allowPrivateRegistry": true` in
 `.mcp.json` (project if approved, then user, then `--config`; first one that
 states it wins). `PMCP_REGISTRY_ALLOW_PRIVATE` overrides the config value only when it is
 set. The endpoint must be `https://` (plain `http://` only for `localhost` or a
-loopback address) and must not be a link-local, multicast or unspecified address; otherwise
-PMCP logs a warning and uses the public registry.
+loopback address) and must not be a link-local, multicast or unspecified address. While it
+is missing or not such an address, PMCP asks no registry at all, not the public one either:
+`gateway.search_registry` refuses and names the setting, the other tools show no registry
+servers, and a registration says that it could not check the package's name.
 
 When enabled, PMCP fetches from the configured private endpoint and tolerates
 draft/non-GA `server.json` schema fields, surfacing all versions (including
@@ -2866,7 +2875,9 @@ name up on npm, it checks how the MCP Registry lists it:
   only the first pages of the MCP Registry, without sending the package's name, and npm
   packages need not be in it.
 - The registry cannot be read: the name is taken as an npm name, and the answer says that
-  pmcp could not check it. What a search has shown since pmcp started still counts.
+  pmcp could not check it.
+
+Every listing that pmcp has read since it started counts, also from an earlier search.
 
 After registration, pmcp refuses every start of the server
 (`gateway.provision`, `gateway.connect_server`, `gateway.restart_server`, a tool call

@@ -193,7 +193,7 @@ class _SizedSession:
     async def __aexit__(self, *args: object) -> None:
         return None
 
-    def get(self, url: str) -> _SizedResponse:
+    def get(self, url: str, **_: object) -> _SizedResponse:
         return self._response
 
 

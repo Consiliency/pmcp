@@ -14,8 +14,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from pmcp.errors import GatewayException
 from pmcp.manifest import registry
 from pmcp.manifest.registry import registry_search_words
+from pmcp.secret_registry import register_secret_value
 from pmcp.tools import handlers as handlers_module
 from pmcp.tools.handlers import GatewayTools
 from tests.test_pkgid_panel_fixes import _gateway, _policy
@@ -30,6 +32,11 @@ class _Registry:
         self.servers = {f"io.github.a{n:03}/thing-{n}": "npm" for n in range(200)}
         self.servers[FAR] = "pypi"
         self.failing = False
+        self.endpoint = ""
+        #: The description of the servers whose name starts with `described`.
+        self.description = self.described = ""
+        #: What to answer instead, by search word.
+        self.instead: dict[str, web.Response | web.HTTPException] = {}
         self.requests: list[tuple[dict[str, str], dict[str, str]]] = []
 
     @property
@@ -42,6 +49,10 @@ class _Registry:
         search = query.get("search", "").lower()
         if self.failing or 0 < len(search.strip()) < 3:
             return web.json_response({"status": 422, "title": "No"}, status=422)
+        if (instead := self.instead.get(search)) is not None:
+            if isinstance(instead, web.HTTPException):
+                raise instead
+            return instead
         names = [name for name in sorted(self.servers) if search in name.lower()]
         start = int(query.get("cursor", "0"))
         metadata: dict[str, Any] = {}
@@ -57,7 +68,8 @@ class _Registry:
             "identifier": name.rpartition("/")[2],
             "registryType": self.servers[name],
         }
-        return {"server": {"name": name, "description": "", "packages": [package]}}
+        text = self.description if name.startswith(self.described) else ""
+        return {"server": {"name": name, "description": text, "packages": [package]}}
 
 
 @pytest.fixture
@@ -66,7 +78,7 @@ async def mcp_registry(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Regist
     app = web.Application()
     app.router.add_get("/v0/servers", made.answer)
     async with TestServer(app) as server:
-        endpoint = str(server.make_url("/v0/servers"))
+        made.endpoint = endpoint = str(server.make_url("/v0/servers"))
         monkeypatch.setattr(handlers_module, "DEFAULT_REGISTRY_ENDPOINT", endpoint)
         monkeypatch.setattr(
             handlers_module, "effective_registry_endpoint", lambda **_: endpoint
@@ -127,22 +139,169 @@ async def test_only_the_words_of_the_query_are_sent(
 
 
 @pytest.mark.parametrize(
-    ("query", "words"),
+    ("query", "words", "left_out"),
     [
-        ("Weather", ("weather",)),
-        ("I need a tool for browser automation.", ("browser", "automation")),
-        ("brave-search, 'acme/widget'", ("brave-search", "acme/widget")),
-        ("weather WEATHER", ("weather",)),
-        ("mcp server", ("mcp", "server")),
-        ("one1 two2 three four five six", ("one1", "two2", "three", "four", "five")),
-        ("s3 ai", ()),
-        ("météo", ()),
-        ("--- ...", ()),
-        ("x" * 201, ()),
+        ("Weather", ("weather",), False),
+        ("I need a tool for browser automation.", ("browser", "automation"), False),
+        ("brave-search, 'web scraper'", ("brave-search", "web", "scraper"), False),
+        (
+            "browser,automation (context7)?",
+            ("browser", "automation", "context7"),
+            False,
+        ),
+        ("weather WEATHER what's 24 s3", ("weather",), False),
+        ("météo weather", ("weather",), False),
+        ("mcp server", (), False),
+        ("one1 two2 four five six", ("one1", "two2", "four", "five", "six"), False),
+        ("ab1 cd2 ef3 gh4 ij5 kl6", ("ab1", "cd2", "ef3", "gh4", "ij5"), True),
+        # From the first thing that is no ordinary word, nothing is taken.
+        ("KEY=aaa111,bbb222;ccc333", (), True),
+        ("PASSWORD='correct horse battery'", (), True),
+        ("mail TOKEN: abc123", ("mail",), True),
+        ("mail TOKEN = abc123", ("mail", "token"), True),
+        ("read /home/alice/My Secret Plans/tax.pdf", ("read",), True),
+        ("read C:\\Users\\alice\\My Secret Plans", ("read",), True),
+        ("read ~/plans secret", ("read",), True),
+        ("read notes/secret plans", ("read",), True),
+        ("ask jane@example.test today", ("ask",), True),
+        ("ask https://example.test/a?b=c today", ("ask",), True),
+        ("ask example.test today", ("ask",), True),
+        ("ask 192.168.1.5 today", ("ask",), True),
+        ("use --token abc", (), True),
+        ("$HOME abc", (), True),
+        ("mail ghp_abcdef abc", ("mail",), True),
+        ("mail sk-abc123def456 abc", ("mail",), True),
+        ("mail AKIA1234567890ABCDEF abc", ("mail",), True),
+        ("mail 123e4567-e89b-12d3-a456-426614174000 abc", ("mail",), True),
+        ("x" * 32, ("x" * 32,), False),
+        ("x" * 33, (), True),
+        ("--- ...", (), True),
     ],
 )
-def test_the_words_of_a_query(query: str, words: tuple[str, ...]) -> None:
-    assert registry_search_words(query) == words
+def test_the_words_of_a_query(
+    query: str, words: tuple[str, ...], left_out: bool
+) -> None:
+    assert registry_search_words(query) == (words, left_out)
+
+
+@pytest.mark.parametrize("address", [None, "http://registry.test/v0", "registry.test"])
+async def test_an_unusable_private_registry_is_not_replaced_by_the_public_one(
+    gateway: GatewayTools,
+    mcp_registry: _Registry,
+    fake_npm_registry: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    address: str | None,
+) -> None:
+    fake_npm_registry["weather-mcp"] = "1.0.0"
+    monkeypatch.setenv(registry.REGISTRY_ALLOW_PRIVATE_ENV, "1")
+    if address is None:
+        monkeypatch.delenv(registry.REGISTRY_PRIVATE_ENDPOINT_ENV, raising=False)
+    else:
+        monkeypatch.setenv(registry.REGISTRY_PRIVATE_ENDPOINT_ENV, address)
+
+    with pytest.raises(GatewayException, match="PMCP_REGISTRY_PRIVATE_ENDPOINT"):
+        await gateway.search_registry({"query": "weather"})
+    await gateway.catalog_search({"query": "weather"})
+    out = await gateway.register_discovered_server(
+        {"package": "weather-mcp", "server_name": "weather"}
+    )
+
+    assert out.ok is True
+    assert "could not read the MCP Registry" in out.message
+    assert mcp_registry.requests == []
+
+
+async def test_a_usable_private_registry_is_searched(
+    gateway: GatewayTools, mcp_registry: _Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(registry.REGISTRY_ALLOW_PRIVATE_ENV, "1")
+    monkeypatch.setenv(registry.REGISTRY_PRIVATE_ENDPOINT_ENV, mcp_registry.endpoint)
+    found = await gateway.search_registry({"query": "weather"})
+    assert [result.name for result in found.results] == [FAR]
+
+
+async def test_a_registered_secret_is_not_sent(
+    gateway: GatewayTools, mcp_registry: _Registry
+) -> None:
+    register_secret_value("Orchard-Lantern")
+    found = await gateway.search_registry({"query": "weather Orchard-Lantern map"})
+    assert found.searched_words == mcp_registry.searches == ["weather"]
+
+
+async def test_common_words_do_not_decide_the_order(
+    gateway: GatewayTools, mcp_registry: _Registry
+) -> None:
+    mcp_registry.servers = {f"x/automation-{n}": "npm" for n in range(8)}
+    mcp_registry.servers["y/browser-automation"] = "npm"
+    mcp_registry.description = "A tool for people who need it"
+    mcp_registry.described = "x/"
+    found = await gateway.search_registry(
+        {"query": "I need a tool for browser automation"}
+    )
+    assert found.results[0].name == "y/browser-automation"
+
+
+async def test_words_left_out_are_said(
+    gateway: GatewayTools, mcp_registry: _Registry
+) -> None:
+    found = await gateway.search_registry(
+        {"query": "alpha bravo charlie delta echo weather"}
+    )
+    assert (found.results, found.truncated) == ([], True)
+    assert "at most five words" in (found.note or "")
+    found = await gateway.search_registry({"query": "weather /home/canary map"})
+    assert (len(found.results), found.truncated) == (1, True)
+    assert "not an ordinary word" in (found.note or "")
+
+
+async def test_a_redirect_is_not_followed_with_the_words(
+    gateway: GatewayTools, mcp_registry: _Registry
+) -> None:
+    elsewhere = mcp_registry.endpoint + "?search=thing"
+    mcp_registry.instead["weather"] = web.HTTPFound(elsewhere)
+    found = await gateway.search_registry({"query": "weather"})
+    assert mcp_registry.searches == ["weather"]
+    assert "could not read the MCP Registry" in (found.note or "")
+
+
+async def test_the_other_words_count_when_one_fails(
+    gateway: GatewayTools, mcp_registry: _Registry
+) -> None:
+    mcp_registry.instead["forecast"] = web.HTTPServiceUnavailable()
+    found = await gateway.search_registry({"query": "weather forecast"})
+    assert [result.name for result in found.results] == [FAR]
+    assert "or not all of its answer" in (found.note or "")
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "read"),
+    [
+        ('{"servers": []}', 200, True),
+        ('{"servers": null}', 200, True),
+        ('{"servers": []}', 500, False),
+        ('{"servers": {}}', 200, False),
+        ('{"title": "No"}', 200, False),
+        ("[]", 200, False),
+        ("null", 200, False),
+    ],
+)
+async def test_a_malformed_answer_is_not_an_empty_one(
+    gateway: GatewayTools, mcp_registry: _Registry, body: str, status: int, read: bool
+) -> None:
+    mcp_registry.instead["weather"] = web.Response(text=body, status=status)
+    found = await gateway.search_registry({"query": "weather"})
+    assert found.results == []
+    assert (found.note is None) is read
+
+
+async def test_request_capability_does_not_repeat_the_request(
+    gateway: GatewayTools, mcp_registry: _Registry
+) -> None:
+    found = await gateway.request_capability({"query": "zzqx frobnicate canary382"})
+    assert found.status == "not_available"
+    assert "gateway.search_registry" in (found.search_guidance or "")
+    assert "key words" in (found.search_guidance or "")
+    assert "canary382" not in (found.search_guidance or "")
 
 
 async def test_words_share_the_pages_and_a_cut_is_said(
@@ -155,17 +314,20 @@ async def test_words_share_the_pages_and_a_cut_is_said(
     assert found.truncated is True
     assert found.note is not None
     assert "a more specific word" in found.note
-    assert "raise limit" in found.note
+    assert "a higher limit" in found.note
 
 
 async def test_a_page_too_large_is_said(
     gateway: GatewayTools, mcp_registry: _Registry, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def too_large(*_: Any) -> None:
-        return None
+    read = registry._read_body_capped
 
-    monkeypatch.setattr(registry, "_read_body_capped", too_large)
-    found = await gateway.search_registry({"query": "weather"})
+    async def first_too_large(resp: Any, limit: int) -> bytes | None:
+        return await read(resp, 1 if "thing" in str(resp.url) else limit)
+
+    monkeypatch.setattr(registry, "_read_body_capped", first_too_large)
+    found = await gateway.search_registry({"query": "thing weather"})
+    assert [result.name for result in found.results] == [FAR]
     assert found.truncated is True
     assert "servers can be missing" in (found.note or "")
 
@@ -177,7 +339,7 @@ async def test_more_matches_than_the_limit_are_said(
 
     two = await gateway.search_registry({"query": "weather", "limit": 2})
     assert (len(two.results), two.truncated) == (2, True)
-    assert "raise limit" in (two.note or "")
+    assert "a higher limit" in (two.note or "")
 
     three = await gateway.search_registry({"query": "weather", "limit": 3})
     assert (len(three.results), three.truncated, three.note) == (3, False, None)

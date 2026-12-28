@@ -192,6 +192,7 @@ from pmcp.manifest.matcher import (
 )
 from pmcp.manifest.registry import (
     DEFAULT_REGISTRY_ENDPOINT,
+    REGISTRY_PRIVATE_UNUSABLE,
     RegistryCache,
     RegistryPackage,
     RegistryServerEntry,
@@ -202,6 +203,7 @@ from pmcp.manifest.registry import (
     load_registry_cache,
     main_package,
     package_registry,
+    private_registry_unusable,
     registry_fetch_failed,
     registry_search_words,
     registry_was_cut,
@@ -429,20 +431,32 @@ _ONLY_NPM = (
 _OTHER_CASE = "npm in other letters"
 _OTHER_CASE_WORDS = "as an npm package, but in other upper or lower case letters"
 _REGISTRY_UNREAD = (
-    "pmcp could not read the MCP Registry, so servers can be missing. Try later."
+    "pmcp could not read the MCP Registry, or not all of its answer, so servers can "
+    "be missing. Try later."
 )
 _REGISTRY_NO_WORDS = (
-    "The query has no word that a server name can contain (at least 3 of a-z, 0-9, "
-    "'.', '_' and '-'), so none was sent, and pmcp looked only at the first pages of "
-    "the registry's list."
+    "The query has no word to search for, so none was sent, and pmcp looked only at "
+    "the first pages of the registry's list. Search with words of at least 3 letters "
+    "that a server name can contain; words such as 'server' do not count."
+)
+_REGISTRY_LEFT_OUT = (
+    "Not the whole query was searched for, only searched_words: pmcp takes at most "
+    "five words, and stops at the first thing that is not an ordinary word, such as a "
+    "path, an address or a key."
+)
+_REGISTRY_PRIVATE = (
+    "pmcp did not search, and sent nothing to the public registry: a private registry "
+    "is switched on (PMCP_REGISTRY_ALLOW_PRIVATE or allowPrivateRegistry), but "
+    "PMCP_REGISTRY_PRIVATE_ENDPOINT is not an address pmcp can use (https://, or "
+    "http:// for localhost)."
 )
 _REGISTRY_CUT = (
     "The registry has more matches than pmcp reads for one search, so servers can be "
     "missing. Search again with a more specific word."
 )
 _REGISTRY_MORE = (
-    "More servers match than are shown: raise limit, at most 20, or use a more "
-    "specific word."
+    "More servers match than are shown: use a more specific word, or a higher limit "
+    "(at most 20)."
 )
 _UNLISTED_NOTE = (
     "The part of the MCP Registry that pmcp reads does not list this package; "
@@ -1094,8 +1108,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         description=(
             "Search the public MCP Registry for external servers. Use this when "
             "gateway.request_capability returns not_available. The registry "
-            "searches server names, not descriptions, so give one to five words "
-            "that a name can contain; they are sent to the registry. An empty "
+            "searches server names, not descriptions, so give one to five ordinary "
+            "words that a name can contain, never the whole request; they are sent "
+            "to the registry. An empty "
             "result does not prove a server is absent: truncated and note say "
             "when servers can be missing. Results may repeat manifest servers. "
             "registry_type says which registry has a result's package; only "
@@ -5103,12 +5118,15 @@ class GatewayTools:
         # the `allowPrivateRegistry` config field. Resolve the config half here,
         # where the config paths are known, rather than reaching for global
         # state inside registry.py.
-        endpoint = effective_registry_endpoint(
-            config_value=registry_allow_private_from_config(
-                project_root=self._project_root,
-                custom_config_path=self._custom_config_path,
-            )
+        private = registry_allow_private_from_config(
+            project_root=self._project_root,
+            custom_config_path=self._custom_config_path,
         )
+        endpoint = effective_registry_endpoint(config_value=private)
+        if private_registry_unusable(endpoint, private):
+            return RegistryCache(
+                "registry-cache.v1", "", "", diagnostics=[REGISTRY_PRIVATE_UNUSABLE]
+            )
         # Draft-schema tolerance applies only when actually using a private
         # endpoint, so enabling the flag never changes public-registry results.
         return await fetch_registry_servers(
@@ -5207,9 +5225,10 @@ class GatewayTools:
     ) -> list[RegistryServerEntry]:
         """The servers that match, best first. `words` were searched for in
         names, so they count as part of a longer word too, and once more in
-        the server's own part of its name. Of two equal servers, the one with
-        the word that fewer servers have comes first."""
-        normalized = self._normalize_token(query)
+        the server's own part of its name; the rest of the query counts for
+        nothing then. Of two equal servers, the one with the word that fewer
+        servers have comes first."""
+        normalized = self._normalize_token(" ".join(words) or query)
         if not normalized:
             return []
         query_words = set(normalized.split())
@@ -6330,8 +6349,9 @@ class GatewayTools:
             message=f"No matching capability found for: {parsed.query}",
             logged_for_discovery=True,
             search_guidance=(
-                f'Call gateway.search_registry(query="{parsed.query}") '
-                "to search the public MCP Registry for external servers. "
+                "Call gateway.search_registry with a few key words that the name of "
+                "such a server can contain, not the whole request, to search the "
+                "MCP Registry for external servers; the words are sent there. "
                 "Then call gateway.register_discovered_server and gateway.connect_server to install."
             ),
         )
@@ -8438,8 +8458,16 @@ class GatewayTools:
 
         results: list[SearchRegistryResult] = []
         seen_identities: set[tuple[str | None, str]] = set()
-        words = registry_search_words(parsed.query)
+        # A value registered as a secret becomes a marker, which is no word.
+        words, left_out = registry_search_words(redact_registered(parsed.query))
         registry = await self._read_registry(*words)
+        if REGISTRY_PRIVATE_UNUSABLE in registry.diagnostics:
+            raise GatewayException(
+                ErrorCode.E102_CONFIG_INVALID,
+                _REGISTRY_PRIVATE,
+                suggestion="Ask the user to correct the address of the private "
+                "registry, or to switch it off",
+            )
         more = False
         for entry in self._rank_registry(parsed.query, registry.servers, words):
             package = main_package(entry)
@@ -8509,13 +8537,15 @@ class GatewayTools:
             notes.append(_REGISTRY_NO_WORDS)
         elif cut:
             notes.append(_REGISTRY_CUT)
+        if words and left_out:
+            notes.append(_REGISTRY_LEFT_OUT)
         if more:
             notes.append(_REGISTRY_MORE)
         return SearchRegistryOutput(
             query=parsed.query,
             results=results,
             searched_words=list(words),
-            truncated=cut or more,
+            truncated=cut or more or left_out,
             note=" ".join(notes) or None,
             next_step=(
                 "For a result with registry_type npm, call "

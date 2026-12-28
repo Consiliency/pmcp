@@ -2062,11 +2062,17 @@ must not leave your computer.
 
 **What changed.** 4.0.1 read the first five pages of the MCP Registry and searched those on
 your computer, so it did not find most servers. Now up to five words of the query go to the
-registry, which looks for them in the names of all servers. No key, path or user name goes
-with them, unless the agent typed it as a word of the query. Registering a server, and the
-other tools that show registry servers, send no search words.
+registry, which looks for them in the names of all servers. pmcp takes ordinary words only
+and stops at the first path, assignment or address in the query, but a secret that is an
+ordinary word is sent like any other. Registering a server, and the other tools that show
+registry servers, send no search words.
 
-**What to do.** Nothing, or deny the tool in your policy:
+If you switched on a private registry (`PMCP_REGISTRY_ALLOW_PRIVATE` or
+`allowPrivateRegistry`) and `PMCP_REGISTRY_PRIVATE_ENDPOINT` is missing or not usable, 4.0.1
+read the public registry. Now pmcp reads none, and the search refuses.
+
+**What to do.** With a private registry, set its address, or switch it off. Otherwise
+nothing, or deny the tool in your policy:
 
 <!-- snippet: policy -->
 ```yaml
@@ -2075,8 +2081,8 @@ gateway_tools:
     - gateway.search_registry
 ```
 
-**How to verify.** The answer lists the words in `searched_words`. `truncated` and `note`
-say when servers can be missing.
+**How to verify.** The answer lists the words in `searched_words`; they are sent unless you
+have a registry cache file. `truncated` and `note` say when servers can be missing.
 
 ### Auth URLs with port 0 or a loopback name are refused
 

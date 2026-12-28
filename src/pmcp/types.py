@@ -2004,10 +2004,11 @@ class SearchRegistryOutput(BaseModel):
 
     query: str
     results: list[SearchRegistryResult]
-    # The words of `query` that server names were searched for.
+    # The words of `query` chosen for the search. They are sent unless the
+    # registry cache file answered.
     searched_words: list[str] = Field(default_factory=list)
-    # True if a limit cut the results; `note` says what to do, and also says
-    # when the registry could not be read.
+    # True if a limit cut the results or not all of `query` was searched for;
+    # `note` says which, and also when the registry could not be read.
     truncated: bool = False
     note: str | None = None
     next_step: str

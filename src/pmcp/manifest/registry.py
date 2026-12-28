@@ -213,6 +213,18 @@ def effective_registry_endpoint(
     return default
 
 
+#: The diagnostic of a read that was not made: see `private_registry_unusable`.
+REGISTRY_PRIVATE_UNUSABLE = "registry_private_endpoint_unusable"
+
+
+def private_registry_unusable(endpoint: str, config_value: bool | None = None) -> bool:
+    """Is a private registry switched on, but *endpoint*, the one
+    ``effective_registry_endpoint`` chose, not the private one? The public
+    registry is then not to be asked in its place."""
+    private = os.environ.get(REGISTRY_PRIVATE_ENDPOINT_ENV, "").strip()
+    return registry_private_enabled(config_value) and endpoint != private
+
+
 def _first_str(mapping: dict[str, Any], *keys: str) -> str | None:
     for key in keys:
         value = mapping.get(key)
@@ -514,8 +526,13 @@ async def _read_body_capped(
     return b"".join(chunks)
 
 
-#: A text that can be part of a server's name, `publisher/server`.
-_NAME_PART = re.compile(r"[a-z0-9._-]+(?:/[a-z0-9._-]+)?")
+_WORD = r"[^\W_]+(?:['\u2019-][^\W_]+)*"
+#: Text between two spaces that is an ordinary word, or some with commas between
+#: them, in ordinary punctuation.
+_ORDINARY = re.compile(
+    rf"[(\"'\u201c\u2018]*({_WORD}(?:,{_WORD})*)[.,;!?)\"'\u201d\u2019]*"
+)
+_SENDABLE = re.compile(r"(?=.*[a-z])[a-z0-9-]{3,}")
 #: Words that say nothing about a server, or that most names contain.
 _COMMON_WORDS = frozenset(
     "and can find for from get how into mcp need server servers some that the "
@@ -523,22 +540,39 @@ _COMMON_WORDS = frozenset(
 )
 
 
-def registry_search_words(query: str) -> tuple[str, ...]:
+def _too_long(word: str) -> bool:
+    """Longer than ordinary words are, as keys and ids mostly are."""
+    return len(word) > (12 if any(char.isdigit() for char in word) else 32)
+
+
+def registry_search_words(query: str) -> tuple[tuple[str, ...], bool]:
     """The words of *query* to search the MCP Registry for, at most
-    ``REGISTRY_MAX_PAGES``, in lower case.
+    ``REGISTRY_MAX_PAGES``, in lower case; and whether others were left out.
 
     The registry's ``search`` finds the names that contain one text of at least
     3 characters. A whole phrase is in no name, so each word is a search of its
-    own. A word that cannot be in a name is not sent.
+    own. Only ordinary words are taken: letters, digits and inner hyphens. The
+    first thing that is none, such as a path, an assignment, an address or a
+    key, ends the reading, for where it ends is not certain.
     """
-    words = [
+    words: list[str] = []
+    left_out = False
+    for piece in query.split():
+        ordinary = _ORDINARY.fullmatch(piece)
+        found = ordinary[1].lower().split(",") if ordinary else []
+        if not found or any(map(_too_long, found)):
+            left_out = True
+            break
+        words += found
+    telling = dict.fromkeys(
         word
-        for part in re.split(r"[\s,;]+", query.lower())
-        if 3 <= len(word := part.strip("\"'`.:!?()[]{}<>*_-")) <= 200
-        and _NAME_PART.fullmatch(word)
-    ]
-    telling = [word for word in words if word not in _COMMON_WORDS]
-    return tuple(dict.fromkeys(telling or words))[:REGISTRY_MAX_PAGES]
+        for word in words
+        if word not in _COMMON_WORDS and _SENDABLE.fullmatch(word)
+    )
+    return (
+        tuple(telling)[:REGISTRY_MAX_PAGES],
+        left_out or len(telling) > REGISTRY_MAX_PAGES,
+    )
 
 
 def registry_was_cut(cache: RegistryCache) -> bool:
@@ -579,20 +613,25 @@ async def _fetch_registry_servers_uncached(
     )
     try:
         timeout_config = aiohttp.ClientTimeout(total=timeout)
-        async with aiohttp.ClientSession(timeout=timeout_config) as session:
+        async with aiohttp.ClientSession(
+            timeout=timeout_config, raise_for_status=True
+        ) as session:
             for _ in range(max_pages):
                 if not waiting:
                     break
                 asked = waiting.popleft()
                 url = _with_query(endpoint, {**query_params, **asked})
-                async with session.get(url) as resp:
+                # A redirect could carry the search words to another host.
+                async with session.get(url, allow_redirects=not search) as resp:
                     body = await _read_body_capped(resp, max_response_bytes)
                 if body is None:
                     diagnostics.append("registry_response_size_cap")
                     continue
                 payload = load_json(body, source="registry response", encoding="utf-8")
-                if isinstance(payload, dict) and "servers" not in payload:
-                    # An error's description, not an empty list.
+                if not isinstance(payload, dict) or not isinstance(
+                    payload.get("servers", ""), (list, type(None))
+                ):
+                    # Not an empty list, which can be written as null.
                     raise ValueError("no server list")
                 cache = _parse_cache_payload(payload, endpoint)
                 servers.extend(cache.servers)
@@ -609,12 +648,16 @@ async def _fetch_registry_servers_uncached(
                 diagnostics.append("registry_page_cap")
     except Exception as exc:
         logger.info("MCP Registry fetch failed: %s", type(exc).__name__)
-        return RegistryCache(
-            schema_version="registry-cache.v1",
-            source_endpoint=endpoint,
-            fetched_at=_now_iso(),
-            diagnostics=[f"registry_fetch_failed:{type(exc).__name__}"],
-        )
+        failure = f"registry_fetch_failed:{type(exc).__name__}"
+        if not search:
+            return RegistryCache(
+                schema_version="registry-cache.v1",
+                source_endpoint=endpoint,
+                fetched_at=_now_iso(),
+                diagnostics=[failure],
+            )
+        # What was found for the other words still counts.
+        diagnostics.append(failure)
     if allow_draft_schema:
         # Debugging mode: surface all versions, including draft/non-latest entries.
         latest_servers = list(servers)
