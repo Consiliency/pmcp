@@ -2873,6 +2873,9 @@ approval (see [below](#discovered-packages-need-an-operators-approval)). A
 `packages.allowlist` therefore keeps no manifest server from starting, whether it
 runs `npx` or `uvx`.
 
+`limits.max_tools_per_server` cuts a longer tool list. `gateway.connect_server`,
+and `gateway.provision` for a hosted server, then say how many tools were left out.
+
 A non-empty `redaction.patterns` replaces pmcp's default patterns for that
 policy file, so repeat any default you want to keep. PMCP's built-in credential
 rules still apply.
@@ -3657,6 +3660,10 @@ pmcp status --probe             # connects to each configured server; if an HTTP
                                 # answers, shows its live status instead
 pmcp logs --level error
 ```
+
+If a hosted server refuses the connection with HTTP 400, 401 or 403, the answer
+of `gateway.connect_server` or `gateway.provision`, and `gateway.health`, name the
+status and the variable whose key to check.
 
 Then reconnect it with `gateway.restart_server` or `gateway.connect_server`.
 (`pmcp refresh` regenerates cached tool descriptions; it does not reconnect a

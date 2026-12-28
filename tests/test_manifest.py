@@ -3030,7 +3030,6 @@ class TestCatalogAdditions202612:
         "microsoft-learn": "https://learn.microsoft.com/api/mcp",
         "deepwiki": "https://mcp.deepwiki.com/mcp",
         "openai-docs": "https://developers.openai.com/mcp",
-        "algolia-docsearch": "https://mcp.algolia.com/1/docsearch/mcp",
     }
     AWS_ENDPOINT = "https://aws-mcp.us-east-1.api.aws/mcp"
     # name: (argv, optional stored variable, fixed variables)
@@ -3145,7 +3144,6 @@ class TestCatalogAdditions202612:
             ("search microsoft docs for a cmdlet", "microsoft-learn"),
             ("deepwiki of a repository", "deepwiki"),
             ("openai api docs", "openai-docs"),
-            ("algolia docsearch", "algolia-docsearch"),
             ("aws documentation", "aws-mcp"),
             ("find symbol references in code", "serena"),
             ("firebase firestore query", "firebase"),

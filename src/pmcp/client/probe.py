@@ -41,6 +41,7 @@ from pmcp.client.manager import (
     ClientManager,
     DownstreamError,
     ManagedClient,
+    MissingProtocolVersion,
     _is_protocol_version_initialize_error,
     _PACKAGE_RUNNER_EXECUTABLES,
 )
@@ -584,7 +585,7 @@ def _failure_reason(error: Exception) -> Reason:
                 reasons.add("timeout")
             elif leaf.code in (-32700, -32600):
                 reasons.add("malformed")
-        elif isinstance(leaf, ValueError):
+        elif isinstance(leaf, (ValueError, MissingProtocolVersion)):
             reasons.add("malformed")
     for reason in ("timeout", "malformed", "unsupported"):
         if reason in reasons:

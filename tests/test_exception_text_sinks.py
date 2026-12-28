@@ -136,6 +136,7 @@ _EXEMPT_CALLEES: dict[str, tuple[str, str]] = {
     "parse_url_elicitation_error": ("guarded", "auth.py"),
     "pyjwt_text": ("guarded", "auth.py"),
     "_handshake_error": ("scanned", "client/manager.py"),
+    "_refused_connection": ("scanned", "client/manager.py"),
     # feedback_egress.py: classify a transport failure by its type, status
     # and headers only.
     "_classify_http_error": ("fields", "feedback_egress.py"),

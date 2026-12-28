@@ -1940,18 +1940,6 @@ servers:
     server_card_url: "https://developers.openai.com/learn/docs-mcp"
     declared_capabilities: [tools]
 
-  algolia-docsearch:
-    status: "active_vendor_remote"
-    transport: "streamable-http"
-    url: "https://mcp.algolia.com/1/docsearch/mcp"
-    description: "Algolia DocSearch - search the documentation sites of the projects in Algolia's DocSearch program (read-only)"
-    keywords: [docsearch, algolia, framework docs, project docs]
-    risk: {can: [], why: "It only looks up documentation."}
-    requires_api_key: false
-    env_instructions: "Needs no key. Your questions go to Algolia, so do not put secrets or private code in them"
-    server_card_url: "https://docsearch.algolia.com/docs/mcp/installation/"
-    declared_capabilities: [tools]
-
   # === Cloud & Code Tools ===
 
   # AWS's own MCP Server is hosted and wants requests signed with an AWS login;
@@ -2034,7 +2022,7 @@ servers:
   next-devtools:
     description: "Next.js DevTools from Vercel (needs a running Next.js 16 or later dev server) - build and runtime errors, routes and logs of your app"
     keywords: [next.js, next devtools, next.js errors, app router, turbopack, server components]
-    risk: {can: [], why: "It only reads errors, routes and logs of your running app."}
+    risk: {can: [], why: "It reads errors, routes and logs of your running app, and can clear its caches."}
     install:
       mac: ["npx", "-y", "next-devtools-mcp@latest"]
       linux: ["npx", "-y", "next-devtools-mcp@latest"]
