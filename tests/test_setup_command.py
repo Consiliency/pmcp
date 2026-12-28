@@ -9,7 +9,13 @@ from unittest.mock import patch
 
 import pytest
 
-from pmcp.cli import SETUP_PROFILES, async_main, parse_args, run_setup
+from pmcp.cli import (
+    SETUP_PROFILES,
+    _build_setup_config,
+    async_main,
+    parse_args,
+    run_setup,
+)
 
 
 def test_parse_args_setup_command() -> None:
@@ -39,7 +45,6 @@ def test_run_setup_renders_claude_sse_config(capsys) -> None:
             "pmcp": {
                 "type": "http",
                 "url": "http://127.0.0.1:3344/mcp",
-                "alwaysLoad": True,
             }
         }
     }
@@ -91,7 +96,6 @@ def test_run_setup_renders_claude_stdio_config(capsys) -> None:
             "pmcp": {
                 "command": "pmcp",
                 "args": [],
-                "alwaysLoad": True,
             }
         }
     }
@@ -115,32 +119,35 @@ def test_run_setup_renders_named_profiles(capsys) -> None:
 
 
 @pytest.mark.parametrize("profile", sorted(SETUP_PROFILES))
-def test_only_the_claude_entry_is_exempt_from_tool_search(profile, capsys) -> None:
-    """Every Claude profile sets alwaysLoad; OpenCode allows no such field."""
-    for client, key in (("claude", "mcpServers"), ("opencode", "mcp")):
-        run_setup(
-            argparse.Namespace(mode="http", client=client, write=False, profile=profile)
-        )
-        server = json.loads(capsys.readouterr().out)[key]["pmcp"]
-        assert server.get("alwaysLoad") is (True if client == "claude" else None)
+@pytest.mark.parametrize(
+    ("client", "key"), [("claude", "mcpServers"), ("opencode", "mcp")]
+)
+def test_setup_does_not_write_always_load(profile, client, key, capsys) -> None:
+    """Loading all of pmcp's tools in every session is the user's choice."""
+    run_setup(
+        argparse.Namespace(mode="http", client=client, write=False, profile=profile)
+    )
+    assert "alwaysLoad" not in json.loads(capsys.readouterr().out)[key]["pmcp"]
 
 
 @pytest.mark.parametrize("mode", ["stdio", "http"])
 @pytest.mark.parametrize(
-    ("before", "after"),
+    ("before", "kept"),
     [
-        ({}, True),
-        ({"alwaysLoad": True}, True),
-        ({"alwaysLoad": False}, False),
-        ({"alwaysLoad": None}, None),
+        ({}, {}),
+        ({"alwaysLoad": True}, {"alwaysLoad": True}),
+        ({"alwaysLoad": False}, {"alwaysLoad": False}),
+        # Claude Code drops a server with such a value: `--write` repairs it.
+        ({"alwaysLoad": None}, {}),
+        ({"alwaysLoad": "true"}, {}),
+        ({"alwaysLoad": 1}, {}),
     ],
 )
-def test_claude_merge_keeps_the_always_load_value_the_user_set(
-    tmp_path: Path, mode: str, before: dict, after: bool | None
+def test_claude_merge_keeps_only_a_boolean_always_load(
+    tmp_path: Path, mode: str, before: dict, kept: dict
 ) -> None:
-    """--write adds alwaysLoad, and never changes a value that is there."""
     config_path = tmp_path / ".mcp.json"
-    other = {"command": "other", "alwaysLoad": False}
+    other = {"command": "other", "alwaysLoad": None}
     config_path.write_text(
         json.dumps({"mcpServers": {"other": other, "pmcp": {"command": "x", **before}}})
     )
@@ -148,11 +155,11 @@ def test_claude_merge_keeps_the_always_load_value_the_user_set(
     with patch("pmcp.cli.Path.home", return_value=tmp_path):
         run_setup(argparse.Namespace(mode=mode, client="claude", write=True))
 
-    servers = json.loads(config_path.read_text())["mcpServers"]
-    assert servers["other"] == other
-    assert servers["pmcp"]["alwaysLoad"] is after
-    # The rest of the entry is the generated one.
-    assert servers["pmcp"].get("command") == ("pmcp" if mode == "stdio" else None)
+    generated = _build_setup_config(mode, "claude")["mcpServers"]["pmcp"]
+    assert json.loads(config_path.read_text())["mcpServers"] == {
+        "other": other,
+        "pmcp": {**generated, **kept},
+    }
 
 
 @pytest.mark.asyncio

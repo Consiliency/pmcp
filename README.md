@@ -108,16 +108,32 @@ Without `--write`, `pmcp setup` prints the config so you can paste it into:
 - Claude: `~/.mcp.json`
 - OpenCode: `~/.config/opencode/opencode.json`
 
-The entry for Claude Code sets [`"alwaysLoad": true`](https://code.claude.com/docs/en/mcp#exempt-a-server-from-deferral).
-Claude Code normally defers MCP tools behind its own tool search, which would put
-PMCP's search tools behind a second search. With this setting, the definitions of
-PMCP's tools (about 25 KB for all 26) are in the context from the start, and a
-non-interactive session can wait up to 5 seconds at startup for PMCP to connect.
-Claude Code before 2.1.121 ignores the field. To keep PMCP's tools deferred, set it
-to `false` in your `pmcp` entry: `pmcp setup --write` keeps the value you set. An
-entry without the field gets `true` the next time you run `pmcp setup --write`.
-
 Use shared-service HTTP mode when running one PMCP service for multiple sessions or clients. Use single-process stdio mode for local testing.
+
+#### What Claude Code loads at the start of a session
+
+Claude Code [defers MCP tools](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search):
+it loads only their names and the server's instructions, and fetches a tool's definition
+with its own tool search when it needs it. PMCP
+[marks four tools](https://code.claude.com/docs/en/mcp#per-tool-alwaysload) to load at the
+start instead, so that finding and calling a downstream tool needs no tool search first:
+`gateway.catalog_search`, `gateway.describe`, `gateway.invoke` and
+`gateway.request_capability`. You can change this with `alwaysLoad` in your `pmcp` entry:
+
+| `alwaysLoad` | Loaded at the start of every session | Size of the definitions |
+|---|---|---|
+| not set (default) | the four tools above | about 7 KB |
+| `true` | all 26 tools | about 24 KB |
+| `false` | none | 0 |
+
+- `true` needs Claude Code 2.1.121 or later. A non-interactive session then also waits up
+  to 5 seconds at startup for PMCP to connect, so that the tools are there for its first
+  request.
+- `false` defers the four marked tools only in Claude Code 2.1.287 or later.
+- `pmcp setup` does not write the field. `pmcp setup --write` keeps a `true` or `false`
+  that is already there, and removes any other value.
+- Do not add the field for other clients: some, such as OpenCode, do not allow unknown
+  fields.
 
 ### Shared Service Mode (Manual)
 
@@ -133,9 +149,6 @@ If you prefer manual config, point each client to the shared HTTP endpoint:
   }
 }
 ```
-
-For Claude Code, add `"alwaysLoad": true` to this entry, as explained above. Leave it
-out for other clients: some, such as OpenCode, do not allow unknown fields.
 
 Why this mode: PMCP uses a singleton lock (`~/.pmcp/gateway.lock`), so multiple local launches can conflict. One shared service avoids lock collisions and keeps tool state consistent.
 
@@ -2104,7 +2117,7 @@ You can also configure downstream MCP servers over HTTP/SSE directly in `.mcp.js
 
 - `url` should be the full remote endpoint for that server.
 - `headers` values support `${ENV_VAR}` interpolation (Consiliency/pmcp#40).
-- They are looked up in PMCP's environment, then `~/.config/pmcp/pmcp.env`, then the project's `.env` and `.env.pmcp`.
+- They are looked up in PMCP's environment and `~/.env` (if PMCP is installed in your home directory), then `~/.config/pmcp/pmcp.env`, then the project's `.env` and `.env.pmcp`.
 - `env` is not used for a remote server. Put its key in `headers`.
 - An entry with the name and exactly the URL of a hosted server in the manifest, and no field but `type`, `url`, `headers` and `trust_tool_hints`, also gets the manifest's header with the key from your store. An entry with another header, or another value for that one, does not, nor does one with any other field or one that the file has twice.
 
