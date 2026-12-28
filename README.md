@@ -799,7 +799,7 @@ leaving `task` out. A tool that requires tasks runs as one either way.
 | `gateway.auth_connect` | Store API-key credentials or acknowledge URL-mode elicitation and retry provisioning |
 | `gateway.submit_feedback` | Preview/submit technical PMCP feedback issues to GitHub |
 | `gateway.provision_status` | Check installation progress |
-| `gateway.search_registry` | Search MCP Registry metadata for external servers; each result names the registry its package is in (`registry_type`) |
+| `gateway.search_registry` | Search the MCP Registry for external servers by words that a server's name contains; the words are sent to the registry. Each result names the registry its package is in (`registry_type`), and `truncated` and `note` say when servers can be missing |
 | `gateway.register_discovered_server` | Register an npm package from a registry result for provisioning, pinned to its resolved npm version; provisioning needs operator approval (see [Discovered packages](#discovered-packages-need-an-operators-approval)) |
 
 ### Monitoring Tools
@@ -1088,6 +1088,23 @@ the latest published version. PMCP does not install, connect, or pass
 credentials for a registry result until you explicitly register and provision
 the selected server.
 
+These two tools look only at the first five pages of the registry's list.
+`gateway.search_registry` searches the whole registry for up to five words of its
+query. The registry looks for them in server names, not in descriptions, and pmcp reads
+at most five pages of matches per call.
+
+**pmcp sends these words, as the agent typed them but in lower case, to the MCP
+Registry** (`registry.modelcontextprotocol.io`, or your
+[private registry](#private-registry-debugging-opt-in)), and nothing else about you, your
+keys or your project; no other tool sends its query there. A word is letters a-z, digits
+and hyphens inside it: at least 3 characters, and at most 32, or 12 if a digit is in it.
+Common words such as "server" or "for" are left out. Shorter words, numbers and words with
+other letters or an apostrophe are passed over. At the first other thing in the query that
+is not an ordinary word, such as a path, `NAME=value`, an address or most keys, pmcp stops
+and sends nothing of it or after it. This is no filter for secrets: an ordinary word, such
+as a name or a password made of letters, is sent as typed. To switch the search off,
+[deny the tool](MIGRATING.md#gatewaysearch_registry-sends-its-search-words-to-the-registry).
+
 ### Step 3: Check the Argument Summary if Needed
 
 ```
@@ -1140,12 +1157,13 @@ A query with `include_offline=true` may also return `manifest_candidates`
 separately from tool cards. Check `provisionable`, `provision_tool`,
 `requires_api_key`, `api_key_available` and `env_var` when evaluating setup.
 
-PMCP fetches MCP Registry metadata live and keeps it in memory for five minutes.
+PMCP fetches the first pages of the MCP Registry live and keeps them in memory for five
+minutes; a search is sent each time.
 A non-empty `$XDG_CACHE_HOME/pmcp/registry-cache.json`
 (`~/.cache/pmcp/registry-cache.json` when `XDG_CACHE_HOME` is unset) is used
 instead of any live registry, public or private; PMCP neither writes nor expires
-that file. Registry candidates can coexist with cached offline tool cards
-without changing `total_available`.
+that file. A search then sends nothing. Registry candidates can coexist with cached
+offline tool cards without changing `total_available`.
 
 #### Private registry (debugging, opt-in)
 
@@ -1162,8 +1180,10 @@ The opt-in can also be set with a top-level `"allowPrivateRegistry": true` in
 `.mcp.json` (project if approved, then user, then `--config`; first one that
 states it wins). `PMCP_REGISTRY_ALLOW_PRIVATE` overrides the config value only when it is
 set. The endpoint must be `https://` (plain `http://` only for `localhost` or a
-loopback address) and must not be a link-local, multicast or unspecified address; otherwise
-PMCP logs a warning and uses the public registry.
+loopback address) and must not be a link-local, multicast or unspecified address. While it
+is missing or not such an address, PMCP asks no registry at all, not the public one either:
+`gateway.search_registry` refuses and names the setting, the other tools show no registry
+servers, and a registration says that it could not check the package's name.
 
 When enabled, PMCP fetches from the configured private endpoint and tolerates
 draft/non-GA `server.json` schema fields, surfacing all versions (including
@@ -2535,6 +2555,9 @@ is listed under `"refused"`; the other keys still sync. Set one yourself with
 Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
+Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
+entry sets in its own `env` is not listed, unless it is empty, a `${NAME}`, or an
+`op://` reference that the entry does not ask pmcp to resolve.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 
@@ -2911,10 +2934,13 @@ name up on npm, it checks how the MCP Registry lists it:
   agent must pass `registry_type="npm"` to say that it chose the npm one, and the answer then names the other listing. Any other
   `registry_type` is always refused.
 - Not listed, for example because the agent typed the name itself: it is taken as an npm
-  name, and the answer says that the registry does not list it. pmcp reads only the first
-  pages of the MCP Registry, and npm packages need not be in it.
+  name, and the answer says that the registry does not list it. For this check pmcp reads
+  only the first pages of the MCP Registry, without sending the package's name, and npm
+  packages need not be in it.
 - The registry cannot be read: the name is taken as an npm name, and the answer says that
-  pmcp could not check it. What a search has shown since pmcp started still counts.
+  pmcp could not check it.
+
+Every listing that pmcp has read since it started counts, also from an earlier search.
 
 After registration, pmcp refuses every start of the server
 (`gateway.provision`, `gateway.connect_server`, `gateway.restart_server`, a tool call
@@ -3140,7 +3166,8 @@ pmcp refresh --server github    # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
 pmcp refresh --check-versions   # Report newer package versions without refreshing
                                 # (honours --cache-dir; a server whose package cannot
-                                #  be looked up is listed as not confirmed)
+                                #  be looked up is listed as not confirmed;
+                                #  --server NAME checks only that one)
 
 # Update subordinate MCP server packages (needs a running HTTP gateway at PMCP_GATEWAY_URL)
 pmcp update github
@@ -3165,6 +3192,7 @@ pmcp setup --client opencode --mode http --write
 # Show the effective config, startup policy and guidance settings
 pmcp config status --json
 pmcp config startup-policy
+pmcp -c FILE config status      # with the gateway's own -c file, if it has one
 pmcp guidance
 
 # Run diagnostics for lock/mode/http checks
@@ -3180,7 +3208,17 @@ pmcp secrets check              # JSON: keys required by configured servers, pre
 
 # Store a credential for a server and retry provisioning through the running
 # HTTP gateway (CLI form of gateway.auth_connect)
-pmcp auth connect github --scope user     # prompts for the credential
+pmcp auth connect github --scope user     # prompts for the credential, if one is missing
+# --credential stores the key, also a new one for a server that works. Exit 0 means
+# stored, also if the server then does not start (--json: read provision.ok); exit 1
+# means not stored. Like a value given to `secrets set`, it is visible in `ps` output.
+# A server that runs uses the new key after gateway.restart_server. With --scope project,
+# a key of the same name in your user store wins again once the gateway restarts.
+pmcp auth connect github --credential "$NEW_KEY"
+# A catalog server that is off needs `pmcp trust approve-server` before it starts. Its key
+# is stored with --credential also before that; without --credential the command exits 1.
+# A remote server of your own: name the variable that its header uses.
+pmcp auth connect my-remote --env-var MY_REMOTE_TOKEN --credential "$KEY"
 pmcp auth acknowledge my-remote --elicitation-id <id>
 
 # Approve, list and revoke trust decisions

@@ -113,7 +113,7 @@ def test_secrets_check_for_another_project_reads_that_project(
     monkeypatch.setattr(
         secrets,
         "_extract_required_keys",
-        lambda _: ([key], {"brave-search": [key]}, {}, {}),
+        lambda *_: ([key], {"brave-search": [key]}, {}, {}),
     )
     _startup(roots)
     report = asyncio.run(
@@ -364,7 +364,7 @@ def _consumers(
         monkeypatch.setattr(
             secrets,
             "_extract_required_keys",
-            lambda _: (
+            lambda *_: (
                 ["ONLY_A_TOKEN", "ONLY_B_TOKEN"],
                 {"x": ["ONLY_A_TOKEN", "ONLY_B_TOKEN"]},
                 {},

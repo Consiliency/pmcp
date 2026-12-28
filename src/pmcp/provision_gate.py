@@ -248,6 +248,21 @@ def marked_catalog_servers(entry: ServerConfig) -> list[ServerConfig]:
     ]
 
 
+def catalog_server_off(
+    entry: ServerConfig, policy: PolicyManager
+) -> tuple[ServerConfig, ServerOff] | None:
+    """The marked catalog server that lists a package or the address of *entry*,
+    with its refusal, unless the user has allowed one that does."""
+    # Not by the name, which the caller of a registration chose.
+    servers = marked_catalog_servers(replace(entry, name=""))
+    offs = [server_off(server, project_root=policy.project_root) for server in servers]
+    found = [(server, off) for server, off in zip(servers, offs) if off is not None]
+    if not found or len(found) < len(servers):
+        return None
+    # One the policy lets the user turn on, if there is one.
+    return next((f for f in found if policy.is_server_allowed(f[0].name)), found[0])
+
+
 def _package_off(
     entry: ServerConfig,
     identity: PackageIdentity,
@@ -261,31 +276,32 @@ def _package_off(
     ``listed``: the policy allows the package. Then the user's answer for the
     server is all that is missing; else only one for this version starts it.
     """
-    # Not by the name, which the caller of a registration chose.
-    servers = marked_catalog_servers(replace(entry, name=""))
-    offs = [server_off(server, project_root=policy.project_root) for server in servers]
-    if not offs or None in offs:
+    found = catalog_server_off(entry, policy)
+    if found is None:
         return None
-    server, off = servers[0], offs[0]
-    assert off is not None and server.risk is not None
+    server, off = found
+    assert server.risk is not None
     name, catalog = operator_safe(entry.name), operator_safe(server.name)
-    package = approve_package_command(identity)
-    if listed:
-        why_not = " A package pattern in the policy does not change that."
-        commands = f"`{off.approve_command}`, or for this version only `{package}`"
-    else:
-        why_not = ""
-        commands = (
-            f"`{package}` for this version, or `{off.approve_command}` to use the "
-            f"catalog's own {catalog} in its place"
+    command = package = approve_package_command(identity)
+    # Nobody is sent to allow a server that the policy refuses.
+    usable = policy.is_server_allowed(server.name)
+    why_not = " A package pattern in the policy does not change that." * listed
+    also = " That allows this version only."
+    if usable and listed:
+        command = off.approve_command
+        also = f" Or, for this version only: `{package}`."
+    elif usable:
+        also += (
+            f" Or, to use the catalog's own {catalog} in its place: "
+            f"`{off.approve_command}`, then gateway.provision with that name."
         )
     refusal = ServerOff(
-        f"{name} is off: it runs {operator_safe(identity.name)}, the package of the "
-        f"catalog server {catalog}, which is off until the user allows it. "
-        f"{server.risk.why}{why_not}{_ONLY_THE_USER} Ask them to run one of these in "
-        f"their own terminal, then try again: {commands}. Do not run them yourself."
+        f"{name} is off: it runs {operator_safe(identity.name)}, a package that "
+        f"pmcp's catalog lists for its server {catalog}, which is off. "
+        f"{server.risk.why}{why_not}{_ONLY_THE_USER} Ask them to run this in their "
+        f"own terminal, then try again: `{command}`.{also} Do not run this yourself."
     )
-    refusal.approve_command = off.approve_command if listed else package
+    refusal.approve_command = command
     return refusal
 
 

@@ -2000,7 +2000,10 @@ class SearchRegistryInput(GatewayArguments):
 
     query: str = Field(
         min_length=1,
-        description="Natural language description of the capability needed",
+        description=(
+            "One to five words that a server's name can contain, for example "
+            "'weather'. They are sent to the MCP Registry"
+        ),
     )
     limit: int = Field(
         default=5, ge=1, le=20, description="Maximum number of results to return"
@@ -2012,6 +2015,13 @@ class SearchRegistryOutput(BaseModel):
 
     query: str
     results: list[SearchRegistryResult]
+    # The words of `query` chosen for the search. They are sent unless the
+    # registry cache file answered.
+    searched_words: list[str] = Field(default_factory=list)
+    # True if a limit cut the results or not all of `query` was searched for;
+    # `note` says which, and also when the registry could not be read.
+    truncated: bool = False
+    note: str | None = None
     next_step: str
 
 

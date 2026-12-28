@@ -4762,16 +4762,10 @@ class TestSearchRegistryAndRegister:
             ),
         ]
 
-        async def fake_matches(
-            query: str, *, limit: int = 8
-        ) -> list[RegistryServerEntry]:
-            return fake_entries[:limit]
+        async def fake_load(*search: str) -> RegistryCache:
+            return RegistryCache("v", "endpoint", "never", servers=fake_entries)
 
-        monkeypatch.setattr(
-            gateway_tools,
-            "_registry_matches",
-            fake_matches,
-        )
+        monkeypatch.setattr(gateway_tools, "_load_registry_candidates", fake_load)
 
         result = await gateway_tools.search_registry({"query": "github"})
 
@@ -4840,12 +4834,10 @@ class TestSearchRegistryAndRegister:
     async def test_search_registry_handles_empty_results(
         self, gateway_tools: GatewayTools, monkeypatch
     ) -> None:
-        async def fake_matches(
-            query: str, *, limit: int = 8
-        ) -> list[RegistryServerEntry]:
-            return []
+        async def fake_load(*search: str) -> RegistryCache:
+            return RegistryCache("v", "endpoint", "never")
 
-        monkeypatch.setattr(gateway_tools, "_registry_matches", fake_matches)
+        monkeypatch.setattr(gateway_tools, "_load_registry_candidates", fake_load)
 
         result = await gateway_tools.search_registry({"query": "nonexistent-xyz-tool"})
 

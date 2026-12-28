@@ -582,6 +582,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use `square` or `line` from the catalog, or have a server of that name in an MCP config or manifest overlay | [`square` and `line`](#the-square-and-line-catalog-servers-get-their-key) |
 | have a `packages.denylist`, or a version in either package list | [package lists](#package-lists-in-the-policy-apply-to-every-start), [`uvx`](#the-packages-denylist-also-covers-uvx) |
 | let agents register servers from the MCP Registry | [npm only](#only-npm-packages-can-be-registered) |
+| let agents search the MCP Registry with `gateway.search_registry` | [search words are sent](#gatewaysearch_registry-sends-its-search-words-to-the-registry) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
 | have a `resources` deny pattern (4.0.x only) | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
 | use a host or script that adds arguments of its own | [undeclared arguments](#gateway-tools-refuse-arguments-they-do-not-declare) |
@@ -1301,9 +1302,8 @@ version is installed, and before you use the server:
 
 **How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you
 use, except the catalog's `twilio`, which still cannot start as listed. For `storybook`, your
-Storybook must be running. As before, `pmcp secrets check` lists a
-variable that you set in an entry's own `env` as missing if your store does not have it. The
-server gets it all the same.
+Storybook must be running. `pmcp secrets check` no longer lists a variable to which you give a
+value in an entry's own `env`: the server gets that value.
 
 ### Ten catalog servers now use the vendor's own server
 
@@ -1474,9 +1474,8 @@ version is installed:
 **How to verify.** `gateway.connect_server` answers `ok: true` for each of these servers you use,
 and that the server is blocked by policy for each one you denied. `pmcp secrets check` lists the
 variable of a hosted server in `autoStart`, and `DATADOG_EU_ACCESS_TOKEN` of the example above, as
-missing until you store it. For the `my-circleci` example it answers `ok: false` with
-`CIRCLECI_BASE_URL` and `CIRCLECI_TOKEN` under `missing_keys` if your store does not have them,
-because it does not count values in the entry's `env`. The server gets both all the same.
+missing until you store it. For the `my-circleci` example it lists nothing, because the entry
+sets both values itself.
 
 ### Agents can start 12 new catalog servers
 
@@ -1799,8 +1798,8 @@ stops it when it finds `command_required` or `entry_unusable`, and leaves it run
 `config_unreadable`.
 
 **How to verify.** `pmcp secrets check` answers with an empty `unavailable_servers`, and
-`pmcp doctor` prints no `[FAIL] config` line. Neither reads a file you pass with `-c`. For that
-one, run `pmcp -c FILE config status`, which shows such an entry as `skipped`.
+`pmcp doctor` prints no `[FAIL] config` line. If your gateway runs with `-c FILE`, check that file
+with `pmcp -c FILE secrets check`; `pmcp doctor` does not read it.
 
 ### Entries with `"type": "stdio"` load
 
@@ -2110,6 +2109,35 @@ registry, add it to `~/.mcp.json` with its own command, such as `uvx`.
 **How to verify.** `gateway.search_registry` shows `registry_type` for each result. A
 registration of an `npm` one works as before.
 
+### `gateway.search_registry` sends its search words to the registry
+
+**Am I affected?** You are if agents use `gateway.search_registry` and what they search for
+must not leave your computer.
+
+**What changed.** 4.0.1 read the first five pages of the MCP Registry and searched those on
+your computer, so it did not find most servers. Now up to five words of the query go to the
+registry, which looks for them in the names of all servers. pmcp takes ordinary words only
+and stops at the first path, assignment or address in the query, but a secret that is an
+ordinary word is sent like any other. Registering a server, and the other tools that show
+registry servers, send no search words.
+
+If you switched on a private registry (`PMCP_REGISTRY_ALLOW_PRIVATE` or
+`allowPrivateRegistry`) and `PMCP_REGISTRY_PRIVATE_ENDPOINT` is missing or not usable, 4.0.1
+read the public registry. Now pmcp reads none, and the search refuses.
+
+**What to do.** With a private registry, set its address, or switch it off. Otherwise
+nothing, or deny the tool in your policy:
+
+<!-- snippet: policy -->
+```yaml
+gateway_tools:
+  denylist:
+    - gateway.search_registry
+```
+
+**How to verify.** The answer lists the words in `searched_words`; they are sent unless you
+have a registry cache file. `truncated` and `note` say when servers can be missing.
+
 ### Auth URLs with port 0 or a loopback name are refused
 
 **Am I affected?** You are if `--oauth-jwks-url`,
@@ -2281,6 +2309,42 @@ in an error.
 
   With nothing to describe and no cache yet, it writes no file. Fix the server name or
   the policy that your script passes before you upgrade.
+- **`pmcp refresh --check-versions` uses `--server`.** It checks only that server and
+  exits 1 for a name that is not in the manifest. An empty name (`--server ""`) is
+  refused too, also without `--check-versions`: leave `--server` out to mean all servers.
+  Its messages then speak of that server only.
+- **`pmcp auth connect NAME --credential KEY`: the exit status says whether the key was
+  stored.**
+  - 0: it was stored. 1: it was not, or the gateway did not confirm it, for example
+    because it refused the key or could not be reached. If the server then does not start,
+    because the key is wrong, the policy blocks the server or it is slow, the status is
+    still 0: a line on stderr says so, and with `--json` the field `provision.ok` is not
+    `true`. If the server was running before, `provision.ok` is `true` and
+    `provision.status` is `already_running`: the new key has not been tried yet.
+  - With `--json` it always prints one object: `stored` (true or false), `auth` (the answer
+    about storing), `provision` (the answer about the start), the last two `null` if there
+    is none, and with exit status 1 `error`. It used to print the answer about the start
+    alone, at the top level.
+  - It stores the key before it provisions the server, also in place of one that works. It
+    used to drop the key then. So check that your script passes the key you want to keep.
+    With `--no-provision` it only stores.
+  - A catalog server that is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them)
+    follows the same rule: with `--credential` the key is stored and the status is 0, and the
+    answer names the command that allows the server. Without it the status is 1.
+  - For a remote server of your own, also one with a catalog server's name, give the
+    variable that its header names with `--env-var`. As before, only a name such as
+    `MY_REMOTE_TOKEN` or `MY_API_KEY` is accepted; store any other variable with
+    `pmcp secrets set NAME --scope user`.
+  - Without `--credential`, it tries the server first and asks for a key only if the
+    server's own is missing, as before. Once it has asked, the exit status and the JSON are
+    those above; it used to exit 0 also when the gateway refused the key. If it needs no key,
+    its answer is as before.
+  - When the gateway cannot be reached, the line on stderr starts with `Fatal error:`, not
+    `Error:`.
+- **`pmcp config` reads the file you give with `-c`.** `pmcp -c FILE config
+  set-startup-policy --source custom --apply` now writes FILE and exits 0; it used to exit
+  1 and write nothing. `pmcp config status` shows `lazy` for a server that is in both
+  `autoStart` and `disableAutoStart`, as the gateway treats it; it used to show `eager`.
 - **`pmcp doctor` exits 1 when a config file cannot be read or is not valid JSON**:
   your user config, the file `PMCP_CONFIG` names, or a project's file you approved.
   An empty or missing file does not count; for a missing file that `PMCP_CONFIG` names,
@@ -2293,8 +2357,20 @@ in an error.
   entry or file, with `reason` and `next_step`. `missing_keys` now also has the key of a
   hosted catalog server that is in `autoStart` or that you provisioned. As before, it has
   the header key of a server you added in a manifest overlay, and the key of a local
-  server in your MCP config that has not started yet. The exit
-  status stays 0, so read `ok`.
+  server in your MCP config that has not started yet. It also reads the file you give
+  with `-c`. A local entry whose key cannot be read, for example because the store cannot,
+  is in `unavailable_servers` too, where `next_step` can be `null`. The exit status stays
+  0, so read `ok`.
+- **`pmcp secrets check` can also answer `ok: true` where it said `false`.** It no longer
+  lists two things:
+  - a variable to which an entry gives a value in its own `env`. An empty value, a
+    `${NAME}` and an `op://` reference that the entry does not ask pmcp to resolve are still
+    listed, and so is a key that the entry sets only under the name pmcp stores it by, when
+    the server reads another (`BRIGHTDATA_API_TOKEN` instead of `API_TOKEN`).
+  - the catalog's key for an entry of that name that runs `mcp-remote` without a header,
+    such as `linear` through `npx mcp-remote`, which signs in by OAuth. A tool call starts
+    it without the key. `autoStart`, `gateway.connect_server` and `gateway.provision` still
+    ask for the key, so in `autoStart` it is still listed.
 - **`pmcp secrets migrate-op` refuses the key of a hosted catalog server you use**, with
   `remote_reference_unsupported`: one that is in `autoStart`, provisioned or
   running, or that has an entry with only the catalog's URL. In 4.0.1 the catalog
@@ -2319,6 +2395,13 @@ in an error.
 
 ### Answers that clients may depend on
 
+- **`gateway.auth_connect` says when the server does not use the key it stored**: because
+  your MCP config entry or manifest overlay sets one, or, for a server that runs, until
+  `gateway.restart_server`, which is then the `next_step`. The key is stored in each case.
+  For a remote entry of your own that has a catalog server's name and another variable in
+  its headers, pass that variable as `env_var`. It used to be refused, and a call without
+  `env_var` stored the key under the catalog's variable, which such an entry does not send.
+  That call is now refused.
 - **`gateway.tasks_cancel` can answer `ok: false` with `status: "unconfirmed"`.**
   The server did not confirm the cancel, and the task may still be running.
   Check it with `gateway.tasks_get`, or cancel it again. With `ok: true`, `status`

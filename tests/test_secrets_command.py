@@ -62,6 +62,8 @@ def test_credential_values_are_not_scanned_for_required_keys(
                 "CONFIG_PATH": "$CONFIG_ROOT",
             },
         ),
+        # Looked up, not set by the entry: the key is still a requirement.
+        credential_sources={"API_TOKEN": "user_store", storage_key: "user_store"},
     )
     manifest = Manifest(
         version="1.0",

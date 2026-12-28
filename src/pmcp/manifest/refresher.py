@@ -686,9 +686,11 @@ async def refresh_all(
 async def check_staleness(
     manifest: Manifest | None = None,
     cache_path: Path | None = None,
+    server: str | None = None,
 ) -> dict[str, tuple[str, str]]:
     """
-    Check which servers have newer versions available.
+    Check which servers have newer versions available: the cached ones, or only
+    the one named ``server``.
 
     Returns:
         Dict of server_name -> (cached_version, latest_version) for stale servers
@@ -704,6 +706,8 @@ async def check_staleness(
     stale_servers: dict[str, tuple[str, str]] = {}
 
     for name, desc in existing_cache.servers.items():
+        if server is not None and name != server:
+            continue
         server_config = manifest.get_server(name)
         if not server_config:
             continue

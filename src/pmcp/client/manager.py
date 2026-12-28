@@ -6244,7 +6244,12 @@ class ClientManager:
                     status = self._servers.get(name)
                     if status is not None:
                         status.status = ServerStatusEnum.ERROR
-                        status.last_error = denied.refusal
+                        # A tool call does not start it again after this.
+                        status.last_error = (
+                            f"{denied.refusal} pmcp has stopped reconnecting: once "
+                            "that is settled, call gateway.connect_server or "
+                            "gateway.refresh."
+                        )
                         status.startup_phase = None
                     return
                 except _ResolutionStale:
