@@ -59,7 +59,11 @@ _USUAL = [
     (["npx", "-y", "mcp-remote", "https://example.test/mcp"], ["mcp-remote"]),
     (["npx.cmd", "-y", "pkg"], ["pkg"]),
     (["C:\\node\\NPX.CMD", "pkg"], ["pkg"]),
+    (["npx", "-y", "@acme/pkg.tgz"], ["@acme/pkg.tgz"]),
+    (["npx", "-y", "@acme/pkg.tar@1.0.0"], ["@acme/pkg.tar"]),
+    (["npx", "-y", "@acme/x.tar.gz@npm:pkg"], ["pkg"]),
     (["npm", "exec", "pkg"], ["pkg"]),
+    (["npm", "exec", "--no-install", "pkg"], ["pkg"]),
     (["npm", "exec", "-y", "@acme/pkg@latest", "--", "--port", "80"], ["@acme/pkg"]),
     (["npm", "exec", "--yes", "--package=pkg", "--", "command", "-x"], ["pkg"]),
     (["npm", "--silent", "x", "--", "pkg", "--package=other"], ["pkg"]),
@@ -108,10 +112,13 @@ def test_other_commands_are_not_read(tmp_path: Path, argv: list[str]) -> None:
 
 _UNREADABLE = [
     (["npx", "https://user:hunter2@example.test/x.tgz"], "https://<redacted>"),
-    (["npx", "pkg@https://user:hunter2@example.test/x.tgz"], "<redacted>"),
+    (["npx", "pkg@https://user:hunter2@example.test/x.tgz"], "pkg@<redacted>"),
+    (["npx", "hunter2@example.test:owner/repo"], "<redacted>"),
+    (["npx", "hunter2@example/repo"], "<redacted>"),
+    (["npx", "pkg@${VERSION}"], "pkg@<redacted>"),
     (["npx", "-p", "pkg@git+ssh://git@example.test/x", "c"], "<redacted>"),
     (["npx", "github:owner/repo"], "github:owner/repo"),
-    (["npx", "pkg@github:owner/repo"], "<redacted>"),
+    (["npx", "pkg@github:owner/repo"], "pkg@<redacted>"),
     (["npx", "pkg@owner/repo"], "<redacted>"),
     (["npx", "owner/repo"], "owner/repo"),
     (["npx", "./dir"], "./dir"),
@@ -119,7 +126,8 @@ _UNREADABLE = [
     (["npx", "pkg@./dir"], "<redacted>"),
     (["npx", "pkg.tgz"], "pkg.tgz"),
     (["npx", "pkg.tgz@npm:other"], "<redacted>"),
-    (["npx", "pkg@pkg.tar.gz"], "<redacted>"),
+    (["npx", "pkg@pkg.tar.gz"], "pkg@<redacted>"),
+    (["npx", "@acme/pkg@pkg.tgz"], "@acme/pkg@<redacted>"),
     (["npx", "pkg@npm:"], "<redacted>"),
     (["npx", "pkg@npm:owner/repo"], "<redacted>"),
     (["npx", "a@npm:b@npm:c"], "<redacted>"),
@@ -135,7 +143,7 @@ _UNREADABLE = [
     (["npx", "--package=", "pkg"], "--package<redacted>"),
     (["npx", "--loglevel", "-y", "pkg"], "--loglevel"),
     # Another package runner, or a text only a shell can read.
-    (["npx", "-y", "npm@latest", "exec", "x"], "<redacted>"),
+    (["npx", "-y", "npm@latest", "exec", "x"], "npm@<redacted>"),
     (["npx", "npx", "x"], "npx"),
     (["npx", "short@npm:npm", "exec", "x"], "<redacted>"),
     (["npx", "-p", "pkg", "npx", "x"], "npx"),
@@ -158,7 +166,9 @@ def test_an_unreadable_command_is_refused_only_under_a_denylist(
 ) -> None:
     refusal = _refusal(_policy(tmp_path, UNRELATED), argv)
     assert refusal is not None
-    assert "npx command would fetch could not be determined" in refusal
+    runner = argv[0]
+    assert f"{runner} command would fetch could not be determined" in refusal
+    assert "The pmcp README lists what pmcp can read" in refusal
     assert shown in refusal
     assert "hunter2" not in refusal
     assert _refusal(_policy(tmp_path, NO_LISTS), argv) is None
@@ -170,6 +180,15 @@ def test_an_alias_is_judged_by_the_package_behind_it(tmp_path: Path) -> None:
         refusal = _refusal(policy, ["npx", "-y", spec])
         assert "denied-server is on a packages.denylist" in (refusal or "")
     assert _refusal(policy, ["npx", "-y", "denied-server@npm:other"]) is None
+
+
+def test_an_alias_in_the_package_field_is_too(tmp_path: Path) -> None:
+    server = _manifest_server(
+        "own", command="bunx", args=["short"], package="short@npm:denied-server@1"
+    )
+    refusal = manifest_refusal(server, _policy(tmp_path, DENY))
+    assert "denied-server is on a packages.denylist" in (refusal or "")
+    assert manifest_refusal(server, _policy(tmp_path, UNRELATED)) is None
 
 
 # --- every spelling -------------------------------------------------------------

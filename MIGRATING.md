@@ -1608,7 +1608,8 @@ entry that pmcp ships is like that; one in your overlay can be. Servers in an MC
 are not checked against the package lists.
 
 `npm exec` (or `npm x`) commands are read as `npx` commands are, and for an alias such as
-`short@npm:pkg` the denylist is compared with the package behind it, `pkg`. While a denylist
+`short@npm:pkg` the denylist is compared with the package behind it, `pkg`. An entry of your
+denylist that names the alias (`short`) does not stop it, so deny `pkg`. While a denylist
 is in force, these are refused:
 
 - an option other than [those pmcp knows](README.md#discovered-packages-need-an-operators-approval),
@@ -1700,7 +1701,7 @@ affected.
 **What changed.** pmcp now checks how the MCP Registry lists a package before it looks the
 name up on npm. A package listed as anything other than npm, or without a type, is refused,
 and so is an npm package listed on another server than `registry.npmjs.org`, or with a
-server address that is not text. A name that differs from the listed npm name only in upper
+server address that is empty or not text. A name that differs from the listed npm name only in upper
 or lower case letters is refused too: use the name as the registry writes it.
 If the registry lists a name for several servers, once as npm and once as something else, the
 call needs `registry_type="npm"`. A name the registry does not list still counts as an npm

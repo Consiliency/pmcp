@@ -55,6 +55,7 @@ from pmcp.validation import (
     is_valid_package_version,
     normalized_executable_name,
     parse_package_spec,
+    version_separator_index,
 )
 
 if TYPE_CHECKING:
@@ -106,8 +107,6 @@ _NPX_SWITCHES = _NPX_LEADING_FLAGS | {
     "--ignore-scripts",
 }
 _NPX_VALUE_OPTIONS = _NPX_PACKAGE_OPTIONS | {"--loglevel"}
-#: npx's own spellings: ``-p`` means something else to ``npm exec``.
-_NOT_FOR_NPM_EXEC = frozenset({"-p", "--no-install"})
 #: Every way npm takes to write its ``exec`` command.
 _NPM_EXEC = frozenset({"exec", "exe", "x"})
 
@@ -261,7 +260,7 @@ def _npx_options(
                 continue
             return specs, [arg, *args[index:]], None
         name, joined, value = arg.partition("=")
-        if npm_exec and name in _NOT_FOR_NPM_EXEC:
+        if npm_exec and name == "-p":  # npm's own `-p` selects no package
             return specs, words, arg
         if arg in _NPX_SWITCHES:
             if npm_exec and args[index : index + 1] in (["true"], ["false"], ["null"]):
@@ -355,9 +354,12 @@ def _npm_package(spec: str) -> str | None:
         name, selector = parse_package_spec(spec)
     except ValueError:
         return None
-    if NPM_FILE_TYPE_RE.search(name) or NPM_FILE_TYPE_RE.search(selector or ""):
+    # npm takes an unscoped `name.tgz` for a file, and `@scope/name.tgz` for a name.
+    if not name.startswith("@") and NPM_FILE_TYPE_RE.search(name):
         return None
-    if selector is not None and not _NPM_SELECTOR.fullmatch(selector):
+    if selector is not None and (
+        NPM_FILE_TYPE_RE.search(selector) or not _NPM_SELECTOR.fullmatch(selector)
+    ):
         return None
     return name
 
@@ -434,18 +436,20 @@ def _manifest_packages(server_config: ServerConfig) -> _ManifestPackages:
                 continue
             pypi = runs_uv = True
         specs, stopped_at = read
+        runner = "uvx" if pypi else normalized_executable_name(command)
         for spec in specs:
             name = requirement_name(spec) if pypi else _npm_package(spec)
             if name is None:
-                hidden.append((spec, "uvx" if pypi else "npx"))
+                hidden.append((spec, runner))
             else:
                 names.append((name, pypi))
         if stopped_at is not None:
-            hidden.append((stopped_at, "uvx" if pypi else "npx"))
+            hidden.append((stopped_at, runner))
 
     if server_config.package:
         # The field does not say which registry it means; the command does.
         name = requirement_name(server_config.package) if runs_uv else None
+        name = name or _npm_package(server_config.package)
         name = name or _spec_name(server_config.package)
         if name is not None:
             names.insert(0, (name, runs_uv))
@@ -521,13 +525,27 @@ _SPEC_SCHEME = re.compile(
 )
 
 
+def _name_before_version(spec: str) -> str:
+    """``pkg@`` of ``pkg@${VERSION}``, or ``""``.
+
+    Only if what follows is a known scheme or has no ``:`` or ``/``. Otherwise
+    it can be a host, and what comes before it a login.
+    """
+    at = version_separator_index(spec)
+    if at < 0 or not is_valid_package_name(spec[:at]):
+        return ""
+    rest = spec[at + 1 :]
+    known = _SPEC_SCHEME.match(rest) or not re.search(r"[:/]", rest)
+    return spec[: at + 1] if known else ""
+
+
 def _argument_without_values(argument: str) -> str:
-    """An npx or uvx *argument* pmcp could not place, fit to show to anyone.
+    """An npx, npm or uvx *argument* pmcp could not place, fit to show to anyone.
 
     It comes from the manifest or an overlay and may carry a credential
     (``--registry=https://user:password@host``, ``git+https://token@host/x``),
-    so only what cannot is kept: an option's name, a spec without a URL, or
-    else the scheme. An option's name is kept by what a name consists of, not
+    so only what cannot is kept: an option's name, a spec without a URL, the
+    scheme, or else the package's name before its version. An option's name is kept by what a name consists of, not
     cut at a known separator, so nothing that follows it is ever shown.
     """
     if argument.startswith("-"):
@@ -537,7 +555,7 @@ def _argument_without_values(argument: str) -> str:
         kept = re.split(r"[?#\s]", argument, maxsplit=1)[0]
         if not _PLAIN_SPEC.fullmatch(kept):
             scheme = _SPEC_SCHEME.match(argument)
-            kept = scheme.group() if scheme else ""
+            kept = scheme.group() if scheme else _name_before_version(argument)
     return argument if kept == argument else f"{kept}{_WITHHELD}"
 
 
@@ -551,7 +569,9 @@ def _undetermined_remedy(argument: str, runner: str) -> str:
         "checked against a package that cannot be named. To start this server, "
         "remove that argument from the entry, or remove the packages.denylist "
         "from the operator's policy file (~/.claude/gateway-policy.yaml, or an "
-        "approved project .mcp-gateway-policy.yaml)."
+        "approved project .mcp-gateway-policy.yaml). The pmcp README lists what "
+        "pmcp can read there, under \"Discovered packages need an operator's "
+        'approval".'
     )
 
 

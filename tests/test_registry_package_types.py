@@ -189,8 +189,8 @@ async def test_an_npm_package_of_another_npm_server_is_refused(
 
 
 @pytest.mark.parametrize("key", ["registryBaseUrl", "registry_base_url"])
-@pytest.mark.parametrize("url", [["https://npm.example.test"], {}, [], 0, False])
-async def test_an_address_that_is_not_text_is_never_npmjs(
+@pytest.mark.parametrize("url", [["https://npm.example.test"], {}, 0, False, "", " "])
+async def test_an_address_that_is_empty_or_not_text_is_never_npmjs(
     gateway: GatewayTools,
     mcp_registry: _Registry,
     npm_lookups: list[str],
@@ -211,7 +211,7 @@ async def test_no_address_is_npmjs(
     assert (await _register(gateway, PYPI)).ok is True
 
 
-@pytest.mark.parametrize("url", ["https://npm.example.test", ["not text"]])
+@pytest.mark.parametrize("url", ["https://npm.example.test", ["not text"], ""])
 async def test_the_other_npm_server_is_kept_in_the_registry_cache(
     tmp_path: Path, url: object
 ) -> None:

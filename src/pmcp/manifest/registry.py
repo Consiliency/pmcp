@@ -220,12 +220,13 @@ def _first_str(mapping: dict[str, Any], *keys: str) -> str | None:
 def _registry_base_url(data: dict[str, Any]) -> str | None:
     """The address of the package's registry, or ``None`` where none is given.
 
-    One that is not text is kept as a text that is no address, so that it never
-    counts as npmjs.org. ``null`` is how the cache writes an absent one.
+    One that is empty or not text is kept as a text that is no address, so that
+    it never counts as npmjs.org. ``null`` is how the cache writes an absent one.
     """
     keys = ("registryBaseUrl", "registry_base_url")
-    if any(not isinstance(data.get(key), (str, type(None))) for key in keys):
-        return "<not text>"
+    given = [data[key] for key in keys if data.get(key) is not None]
+    if any(not isinstance(value, str) or not value.strip() for value in given):
+        return "<no address>"
     return _first_str(data, *keys)
 
 

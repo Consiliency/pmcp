@@ -2750,7 +2750,7 @@ name up on npm, it checks how the MCP Registry lists it:
 - Listed as anything else, or without a type: it is refused, and pmcp does not ask npm.
   To use such a server, add its own command, such as `uvx`, to your `.mcp.json`. This
   includes an npm package that the registry lists on another npm server
-  (`registryBaseUrl`), or with an address that is not text: pmcp takes packages from
+  (`registryBaseUrl`), or with an address that is empty or not text: pmcp takes packages from
   `registry.npmjs.org` only, and shows `npm on another server` as the type.
 - Listed as an npm package in other upper or lower case letters: it is refused. Use the
   name as the registry writes it.
@@ -2829,7 +2829,7 @@ it starts as before. These cannot be determined:
 - an option pmcp does not know there. Before the package, `npx` may have `-y`, `--yes`, `-q`,
   `--quiet`, `-s`, `--silent`, `--no-install`, `--offline`, `--prefer-offline`,
   `--prefer-online`, `--ignore-scripts`, `--loglevel`, `-p` and `--package`, but not, for
-  example, `--registry` or `-c`. `npm exec` may have the same without `-p` and `--no-install`;
+  example, `--registry` or `-c`. `npm exec` may have the same without `-p`;
   write `--` before the server's own options, as in `npm exec -y pkg -- --port 80`. For uvx,
   `--with-requirements` and `--with-editable` are refused;
 - a package given as a URL, a git repository, a file or a folder, such as `github:owner/repo`,

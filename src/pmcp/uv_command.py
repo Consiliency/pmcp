@@ -75,7 +75,7 @@ def is_package_runner(command: str) -> bool:
 
     By name, by path, or with a version as uvx takes one (``uv@0.5``, ``uv==0.5``).
     """
-    named = (command, command.partition("@")[0], requirement_name(command) or "")
+    named = (command, requirement_name(command) or "")
     return any(normalized_executable_name(name) in PACKAGE_RUNNERS for name in named)
 
 

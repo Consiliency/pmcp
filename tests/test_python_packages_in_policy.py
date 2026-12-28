@@ -452,7 +452,8 @@ _UNREADABLE = [
     # uv, or npm, chooses the packages then, from arguments that are not read.
     (["uv", "tool", "run", "denied-server"], "uv"),
     (["uv==0.5", "tool", "run", "denied-server"], "<redacted>"),
-    (["uvx@latest", "denied-server"], "<redacted>"),
+    (["--from", "uv", "uvw", "tool", "run", "denied-server"], "uvw"),
+    (["uvx@latest", "denied-server"], "uvx@<redacted>"),
     (["--from", "uv", "uvx", "denied-server"], "uvx"),
     (["--from=uv[x]>=0.5", "UVX.exe", "denied-server"], "UVX.exe"),
     (["--with", "uv", "--from", "pkg", "--", "/usr/bin/uv", "x"], "/usr/bin/uv"),
