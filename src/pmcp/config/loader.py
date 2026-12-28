@@ -1471,6 +1471,7 @@ def _settle_own_key(
         generic_env_var,
         is_usable_credential_value,
         reads_references,
+        shipped_marking,
         usable_key_env,
         with_usable_key,
         withheld_env_vars,
@@ -1484,8 +1485,16 @@ def _settle_own_key(
     catalogs = not config.command or generic in withheld_env_vars(
         listed, config.command, config.args
     )
-    exported = not catalogs and is_usable_credential_value(
-        sanitized_subprocess_env(None, resolve_project_root(project_root)).get(generic)
+    # A stored name of the operator's own says which key that variable gets.
+    pmcps = shipped_marking(listed)
+    exported = (
+        not catalogs
+        and (pmcps is None or pmcps.specific == specific)
+        and is_usable_credential_value(
+            sanitized_subprocess_env(None, resolve_project_root(project_root)).get(
+                generic
+            )
+        )
     )
     # Another program may resolve a reference itself: that is its own value.
     line = [config.command, *config.args]
@@ -1680,12 +1689,10 @@ def load_configs(
     from pmcp.identity import is_self_reference
     from pmcp.manifest.loader import (
         generic_env_var,
-        own_overlay_key,
         usable_key_env,
         with_declared_names,
         withheld_env_vars,
     )
-    from pmcp.secret_refs import is_reference_shaped
 
     configs: list[ResolvedServerConfig] = []
     seen_servers: set[str] = set()
@@ -1761,34 +1768,6 @@ def load_configs(
                 "hidden key",
             )
 
-    def note_dropped_reference(
-        name: str,
-        config: LocalMcpServerConfig,
-        listed: "ManifestServerConfig | None",
-        opted_in: bool,
-        path: Path,
-    ) -> None:
-        """The overlay's entry opts in to resolving its key, and is not asked:
-        the opt-in of a server in a config file is read from there only."""
-        if listed is None or opted_in or not generic_env_var(listed):
-            return
-        overlay = own_overlay_key(listed)
-        if overlay is None or not is_reference_shaped(overlay):
-            return
-        # Filled by the lookup: neither the entry nor the overlay gives a key.
-        fills = _settle_own_key(config, listed, opted_in, project_root).fills
-        if fills and generic_env_var(listed) in fills:
-            _report_unusable(
-                f"The key of '{display_safe(name)}' in your manifest overlay is an "
-                f"op:// reference and is not used: the entry in {path} does not "
-                'have "resolve_secret_refs": true, and that of the overlay does '
-                "not count for it. The stored key is used, if there is one. Set it "
-                "in the entry in your own MCP config",
-                str(path),
-                name,
-                "dropped reference",
-            )
-
     def build_resolved_config(
         name: str,
         config: McpServerConfig,
@@ -1828,7 +1807,6 @@ def load_configs(
                 normalized = normalized.model_copy()
                 normalized.env = with_declared_names(listed, normalized.env or {})
             opted_in = _opted_in(name, normalized, source)
-            note_dropped_reference(name, normalized, listed, opted_in, path)
             normalized, listed, fills = _settle_own_key(
                 normalized, listed, opted_in, project_root
             )

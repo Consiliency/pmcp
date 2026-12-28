@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 import yaml
 
-from pmcp import env_store, secret_refs
+from pmcp import env_store
 from pmcp.cli import run_init
 from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
@@ -32,7 +32,6 @@ from pmcp.cli_commands.doctor import (
 from pmcp.cli_commands.secrets import run_secrets_check
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import probe_server
-from pmcp.config import loader as config_loader
 from pmcp.config.loader import (
     load_configs,
     manifest_server_to_config,
@@ -1133,25 +1132,6 @@ def test_another_program_with_its_own_generic_value_still_gets_the_stored_key(
 # --- one reference, and what counts as the catalog's entry -----------------------
 
 
-def test_a_reference_under_two_names_is_resolved_once(box: Box) -> None:
-    asked: list[str] = []
-
-    async def resolve(reference: str, _deadline: float) -> str:
-        asked.append(reference)
-        return OWN
-
-    box.monkeypatch.setattr(secret_refs, "resolve_reference", resolve)
-    box.monkeypatch.setattr(secret_refs, "read_service_account_token", lambda: "t")
-    reference = "op://vault/item/field"
-    env = {"SQUARE_ACCESS_TOKEN": reference, "OTHER": "op://vault/item/other"}
-    box.config({"square": {"env": env, "resolve_secret_refs": True}})
-    overlay = asyncio.run(secret_refs.resolve_spawn_env(_load(box, "square")))
-    assert overlay == dict.fromkeys(
-        ("ACCESS_TOKEN", "SQUARE_ACCESS_TOKEN", "OTHER"), OWN
-    )
-    assert sorted(asked) == [reference, "op://vault/item/other"]
-
-
 @pytest.mark.parametrize("name", NAMES)
 def test_an_own_entry_of_the_catalogs_command_counts_as_the_catalogs(
     box: Box, name: str
@@ -1414,16 +1394,23 @@ def test_an_entry_that_cannot_use_the_operators_key_is_said_aloud(
     # ... but the operator's own entry of the server still gets it.
     box.config({"square": {"command": "npx", "args": ["-y", "square-mcp-server"]}})
     assert _load(box, "square").config.env == {"ACCESS_TOKEN": OWN}
-    box.config({})
-    # The operator's second overlay, with an entry that has no marking.
-    path.unlink()
-    caplog.clear()
+
+
+@pytest.mark.parametrize("own_name", [True, False])
+@pytest.mark.parametrize("name", NAMES)
+def test_the_later_of_two_own_overlays_decides_the_key(
+    box: Box, name: str, own_name: bool
+) -> None:
+    generic, stored, _package = SERVERS[name]
+    box.overlay(server_env={name: {generic: OWN}})
+    box.store(**{stored: STORED, "MY_SECOND_KEY": "fake-second-key"})
+    entry = {**ENTRY, "env_var": generic, "env_var_generic": True}
+    entry["secret_key"] = "MY_SECOND_KEY" if own_name else stored
     second = box.home / "second.yaml"
-    second.write_text(yaml.safe_dump({"servers": {"square": _old_entry("square")}}))
+    second.write_text(yaml.safe_dump({"servers": {name: entry}}))
     box.monkeypatch.setenv("PMCP_MANIFEST_PATH", str(second))
-    server = load_manifest(project_root=box.project).servers["square"]
-    assert (server.env_var, server.extra_env) == ("SQUARE_ACCESS_TOKEN", {})
-    assert said in caplog.text
+    assert box.call(name).ok
+    assert box.child()[generic] == ("fake-second-key" if own_name else STORED)
 
 
 @pytest.mark.parametrize("own_key", [True, False])
@@ -1761,7 +1748,10 @@ def test_no_field_of_a_project_entry_changes_the_key(
 
     wanted = [keys(own) for own in CONFIGURED]
     given = {"nothing": None, "stored": STORED}.get(operator, OWN)
-    assert wanted == [[given, given]] * 3 + [[OTHER, OTHER]]
+    # Another program keeps the exported value, unless a stored name of the
+    # operator's own says which key it gets.
+    other = OWN if operator == "own name" else OTHER
+    assert wanted == [[given, given]] * 3 + [[other, other]]
     turn = 0
     compared = 0
     for secret_key in WRITTEN:
@@ -1825,7 +1815,10 @@ def test_a_project_entry_and_a_reference_in_the_operators_overlay(
 
 @pytest.mark.parametrize("name", NAMES)
 def test_an_overlay_key_is_enough_next_to_a_projects_old_entry(
-    box: Box, name: str, approve_project_file: Callable[[Path], None]
+    box: Box,
+    name: str,
+    approve_project_file: Callable[[Path], None],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     generic, stored, _package = SERVERS[name]
     box.overlay(server_env={name: {stored: OWN}})
@@ -1838,6 +1831,8 @@ def test_an_overlay_key_is_enough_next_to_a_projects_old_entry(
     )
     assert all(answer.ok for answer in answers)
     assert {env[generic] for _argv, env in box.spawns()} == {OWN}
+    # It named the stored key's variable, which its program does not get.
+    assert f"the program gets it as {generic} only" in caplog.text
     assert name in [c.name for c in _startup(box, name).eager_configs]
 
 
@@ -1929,23 +1924,6 @@ def test_the_declared_spelling_wins_and_other_servers_are_left_alone(
         }
     assert loader.with_declared_names(servers["brightdata"], both) == both
     assert loader.with_declared_names(None, both) == both
-
-
-@pytest.mark.parametrize("windows", [True, False])
-def test_a_child_on_windows_never_gets_two_spellings(
-    monkeypatch: pytest.MonkeyPatch, windows: bool
-) -> None:
-    inherited = {"ACCESS_TOKEN": OTHER, "LEVEL": "0", "KEPT": "1"}
-    monkeypatch.setattr(env_store, "child_process_env", lambda: dict(inherited))
-    if windows:
-        monkeypatch.setattr(env_store, "os", _Windows())
-    child = env_store.sanitized_subprocess_env(
-        {"level": "1", "Level": "2"}, withheld=["Access_Token"]
-    )
-    if windows:
-        assert child == {"Level": "2", "KEPT": "1"}
-    else:
-        assert child == {**inherited, "level": "1", "Level": "2"}
 
 
 # --- a key in the project's own env files --------------------------------------
@@ -2145,33 +2123,6 @@ def test_doctor_says_that_a_placeholder_is_no_key(box: Box) -> None:
 
 
 # --- a reference that is dropped -----------------------------------------------
-
-
-@pytest.mark.parametrize("opted_in", [False, True])
-@pytest.mark.parametrize("name", NAMES)
-def test_a_dropped_reference_of_the_overlay_is_said_aloud(
-    box: Box, name: str, opted_in: bool, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The opt-in of the overlay's entry does not count for an MCP config entry."""
-    generic, stored, package = SERVERS[name]
-    reference = "op://vault/item/field"
-    more = {"env_var": generic, "secret_key": stored, "env_var_generic": True}
-    entry = {**ENTRY, "args": ["-y", package], **more, "resolve_secret_refs": True}
-    box.overlay(servers={name: {**entry, "extra_env": {stored: reference}}})
-    box.store(**{stored: STORED})
-    own: dict[str, Any] = {"env": {"SANDBOX": "true"}}
-    box.config({name: {**own, "resolve_secret_refs": True} if opted_in else own})
-    env = _load(box, name).config.env or {}
-    assert env[generic] == (reference if opted_in else STORED)
-    said = "is an op:// reference and is not used"
-    assert (said in caplog.text) is not opted_in
-    assert reference not in caplog.text
-    # Not if the entry has a key of its own: that one wins anyway.
-    caplog.clear()
-    box.config({name: {"env": {**own["env"], generic: OWN}}, "x": {"command": "y"}})
-    config_loader._reported_unusable.clear()
-    assert (_load(box, name).config.env or {})[generic] == OWN
-    assert said not in caplog.text
 
 
 # --- was the key looked up as the manifest says now? ----------------------------

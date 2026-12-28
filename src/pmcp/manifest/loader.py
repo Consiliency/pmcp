@@ -414,7 +414,7 @@ class Marking(NamedTuple):
     args: list[str]
 
 
-def _shipped_marking(server: Any) -> Marking | None:
+def shipped_marking(server: Any) -> Marking | None:
     """The marking of pmcp's own entry of *server*'s name, if that has one."""
     shipped = _shipped_manifest_entries().get(getattr(server, "name", "")) or {}
     if not _is_generic(shipped):
@@ -443,7 +443,7 @@ def markings(server: Any) -> list[Marking]:
         found.append(
             Marking(generic, server.secret_key, server.command, list(server.args))
         )
-    own = _shipped_marking(server)
+    own = shipped_marking(server)
     if own is not None and own not in found:
         found.append(own)
     return found
@@ -601,7 +601,7 @@ def withheld_env_vars(
     too, for an overlay entry that runs the same package under other names.
     """
     line = [command, *(arg for arg in args if isinstance(arg, str))]
-    own = _shipped_marking(server)
+    own = shipped_marking(server)
     if own is not None and server.entry_origin == "project_overlay":
         # What the project runs is its own command line only. Whether an entry in
         # the operator's config runs the catalog's program is for pmcp's to say.
@@ -1631,11 +1631,14 @@ def _keep_generic_marking(
     specific = shipped.secret_key
     if old is not None and generic_env_var(old) == shipped.env_var:
         specific = old.secret_key
-    if {entry.env_var, entry.secret_key} - {None, shipped.env_var, specific}:
+    if entry.env_var not in (None, shipped.env_var) or (
+        entry.secret_key not in (None, shipped.env_var, specific)
+    ):
         logger.warning(
             f"{overlay} names another variable for the key of "
             f"{_server_label(entry.name)}: ignored. A project's overlay cannot "
-            "choose the key. An entry for something else needs a name of its own"
+            f"choose the key, and the program gets it as {shipped.env_var} only. "
+            "An entry for something else needs a name of its own"
         )
     return replace(
         entry,
@@ -1705,18 +1708,19 @@ def _patched_key_env(
 def _replaced_with_key(
     old: ServerConfig | None, new: ServerConfig, origin: str, overlay: str
 ) -> ServerConfig:
-    """An overlay's entry ``new`` in the place of ``old``, with the key that the
-    operator's own overlay gave ``old``, if it has none of its own.
+    """An overlay's entry ``new`` in the place of ``old``: one of a project with
+    the key that the operator's own overlay gave ``old``.
 
     An overlay replaces a whole entry, and without this the stored key would
-    silently take the place of the operator's.
+    silently take the place of the operator's. A later overlay of the operator
+    says itself which key it uses.
     """
     env = _overlay_env(new, new.extra_env, origin, overlay)
     entry = _with_origin(replace(new, extra_env=env), origin)
     # A reference comes along, whoever may resolve it: the operator's own config
     # entry may.
     own = operator_key(old, resolves=True) if old is not None else None
-    if old is None or own is None or operator_key(entry) is not None:
+    if old is None or own is None or origin in OPERATOR_OVERLAYS:
         return entry
     marking, keys = own
     generic = generic_env_var(entry)

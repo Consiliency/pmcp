@@ -1639,12 +1639,14 @@ send a message to every follower of your account.
   server reads counts. Up to 4.0.1 a stored key replaced `SQUARE_ACCESS_TOKEN` or
   `LINE_CHANNEL_ACCESS_TOKEN` in `server_env`, so delete an old key there.
   `gateway.auth_connect` still stores a key then, and says that the server does not use it.
+  If you have a second overlay in `PMCP_MANIFEST_PATH`, a whole entry there replaces that of
+  `~/.pmcp/manifest.yaml`, with its key.
 - **What does not count as a key:** an empty value, a placeholder such as `${MY_KEY}` that is not
   filled in, and `op://` text in an entry without `"resolve_secret_refs": true`. pmcp then uses
   the next key in that order. `op://` text does count if the entry's command is `op run`, or if
   the entry runs another program, which may resolve it itself. If the server has an entry in an
   MCP config, only `resolve_secret_refs` in that entry counts, not the one in your overlay's
-  entry: pmcp then logs a warning and uses the stored key.
+  entry: pmcp then uses the stored key, and logs nothing about it.
 - **An empty value or a placeholder that you export or store** as `SQUARE_ACCESS_TOKEN` or
   `LINE_CHANNEL_ACCESS_TOKEN` is no key either: pmcp asks for the key. Up to 4.0.1 a placeholder
   counted. An exported one hides a stored key, so remove it from the environment pmcp starts in.
@@ -1657,7 +1659,8 @@ send a message to every follower of your account.
   own settings are gone unless the project sets them. So read the file before you approve it.
 - **The names in a project's entry do not count.** Whatever `env_var`, `secret_key` and
   `env_var_generic` such an entry has, pmcp looks the key up and passes it on as for the entry it
-  replaces: your own key stays. If the entry has other names, pmcp logs a warning. An entry for
+  replaces: your own key stays. (If your own overlay's entry has another `env_var`, the project's
+  entry gets pmcp's names, not yours.) If the entry has other names, pmcp logs a warning. An entry for
   another program that reads its key from another variable, `SQUARE_ACCESS_TOKEN` for example,
   no longer gets it there: give the entry a name of its own. For a hosted entry (one with a `url`)
   this is the same, but it sends what its `headers` name, as every hosted server does. It cannot
@@ -1677,7 +1680,8 @@ send a message to every follower of your account.
   has a key.
 - **Your own entry that runs another program:** it still gets the old name from your store, and
   now the key under the other name too. If you export that other name, or set it in the entry's
-  `env`, your value stays. Without a key in the store or in the entry, `gateway.connect_server`,
+  `env`, your value stays; an exported one does not if your overlay's entry has a `secret_key` of
+  its own, which then says which key to use. Without a key in the store or in the entry, `gateway.connect_server`,
   `gateway.provision` and `autoStart` do not start such an entry, nor one that adds arguments to
   the catalog's; a tool call does, because pmcp cannot tell whether it needs the key.
 - **Your own `servers:` entry in a manifest overlay:** if it is a copy of the 4.0.1 entry, delete
