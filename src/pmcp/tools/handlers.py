@@ -353,7 +353,6 @@ from pmcp.secret_refs import (
 )
 from pmcp.secret_registry import (
     redact_registered,
-    redact_registered_in,
     redact_registered_in_place,
 )
 from pmcp.waits import bounded_wait
@@ -10031,19 +10030,9 @@ class GatewayTools:
             task_data["status_message"] = self._policy_manager.redact_secrets(
                 task_data["status_message"]
             )
-        clean = self._sanitize_task_raw(task_data.get("raw", {}))
+        clean = self._policy_manager.redact_fields(task_data.get("raw", {}))
         task_data["raw"] = resources.address(clean) if resources.uris else clean
         return McpTaskInfo.model_validate(task_data)
-
-    def _sanitize_task_raw(self, value: Any) -> Any:
-        value = redact_registered_in(value)
-        if isinstance(value, str):
-            return self._policy_manager.redact_secrets(value)
-        if isinstance(value, dict):
-            return {key: self._sanitize_task_raw(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [self._sanitize_task_raw(item) for item in value]
-        return value
 
     async def tasks_cancel(self, input_data: dict[str, Any]) -> TasksCancelOutput:
         """gateway.tasks_cancel - Cancel a downstream MCP task."""

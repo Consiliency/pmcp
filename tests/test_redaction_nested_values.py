@@ -296,7 +296,7 @@ def _without_the_rules(monkeypatch: pytest.MonkeyPatch, texts: list[str]) -> lis
     """What every surface makes of ``texts`` when neither rule finds anything:
     other rules, older ones, change some ordinary texts too."""
     with monkeypatch.context() as patch:
-        patch.setattr(A, "_holds_a_named_secret", lambda value: False)
+        patch.setattr(A, "_holds_a_named_secret", lambda value, **_: False)
         patch.setattr(A, "_keyword_word_spans", lambda view, layer: [])
         return [run(text) for text in texts for run in SURFACES.values()]
 
