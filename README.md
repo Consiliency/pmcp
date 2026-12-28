@@ -421,8 +421,8 @@ validating issuer (`--oauth-issuer` / `PMCP_OAUTH_ISSUER`); outside
 resource-server mode it is published only when that list is set. The issuer
 URL syntax and agreement checks below apply only when metadata is published:
 without it they are skipped and startup is as before. The variable is read only
-for the HTTP transport, where, when set and not empty, it must still be a JSON
-array of strings whether or not metadata is published.
+for the HTTP transport, where, when set, it must still be a JSON array of
+strings whether or not metadata is published: an empty value stops the start.
 Each issuer must be an absolute http(s) URL with no whitespace, user information, query or
 fragment, and is advertised exactly as written. In resource-server mode the
 advertised set must equal the validating issuer exactly -- compared as strings,
@@ -544,9 +544,9 @@ The gateway writes its own log to `.pmcp/logs/gateway.log` relative to its
 working directory (rotated at 1 MB, 5 backups), so started from `~` as above —
 or as a systemd user service, whose working directory is your home — it lands
 in `~/.pmcp/logs/gateway.log`. If pmcp refuses to start, for example because of a
-broken policy file, the reason is there too. A refusal before the log is open, such as a
-setting that is not a number, goes to stderr only: read `~/pmcp-stderr.log`, or
-`journalctl --user -u pmcp` for the service. Don't redirect stderr onto `gateway.log`
+broken policy file or a setting that is not a number, the reason is there too. A refusal
+before the log is open, such as an option pmcp does not know, goes to stderr only: read
+`~/pmcp-stderr.log`, or `journalctl --user -u pmcp` for the service. Don't redirect stderr onto `gateway.log`
 itself: every line would be written twice. `~/pmcp-stderr.log` is not rotated; each
 start begins it anew.
 
@@ -1799,7 +1799,7 @@ guidance:
   # custom_instructions: "..."     # optional: replaces the default L0 workflow text
 ```
 
-If the file is invalid, PMCP warns and uses the defaults for every setting.
+If the file is invalid, PMCP warns in its log and on stderr, and uses the defaults for every setting. With `-q` or `-l error` you do not see the warning.
 
 The default `minimal` preset enables L0, L1 and L3. The `standard` preset adds L2.
 The `off` preset clears all four layer flags. In ordinary profiles the
@@ -3180,7 +3180,7 @@ Options for the gateway itself (`pmcp` with no subcommand):
 
 | Flag | Env var | Default | Purpose |
 | --- | --- | --- | --- |
-| `--transport {stdio,http}` | `PMCP_TRANSPORT` | `stdio` | Transport to serve. |
+| `--transport {stdio,http}` | `PMCP_TRANSPORT` | `stdio` | Transport to serve. Empty counts as unset; pmcp does not start with any other value. |
 | `--host` | `PMCP_HOST` | `127.0.0.1` | HTTP bind address. Any other than this computer's own needs [a login](#security). |
 | `--port` | `PMCP_PORT` | `3344` | HTTP port. |
 | `-l`, `--log-level` | `PMCP_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`; `--debug` and `-q` are shorthands. |
@@ -3190,8 +3190,8 @@ Options for the gateway itself (`pmcp` with no subcommand):
 | `--policy` | `PMCP_POLICY` | discovered | Policy file (YAML or JSON). |
 | `--lock-dir` | `PMCP_LOCK_DIR` | `~/.pmcp` | Singleton lock directory. |
 | `--audit-jsonl` | `PMCP_AUDIT_JSONL` | — | Scoped-advisor audit sink. |
-| `--auth-token` | `PMCP_AUTH_TOKEN` | — | Shared-secret bearer token (HTTP only). |
-| `--auth-token-file` | — | — | Read the token from a file (whitespace stripped); cannot be combined with `--auth-token`. |
+| `--auth-token` | `PMCP_AUTH_TOKEN` | — | Shared-secret bearer token (HTTP only). Over HTTP, pmcp does not start with an empty `--auth-token` or a variable that has only white space in it. An empty `PMCP_AUTH_TOKEN` means no login, and pmcp logs a warning. |
+| `--auth-token-file` | — | — | Read the token from a file (whitespace stripped; over HTTP, pmcp does not start with an empty file); cannot be combined with `--auth-token`. |
 | `--max-concurrent-spawns` | `PMCP_MAX_SPAWNS` | `8` | Child MCP server processes spawned at once. |
 | `--rate-limit` | `PMCP_RATE_LIMIT` | `0` (unlimited) | Requests per minute per client IP on `/mcp`. |
 | `--request-timeout` | `PMCP_REQUEST_TIMEOUT` | `60` | HTTP control timeout, in seconds: bounds reading a request body and then the wait for the request to start being served. It does not cut a request that has started; that is bounded by the cap under [Downstream call tunables](#downstream-call-tunables), which is 600 seconds by default. |
@@ -3227,6 +3227,7 @@ Use `pmcp doctor` to diagnose common PMCP startup and connectivity issues. It ch
 - `http`: probes the unauthenticated `/health` endpoint derived from `PMCP_GATEWAY_URL` or `http://127.0.0.1:3344/mcp`
 - `policy`: names the policy files a gateway started here would use, or the file and line that would stop it. It reads the default files and an exported `PMCP_POLICY`, not the options of a running service
 - `trust`: names each project file pmcp is ignoring because you have not approved its current content (`.mcp.json`, `.pmcp/manifest.yaml`, `.mcp-gateway-policy.yaml` or `.json`), with the `pmcp trust approve` command to run once you have read it
+- `config`: names each config file that cannot be read or parsed, a missing file that `PMCP_CONFIG` names, and each entry pmcp cannot use
 - `remote`: detects unresolved remote downstream header environment references
 - `install`: detects conflicting `uv tool` and `pip --user` installs
 - `credentials`, `credential-source`: an unreadable user store, refused or duplicate credentials, and the layer each server's credential comes from

@@ -459,6 +459,17 @@ def collect_config_entry_diagnostics(
     for source in load_config_sources(
         project_root=project_root, custom_config_path=custom_config_path
     ):
+        if source.source == "custom" and not source.exists and not source.error:
+            # Only a file the operator named: the others need not be there.
+            checks.append(
+                (
+                    "config",
+                    "warn",
+                    f"The config {operator_safe(str(source.path))} that PMCP_CONFIG "
+                    "names does not exist, so none of its servers are loaded. "
+                    "Correct the path, or unset PMCP_CONFIG.",
+                )
+            )
         if config_source_unusable(source) and not config_file_says_nothing(source.path):
             checks.append(
                 (

@@ -563,6 +563,8 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use a server from pmcp's catalog that can send, spend, delete or control your computer, such as `playwright`, `github`, `git`, `slack` or `postgres` | [off until you allow them](#some-catalog-servers-are-off-until-you-allow-them) |
 | run pmcp over HTTP without a login, and reach it by another address than `localhost` or `127.0.0.1` | [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) |
 | have a policy file, `~/.claude/gateway-policy.yaml` or `.json` | [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) |
+| give the gateway its login token with `--auth-token`, `--auth-token-file` or `PMCP_AUTH_TOKEN` | [empty login token](#an-empty-login-token-stops-the-start-over-http) |
+| set `PMCP_TRANSPORT` or `PMCP_AUTHORIZATION_SERVER_ISSUERS` | [transport and issuer list](#an-unknown-transport-or-an-empty-issuer-list-stops-the-start) |
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | have used `wordpress` from the catalog | [`wordpress`](#the-wordpress-catalog-entry-is-removed) |
@@ -713,13 +715,19 @@ on. The reason is in `journalctl --user -u pmcp` and in `~/.pmcp/logs/gateway.lo
 line that starts with `Fatal error:`. To end the restarts, run `systemctl --user stop pmcp`. Correct the
 file, then run `systemctl --user reset-failed pmcp` and `systemctl --user start pmcp`.
 
-**What to do before you install.** Check the file you have with the version you have. Use
-the command with its name:
+**What to do before you install.** See which file you have:
 
 ```bash
 ls -lL ~/.claude/gateway-policy.*
-pmcp status --policy ~/.claude/gateway-policy.yaml
-pmcp status --policy ~/.claude/gateway-policy.json
+```
+
+Check it with the version you have. Most people have only one of the two files: run only
+the command for that one, because the other stops with an error about a missing file. If you
+have both, pmcp uses the `.yaml` file.
+
+```bash
+pmcp status --policy ~/.claude/gateway-policy.yaml    # if you have the .yaml file
+pmcp status --policy ~/.claude/gateway-policy.json    # if you have the .json file
 ```
 
 `pmcp status` stops at the first mistake and names the line. For an invalid
@@ -734,6 +742,77 @@ some correct files. They load now, so their rules take effect.
 
 **How to verify.** The gateway starts, and `pmcp doctor` prints a `policy` line with
 `Policy in effect` and your file.
+
+### An empty login token stops the start over HTTP
+
+**Am I affected?** You are if pmcp runs with `--transport http` and one of these holds:
+
+- it gets `--auth-token` with an empty value, for example from a variable that is not set;
+- the file that `--auth-token-file` names is empty, or has only white space in it;
+- `PMCP_AUTH_TOKEN` has only white space in it.
+
+Check the file with your own path. This prints one word, not the token:
+
+```bash
+grep -q '[^[:space:]]' /path/to/token-file && echo filled || echo empty
+```
+
+An exactly empty `PMCP_AUTH_TOKEN`, as Compose passes for `${PMCP_AUTH_TOKEN:-}` when you have
+not set it, does not stop the start.
+
+**What changed.** 4.0.1 started with such a token. Now pmcp exits 1 and names the option or the
+variable. An empty `PMCP_AUTH_TOKEN` still means that the gateway has no login, so it serves
+[only this computer](#an-http-gateway-without-a-login-serves-only-this-computer). New is one warning
+in the log at each start, unless you use `-q` or `-l error`. It also says if the empty variable hides
+a value that you have in `~/.env` or in `~/.config/pmcp/pmcp.env`. A gateway over stdio does not use the token, and nothing changes
+for it.
+
+**What to do.** Give a real token, or leave the option or variable out if you want no login.
+With `--auth-mode resource-server`, which does not use the token, leave it out: your login stays.
+4.0.1 accepts both, so do it before the upgrade:
+
+```bash
+(umask 077; openssl rand -hex 32 > ~/.pmcp-token)
+chmod 600 ~/.pmcp-token
+pmcp --transport http --auth-token-file ~/.pmcp-token
+```
+
+If a service already starts again and again, end the restarts
+[as for a broken policy file](#a-policy-file-pmcp-cannot-read-stops-the-start).
+
+**How to verify.** The gateway starts, and since that start `gateway.log` has no new line that
+says the token is empty or has only white space in it.
+
+### An unknown transport or an empty issuer list stops the start
+
+**Am I affected?** You are if the gateway's environment sets `PMCP_TRANSPORT` to anything
+but `stdio` or `http`, such as `HTTP` or `sse`, or, for a gateway over HTTP, sets
+`PMCP_AUTHORIZATION_SERVER_ISSUERS` to an empty value. The list `[]` is not an empty value.
+Look in the service and in your own files, and add the files that the service's
+`EnvironmentFile=` lines name to the second command:
+
+```bash
+systemctl --user cat pmcp | grep -E 'PMCP_TRANSPORT|PMCP_AUTHORIZATION_SERVER_ISSUERS'
+grep -nE 'PMCP_(TRANSPORT|AUTHORIZATION_SERVER_ISSUERS) *=' ~/.env ~/.config/pmcp/pmcp.env 2>/dev/null
+```
+
+**What changed.** 4.0.1 served stdio for an unknown transport, so nothing listened on the
+port, and took an empty issuer value as not set. Now pmcp exits 1 and names the variable.
+An empty `PMCP_TRANSPORT` still counts as not set, and a gateway over stdio does not read
+the issuer list.
+
+**What to do.** Correct the line, or remove it to use the default. 4.0.1 accepts both:
+
+```ini
+[Service]
+Environment=PMCP_TRANSPORT=http
+```
+
+If a service already starts again and again, end the restarts
+[as for a broken policy file](#a-policy-file-pmcp-cannot-read-stops-the-start).
+
+**How to verify.** The gateway starts, and since that start `gateway.log` has no new line that
+names one of the two variables. Lines of earlier starts stay in the log.
 
 ### Where pmcp finds a key
 
@@ -2196,7 +2275,8 @@ in an error.
   the policy that your script passes before you upgrade.
 - **`pmcp doctor` exits 1 when a config file cannot be read or is not valid JSON**:
   your user config, the file `PMCP_CONFIG` names, or a project's file you approved.
-  An empty or missing file does not count. Until you fix your user config or that
+  An empty or missing file does not count; for a missing file that `PMCP_CONFIG` names,
+  doctor prints a warning. Until you fix your user config or that
   `PMCP_CONFIG` file and run `gateway.refresh`, every `op://` reference is refused with
   `op_path_unknown`, unless a config read before it sets `op_path`. It also exits 1
   when [an entry keeps a hosted server from starting](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting).
@@ -2311,6 +2391,8 @@ in an error.
 - `OP_SERVICE_ACCOUNT_TOKEN` and the other 1Password control variables no longer
   reach a server when your program sets them after pmcp loaded its environment. Put
   the value in that server's own `env`.
+- `create_http_app` raises `ValueError` for an empty or blank `auth_token` when `auth_mode` is
+  unset or `shared-secret`. Pass a token, or `None` for no login.
 
 ### Optional: tool names without dots
 

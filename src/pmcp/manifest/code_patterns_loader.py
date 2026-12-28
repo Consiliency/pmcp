@@ -6,11 +6,14 @@ to provide L1 guidance in capability cards.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from pmcp.argument_errors import exception_text
 from pmcp.parsing import load_yaml
+
+logger = logging.getLogger(__name__)
 
 
 class CodePatternsLoader:
@@ -64,8 +67,9 @@ class CodePatternsLoader:
 
         except Exception as e:
             # If loading fails, log warning but continue with empty patterns
-            print(
-                f"Warning: Failed to load code patterns from {self._patterns_path}: {exception_text(e)}"
+            # Never print: on the stdio transport, stdout is the protocol stream.
+            logger.warning(
+                f"Failed to load code patterns from {self._patterns_path}: {exception_text(e)}"
             )
 
     def get_hint_for_tool(
