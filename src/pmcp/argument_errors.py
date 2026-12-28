@@ -49,6 +49,7 @@ from types import ModuleType
 from typing import Any, NamedTuple
 
 import jsonschema
+from mcp.types import INTERNAL_ERROR
 from pydantic import ValidationError
 from pydantic_core import PydanticCustomError
 
@@ -1761,6 +1762,29 @@ def jsonrpc_envelope_problem(frame: Any) -> str | None:
     return None
 
 
+NON_OBJECT_RESULT_MESSAGE = "downstream sent a result that is not a JSON object"
+
+
+def answer_for_non_object_result(frame: Any) -> dict[str, Any] | None:
+    """The error response that stands for a response whose only fault is that
+    its `result` is not an object, or None for any other frame.
+
+    Such a frame is a response in every other respect and names its request,
+    so the caller gets an error at once. Dropped like the other malformed
+    frames, it left the caller waiting for the request timeout. The text is
+    fixed; nothing of the result is in it."""
+    if not isinstance(frame, dict) or isinstance(frame.get("result"), dict):
+        return None
+    # The same frame with an object there must be a valid result response.
+    if "result" not in frame or jsonrpc_envelope_problem({**frame, "result": {}}):
+        return None
+    return {
+        "jsonrpc": "2.0",
+        "id": frame["id"],
+        "error": {"code": INTERNAL_ERROR, "message": NON_OBJECT_RESULT_MESSAGE},
+    }
+
+
 class _StrictMessageAdapter:
     """The SDK client transports' `jsonrpc_message_adapter`, with
     `jsonrpc_envelope_problem` applied first (rev 13, round-12 codex B2).
@@ -1773,8 +1797,9 @@ class _StrictMessageAdapter:
     whose text is the value-free reason, which each transport already
     handles as a frame it could not parse: the SSE readers put it on the
     read stream, where `_read_sse` drops it, and the JSON-response path turns
-    it into a `-32700`, whose message `_downstream_error` replaces.
-    Everything else is the SDK's own adapter.
+    it into a `-32700`, whose message `_downstream_error` replaces. A
+    response whose `result` is not an object becomes the error response of
+    `answer_for_non_object_result`. Everything else is the SDK's own adapter.
     """
 
     def __init__(self, base: Any) -> None:
@@ -1792,6 +1817,9 @@ class _StrictMessageAdapter:
             # the two parsers agreeing (round-13 claude N3).
             problem = "not parseable as JSON"
         else:
+            answer = answer_for_non_object_result(value)
+            if answer is not None:
+                return self._base.validate_python(answer)
             problem = jsonrpc_envelope_problem(value)
         if problem is not None:
             raise ValidationError.from_exception_data(

@@ -7705,7 +7705,8 @@ def _remote_bad_frames() -> list[str]:
         {"jsonrpc": "2.0", "id": [s], "result": {}},
         {"jsonrpc": "2.0", "id": 1, "method": 123, "params": {"v": s}},
         {"jsonrpc": "2.0", "id": 1, "error": s},
-        {"jsonrpc": "2.0", "id": 1, "result": s},
+        # Not here: a `result` that is no object, which answers its request with
+        # an error (tests/test_tool_result_resources.py).
         {"jsonrpc": "2.0", "method": "notifications/message", "params": s},
     ]
     raw = [json.dumps(f) for f in frames]

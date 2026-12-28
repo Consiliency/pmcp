@@ -755,6 +755,28 @@ The policy's redaction patterns apply to a `gateway.invoke` result only when the
 call sets `options.redact_secrets: true`; without `options`, only task results
 get them. Values PMCP resolved from `op://` references are always removed.
 
+Resources in the `content` of a tool result follow the rules of
+[prompts](#prompts), also in a task result and in a task's `raw`:
+
+- A resource link or embedded resource has the URI under which `resources/read`
+  finds it at the server that sent it, so it can be a `pmcp://resource/...` URI.
+  A web address that no server lists stays as it is. Redaction comes first, so a
+  URI with a redacted part cannot be read.
+- If a result does not fit the output limit with these URIs, they arrive as
+  `[REDACTED]` or empty. This can also happen in a result that is cut and
+  redacted. Ask for fewer results, or raise the limit, to get them.
+- An embedded resource that `resources/read` would refuse with
+  `Resource blocked by policy` is replaced by a short text that says it was
+  withheld. The rest of the result is returned, because the tool already ran.
+- `structuredContent` and ordinary text have no fixed place for resources, so
+  neither rule covers them. A server can repeat a resource there. Deny the tool
+  or the server if you must keep its content from clients. In a redacted result
+  that arrives as text, because it was cut or is no longer valid JSON, a `uri` in
+  `structuredContent` can change like the others.
+
+A server that answers with a `result` that is not a JSON object gives an error at
+once: `downstream sent a result that is not a JSON object`.
+
 `task: {"enabled": false}` in `gateway.invoke` means "no task", the same as
 leaving `task` out. A tool that requires tasks runs as one either way.
 
