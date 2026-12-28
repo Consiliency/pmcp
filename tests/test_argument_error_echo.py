@@ -2164,6 +2164,7 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
         "accepted; the refusals are of the package and env vars, described (rev 12)"
     ),
     ("register_discovered_server", "ServerConfig.env_var"): _ACCEPTED,
+    ("register_discovered_server", "ServerConfig.package_env_vars"): _ACCEPTED,
     ("register_discovered_server", "ServerConfig.name"): _ACCEPTED,
     ("register_discovered_server", "ServerConfig.package"): _ACCEPTED,
     # Consiliency/pmcp#342 split `request_capability` into its tiers

@@ -35,6 +35,7 @@ from pmcp.config.loader import load_configs, manifest_server_to_config
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.manifest.installer import build_install_child_env, resolve_install_secrets
 from pmcp.manifest.loader import load_manifest
+from pmcp.package_keys import storage_name
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
 pytestmark = [
@@ -2182,7 +2183,11 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
     from pmcp.manifest.loader import ServerConfig
 
     host.write_token()
-    host.write_store(f"{NAMESPACED}={REF}\nPLAIN_API_KEY=plain-value-123\n")
+    host.write_store(
+        f"{storage_name('agent-pkg', NAMESPACED)}={REF}\n"
+        f"{storage_name('agent-pkg', 'PLAIN_API_KEY')}=plain-value-123\n"
+        f"OTHER_API_KEY={REF}\n"
+    )
     _start(host)
 
     def discovered(env_var: str) -> ServerConfig:
@@ -2195,6 +2200,7 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
             args=["-y", "agent-pkg@1.0.0"],
             requires_api_key=True,
             env_var=env_var,
+            package="agent-pkg",
             entry_origin="discovered",
         )
 
@@ -2204,9 +2210,12 @@ def test_a_discovered_server_never_receives_a_resolved_reference(host: Host) -> 
     with pytest.raises(CredentialUnavailableError):
         manifest_server_to_config(discovered(NAMESPACED), host.root)
     assert host.op.calls() == []
-    # A plain value keeps today's behaviour.
     env = build_install_child_env(discovered("PLAIN_API_KEY"), host.root)
     assert env["PLAIN_API_KEY"] == "plain-value-123"
+    # What is stored under the plain name is not even looked at.
+    env = build_install_child_env(discovered("OTHER_API_KEY"), host.root)
+    assert "OTHER_API_KEY" not in env
+    assert host.op.calls() == []
 
 
 def test_a_registered_discovered_server_never_receives_a_resolved_reference(
@@ -2220,7 +2229,7 @@ def test_a_registered_discovered_server_never_receives_a_resolved_reference(
 
     fake_npm_registry["agent-pkg"] = "1.0.0"
     host.write_token()
-    host.write_store(f"AGENT_PKG_TOKEN={REF}\n")
+    host.write_store(f"{storage_name('agent-pkg', 'AGENT_PKG_TOKEN')}={REF}\n")
     _start(host)
     tools = GatewayTools(
         client_manager=MockClientManager(),

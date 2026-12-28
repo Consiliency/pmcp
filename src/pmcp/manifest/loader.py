@@ -30,6 +30,7 @@ from pmcp.auth_check import (
 from pmcp.home_identity import home_is_unknown, optional_home_path, spelled_home
 
 from pmcp.manifest.attribution import attribution_pass, quiet_during_attribution
+from pmcp.package_keys import storage_name
 from pmcp.parsing import load_yaml, safe_yaml_loader
 from pmcp.project_consent import log_refusal, read_and_gate
 from pmcp.secret_refs import is_reference_shaped
@@ -363,6 +364,24 @@ class ServerConfig:
     # declaration in an overlay is refused (``auth_check_refused``).
     auth_check: AuthCheck | None = None
     auth_check_refused: str | None = None
+    # Every variable a server that an agent registered (``entry_origin``
+    # "discovered") asks a key for; ``env_var`` is the first. Each value is the
+    # one stored for ``package`` (:func:`found_server_keys`).
+    package_env_vars: list[str] = field(default_factory=list)
+
+
+def found_server_keys(server: Any) -> dict[str, str] | None:
+    """The variables a server that an agent registered asks a key for, each with
+    the name its value is stored under for the server's npm package.
+
+    ``None`` for any other server. THE answer to "is this a found server, and
+    whose keys does it get": such a server gets no value stored or exported
+    under the plain name.
+    """
+    if getattr(server, "entry_origin", None) != "discovered":
+        return None
+    names = server.package_env_vars or ([server.env_var] if server.env_var else [])
+    return {name: storage_name(server.package or "", name) for name in names}
 
 
 def credential_storage_key(server: Any) -> str | None:
@@ -385,9 +404,14 @@ def credential_lookup_keys(server: Any) -> list[str]:
     as a backward-compatible fallback so installs that stored the credential
     under the legacy (un-namespaced) key keep working after an upgrade. An
     ``env_var`` marked generic is no such key: it may be another service's.
+    For a server that an agent registered: the stored name of every key it asks
+    for (:func:`found_server_keys`), each for a variable of its own.
     """
     if server is None:
         return []
+    found = found_server_keys(server)
+    if found is not None:
+        return list(found.values())
     if generic_env_var(server):
         return [server.secret_key]
     keys: list[str] = []
