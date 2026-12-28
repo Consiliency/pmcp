@@ -1837,11 +1837,11 @@ class PolicyManager:
                 source="redacted keys",
                 object_pairs_hook=lambda pairs: [key for key, _ in pairs],
             )
+            return dict(zip(keys, shown, strict=True))
         except ValueError:
             if len(keys) == 1:
                 return {key: self.redact_secrets(key) for key in keys}
             return {k: v for key in keys for k, v in self._shown_keys({key: 0}).items()}
-        return dict(zip(keys, shown, strict=True))
 
     def _what_the_patterns_take(self, value: Any) -> set[int]:
         """Which keys and scalars of ``value``, counted in order, a configured

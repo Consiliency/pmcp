@@ -335,6 +335,16 @@ def test_a_task_keeps_ordinary_fields() -> None:
     assert _raw_of(raw) == raw
 
 
+def test_a_task_keeps_ordinary_items_of_a_list() -> None:
+    raw = {
+        "code": ["US", "DE", 5, None],
+        "rows": [{"code": ["US"]}, {"status_code": ["ok", ""]}],
+        "token": ["", True],
+    }
+    assert _raw_of(raw) == raw
+    assert PolicyManager().process_output(raw, redact=True)["result"] == raw
+
+
 def test_a_task_judges_a_value_with_its_own_key() -> None:
     marker = "[REDACTED]"
     raw = {
@@ -459,6 +469,12 @@ def test_a_task_follows_configured_patterns_value_by_value() -> None:
             [r'"box": \{[^}]*\}'],
             {"box": {"quokka": [1]}, "quokka": 2},
             {"box": {"*": ["*"]}, "quokka": 2},
+        ),
+        # it runs from one name into the next, so a name is lost from the text
+        (
+            [r"password[\s\S]{0,40}"],
+            {"a password=quokka": 1, "a name of a field that is long": 2, "n": 3},
+            {"a password= *": "*", "*": 2, "n": 3},
         ),
         # one match spoils another, in a string on its own
         ([r"^red", r"red \w+"], {"t": "red quokka, blue"}, {"t": "*"}),
