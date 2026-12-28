@@ -1978,10 +1978,8 @@ class GatewayTools:
         installing = [job for job in jobs.get_all_jobs() if job.process is not None]
         configured = self._load_all_configured_servers() if installing else {}
         for job in installing:
-            off = self._server_off(job.server_name, configured)
-            if off is not None:
+            if self._server_off(job.server_name, configured) is not None:
                 await jobs.cancel_job(job.id)
-                job.error = off
 
     def _off_in_use(self) -> dict[str, ServerOff]:
         """The marked servers somebody wanted to start and that are off now:

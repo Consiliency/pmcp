@@ -1048,7 +1048,6 @@ async def test_a_refresh_stops_the_unfinished_install_of_a_revoked_server(
     server_approvals.revoke_servers(["marked"])
     assert (await gateway.refresh({"reason": "off"})).ok is True
     assert cancelled == ["1"]
-    _says_what_to_do(jobs[0].error)
 
 
 # --- `pmcp update` and `pmcp refresh` ---------------------------------------------
