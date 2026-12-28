@@ -10,7 +10,7 @@ import pickle
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -952,15 +952,16 @@ class Manifest:
         """Get CLI alternative by name."""
         return self.cli_alternatives.get(name)
 
-    def get_category_summary(self) -> str:
-        """Return compact category summary of provisionable servers."""
-        total = len(self.servers)
-        if not total:
+    def get_category_summary(self, off: Collection[str] = ()) -> str:
+        """Return compact category summary of provisionable servers, without
+        those that are ``off`` until the user allows them."""
+        servers = [name for name in self.servers if name not in off]
+        if not servers:
             return ""
 
         parts = []
         for cat_name, server_names in _CATEGORY_MAP.items():
-            matched = [n for n in server_names if n in self.servers]
+            matched = [n for n in server_names if n in servers]
             if not matched:
                 continue
             if len(matched) <= 2:
@@ -971,9 +972,12 @@ class Manifest:
 
         if not parts:
             return ""
-        off = any(s.risk is not None and s.risk.can for s in self.servers.values())
-        asked = ", some only after the user allows them" if off else ""
-        return f"Provisionable ({total} servers{asked}): {'; '.join(parts)}"
+        more = len(self.servers) - len(servers)
+        kinds = [cat for cat, names in _CATEGORY_MAP.items() if set(names) & set(off)]
+        asked = f". {more} more are off until the user allows them" if more else ""
+        if more and kinds:
+            asked += f", for example for {', '.join(kinds)}"
+        return f"Provisionable ({len(servers)} servers): {'; '.join(parts)}{asked}"
 
     def get_servers_in_category(
         self, query: str

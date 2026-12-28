@@ -2313,8 +2313,28 @@ def startup_skip_level(skipped: StartupSkip) -> int:
     and nothing else would tell the operator why the server stopped working."""
     # The load warned about an unusable entry or file, with what is wrong.
     held = skipped.credential_reason in (COMMAND_REQUIRED, OVERLAY_REFERENCE_UNUSED)
-    off = skipped.reason == StartupSkipReason.NOT_ALLOWED
-    return logging.WARNING if held or off else logging.INFO
+    return logging.WARNING if held else logging.INFO
+
+
+def log_startup_skips(
+    log: logging.Logger,
+    phase: str,
+    skipped: Iterable[StartupSkip],
+    in_use: Collection[str] = (),
+) -> None:
+    """One line for each skipped entry, and one for all the servers that the user
+    has not allowed: those skipped, and those ``in_use`` that nothing starts now."""
+    from pmcp.servers_off import servers_off_message
+
+    off: set[str] = set()
+    for skip in skipped:
+        if skip.reason == StartupSkipReason.NOT_ALLOWED:
+            off.add(skip.name)
+        else:
+            log.log(startup_skip_level(skip), startup_skip_message(phase, skip))
+    if off or in_use:
+        level = logging.WARNING if off else logging.INFO
+        log.log(level, servers_off_message(off.union(in_use)))
 
 
 def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
@@ -2330,7 +2350,6 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
         entry_log_name,
         shipped_env_var,
     )
-    from pmcp.provision_gate import ServerOff, off_for_operator
 
     manifest_derived = skipped.source in ("manifest", "provisioned")
     who = entry_log_name(skipped.name, manifest_derived=manifest_derived)
@@ -2356,11 +2375,8 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
             f"{head}credential_unavailable ({reason}); not started", reason
         )
     if skipped.remedy is not None:
-        remedy = skipped.remedy
-        if isinstance(remedy, ServerOff):
-            remedy = off_for_operator(remedy, remedy.approve_command)
         shown = (
-            remedy
+            skipped.remedy
             if skipped.remedy_loggable
             else "gateway.health shows the server and the remedy"
         )

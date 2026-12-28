@@ -624,26 +624,60 @@ lists no package, so for a package of the same vendor your allowlist decides as 
 `vercel`, `github-remote`, `atlassian-rovo`, `hugging-face`, `gitlab-duo`, `databricks`,
 `digitalocean`, `resend-email`, `monday-com`, `intercom` and `motherduck`.
 
-**What to do.** 4.0.1 does not have the commands, so do this after the upgrade:
+**What to do.** Run this as the account that runs pmcp, in your project's folder:
 
 ```bash
-pmcp trust list-servers                       # what each server can do
-pmcp trust approve-server github playwright   # those you use
+pmcp trust list-servers
 ```
 
-An approval counts at once, for every version of the server and every client of a gateway that
-runs under your account. A server in `autoStart` that was skipped starts at its first use, or at
-the next `gateway.refresh`. In a container or in CI, run the command during setup, with the same
-`HOME` as the gateway. To turn a server off again, run `pmcp trust revoke-server NAME`, then call
-`gateway.refresh` or restart pmcp.
+It shows the servers that you seem to use and that are off, what each can do, and one finished
+command. Take out the names you do not use, and run it:
+
+```bash
+pmcp trust approve-server github playwright
+```
+
+- **Before the upgrade:** 4.0.1 does not have these commands, and ignores the file they write. So
+  you can run them from the new version while 4.0.1 still runs; put its number for `NEW`:
+  `uvx pmcp@NEW trust list-servers`, then `uvx pmcp@NEW trust approve-server github playwright`.
+  Your servers then keep working through the upgrade.
+- **After it:** an approval counts at once, for every version of the server and every client of a
+  gateway that runs under your account. A server in `autoStart` that was skipped starts at its
+  first use, or at the next `gateway.refresh`. The gateway's log and `pmcp doctor` show the same
+  command.
+- **In a container or in CI:** run `pmcp trust approve-server` during setup, with the user and the
+  `HOME` the gateway has, or mount `~/.config/pmcp`.
+- **A service with another account or `HOME`:** give the command the same, for example
+  `sudo -u pmcp -H pmcp trust list-servers`, or `HOME=/srv/pmcp pmcp trust list-servers`. A key
+  that only the service's own settings hold is not found there.
+
+**What the list cannot know.** It looks at the servers that `gateway.provision` installed, at
+`autoStart`, and at the keys in pmcp's store, `~/.env` and the environment. A server that needs no
+key and that only tool calls started, such as `git`, is not in it: its next use answers with the
+command. A server whose key is only in the project's `.env` or `.env.pmcp` is shown, but not in the
+command, because the key may be for the project's own app. The same holds for a key that could also
+be for something else: `OPENAI_API_KEY`, `GITLAB_TOKEN`, which GitLab's own tool reads too, or
+`GITHUB_PERSONAL_ACCESS_TOKEN`, which both `github` and `github-remote` read. For a server that
+4.0.1 did not have, such as `resend-email`, only a key in pmcp's store puts it in the command. A
+server whose key has a new name in this version, such as `todoist` or `circleci`, is found only once
+you stored the key under it. `--all` lists every server that is off.
+
+**What you approved earlier still counts.** The list also shows the project files and the packages
+you approved before that let such a server start, each with the command that withdraws it.
 
 **Before you allow a server** that can write files or run scripts, such as `filesystem`,
 `playwright` or `serena`: it could also write the file with your approvals, and so allow the
 others.
 
-**How to verify.** `pmcp trust list-servers` shows the servers you allowed under `On:`. For one
-that is off, `gateway.connect_server` answers `refusal_reason: "server_not_allowed"` with the
-command.
+**How to verify.** `pmcp trust list-servers` shows the servers you allowed under `On:`, and no
+server that you use above it. For one that is off, `gateway.connect_server` answers
+`refusal_reason: "server_not_allowed"` with the command.
+
+**To turn a server off again,** run `pmcp trust revoke-server NAME`, then call `gateway.refresh` or
+restart pmcp.
+
+**If you go back to 4.0.1,** every catalog server can start there again. Add those you do not want
+to `servers.denylist` before you restart. Your approvals stay for the next upgrade.
 
 ### An HTTP gateway without a login serves only this computer
 
