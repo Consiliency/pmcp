@@ -3062,6 +3062,9 @@ async def run_doctor(args: argparse.Namespace) -> None:
             checks.append(("servers", "warn", text))
         if off.in_use:
             checks.append(("servers", "warn", servers_off_message(off.in_use)))
+        elif apart := sorted({*off.unsure, *off.project_key}):
+            text = f"Off, with a key that may be for something else: {', '.join(apart)}"
+            checks.append(("servers", "ok", f"{text} (see pmcp trust list-servers)"))
         elif not off.unread:
             checks.append(("servers", "ok", "No server that you seem to use is off."))
 
@@ -4021,8 +4024,11 @@ def _print_earlier_approvals() -> None:
         servers = ", ".join(server.name for server in marked_catalog_servers(entry))
         if servers and package.decision == package_approvals.APPROVED:
             spec = operator_safe(f"{package.name}@{package.resolved_version}")
+            keys = ", ".join(operator_safe(key) for key in package.env_vars or ())
             lines.append(
-                f"{spec} can start for an agent ({servers})\n"
+                f"{spec} can start for an agent ({servers})"
+                + (f", with the keys {keys}" if keys else "")
+                + "\n"
                 f"    pmcp trust revoke-package {spec}"
             )
     if lines:
@@ -4036,7 +4042,12 @@ def _run_trust_list_servers(args: argparse.Namespace) -> None:
     """Print the marked catalog servers: first those that are off and in use."""
     from pmcp.servers_off import approve_command
 
-    approved = server_approvals.server_approvals()
+    approved: dict[str, server_approvals.ServerApproval] = {}
+    unusable: str | None = None
+    try:
+        approved = server_approvals.server_approvals()
+    except trust_store.TrustStoreError as exc:
+        unusable = exception_text(exc)
     marked = _marked_servers()
     off = _servers_off(args)
     if off.in_use:
@@ -4062,12 +4073,17 @@ def _run_trust_list_servers(args: argparse.Namespace) -> None:
         print("them; the key may be for the project's own app:")
         for name, key in off.project_key.items():
             print(f"  {name}: {marked[name]} ({key})")
+    if (off.unsure or off.project_key) and not off.in_use:
+        print("\nTo allow one: pmcp trust approve-server NAME")
     if off.unread:
         print(f"\nCould not read {', '.join(off.unread)}: servers can be missing here.")
     print("\npmcp cannot recognise a server that needs no key and that only tool calls")
     print("started, such as git: its next use answers with the command that allows it.")
 
-    print("\nOn:" if approved else "\nNo server approvals.")
+    if unusable:
+        print(f"\nApproved servers are not listed, and none counts: {unusable}")
+    else:
+        print("\nOn:" if approved else "\nNo server approvals.")
     for name, rec in approved.items():
         why = marked.get(name, "No server of this pmcp's catalog needs it.")
         print(f"  {operator_safe(name)}  {rec.recorded_at.isoformat()}  {why}")

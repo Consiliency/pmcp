@@ -18,7 +18,7 @@ from pmcp import cli
 from pmcp.config import loader as config_loader
 from pmcp.manifest.loader import credential_lookup_keys, load_manifest
 from pmcp.provision_gate import marked_servers
-from pmcp.servers_off import GENERAL_KEYS
+from pmcp.servers_off import GENERAL_KEYS, NEW_SERVERS
 from tests.test_policy_at_automatic_start import _launching
 from tests.test_server_approval import NO_LISTS, _manifest
 
@@ -183,6 +183,61 @@ def test_a_key_that_the_users_own_entry_explains(
     assert "SLACK_BOT_TOKEN could also belong to: slack" in out
 
 
+TO_ALLOW = "\nTo allow one: pmcp trust approve-server NAME\n"
+
+
+def test_servers_listed_only_apart_come_with_the_command_once(
+    listed: Callable[..., str], project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert TO_ALLOW not in listed()
+    (project / ".env").write_text(f"SLACK_BOT_TOKEN={SECRET}\n")
+    assert listed().count(TO_ALLOW) == 1
+    monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+    assert listed().count(TO_ALLOW) == 1
+    _auto_start("git")  # the finished command shows how
+    assert TO_ALLOW not in listed()
+
+
+@pytest.mark.parametrize(
+    ("key", "name"),
+    [
+        ("CLOUDFLARE_API_TOKEN", "cloudflare"),
+        ("GITLAB_TOKEN", "gitlab-duo"),
+        ("HEROKU_API_KEY", "heroku"),
+    ],
+)
+def test_a_key_that_a_vendors_own_tool_reads_is_listed_apart(
+    listed: Callable[..., str], monkeypatch: pytest.MonkeyPatch, key: str, name: str
+) -> None:
+    monkeypatch.setenv(key, SECRET)
+    out = listed()
+    assert _command(out) == [] and f"{key} could also belong to: {name}\n" in out
+
+
+@pytest.mark.parametrize("layer", [".env", "environment"])
+def test_a_key_of_a_server_that_is_new_counts_only_in_the_store(
+    listed: Callable[..., str], monkeypatch: pytest.MonkeyPatch, layer: str
+) -> None:
+    line = f"RESEND_API_KEY={SECRET}\n"
+    if layer == "environment":
+        monkeypatch.setenv("RESEND_API_KEY", SECRET)
+    else:
+        _home(layer, line)
+    out = listed()
+    assert _command(out) == []
+    assert "RESEND_API_KEY could also belong to: resend-email\n" in out
+    if layer == ".env":
+        _home(".env", "")
+        monkeypatch.delenv("RESEND_API_KEY", raising=False)
+        _home(".config/pmcp/pmcp.env", line)
+        assert _command(listed()) == ["resend-email"]
+
+
+def test_the_list_of_new_servers_names_marked_ones_with_a_key() -> None:
+    marked = marked_servers()
+    assert all(credential_lookup_keys(marked[name][0]) for name in NEW_SERVERS)
+
+
 def test_every_model_key_of_a_marked_server_counts_as_a_general_one() -> None:
     marked = [server for server, _risk in marked_servers().values()]
     keys = {key for server in marked for key in credential_lookup_keys(server)}
@@ -235,7 +290,9 @@ def test_what_cannot_be_read_is_said(
     assert "provisioned.json, pmcp's key store, ~/.env: " in listed()
 
 
-@pytest.mark.parametrize("name", ["trust.json", "package_approvals.json"])
+@pytest.mark.parametrize(
+    "name", ["trust.json", "package_approvals.json", "server_approvals.json"]
+)
 def test_a_damaged_approval_file_does_not_stop_the_list(
     listed: Callable[..., str], name: str
 ) -> None:
@@ -243,7 +300,8 @@ def test_a_damaged_approval_file_does_not_stop_the_list(
     _home(f".config/pmcp/{name}", "{broken")
     out = listed()
     assert _command(out) == ["playwright"]
-    assert "are not listed: " in out and name in out
+    assert "are not listed" in out and name in out
+    assert ("No server approvals." in out) is (name != "server_approvals.json")
     assert out.rstrip().endswith("pmcp trust list-servers --all")
 
 
@@ -286,6 +344,15 @@ def test_what_was_approved_earlier_is_listed_with_the_way_back(
         pmcp(*end.split())
         capsys.readouterr()
     assert "On by an approval" not in listed()
+
+    # The keys that an approval names are shown.
+    can = "@playwright/mcp@1.2.3 can start for an agent (playwright)"
+    assert f"{can}\n" in out
+    spec = ("trust", "approve-package", "@playwright/mcp@1.2.3")
+    pmcp(*spec, "--keys", "A_TOKEN,B_TOKEN")
+    capsys.readouterr()
+    assert f"{can}, with the keys A_TOKEN, B_TOKEN\n" in listed()
+    pmcp("trust", "revoke-package", "@playwright/mcp@1.2.3")
 
     pmcp("trust", "approve", str(file))
     capsys.readouterr()
@@ -422,11 +489,27 @@ def test_doctor_shows_the_command(
         return said
 
     assert line() == "[OK] servers: No server that you seem to use is off."
-    _home(".env", f"OPENAI_API_KEY={SECRET}\n")  # not sure, so not said here
-    assert line().startswith("[OK]")
+    _home(".env", f"OPENAI_API_KEY={SECRET}\n")  # not sure, so no warning
+    said = line()
+    assert said.startswith("[OK] servers: Off, with a key that may be for something")
+    assert said.endswith(": browser-use (see pmcp trust list-servers)")
     _auto_start("git")
     assert line().startswith("[WARN]")
     assert "run: pmcp trust approve-server git (" in line()
     _auto_start()
+    _home(".env", "")
+    monkeypatch.delenv("OPENAI_API_KEY")
     _home(".config/pmcp/provisioned.json", "[broken")
     assert line().startswith("[WARN] servers: Could not read ~/.config/pmcp/prov")
+
+
+def test_the_guides_show_commands_that_can_be_run() -> None:
+    root = Path(__file__).parent.parent
+    texts = [
+        (root / name).read_text(encoding="utf-8")
+        for name in ("CHANGELOG.md", "MIGRATING.md", "README.md")
+    ]
+    assert not [text for text in texts if "uvx pmcp@`" in text]
+    refusal = texts[2].split("**The exact version is approved.**")[1]
+    (command,) = refusal.split("```")[1].splitlines()[1:-1]
+    assert command.split()[-2:] == ["--keys", "EXAMPLE_TOKEN"]

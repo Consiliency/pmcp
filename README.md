@@ -2961,12 +2961,12 @@ or an automatic reconnect) until one of these holds:
   run, for example:
 
   ```bash
-  pmcp trust approve-package @acme/example-server@1.4.2
+  pmcp trust approve-package @acme/example-server@1.4.2 --keys EXAMPLE_TOKEN
   ```
 
   Then provision again. The approval covers that one version: a registration that
-  resolves to a newer version needs a new approval. If the server asks for keys, the
-  command names them, for example `--keys EXAMPLE_TOKEN`, and the approval covers only
+  resolves to a newer version needs a new approval. `--keys` names the keys
+  that the server asks for (without any, it is left out), and the approval covers only
   those: a registration that asks for another one needs a new approval.
 - **The operator's policy allowlists the package name** under
   `packages.allowlist`, as in the example above. That does not cover a package that

@@ -37,15 +37,36 @@ if TYPE_CHECKING:
 
 
 #: Keys of marked servers that people also have for other programs: a model's key,
-#: the address of a database. One of them alone does not say that the server is used.
+#: the address of a database, a key that a vendor's own command-line tool reads.
+#: One of them alone does not say that the server is used.
 GENERAL_KEYS = frozenset(
     {
         "API_TOKEN",
         "AZURE_SUBSCRIPTION_ID",
+        "CLOUDFLARE_API_TOKEN",
+        "DATABRICKS_TOKEN",
+        "GITLAB_TOKEN",
+        "HEROKU_API_KEY",
+        "MAPBOX_ACCESS_TOKEN",
         "NEO4J_URL",
+        "NEON_API_KEY",
         "OPENAI_API_KEY",
         "POSTGRES_URL",
+        "RAILWAY_API_TOKEN",
         "REDIS_URL",
+    }
+)
+
+#: Marked servers with a key that 4.0.1 did not have. A key for one that is not in
+#: pmcp's own store was there for something else.
+NEW_SERVERS = frozenset(
+    {
+        "digitalocean",
+        "intercom",
+        "monday-com",
+        "motherduck",
+        "netlify",
+        "resend-email",
     }
 )
 
@@ -158,7 +179,9 @@ def find_servers_off(
                 continue
             if source not in _WHERE:
                 project = key
-            elif key in unsure:
+            elif key in unsure or (
+                name in NEW_SERVERS and source in ("environment", "home_dotenv")
+            ):
                 other = key
             else:
                 why.append(f"{key} is {_WHERE[source]}")
