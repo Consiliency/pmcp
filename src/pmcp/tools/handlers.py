@@ -175,6 +175,7 @@ from pmcp.manifest.installer import (
     check_api_key,
     get_job_manager,
     InstallError,
+    refusal_in,
 )
 from pmcp.manifest.loader import (
     _cli_label,
@@ -9421,18 +9422,21 @@ class GatewayTools:
                 kill_tree(process)
                 release(process)
                 job.process = None
+            refusal = refusal_in(getattr(job, "answered", None))
+            why = f": {refusal}" if refusal else ""
             job.spawn_evidence = None
+            job.answered = None
             job.status = "failed"
-            job.error = "Server process exited before handoff"
+            job.error = f"Server process exited before handoff{why}"
             return ProvisionJobStatus(
                 job_id=job_id,
                 server=job_server_name,
                 status="failed",
                 progress=job_progress,
-                message=f"Server process for '{job_server_name}' exited unexpectedly",
+                message=f"Server process for '{job_server_name}' exited unexpectedly{why}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
-                error="Process exited before handoff",
+                error=f"Process exited before handoff{why}",
             )
 
         # Ownership moves to ClientManager here, before any await (round 10,
@@ -9446,6 +9450,8 @@ class GatewayTools:
         # What the process was really started with (plan 3.8).
         evidence = getattr(job, "spawn_evidence", None)
         job.spawn_evidence = None
+        answered = getattr(job, "answered", None)
+        job.answered = None
         if not isinstance(evidence, SpawnEvidence):
             evidence = None
         try:
@@ -9474,7 +9480,6 @@ class GatewayTools:
             known: dict[str, Any] = {}
             if evidence is not None:
                 known["evidence"] = evidence
-            answered = getattr(job, "answered", None)
             if answered is not None:
                 known["answered"] = answered
             await self._client_manager.adopt_process(

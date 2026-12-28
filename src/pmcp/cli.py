@@ -81,6 +81,7 @@ from pmcp.validation import (
     discovered_env_var_refusal_reason,
     is_valid_package_version,
     parse_package_spec,
+    unwrapped_argv,
 )
 from pmcp.manifest.loader import ServerConfig, load_manifest
 from pmcp.manifest.refresher import DEFAULT_CACHE_DIR
@@ -3794,10 +3795,7 @@ def _marked_in_file(content: bytes) -> list[tuple[str, ServerConfig]]:
             install = raw.get("install")
             installs = install.items() if isinstance(install, dict) else ()
             command, args = str(raw.get("command") or ""), words(raw.get("args"))
-            if command.lower() in ("cmd", "cmd.exe") and len(args) > 1:
-                # `cmd /c npx ...`, as many Windows guides write it.
-                if args[0].lower() == "/c":
-                    command, args = args[1], args[2:]
+            command, *args = unwrapped_argv([command, *args])
             entry = ServerConfig(
                 name=str(name),
                 description="",

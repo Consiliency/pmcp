@@ -160,6 +160,14 @@ def normalized_executable_name(executable: str) -> str:
     return name
 
 
+def unwrapped_argv(argv: list[str]) -> list[str]:
+    """``argv`` without a leading ``cmd /c``, as many Windows guides write it."""
+    if len(argv) > 2 and normalized_executable_name(argv[0]) == "cmd":
+        if argv[1].lower() == "/c":
+            return argv[2:]
+    return argv
+
+
 # Environment variables that change how a subsequently spawned subprocess loads
 # or executes code. Storing any of these would let a caller achieve code
 # execution in the next provisioned server process, so they are rejected

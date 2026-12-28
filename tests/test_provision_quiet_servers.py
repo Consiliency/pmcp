@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import stat
 import sys
@@ -20,8 +21,9 @@ import pytest
 
 from pmcp.client.manager import ClientManager
 from pmcp.manifest import installer
-from pmcp.manifest.loader import ServerConfig
+from pmcp.manifest.loader import ServerConfig, shipped_servers
 from pmcp.policy.policy import PolicyManager
+from pmcp.secret_registry import register_secret_value
 from pmcp.tools.handlers import GatewayTools
 from tests._timing import eventually
 
@@ -156,6 +158,16 @@ SERVERS = {
         '        "capabilities": {"tools": {}}, "instructions": "x" * 300_000})\n'
         "serve(long)"
     ),
+    "waits for a ping reply before it reads on": (
+        'say({"jsonrpc": "2.0", "id": "p", "method": "ping"})\n'
+        "request = sys.stdin.readline()\n"
+        "reply = json.loads(sys.stdin.readline())\n"
+        'assert reply == {"jsonrpc": "2.0", "id": "p", "result": {}}\n'
+        "sys.stdin = [request]\n"
+        "serve()\n"
+        "sys.stdin = sys.__stdin__\n"
+        "serve()"
+    ),
     "wants an older protocol": (
         "def older(message):\n"
         '    answer(message, error={"code": -32602, "message": "Unsupported",\n'
@@ -198,6 +210,7 @@ NEVER = {
     "answers something else": (
         'say({"jsonrpc": "2.0", "id": 1, "result": {}})\ntime.sleep(300)'
     ),
+    "answers on stderr": ("sys.stdout = sys.stderr\nserve()"),
     "repeats the request": "print(sys.stdin.readline(), flush=True)\ntime.sleep(300)",
 }
 
@@ -226,6 +239,16 @@ def test_a_server_that_only_writes_is_stopped(
     assert npx.alive() == []
 
 
+#: The launcher exits, then the program it started answers.
+REFUSES = """def refuse(message):
+    if os.fork():
+        os._exit({code})
+    time.sleep(0.5)
+    answer(message, error={{"code": -32000, "message": "no key"}})
+    os._exit(0)
+serve(refuse)"""
+
+
 @pytest.mark.parametrize(
     ("body", "words"),
     [
@@ -241,8 +264,16 @@ def test_a_server_that_only_writes_is_stopped(
             'serve(lambda m: answer(m, error={"code": -32000, "message": "no key"}))',
             ["Failed to connect", "no key"],
         ),
+        (REFUSES.format(code=1), ["exited with code 1: no key"]),
+        (REFUSES.format(code=0), ["exited with code 0: no key"]),
     ],
-    ids=["no such package", "exits when asked", "answers with an error"],
+    ids=[
+        "no such package",
+        "exits when asked",
+        "answers with an error",
+        "answers with an error after an exit",
+        "answers with an error after a good exit",
+    ],
 )
 def test_a_failure_says_why(
     tmp_path: Path, npx: Npx, body: str, words: list[str]
@@ -253,6 +284,61 @@ def test_a_failure_says_why(
     for word in words:
         assert word in done.message
     assert npx.alive() == []
+
+
+def test_a_server_that_exits_before_the_poll_keeps_its_reason(
+    tmp_path: Path, npx: Npx
+) -> None:
+    npx.runs(
+        "def refuse(message):\n"
+        '    answer(message, error={"code": -32000, "message": "no key"})\n'
+        "    time.sleep(0.5)\n"
+        "    os._exit(1)\n"
+        "serve(refuse)"
+    )
+
+    async def scenario(tools: GatewayTools) -> Any:
+        started = await tools.provision({"server_name": "quiet"})
+        job = installer.get_job_manager().get_job(started.job_id)
+        assert job is not None and job.process is not None
+        process = job.process
+        await eventually(lambda: job.status == "server_ready")
+        await eventually(lambda: process.returncode is not None)
+        done = await tools.provision_status({"job_id": started.job_id})
+        assert job.answered is None
+        return done
+
+    done = _run(tmp_path, scenario)
+    assert done.status == "failed"
+    assert "exited unexpectedly: no key" in done.message
+    assert npx.alive() == []
+
+
+@pytest.mark.parametrize("then", ["time.sleep(1)\nserve()", "sys.exit(1)"])
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_very_long_line_is_not_shown(
+    tmp_path: Path,
+    npx: Npx,
+    caplog: pytest.LogCaptureFixture,
+    stream: str,
+    then: str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    register_secret_value("SECRETzz-registered")
+    npx.runs(
+        f'print("before", file=sys.{stream})\n'
+        f'print("SECRETzz-registered SECRETzz-other " * 9000, file=sys.{stream})\n'
+        f'print("after", file=sys.{stream}, flush=True)\n{then}'
+    )
+    done = _run(tmp_path, _provision)
+    assert done.status == ("failed" if "exit" in then else "complete")
+    assert done.output_tail == [
+        f"[{stream}] before",
+        f"[{stream}] {installer._CUT_LINE_END}",
+        f"[{stream}] after",
+    ]
+    assert len(done.model_dump_json()) < 2000
+    assert "SECRETzz" not in done.model_dump_json() + caplog.text
 
 
 def test_a_ready_server_that_nobody_polls_is_stopped(
@@ -289,39 +375,68 @@ def test_a_cancelled_installation_leaves_nothing(tmp_path: Path, npx: Npx) -> No
 
 
 @pytest.mark.parametrize(
-    ("command", "asked"),
-    [("npx", True), ("npx.cmd", True), ("uvx", False), ("node", False)],
+    ("argv", "asked"),
+    [
+        (["npx", "quiet"], True),
+        (["npx.cmd", "quiet"], True),
+        (["uvx-tools/npx", "quiet"], True),
+        (["cmd", "/c", "npx", "quiet"], True),
+        (["cmd.exe", "/C", "npx.cmd", "quiet"], True),
+        (["cmd", "/c", "uvx", "quiet"], False),
+        (["uvx", "npx"], False),
+        (["node", "npx"], False),
+    ],
+    ids=lambda value: " ".join(value) if isinstance(value, list) else str(value),
 )
 def test_only_npx_is_asked(
-    tmp_path: Path, npx: Npx, monkeypatch: pytest.MonkeyPatch, command: str, asked: bool
+    tmp_path: Path,
+    npx: Npx,
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    asked: bool,
 ) -> None:
-    monkeypatch.setattr(installer, "UVX_STARTUP_SECONDS", 0.5)
+    """`argv[0]` is a script whatever its name, so `cmd` runs the server too."""
+    monkeypatch.setattr(installer, "UVX_STARTUP_SECONDS", 0.0)
     npx.runs(
         "import select\n"
-        'note("asked", str(bool(select.select([sys.stdin], [], [], 0.5)[0])))\n'
+        'note("asked", str(bool(select.select([sys.stdin], [], [], 1.5)[0])))\n'
         'print("Server running on stdio", flush=True)\n'
         "serve()"
     )
-    program = npx.directory / "npx"
-    program = program.rename(npx.directory / command)
+    program = npx.directory / argv[0]
+    program.parent.mkdir(exist_ok=True)
+    (npx.directory / "npx").rename(program)
     server = ServerConfig(
         name="quiet",
         description="A stand-in",
         keywords=["quiet"],
-        install={"linux": [str(program), "quiet"]},
+        install={"windows": [str(program), *argv[1:]]},
         command=str(program),
-        args=["quiet"],
+        args=argv[1:],
         requires_api_key=False,
     )
 
     async def scenario(tools: GatewayTools) -> None:
         manager = installer.get_job_manager()
-        job = manager.get_job(await manager.start_install(server, "linux"))
+        job = manager.get_job(await manager.start_install(server, "windows"))
         assert job is not None
         await eventually(lambda: job.status == "server_ready" and npx.lines("asked"))
         assert npx.lines("asked") == [str(asked)]
         assert (job.answered is not None) is asked
         assert await manager.cancel_job(job.id)
+        assert job.answered is None
 
     _run(tmp_path, scenario)
     assert npx.alive() == []
+
+
+def test_every_catalog_command_that_runs_npx_is_recognised() -> None:
+    """On every platform, `cmd /c npx` on Windows included."""
+    seen = {
+        (platform, argv[0], installer._runs_npx(argv))
+        for server in shipped_servers().values()
+        for platform, argv in server.install.items()
+        if any("npx" in word for word in argv)
+    }
+    assert {recognised for *_, recognised in seen} == {True}
+    assert ("windows", "cmd", True) in seen

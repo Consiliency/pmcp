@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Literal
+from typing import Any, Literal
 
 from pmcp.child_output import (
     abandon_pending_spawns,
@@ -30,6 +30,7 @@ from pmcp.env_store import (
     package_key_values,
     sanitized_subprocess_env,
 )
+from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.auth_check import SpawnEvidence, spawn_credential
 from pmcp.config.loader import consumer_source_kind, manifest_auth_check
 from pmcp.credential_state import CredentialUnavailableError
@@ -59,6 +60,7 @@ from pmcp.validation import (
     is_valid_package_version,
     normalized_executable_name,
     parse_package_spec,
+    unwrapped_argv,
 )
 from pmcp.waits import bounded_wait
 
@@ -92,7 +94,10 @@ HANDOFF_DEADLINE_SECONDS = 600.0
 
 _REDACTED = "<redacted>"
 
-# Kept in place of what follows a cut in a line over the reader's limit.
+# The longest line of output that is kept and shown.
+KEPT_LINE_BYTES = 64 * 1024
+
+# Kept in place of a longer line, or of what follows a cut in one.
 _CUT_LINE_END = "(the end of an over-long line was left out)"
 
 # Flag literals shown as themselves wherever they appear. Frozen: widening this set
@@ -134,16 +139,16 @@ _NO_ANSWER = (
 )
 
 
-def _runs_npx(command: str) -> bool:
-    return normalized_executable_name(command) == "npx"
+def _runs_npx(argv: list[str]) -> bool:
+    return normalized_executable_name(unwrapped_argv(argv)[0]) == "npx"
 
 
-def _read_limit(command: str) -> int:
-    """How long a line of a job's output may be: an npx server's answer is read
-    under the limit of the client that would otherwise read it."""
+def _read_limit(asks: bool) -> int:
+    """How long a line of a job's output may be to be read: a server's answer is
+    read under the limit of the client that would otherwise read it."""
     from pmcp.client.manager import _stdio_read_limit
 
-    return _stdio_read_limit() if _runs_npx(command) else 64 * 1024
+    return _stdio_read_limit() if asks else KEPT_LINE_BYTES
 
 
 def _ask(process: asyncio.subprocess.Process) -> int | None:
@@ -164,18 +169,33 @@ def _ask(process: asyncio.subprocess.Process) -> int | None:
     return request_id
 
 
-def _is_answer(line: bytes, request_id: int) -> bool:
-    """Does ``line`` answer the request? The client that adopts the process
-    checks and reads it, an error included."""
+def _answer_ping(process: asyncio.subprocess.Process, request_id: object) -> None:
+    """A server may wait for this before it answers. The client that adopts the
+    process answers what comes later."""
+    stdin = process.stdin
+    # Not for a server that sends and does not read.
+    if stdin is None or stdin.transport.get_write_buffer_size() > KEPT_LINE_BYTES:
+        return
+    reply = {"jsonrpc": "2.0", "id": request_id, "result": {}}
+    stdin.write(json.dumps(reply).encode() + b"\n")
+
+
+def _frame(line: bytes) -> dict[str, Any]:
+    """The JSON object that ``line`` is, or an empty one."""
     try:
-        frame = load_json(line.decode("utf-8", "replace"), source="initialize answer")
+        frame = load_json(line.decode("utf-8", "replace"), source="server output")
     except (ValueError, RecursionError):
-        return False
-    return (
-        isinstance(frame, dict)
-        and frame.get("id") == request_id
-        and "method" not in frame
-    )
+        return {}
+    return frame if isinstance(frame, dict) else {}
+
+
+def refusal_in(answered: tuple[int, bytes] | None) -> str | None:
+    """What a server said that answered ``initialize`` with an error, for one
+    that exited before a client could read it."""
+    error = _frame(answered[1]).get("error") if answered else None
+    if not isinstance(error, dict):
+        return None
+    return sanitize_auth_diagnostic(error.get("message") or "it gave no reason")
 
 
 def _render_install_argv(argv: list[str]) -> str:
@@ -260,6 +280,8 @@ class InstallJob:
     process: asyncio.subprocess.Process | None = None
     error: str | None = None
     command: str = ""  # The command used (e.g., "uvx", "npx")
+    # It runs npx, by that name or as `cmd /c npx`: its server is asked.
+    asks: bool = False
     # What the spawned server was really started with, for the provider check,
     # kept until the handoff (Consiliency/pmcp#487 plan 3.8).
     spawn_evidence: SpawnEvidence | None = field(default=None, repr=False)
@@ -327,6 +349,7 @@ class JobManager:
             server_name=server_config.name,
             status="pending",
             command=install_cmd[0] if install_cmd else "",
+            asks=_runs_npx(install_cmd),
         )
         self._jobs[job_id] = job
 
@@ -354,7 +377,7 @@ class JobManager:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=child_env,
-                    limit=_read_limit(job.command),
+                    limit=_read_limit(job.asks),
                     # No controlling terminal (Consiliency/pmcp#388 round 5).
                     **detached(),
                 )
@@ -390,6 +413,7 @@ class JobManager:
         """Handle exceptions from monitor task without crashing gateway."""
         if job.status not in ("server_ready", "adopting"):
             job.spawn_evidence = None  # nothing will be adopted
+            job.answered = None
         try:
             exc = task.exception()
             if exc:
@@ -439,9 +463,9 @@ class JobManager:
             job.error = "No process to monitor"
             return
 
+        asked = _ask(process) if job.asks else None
         # Detect uvx-based servers (they don't output startup messages)
-        is_uvx = "uvx" in job.command.lower()
-        asked = _ask(process) if _runs_npx(job.command) else None
+        is_uvx = asked is None and "uvx" in job.command.lower()
         # Durations are monotonic: after a suspend or a clock change, wall time
         # would make a healthy installer look stalled.
         start_time = last_output = time.monotonic()
@@ -496,9 +520,13 @@ class JobManager:
             # Got output - update heartbeat
             job.last_heartbeat = time.time()
             last_output = time.monotonic()
-            if asked is not None and name == "stdout" and _is_answer(line, asked):
-                job.answered = (asked, line)
-                return None
+            if asked is not None and name == "stdout":
+                frame = _frame(line)
+                if "method" not in frame and frame.get("id") == asked:
+                    job.answered = (asked, line)
+                    return None
+                if frame.get("method") == "ping" and "id" in frame:
+                    _answer_ping(process, frame["id"])
             try:
                 decoded = line.decode().strip()
             except Exception:
@@ -506,7 +534,7 @@ class JobManager:
             # Exact-value redaction of resolved secrets before
             # the line is kept, logged or shown (plan 3.7).
             decoded = redact_registered(decoded)
-            rest_of_cut_line = name in cut
+            rest_of_cut_line = name in cut or len(line) > KEPT_LINE_BYTES
             cut.discard(name)  # it ended here, at a newline or with the pipe
             if not decoded:
                 return None
@@ -643,7 +671,8 @@ class JobManager:
                 logger.warning(f"Install {job.id}: Process didn't exit cleanly")
                 await self._safe_terminate_process(process, job.id, force=True)
 
-            if process.returncode == 0:
+            refusal = refusal_in(job.answered)
+            if process.returncode == 0 and refusal is None:
                 job.status = "complete"
                 job.progress = 100
                 logger.info(f"Install job {job.id} completed successfully")
@@ -654,7 +683,8 @@ class JobManager:
                 # the last line of all when that is another one: the two pipes
                 # are read independently, so their relative order is not known.
                 last = job.output_lines[-1:]
-                reason = [last_stderr] if last_stderr else []
+                reason = [refusal] if refusal else []
+                reason += [last_stderr] if last_stderr else []
                 reason += [line for line in last if line != last_stderr]
                 if reason:
                     job.error += f": {'; '.join(reason)}"
@@ -721,6 +751,7 @@ class JobManager:
                     release(job.process)  # a flooded, paused pipe too (round 10)
                     job.process = None
                     job.spawn_evidence = None
+                    job.answered = None
                     job.status = "failed"
                     job.error = (
                         "Server was not adopted in time"
@@ -821,6 +852,7 @@ class JobManager:
         # handoff does: nothing else acts on this process from here on.
         job.process = None
         job.spawn_evidence = None
+        job.answered = None
         try:
             if process is not None and process.returncode is None:
                 logger.info(f"Cancelling install job {job_id}")
@@ -863,6 +895,7 @@ class JobManager:
         for job in list(self._jobs.values()):
             process, job.process = job.process, None
             job.spawn_evidence = None
+            job.answered = None
             if process is not None:
                 with contextlib.suppress(Exception):
                     kill_tree(process)
