@@ -37,12 +37,17 @@ from pmcp.manifest.loader import (
     child_credential_names,
     credential_lookup_keys,
     credential_storage_key,
+    is_usable_credential_value,
     load_manifest,
     markings,
     usable_lookup,
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
-from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
+from pmcp.types import (
+    LocalMcpServerConfig,
+    RemoteMcpServerConfig,
+    ResolvedServerConfig,
+)
 
 ENV_REF_PATTERN = re.compile(
     r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
@@ -93,6 +98,8 @@ def _manifest_for(project_root: Path | None) -> Any:
 
 def _extract_required_keys(
     project_root: Path,
+    configs: list[ResolvedServerConfig] | None = None,
+    custom_config_path: Path | None = None,
 ) -> tuple[
     list[str], dict[str, list[str]], dict[str, dict[str, object]], dict[str, str]
 ]:
@@ -106,8 +113,26 @@ def _extract_required_keys(
     The variables in a shipped manifest entry's headers are required only while
     the operator uses that server (``manifest_servers_in_use``): pmcp ships
     many, and a key for one nobody uses is not missing.
+
+    ``configs``: those already loaded for ``project_root`` and
+    ``custom_config_path`` (the global ``-c``).
     """
-    configs = load_configs(project_root=project_root)
+    from pmcp.config.loader import (
+        is_unresolved_reference,
+        load_disabled_auto_start,
+        load_enabled_auto_start,
+        may_need_stored_key,
+    )
+
+    if configs is None:
+        configs = load_configs(
+            project_root=project_root, custom_config_path=custom_config_path
+        )
+    auto_started = load_enabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    ) - load_disabled_auto_start(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
 
     try:
         manifest_by_name = _manifest_for(project_root).servers
@@ -162,6 +187,9 @@ def _extract_required_keys(
         credential_var: str | None = None
         if (
             manifest_server
+            and may_need_stored_key(
+                manifest_server, cfg, auto_started=cfg.name in auto_started
+            )
             and manifest_server.env_var
             and configured_requires_credential(manifest_server, cfg)
         ):
@@ -193,8 +221,12 @@ def _extract_required_keys(
                 and manifest_extra_env[env_key] == env_value
             ):
                 continue
-            server_keys.add(env_key)
-            all_keys.add(env_key)
+            # What the entry sets itself is there; no store has to hold it.
+            if not is_usable_credential_value(env_value) or is_unresolved_reference(
+                cfg, env_value
+            ):
+                server_keys.add(env_key)
+                all_keys.add(env_key)
 
             for pattern_match in ENV_REF_PATTERN.finditer(env_value):
                 var_name = pattern_match.group(1) or pattern_match.group(2)
@@ -210,7 +242,10 @@ def _extract_required_keys(
     except Exception:
         manifest_servers = []
     in_use = manifest_servers_in_use(
-        manifest_servers, configs, project_root=project_root
+        manifest_servers,
+        configs,
+        project_root=project_root,
+        custom_config_path=custom_config_path,
     )
     for server in manifest_servers:
         # Per server: one entry must not drop every later server's metadata
@@ -705,17 +740,22 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
             unavailable[key] = exc.reason
             return False
 
+    # Loaded once, with the global ``-c`` file, as the gateway reads it.
+    custom_config_path = getattr(args, "config", None)
+    configs = load_configs(
+        project_root=project_root, custom_config_path=custom_config_path
+    )
     (
         required_keys,
         required_by_server,
         auth_metadata_by_server,
         credential_fallbacks,
-    ) = _extract_required_keys(project_root)
-    # Entries that start nothing, whatever keys there are.
+    ) = _extract_required_keys(project_root, configs, custom_config_path)
+    # Entries that start nothing: they are held, or their key cannot be read.
     held = {
         config.name: config.credential_unavailable
-        for config in load_configs(project_root=project_root)
-        if config.credential_unavailable in HELD_NAME_REASONS
+        for config in configs
+        if config.credential_unavailable is not None
     }
 
     # The keys for which a blank or an unfilled placeholder is none.
