@@ -577,6 +577,20 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     )
 
 
+def _record_as_started(config: ResolvedServerConfig, evidence: SpawnEvidence) -> None:
+    """Give the fresh ``config`` the environment its process was started with: a
+    key that changed since then is a change that ``gateway.refresh`` sees."""
+    given = evidence.config
+    if given is None:
+        return
+    run, started = config.config, given.config
+    if isinstance(run, LocalMcpServerConfig) and isinstance(
+        started, LocalMcpServerConfig
+    ):
+        run.env = started.env or None
+        config.credential_sources = given.credential_sources
+
+
 def _looked_up_differently(
     entry: ServerConfig | None, config: ResolvedServerConfig
 ) -> bool:
@@ -9512,17 +9526,8 @@ class GatewayTools:
                     refused = refusal.message
                     raise _LazyStartRefused(refusal)
 
-            given = evidence.config if evidence is not None else None
-            if given is not None and isinstance(given.config, LocalMcpServerConfig):
-                # With what the process was given: a key that changed since then
-                # is a change that gateway.refresh sees.
-                env = {"env": given.config.env or None}
-                resolved_config = resolved_config.model_copy(
-                    update={
-                        "config": resolved_config.config.model_copy(update=env),
-                        "credential_sources": given.credential_sources,
-                    }
-                )
+            if evidence is not None:
+                _record_as_started(resolved_config, evidence)
 
             # Adopt the process into ClientManager
             if evidence is None:
