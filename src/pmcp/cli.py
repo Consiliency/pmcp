@@ -3308,7 +3308,7 @@ async def run_server(args: argparse.Namespace) -> None:
         if http and not args.auth_token.strip():
             _refuse_to_start(
                 "PMCP_AUTH_TOKEN has only white space in it. Set it to a token, or "
-                "unset it to run without a login."
+                "unset it."
             )
     _refuse_reference_auth_token(args)
 
@@ -4240,8 +4240,9 @@ def _warn_empty_auth_token(args: argparse.Namespace) -> None:
         "PMCP_AUTH_TOKEN is empty, so this gateway runs without a login. %s",
         "Set it to a token to have one."
         if hidden is None
-        else "The empty variable hides the token in "
-        f"{describe_operator_file(hidden)}: remove it to use that token.",
+        else "The empty variable hides the value in "
+        f"{describe_operator_file(hidden)}. To use that value, which must be a "
+        "token and not an op:// reference, remove every empty PMCP_AUTH_TOKEN.",
     )
 
 

@@ -605,7 +605,8 @@ def create_http_app(
     Args:
         mcp_server: The MCP Server instance to run.
         auth_token: If set, require ``Authorization: Bearer <token>`` on every /mcp request.
-            An empty or blank one is refused with ``ValueError``.
+            An empty or blank one is refused with ``ValueError`` when
+            ``auth_mode`` is unset or ``shared-secret``.
             Without it (and without another auth mode), /mcp serves only
             requests whose ``Host`` is a loopback name or address, or the host
             of one of ``allowed_origins``.

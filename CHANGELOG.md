@@ -57,7 +57,7 @@ Things 4.0.1 accepted that this release refuses, and defaults or output that cha
   - A resource link or embedded resource in a tool result can have a `pmcp://resource/...` URI, and an embedded resource that your `resources` policy denies arrives as a short text instead.
   - A server's answer whose `result` is not a JSON object is an error at once, not a timeout.
   - Redaction withholds more text.
-- **Code that embeds pmcp** needs new keywords, `is_outranked`, `can_list_tasks` and `set_start_check` where it overrides or fakes `ClientManager`, and `_lifecycle_lock` is no longer held while a server starts. A 1Password control variable your program sets late no longer reaches a server. `create_http_app` refuses an empty `auth_token`. [Steps](MIGRATING.md#code-that-embeds-pmcp)
+- **Code that embeds pmcp** needs new keywords, `is_outranked`, `can_list_tasks` and `set_start_check` where it overrides or fakes `ClientManager`, and `_lifecycle_lock` is no longer held while a server starts. A 1Password control variable your program sets late no longer reaches a server. `create_http_app` refuses an empty `auth_token` when `auth_mode` is unset or `shared-secret`. [Steps](MIGRATING.md#code-that-embeds-pmcp)
 
 ### Added
 
@@ -94,7 +94,7 @@ Things 4.0.1 accepted that this release refuses, and defaults or output that cha
 - pmcp does not start when `PMCP_TRANSPORT` is not `stdio` or `http`, such as `HTTP` or `sse`. It used to serve stdio without a word. An empty value still counts as unset.
 - pmcp does not start over HTTP when `PMCP_AUTHORIZATION_SERVER_ISSUERS` is set but empty. It used to count as unset.
 - pmcp does not start over HTTP when `--auth-token` or the file that `--auth-token-file` names is empty, or when `PMCP_AUTH_TOKEN` has only white space in it. An empty `PMCP_AUTH_TOKEN`, which a Compose file can pass, still means no login. The gateway now logs one warning about that at the start, also on a loopback address, and says so if the empty variable hides a token in `~/.env` or your credential store. A gateway over stdio does not use the token, as before.
-- `create_http_app` refuses an empty or blank `auth_token` with `ValueError`.
+- `create_http_app` refuses an empty or blank `auth_token` with `ValueError` when `auth_mode` is unset or `shared-secret`.
 - When `--auth-token-file` cannot be read, the message gives the reason without repeating the argument.
 - A setting that stops the gateway before it is built, such as a `PMCP_PORT` that is not a number, is in `gateway.log` too. It was on stderr only. So is the notice that one of pmcp's own variables was ignored because it holds an `op://` reference.
 - `pmcp update` and `pmcp auth` use the policy file an exported `PMCP_POLICY` names, as the other commands do.

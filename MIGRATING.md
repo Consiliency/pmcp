@@ -720,15 +720,17 @@ not set it, does not stop the start.
 **What changed.** 4.0.1 started with such a token. Now pmcp exits 1 and names the option or the
 variable. An empty `PMCP_AUTH_TOKEN` still means that the gateway has no login, so it serves
 [only this computer](#an-http-gateway-without-a-login-serves-only-this-computer). New is one warning
-in the log at each start. It also says if the empty variable hides a token that you have in `~/.env`
-or in `~/.config/pmcp/pmcp.env`. A gateway over stdio does not use the token, and nothing changes
+in the log at each start, unless you use `-q` or `-l error`. It also says if the empty variable hides
+a value that you have in `~/.env` or in `~/.config/pmcp/pmcp.env`. A gateway over stdio does not use the token, and nothing changes
 for it.
 
 **What to do.** Give a real token, or leave the option or variable out if you want no login.
+With `--auth-mode resource-server`, which does not use the token, leave it out: your login stays.
 4.0.1 accepts both, so do it before the upgrade:
 
 ```bash
 (umask 077; openssl rand -hex 32 > ~/.pmcp-token)
+chmod 600 ~/.pmcp-token
 pmcp --transport http --auth-token-file ~/.pmcp-token
 ```
 
@@ -748,7 +750,7 @@ Look in the service and in your own files, and add the files that the service's
 
 ```bash
 systemctl --user cat pmcp | grep -E 'PMCP_TRANSPORT|PMCP_AUTHORIZATION_SERVER_ISSUERS'
-grep -nE 'PMCP_(TRANSPORT|AUTHORIZATION_SERVER_ISSUERS)=' ~/.env ~/.config/pmcp/pmcp.env 2>/dev/null
+grep -nE 'PMCP_(TRANSPORT|AUTHORIZATION_SERVER_ISSUERS) *=' ~/.env ~/.config/pmcp/pmcp.env 2>/dev/null
 ```
 
 **What changed.** 4.0.1 served stdio for an unknown transport, so nothing listened on the
@@ -2341,8 +2343,8 @@ in an error.
 - `OP_SERVICE_ACCOUNT_TOKEN` and the other 1Password control variables no longer
   reach a server when your program sets them after pmcp loaded its environment. Put
   the value in that server's own `env`.
-- `create_http_app` raises `ValueError` for an empty or blank `auth_token`. Pass a token, or
-  `None` for no login.
+- `create_http_app` raises `ValueError` for an empty or blank `auth_token` when `auth_mode` is
+  unset or `shared-secret`. Pass a token, or `None` for no login.
 
 ### Optional: tool names without dots
 

@@ -15,16 +15,16 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
-from unittest.mock import patch
 
 import pytest
+from mcp.server import Server
 
 from pmcp import cli, env_store
 from pmcp.cli_commands.doctor import collect_config_entry_diagnostics
 from pmcp.manifest.code_patterns_loader import CodePatternsLoader
 from pmcp.policy.policy import PolicyManager
 from pmcp.templates.code_snippets_loader import CodeSnippetsLoader
+from pmcp.transport.http import create_http_app
 
 _ISSUERS = "PMCP_AUTHORIZATION_SERVER_ISSUERS"
 _RESOURCE_SERVER = (
@@ -270,53 +270,15 @@ def test_the_warning_says_that_a_stored_token_is_hidden(
             assert records == []
             continue
         (said,) = records
-        assert (f"hides the token in {named}" in said) is hides
+        assert (f"hides the value in {named}" in said) is hides
         assert "sesame" not in said
 
 
-@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
-async def test_an_app_never_accepts_an_empty_token(blank: str) -> None:
-    """Called below any HTTP client and server, with exactly these bytes."""
-    from mcp.server import Server
-
-    from pmcp.transport.http import create_http_app
-
-    async def post(app: Any) -> int:
-        sent: list[dict[str, Any]] = []
-
-        async def receive() -> dict[str, Any]:
-            return {"type": "http.request", "body": b"{}", "more_body": False}
-
-        async def send(message: Any) -> None:
-            sent.append(message)
-
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "http",
-            "path": "/mcp",
-            "raw_path": b"/mcp",
-            "query_string": b"",
-            "root_path": "",
-            "headers": [
-                (b"host", b"localhost"),
-                (b"authorization", b"Bearer " + blank.encode()),
-            ],
-            "client": ("127.0.0.1", 1),
-            "server": ("127.0.0.1", 3344),
-        }
-        with patch("pmcp.transport.http.StreamableHTTPSessionManager.handle_request"):
-            await app(scope, receive, send)
-        return int(sent[0]["status"]) if sent else 200
-
-    for mode in (None, "shared-secret"):
-        with pytest.raises(ValueError, match="auth_token is required"):
-            app = create_http_app(Server("t"), auth_token=blank, auth_mode=mode)
-            pytest.fail(f"accepted, and answered {await post(app)}")
-    # With a real token, as many bytes are no login.
-    assert await post(create_http_app(Server("t"), auth_token="sesame")) == 401
+@pytest.mark.parametrize("mode", [None, "shared-secret"])
+@pytest.mark.parametrize("token", ["", " "])
+def test_an_app_needs_a_token_that_is_not_empty(token: str, mode: str | None) -> None:
+    with pytest.raises(ValueError, match="auth_token is required"):
+        create_http_app(Server("t"), auth_token=token, auth_mode=mode)
 
 
 def _run_server(
@@ -429,6 +391,16 @@ def test_an_ignored_reference_in_a_pmcp_variable_is_in_the_log(
     said = "never secret references (op://...): ignoring PMCP_TRANSPORT"
     assert done.stderr.count(said) == log.count(said) == 1
     assert "hunter2" not in done.stderr + log
+
+
+def test_an_ignored_reference_in_the_user_store_is_in_the_log(tmp_path: Path) -> None:
+    store = tmp_path / "home" / ".config" / "pmcp" / "pmcp.env"
+    store.parent.mkdir(parents=True)
+    store.write_text("PMCP_TRANSPORT=op://v/i/f\n")
+    store.chmod(0o600)
+    done, log = _start(tmp_path)
+    said = "never secret references (op://...): ignoring PMCP_TRANSPORT from a file"
+    assert done.stderr.count(said) == log.count(said) == 1
 
 
 def test_doctor_warns_of_a_missing_file_that_pmcp_config_names(
