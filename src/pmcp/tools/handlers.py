@@ -759,6 +759,15 @@ class _GatewayToolSpec(NamedTuple):
     name: str
     input_model: type[BaseModel] | None
     description: str
+    #: Mark the tool with ``ALWAYS_LOAD_META``. Only for the few that every use
+    #: of pmcp starts with: each costs context in every Claude Code session.
+    always_load: bool = False
+
+
+#: Claude Code's documented per-tool key: it loads this tool's definition at the
+#: start of a session instead of behind its tool search
+#: (https://code.claude.com/docs/en/mcp#per-tool-alwaysload).
+ALWAYS_LOAD_META = {"anthropic/alwaysLoad": True}
 
 
 # The single source of each gateway tool's advertised inputSchema is the
@@ -768,6 +777,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
     _GatewayToolSpec(
         name="gateway.catalog_search",
         input_model=CatalogSearchInput,
+        always_load=True,
         description=(
             "Search online tools for compact capability cards. Filter by "
             "server, tags or risk level. Set include_offline=true to include "
@@ -780,6 +790,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
     _GatewayToolSpec(
         name="gateway.describe",
         input_model=DescribeInput,
+        always_load=True,
         description=(
             "Get an argument summary with names, types, required flags and "
             "available tool metadata. This may connect the server. Cached "
@@ -790,6 +801,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
     _GatewayToolSpec(
         name="gateway.invoke",
         input_model=InvokeInput,
+        always_load=True,
         description=(
             "Invoke a downstream tool. PMCP checks required argument keys; it "
             "does not fully validate downstream argument or output schemas. "
@@ -871,6 +883,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
     _GatewayToolSpec(
         name="gateway.request_capability",
         input_model=CapabilityRequestInput,
+        always_load=True,
         description=(
             "Describe a task in plain language, such as 'search Slack messages'. "
             "PMCP can check for local CLIs and suggest servers without starting "
@@ -1029,6 +1042,7 @@ def _derived_gateway_tools() -> tuple[Tool, ...]:
             name=spec.name,
             description=spec.description,
             input_schema=input_schema_for(spec.input_model),
+            _meta=dict(ALWAYS_LOAD_META) if spec.always_load else None,
         )
         for spec in _GATEWAY_TOOL_SPECS
     )
