@@ -8509,18 +8509,7 @@ class GatewayTools:
         )
 
     async def update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
-        """gateway.update_server - Update a subordinate MCP package and restart it."""
-        answer = await self._update_server(input_data)
-        # A package given as an address may hold a login. Only here, on the way
-        # out: the update itself and the descriptions cache need the name.
-        name = answer.package_name
-        if name is not None:
-            answer.package_name = _without_login(name)
-            answer.message = answer.message.replace(name, answer.package_name)
-        return answer
-
-    async def _update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
-        """`update_server`, with the package's name as the entry has it.
+        """gateway.update_server - Update a subordinate MCP package and restart it.
 
         The probe below is a 60-second await, and the config is re-resolved
         after it before anything restarts. Two DIFFERENT things happen to the
@@ -8550,6 +8539,17 @@ class GatewayTools:
         done here; it would mean threading a frozen env through ClientManager,
         which is a separate concern from this TOCTOU.
         """
+        answer = await self._update_server(input_data)
+        # A package given as an address may hold a login. Only here, on the way
+        # out: the update itself and the descriptions cache need the name.
+        name = answer.package_name
+        if name is not None:
+            answer.package_name = _without_login(name)
+            answer.message = answer.message.replace(name, answer.package_name)
+        return answer
+
+    async def _update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
+        """`update_server`, with the package's name as the entry has it."""
         parsed = UpdateServerInput.model_validate(input_data)
         server_name = parsed.server_name
 
