@@ -247,6 +247,7 @@ from pmcp.remote_auth import (
     collect_remote_header_env_vars,
     resolve_remote_headers,
 )
+from pmcp.uv_command import is_version, uvx_run_args
 from pmcp.types import (
     ArgInfo,
     AuthState,
@@ -849,6 +850,10 @@ def _detect_effective_version_pin(
         if raw is not None and "==" in raw:
             _, _, version = raw.partition("==")
             return version or None
+        # The other way uvx takes a version: `pkg@1.2.3`.
+        _, _, version = (raw or "").partition("@")
+        if version != "latest" and is_version(version):
+            return version
     if package_type == "docker":
         raw_image = _docker_image_arg(args)
         if raw_image is None:
@@ -8594,7 +8599,12 @@ class GatewayTools:
         package_type, package_name = detect_package_type(
             command, args, server_env, server_cwd
         )
-        if package_type == "unknown" or not package_name:
+        uvx_args = uvx_run_args(args) if command == "uvx" else None
+        if (
+            package_type == "unknown"
+            or not package_name
+            or (command == "uvx" and uvx_args is None)
+        ):
             # Name the actual command line. Without it, a server launched as
             # `npm run mcp` reads "could not determine package manager" and
             # then "Supported managers: npm (npx)" -- which looks like a
@@ -8652,6 +8662,11 @@ class GatewayTools:
             update_cmd = ["cargo", "install", package_name]
         elif package_type == "docker":
             update_cmd = ["docker", "pull", f"{package_name}:latest"]
+        elif uvx_args is not None:
+            # As the entry starts it: `--with`, `--python` or `--from` decide
+            # whether it runs at all. uvx refuses a second `--refresh`.
+            refresh = ["--refresh"] if "--refresh" not in uvx_args else []
+            update_cmd = ["uvx", *refresh, *uvx_args, "--help"]
         else:
             update_cmd = ["uvx", "--refresh", package_name, "--help"]
 
@@ -8723,7 +8738,9 @@ class GatewayTools:
         if not ok:
             # Exact-value redaction BEFORE the slice (plan 3.7): a cut value
             # must not survive half-shown.
-            short_output = redact_registered(output)[-300:] if output else "no output"
+            # uvx may name an index or git address of the entry, with its login.
+            shown = sanitize_auth_diagnostic(redact_registered(output), max_length=None)
+            short_output = shown[-300:] or "no output"
             return UpdateServerOutput(
                 ok=False,
                 server=server_name,

@@ -6223,6 +6223,10 @@ class TestUpdateServerVersionRepair:
         # pypi/uvx inline == pin.
         assert detect("pypi", "uvx", ["srv==1.2.3"], None, None) == "1.2.3"
         assert detect("pypi", "uvx", ["srv"], None, None) is None
+        assert detect("pypi", "uvx", ["srv@1.2.3"], None, None) == "1.2.3"
+        assert detect("pypi", "uvx", ["--from", "srv@1.2", "x"], None, None) == "1.2"
+        assert detect("pypi", "uvx", ["srv@latest"], None, None) is None
+        assert detect("pypi", "uvx", ["--with", "a@1.2", "srv"], None, None) is None
 
         # Consiliency/pmcp#182: identity and pin must read the SAME uvx token.
         #

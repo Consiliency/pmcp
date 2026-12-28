@@ -546,7 +546,7 @@ def test_sqlite_runs_with_version_1_of_the_mcp_package(
         return await tools.update_server({"server_name": "sqlite"})
 
     assert _run(project, update).package_name == line[3]
-    assert probes == [["uvx", "--refresh", line[3], "--help"]]
+    assert probes == [["uvx", "--refresh", *line[1:4], "--help"]]
     # The policy: both packages can be denied; an allowlist stops no catalog server.
     for lists, refused in {
         "denylist: [mcp-server-sqlite]": True,

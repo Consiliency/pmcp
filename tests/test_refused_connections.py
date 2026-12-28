@@ -432,9 +432,11 @@ def test_a_start_that_ends_before_the_server_forgets_it_too(
             assert status is not None
             found.append(status.refusal_advice)
             monkeypatch.delenv("MY_KEY", raising=False)
-        return found
+        status.refusal_advice = "old"
+        manager._record_unavailable("own", "timeout")
+        return [*found, status.refusal_advice]
 
-    assert _run(Path.cwd(), scenario) == [_key_advice(401, "MY_KEY"), None]
+    assert _run(Path.cwd(), scenario) == [_key_advice(401, "MY_KEY"), None, None]
 
 
 def test_a_valid_server_without_tools_stays_connected(server: StandIn) -> None:
