@@ -2332,7 +2332,7 @@ def _base_pass_finds(text: str) -> Iterator[bool]:
     `QUERY_SECRET_KEYS`. Not the fragment, which it drops whatever it holds."""
     for match in _counted(URL_RE.finditer(text)):
         address, _, query = match.group().partition("#")[0].partition("?")
-        yield "@" in address.partition("://")[2].partition("/")[0].lstrip("@")
+        yield "@" in address.partition("://")[2].partition("/")[0]
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
             yield bool(value) and unquote(key).lower() in QUERY_SECRET_KEYS
@@ -2363,9 +2363,8 @@ def _holds_a_named_secret(value: str, *, base_reads: bool = True) -> bool:
                     plain = set(_nested_pairs(value))
                 if pair not in plain or _names_a_secret(*pair):
                     return True
-        if decoded != value and "://" in decoded:
-            if any(_base_pass_finds(decoded)):
-                return True
+        if "://" in decoded and any(_base_pass_finds(decoded)):
+            return True
         if decoded == read:
             return False
         read = decoded

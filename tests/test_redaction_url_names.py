@@ -106,6 +106,9 @@ def test_the_plain_names_count_in_a_relative_url_in_a_value() -> None:
 def test_an_encoded_url_behind_an_escape() -> None:
     for url in ("/f?sig=quokka", "https://h.test/f?sig=quokka"):
         _assert_withheld(f"x\n{_encoded(url, 1)}\nend", "x", "end")
+        x = {"t": f"x\n{_encoded(url, 1)}\nend"}
+        result = PolicyManager().process_output(x, redact=True)["result"]
+        assert result == {"t": "x\n[REDACTED]\nend"}
     # the slashes can stay as they are
     _assert_withheld("x https%3A//h.test/f%3Fsig%3Dquokka end", "x", "end")
 
@@ -395,7 +398,7 @@ COSTLY: dict[str, Callable[[int], str]] = {
     "one encoded URL": lambda n: _encoded("https://h.test/f?" + "a=1&" * 4 * n, 1),
     "encoded slashes": lambda n: "%2F" * 8 * n,
     "brackets": lambda n: "/go?to=%2F(a)" + "?(a)" * 4 * n,
-    "file names": lambda n: "/go?to=a" + ".php?a" * 4 * n,
+    "file names": lambda n: "/go?to=a" + ".php?a=1" * 3 * n,
 }
 
 

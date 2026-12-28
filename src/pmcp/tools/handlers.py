@@ -340,7 +340,6 @@ from pmcp.secret_refs import (
 )
 from pmcp.secret_registry import (
     redact_registered,
-    redact_registered_in,
     redact_registered_in_place,
 )
 from pmcp.waits import bounded_wait
@@ -9436,9 +9435,7 @@ class GatewayTools:
             task_data["status_message"] = self._policy_manager.redact_secrets(
                 task_data["status_message"]
             )
-        clean = self._policy_manager.redact_fields(
-            redact_registered_in(task_data.get("raw", {}))
-        )
+        clean = self._policy_manager.redact_fields(task_data.get("raw", {}))
         task_data["raw"] = resources.address(clean) if resources.uris else clean
         return McpTaskInfo.model_validate(task_data)
 
