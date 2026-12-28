@@ -11,6 +11,7 @@ import json
 import os
 import stat
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ import pytest
 
 from pmcp.client.manager import ClientManager
 from pmcp.manifest import installer
+from pmcp.manifest.loader import ServerConfig
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
 from tests._timing import eventually
@@ -74,7 +76,8 @@ class Npx:
         return path.read_text().splitlines() if path.exists() else []
 
     def alive(self) -> list[str]:
-        """Which of the processes it started still run."""
+        """Which of the processes it started still run. A killed one may take a
+        moment to end; one that was left behind would run for 300 seconds."""
 
         def runs(pid: str) -> bool:
             try:
@@ -83,7 +86,12 @@ class Npx:
                 return False
             return state.split()[0] != "Z"
 
-        return [pid for pid in self.lines("pids") if runs(pid)]
+        until = time.monotonic() + 10
+        while (left := [pid for pid in self.lines("pids") if runs(pid)]) and (
+            time.monotonic() < until
+        ):
+            time.sleep(0.02)
+        return left
 
 
 @pytest.fixture
@@ -187,6 +195,9 @@ NEVER = {
     "is silent": "time.sleep(300)",
     "reads and does not answer": "serve(lambda message: None)",
     "says it runs": 'print("Server running on stdio", flush=True)\ntime.sleep(300)',
+    "answers something else": (
+        'say({"jsonrpc": "2.0", "id": 1, "result": {}})\ntime.sleep(300)'
+    ),
     "repeats the request": "print(sys.stdin.readline(), flush=True)\ntime.sleep(300)",
 }
 
@@ -279,7 +290,38 @@ def test_a_cancelled_installation_leaves_nothing(tmp_path: Path, npx: Npx) -> No
 
 @pytest.mark.parametrize(
     ("command", "asked"),
-    [("npx", True), (r"C:\\node\\npx.cmd", True), ("uvx", False), ("node", False)],
+    [("npx", True), ("npx.cmd", True), ("uvx", False), ("node", False)],
 )
-def test_only_npx_is_asked(command: str, asked: bool) -> None:
-    assert installer._runs_npx(command) is asked
+def test_only_npx_is_asked(
+    tmp_path: Path, npx: Npx, monkeypatch: pytest.MonkeyPatch, command: str, asked: bool
+) -> None:
+    monkeypatch.setattr(installer, "UVX_STARTUP_SECONDS", 0.5)
+    npx.runs(
+        "import select\n"
+        'note("asked", str(bool(select.select([sys.stdin], [], [], 0.5)[0])))\n'
+        'print("Server running on stdio", flush=True)\n'
+        "serve()"
+    )
+    program = npx.directory / "npx"
+    program = program.rename(npx.directory / command)
+    server = ServerConfig(
+        name="quiet",
+        description="A stand-in",
+        keywords=["quiet"],
+        install={"linux": [str(program), "quiet"]},
+        command=str(program),
+        args=["quiet"],
+        requires_api_key=False,
+    )
+
+    async def scenario(tools: GatewayTools) -> None:
+        manager = installer.get_job_manager()
+        job = manager.get_job(await manager.start_install(server, "linux"))
+        assert job is not None
+        await eventually(lambda: job.status == "server_ready" and npx.lines("asked"))
+        assert npx.lines("asked") == [str(asked)]
+        assert (job.answered is not None) is asked
+        assert await manager.cancel_job(job.id)
+
+    _run(tmp_path, scenario)
+    assert npx.alive() == []
