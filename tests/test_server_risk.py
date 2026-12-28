@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any
 
 import pytest
 import yaml
@@ -22,9 +22,8 @@ from pmcp.config.loader import (
 )
 from pmcp.manifest import loader
 from pmcp.manifest.loader import load_manifest
-from pmcp.types import LocalMcpServerConfig, RiskKind, ServerRisk
+from pmcp.types import RISK_KINDS, LocalMcpServerConfig, ServerRisk
 
-KINDS = get_args(RiskKind)
 HOW_TO = (
     'add `risk: {can: [...], why: "It ..."}` to it in manifest.yaml; '
     '"Decide What the Server Can Do" in CONTRIBUTING.md says how to decide'
@@ -90,8 +89,8 @@ def _problem(name: str, entry: dict[str, Any]) -> str | None:
     if not isinstance(risk, dict) or set(risk) != {"can", "why"}:
         return f"{name} does not say what it can do: {HOW_TO}"
     can, why = risk["can"], risk["why"]
-    if not isinstance(can, list) or any(kind not in KINDS for kind in can):
-        return f"{name}: `can` takes only {', '.join(KINDS)}; {HOW_TO}"
+    if not isinstance(can, list) or any(kind not in RISK_KINDS for kind in can):
+        return f"{name}: `can` takes only {', '.join(RISK_KINDS)}; {HOW_TO}"
     if len(set(can)) != len(can):
         return f"{name}: `can` names something twice"
     if not (
@@ -120,7 +119,7 @@ def test_the_marked_servers_are_exactly_these() -> None:
     assert not changed, (
         "What these servers can do is not what MARKED says. If the change is meant, "
         "make it here too and give the reason in the pull request: "
-        f"{sorted(changed)}. The kinds stand in this order: {', '.join(KINDS)}."
+        f"{sorted(changed)}. The kinds stand in this order: {', '.join(RISK_KINDS)}."
     )
 
 

@@ -13,7 +13,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal, cast
 
 import yaml
 
@@ -36,7 +36,7 @@ from pmcp.validation import (
     is_valid_package_version,
     parse_package_spec,
 )
-from pmcp.types import RiskKind, ServerRisk
+from pmcp.types import RISK_KINDS, ServerRisk
 
 logger = quiet_during_attribution(__name__)
 
@@ -2223,17 +2223,16 @@ def _parse_risk(name: object, raw: Any) -> ServerRisk:
     A form pmcp does not know is an error, not "no risk": the file ships with
     pmcp, so only a mistake in it can get here, and a test reads it first.
     """
-    kinds = get_args(RiskKind)
     if (
         not isinstance(raw, dict)
         or set(raw) != {"can", "why"}
         or not isinstance(raw["can"], list)
-        or any(kind not in kinds for kind in raw["can"])
+        or any(kind not in RISK_KINDS for kind in raw["can"])
         or not isinstance(raw["why"], str)
     ):
         raise ValueError(
             f"The 'risk' of {_server_label(name)} in pmcp's own catalog must have "
-            f"'can', a list of {', '.join(kinds)}, and 'why', a text, and nothing else"
+            f"'can', a list of {', '.join(RISK_KINDS)}, and 'why', a text, and nothing else"
         )
     return ServerRisk(can=raw["can"], why=raw["why"])
 

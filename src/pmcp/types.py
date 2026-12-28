@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import Enum
 import math
 import re
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     AliasChoices,
@@ -647,6 +647,7 @@ class CredentialFallback:
 #: wide access to the files or the system of the computer pmcp runs on, to real
 #: devices, or to a browser that can use the user's own logins.
 RiskKind = Literal["send", "spend", "delete", "computer"]
+RISK_KINDS: tuple[str, ...] = get_args(RiskKind)
 
 
 @dataclass(frozen=True)
