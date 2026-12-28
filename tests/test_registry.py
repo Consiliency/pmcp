@@ -119,7 +119,7 @@ class _Session:
     async def __aexit__(self, *args: object) -> None:
         return None
 
-    def get(self, url: str) -> _Response:
+    def get(self, url: str, **_: object) -> _Response:
         self._calls.append(url)
         return _Response(self._pages.pop(0))
 
@@ -162,7 +162,7 @@ async def test_fetch_registry_servers_timeout_returns_diagnostic(monkeypatch) ->
         async def __aexit__(self, *args: object) -> None:
             return None
 
-        def get(self, url: str) -> _Response:
+        def get(self, url: str, **_: object) -> _Response:
             raise TimeoutError("network unavailable")
 
     def failing_session(**_: object) -> _FailingSession:
@@ -222,7 +222,7 @@ async def test_fetch_registry_servers_coalesces_in_process_callers(monkeypatch) 
     calls: list[str] = []
 
     class _SlowSession(_Session):
-        def get(self, url: str) -> _Response:
+        def get(self, url: str, **_: object) -> _Response:
             calls.append(url)
             return _Response(RECORDED_PAYLOAD)
 

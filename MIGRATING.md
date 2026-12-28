@@ -581,6 +581,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use `square` or `line` from the catalog, or have a server of that name in an MCP config or manifest overlay | [`square` and `line`](#the-square-and-line-catalog-servers-get-their-key) |
 | have a `packages.denylist`, or a version in either package list | [package lists](#package-lists-in-the-policy-apply-to-every-start), [`uvx`](#the-packages-denylist-also-covers-uvx) |
 | let agents register servers from the MCP Registry | [npm only](#only-npm-packages-can-be-registered) |
+| let agents search the MCP Registry with `gateway.search_registry` | [search words are sent](#gatewaysearch_registry-sends-its-search-words-to-the-registry) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
 | have a `resources` deny pattern (4.0.x only) | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
 | use a host or script that adds arguments of its own | [undeclared arguments](#gateway-tools-refuse-arguments-they-do-not-declare) |
@@ -2051,6 +2052,35 @@ registry, add it to `~/.mcp.json` with its own command, such as `uvx`.
 
 **How to verify.** `gateway.search_registry` shows `registry_type` for each result. A
 registration of an `npm` one works as before.
+
+### `gateway.search_registry` sends its search words to the registry
+
+**Am I affected?** You are if agents use `gateway.search_registry` and what they search for
+must not leave your computer.
+
+**What changed.** 4.0.1 read the first five pages of the MCP Registry and searched those on
+your computer, so it did not find most servers. Now up to five words of the query go to the
+registry, which looks for them in the names of all servers. pmcp takes ordinary words only
+and stops at the first path, assignment or address in the query, but a secret that is an
+ordinary word is sent like any other. Registering a server, and the other tools that show
+registry servers, send no search words.
+
+If you switched on a private registry (`PMCP_REGISTRY_ALLOW_PRIVATE` or
+`allowPrivateRegistry`) and `PMCP_REGISTRY_PRIVATE_ENDPOINT` is missing or not usable, 4.0.1
+read the public registry. Now pmcp reads none, and the search refuses.
+
+**What to do.** With a private registry, set its address, or switch it off. Otherwise
+nothing, or deny the tool in your policy:
+
+<!-- snippet: policy -->
+```yaml
+gateway_tools:
+  denylist:
+    - gateway.search_registry
+```
+
+**How to verify.** The answer lists the words in `searched_words`; they are sent unless you
+have a registry cache file. `truncated` and `note` say when servers can be missing.
 
 ### Auth URLs with port 0 or a loopback name are refused
 

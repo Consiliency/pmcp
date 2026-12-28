@@ -680,7 +680,7 @@
     "type": "integer"
    },
    "query": {
-    "description": "Natural language description of the capability needed",
+    "description": "One to five words that a server's name can contain, for example 'weather'. They are sent to the MCP Registry",
     "minLength": 1,
     "type": "string"
    }
