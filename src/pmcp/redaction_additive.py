@@ -2112,7 +2112,6 @@ _REWRITTEN_URL_RE = re.compile(r"https?://")
 
 #: The name of a pair and its `=`.
 _PAIR_NAME = r"[\w.%\[\]~-]{1,64}=(?!=)"
-_ONE_PAIR_RE = re.compile(_PAIR_NAME)
 _TWO_PAIRS_RE = re.compile(rf"{_PAIR_NAME}[^&?#]*&(?:amp;)?{_PAIR_NAME}")
 #: A pair without a `:`, which `a.ok?x=1:0` in code has.
 _PAIR_WITHOUT_COLON_RE = re.compile(rf"{_PAIR_NAME}[^&?#:]*(?:[&?#]|\Z)")
@@ -2122,7 +2121,6 @@ _LITERAL_PAIR_RE = re.compile(rf"{_PAIR_NAME}[^(\[\\{{$.]")
 _FILE_OR_HOST_END_RE = re.compile(r"[\w-]\.[A-Za-z][A-Za-z0-9]{1,5}(?::[0-9]{2,5})?\Z")
 #: What a regular expression has and a path has not.
 _PATTERN_SYNTAX_RE = re.compile(r"[\\^|*+]|\(\?")
-_OPENING = {")": "(", "]": "[", "}": "{"}
 
 
 def _follows_an_address(head: str) -> bool:
@@ -2135,26 +2133,23 @@ def _follows_an_address(head: str) -> bool:
     )
 
 
-def _pairs_follow(run: str, start: int, mark: int, *, whole: bool = False) -> bool:
+def _pairs_follow(run: str, start: int, mark: int) -> bool:
     """Does the text around the `?` or `#` at ``mark`` show that it opens a
     query, where ``run[start:mark]``, the text before it, does not alone? See
-    `_queries`. ``whole``: ``run`` is all of a query value, so a word before the
-    mark is a relative link and no prose."""
+    `_queries`."""
     head = run[start:mark]
     if not head:
         return False
-    if head[-1] in _OPENING:
+    if head[-1] in ")]}":
         return (
             "/" in head
-            and _OPENING[head[-1]] in head
             and _LITERAL_PAIR_RE.match(run, mark + 1) is not None
             and _PATTERN_SYNTAX_RE.search(head) is None
         )
     if not (head[-1].isalnum() or head[-1] in "_-"):
         return False
     return (
-        (whole and _ONE_PAIR_RE.match(run, mark + 1) is not None)
-        or "mailto:" in head.lower()
+        "mailto:" in head.lower()
         or _TWO_PAIRS_RE.match(run, mark + 1) is not None
         or (
             _FILE_OR_HOST_END_RE.search(head[-16:]) is not None
@@ -2163,9 +2158,9 @@ def _pairs_follow(run: str, start: int, mark: int, *, whole: bool = False) -> bo
     )
 
 
-def _opens_a_query(run: str, mark: int, *, whole: bool = False) -> bool:
+def _opens_a_query(run: str, mark: int) -> bool:
     """Does the first `?` or `#` of ``run``, at ``mark``, open a query?"""
-    return _follows_an_address(run[:mark]) or _pairs_follow(run, 0, mark, whole=whole)
+    return _follows_an_address(run[:mark]) or _pairs_follow(run, 0, mark)
 
 
 #: A fragment that can hold a pair.
@@ -2194,8 +2189,8 @@ def _after_semicolons(pair: str) -> Iterator[tuple[int, str]]:
 
 #: A URL that is percent-encoded as a whole, however often, or `mailto:`.
 _ENCODED_URL_RE = re.compile(
-    r"(?<![A-Za-z0-9%])(?:(?:[a-z][a-z0-9+.-]{1,15}%(?:25)*3A)?%(?:25)*2F"
-    r"|[a-z][a-z0-9+.-]{1,15}%(?:25)*3A//|mailto%(?:25)*3A)[^\s\"'<>&`\\|,;]*",
+    r"(?<!\\)(?:(?:[a-z][a-z0-9+.-]{1,15}%(?:25)*3A)?%(?:25)*2F"
+    r"|[a-z][a-z0-9+.-]{1,15}%(?:25)*3A//|mailto%(?:25)*3A)[^\s\"'<>&`\\|,;?#\]}]*",
     re.IGNORECASE,
 )
 
@@ -2250,10 +2245,11 @@ def _up_to_an_escape(text: str) -> str:
     return text[: escape.start()] if escape else text
 
 
-#: A quoted word behind the `=` of a name. Not `">text<` or `", "next": "`,
+#: The last name of a URL and a value in quotes. Not `">text<` or `" + x + "`,
 #: where the quote closes the string that the URL stands in.
 _QUOTED_VALUE_RE = re.compile(
-    r"(?<==)(?P<quote>[\"'])(?P<value>[A-Za-z0-9][A-Za-z0-9._~+/=%-]{2,})(?P=quote)"
+    r"[?&](?P<pair>[\w.-]{1,64}=(?P<quote>[\"'])(?P<value>[A-Za-z0-9][^\"'<>\\\n]*)"
+    r"(?P=quote))"
 )
 
 
@@ -2278,10 +2274,8 @@ def _query_value_spans(
     backslash."""
     work(2 * len(text))
     spans: list[tuple[int, int]] = []
-    read: list[tuple[int, int]] = []
     for position, query, rewritten_from in _queries(text):
         in_a_string = position > string_start
-        read.append((position, position + len(query)))
         base_reads = rewritten_from is None or position <= rewritten_from
         for pair in query.split("&"):
             key, _, value = pair.partition("=")
@@ -2324,42 +2318,24 @@ def _query_value_spans(
                 if "+" in shown and _plus_text_is_secret(shown, covers, rewritten):
                     spans.append((position, position + len(name)))
             position += len(pair) + 1
-        # `?token="x"`: a quote ends the URL, and the value stands behind it
-        quoted = (
-            _QUOTED_VALUE_RE.match(text, position - 1) if key and not value else None
-        )
-        if quoted is not None and (
-            unquote(key).lower() in QUERY_SECRET_KEYS
-            or _names_a_secret(key, quoted["value"], nested=True)
-        ):
-            spans.append(quoted.span("value"))
     if "%" in text:
-        read.sort()
         for match in _counted(_ENCODED_URL_RE.finditer(text)):
-            i = bisect.bisect_right(read, (match.start(), len(text))) - 1
-            if i >= 0 and match.start() < read[i][1]:
-                continue  # judged with its query
             url = match.group().rstrip(").")
             if _holds_a_named_secret(url):
                 spans.append((match.start(), match.start() + len(url)))
     return spans
 
 
-def _base_pass_finds(text: str) -> Iterator[tuple[str, str]]:
-    """What the base pass withholds in the `http(s)://` URLs of ``text`` by its
-    own two rules: a login in the address, and the value of a name in
+def _base_pass_finds(text: str) -> Iterator[bool]:
+    """True for each value that the base pass withholds in the `http(s)://` URLs
+    of ``text`` by its own two rules: a login in the address, and a name in
     `QUERY_SECRET_KEYS`. Not the fragment, which it drops whatever it holds."""
-    if "://" not in text:
-        return
     for match in _counted(URL_RE.finditer(text)):
-        address, mark, query = match.group().partition("#")[0].partition("?")
-        login, at, _ = address.partition("://")[2].partition("/")[0].rpartition("@")
-        if login:
-            yield at, login
-        for pair in query.split("&") if mark else ():
+        address, _, query = match.group().partition("#")[0].partition("?")
+        yield "@" in address.partition("://")[2].partition("/")[0].lstrip("@")
+        for pair in query.split("&"):
             key, _, value = pair.partition("=")
-            if value and unquote(key).lower() in QUERY_SECRET_KEYS:
-                yield key, value
+            yield bool(value) and unquote(key).lower() in QUERY_SECRET_KEYS
 
 
 def _holds_a_named_secret(value: str, *, base_reads: bool = True) -> bool:
@@ -2384,12 +2360,11 @@ def _holds_a_named_secret(value: str, *, base_reads: bool = True) -> bool:
         for pair in _nested_pairs(decoded):
             if _names_a_secret(*pair, nested=True):
                 if plain is None:
-                    plain = set(_nested_pairs(value, sure="%" in value))
+                    plain = set(_nested_pairs(value))
                 if pair not in plain or _names_a_secret(*pair):
                     return True
         if decoded != value and "://" in decoded:
-            finds = set(_base_pass_finds(decoded))
-            if finds and finds - set(_base_pass_finds(value)):
+            if any(_base_pass_finds(decoded)):
                 return True
         if decoded == read:
             return False
@@ -2403,7 +2378,7 @@ _VALUE_END_RE = re.compile(r"[?#]|https?://", re.IGNORECASE)
 _ADDRESS_RE = re.compile(r"https?://", re.IGNORECASE)
 
 
-def _nested_pairs(text: str, *, sure: bool = False) -> Iterator[tuple[str, str]]:
+def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
     """The query pairs with a value of the URLs in ``text``, a decoded query
     value. A query opens as in `_queries`, and a fragment as a query does. In it
     each `&` starts a pair, a `;` before a name too, and so does each `?` or `#`
@@ -2413,34 +2388,28 @@ def _nested_pairs(text: str, *, sure: bool = False) -> Iterator[tuple[str, str]]
     for a name can tell the two apart. So a value is given up to the next of them,
     up to the next address and up to the next `&`; the last two for the first
     `_MAX_DECODE_DEPTH` pairs inside another one only, so that many of them take
-    no longer.
-
-    ``sure``: only the queries after a path or a URL (`_follows_an_address`), and
-    only `&` between pairs."""
+    no longer."""
     if "?" not in text and "#" not in text:
         return
     for match in _counted(_URL_TEXT_RE.finditer(text)):
         run = match.group()
-        whole = len(run) == len(text)
         pairs: list[str] = []
         first = -1  # the first mark that opens a query
         start, mark = 0, run.find("?")
         while mark >= 0:
             known = _follows_an_address(run[start:mark])
-            if known or (
-                not sure and first < 0 and _pairs_follow(run, start, mark, whole=whole)
-            ):
+            if known or (first < 0 and _pairs_follow(run, start, mark)):
                 first = mark if first < 0 else first
                 pairs += run[mark + 1 :].split("&")
             if known:
                 break
             start, mark = mark + 1, run.find("?", mark + 1)
         end = first if first >= 0 else len(run)
-        fragment = -1 if sure else run.find("#", 0, end)
-        if fragment >= 0 and _opens_a_query(run, fragment, whole=whole):
+        fragment = run.find("#", 0, end)
+        if fragment >= 0 and _opens_a_query(run, fragment):
             pairs += run[fragment + 1 : end].split("&")
         for pair in pairs:
-            for _, piece in () if sure else _after_semicolons(pair):
+            for _, piece in _after_semicolons(pair):
                 key, _, inner = piece.partition("=")
                 alone = _VALUE_END_RE.split(inner, maxsplit=1)[0]
                 if inner:
@@ -2634,6 +2603,13 @@ def escape_view_spans(
                 raw, covers, string_start if string_start >= 0 else len(raw)
             )
         )
+        # The URL pass prints a marker between such a name and its value. In a
+        # view the quote can be an escaped one, which a marker must not free.
+        query_values.extend(
+            match.span("value")
+            for match in _counted(_QUOTED_VALUE_RE.finditer(raw))
+            if _keyword_sep_spans(match["pair"])
+        )
     if _AUTH_WORD_RE.search(raw) is not None:
         out.extend(_authorization_credential_spans(raw))
     for current, layers in _escape_views(raw):
@@ -2648,7 +2624,7 @@ def escape_view_spans(
                 for outer in reversed(layers):
                     start, end = outer.to_outer(start), outer.to_outer(end)
                 out.append((start, end, replacement))
-        if query_values is not None and ("%" in current or _may_hold_a_query(current)):
+        if query_values is not None and _may_hold_a_query(current):
             string_start = layers[-1].first_decoded(current, '"')
             for start, end in _query_value_spans(current, covers, string_start):
                 work(len(layers))

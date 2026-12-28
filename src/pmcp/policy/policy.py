@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import hashlib
+import itertools
 import json
 import locale
 import logging
@@ -501,13 +502,8 @@ def _every_pair(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return keep_every_entry([(key, item, False) for key, item in pairs])
 
 
-#: `_under_key`: the characters `json.dumps` escapes in ASCII text.
-_WITHOUT_ESCAPES = {
-    **dict.fromkeys(range(0x20), " "),
-    0x7F: " ",
-    ord('"'): "'",
-    ord("\\"): "/",
-}
+#: A string or another scalar of a JSON text, keys included.
+_JSON_TOKEN_RE = re.compile(r"\"[^\"\\]*(?:\\.[^\"\\]*)*\"|[^\s\"{}\[\],:]+")
 
 
 def _utf8(text: str) -> bytes:
@@ -1769,69 +1765,103 @@ class PolicyManager:
         return widen_over_escapes(text, spans)
 
     def redact_fields(self, value: Any) -> Any:
-        """``value``, JSON data, with every string and key redacted by
-        `redact_secrets`, in the shape it has. A string, or a list of them, is
-        also judged under its key, as in the JSON text of a tool result: the
-        key can be what makes it a secret. `process_output` reads that text as
-        one, and when redaction breaks it the whole result becomes a string."""
-        shown_keys: dict[str, str] = {}
+        """``value``, JSON data, with what `process_output` withholds in it. It
+        reads one text, and when redaction breaks that the whole result becomes a
+        string. Here each string and key is replaced on its own, so the containers
+        stay what they are."""
+        distinct: dict[str, int] = {}
+        judged: dict[tuple[str, str], str] = {}  # rows repeat their values
 
-        def walk(item: Any) -> Any:
-            if isinstance(item, str):
-                return self.redact_secrets(item)
+        def find_keys(item: Any) -> None:
+            for part in item.values() if isinstance(item, dict) else item:
+                if isinstance(part, (dict, list)):
+                    find_keys(part)
+            if isinstance(item, dict):
+                distinct.update(dict.fromkeys(item, 0))
+
+        def walk(item: Any, key: str = "") -> Any:
+            if isinstance(item, dict):
+                return keep_every_entry(
+                    [(shown[k], walk(v, k), shown[k] == k) for k, v in item.items()]
+                )
             if isinstance(item, list):
-                return [walk(part) for part in item]
-            if not isinstance(item, dict):
+                return [walk(p, "" if isinstance(p, list) else key) for p in item]
+            if next(number) in taken:
+                return REDACTED
+            if not isinstance(item, str):
                 return item
-            entries = []
-            for key, held in item.items():
-                if key not in shown_keys:
-                    shown_keys[key] = self.redact_secrets(key)
-                shown = shown_keys[key]
-                entries.append((shown, self._under_key(key, walk(held)), shown == key))
-            return keep_every_entry(entries)
+            key = key if _may_hold_a_key(key) else ""
+            if (key, item) not in judged:
+                held = self._as_shown_under(key, item) if key else item
+                judged[key, item] = self.redact_secrets(held)
+            return judged[key, item]
 
+        find_keys([value])
+        shown = self._shown_keys(distinct)
+        taken = self._scalars_the_patterns_take(value)
+        number = itertools.count()
         return walk(value)
 
-    def _under_key(self, key: str, value: Any) -> Any:
-        """``value``, whose strings are redacted, with what a rule withholds
-        because it stands under ``key``. Only a keyword or a configured pattern
-        reads a key."""
-        if isinstance(value, dict) or not (
-            self._configured_redaction_regexes or _may_hold_a_key(key)
-        ):
-            return value
-        # Without an escape in it, so that no rule can take half of one and
-        # break the text. Containers in a list are judged on their own.
-        parts = value if isinstance(value, list) else [value]
-        plain = [
-            part.translate(_WITHOUT_ESCAPES)
-            if isinstance(part, str)
-            else None
-            if isinstance(part, (list, dict))
-            else part
-            for part in parts
-        ]
-        text = json.dumps({key: plain if isinstance(value, list) else plain[0]})
+    def _as_shown_under(self, key: str, value: str) -> str:
+        """``value`` as a result shows it under ``key``, or the marker when
+        redaction breaks the JSON."""
+        text = self.redact_secrets(_output_text({key: value}), json_text=True)
+        try:
+            [held] = load_json(text, source="redacted field").values()
+        except ValueError:
+            return REDACTED
+        return str(held)
+
+    def _shown_keys(self, keys: dict[str, int]) -> dict[str, str]:
+        """How a result shows each of ``keys``, a JSON object."""
+        text = _output_text(keys)
         redacted = self.redact_secrets(text, json_text=True)
         if redacted == text:
-            return value
+            return {key: key for key in keys}
         try:
-            [held] = load_json(redacted, source="redacted field").values()
-        except ValueError:  # no JSON any more
-            return REDACTED
-        after = held if isinstance(held, list) else [held]
-        if len(after) != len(parts):
-            return REDACTED
-        # `redact_secrets` has read each string alone already.
-        clean = [
-            now
-            if now != was
-            and not (isinstance(was, str) and now == self.redact_secrets(was))
-            else part
-            for part, was, now in zip(parts, plain, after)
+            shown = load_json(
+                redacted,
+                source="redacted keys",
+                object_pairs_hook=lambda pairs: [key for key, _ in pairs],
+            )
+        except ValueError:
+            if len(keys) == 1:
+                return {key: self.redact_secrets(key) for key in keys}
+            return {k: v for key in keys for k, v in self._shown_keys({key: 0}).items()}
+        return dict(zip(keys, shown, strict=True))
+
+    def _scalars_the_patterns_take(self, value: Any) -> set[int]:
+        """Which scalars of ``value``, counted in order, a configured pattern
+        takes in the text of a result: a pattern can read a key, a bracket or the
+        next field too. A match inside one string is left to `redact_secrets`."""
+        if not self._configured_redaction_regexes:
+            return set()
+
+        def matches(view: str) -> list[Span]:
+            return [
+                (match.start(), match.end(), REDACTED)
+                for regex in self._configured_redaction_regexes
+                for match in regex.finditer(view)
+            ]
+
+        text = _output_text(value)
+        scalars = [
+            token.span()
+            for token in _JSON_TOKEN_RE.finditer(text)
+            if text[token.end() : token.end() + 1] != ":"
         ]
-        return clean if isinstance(value, list) else clean[0]
+        found = {(start, end) for start, end, _ in matches(text)}
+        found.update(*escaped_spans(text, [matches], after_keywords=False))
+        taken = set()
+        for start, end in found:
+            i = bisect.bisect_right(scalars, (start, 0))
+            i -= i > 0 and scalars[i - 1][1] > start
+            while i < len(scalars) and scalars[i][0] < end:
+                first, last = scalars[i]
+                if not (text[first] == '"' and first < start and end < last):
+                    taken.add(i)
+                i += 1
+        return taken
 
     def process_output(
         self,

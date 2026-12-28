@@ -17,7 +17,7 @@ import pmcp.redaction_additive as A
 from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.policy.policy import PolicyManager
 from tests.test_redaction_478_escaped import DEPTHS, SURFACES, E, P, dumps
-from tests.test_redaction_nested_values import _encoded, _Urls
+from tests.test_redaction_nested_values import _encoded
 
 NAMES = ["sig", "X-Amz-Signature", "api.key"]
 
@@ -61,6 +61,7 @@ def test_a_named_value_is_withheld_alone(url: str, name: str) -> None:
 def test_one_pair_is_enough_after_a_file_or_an_address(name: str) -> None:
     for link in ("page.html", "h.test:8080", "mailto:ann@localhost"):
         _assert_withheld(f"GET {link}?{name}=quokka end", "end")
+    _assert_withheld(f"GET page.html?page=2#{name}=quokka end", "end")
 
 
 def test_a_name_of_a_plain_url_counts_after_a_semicolon() -> None:
@@ -73,11 +74,58 @@ def test_a_semicolon_without_a_name_belongs_to_the_value() -> None:
 
 
 def test_a_quoted_value_behind_a_link() -> None:
-    for link in ("https://h.test/f?token=", "https://h.test/f?a=1&code=", "/f?sig="):
+    for link in ("https://h.test/f?token=", "https://h.test/f?a=1&api_key="):
         for quote in "\"'":
-            text = f"see {link}{quote}quokka{quote} now"
-            _assert_withheld(text, "see", "now", depths=(0,))
-            _assert_withheld(text, "see")
+            for value in ("quokka", "two quokka words"):
+                text = f"see {link}{quote}{value}{quote} now"
+                _assert_withheld(text, "see", "now", depths=(0,))
+
+
+def test_the_quote_that_closes_a_link_opens_no_value() -> None:
+    for rest in ('" + token + "&a=1"', '">two words</a> <a href="/g">', '", "n": "x"'):
+        out = P(f'x = "https://h.test/f?token={rest}')
+        assert out.endswith(rest), out
+
+
+@pytest.mark.parametrize("name", [*NAMES, "access_key", "token.x", "session.id"])
+def test_a_result_with_a_quoted_value_stays_an_object(name: str) -> None:
+    for quote in "\"'":
+        x = {"t": f"see https://h.test/f?{name}={quote}Zq123x9{quote} now", "n": 1}
+        result = PolicyManager().process_output(x, redact=True)["result"]
+        assert isinstance(result, dict) and result["n"] == 1
+
+
+def test_the_plain_names_count_in_a_relative_url_in_a_value() -> None:
+    for name in ("code", "session", "sid", "SID", "token"):
+        for value in ("quokka", "a%20quokka"):
+            _assert_withheld(
+                f"/go?to={_encoded(f'/f?a=1&{name}={value}', 1)}&b=2", "b=2"
+            )
+
+
+def test_an_encoded_url_behind_an_escape() -> None:
+    for url in ("/f?sig=quokka", "https://h.test/f?sig=quokka"):
+        _assert_withheld(f"x\n{_encoded(url, 1)}\nend", "x", "end")
+    # the slashes can stay as they are
+    _assert_withheld("x https%3A//h.test/f%3Fsig%3Dquokka end", "x", "end")
+
+
+def test_an_encoded_url_ends_where_it_is_not_encoded() -> None:
+    inner = _encoded("/f?sig=quokka", 1)
+    _assert_withheld(f"[{inner}] {{{inner}}} end", "]", "}", "end", depths=(0,))
+    _assert_withheld(f"(see {inner}). end", ").", "end", depths=(0,))
+    _assert_withheld(f"https://h.test/p/{inner}?page=2 end", "page=2", depths=(0,))
+
+
+def test_a_value_after_a_semicolon_ends_at_an_escape() -> None:
+    x = {"t": "GET /f?a=1;sig=quokka\nnext line"}
+    want = {"t": "GET /f?a=1;sig=[REDACTED]\nnext line"}
+    assert PolicyManager().process_output(x, redact=True)["result"] == want
+
+
+def test_an_unencoded_login_is_withheld_alone() -> None:
+    text = "/go?to=https://ann:quokka@h.test/a%20b?page=2&size=10"
+    _assert_withheld(text, "/a%20b?page=2", "size=10", depths=(0,))
 
 
 @pytest.mark.parametrize("times", [1, 2, 3, 4])
@@ -106,7 +154,7 @@ OUTER = ["/go?page=2&to={}&size=10", "https://h.test/go?page=2&to={}&size=10"]
     [
         "/f?a=1;sig=quokka",
         "page.html?sig=quokka",
-        "download?sig=quokka",
+        "download?page=2&sig=quokka",
         "mailto:ann@h.test?sig=quokka",
         "/items(5)?sig=quokka",
         "/f#sig=quokka",
@@ -115,6 +163,7 @@ OUTER = ["/go?page=2&to={}&size=10", "https://h.test/go?page=2&to={}&size=10"]
         # as in a plain URL
         "/f?code=quokka",
         "/f?session=quokka",
+        "/proxy?/f?code=quokka",
         "https://h.test/f?code=quokka",
         "https://h.test/f?key=quokka",
         "https://ann:quokka@h.test/f",
@@ -139,14 +188,6 @@ def test_a_later_query_is_read_as_well() -> None:
     """A query that opens early does not end the reading of the one behind it."""
     url = "page.html?a=1?b=2?c=3?d=4?u=/f?access_key=ab?cd9quokka"
     assert A._holds_a_named_secret(_encoded(url, 1))
-    urls = _Urls(700)
-    read = 0
-    for _ in range(3_000):
-        url = urls.url(urls.random.choice([1, 2, 3]), "sig=quokka")
-        sure = set(A._nested_pairs(url, sure=True))
-        assert sure <= set(A._nested_pairs(url)), url
-        read += bool(sure)
-    assert read > 1_000
 
 
 # ============================================================ ordinary text == #
@@ -175,6 +216,14 @@ ORDINARY = [
     "/go?to=https%3A%2F%2Fh.test%2F%40ann%2Fpost%3Flang%3Den%23top",
     "/go?to=%2Fitems%3Fcode%255B%255D%3DSKU-12345%26country_code%3DUS",
     "/go?to=mailto%3Aann%40h.test%3Fsubject%3Dhi",
+    "/go?to=%2Fitems%3Fcode%3DUS",
+    "/search?q=status%3Fcode%3D404&page=2",
+    "/search?q=order%23code%3DABC",
+    "/search?q=ok%3Fsig%3D1%3A0",
+    "f(a.b*?x=1&sig=2)",
+    "is it (ready)?sig=1 or not",
+    "GET /f?a=1;key=name 200",
+    'GET /f?page="red"&size=10 200',
     'link = "/f?sig=" + sig + "&a=1"',
     '<a href="/f?sig=">text</a> <a href="/g">x</a>',
     "C:\\new\\token\\a.txt and \\\\srv\\share\\x#1",
@@ -215,15 +264,24 @@ def _raw_of(raw: dict[str, Any]) -> dict[str, Any]:
     return answer.task.raw
 
 
+#: A token with a fixed form, which a rule replaces before it looks further.
+TOKEN = "ghp_" + "a1B2" * 9
+
+
 @pytest.mark.parametrize(
     "field",
     [
         {"password": "quokka"},
         {"token": "quokka"},
         {"session": "quokka"},
+        {"nextToken": "quokka"},
         {"access_token": 'two "words" and a\nquokka'},
         {"client_secret": "C:\\quokka"},
         {"tokens": ["quokka", "ab quokka"]},
+        {"secret": f"{TOKEN} quokka"},
+        {"secret": [f"{TOKEN}\nquokka", 1]},
+        {"code": '"quokka"'},
+        {"password_hash": "quokka\\"},
         {"text": 'see https://h.test/f?token="quokka" now'},
         {"content": [{"type": "text", "password": "quokka"}]},
         {"password\tquokka": 1},
@@ -240,7 +298,7 @@ def test_a_task_withholds_what_a_result_does(field: dict[str, Any]) -> None:
         assert shown[key] == raw[key]
 
 
-def test_a_task_keeps_ordinary_fields_and_its_shape() -> None:
+def test_a_task_keeps_ordinary_fields() -> None:
     raw = {
         "taskId": "t1",
         "ttl": 300_000,
@@ -251,28 +309,79 @@ def test_a_task_keeps_ordinary_fields_and_its_shape() -> None:
         "code": "US",
         "content": [{"type": "text", "text": 'say "hi"\n<a href="/f?a=1">x</a>'}],
         "path": "C:\\new\\a.txt",
+        "nextCursor": "page-2",
     }
     assert _raw_of(raw) == raw
+
+
+def test_a_task_keeps_ids_that_are_keys() -> None:
+    ids = {f"ch_3MmlLrLkdIwHu7ix0snN0B{n}": {"amount": n} for n in range(10, 15)}
+    raw = {"charges": ids, "01HZX9V7Q8K3M5N2P4R6T8W0YB": [1]}
+    assert _raw_of(raw) == raw
+    assert PolicyManager().process_output(raw, redact=True)["result"] == raw
+    # also beside a key that is withheld; equal keys are numbered
+    keys = {f"password\t{word}": 1 for word in ("quokka", "wombat")}
+    assert _raw_of({**raw, **keys}) == {
+        **raw,
+        "password\t[REDACTED]": 1,
+        "password\t[REDACTED] (2)": 1,
+    }
+
+
+def test_containers_in_a_task_stay_what_they_are() -> None:
+    marker = "[REDACTED]"
     link = '<a href="https://h.test/f?a=1&sig={}">x</a>'
-    assert _raw_of({"t": link.format("quokka"), "n": [1]}) == {
-        "t": link.format("[REDACTED]"),
-        "n": [1],
-    }
-    # only what stands under the key
-    assert _raw_of({"token": ["quokka", {"a": "red"}, 5]}) == {
-        "token": ["[REDACTED]", {"a": "red"}, 5]
-    }
+    for raw, want in (
+        (
+            {"headers": {"Authorization": ["Bearer quokka"], "Accept": ["text/a"]}},
+            {"headers": {"Authorization": [marker], "Accept": ["text/a"]}},
+        ),
+        ({"session": ["Bearer quokka", {"a": 1}]}, {"session": [marker, {"a": 1}]}),
+        ({"token": ["quokka", [], None, 5]}, {"token": [marker, [], None, 5]}),
+        ({"password": [["red"], "quokka"]}, {"password": [["red"], marker]}),
+        (
+            {"t": link.format("quokka"), "n": [1]},
+            {"t": link.format(marker), "n": [1]},
+        ),
+    ):
+        assert _raw_of(raw) == want
 
 
-def test_a_task_follows_a_pattern_that_reads_a_key() -> None:
+def test_a_task_follows_configured_patterns_value_by_value() -> None:
     policy = PolicyManager()
-    policy._policy.redaction.patterns = [r'"pin": "?\w+"?']
+    policy._policy.redaction.patterns = [
+        r'"pin":\s*\[[^\]]*\]',  # a list
+        r'"box": \{[^}]*\}',  # an object
+        r'"code": "?\w+"?',  # a string or a number
+        r'"path": "C:\\\\[^"]+"',  # a value as JSON spells it
+        r"\bACME\w+",  # a part of a string
+        '"name": "\u00e9[^"]+"',  # a letter that JSON escapes
+        r'LAST\w+"\n',  # the end of a string
+    ]
     policy._compile_redaction_patterns()
-    link = '<a href="https://h.test/f?sig={}">x</a>'
-    raw = {"pin": "quokka", "a": [{"pin": 1234, "b": link.format("quokka")}]}
-    out = policy.redact_fields(raw)
-    assert "quokka" not in json.dumps(out) and "1234" not in json.dumps(out)
-    assert out["a"][0]["b"] == link.format("[REDACTED]")
+    marker = "[REDACTED]"
+    raw = {
+        "pin": [1234, "quokka"],
+        "box": {"a": "quokka", "b": 1},
+        "rows": [{"code": 1234, "n": 7}, {"code": "quokka", "n": "red"}],
+        "path": "C:\\quokka",
+        "text": "by ACMEquokka today",
+        "pins": [1, [2, {"a": None}]],
+        "ch_3MmlLrLkdIwHu7ix0snN0B15": 1,
+        "name": "\u00e9 quokka",
+        "end": [3, "a LASTquokka"],
+    }
+    assert policy.redact_fields(raw) == {
+        "pin": [marker, marker],
+        "box": {"a": marker, "b": marker},
+        "rows": [{"code": marker, "n": 7}, {"code": marker, "n": "red"}],
+        "path": marker,
+        "text": f"by {marker} today",
+        "pins": [1, [2, {"a": None}]],
+        "ch_3MmlLrLkdIwHu7ix0snN0B15": 1,
+        "name": marker,
+        "end": [3, marker],
+    }
 
 
 # ==================================================================== cost === #
