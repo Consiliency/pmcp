@@ -188,10 +188,34 @@ async def test_an_npm_package_of_another_npm_server_is_refused(
     assert "of another server than registry.npmjs.org" in out.message
 
 
-async def test_the_other_npm_server_is_kept_in_the_registry_cache(
-    tmp_path: Path,
+@pytest.mark.parametrize("key", ["registryBaseUrl", "registry_base_url"])
+@pytest.mark.parametrize("url", [["https://npm.example.test"], {}, [], 0, False])
+async def test_an_address_that_is_not_text_is_never_npmjs(
+    gateway: GatewayTools,
+    mcp_registry: _Registry,
+    npm_lookups: list[str],
+    key: str,
+    url: object,
 ) -> None:
-    listed = {**_package(PYPI, "npm"), "registryBaseUrl": "https://npm.example.test"}
+    listed = {**_package(PYPI, "npm"), key: url}
+    mcp_registry.servers = [_server("a/own", listed)]
+    out = await _register(gateway, PYPI, registry_type="npm")
+    _assert_refused(gateway, out, npm_lookups)
+
+
+async def test_no_address_is_npmjs(
+    gateway: GatewayTools, mcp_registry: _Registry, npm_lookups: list[str]
+) -> None:
+    listed = {**_package(PYPI, "npm"), "registryBaseUrl": None}
+    mcp_registry.servers = [_server("a", listed)]
+    assert (await _register(gateway, PYPI)).ok is True
+
+
+@pytest.mark.parametrize("url", ["https://npm.example.test", ["not text"]])
+async def test_the_other_npm_server_is_kept_in_the_registry_cache(
+    tmp_path: Path, url: object
+) -> None:
+    listed = {**_package(PYPI, "npm"), "registryBaseUrl": url}
     cache = _parse_cache_payload({"servers": [_server("a", listed)]}, "x")
     path = tmp_path / "cache.json"
     registry.save_registry_cache(cache, path)

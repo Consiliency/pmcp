@@ -43,8 +43,14 @@ from typing import TYPE_CHECKING, Literal
 
 from pmcp.argument_errors import exception_text
 from pmcp.package_approvals import is_package_approved
-from pmcp.uv_command import requirement_name, uv_tool_requirements
+from pmcp.uv_command import (
+    PACKAGE_RUNNERS,
+    is_package_runner,
+    requirement_name,
+    uv_tool_requirements,
+)
 from pmcp.validation import (
+    NPM_FILE_TYPE_RE,
     is_valid_package_name,
     is_valid_package_version,
     normalized_executable_name,
@@ -84,9 +90,33 @@ APPROVE_PACKAGE_COMMAND = "pmcp trust approve-package"
 _NPX_LEADING_FLAGS = frozenset({"-y", "--yes", "-q", "--quiet"})
 _NPX_EXECUTABLES = frozenset({"npx", "npx.cmd", "npx.exe"})
 #: npx's package selectors. Each installs the package it names before anything
-#: runs, and may be repeated; ``--package=X`` is the joined spelling.
+#: runs, and may be repeated.
 _NPX_PACKAGE_OPTIONS = frozenset({"-p", "--package"})
-_NPX_PACKAGE_OPTION_PREFIX = "--package="
+#: The other options npx may carry before the package and still be read. Exact
+#: spellings, and short on purpose: npm also takes abbreviations, joined short
+#: options and unknown names, and after some of them (``--no-audit``) npx does
+#: not take the next argument for the package.
+_NPX_SWITCHES = _NPX_LEADING_FLAGS | {
+    "-s",
+    "--silent",
+    "--no-install",
+    "--offline",
+    "--prefer-offline",
+    "--prefer-online",
+    "--ignore-scripts",
+}
+_NPX_VALUE_OPTIONS = _NPX_PACKAGE_OPTIONS | {"--loglevel"}
+#: npx's own spellings: ``-p`` means something else to ``npm exec``.
+_NOT_FOR_NPM_EXEC = frozenset({"-p", "--no-install"})
+#: Every way npm takes to write its ``exec`` command.
+_NPM_EXEC = frozenset({"exec", "exe", "x"})
+
+#: What may follow an npm name: a version, a range or a dist-tag. Not a URL, a
+#: git host, a GitHub ``owner/repo`` or a path.
+_NPM_SELECTOR = re.compile(r"[A-Za-z0-9^~<>=|*][A-Za-z0-9^~<>=|*.+_ -]*")
+_NPM_ALIAS = re.compile(r"(@?[^@]+)@npm:(.+)", re.IGNORECASE)
+#: A command npm's shell can only read as one program's name or path.
+_PLAIN_COMMAND = re.compile(r"[\w@+:,./\\-]+", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -188,16 +218,6 @@ def _config_runs_exactly(server_config: ServerConfig, spec: str) -> bool:
     return True
 
 
-def _is_npx_named(executable: str) -> bool:
-    """Is *executable* npx under any platform spelling (``NPX.CMD``, ``npx.bat``)?
-
-    For READING a trusted manifest entry's packages only, where recognising
-    more spellings can only add names a denylist may match. The pin check keeps
-    the strict `_is_npx`: there a wider match would accept argv as pinned.
-    """
-    return normalized_executable_name(executable) == "npx"
-
-
 def _npx_selected_specs(args: list[str]) -> tuple[list[str], str | None]:
     """The specs and the unplaced argument of :func:`_read_npx_args`."""
     specs, stopped_at, _command = _read_npx_args(args)
@@ -213,56 +233,133 @@ def npx_selected_command(args: list[str]) -> str | None:
     return _read_npx_args(args)[2]
 
 
+def _npx_options(
+    args: list[str], *, npm_exec: bool
+) -> tuple[list[str], list[str], str | None]:
+    """The selected specs, the other words, and what stopped the reading.
+
+    npx reads options up to its first word, which is the package or the
+    command; the rest belongs to the server. ``npm exec`` reads them anywhere
+    up to ``--``, and takes a ``true``, ``false`` or ``null`` after a switch as
+    its value.
+
+    What stops the reading is the first argument that could not be placed: an
+    option not in the tables above (``--registry X``, ``-c``, ``--call=...``),
+    or one whose value is missing, empty or begins with ``-``.
+    """
+    specs: list[str] = []
+    words: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            return specs, [*words, *args[index:]], None
+        if not arg.startswith("-"):
+            words.append(arg)
+            if npm_exec:
+                continue
+            return specs, [arg, *args[index:]], None
+        name, joined, value = arg.partition("=")
+        if npm_exec and name in _NOT_FOR_NPM_EXEC:
+            return specs, words, arg
+        if arg in _NPX_SWITCHES:
+            if npm_exec and args[index : index + 1] in (["true"], ["false"], ["null"]):
+                return specs, words, arg
+            continue
+        if name not in _NPX_VALUE_OPTIONS:
+            return specs, words, arg
+        if not joined:
+            value = args[index] if index < len(args) else ""
+            index += 1
+        if not value or value.startswith("-"):
+            return specs, words, arg
+        if name in _NPX_PACKAGE_OPTIONS:
+            specs.append(value)
+    return specs, words, None
+
+
 def _read_npx_args(args: list[str]) -> tuple[list[str], str | None, str | None]:
     """Every package spec an `npx` argument list selects, what stopped the
     reading, and the command it runs from a selected package.
 
-    Read left to right until the positional slot: the allowlisted leading flags
-    are skipped; ``-p X``, ``--package X`` and ``--package=X`` each select X,
-    any number of times; ``--`` ends the options, and the argument after it is
-    the slot. The slot is taken by POSITION, as `_package_slot` takes it, and
-    everything after it belongs to the server.
-
-    What the slot holds depends on whether a selector came first. Without one
-    it is the package spec, and is returned. With one it is the COMMAND npx
+    What the first word holds depends on whether a selector came first. Without
+    one it is the package spec, and is returned. With one it is the COMMAND npx
     runs from the selected packages -- ``npx --package=pkg node server.js``
-    runs ``node`` and fetches no package of that name -- so it is neither a
-    package nor something unreadable, and is not returned.
+    runs ``node`` and fetches no package of that name -- so it is the third
+    value, not a package.
 
-    The second value is the first argument that could not be placed, or
-    ``None``: any other option (``--registry X``, ``-c``, ``--call=...``) --
-    pmcp does not know whether it swallows the next argument, so nothing after
-    it can be read -- a selector with no value, or one whose value begins with
-    ``-``. What was selected before it is still returned.
-
-    The third value is that command after a selector, or ``None``.
+    What was selected before the reading stopped is still returned.
     """
-    specs: list[str] = []
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg in _NPX_LEADING_FLAGS:
-            index += 1
-        elif arg in _NPX_PACKAGE_OPTIONS:
-            if index + 1 >= len(args) or args[index + 1].startswith("-"):
-                return specs, arg, None
-            specs.append(args[index + 1])
-            index += 2
-        elif arg.startswith(_NPX_PACKAGE_OPTION_PREFIX):
-            specs.append(arg[len(_NPX_PACKAGE_OPTION_PREFIX) :])
-            index += 1
-        elif arg == "--":
-            following = args[index + 1] if index + 1 < len(args) else None
-            if specs:
-                return specs, None, following
-            return ([] if following is None else [following]), None, None
-        elif arg.startswith("-"):
-            return specs, arg, None
-        else:
-            if specs:
-                return specs, None, arg
-            return [arg], None, None
-    return specs, None, None
+    specs, words, stopped_at = _npx_options(args, npm_exec=False)
+    return _npx_result(specs, words, stopped_at)
+
+
+def _npx_result(
+    specs: list[str], words: list[str], stopped_at: str | None
+) -> tuple[list[str], str | None, str | None]:
+    if stopped_at is not None:
+        return specs, stopped_at, None
+    if specs:
+        return specs, None, words[0] if words else None
+    return words[:1], None, None
+
+
+def _npm_command_specs(
+    command: str, args: list[str]
+) -> tuple[list[str], str | None] | None:
+    """Every package spec an ``npx`` or ``npm exec`` command fetches, and what
+    hid the rest. ``None`` for any other command.
+
+    npx is known here under any platform spelling (``NPX.CMD``, ``npx.bat``):
+    this only reads a trusted manifest entry, where recognising more spellings
+    can only add names a denylist may match. The pin check keeps the strict
+    `_is_npx`: there a wider match would accept argv as pinned.
+    """
+    executable = normalized_executable_name(command)
+    if executable == "npx":
+        specs, hidden, started = _read_npx_args(args)
+    elif executable == "npm":
+        specs, words, hidden = _npx_options(args, npm_exec=True)
+        if words:
+            if words[0] not in _NPM_EXEC:
+                return None
+        # An argument that cannot be placed can hide the subcommand too.
+        elif hidden is None or not _NPM_EXEC & set(args):
+            return None
+        specs, hidden, started = _npx_result(specs, words[1:], hidden)
+    else:
+        return None
+    if hidden is None:
+        if started is not None:
+            if is_package_runner(started) or not _PLAIN_COMMAND.fullmatch(started):
+                hidden = started
+        elif specs and _npm_package(specs[0]) in PACKAGE_RUNNERS:
+            hidden = specs[0]
+    return specs, hidden
+
+
+def _npm_package(spec: str) -> str | None:
+    """The registry package a spec makes npm fetch, or ``None``.
+
+    ``pkg`` for ``pkg@1.0`` and, since npm fetches the package behind an alias,
+    for ``any@npm:pkg@1.0``. ``None`` for a URL, a git repository, a tarball or
+    a folder, with a name before it or not: what it holds cannot be read here.
+    """
+    alias = _NPM_ALIAS.fullmatch(spec)
+    if alias is not None:
+        if _npm_package(alias[1]) is None:
+            return None
+        spec = alias[2]
+    try:
+        name, selector = parse_package_spec(spec)
+    except ValueError:
+        return None
+    if NPM_FILE_TYPE_RE.search(name) or NPM_FILE_TYPE_RE.search(selector or ""):
+        return None
+    if selector is not None and not _NPM_SELECTOR.fullmatch(selector):
+        return None
+    return name
 
 
 def _spec_name(spec: str) -> str | None:
@@ -305,10 +402,9 @@ def _manifest_packages(server_config: ServerConfig) -> _ManifestPackages:
     Names, in order and once each, from: the ``package`` field; and, from the
     command with its ``args`` and from every platform ``install`` argv,
 
-    * under npx, every spec `_npx_selected_specs` reads: every package
-      selector's value, and the positional slot only when no selector came
-      before it -- after a selector the slot is the command npx runs, not a
-      package;
+    * under ``npx`` and ``npm exec``, every spec `_npm_command_specs` reads:
+      every package selector's value, and the first word only when there is no
+      selector -- with one, that word is the command npx runs, not a package;
     * under ``uvx`` and ``uv tool run``, every requirement
       `uv_tool_requirements` reads, by the same rule for ``--from``.
 
@@ -317,8 +413,9 @@ def _manifest_packages(server_config: ServerConfig) -> _ManifestPackages:
 
     ``undetermined`` is the first argument that stopped the reading, or that
     selected something that is not a valid package spec (``github:x/y``,
-    ``./dir``) -- in either case a package no name here stands for may be
-    fetched. ``None`` when every selected package was named. The ``package``
+    ``./dir``), or that starts another package runner (``npx npm exec x``) -- in
+    each case a package no name here stands for may be fetched. ``None`` when
+    every selected package was named. The ``package``
     field is metadata rather than argv, so an unparseable one names nothing and
     hides nothing.
     """
@@ -329,16 +426,16 @@ def _manifest_packages(server_config: ServerConfig) -> _ManifestPackages:
     argvs = [[server_config.command, *server_config.args]]
     argvs.extend(list(argv) for argv in server_config.install.values() if argv)
     for command, *args in argvs:
-        if _is_npx_named(command):
-            pypi = False
-            specs, stopped_at = _npx_selected_specs(args)
-        elif (read := uv_tool_requirements(command, args)) is not None:
+        pypi = False
+        read = _npm_command_specs(command, args)
+        if read is None:
+            read = uv_tool_requirements(command, args)
+            if read is None:
+                continue
             pypi = runs_uv = True
-            specs, stopped_at = read
-        else:
-            continue
+        specs, stopped_at = read
         for spec in specs:
-            name = requirement_name(spec) if pypi else _spec_name(spec)
+            name = requirement_name(spec) if pypi else _npm_package(spec)
             if name is None:
                 hidden.append((spec, "uvx" if pypi else "npx"))
             else:

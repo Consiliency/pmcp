@@ -711,7 +711,7 @@ class PolicyManager:
                 )
             policy = GatewayPolicy.model_validate(data)
         except Exception as e:
-            failure = exception_text(e)
+            failure = exception_text(e, data)
         else:
             logger.info(f"Loaded policy from {policy_path}")
             self._warn_dead_gateway_denials(policy, policy_path)
