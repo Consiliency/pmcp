@@ -3343,7 +3343,10 @@ def resolve_startup_configs(
                 )
             own = config.credential_lookup
             if own is not None and own.package is not None:
-                auth_available = set(own.env_vars) <= set(_local_env(config) or {})
+                stored = _local_env(config) or {}
+                missing = [name for name in own.env_vars if name not in stored]
+                auth_available = not missing
+                env_var = next(iter(missing), env_var)
             # Stops at the first typed answer: a predicate that raises
             # CredentialUnavailableError (an unreadable user store) is
             # contained to this entry, and the legacy key after it is never

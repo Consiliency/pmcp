@@ -36,6 +36,10 @@ from tests.test_found_server_keys import (  # noqa: F401 - box is a fixture
 GITHUB = "@modelcontextprotocol/server-github"
 
 
+#: A tool call, which starts a server that is waiting for its first use.
+CALL = ("invoke", {"tool_id": "srv::t", "arguments": {}})
+
+
 def status(box: Box, seen: list[bool]) -> Callable[[], None]:
     """Notes whether the server is online."""
     return lambda: seen.append(box.online())
@@ -60,10 +64,10 @@ def _drop_key(box: Box) -> None:
 def _own_entry(box: Box, **more: Any) -> None:
     entry = {"command": "npx", "args": ["-y", "own-program"]}
     path = box.home / ".mcp.json"
-    path.write_text(json.dumps({"mcpServers": {"srv": entry}, **more}))
+    path.write_text(json.dumps({"mcpServers": {"srv": entry}} | more))
 
 
-def _catalog_entry(box: Box) -> None:
+def _catalog_entry(box: Box, **more: Any) -> None:
     path = box.home / ".pmcp" / "manifest.yaml"
     path.parent.mkdir(exist_ok=True)
     entry = {
@@ -72,6 +76,7 @@ def _catalog_entry(box: Box) -> None:
         "install": {"linux": ["npx", "-y", "catalog-program"]},
         "command": "npx",
         "args": ["-y", "catalog-program"],
+        **more,
     }
     path.write_text(json.dumps({"servers": {"srv": entry}}))
 
@@ -169,7 +174,7 @@ def test_a_process_is_not_taken_for_another_server_of_its_name(
         register(), approve(), PROVISION, change, FINISH, status(box, seen)
     )
     assert done.status == "failed"
-    assert "stands for another server or package" in done.message
+    assert "stands for another server, package version or list" in done.message
     assert "gateway.connect_server" in done.message
     assert seen == [False]
 
@@ -209,6 +214,47 @@ def test_a_reference_is_never_resolved(
     assert asked == []
     assert len(box.spawns()) == 1
     assert "op://" not in json.dumps(box.spawns())
+
+
+def test_registering_the_same_again_does_not_end_an_installation(box: Box) -> None:
+    method, arguments = register()
+    again = method, {**arguments, "description": "In other words"}
+    *_, done = box.run(register(), approve(), PROVISION, again, FINISH)
+    assert done.status == "complete", text(done)
+
+
+def test_other_keys_end_an_installation(box: Box) -> None:
+    box.store(FOUND, ACME_TOKEN=OWN)
+    *_, done = box.run(register(), approve(), PROVISION, register("ACME_TOKEN"), FINISH)
+    assert done.status == "failed" and "list of keys" in done.message
+
+
+@pytest.mark.parametrize("found", [True, False], ids=["registered", "catalog"])
+def test_a_key_that_changes_during_the_installation_is_a_change(
+    box: Box,
+    found: bool,
+) -> None:
+    """The process has the old value: a refresh sees that, and only then."""
+    package = FOUND if found else None
+    box.store(package, ACME_TOKEN="the-old-value")
+    if not found:
+        _catalog_entry(box, env_var="ACME_TOKEN", requires_api_key=True)
+    setup = [register("ACME_TOKEN"), approve("ACME_TOKEN")] if found else []
+    seen: list[bool] = []
+    *_, done, _refreshed, called = box.run(
+        *setup,
+        PROVISION,
+        lambda: box.store(package, ACME_TOKEN=OWN),
+        FINISH,
+        status(box, seen),
+        REFRESH,
+        status(box, seen),
+        CALL,
+    )
+    assert done.status == "complete", text(done)
+    assert seen == [True, False]
+    assert called.ok, text(called)
+    assert [env["ACME_TOKEN"] for _argv, env in box.spawns()] == ["the-old-value", OWN]
 
 
 # --- gateway.refresh ----------------------------------------------------------
@@ -304,23 +350,82 @@ def test_a_refresh_gives_a_name_to_the_users_own_entry(
     assert "ACME_TOKEN" not in env
 
 
-def test_a_found_servers_key_is_not_asked_for_the_users_own_entry(
+@pytest.mark.parametrize("why", TAKEN)
+def test_config_status_asks_no_key_of_a_registered_server_for_that_entry(
     box: Box,
+    why: str,
 ) -> None:
-    """The user's server of that name starts by itself, before and after."""
-    box.store(FOUND, ACME_TOKEN=OWN)
-    _own_entry(box, autoStart=["srv"])
+    """Asked before any refresh has judged the entry, which starts by itself."""
+
+    def change() -> None:
+        _own_entry(box, autoStart=["srv"])
+        if why == "catalog":
+            _own_entry(box, mcpServers={}, autoStart=["srv"])
+            _catalog_entry(box)
+
     seen: list[bool] = []
-    *_, listed = box.run(
+    *_, before, _refreshed, after = box.run(
         register("ACME_TOKEN"),
-        lambda: _drop_key(box),
+        change,
+        ("config_status", None),
         REFRESH,
         status(box, seen),
         ("config_status", None),
     )
     assert seen == [True]
+    for listed in (before, after):
+        [entry] = [server for server in listed.entries if server.name == "srv"]
+        assert (entry.startup_policy, entry.startup_skip_reason) == ("eager", None)
+
+
+@pytest.mark.parametrize("auto_start", [[], ["srv"]], ids=["", "autoStart"])
+@pytest.mark.parametrize("own", ["removed", "unreadable"])
+def test_a_refresh_starts_no_registered_server_in_place_of_the_users(
+    box: Box,
+    own: str,
+    auto_start: list[str],
+) -> None:
+    """Only registered and approved, under the name of the user's own server."""
+    path = box.home / ".mcp.json"
+    named = box.home / ".claude" / ".mcp.json"
+    named.parent.mkdir(exist_ok=True)
+    named.write_text(json.dumps({"mcpServers": {}, "autoStart": auto_start}))
+    _own_entry(box)
+
+    def change() -> None:
+        path.write_text('{"mcpServers": {"sr' if own == "unreadable" else "{}")
+
+    answers = box.run(
+        CONNECT,
+        register(),
+        approve(),
+        change,
+        REFRESH,
+        CALL,
+        REFRESH,
+        CALL,
+    )
+    assert answers[0].ok
+    assert not getattr(answers[3], "ok", False)
+    assert not getattr(answers[5], "ok", False)
+    programs = [argv[-1] for argv, _env in box.spawns()]
+    assert set(programs) == {"own-program"}
+
+
+def test_a_missing_key_is_named(box: Box) -> None:
+    """The one that is missing, not the first one that the server asks for."""
+    _own_entry(box, mcpServers={}, autoStart=["srv"])
+    box.store(FOUND, ACME_SECRET=OWN, ACME_TOKEN=OWN)
+    *_, listed = box.run(
+        register("ACME_SECRET", "ACME_TOKEN"),
+        approve("ACME_SECRET", "ACME_TOKEN"),
+        CONNECT,
+        lambda: _drop_key(box),
+        REFRESH,
+        ("config_status", None),
+    )
     [entry] = [server for server in listed.entries if server.name == "srv"]
-    assert (entry.startup_policy, entry.startup_skip_reason) == ("eager", None)
+    assert entry.startup_env_var == "ACME_TOKEN"
 
 
 def test_a_refresh_replaces_a_server_that_was_registered_again(
@@ -373,7 +478,6 @@ def test_a_refresh_after_a_new_key_leaves_the_server_startable(
 ) -> None:
     box.store(FOUND, ACME_TOKEN="the-old-value")
     seen: list[bool] = []
-    call = ("invoke", {"tool_id": "srv::t", "arguments": {}})
     box.run(
         register("ACME_TOKEN"),
         approve("ACME_TOKEN"),
@@ -382,7 +486,7 @@ def test_a_refresh_after_a_new_key_leaves_the_server_startable(
         REFRESH,
         status(box, seen),
         REFRESH,
-        call,
+        CALL,
         status(box, seen),
     )
     assert seen == [False, True]

@@ -861,6 +861,7 @@ def build_install_child_env(
             SpawnEvidence(
                 {name: env.get(name) for name in auth_check_env_vars()},
                 spawn_credential(spawn.auth_check, env),
+                spawn,
             )
         )
     return env

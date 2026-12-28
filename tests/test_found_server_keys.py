@@ -121,6 +121,7 @@ class Box:
                 policy_manager=PolicyManager(),
                 project_root=self.project,
             )
+            manager.set_start_check(tools.start_refusal)  # as the gateway does
             self.tools = tools
             answers: list[Any] = []
             job_id = ""
