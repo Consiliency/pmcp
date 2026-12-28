@@ -3841,11 +3841,10 @@ async def run_auth_connect(args: argparse.Namespace) -> None:
     except Exception as exc:
         # After the key is stored, only closing the connection can fail.
         if not report["stored"]:
-            error = exception_text(exc)
             if args.json:
+                error = exception_text(exc)
                 print(json.dumps({**report, "error": error}, indent=2))
-            print(f"Error: {error}", file=sys.stderr)
-            sys.exit(1)
+            raise
     if args.json:
         print(json.dumps(report, indent=2))
 

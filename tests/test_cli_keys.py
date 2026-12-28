@@ -5,7 +5,6 @@ server it does not know."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -55,7 +54,7 @@ def _custom_config(tmp_path: Path, servers: dict[str, Any], **more: Any) -> str:
 
 def _run(monkeypatch: pytest.MonkeyPatch, *argv: str) -> None:
     monkeypatch.setattr("sys.argv", ["pmcp", *argv])
-    asyncio.run(cli.async_main(cli.parse_args()))
+    cli.main()
 
 
 def _check(
@@ -208,7 +207,7 @@ def test_every_failure_to_store_exits_1_and_prints_json(
     assert exit_info.value.code == 1
     assert "provision" not in gateway.called
     captured = capsys.readouterr()
-    assert "Error: " in captured.err
+    assert "Fatal error: " in captured.err
     if as_json:
         assert json.loads(captured.out)["stored"] is False
     else:

@@ -2148,7 +2148,8 @@ in an error.
   exits 1 for a name that is not in the manifest. An empty name (`--server ""`) is
   refused too, also without `--check-versions`: leave `--server` out to mean all servers.
   Its messages then speak of that server only.
-- **`pmcp auth connect --credential`: the exit status says whether the key was stored.**
+- **`pmcp auth connect NAME --credential KEY`: the exit status says whether the key was
+  stored.**
   - 0: it was stored. 1: it was not, or the gateway did not confirm it, for example
     because it refused the key or could not be reached. If the server then does not start,
     because the key is wrong, the policy blocks the server or it is slow, the status is
