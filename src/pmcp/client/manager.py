@@ -5267,7 +5267,9 @@ class ClientManager:
         # A fresh dict per spawn: the resolved values go only into this
         # child's environment, never onto the config (plan 3.5).
         env = sanitized_subprocess_env(
-            _secret_refs.apply_overlay(local_config.env, overlay), self._project_root
+            _secret_refs.apply_overlay(local_config.env, overlay),
+            self._project_root,
+            withheld=config.withheld_env,
         )
         del overlay
         # The exact value this child is given, for the provider check.

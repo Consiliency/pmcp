@@ -31,7 +31,7 @@ from pmcp.child_output import (
 )
 from pmcp.env_store import child_process_env
 from pmcp.manifest.loader import (
-    credential_lookup_keys,
+    child_credential_names,
     load_manifest,
     Manifest,
     ServerConfig,
@@ -336,7 +336,7 @@ def _identity_env_overlay(server_config: ServerConfig) -> dict[str, str]:
         for key, value in dict(server_config.extra_env).items()
         if isinstance(key, str)
     }
-    for key in credential_lookup_keys(server_config):
+    for key in child_credential_names(server_config):
         if isinstance(key, str):
             overlay.setdefault(key, "")
     return overlay

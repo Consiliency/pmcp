@@ -2252,8 +2252,11 @@ async def run_init(args: argparse.Namespace) -> None:
             if server.env_var:
                 from pmcp.manifest.loader import (
                     credential_lookup_keys,
+                    credential_name,
                     credential_requirement,
                     credential_storage_key,
+                    own_overlay_key,
+                    usable_lookup,
                 )
 
                 requirement = credential_requirement(server)
@@ -2265,7 +2268,9 @@ async def run_init(args: argparse.Namespace) -> None:
                     found_key: str | None = None
                     for k in credential_lookup_keys(server):
                         try:
-                            if credential_value(k, root=project_dir):
+                            if usable_lookup(
+                                server, credential_value(k, root=project_dir)
+                            ):
                                 found_key = k
                                 break
                         except CredentialUnavailableError as exc:
@@ -2291,8 +2296,10 @@ async def run_init(args: argparse.Namespace) -> None:
                         f"    No credential needed — {requirement.relaxed_by} "
                         f"selects a self-hosted endpoint"
                     )
+                elif own_overlay_key(server) is not None:
+                    print("    The key in your manifest overlay is used")
                 else:
-                    print(f"    Optional credential: {server.env_var}")
+                    print(f"    Optional credential: {credential_name(server)}")
 
             selected_servers[name] = config
             print(f"    Added {name}")
