@@ -276,6 +276,53 @@ def collect_remote_header_diagnostics(
     return checks
 
 
+def collect_policy_diagnostics(
+    project_root: Path | None = None,
+) -> list[tuple[str, str, str]]:
+    """The policy a gateway started from here would run with.
+
+    Loaded as the gateway loads it (``cli.resolve_env_config_and_policy``): the
+    file an exported ``PMCP_POLICY`` names, else the discovered ones. A file
+    that stops the gateway is a ``fail`` line here, never an exception.
+    """
+    import logging
+
+    from pmcp.argument_errors import exception_text
+    from pmcp.env_store import env_key_is_operator_supplied
+    from pmcp.policy.policy import PolicyManager
+
+    named = os.environ.get("PMCP_POLICY")
+    explicit = (
+        Path(named) if named and env_key_is_operator_supplied("PMCP_POLICY") else None
+    )
+    # Its log lines are for a gateway's start; the checks below say the same.
+    policy_logger = logging.getLogger("pmcp.policy.policy")
+    was_disabled = policy_logger.disabled
+    policy_logger.disabled = True
+    try:
+        policy = PolicyManager(explicit, project_root=project_root)
+    except Exception as exc:
+        return [("policy", "fail", f"pmcp does not start: {exception_text(exc)}")]
+    finally:
+        policy_logger.disabled = was_disabled
+
+    checks: list[tuple[str, str, str]] = []
+    if policy.project_policy_failure is not None:
+        path, reason = policy.project_policy_failure
+        checks.append(
+            ("policy", "warn", f"{operator_safe(str(path))} is ignored: {reason}.")
+        )
+    checks.extend(("policy", "warn", text) for text in policy.file_warnings)
+    if policy.loaded_files:
+        named_files = ", ".join(operator_safe(str(p)) for p in policy.loaded_files)
+        checks.append(("policy", "ok", f"Policy in effect: {named_files}."))
+    else:
+        checks.append(
+            ("policy", "ok", "No policy file is in effect: nothing is denied.")
+        )
+    return checks
+
+
 def collect_project_consent_diagnostics(
     project_root: Path | None = None,
 ) -> list[tuple[str, str, str]]:

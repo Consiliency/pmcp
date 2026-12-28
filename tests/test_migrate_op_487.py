@@ -312,6 +312,10 @@ def test_the_serving_gateway_decides(
     before = _tree(ready.store.parent)
     out = _migrate(ready, MAPS)
     assert out["ok"] is False and out["reason"] == reason
+    if reason == "gateway_names_hidden":
+        # Both causes: HTTP auth, and an address not served without a login.
+        assert "HTTP auth is on" in str(out)
+        assert "gateway without a login does not serve" in str(out)
     assert ready.op.calls() == []
     _unchanged(ready, before)
 
@@ -2022,7 +2026,7 @@ def test_health_lists_remote_names_only_while_names_are_visible(
         auth_token="x" * 32 if auth else None,
         remote_header_names=lambda: list(names),
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
 
         def report() -> dict[str, Any]:
             return client.get("/health").json()["gateway_diagnostics"]["secret_refs"]

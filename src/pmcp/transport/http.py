@@ -296,6 +296,33 @@ def _split_host_port(value: str, default_port: str) -> tuple[str, str]:
     return value, default_port
 
 
+#: One ``Host`` value: a bracketed IPv6 literal or a name, then any port.
+_HOST_VALUE = re.compile(r"(?:\[([0-9a-f:.]+)\]|([^\s\[\]:@/?#,]+))(?::[0-9]*)?")
+
+
+def _requested_host_name(values: list[str]) -> str | None:
+    """The host a request is addressed to, from its ``Host`` fields.
+
+    Lower case, without the port, brackets or the one trailing dot of a fully
+    qualified name. ``None`` unless there is exactly one field and it is
+    ``host[:port]``: a request that names no host, or two, is addressed to
+    nothing pmcp can check.
+    """
+    if len(values) != 1:
+        return None
+    match = _HOST_VALUE.fullmatch(values[0].strip().lower())
+    if match is None:
+        return None
+    return match[1] or match[2].removesuffix(".")
+
+
+def resolved_auth_mode(auth_mode: str | None, auth_token: str | None) -> str:
+    """The auth mode in force: the named one, else the one the token implies."""
+    if auth_mode is not None:
+        return auth_mode
+    return "shared-secret" if auth_token is not None else "none"
+
+
 def _origin_host_port(origin: str) -> tuple[str, str] | None:
     """Return (hostname, port) for an Origin header value, or None if unparseable.
 
@@ -578,6 +605,9 @@ def create_http_app(
     Args:
         mcp_server: The MCP Server instance to run.
         auth_token: If set, require ``Authorization: Bearer <token>`` on every /mcp request.
+            Without it (and without another auth mode), /mcp serves only
+            requests whose ``Host`` is a loopback name or address, or the host
+            of one of ``allowed_origins``.
         rate_limit_rpm: If > 0, limit each client IP to this many requests per minute on /mcp.
         remote_header_names: The variables (names only) the gateway's remote
             servers use in headers now, for the ``secret_refs`` report;
@@ -613,9 +643,7 @@ def create_http_app(
         json_response=False,  # Use SSE stream for responses (standard)
         stateless=False,  # Maintain session state across requests
     )
-    effective_auth_mode = auth_mode
-    if effective_auth_mode is None:
-        effective_auth_mode = "shared-secret" if auth_token is not None else "none"
+    effective_auth_mode = resolved_auth_mode(auth_mode, auth_token)
     if effective_auth_mode not in {"none", "shared-secret", "resource-server"}:
         raise ValueError(render_auth_message(AuthMessage.UNSUPPORTED_AUTH_MODE))
     if effective_auth_mode == "shared-secret" and auth_token is None:
@@ -713,16 +741,29 @@ def create_http_app(
         rate_limit_rpm=rate_limit_rpm if rate_limit_rpm > 0 else None,
     )
 
-    # Host allowlist for DNS-rebinding defense. Enforced only when the operator
-    # opts in by configuring allowed_origins; the set is derived from the origins
-    # plus the gateway's own canonical resource host (audience / metadata URL) so
-    # a reverse proxy forwarding the public Host is not rejected.
+    # Host allowlist. Without a login it is always enforced: only loopback Hosts
+    # and the listed ones are served. With a login it is enforced only when the
+    # operator opts in by configuring allowed_origins. The set is derived from the
+    # origins plus the gateway's own canonical resource host (audience / metadata
+    # URL) so a reverse proxy forwarding the public Host is not rejected.
+    login_required = effective_auth_mode != "none"
+    host_refusal_logged = False
     _allowed_host_names: set[str] = set()
     if allowed_origins is not None:
         for _origin in allowed_origins:
             parsed = _origin_host_port(_origin)
             if parsed is not None:
-                _allowed_host_names.add(parsed[0])
+                # A request's trailing dot is dropped only without a login.
+                _allowed_host_names.add(
+                    parsed[0] if login_required else parsed[0].removesuffix(".")
+                )
+            else:
+                # The value stays out of the log, like every other setting's.
+                logger.warning(
+                    "An --allowed-origin / PMCP_ALLOWED_ORIGINS entry is not of "
+                    "the form http://HOST or https://HOST[:PORT], so it allows "
+                    "nothing."
+                )
         for _url in (resource_server_audience, metadata_choice.url):
             if _url:
                 parsed_url = urlparse(_url)
@@ -759,9 +800,17 @@ def create_http_app(
     def _host_rejected(request: Request) -> bool:
         """Return True if the request Host header is not allow-listed (403).
 
-        Enforced only when allowed_origins is configured; loopback Hosts are
-        always accepted so local clients keep working.
+        Loopback Hosts are always accepted so local clients keep working.
+        Without a login any other Host must be listed, whether or not
+        allowed_origins is configured, and a missing, repeated or malformed one
+        is rejected. With a login the check runs only when allowed_origins is
+        configured.
         """
+        if not login_required:
+            name = _requested_host_name(request.headers.getlist("host"))
+            return name is None or not (
+                _is_loopback_host(name) or name in _allowed_host_names
+            )
         if allowed_origins is None:
             return False
         host_header = request.headers.get("host", "")
@@ -843,10 +892,11 @@ def create_http_app(
         """Unauthenticated health check — safe for load-balancers and container probes."""
         # The secret_refs capability is evaluated per request
         # (Consiliency/pmcp#487 plan 3.10); names are listed only while HTTP
-        # auth is off -- this endpoint is unauthenticated.
+        # auth is off and the request is one /mcp would serve -- this endpoint
+        # is unauthenticated and answers probes sent to any address.
         current = apply_health_capability(
             diagnostics,
-            include_names=effective_auth_mode == "none",
+            include_names=not login_required and not _host_rejected(request),
             remote_header_names=remote_header_names,
         )
         return JSONResponse(
@@ -922,12 +972,26 @@ def create_http_app(
             if request.headers.get(key)
         }
 
-        if _origin_rejected(request):
-            logger.debug("handle_mcp [%s]: 403 invalid origin", request_id)
-            return _reject(403, AuthMessage.FORBIDDEN)
-
+        # Host before Origin: a browser behind a proxy fails both, and only the
+        # Host refusal says what the operator can do about it.
         if _host_rejected(request):
             logger.debug("handle_mcp [%s]: 403 invalid host", request_id)
+            if login_required:
+                return _reject(403, AuthMessage.FORBIDDEN)
+            nonlocal host_refusal_logged
+            if not host_refusal_logged:
+                # Once: most MCP clients show the status and not the body.
+                host_refusal_logged = True
+                logger.warning(
+                    "Refused a request that is not addressed to this computer, "
+                    "because this gateway has no login. Set PMCP_AUTH_TOKEN, or "
+                    "list the address with --allowed-origin http://HOST. Further "
+                    "refusals are logged at debug level."
+                )
+            return _reject(403, AuthMessage.HOST_NEEDS_LOGIN)
+
+        if _origin_rejected(request):
+            logger.debug("handle_mcp [%s]: 403 invalid origin", request_id)
             return _reject(403, AuthMessage.FORBIDDEN)
 
         # The modern raw-ingress cap (v14 MODERN M1b): a POST that carries

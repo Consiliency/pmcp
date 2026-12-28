@@ -854,7 +854,7 @@ def test_shared_secret_and_none_behavior_unchanged(
             required_scopes=["pmcp.read"],
             **kwargs,
         )
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
             assert client.get(WELL_KNOWN).status_code == 404
             assert client.get(WELL_KNOWN + "/mcp").status_code == 404
             response = client.post("/mcp", json=_INITIALIZE, headers=_MCP_HEADERS)

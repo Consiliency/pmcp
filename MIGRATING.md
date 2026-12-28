@@ -560,6 +560,8 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 
 | If you… | Read |
 |---|---|
+| run pmcp over HTTP without a login, and reach it by another address than `localhost` or `127.0.0.1` | [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) |
+| have a policy file, `~/.claude/gateway-policy.yaml` or `.json` | [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) |
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | have used `wordpress` from the catalog | [`wordpress`](#the-wordpress-catalog-entry-is-removed) |
@@ -586,6 +588,108 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | read gateway answers, error codes, logs or audit records in code | [answers](#answers-that-clients-may-depend-on) |
 | embed pmcp in your own program | [embedding](#code-that-embeds-pmcp) |
 | use a host that refuses names with a dot | [names without dots](#optional-tool-names-without-dots) |
+
+### An HTTP gateway without a login serves only this computer
+
+**Am I affected?** You are if pmcp runs with `--transport http`, you set no login
+(`PMCP_AUTH_TOKEN`, `--auth-token-file` or `--auth-mode`), and a client reaches it by
+another address than `localhost`, `127.0.0.1` or `[::1]`. Look at the `url` in each
+client's configuration. Affected are, for example:
+
+- a LAN address or a host name: `http://192.168.1.5:3344/mcp`, also the address of a
+  WSL or virtual machine;
+- `http://0.0.0.0:3344/mcp`;
+- a container name or `host.docker.internal`;
+- a proxy or tunnel with a public name that passes this name on, as Caddy does.
+
+You are not affected with stdio, with a login, or when the client's URL has
+`localhost` or `127.0.0.1`, also when Docker or WSL forwards that port.
+
+**What changed.** 4.0.1 served such requests. Now they get `403`, and the answer says
+what to do. Without a login pmcp cannot tell who sends a request, so it serves only
+those addressed to this computer. `/health` and `/metrics` still answer at every
+address.
+
+**What to do before you install.** 4.0.1 accepts each of these, so you can change it now:
+
+- **The client is on the same computer:** use `http://127.0.0.1:3344/mcp` as its URL.
+- **It is not:** set a login. Give the gateway a long random token, and let each client
+  send it as the header `Authorization: Bearer <token>`:
+
+  ```bash
+  PMCP_AUTH_TOKEN=replace-with-secret-token pmcp --transport http --host 192.168.1.5
+  ```
+
+- **You cannot set a login:** list each address that clients use. This is not a login:
+  anyone who can reach the port can use the gateway, so limit who can.
+
+  ```bash
+  pmcp --transport http --host 192.168.1.5 --allowed-origin http://192.168.1.5:3344
+  ```
+
+  Repeat the option for more addresses, or put them in `PMCP_ALLOWED_ORIGINS`, separated
+  by commas. Behind a proxy, list the public address, such as `https://pmcp.example.com`.
+  Write `http://` or `https://` before the name: an entry without it allows nothing.
+
+A gateway that listens on another address than this computer's own, such as
+`--host 0.0.0.0`, and has no login now also logs one warning at the start.
+
+**How to verify.** Ask the gateway at the address your client uses:
+`curl -s -X POST http://192.168.1.5:3344/mcp`. The answer does not start with `Forbidden`.
+
+### A policy file pmcp cannot read stops the start
+
+**Am I affected?** You are if `~/.claude/gateway-policy.yaml` or
+`~/.claude/gateway-policy.json` is there but is not valid YAML or JSON, or your user
+cannot read it. With 4.0.1 the gateway's log then has a WARNING `Could not parse policy
+file`. These count too:
+
+- an empty `.json` file;
+- an entry of `redaction.patterns` that is not a valid regular expression: 4.0.1 logs a
+  WARNING `Invalid redaction pattern`;
+- a link that leads nowhere: the file itself, or a folder above it such as `~/.claude`.
+  4.0.1 logs nothing about it.
+
+If you have no such file and no such link, you are not affected.
+
+**What changed.** 4.0.1 went on without a policy, so nothing in the file was in force; of
+an invalid `redaction.patterns` list it skipped the invalid entries. Now pmcp does not
+start. It prints `Could not load policy file` or `Invalid policy file`, the file, the
+reason, and the line or the entry's place. The commands `status`, `refresh`, `update`, `auth` and `doctor --probe` stop
+in the same way. A file named with `--policy` or `PMCP_POLICY` did this before, except
+for an invalid `redaction.patterns` entry. A missing default file still means no policy.
+
+A project's `.mcp-gateway-policy.yaml` or `.json` works as in 4.0.1: one that does not
+parse only logs a warning, and one that you approved and that parses, but is not a valid
+policy, stops the start. An invalid `redaction.patterns` entry in it only logs a warning.
+
+**What a service shows.** A systemd service with `Restart=on-failure` starts again and
+again. Mostly systemd soon gives up and shows it as `failed`; on a slow computer it can go
+on. The reason is in `journalctl --user -u pmcp` and in `~/.pmcp/logs/gateway.log`, in a
+line that starts with `Fatal error:`. To end the restarts, run `systemctl --user stop pmcp`. Correct the
+file, then run `systemctl --user reset-failed pmcp` and `systemctl --user start pmcp`.
+
+**What to do before you install.** Check the file you have with the version you have. Use
+the command with its name:
+
+```bash
+ls -lL ~/.claude/gateway-policy.*
+pmcp status --policy ~/.claude/gateway-policy.yaml
+pmcp status --policy ~/.claude/gateway-policy.json
+```
+
+`pmcp status` stops at the first mistake and names the line. For an invalid
+`redaction.patterns` entry it goes on, but prints the WARNING above. Correct the line, and
+read the rules: they take effect with the next start, also in 4.0.1. If you want no
+policy, move the file away. If your user cannot read it, correct its owner or mode, for
+example with `chmod 600`. If `ls` says that `~/.claude` or the file is missing although
+you made it, look at the link: restore its target, or remove the link.
+
+On Windows, or with a JSON file that starts with a byte order mark, 4.0.1 could not read
+some correct files. They load now, so their rules take effect.
+
+**How to verify.** The gateway starts, and `pmcp doctor` prints a `policy` line with
+`Policy in effect` and your file.
 
 ### Where pmcp finds a key
 
@@ -1717,8 +1821,8 @@ matches the package:
 - An entry of `packages.denylist` or `packages.allowlist` that names a version as
   `pkg==1.2.3` or `pkg>=1` makes the policy file invalid, as `pkg@1.2.3` did before, and
   pmcp does not start with an invalid policy. 4.0.1 loaded it, but it matched nothing. The
-  message gives the entry's place in the list, counted from 0 (`$.packages.denylist[2]` is
-  the third), and says to remove the version.
+  message gives the entry's place, such as `entry 2 of packages.denylist`, and says to
+  remove the version.
 
 Servers in an MCP config are not checked against the package lists.
 
@@ -1899,7 +2003,8 @@ truncated.
 before this change, whatever version you run:
 
 - **`examples/gateway-policy.yaml`** did not parse. pmcp refused it with `--policy`,
-  but ran **without a policy** when it was `~/.claude/gateway-policy.yaml`. Copy it
+  but ran **without a policy** when it was `~/.claude/gateway-policy.yaml`. Now it
+  [does not start](#a-policy-file-pmcp-cannot-read-stops-the-start) with it. Copy it
   again, or write `''` for each `\'` in its patterns. Its deny rules then take effect,
   so read them first.
 - **`.env.example`** set placeholders, and a placeholder counts as a real key. Delete
@@ -2058,6 +2163,10 @@ limit from this section work there too. These things do not:
 
 - 4.0.1 ignores `PMCP_HOST_SAFE_TOOL_NAMES` and lists the dotted names, so change
   your host's permission rules back first.
+- Without a login, 4.0.1 does not limit the address a request is sent to unless you set
+  `--allowed-origin`. Keep the login, or the list.
+- If your policy file cannot be read or parsed, 4.0.1 runs without a policy. Correct the
+  file first.
 - `sentry`, `linear`, `todoist`, `excel` and `okta` run their old packages again, and
   `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in your denylist. If
   you do not want those packages to run, add the five servers to `servers.denylist`

@@ -340,7 +340,7 @@ def _legacy_session(client: TestClient) -> tuple[dict[str, str], dict[str, Any]]
 
 def _serve(gateway: GatewayServer) -> TestClient:
     assert gateway._server is not None
-    return TestClient(create_http_app(gateway._server))
+    return TestClient(create_http_app(gateway._server), base_url="http://127.0.0.1")
 
 
 @pytest.fixture

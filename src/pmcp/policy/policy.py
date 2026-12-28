@@ -6,7 +6,9 @@ import bisect
 import fnmatch
 import hashlib
 import json
+import locale
 import logging
+import os
 import re
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -509,6 +511,85 @@ def _truncation_marker(size: int, limit: int) -> str:
     return marker if len(marker.encode("utf-8")) <= limit else ""
 
 
+#: How a refusal of a discovered policy file goes on.
+_NO_FALLBACK = "Refusing to start rather than fall back to an unrestricted gateway."
+#: The next step after a refusal, for a file of the operator's own.
+_CORRECT_IT = "Correct the file, or move it away if you want no policy."
+
+
+def _is_there(path: Path, *, follow_symlinks: bool) -> bool:
+    """Is there something at ``path``?
+
+    ``False`` only when the system says there is not. A path it will not look
+    at counts as there, so the read that follows reports why: `Path.exists`
+    raises for one on some Python versions and answers ``False`` on others.
+    """
+    try:
+        path.stat(follow_symlinks=follow_symlinks)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _unresolved_link(path: Path) -> Path | None:
+    """The link that leads nowhere, at ``path`` or at a folder above it."""
+    for place in (path, *path.parents):
+        if os.path.islink(place) and not os.path.exists(place):
+            return place
+    return None
+
+
+def _read_policy_text(path: Path) -> str:
+    """The text of an operator's policy file: UTF-8, else the locale's encoding.
+
+    UTF-8 first whatever the locale (a Windows code page cannot read every
+    UTF-8 file), and a byte order mark is dropped. The error names the line.
+    """
+    raw = path.read_bytes()
+    for encoding in ("utf-8-sig", locale.getpreferredencoding(False)):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    # No UTF-8 sequence contains a newline byte, so each line decodes alone.
+    number = 0
+    for number, line in enumerate(raw.split(b"\n"), start=1):
+        try:
+            line.decode("utf-8")
+        except UnicodeDecodeError:
+            break
+    raise ValueError(f"not UTF-8 text at line {number}")
+
+
+def _plain_places(description: str) -> str:
+    """``$.packages.denylist[1]`` in a refusal, as an operator counts: ``entry 2
+    of packages.denylist``. Every policy message names an entry this way."""
+    return re.sub(
+        r"\$\.([\w.]+)\[(\d+)\](?=:)",
+        lambda place: f"entry {int(place[2]) + 1} of {place[1]}",
+        description,
+    )
+
+
+def _invalid_patterns(patterns: list[str]) -> dict[int, str]:
+    """The ``redaction.patterns`` that are no regular expression, by index: the
+    place of each entry and of the error in it, never what it says."""
+    found: dict[int, str] = {}
+    for index in range(len(patterns)):
+        try:
+            re.compile(patterns[index], re.IGNORECASE)
+        except re.error as error:
+            place = f"entry {index + 1} of redaction.patterns"
+            if error.pos is not None:
+                place += f" (at character {error.pos + 1})"
+            found[index] = place
+        except (OverflowError, RecursionError):
+            found[index] = f"entry {index + 1} of redaction.patterns"
+    return found
+
+
 class PolicyManager:
     """Manages gateway policy including allow/deny lists, limits, and redaction."""
 
@@ -523,6 +604,12 @@ class PolicyManager:
         #: contribute anything (IF-0-CONSENT-2).
         self._project_policy: GatewayPolicy | None = None
         self._user_policy_loaded = False
+        #: The policy files in effect, and why an approved project policy is
+        #: not one of them; what `pmcp doctor` reports.
+        self.loaded_files: list[Path] = []
+        self.project_policy_failure: tuple[Path, str] | None = None
+        #: What in a policy that is in effect does nothing; each was logged.
+        self.file_warnings: list[str] = []
         self._redaction_regexes: list[re.Pattern[str]] = []
         #: The subset of `_redaction_regexes` a policy file spells out, in
         #: the same order: what `redact_configured_patterns` applies.
@@ -538,9 +625,7 @@ class PolicyManager:
         self._scoped_advisor_active = False
 
         if policy_path:
-            self._policy = (
-                self._read_policy_file(policy_path, fatal=True) or self._policy
-            )
+            self._policy = self._read_policy_file(policy_path, explicit=True)
         else:
             self._discover_policies()
 
@@ -567,6 +652,11 @@ class PolicyManager:
         a refused or unparseable project policy does not fall through to the next
         project name -- falling through would let a repository ship a decoy
         `.yaml` beside the `.json` it actually wanted applied.
+
+        The user policy is the operator's own, so one that is there and cannot
+        be read or parsed refuses to start. So does a link that leads nowhere,
+        the file itself or a folder above it: its target may be moved, or not
+        mounted yet. Only a file that is not there means "no policy".
         """
         user_paths = _user_policy_paths()
         user_candidate: Path | None = None
@@ -574,18 +664,28 @@ class PolicyManager:
 
         for candidate in _default_policy_paths(self._project_root):
             if candidate in user_paths:
-                if user_candidate is None and candidate.exists():
+                if user_candidate is None and (
+                    _is_there(candidate, follow_symlinks=False)
+                    or _unresolved_link(candidate) is not None
+                ):
                     user_candidate = candidate
-            elif project_candidate is None and candidate.exists():
+            elif project_candidate is None and _is_there(
+                candidate, follow_symlinks=True
+            ):
                 project_candidate = candidate
+
+        if not user_paths:
+            # A home that does not resolve supplies no user paths. Behind a link
+            # that leads nowhere the policy is out of reach, not absent.
+            home = _spelled_home()
+            if home is not None and _unresolved_link(home) is not None:
+                user_candidate = home / _USER_POLICY_TAILS[0]
 
         # The user policy first, so a project-policy warning below can say
         # truthfully whether anything is still in effect.
         if user_candidate is not None:
-            policy = self._read_policy_file(user_candidate, fatal=False)
-            if policy is not None:
-                self._policy = policy
-                self._user_policy_loaded = True
+            self._policy = self._read_policy_file(user_candidate, explicit=False)
+            self._user_policy_loaded = True
 
         if project_candidate is not None:
             self._load_project_policy(project_candidate)
@@ -617,29 +717,62 @@ class PolicyManager:
         # allowed to be wrong.
         self._project_policy = self._parse_policy(content, policy_path, fatal=False)
 
-    def _read_policy_file(
-        self, policy_path: Path, *, fatal: bool
-    ) -> GatewayPolicy | None:
+    def _read_policy_file(self, policy_path: Path, *, explicit: bool) -> GatewayPolicy:
         """Read an **ungated** policy file -- `--policy`, or a user-scoped one.
+
+        Both are the operator's, so any failure raises: there is no policy to
+        fall back to but the allow-all default.
 
         Project-scoped files never reach this method: their bytes come from the
         consent gate, and a second read here would defeat it.
         """
+        failure: str | None = None
+        next_step = _CORRECT_IT
+        policy: GatewayPolicy | None = None
         try:
-            content = policy_path.read_text()
+            content = _read_policy_text(policy_path)
+        except (FileNotFoundError, NotADirectoryError) as e:
+            link = _unresolved_link(policy_path)
+            if link is None:
+                failure = exception_text(e)
+            else:
+                next_step = "Correct the link, or remove it if you want no policy."
+                failure = (
+                    "it is a link to a missing file"
+                    if link == policy_path
+                    else f"its folder {link} is a link to a missing folder"
+                )
         except Exception as e:
-            if not fatal:
-                self._warn_unparseable(policy_path, e)
-                return None
             failure = exception_text(e)
         else:
-            return self._parse_policy(content, policy_path, fatal=fatal)
-        # Raised outside the handler, so it chains nothing and its own
-        # description is shown (Consiliency/pmcp#297 rev 19).
-        raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
+            policy = self._parse_policy(
+                content, policy_path, fatal=explicit, operator_file=True
+            )
+        if policy is None:
+            # Raised outside the handler, so it chains nothing and its own
+            # description is shown (Consiliency/pmcp#297 rev 19).
+            raise ValueError(
+                self._load_failure(policy_path, failure, explicit, next_step)
+            )
+        return policy
+
+    @staticmethod
+    def _load_failure(
+        policy_path: Path,
+        failure: str | None,
+        explicit: bool,
+        next_step: str = _CORRECT_IT,
+    ) -> str:
+        """The refusal for an operator's file that cannot be read or parsed."""
+        if explicit:
+            return f"Failed to load explicit policy {policy_path}: {failure}"
+        return (
+            f"Could not load policy file {policy_path}: {failure}. {_NO_FALLBACK} "
+            f"{next_step}"
+        )
 
     def _warn_unparseable(self, policy_path: Path, error: Exception) -> None:
-        """The one warning for a discovered file we could not turn into a policy.
+        """The one warning for a project file we could not turn into a policy.
 
         The tail of the message is conditional because the unconditional form was
         capable of lying: once a user policy can be loaded *and* a project policy
@@ -651,22 +784,30 @@ class PolicyManager:
             if self._user_policy_loaded
             else "No policy is in effect: the gateway is running unrestricted."
         )
+        self.project_policy_failure = (policy_path, exception_text(error))
         logger.warning(
             f"Could not parse policy file {policy_path}: {exception_text(error)}. {consequence}"
         )
 
     def _parse_policy(
-        self, content: str | bytes, policy_path: Path, *, fatal: bool
+        self,
+        content: str | bytes,
+        policy_path: Path,
+        *,
+        fatal: bool,
+        operator_file: bool = False,
     ) -> GatewayPolicy | None:
         """Parse and validate policy content.
 
-        Reading/parsing and validating are separate steps because an
-        auto-discovered policy treats them differently (Consiliency/pmcp#202):
+        ``fatal`` is an explicitly named file, ``operator_file`` any file of the
+        operator's own: for those every failure raises. For a **project** policy
+        parsing and validating are separate steps (Consiliency/pmcp#202):
 
-        * a file that cannot be read, or that the parser *rejects*, could be
-          anything -- a half-written file, an unrelated ``.json`` dropped at the
-          repo root, a merge conflict. That warns and continues, which is the
-          long-standing deliberate behaviour.
+        * a file that the parser *rejects* could be anything -- a half-written
+          file, an unrelated ``.json`` dropped at the repo root, a merge
+          conflict. That warns and continues without it: a project policy only
+          narrows the operator's, and a repository must not be able to stop the
+          gateway with a broken file.
         * a file that parses without raising but is not a valid policy is
           unmistakably *a policy with a mistake in it*. Falling back to
           ``GatewayPolicy()`` there is indefensible -- that default is allow-all,
@@ -677,6 +818,11 @@ class PolicyManager:
         and an empty YAML file: ``yaml.safe_load`` returns ``list``, ``str`` and
         ``None`` for those without raising. They are schema-invalid, not
         unparseable, so they are fatal.
+
+        A ``redaction.patterns`` entry that is no regular expression is a
+        mistake in the operator's own policy like any other. In a project's
+        file it is dropped with a warning, before an empty list is taken for
+        the default patterns.
 
         ``content`` may be ``bytes``: a project policy's bytes come from the
         consent gate and are parsed as handed over, never decoded-and-re-read.
@@ -695,33 +841,66 @@ class PolicyManager:
             else:
                 data = load_json(content, source="policy file")
         except Exception as e:
-            if not fatal:
+            if not (fatal or operator_file):
                 self._warn_unparseable(policy_path, e)
                 return None
             failure = exception_text(e)
         else:
             failure = None
         if failure is not None:
-            raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
+            raise ValueError(self._load_failure(policy_path, failure, fatal))
 
         try:
+            if data is None and policy_path.suffix in (".yaml", ".yml"):
+                raise ValueError("the file is empty, or has only comments")
             if not isinstance(data, dict):
                 raise ValueError(
                     f"policy root must be an object, got {type(data).__name__}"
                 )
             policy = GatewayPolicy.model_validate(data)
+            invalid = _invalid_patterns(policy.redaction.patterns)
+            if invalid and operator_file:
+                raise ValueError(
+                    f"not a valid regular expression: {', '.join(invalid.values())}"
+                )
         except Exception as e:
-            failure = exception_text(e, data)
+            failure = _plain_places(exception_text(e, data))
         else:
             logger.info(f"Loaded policy from {policy_path}")
+            self.loaded_files.append(policy_path)
             self._warn_dead_gateway_denials(policy, policy_path)
+            if invalid:
+                policy.redaction.patterns = [
+                    pattern
+                    for index, pattern in enumerate(policy.redaction.patterns)
+                    if index not in invalid
+                ]
+                self._warn_in_effect(
+                    policy_path,
+                    "ignored, because it is not a valid regular expression: "
+                    f"{', '.join(invalid.values())}.",
+                )
             return policy
         if fatal:
             raise ValueError(f"Failed to load explicit policy {policy_path}: {failure}")
-        raise ValueError(
-            f"Invalid policy file {policy_path}: {failure}. "
-            "Refusing to start rather than fall back to an unrestricted gateway."
+        next_step = (
+            _CORRECT_IT
+            if operator_file
+            else "Correct the file, or move it away to start without it."
         )
+        raise ValueError(
+            f"Invalid policy file {policy_path}: {failure}. {_NO_FALLBACK} {next_step}"
+        )
+
+    def _warn_in_effect(self, policy_path: Path, problem: str) -> None:
+        """Log what does nothing in a policy that is in effect, and keep it for
+        `pmcp doctor`."""
+        # Imported here: the module imports this one.
+        from pmcp.provision_gate import operator_safe
+
+        text = f"Policy file {operator_safe(str(policy_path))}: {problem}"
+        self.file_warnings.append(text)
+        logger.warning(text)
 
     def _compile_redaction_patterns(self) -> None:
         """Compile the union of the two **effective** pattern sets.
@@ -747,10 +926,9 @@ class PolicyManager:
         for pattern in patterns:
             try:
                 self._redaction_regexes.append(re.compile(pattern, re.IGNORECASE))
-            except re.error as e:
-                logger.warning(
-                    f"Invalid redaction pattern '{pattern}': {exception_text(e)}"
-                )
+            except (re.error, OverflowError, RecursionError):
+                # A file's own were checked when it was read (`_parse_policy`).
+                logger.warning("Invalid redaction pattern ignored.")
 
         # The patterns a policy file actually spells out: the user policy's
         # and the project policy's own lists, without the defaults an empty
@@ -961,10 +1139,11 @@ class PolicyManager:
             return
         shown = ", ".join(operator_safe(entry[:80]) for entry in dead[:5])
         more = f" and {len(dead) - 5} more" if len(dead) > 5 else ""
-        logger.warning(
-            f"Policy file {policy_path}: these gateway_tools denylist entries match "
+        self._warn_in_effect(
+            policy_path,
+            "these gateway_tools denylist entries match "
             f"no gateway tool and deny nothing: {shown}{more}. Write the dotted "
-            "name, such as gateway.provision."
+            "name, such as gateway.provision.",
         )
 
     @property
