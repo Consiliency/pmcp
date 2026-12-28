@@ -62,8 +62,9 @@ class CodeSnippetsLoader:
 
         except Exception as e:
             # If loading fails, log warning but continue with empty snippets
-            print(
-                f"Warning: Failed to load code snippets from {self._templates_path}: {exception_text(e)}"
+            # Never print: on the stdio transport, stdout is the protocol stream.
+            logger.warning(
+                f"Failed to load code snippets from {self._templates_path}: {exception_text(e)}"
             )
 
     def get_snippet_for_tool(

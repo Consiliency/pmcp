@@ -16,8 +16,9 @@ import signal
 import subprocess  # noqa: F401 -- tests patch `cli.subprocess`
 import sys
 from pathlib import Path
-from collections.abc import Callable
-from typing import Any, TYPE_CHECKING
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any, NoReturn, TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import find_dotenv
@@ -95,6 +96,9 @@ _LOG_BACKUPS = 5
 #: What ``PMCP_LOG_LEVEL`` may hold, in any case.
 _LOG_LEVEL_VALUES = ("debug", "info", "warn", "warning", "error", "critical")
 
+#: What ``--transport`` and ``PMCP_TRANSPORT`` may be.
+_TRANSPORTS = ("stdio", "http")
+
 
 class _JsonFormatter(logging.Formatter):
     """Emit log records as single-line JSON for Datadog/Loki ingestion."""
@@ -161,6 +165,23 @@ _MAX_STARTUP_NOTICES = 50
 _MAX_STARTUP_NOTICE_CHARS = 500
 
 
+@contextmanager
+def _log_file_only(log_file: logging.Handler) -> Iterator[logging.Logger]:
+    """A logger that writes to ``log_file`` alone, warnings and errors, whatever
+    the log level: for what stderr has already."""
+    notices = logging.getLogger(f"{__name__}.startup_files")
+    notices.propagate = False
+    notices.setLevel(logging.WARNING)
+    level = log_file.level
+    log_file.setLevel(logging.WARNING)
+    notices.addHandler(log_file)
+    try:
+        yield notices
+    finally:
+        notices.removeHandler(log_file)
+        log_file.setLevel(level)
+
+
 def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
     """Copy the credential-file notices of the startup load to the log file.
 
@@ -174,13 +195,7 @@ def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
     """
     if log_file is None:
         return
-    notices = logging.getLogger(f"{__name__}.startup_files")
-    notices.propagate = False
-    notices.setLevel(logging.WARNING)
-    level = log_file.level
-    log_file.setLevel(logging.WARNING)
-    notices.addHandler(log_file)
-    try:
+    with _log_file_only(log_file) as notices:
         # The settings that redirect pmcp come first, by exact name: whatever
         # else a checkout names cannot push them past the limit.
         first = tuple(f"Ignoring {n} in " for n in env_store.PROVENANCE_GATED_ENV_VARS)
@@ -194,9 +209,20 @@ def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
             notices.warning("%s", message)
         if (more := len(messages) - _MAX_STARTUP_NOTICES) > 0:
             notices.warning("%d more startup notices are on stderr only", more)
-    finally:
-        notices.removeHandler(log_file)
-        log_file.setLevel(level)
+
+
+def _refuse_to_start(message: str) -> NoReturn:
+    """Print why the gateway does not start, and exit 1.
+
+    The reason goes to ``gateway.log`` as well, where a service's operator looks
+    for it, whatever the log level. To the file alone: stderr has the line.
+    """
+    print(f"error: {message}", file=sys.stderr)
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, RotatingFileHandler):
+            with _log_file_only(handler) as log:
+                log.error("%s", message)
+    sys.exit(1)
 
 
 def _manifest_for(project_root: Path | None) -> Any:
@@ -301,7 +327,7 @@ Used only when the flag is not given:
     )
     parser.add_argument(
         "--transport",
-        choices=["stdio", "http"],
+        choices=_TRANSPORTS,
         default="stdio",
         help="Transport mode (default: stdio)",
     )
@@ -2614,7 +2640,8 @@ def _load_local_mcp_json(project_root: Path | None) -> tuple[Path, dict | None]:
     # The served project, or the one named (Consiliency/pmcp#372 round 12).
     base_dir = resolve_project_root(project_root)
     config_path = base_dir / ".mcp.json"
-    if not config_path.exists():
+    # Not `Path.exists`, which raises for a folder pmcp may not search.
+    if not os.path.exists(config_path):
         return config_path, None
 
     try:
@@ -3167,13 +3194,13 @@ def _check_auth_args(args: argparse.Namespace) -> None:
         check_auth_config(required_scopes=getattr(args, "required_scopes", None))
         validate_principal_claim(getattr(args, "principal_claim", "sub"))
     except ValueError as exc:
-        print(f"error: {exception_text(exc)}", file=sys.stderr)
-        sys.exit(1)
+        _refuse_to_start(exception_text(exc))
 
 
 def _authorization_server_issuers_from_env(raw: str) -> list[str]:
     """`PMCP_AUTHORIZATION_SERVER_ISSUERS`: a JSON array of strings, kept
-    exactly. Anything else refuses to start with a fixed, value-free message."""
+    exactly. Anything else, an empty value too, refuses to start with a fixed,
+    value-free message."""
     from pmcp.parsing import JSONParseError, load_json
 
     try:
@@ -3181,12 +3208,11 @@ def _authorization_server_issuers_from_env(raw: str) -> list[str]:
     except JSONParseError:
         value = None
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        print(
-            "error: PMCP_AUTHORIZATION_SERVER_ISSUERS must be a JSON array of "
-            "issuer URL strings.",
-            file=sys.stderr,
+        _refuse_to_start(
+            "PMCP_AUTHORIZATION_SERVER_ISSUERS must be a JSON array of "
+            "issuer URL strings."
+            + ("" if raw.strip() else " It is empty: unset it to use the default.")
         )
-        sys.exit(1)
     return list(value)
 
 
@@ -3199,8 +3225,7 @@ def _int_setting(name: str, raw: str | None, kind: str) -> int | None:
         return int(raw)
     except ValueError:
         pass  # its text holds the value: the exit below must not carry it
-    print(f"error: {name} must be {kind}.", file=sys.stderr)
-    sys.exit(1)
+    _refuse_to_start(f"{name} must be {kind}.")
 
 
 async def run_server(args: argparse.Namespace) -> None:
@@ -3238,8 +3263,12 @@ async def run_server(args: argparse.Namespace) -> None:
         args.audit_jsonl = Path(os.environ["PMCP_AUDIT_JSONL"])
 
     # Transport environment overrides
-    if os.environ.get("PMCP_TRANSPORT"):
-        args.transport = os.environ["PMCP_TRANSPORT"]
+    if env_transport := os.environ.get("PMCP_TRANSPORT"):
+        if env_transport not in _TRANSPORTS:
+            _refuse_to_start(
+                f"PMCP_TRANSPORT must be {' or '.join(_TRANSPORTS)}, in lower case."
+            )
+        args.transport = env_transport
     if os.environ.get("PMCP_HOST"):
         args.host = os.environ["PMCP_HOST"]
     env_port = _int_setting("PMCP_PORT", os.environ.get("PMCP_PORT"), "a port number")
@@ -3249,23 +3278,38 @@ async def run_server(args: argparse.Namespace) -> None:
     auth_token_from_cli = bool(args.auth_token)
     auth_token_file = getattr(args, "auth_token_file", None)
     if auth_token_file and args.auth_token:
-        print(
-            "error: --auth-token and --auth-token-file are mutually exclusive",
-            file=sys.stderr,
+        _refuse_to_start("--auth-token and --auth-token-file are mutually exclusive")
+    # Over HTTP a token that is given must be one (stdio ignores it). Only an
+    # exactly empty PMCP_AUTH_TOKEN means "no login": templates pass it.
+    http = args.transport == "http"
+    if http and args.auth_token is not None and not args.auth_token.strip():
+        _refuse_to_start(
+            "--auth-token is empty. Give it a token, or leave the option out."
         )
-        sys.exit(1)
     if auth_token_file:
+        # Never the argument: it can be the token, given here by mistake.
         try:
             args.auth_token = Path(auth_token_file).read_text().strip()
         except OSError as e:
-            print(
-                f"error: Cannot read --auth-token-file: {exception_text(e)}",
-                file=sys.stderr,
+            _refuse_to_start(
+                "Cannot read --auth-token-file: "
+                f"{os.strerror(e.errno) if e.errno else type(e).__name__}."
             )
-            sys.exit(1)
+        except UnicodeDecodeError:
+            _refuse_to_start("Cannot read --auth-token-file: it is not a text file.")
+        if http and not args.auth_token:
+            _refuse_to_start(
+                "The file that --auth-token-file names is empty. Write the token to "
+                "it, or leave the option out."
+            )
     elif not args.auth_token and os.environ.get("PMCP_AUTH_TOKEN"):
         args.auth_token = os.environ["PMCP_AUTH_TOKEN"]
         auth_token_from_cli = False
+        if http and not args.auth_token.strip():
+            _refuse_to_start(
+                "PMCP_AUTH_TOKEN has only white space in it. Set it to a token, or "
+                "unset it."
+            )
     _refuse_reference_auth_token(args)
 
     # Resolve tunables with a clear precedence: an explicitly-passed CLI flag
@@ -3298,6 +3342,8 @@ async def run_server(args: argparse.Namespace) -> None:
     # Auth / Origin env fallbacks (CLI flags take precedence).
     if not getattr(args, "auth_mode", None) and os.environ.get("PMCP_AUTH_MODE"):
         args.auth_mode = os.environ["PMCP_AUTH_MODE"]
+    if http and os.environ.get("PMCP_AUTH_TOKEN") == "":
+        _warn_empty_auth_token(args)
     if not getattr(args, "oauth_issuer", None) and os.environ.get("PMCP_OAUTH_ISSUER"):
         args.oauth_issuer = os.environ["PMCP_OAUTH_ISSUER"]
     if not getattr(args, "oauth_jwks_url", None) and os.environ.get(
@@ -3337,7 +3383,9 @@ async def run_server(args: argparse.Namespace) -> None:
     ):
         env_issuers = os.environ.get("PMCP_AUTHORIZATION_SERVER_ISSUERS")
         args.authorization_server_issuers = (
-            _authorization_server_issuers_from_env(env_issuers) if env_issuers else None
+            None
+            if env_issuers is None
+            else _authorization_server_issuers_from_env(env_issuers)
         )
     # Refuse, before anything starts, a JWKS URL or required scope a
     # rejection could not carry (Consiliency/pmcp#326): the same validators
@@ -4135,17 +4183,18 @@ def _refuse_reference_shaped_pmcp_variables() -> None:
                 # reference string (#499 r1 G2).
                 _AUTH_TOKEN_WAS_REFERENCE = True
             os.environ.pop(name, None)
-            print(
-                f"pmcp: refusing {operator_safe(name)}: pmcp's own variables are "
-                "never secret references (op://...)",
-                file=sys.stderr,
+            # Printed, and copied to gateway.log when the gateway starts.
+            env_store._warn_store_refused(
+                Path(name),
+                "pmcp's own variables are never secret references (op://...): "
+                f"ignoring {operator_safe(name)}",
             )
     for name in sorted(skipped_references()):
         if is_pmcp_environment_name(name):
-            print(
-                f"pmcp: refusing {operator_safe(name)} from a file: pmcp's own "
-                "variables are never secret references (op://...)",
-                file=sys.stderr,
+            env_store._warn_store_refused(
+                Path(name),
+                "pmcp's own variables are never secret references (op://...): "
+                f"ignoring {operator_safe(name)} from a file",
             )
 
 
@@ -4172,13 +4221,29 @@ def _refuse_reference_auth_token(args: argparse.Namespace) -> None:
             and not token
         )
     ):
-        print(
-            "error: PMCP_AUTH_TOKEN (or --auth-token/--auth-token-file) is a "
+        _refuse_to_start(
+            "PMCP_AUTH_TOKEN (or --auth-token/--auth-token-file) is a "
             "secret reference (op://...); pmcp's own token is never resolved. "
-            "Refusing to start.",
-            file=sys.stderr,
+            "Refusing to start."
         )
-        sys.exit(1)
+
+
+def _warn_empty_auth_token(args: argparse.Namespace) -> None:
+    """Say that the HTTP gateway has no login because PMCP_AUTH_TOKEN is empty."""
+    from pmcp.env_store import describe_operator_file, passed_over
+    from pmcp.transport.http import resolved_auth_mode
+
+    if resolved_auth_mode(getattr(args, "auth_mode", None), args.auth_token) != "none":
+        return
+    hidden = passed_over("PMCP_AUTH_TOKEN")
+    logging.getLogger(__name__).warning(
+        "PMCP_AUTH_TOKEN is empty, so this gateway runs without a login. %s",
+        "Set it to a token to have one."
+        if hidden is None
+        else "The empty variable hides the value in "
+        f"{describe_operator_file(hidden)}. To use that value, which must be a "
+        "token and not an op:// reference, remove every empty PMCP_AUTH_TOKEN.",
+    )
 
 
 def _load_project_store_at_startup(path: Path) -> None:

@@ -6,6 +6,7 @@ guidance system that helps models use PMCP more effectively.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Literal
 
@@ -15,6 +16,8 @@ from pmcp.home_identity import home_path, optional_home_path
 from pydantic import BaseModel, Field
 from pmcp.argument_errors import exception_text
 from pmcp.parsing import load_yaml
+
+logger = logging.getLogger(__name__)
 
 
 class GuidanceLayers(BaseModel):
@@ -194,10 +197,11 @@ def load_guidance_config(config_path: Path | None = None) -> GuidanceConfig:
         return GuidanceConfig(**data["guidance"])
     except Exception as e:
         # If config is invalid, log warning and use defaults
-        print(
-            f"Warning: Failed to load guidance config from {config_path}: {exception_text(e)}"
+        # Never print: on the stdio transport, stdout is the protocol stream.
+        logger.warning(
+            f"Failed to load guidance config from {config_path}: {exception_text(e)}. "
+            "Using default guidance config (minimal mode)"
         )
-        print("Using default guidance config (minimal mode)")
         return GuidanceConfig()
 
 

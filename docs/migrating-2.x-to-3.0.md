@@ -268,7 +268,7 @@ grep -nE '^(export )?PMCP_(MANIFEST_PATH|CONFIG|POLICY)=' .env .env.pmcp ~/.env 
 
 After upgrading, pmcp behaves as if the variable were unset. For one set in
 `~/.env` or `~/.config/pmcp/pmcp.env`, it logs this line, which says "project
-file" all the same:
+file" all the same (after 4.0.1 it names the file that set the variable):
 
 ```text
 Ignoring PMCP_CONFIG=/path/to/config.json: it was set by a project file (.env or .env.pmcp) rather than exported in the operator's environment, so pmcp will not let a checkout redirect itself through it.
