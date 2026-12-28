@@ -593,7 +593,9 @@ async def refresh_all(
         policy = PolicyManager()
     refused = refused_targets(manifest, target_servers, policy)
     if refused:
-        logger.info(f"Not refreshing {len(refused)} servers refused by policy")
+        logger.info(
+            f"Not refreshing {len(refused)} servers that are off or refused by policy"
+        )
         target_servers = [name for name in target_servers if name not in refused]
 
     known = [name for name in target_servers if name in manifest.servers]

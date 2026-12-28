@@ -560,6 +560,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 
 | If you… | Read |
 |---|---|
+| use a server from pmcp's catalog that can send, spend, delete or control your computer, such as `playwright`, `github`, `git`, `slack` or `postgres` | [off until you allow them](#some-catalog-servers-are-off-until-you-allow-them) |
 | run pmcp over HTTP without a login, and reach it by another address than `localhost` or `127.0.0.1` | [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) |
 | have a policy file, `~/.claude/gateway-policy.yaml` or `.json` | [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) |
 | give the gateway its login token with `--auth-token`, `--auth-token-file` or `PMCP_AUTH_TOKEN` | [empty login token](#an-empty-login-token-stops-the-start-over-http) |
@@ -592,6 +593,56 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | read gateway answers, error codes, logs or audit records in code | [answers](#answers-that-clients-may-depend-on) |
 | embed pmcp in your own program | [embedding](#code-that-embeds-pmcp) |
 | use a host that refuses names with a dot | [names without dots](#optional-tool-names-without-dots) |
+
+### Some catalog servers are off until you allow them
+
+**Am I affected?** You are if you use a server from pmcp's catalog that can send something in
+your name, spend money, change or delete your data, or reach widely into your computer. There
+are 88, among them `playwright`, `puppeteer`, `github`, `gitlab`, `git`, `filesystem`, `slack`,
+`notion`, `jira`, `postgres`, `sqlite` and `stripe`. It does not matter that you already use it.
+
+**What changed.** Up to 4.0.1 an agent could start every catalog server without asking you. Now
+these 88 stay off until you allow each one once. That holds for every start: a tool call,
+`gateway.provision`, `gateway.connect_server`, `autoStart`, `gateway.refresh` and an automatic
+reconnect. These do not allow a server: `autoStart`, a `servers.allowlist` or
+`packages.allowlist` in your policy, a key that pmcp finds, and an overlay that only sets a
+variable or a version.
+
+These stay on without this:
+
+- a server with settings of its own in your user MCP config or `-c` file, or with a whole entry
+  in your manifest overlay. An empty entry (`{}`) does not count.
+- a server that a project file defines, if you approved the file with `pmcp trust approve`.
+- the other catalog servers, such as `context7`.
+
+A `packages.allowlist` also no longer lets an agent start a package that it registered itself if
+it is a package that pmcp's catalog lists for one of the 88. Allow the server, or approve the
+exact version with `pmcp trust approve-package`. A version you approved that way before stays
+allowed; `pmcp trust list-packages` shows them. For 12 of the 88, which are hosted, the catalog
+lists no package, so for a package of the same vendor your allowlist decides as before: `linear`,
+`vercel`, `github-remote`, `atlassian-rovo`, `hugging-face`, `gitlab-duo`, `databricks`,
+`digitalocean`, `resend-email`, `monday-com`, `intercom` and `motherduck`.
+
+**What to do.** 4.0.1 does not have the commands, so do this after the upgrade:
+
+```bash
+pmcp trust list-servers                       # what each server can do
+pmcp trust approve-server github playwright   # those you use
+```
+
+An approval counts at once, for every version of the server and every client of a gateway that
+runs under your account. A server in `autoStart` that was skipped starts at its first use, or at
+the next `gateway.refresh`. In a container or in CI, run the command during setup, with the same
+`HOME` as the gateway. To turn a server off again, run `pmcp trust revoke-server NAME`, then call
+`gateway.refresh` or restart pmcp.
+
+**Before you allow a server** that can write files or run scripts, such as `filesystem`,
+`playwright` or `serena`: it could also write the file with your approvals, and so allow the
+others.
+
+**How to verify.** `pmcp trust list-servers` shows the servers you allowed under `On:`. For one
+that is off, `gateway.connect_server` answers `refusal_reason: "server_not_allowed"` with the
+command.
 
 ### An HTTP gateway without a login serves only this computer
 
@@ -774,7 +825,8 @@ names one of the two variables. Lines of earlier starts stay in the log.
 
 ### Where pmcp finds a key
 
-An agent can start a catalog server without asking you once pmcp finds the server's key. pmcp takes
+An agent can start a catalog server without asking you once pmcp finds the server's key, unless it is
+one that is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them). pmcp takes
 the key from the first of these that has the variable:
 
 1. the environment the gateway is started from, and `~/.env` if pmcp is installed in your home
@@ -784,7 +836,7 @@ the key from the first of these that has the variable:
 
 So a key counts even if you never gave it to pmcp. **A common case is a project that already uses
 the vendor's API,** such as a web app with `RESEND_API_KEY` or `STRIPE_SECRET_KEY` in its `.env`:
-in that project, an agent can start `resend-email` or `stripe` with the app's key. 4.0.1 looks in
+in that project, `resend-email` and `stripe` use the app's key once you allow them. 4.0.1 looks in
 the same places. Where a section below speaks of a key that you have or stored, it means all of
 them. To keep a server from starting, deny its name in `~/.claude/gateway-policy.yaml`. To limit
 what it can do instead, give pmcp a key with fewer rights in its own store, which comes before the
@@ -1130,9 +1182,10 @@ an MCP config file has an entry with one of these names.
 | `twilio` | `@twilio-alpha/mcp`, without the argument it needs | The same: it still cannot start as listed | none asked for, was `TWILIO_ACCOUNT_SID` |
 
 **`azure` can now change your cloud.** It uses the Azure login it finds on your computer, and
-its tools can create, change and delete resources with the rights of that login. It starts at
-the first tool call without any setup in pmcp. If it is in `autoStart`, it also starts at
-launch; 4.0.1 skipped it there when `AZURE_SUBSCRIPTION_ID` was missing.
+its tools can create, change and delete resources with the rights of that login. Once you
+[allow it](#some-catalog-servers-are-off-until-you-allow-them), it starts at the first tool call without any other
+setup in pmcp. If it is in `autoStart`, it then also starts at launch; 4.0.1 skipped it there when
+`AZURE_SUBSCRIPTION_ID` was missing.
 
 **What to do before you install.**
 
@@ -1432,11 +1485,13 @@ one of them is in `autoStart`: `algolia-docsearch`, `aws-mcp`, `bigquery-toolbox
 `firebase`, `google-analytics`, `microsoft-learn`, `mobile-mcp`, `netlify`, `next-devtools`,
 `openai-docs` and `serena`.
 
-**What changed.** 4.0.1 does not know these names. After the upgrade an agent can start each of
+**What changed.** 4.0.1 does not know these names. After the upgrade an agent can start eight of
 these servers without asking you: at the first tool call or with `gateway.connect_server`, and
-without any setup in pmcp. None has a required key.
+without any setup in pmcp. The other four, `firebase`, `netlify`, `mobile-mcp` and `serena`, can
+change things and are [off until you allow them](#some-catalog-servers-are-off-until-you-allow-them). None has a
+required key.
 
-**`firebase` and `netlify` can change your live projects.** They use the login of the Firebase or
+**If you allow them, `firebase` and `netlify` can change your live projects.** They use the login of the Firebase or
 Netlify command-line tool that they find on your computer, and act with the rights of that login.
 They can deploy, change settings, and change or delete data. Two more can change things outside
 pmcp:
@@ -1520,14 +1575,15 @@ blocked by policy. `pmcp config status` lists your own servers, and `pmcp doctor
 environment the gateway is started from, in `~/.env`, or in the `.env` or `.env.pmcp` file of a
 project you use pmcp in ([details](#where-pmcp-finds-a-key)). That holds also if you put it there for
 something else. **The common case is a project that already uses the vendor's API, such as a web app
-with `RESEND_API_KEY` in its `.env`:** after the upgrade, an agent in that project can send real
-e-mail with the app's key. You are affected too if an entry in one of your MCP config files has one
+with `RESEND_API_KEY` in its `.env`:** once you allow `resend-email`, an agent in that project can
+send real e-mail with the app's key. You are affected too if an entry in one of your MCP config files has one
 of these names, or if one of them is in `autoStart`.
 
 **What changed.** 4.0.1 does not know these names. All eight are hosted by their vendors, and each
-needs a key. Once the key is in one of those places, an agent can start the server without asking
-you, at the first tool call or with `gateway.connect_server`. pmcp then sends the key to the address
-in the table.
+needs a key. Once the key is in one of those places, an agent can start `buildkite`, `posthog` and
+`semgrep` without asking you, at the first tool call or with `gateway.connect_server`. The other
+five can change things and are also [off until you allow them](#some-catalog-servers-are-off-until-you-allow-them).
+When a server starts, pmcp sends the key to the address in the table.
 
 | Server | Address | Key | What its tools can change |
 |---|---|---|---|
@@ -2272,6 +2328,9 @@ in an error.
   - It stores the key before it provisions the server, also in place of one that works. It
     used to drop the key then. So check that your script passes the key you want to keep.
     With `--no-provision` it only stores.
+  - A catalog server that is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them)
+    follows the same rule: with `--credential` the key is stored and the status is 0, and the
+    answer names the command that allows the server. Without it the status is 1.
   - For a remote server of your own, also one with a catalog server's name, give the
     variable that its header names with `--env-var`. As before, only a name such as
     `MY_REMOTE_TOKEN` or `MY_API_KEY` is accepted; store any other variable with
@@ -2446,6 +2505,9 @@ Install 4.0.1 by its exact version, as shown for 3.1.0 under
 [Rolling back](#rolling-back-to-310). The manifest entries and the higher output
 limit from this section work there too. These things do not:
 
+- 4.0.1 does not ask for an approval: an agent can start every catalog server there. Add
+  those you do not want to `servers.denylist` before you restart. Your approvals stay in
+  their file for the next upgrade.
 - 4.0.1 ignores `PMCP_HOST_SAFE_TOOL_NAMES` and lists the dotted names, so change
   your host's permission rules back first.
 - Without a login, 4.0.1 does not limit the address a request is sent to unless you set

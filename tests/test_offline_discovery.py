@@ -604,6 +604,7 @@ class TestManifestCandidatesDiscovery:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.allow_servers("brightdata")
     async def test_manifest_only_server_surfaced_as_candidate(
         self, gateway_tools_no_cache: GatewayTools
     ) -> None:

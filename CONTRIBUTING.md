@@ -177,8 +177,10 @@ decision again when you change the address, the options or the package of an
 entry.
 
 Only the shipped manifest decides this. A `risk` in an overlay is ignored, with a
-line in the log. So far `risk` is only information: pmcp refuses nothing because
-of it.
+line in the log. A server whose `can` is not empty stays off until the user runs
+`pmcp trust approve-server NAME`, and the refusal quotes `why`. If you mark a
+server that an earlier release shipped unmarked, or add a marked one, say so in
+the changelog.
 
 ### Auto-Start Servers
 

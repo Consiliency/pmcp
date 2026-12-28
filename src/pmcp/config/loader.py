@@ -9,7 +9,7 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -129,6 +129,9 @@ class StartupSkipReason(str, Enum):
     """Reason a server was excluded during startup resolution."""
 
     POLICY_DENIED = "policy_denied"
+    #: The user has not allowed this marked catalog server. It is registered for
+    #: a first use all the same, so that a call after the approval starts it.
+    NOT_ALLOWED = "not_allowed"
     MISSING_AUTH = "missing_auth"
     #: The credential lookup gave a typed failure (Consiliency/pmcp#487); the
     #: value is also the server's auth state.
@@ -2310,7 +2313,8 @@ def startup_skip_level(skipped: StartupSkip) -> int:
     and nothing else would tell the operator why the server stopped working."""
     # The load warned about an unusable entry or file, with what is wrong.
     held = skipped.credential_reason in (COMMAND_REQUIRED, OVERLAY_REFERENCE_UNUSED)
-    return logging.WARNING if held else logging.INFO
+    off = skipped.reason == StartupSkipReason.NOT_ALLOWED
+    return logging.WARNING if held or off else logging.INFO
 
 
 def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
@@ -2326,6 +2330,7 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
         entry_log_name,
         shipped_env_var,
     )
+    from pmcp.provision_gate import ServerOff, off_for_operator
 
     manifest_derived = skipped.source in ("manifest", "provisioned")
     who = entry_log_name(skipped.name, manifest_derived=manifest_derived)
@@ -2351,8 +2356,11 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
             f"{head}credential_unavailable ({reason}); not started", reason
         )
     if skipped.remedy is not None:
+        remedy = skipped.remedy
+        if isinstance(remedy, ServerOff):
+            remedy = off_for_operator(remedy, remedy.approve_command)
         shown = (
-            skipped.remedy
+            remedy
             if skipped.remedy_loggable
             else "gateway.health shows the server and the remedy"
         )
@@ -3179,7 +3187,8 @@ def resolve_startup_configs(
     ``package_refusal`` gives the remedy for a manifest entry whose package may
     not start, else ``None``. It is asked for an entry that would start now and
     for one that is ``running``; a lazy one is judged when it starts. An entry
-    that is refused is skipped, so a refresh stops it.
+    that is refused is skipped, so a refresh stops it. One that is only waiting
+    for the user's permission (`ServerOff`) is skipped and lazy.
     """
     manifest_by_name = _coerce_manifest_servers(manifest_servers)
     enabled = set(enabled_auto_start)
@@ -3198,6 +3207,7 @@ def resolve_startup_configs(
 
     begin_store_read_cycle()
     from pmcp.manifest.loader import credential_name
+    from pmcp.provision_gate import ServerOff
 
     remote_header_env_lookup = build_remote_header_env_lookup(project_root)
 
@@ -3400,13 +3410,23 @@ def resolve_startup_configs(
         )
         # Before the credential lookup, as at gateway.provision: a refused
         # package is reported as refused, whatever state its key is in.
+        off: StartupSkip | None = None
         if (eager or name in running) and is_server_allowed(name):
             try:
                 refusal = package_refusal(server)
             except Exception as exc:
                 logger.warning(f"Startup: package check failed: {type(exc).__name__}")
                 refusal = "The package check failed, so the server was refused."
-            if refusal is not None:
+            if isinstance(refusal, ServerOff):
+                eager = False
+                off = StartupSkip(
+                    name=name,
+                    reason=StartupSkipReason.NOT_ALLOWED,
+                    source=source,
+                    remedy=refusal,
+                    remedy_loggable=True,  # only pmcp's own entries are marked
+                )
+            elif refusal is not None:
                 skipped.append(
                     StartupSkip(
                         name=name,
@@ -3455,6 +3475,11 @@ def resolve_startup_configs(
                 f"Startup: skipping an unusable manifest entry "
                 f"({_server_label(name)}): {type(exc).__name__}"
             )
+        if off is not None:
+            # Last, so that no key problem hides it. What it is stays known.
+            if skipped and skipped[-1].name == name:
+                off = replace(off, credential_reason=skipped[-1].credential_reason)
+            skipped.append(off)
 
     known_names = configured_names | set(manifest_by_name)
     for name in sorted(enabled - known_names):

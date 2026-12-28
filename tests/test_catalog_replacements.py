@@ -95,6 +95,11 @@ OTHER_KEYS = (
 )
 
 
+#: Which key goes where is the subject here. Most of the entries are off until
+#: the user allows them, so they are allowed.
+pytestmark = pytest.mark.allow_servers(*MOVED)
+
+
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     keys = [env_var for _, _, env_var, _ in MOVED.values()]
@@ -230,7 +235,7 @@ def test_an_entry_for_another_site_does_not_reach_the_vendors_cloud(
 
 def _stored(key: str, value: str) -> None:
     path = Path(os.environ["HOME"]) / ".config/pmcp/pmcp.env"
-    path.parent.mkdir(parents=True, mode=0o700)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.touch(mode=0o600)
     path.write_text(f"{key}={value}\n")
 

@@ -1254,6 +1254,7 @@ def test_a_disconnect_after_a_failed_handshake_cancels_its_check(
 
 
 @posix
+@pytest.mark.allow_servers("brightdata")
 def test_the_whole_path_is_value_free(
     host: Host,
     npx: Npx,
@@ -1601,6 +1602,7 @@ def test_a_disconnect_reports_no_rejection() -> None:
     assert out.auth_state == "none"
 
 
+@pytest.mark.allow_servers("brightdata")
 def test_a_rejected_server_whose_key_was_deleted_is_still_stopped(
     host: Host,
     monkeypatch: pytest.MonkeyPatch,

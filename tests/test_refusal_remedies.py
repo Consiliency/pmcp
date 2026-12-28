@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import dataclasses
 import inspect
 import logging
 import os
@@ -104,6 +105,7 @@ from pmcp.provision_gate import (
 )
 from pmcp.tools import handlers as handlers_module
 from pmcp.tools.handlers import GatewayTools
+from pmcp.types import ServerRisk
 
 PLATFORMS = ("mac", "linux", "wsl", "windows")
 
@@ -414,6 +416,15 @@ def _provision_cases(tmp_path: Path) -> list[Case]:
     )
     assert (decision.allowed, decision.reason) == (True, "manifest_backed")
     cases.append(_provision_case("provision:manifest_backed", decision))
+
+    # (2b) A marked catalog server the user has not allowed.
+    marked = dataclasses.replace(
+        _server("shipped", ["-y", "@shipped/server"]),
+        risk=ServerRisk(can=["send"], why="It can send messages."),
+    )
+    decision = evaluate_provision(marked, None, source="manifest", policy=empty)
+    assert (decision.allowed, decision.reason) == (False, "server_not_allowed")
+    cases.append(_provision_case("provision:server_not_allowed", decision))
 
     # (3) Nothing resolvable, so nothing to approve.
     decision = evaluate_provision(

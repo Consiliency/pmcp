@@ -694,9 +694,9 @@ class ResolvedServerConfig(BaseModel):
     #: ``auth_check_not_allowed_here``). Not serialized.
     auth_check_refused: str | None = Field(default=None, exclude=True)
     #: What pmcp's shipped catalog says this server can do. ``None`` when the
-    #: definition is not the catalog's own. Only information so far: nothing
-    #: is refused because of it, and it is not part of what makes two configs
-    #: the same spawn. Not serialized.
+    #: definition is not the catalog's own. `pmcp.provision_gate` refuses a
+    #: start because of it until the user allows the server. It is not part of
+    #: what makes two configs the same spawn. Not serialized.
     risk: ServerRisk | None = Field(default=None, exclude=True)
     #: Where each env value pmcp may resolve came from (plan 3.2.3):
     #: ``env key -> source kind`` (``secret_refs.SOURCE_KINDS``). A credential
@@ -1523,6 +1523,10 @@ class InvokeOutput(BaseModel):
     missing_env_vars: list[str] = Field(default_factory=list)
     auth_state: AuthState = "none"
     next_step: str | None = None
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
@@ -1619,6 +1623,10 @@ class LifecycleServerOutput(BaseModel):
     auth_state: AuthState = "none"
     credential_reason: str | None = None
     next_step: str | None = None
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     auth_methods: list[str] | None = None
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
@@ -1885,6 +1893,9 @@ class CapabilityCandidate(BaseModel):
     # Status hints
     is_installed: bool = False  # True if CLI is installed or server is running
     is_running: bool = False  # True if server is already connected
+    # The server is off until its user runs approve_command in a terminal
+    needs_user_approval: bool = False
+    approve_command: str | None = None
     source: Literal["manifest", "configured", "registry"] | None = None
     transport: str | None = None
     url: str | None = None
@@ -2101,6 +2112,10 @@ class ProvisionOutput(BaseModel):
     auth_state: AuthState = "none"
     credential_reason: str | None = None
     next_step: str | None = None
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     auth_metadata: AuthMetadataInfo | None = None
     auth_challenge: AuthChallengeInfo | None = None
     url_elicitations: list[UrlElicitationInfo] | None = None
@@ -2187,6 +2202,10 @@ class UpdateServerOutput(BaseModel):
     cancelled_task_count: int = 0
     skipped_task_count: int = 0
     message: str
+    #: ``server_not_allowed``: the user has not turned this server on. Only they
+    #: may run ``approve_command``.
+    refusal_reason: str | None = None
+    approve_command: str | None = None
     # Set only when the server's manifest entry carries a version pin that
     # pmcp itself materialised into the argv that runs (Consiliency/pmcp#294
     # piece 1): the validated exact version, so `pmcp update` can say
@@ -2240,6 +2259,8 @@ class AuthConnectOutput(BaseModel):
     env_var: str | None = None
     env_path: str | None = None
     next_step: str | None = None
+    #: Set while the user has not turned the server on. Only they may run it.
+    approve_command: str | None = None
     auth_state: AuthState = "none"
     url_elicitation: UrlElicitationInfo | None = None
 

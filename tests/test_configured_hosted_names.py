@@ -57,6 +57,11 @@ PARTIAL: dict[str, dict[str, Any]] = {
 OWN_URL = "https://own.example.com/mcp"
 
 
+#: What an entry of the user's does to a hosted server is the subject here, so
+#: these servers are allowed: none stays off for another reason.
+pytestmark = pytest.mark.allow_servers(*KEYS)
+
+
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in (*KEYS.values(), "MY_KEY", "PMCP_MANIFEST_PATH", "PMCP_CONFIG"):

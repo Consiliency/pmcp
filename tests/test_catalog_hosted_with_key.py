@@ -1,6 +1,7 @@
 """Hosted catalog servers that need one key and were not in 4.0.1.
 
-An agent can start each of them once its key is there. So the key goes to the
+An agent can start each of them once its key is there and, for those that change
+things, the user has allowed it. So the key goes to the
 vendor's address in the documented header, a key with another name goes to
 nobody, and an entry the user has under one of the names keeps its own meaning.
 """
@@ -52,6 +53,11 @@ ADDED = {
 }
 CHANGES_THINGS = ["digitalocean", "resend-email", "monday-com", "intercom"]
 CHANGES_THINGS += ["motherduck"]
+
+#: Those are off until the user allows them. Which key goes where is the subject
+#: here, so they are allowed.
+pytestmark = pytest.mark.allow_servers(*CHANGES_THINGS)
+
 #: Names that a key for another region or the user's own deployment can have.
 OTHER_KEYS = {
     "semgrep": ["SEMGREP_APP_TOKEN", "SEMGREP_API_TOKEN"],
@@ -184,7 +190,7 @@ def test_a_key_in_the_store_comes_before_the_projects(
     """What the guide offers for a project whose key has more rights."""
     (project / ".env").write_text("RESEND_API_KEY=key-of-the-app\n")
     store = Path(os.environ["HOME"]) / ".config/pmcp/pmcp.env"
-    store.parent.mkdir(parents=True, mode=0o700)
+    store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     store.touch(mode=0o600)
     store.write_text("RESEND_API_KEY=narrow-key\n")
     assert _connect(project, "resend-email").ok

@@ -703,7 +703,10 @@ async def test_every_other_start_asks_the_policy_too(
         )
     assert world.spawned == ([] if denied else ["npx"])
     if denied:
-        assert manager._servers["control"].last_error == refusal
+        assert manager._servers["control"].last_error == (
+            f"{refusal} pmcp has stopped reconnecting: once that is settled, call "
+            "gateway.connect_server or gateway.refresh."
+        )
 
     world.spawned.clear()
     assert await manager.refresh([config]) == ([refusal] if denied else [])

@@ -77,12 +77,17 @@ from tests.test_secret_refs_487 import (  # noqa: F401 - `host` is a fixture
     host,
 )
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="posix spawns")
 
 GOLDEN = Path(__file__).parent / "fixtures" / "rejection_differential_bb4d121.json"
 CATALOG = GOLDEN.with_name("rejection_differential_catalog.json")
 #: The shipped entries the scenarios drive.
 DRIVEN = ("brightdata", "browser-use", "firecrawl", "memory")
+
+#: What is compared is each answer once the server may start.
+pytestmark = [
+    pytest.mark.skipif(os.name != "posix", reason="posix spawns"),
+    pytest.mark.allow_servers(*DRIVEN),
+]
 WRITE = os.environ.get("PMCP_REJECTION_GOLDEN")
 KEY = "plain-brightdata-key-0001"
 KEY2 = "plain-brightdata-key-0002"

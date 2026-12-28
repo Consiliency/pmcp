@@ -182,6 +182,10 @@ class Box:
         return answer
 
 
+#: Which key these two get is the subject here, so they are allowed.
+pytestmark = pytest.mark.allow_servers("square", "line")
+
+
 @pytest.fixture
 def box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Box:
     names = {name for server in SERVERS.values() for name in server[:2]}
@@ -2061,6 +2065,7 @@ def test_init_does_not_find_a_placeholder(
     assert ("Found MY_T in environment" in capsys.readouterr().out) is (value == STORED)
 
 
+@pytest.mark.allow_servers("brightdata")
 def test_an_exported_placeholder_hides_the_stored_key(box: Box) -> None:
     """As an exported empty value does. ``auth_connect`` says so."""
     box.monkeypatch.setenv("SQUARE_ACCESS_TOKEN", "${SOME_KEY}")
