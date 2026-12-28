@@ -100,6 +100,7 @@ that can be provisioned on-demand via `gateway.provision`.
 my-server:
   description: "Brief description of what this server does"
   keywords: [keyword1, keyword2, keyword3]
+  risk: {can: [], why: "It only looks up documentation."}  # Required; see below
   install:
     mac: ["npx", "-y", "@scope/server-name"]
     linux: ["npx", "-y", "@scope/server-name"]
@@ -127,8 +128,41 @@ my-server:
    people to run, then add it to
    `tests/fixtures/reviewed_manifest_packages.yaml`. The steps are at the top of
    that file, and `tests/test_manifest_packages.py` fails until it is listed.
-4. Add tests in `tests/test_manifest.py`
-5. Run tests and submit a PR
+4. Decide what the server can do (next section). `tests/test_server_risk.py`
+   fails until the entry says it.
+5. Add tests in `tests/test_manifest.py`
+6. Run tests and submit a PR
+
+### Decide What the Server Can Do
+
+Every entry has a `risk` with two parts:
+
+- `can`: a list of `send`, `spend`, `delete` and `computer`. Leave it empty if
+  none of them fits.
+- `why`: one short sentence for the user, from "It" to a full stop. If `can` is
+  not empty, say what can happen: "It can post messages in your Slack channels."
+
+Read the tool list on the vendor's own page or in the published package. Do not
+decide from the description alone. Then use these rules:
+
+1. Judge the entry as listed, with its address, options and package. A
+   read-only address or option means an empty list.
+2. In doubt, name it.
+3. `send`: messages, posts, comments and invitations that other people see.
+4. `delete`: also overwriting or closing the user's content.
+5. `spend`: buying, paying, or creating things that cost money. The normal price
+   of a search or read request does not count.
+6. `computer`: wide access to files or the system. A browser on the user's
+   computer counts, because it can use the user's logins. A browser in a
+   vendor's cloud does not, unless it uses saved logins.
+
+If `can` is not empty, add the name to `MARKED` in `tests/test_server_risk.py`,
+and name your source in the pull request. Check the decision again when you
+change the address, the options or the package of an entry.
+
+Only the shipped manifest decides this. A `risk` in an overlay is ignored, with a
+line in the log. So far `risk` is only information: pmcp refuses nothing because
+of it.
 
 ### Auto-Start Servers
 

@@ -64,6 +64,7 @@ Things 4.0.1 accepted that this release refuses, and defaults or output that cha
 - **8 more servers in the catalog, hosted by their vendors, that need one key.** pmcp runs nothing for them and sends the key only to the vendor's address ([steps](MIGRATING.md#eight-new-catalog-servers-start-once-their-key-is-there)).
   - Read-only as listed: `semgrep` (`SEMGREP_MULTI_TENANT_TOKEN`, only semgrep.dev), `buildkite` (`BUILDKITE_API_TOKEN`) and `posthog` (`POSTHOG_CLOUD_PERSONAL_API_KEY`, only PostHog Cloud). Their text says how to allow changes, or that you need your own entry for another deployment.
   - Can change things: `digitalocean` (`DIGITALOCEAN_API_TOKEN`), `resend-email` (`RESEND_API_KEY`, sends e-mail), `monday-com` (`MONDAY_TOKEN`), `intercom` (`INTERCOM_US_ACCESS_TOKEN`, only US workspaces) and `motherduck` (`MOTHERDUCK_TOKEN`). Their text names the narrower kind of key where the vendor has one.
+- Every catalog entry now states whether its server can send, spend, delete, or reach widely into your computer (`risk` in the shipped manifest). Behaviour does not change yet.
 
 ### Changed
 
