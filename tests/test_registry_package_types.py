@@ -154,6 +154,77 @@ def test_two_registries_packages_of_one_name_are_two_servers() -> None:
     assert [entry.name for entry in registry._dedupe_latest(entries)] == ["a", "b"]
 
 
+def test_servers_that_share_only_a_first_package_are_two() -> None:
+    entries = _parse_cache_payload(
+        {
+            "servers": [
+                _server("a", _package("shared", "npm")),
+                _server("b", _package("shared", "npm"), _package(PYPI, "pypi")),
+                _server("c", _package(PYPI, "pypi"), _package("shared", "npm")),
+            ]
+        },
+        "https://example.test",
+    ).servers
+    assert [entry.name for entry in registry._dedupe_latest(entries)] == ["a", "b"]
+
+
+@pytest.mark.parametrize("key", ["registryBaseUrl", "registry_base_url"])
+@pytest.mark.parametrize("stated", [{}, {"registry_type": "npm"}])
+async def test_an_npm_package_of_another_npm_server_is_refused(
+    gateway: GatewayTools,
+    mcp_registry: _Registry,
+    npm_lookups: list[str],
+    key: str,
+    stated: dict[str, str],
+) -> None:
+    listed = {**_package(PYPI, "npm"), key: "https://npm.example.test"}
+    mcp_registry.servers = [_server("a/own", listed)]
+    found = await gateway.search_registry({"query": "acme"})
+    assert found.results[0].registry_type == "npm on another server"
+
+    out = await _register(gateway, PYPI, **stated)
+
+    _assert_refused(gateway, out, npm_lookups)
+    assert "of another server than registry.npmjs.org" in out.message
+
+
+async def test_the_other_npm_server_is_kept_in_the_registry_cache(
+    tmp_path: Path,
+) -> None:
+    listed = {**_package(PYPI, "npm"), "registryBaseUrl": "https://npm.example.test"}
+    cache = _parse_cache_payload({"servers": [_server("a", listed)]}, "x")
+    path = tmp_path / "cache.json"
+    registry.save_registry_cache(cache, path)
+    loaded = registry.load_registry_cache(path)
+    assert loaded is not None
+    package = loaded.servers[0].packages[0]
+    assert registry.package_registry(package) == registry.OTHER_NPM
+
+
+@pytest.mark.parametrize(
+    "url", ["https://registry.npmjs.org", "https://registry.npmjs.org/"]
+)
+async def test_npmjs_named_in_full_is_npm(
+    gateway: GatewayTools, mcp_registry: _Registry, npm_lookups: list[str], url: str
+) -> None:
+    listed = {**_package(PYPI, "npm"), "registryBaseUrl": url}
+    mcp_registry.servers = [_server("a", listed)]
+    assert (await _register(gateway, PYPI)).ok is True
+
+
+@pytest.mark.parametrize("stated", [{}, {"registry_type": "npm"}])
+async def test_an_npm_name_in_other_case_is_refused(
+    gateway: GatewayTools,
+    mcp_registry: _Registry,
+    npm_lookups: list[str],
+    stated: dict[str, str],
+) -> None:
+    mcp_registry.servers = [_server("a", _package("Acme-Widget-MCP", "npm"))]
+    out = await _register(gateway, PYPI, **stated)
+    _assert_refused(gateway, out, npm_lookups)
+    assert "in other upper or lower case letters" in out.message
+
+
 @pytest.mark.parametrize(
     ("kind", "words"),
     [
@@ -185,7 +256,7 @@ async def test_a_package_listed_as_anything_but_npm_is_refused(
 
     _assert_refused(gateway, out, npm_lookups)
     assert f"lists {PYPI} {words}" in out.message
-    assert "only npm packages can be registered" in out.message
+    assert "only npm packages of registry.npmjs.org can be registered" in out.message
     assert out.message.isprintable()
 
 
@@ -218,6 +289,7 @@ async def test_a_listed_npm_package_is_registered(
     assert out.ok is True, out.message
     assert npm_lookups == [PYPI]
     assert "does not list" not in out.message
+    assert "also lists" not in out.message
 
 
 async def test_a_name_two_servers_use_needs_the_type(
@@ -231,7 +303,13 @@ async def test_a_name_two_servers_use_needs_the_type(
     _assert_refused(gateway, unsaid, npm_lookups)
     assert "registry_type='npm'" in unsaid.message
 
-    assert (await _register(gateway, PYPI, registry_type="npm")).ok is True
+    chosen = await _register(gateway, PYPI, registry_type="npm")
+    assert chosen.ok is True
+    assert "also lists this name as a PyPI package" in chosen.message
+    assert (
+        "its npm package"
+        in (await gateway.connect_server({"server_name": "widget"})).message
+    )
     assert npm_lookups == [PYPI]
 
 
@@ -248,7 +326,8 @@ async def test_a_name_the_registry_does_not_list_is_an_npm_name(
     out = await _register(gateway, NPM)
     assert out.ok is True, out.message
     assert npm_lookups == [NPM]
-    assert "does not list this package" in out.message
+    assert ("does not list this package" in out.message) is reachable
+    assert ("could not read the MCP Registry" in out.message) is not reachable
     assert "approve-package" in out.message
 
 
@@ -259,4 +338,6 @@ async def test_a_failing_registry_read_keeps_npm_working(
         raise RuntimeError("unreadable")
 
     monkeypatch.setattr(gateway, "_load_registry_candidates", broken)
-    assert (await _register(gateway, NPM)).ok is True
+    out = await _register(gateway, NPM)
+    assert out.ok is True
+    assert "could not read the MCP Registry" in out.message

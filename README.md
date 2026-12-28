@@ -2722,15 +2722,20 @@ name up on npm, it checks how the MCP Registry lists it:
 
 - Listed as an npm package: it is registered.
 - Listed as anything else, or without a type: it is refused, and pmcp does not ask npm.
-  To use such a server, add its own command, such as `uvx`, to your `.mcp.json`.
+  To use such a server, add its own command, such as `uvx`, to your `.mcp.json`. This
+  includes an npm package that the registry lists on another npm server
+  (`registryBaseUrl`): pmcp takes packages from `registry.npmjs.org` only, and shows
+  `npm on another server` as the type.
+- Listed as an npm package in other upper or lower case letters: it is refused. Use the
+  name as the registry writes it.
 - Listed for several servers, for one as npm and for another as something else: the
-  agent must pass `registry_type="npm"` to confirm that it chose the npm one. Any other
+  agent must pass `registry_type="npm"` to say that it chose the npm one, and the answer then names the other listing. Any other
   `registry_type` is always refused.
 - Not listed, for example because the agent typed the name itself: it is taken as an npm
   name, and the answer says that the registry does not list it. pmcp reads only the first
-  pages of the MCP Registry, and npm packages need not be in it. The same holds when the
-  registry cannot be reached, but what a search has shown since pmcp started still
-  counts.
+  pages of the MCP Registry, and npm packages need not be in it.
+- The registry cannot be read: the name is taken as an npm name, and the answer says that
+  pmcp could not check it. What a search has shown since pmcp started still counts.
 
 After registration, pmcp refuses every start of the server
 (`gateway.provision`, `gateway.connect_server`, `gateway.restart_server`, a tool call
@@ -2751,8 +2756,8 @@ or an automatic reconnect) until one of these holds:
 A `packages.denylist` match refuses the package in every case, including when an
 approval is recorded; such a refusal reports `auth_state="policy_denied"`, and
 every other package refusal reports `auth_state="unknown"`. Package globs match the
-name alone. A version-bearing entry such as `pkg@1.2.3` is rejected when the
-policy loads, because it could never match. A project `.mcp-gateway-policy.yaml`
+name alone. A version-bearing entry such as `pkg@1.2.3` or `pkg==1.2.3` is rejected
+when the policy loads, because it could never match. A project `.mcp-gateway-policy.yaml`
 can deny a package but cannot allow one the operator's policy does not.
 
 `gateway.update_server` never updates a discovered server, approved or not. To move
@@ -2776,10 +2781,11 @@ command or install command. pmcp reads these commands:
 - `uvx` and `uv tool run`: the package it runs (`name`, `name@version`, `name==version`),
   or the one in `--from` (`--from name[extra]==version command`), and those in `--with`.
   These names are compared as PyPI compares them: `Mcp_Server.Git` and `mcp-server-git`
-  are one name. npm names stay case-sensitive.
+  are one name, and `mcp[_.]server-git` matches it too. npm names stay case-sensitive.
 
 An entry applies to npm and Python packages alike. Write the name without a version or
-extras. Other commands, such as `uv run`, `pipx`, `bunx` or `docker`, are not read; give
+extras. Other commands, such as `uv run`, `uv tool install`, `python -m uv`, `env uvx`,
+`pipx`, `bunx` or `docker`, are not read; give
 such an entry in your overlay a `package` field, or deny it under `servers`. The denylist
 is checked at `gateway.update_server`, in `pmcp refresh` and at
 every start: at launch, `gateway.refresh`, `gateway.provision`,
@@ -2790,7 +2796,7 @@ remedy, and `gateway.refresh` stops one that is already running.
 While any `packages.denylist` is in force, a manifest entry whose npx or uvx packages
 pmcp cannot determine (an unrecognised option, such as `--registry` or `-c` for npx, or
 `--with-requirements` or `--with-editable` for uvx, or a package given as
-`github:owner/repo`, `git+https://...` or `./dir`) is refused too, and the refusal
+`github:owner/repo`, `git+https://...`, `name @ https://...` or `./dir`) is refused too, and the refusal
 names the argument; without a denylist it starts as before. `.mcp.json` servers
 are not checked against the package lists.
 

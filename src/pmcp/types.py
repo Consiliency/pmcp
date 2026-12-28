@@ -1724,7 +1724,7 @@ class PackagePolicy(BaseModel):
     which a caller must treat as not approved, never as allowed.
 
     Entries are name globs (`@acme/*`, `*-mcp`). A version-qualified entry such
-    as `pkg@1.2.3` is rejected rather than accepted: globs match the name alone,
+    as `pkg@1.2.3` or `pkg==1.2.3` is rejected rather than accepted: globs match the name alone,
     so it would match nothing, and a denylist entry that silently never matches
     is a denial that fails open.
     """
@@ -1738,7 +1738,7 @@ class PackagePolicy(BaseModel):
     @classmethod
     def _reject_version_qualified_entries(cls, value: list[str]) -> list[str]:
         for entry in value:
-            if version_separator_index(entry) != -1:
+            if version_separator_index(entry) != -1 or re.search(r"[<>=;]", entry):
                 # Fixed text: the entry is the operator's own value, and the
                 # error's path names it (Consiliency/pmcp#297 rev 20).
                 raise argument_error(PACKAGE_PATTERN_VERSIONED)
@@ -1920,7 +1920,8 @@ class SearchRegistryResult(BaseModel):
     name: str
     package: str
     # Which registry has `package`: npm, pypi, oci and so on. None for a remote
-    # server, and for a package whose type the MCP Registry does not give.
+    # server, and for a package whose type the MCP Registry does not give; "npm
+    # on another server" for an npm package that npmjs.org does not serve.
     registry_type: str | None = None
     # Every package of the entry; `package` is its first npm one, if any.
     packages: list[SearchRegistryPackage] = Field(default_factory=list)

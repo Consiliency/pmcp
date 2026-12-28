@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 from pmcp.atomic_write import atomic_write
+from pmcp.manifest.package_identity import NPM_REGISTRY_URL
 from pmcp.parsing import load_json
 from pmcp.validation import normalized_pypi_name
 
@@ -41,6 +42,7 @@ class RegistryPackage:
     env_vars: list[str] = field(default_factory=list)
     url: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+    registry_base_url: str | None = None
 
 
 @dataclass
@@ -246,6 +248,7 @@ def _parse_package(data: Any) -> RegistryPackage | None:
         env_vars=env_vars,
         url=url,
         raw=dict(data),
+        registry_base_url=_first_str(data, "registryBaseUrl", "registry_base_url"),
     )
 
 
@@ -418,12 +421,19 @@ def _parse_cache_payload(payload: Any, endpoint: str) -> RegistryCache:
     )
 
 
+#: The kind of an npm package that another server than npmjs.org has. pmcp asks
+#: npmjs.org alone, where the same name can be another package.
+OTHER_NPM = "npm on another server"
+
+
 def package_registry(package: RegistryPackage | None) -> str | None:
     """The kind of registry that has a package (``npm``, ``pypi``, ``oci``),
     in lower case, or ``None`` where the MCP Registry does not say."""
     if package is None or not package.registry_type:
         return None
-    return package.registry_type.lower()
+    kind = package.registry_type.lower()
+    base_url = (package.registry_base_url or NPM_REGISTRY_URL).rstrip("/").lower()
+    return OTHER_NPM if kind == "npm" and base_url != NPM_REGISTRY_URL else kind
 
 
 def main_package(entry: RegistryServerEntry) -> RegistryPackage | None:
@@ -434,20 +444,20 @@ def main_package(entry: RegistryServerEntry) -> RegistryPackage | None:
 
 
 def lists_package(listed: RegistryPackage, name: str) -> bool:
-    """Is *name* a listed package, by the naming rules of its registry?"""
-    kind = package_registry(listed)
-    if kind == "npm":
-        return listed.identifier == name
-    if kind == "pypi":
+    """Is *name* a listed package? By PyPI's naming rules for a PyPI package;
+    for any other in either case of letters, which the caller tells apart."""
+    if package_registry(listed) == "pypi":
         return normalized_pypi_name(listed.identifier) == normalized_pypi_name(name)
     return listed.identifier.lower() == name.lower()
 
 
 def _server_identity(entry: RegistryServerEntry) -> str:
     if entry.packages:
-        # Two registries can each have a package of one name.
-        first = entry.packages[0]
-        return f"{package_registry(first)}:{first.identifier}"
+        # All of them: two servers can share their first package only, and two
+        # registries can each have a package of one name.
+        return " ".join(
+            sorted({f"{package_registry(p)}:{p.identifier}" for p in entry.packages})
+        )
     if entry.remotes and entry.remotes[0].url:
         return entry.remotes[0].url or entry.name
     return entry.name

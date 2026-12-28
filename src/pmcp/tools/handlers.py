@@ -194,6 +194,7 @@ from pmcp.manifest.registry import (
     RegistryPackage,
     RegistryServerEntry,
     effective_registry_endpoint,
+    OTHER_NPM,
     fetch_registry_servers,
     lists_package,
     load_registry_cache,
@@ -387,7 +388,7 @@ _PROVISION_REFUSAL_SUMMARY = {
         "its command is not pinned to the package version that was resolved."
     ),
     "not_approved": (
-        "its package has not been approved by an operator. To approve it, run:"
+        "its npm package has not been approved by an operator. To approve it, run:"
     ),
 }
 
@@ -400,15 +401,24 @@ _REGISTRY_LABELS = {
     "nuget": "as a NuGet package",
     "cargo": "as a Rust crate",
     "mcpb": "as an MCP bundle",
+    OTHER_NPM: "as an npm package of another server than registry.npmjs.org",
 }
 _ONLY_NPM = (
-    "only npm packages can be registered. pmcp did not look the name up on npm, "
+    "only npm packages of registry.npmjs.org can be registered. pmcp did not look "
+    "the name up on npm, "
     "and nothing was registered. To use this server, ask the user to add it with "
     "its own command to their .mcp.json."
 )
+#: An npm package whose listed name differs in upper and lower case only.
+_OTHER_CASE = "npm in other letters"
+_OTHER_CASE_WORDS = "as an npm package, but in other upper or lower case letters"
 _UNLISTED_NOTE = (
     "The part of the MCP Registry that pmcp reads does not list this package; "
     "pmcp took the name as an npm one. "
+)
+_UNREAD_NOTE = (
+    "pmcp could not read the MCP Registry, so it could not check which registry "
+    "has this package; it took the name as an npm one. "
 )
 
 
@@ -4989,9 +4999,9 @@ class GatewayTools:
 
     async def _registry_type_refusal(
         self, package: str, stated: str | None
-    ) -> tuple[str | None, bool]:
-        """Why a package is not to be looked up on npm, or ``None``, and
-        whether the MCP Registry lists it.
+    ) -> tuple[str | None, str]:
+        """Why a package is not to be looked up on npm, or ``None``, and what
+        the answer to a registration is to say about its listing.
 
         What an earlier search showed counts too, for the registry may not
         answer now. A name it does not list is taken as an npm one, as
@@ -5000,9 +5010,10 @@ class GatewayTools:
         """
         stated = None if stated is None else stated.strip().lower()
         if stated not in (None, "npm"):
-            return "registry_type is not npm, and " + _ONLY_NPM, False
+            return "registry_type is not npm, and " + _ONLY_NPM, ""
+        read = False
         try:
-            await self._registry_servers()
+            read = bool(await self._registry_servers())
         except Exception as exc:  # the packages listed earlier still count
             logger.warning("MCP Registry lookup failed: %s", exception_text(exc))
         found = [
@@ -5010,7 +5021,10 @@ class GatewayTools:
             for packages in self._registry_listed.values()
             if (
                 kinds := {
-                    package_registry(listed)
+                    _OTHER_CASE
+                    if (kind := package_registry(listed)) == "npm"
+                    and listed.identifier != package
+                    else kind
                     for listed in packages
                     if lists_package(listed, package)
                 }
@@ -5018,23 +5032,34 @@ class GatewayTools:
         ]
         others = [kinds for kinds in found if "npm" not in kinds]
         if not others:
-            return None, bool(found)
-        kind = next(iter(sorted(others[0], key=str)))
-        what = (
-            "without saying which package registry it is in"
-            if kind is None
-            else _REGISTRY_LABELS.get(kind, "in a package registry other than npm")
-        )
+            return None, "" if found else _UNLISTED_NOTE if read else _UNREAD_NOTE
         name = operator_safe(package)
+        kind = min(others[0], key=str)
+        if kind == _OTHER_CASE:
+            what = _OTHER_CASE_WORDS
+            why = (
+                "npm can have another package under each. Nothing was registered. "
+                "Repeat the call with the name as the MCP Registry writes it."
+            )
+        else:
+            what = (
+                "without saying which package registry it is in"
+                if kind is None
+                else _REGISTRY_LABELS.get(kind, "in a package registry other than npm")
+            )
+            why = _ONLY_NPM
         if len(others) == len(found):
-            return f"the MCP Registry lists {name} {what}, and {_ONLY_NPM}", True
+            return f"the MCP Registry lists {name} {what}, and {why}", ""
         if stated == "npm":
-            return None, True
+            return None, (
+                f"The MCP Registry also lists this name {what}, for another "
+                "server; pmcp took the npm package. "
+            )
         return (
             f"the MCP Registry lists {name} for more than one server, once as an "
             f"npm package and once {what}. If you chose the npm one, repeat the "
             "call with registry_type='npm'. Nothing was registered."
-        ), True
+        ), ""
 
     async def _registry_matches(
         self, query: str, *, limit: int = 8
@@ -8372,7 +8397,7 @@ class GatewayTools:
                 ),
             )
 
-        not_npm, listed = await self._registry_type_refusal(
+        not_npm, listing_note = await self._registry_type_refusal(
             package, parsed.registry_type
         )
         if not_npm is not None:
@@ -8509,7 +8534,7 @@ class GatewayTools:
             message=(
                 f"Registered {operator_safe(server_name)} (package: {spec}, "
                 "version resolved from the npm registry). "
-                f"{'' if listed else _UNLISTED_NOTE}"
+                f"{listing_note}"
                 f"gateway.connect_server will run: {' '.join(install_command)}."
                 f"{approval_note}"
             ),

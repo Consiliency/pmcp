@@ -161,27 +161,68 @@ def _deny_pattern_may_cover(pattern: str, server_name: str) -> bool:
     return all(a == b for a, b in zip(literal, f"{server_name}::", strict=False))
 
 
+#: What one step of a glob matches: a ``[...]`` or a single character. An
+#: unclosed ``[`` is a character, as it is to `fnmatch`.
+_GLOB_STEP = re.compile(r"\[!?\]?[^\]]*\]|.", re.DOTALL)
+
+
 def _matches_pypi_name(name: str, patterns: list[str]) -> bool:
     """Does a glob match the name of a Python package, in any spelling of it?
 
-    PyPI ignores case and takes a run of ``-``, ``_`` and ``.`` for one ``-``,
-    so both sides are reduced to that form. The characters of a ``[...]`` stay
-    as they are, but for their case; the pattern as written is therefore tried
-    on each way to spell the name too.
+    PyPI ignores case and takes a run of ``-``, ``_`` and ``.`` for one ``-``.
+    So a pattern counts if it matches the name with any such run for each
+    ``-`` and any letter in either case, and the answer is the same for every
+    spelling of the name. Only what a pattern spells out can stand for the rest
+    of a run: ``?`` and ``[!x]`` are one character of the name, or else
+    ``a-[!b]*`` would match ``a-b``, as ``a--b``.
     """
     reduced = normalized_pypi_name(name)
-    spellings = {name, *(reduced.replace("-", mark) for mark in "-_.")}
-    for pattern in patterns:
-        parts = re.split(r"(\[!?\]?[^\]]*\])", pattern)
-        glob = "".join(
-            part.lower() if index % 2 else normalized_pypi_name(part)
-            for index, part in enumerate(parts)
-        )
-        if fnmatch.fnmatchcase(reduced, glob) or any(
-            fnmatch.fnmatchcase(spelling, pattern) for spelling in spellings
-        ):
-            return True
-    return False
+    return any(_matches_a_spelling(reduced, pattern) for pattern in patterns)
+
+
+def _matches_a_spelling(reduced: str, pattern: str) -> bool:
+    """:func:`_matches_pypi_name` for one pattern and a name in PyPI's form.
+
+    Walks the name once, with the set of all places in the pattern that some
+    spelling of what was read so far can have reached.
+    """
+    steps = _GLOB_STEP.findall(pattern)
+
+    def past_stars(places: set[int]) -> set[int]:
+        reached = set(places)
+        for place in places:
+            while place < len(steps) and steps[place] == "*":
+                place += 1
+                reached.add(place)
+        return reached
+
+    def after(places: set[int], spellings: str, more: bool = False) -> set[int]:
+        reached = set()
+        for place in places:
+            if place == len(steps):
+                continue
+            step = steps[place]
+            excludes = step.startswith("[!")
+            if step == "*":
+                reached.add(place)
+            elif more and (excludes or step == "?"):
+                continue
+            # `[!g]` excludes a `G` too; of the three marks one is enough.
+            elif (all if excludes and "-" not in spellings else any)(
+                fnmatch.fnmatchcase(char, step) for char in spellings
+            ):
+                reached.add(place + 1)
+        return past_stars(reached)
+
+    places = past_stars({0})
+    for char in reduced:
+        if char != "-":
+            places = after(places, char + char.upper())
+            continue
+        places = after(places, "-_.")
+        while not (longer := after(places, "-_.", more=True)) <= places:
+            places |= longer
+    return len(steps) in places
 
 
 def _pattern_replacement(full_match: str) -> str:

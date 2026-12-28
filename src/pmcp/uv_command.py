@@ -1,14 +1,19 @@
 """The Python packages a ``uvx`` or ``uv tool run`` command line fetches.
 
 `pmcp.provision_gate` checks them against the package lists of the policy, as
-it does the packages an ``npx`` command names. Reading only: nothing here runs
-``uv``, opens a file or uses the network.
+it does the packages an ``npx`` command names. While a denylist is in force, a
+command passes only if every argument before the tool's name is understood, so
+whatever is not certain here is reported as unread, never skipped. Reading
+only: nothing here runs ``uv``, opens a file or uses the network.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.version import InvalidVersion, Version
 
 from pmcp.validation import normalized_executable_name
 
@@ -17,11 +22,6 @@ _WITH_OPTIONS = frozenset({"--with", "-w"})
 #: Each value is a file or folder that decides what else is installed.
 _UNREADABLE_OPTIONS = frozenset({"--with-requirements", "--with-editable"})
 
-#: The name of a PEP 508 requirement, and what may follow it: extras, a
-#: version, a marker, or ``@`` with a version (uv's own form) or a URL.
-_REQUIREMENT_NAME = re.compile(
-    r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:[\[<>=!~;(@].*)?", re.DOTALL
-)
 #: uv reads a bare ``name.whl`` as a file, not as a package of that name.
 _ARCHIVE_SUFFIXES = (
     ".whl",
@@ -43,28 +43,49 @@ _ARCHIVE_SUFFIXES = (
 def requirement_name(requirement: str) -> str | None:
     """The package a requirement names, as written, or ``None``.
 
-    ``browser-use`` for ``browser-use[cli]==1.0``. A URL, a path or a file
-    names no package that can be read here.
+    ``browser-use`` for ``browser-use[cli]==1.0`` and for ``browser-use@1.0``,
+    uv's own form. ``None`` for a URL, a path or a file, with a name before it
+    or not (what it holds cannot be read here), and for any other text.
     """
-    found = _REQUIREMENT_NAME.fullmatch(requirement)
-    if found is None or found.group(1).lower().endswith(_ARCHIVE_SUFFIXES):
+    text = requirement.strip()
+    if "@" in text:
+        text, _, version = text.partition("@")
+        if re.search(r"\s", text + version) or not _is_version(version):
+            return None
+    try:
+        name = Requirement(text).name
+    except InvalidRequirement:
         return None
-    return found.group(1)
+    return None if name.lower().endswith(_ARCHIVE_SUFFIXES) else name
+
+
+def _is_version(text: str) -> bool:
+    try:
+        return text == "latest" or bool(Version(text))
+    except InvalidVersion:
+        return False
 
 
 def _split_requirements(value: str) -> list[str]:
-    """The requirements in one ``--with`` value, which uv splits at commas.
+    """The requirements in one ``--with`` value, split at the commas uv splits at.
 
-    Not at a comma between extras (``name[a,b]``) or between the parts of one
-    version range (``name>=1,<2``).
+    Not at a comma inside brackets (``name[a,b]``), nor at one before a
+    comparison, which goes on with a version range (``name>=1,<2``). Quotes mean
+    nothing to uv here, so they mean nothing here.
     """
     parts: list[str] = []
-    for part in re.split(r",(?![^\[]*\])", value):
-        if parts and re.match(r"\s*[<>=!~]", part):
-            parts[-1] += f",{part}"
-        elif part.strip():
-            parts.append(part)
-    return parts
+    depth = start = 0
+    for index, char in enumerate(value):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(depth - 1, 0)
+        elif char == "," and depth == 0:
+            if not value[index + 1 :].lstrip().startswith(("!", "=", "<", ">", "~")):
+                parts.append(value[start:index])
+                start = index + 1
+    parts.append(value[start:])
+    return [part.strip() for part in parts if part.strip()]
 
 
 def _options(args: list[str]) -> Iterator[tuple[str, str | None, int]]:
@@ -72,7 +93,8 @@ def _options(args: list[str]) -> Iterator[tuple[str, str | None, int]]:
 
     Ends at the first argument that is no option. An option that cannot be
     placed is given last, with the index ``-1``: pmcp does not know it, so it
-    may take the next argument or install something, or its value is missing.
+    may take the next argument or install something, or its value is missing or
+    empty (``-p=``). Nothing after it is read.
     """
     # Here, not above: the manifest package loads the loader and the installer.
     from pmcp.manifest.version_checker import _UVX_BOOLEAN_FLAGS, _UVX_VALUE_FLAGS
@@ -101,8 +123,8 @@ def _options(args: list[str]) -> Iterator[tuple[str, str | None, int]]:
                 yield arg, None, index
                 continue
             name = f"-{letters[0]}"
-            value = letters[1:].removeprefix("=") or None
-        if name not in takes_value:
+            value = letters[1:].removeprefix("=") if letters[1:] else None
+        if name not in takes_value or value == "":
             yield arg, None, -1
             return
         if value is None:
@@ -164,7 +186,10 @@ def uv_tool_requirements(
             from_given = True
             requirements.append(value)
         elif name in _WITH_OPTIONS and value is not None:
-            requirements.extend(_split_requirements(value))
+            for part in _split_requirements(value):
+                requirements.append(part)
+                if "@" in part:  # a URL or a path here, whatever follows
+                    hidden = hidden or part
     if index < len(args) and args[index] == "--":
         index += 1
     if not from_given and index < len(args):

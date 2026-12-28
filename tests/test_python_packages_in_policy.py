@@ -8,20 +8,27 @@ here runs uv; the function that would start a server is recorded instead.
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from pmcp.config.loader import manifest_server_to_config
 from pmcp.manifest import refresher
 from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest
-from pmcp.policy.policy import PolicyManager
+from pmcp.manifest.version_checker import _UVX_BOOLEAN_FLAGS, _UVX_VALUE_FLAGS
+from pmcp.policy.policy import PolicyManager, _matches_pypi_name
 from pmcp.provision_gate import evaluate_provision, manifest_refusal
 from pmcp.tools import handlers as handlers_module
-from pmcp.types import ServerStatus, ServerStatusEnum
-from pmcp.uv_command import requirement_name, uv_tool_requirements
+from pmcp.types import PackagePolicy, ServerStatus, ServerStatusEnum
+from pmcp.uv_command import (
+    _split_requirements,
+    requirement_name,
+    uv_tool_requirements,
+)
 from tests.test_lifecycle_supersession import _HANG_GUARD_S, _patched, _World
 from tests.test_pkgid_panel_fixes import _gateway, _manifest_server, _policy
 from tests.test_policy_at_automatic_start import (
@@ -277,6 +284,21 @@ def test_an_allowlist_stops_no_catalog_server(tmp_path: Path) -> None:
         ("@mcp/*", "mcp-server-git", False),
         ("mcp-server-[!g]*", "mcp-server-git", False),
         ("mcp-server-[!t]*", "mcp-server-git", True),
+        ("mcp-server-[!G]*", "mcp-server-git", False),
+        ("MCP-SERVER-GIT", "mcp-server-git", True),
+        ("mcp[_.]server-git", "mcp-server-git", True),
+        ("mcp[_][.]server-git", "mcp-server-git", True),
+        ("mcp[.]server[_]git", "MCP-Server-Git", True),
+        ("mcp[!-]server-git", "mcp-server-git", True),
+        ("mcp[-_.]*[-_.]git", "mcp-server-git", True),
+        ("mcp[_a]server-git", "mcpaserver-git", True),
+        ("mcp[ab]server-git", "mcp-server-git", False),
+        ("mcp__server..git", "mcp-server-git", True),
+        ("mcp??server-git", "mcp-server-git", False),
+        ("mcp?server-gi[A-Z]", "mcp-server-git", True),
+        ("mcp-[server-git", "mcp-server-git", False),
+        ("mcp-server-git*", "mcp-server-git", True),
+        ("*-git-*", "mcp-server-git", False),
     ],
 )
 def test_names_match_as_pypi_compares_them(
@@ -285,6 +307,26 @@ def test_names_match_as_pypi_compares_them(
     policy = _policy(tmp_path, f"packages:\n  denylist: ['{pattern}']\n")
     expected = "denied" if denied else "unspecified"
     assert policy.evaluate_pypi_package_name_policy(name) == expected
+
+
+#: Every way to write one separator of a name, in a name and in a pattern.
+_MARKS = ("-", "_", ".", "--", "_.")
+_MARK_PATTERNS = (*_MARKS, "[-_.]", "[_.]", "[-]", "[_]", "[.]", "[!a]", "?", "*")
+
+
+def test_no_spelling_passes_a_pattern_that_covers_the_name() -> None:
+    names = [f"mcp{a}Server{b}git" for a, b in itertools.product(_MARKS, _MARKS)]
+    for a, b in itertools.product(_MARK_PATTERNS, _MARK_PATTERNS):
+        pattern = f"mcp{a}server{b}Git"
+        for name in names:
+            assert _matches_pypi_name(name, [pattern]), (name, pattern)
+            assert not _matches_pypi_name(name + "hub", [pattern]), (name, pattern)
+
+
+@pytest.mark.parametrize("entry", ["pkg==1.0", "pkg>=1", "pkg<2", "pkg@1.0"])
+def test_an_entry_with_a_version_is_refused_at_load(entry: str) -> None:
+    with pytest.raises(ValidationError, match="names a version"):
+        PackagePolicy(denylist=[entry])
 
 
 def test_npm_names_stay_case_sensitive(tmp_path: Path) -> None:
@@ -332,7 +374,11 @@ def test_the_install_command_alone_is_read(tmp_path: Path) -> None:
         ("uvx", ["pkg", "--with", "x"], ["pkg"]),
         ("uvx", ["--from", "pkg", "-p", "3.13", "command"], ["pkg"]),
         ("uvx", ["--from=pkg[cli]>=1,<2", "command"], ["pkg"]),
-        ("uvx", ["--from", "pkg @ https://example.test/x.whl", "c"], ["pkg"]),
+        ("uvx", ["--from", "pkg@1.0", "c"], ["pkg"]),
+        ("uvx", ["--pre", "--preview-features", "x", "--constraint=y", "pkg"], ["pkg"]),
+        ("uvx", ["-p", "", "pkg"], ["pkg"]),
+        ("uvx", ["--with", ",a, ,b,", "pkg"], ["a", "b", "pkg"]),
+        ("uvx", ["--with", "a; sys_platform != ']',b", "pkg"], ["a", "b", "pkg"]),
         ("uvx", ["--from", "pkg", "--", "command"], ["pkg"]),
         ("uvx", ["--with", "a,b[x,y]>=1,<2,c", "pkg"], ["a", "b", "c", "pkg"]),
         ("uvx", ["-w", "a", "-wb", "-w=c", "pkg"], ["a", "b", "c", "pkg"]),
@@ -384,7 +430,87 @@ _UNREADABLE = [
     (["--from"], "--from"),
     (["--from", "--quiet", "pkg"], "--from"),
     (["--quiet=yes", "pkg"], "--quiet<redacted>"),
+    # An empty joined value: the next argument is not the option's.
+    (["-p=", "pkg"], "-p<redacted>"),
+    (["-qi=", "pkg"], "-q<redacted>"),
+    (["--python=", "pkg"], "--python<redacted>"),
+    # A URL or a path decides what is installed, not the name before it.
+    (["--from", "pkg @ https://user:hunter2@example.test/x.whl", "c"], "pkg"),
+    (["pkg@./local"], "<redacted>"),
+    (["--with", "pkg@1.0", "other"], "<redacted>"),
+    (["--with", "a[b,pkg", "other"], "<redacted>"),
+    (["--from", "a,pkg", "other"], "<redacted>"),
+    (["--from", "a b", "other"], "a<redacted>"),
+    ([""], "''"),
 ]
+
+
+def _spellings_of_the_denied_package() -> Iterator[list[str]]:
+    """uvx commands that fetch `denied-server`, by every way uv has to write it.
+
+    Each names it to uv, or is an error to uv; none hides it from uv alone.
+    """
+    names = ["denied-server", "Denied_Server", "denied.-server"]
+    tails = ["", "==1.0", ">=1,<2", "[a,b]", "[a]==1.0", "[]"]
+    tails += [
+        "; sys_platform != ']'",
+        "; sys_platform != '['",
+        "; sys_platform != ','",
+        '; sys_platform != "],["',
+        "[a] ; python_version > '3' and extra == 'x'",
+    ]
+    requirements = [name + tail for name in names for tail in tails]
+    short = sorted(o for o in _UVX_VALUE_FLAGS if len(o) == 2 and o != "-w")
+    long = sorted(
+        o for o in _UVX_VALUE_FLAGS if len(o) > 2 and not o.startswith("--with")
+    )
+    placed = [[], ["--"], ["-q"], ["-qn"]]
+    placed += [[flag] for flag in sorted(_UVX_BOOLEAN_FLAGS)]
+    for option in short:
+        placed += [[option, "x"], [f"{option}x"], [f"{option}=x"], [f"{option}="]]
+        placed += [[option, ""], [f"-q{option[1]}", "x"], [f"-q{option[1]}="]]
+        placed += [[f"-qn{option[1]}=x"], [f"{option}==x"]]
+    for option in long:
+        placed += [[option, "x"], [f"{option}=x"], [f"{option}="], [option, ""]]
+    for before in placed:
+        yield [*before, "denied-server", "stdio"]
+        if before != ["--"]:
+            yield [*before, "--from", "denied-server", "command"]
+            yield [*before, "--with", "denied-server", "other"]
+    for requirement in requirements:
+        yield [requirement]
+        yield ["--from", requirement, "command"]
+        yield [f"--from={requirement}", "command"]
+        lists = [requirement, f"a,{requirement}", f"a[x,y]==1.0 , {requirement},b"]
+        lists += [f"a; sys_platform != ']',{requirement}", f"a]],{requirement}"]
+        lists += [f"a[x,{requirement}", f"a; extra == ',{requirement}'"]
+        for value in lists:
+            for option in (["--with", value], [f"--with={value}"], ["-w", value]):
+                yield [*option, "other"]
+            for joined in (f"-w{value}", f"-w={value}", f"-qnw{value}", f"-qw={value}"):
+                yield [joined, "other"]
+    yield from (["denied-server@1.0"], ["denied-server@latest"], ["denied-server@"])
+
+
+@pytest.mark.parametrize("prefix", [["uvx"], ["uv", "-q", "tool", "run"]])
+def test_no_spelling_of_a_denied_package_passes(
+    tmp_path: Path, prefix: list[str]
+) -> None:
+    policy = _policy(tmp_path, DENY)
+    commands = list(_spellings_of_the_denied_package())
+    assert len(commands) > 1000
+    for args in commands:
+        server = _manifest_server("own", command=prefix[0], args=[*prefix[1:], *args])
+        assert manifest_refusal(server, policy) is not None, args
+
+
+def test_a_with_value_is_split_where_uv_splits_it() -> None:
+    assert _split_requirements("a==1.0,b; sys_platform != ']'") == [
+        "a==1.0",
+        "b; sys_platform != ']'",
+    ]
+    assert _split_requirements(" a[x,y]>=1, <2 ,, b ,") == ["a[x,y]>=1, <2", "b"]
+    assert _split_requirements(" , ") == []
 
 
 @pytest.mark.parametrize(("args", "shown"), _UNREADABLE)

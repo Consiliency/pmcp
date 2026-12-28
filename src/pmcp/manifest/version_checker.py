@@ -145,7 +145,8 @@ _NPM_SUBCOMMANDS = _NPM_SUBCOMMANDS_WITH_A_PACKAGE_OPERAND
 # configs use -- because fail-closed makes an omission cheap while every extra
 # entry is one more chance at a wrong arity.
 
-# uv (`uvx` == `uv tool run`), verified against `uv tool run --help`.
+# uv (`uvx` == `uv tool run`), verified against `uv tool run --help` and, for
+# the hidden options, against uv 0.14.0 itself.
 # `pmcp.uv_command` reads the same tables for the package lists of the policy.
 _UVX_VALUE_FLAGS = frozenset(
     {
@@ -198,6 +199,14 @@ _UVX_VALUE_FLAGS = frozenset(
         "--project",
         "--env-file",
         "--color",
+        "--preview-features",
+        "--python-preference",
+        # Other names of options above, in uv's reference but not in its help.
+        "--constraint",
+        "--override",
+        "--build-constraint",
+        "--config-settings",
+        "--trusted-host",
     }
 )
 _UVX_BOOLEAN_FLAGS = frozenset(
@@ -234,6 +243,15 @@ _UVX_BOOLEAN_FLAGS = frozenset(
         "--lfs",
         "--require-build-hashes",
         "--no-require-build-hashes",
+        "--pre",
+        "--preview",
+        "--no-preview",
+        "--no-color",
+        # Other names, as above; `--native-tls` is older uv's `--system-certs`.
+        "--no-cache-dir",
+        "--force-reinstall",
+        "--compile",
+        "--native-tls",
         "--help",
         "-h",
     }
