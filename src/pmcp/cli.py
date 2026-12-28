@@ -1040,13 +1040,13 @@ Used only when the flag is not given:
         "--credential",
         type=str,
         help="Credential/token value; always stored, also in place of an existing "
-        "one (if omitted, prompts securely when the server needs one)",
+        "one (if omitted, prompts securely when the server's own is missing)",
     )
     auth_connect_parser.add_argument(
         "--env-var",
         type=str,
-        help="Environment variable to store it under (needed only when the headers "
-        "of a remote server of your own name more than one)",
+        help="Environment variable to store it under (needed only when the server "
+        "declares none, such as a remote server of your own whose header names one)",
     )
     auth_connect_parser.add_argument(
         "--scope",
@@ -3877,12 +3877,7 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
                 else:
                     _print_provision(first, "URL-mode elicitation required.")
                 return False
-            if not (
-                first.get("needs_api_key")
-                or first.get("auth_required")
-                # A remote server whose header names a variable that is not set.
-                or first.get("auth_state") == "missing_auth"
-            ):
+            if not (first.get("needs_api_key") or first.get("auth_required")):
                 if args.json:
                     print(json.dumps(first, indent=2))
                 else:

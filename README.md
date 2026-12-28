@@ -3124,7 +3124,11 @@ pmcp auth connect github --scope user     # prompts for the credential, if one i
 # --credential stores the key, also a new one for a server that works. Exit 0 means
 # stored, also if the server then does not start (--json: read provision.ok); exit 1
 # means not stored. Like a value given to `secrets set`, it is visible in `ps` output.
+# A server that runs uses the new key after gateway.restart_server. With --scope project,
+# a key of the same name in your user store wins again once the gateway restarts.
 pmcp auth connect github --credential "$NEW_KEY"
+# A remote server of your own: name the variable that its header uses.
+pmcp auth connect my-remote --env-var MY_REMOTE_TOKEN --credential "$KEY"
 pmcp auth acknowledge my-remote --elicitation-id <id>
 
 # Approve, list and revoke trust decisions

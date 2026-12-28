@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from pmcp import cli
-from pmcp.client.manager import ClientManager
+from pmcp.client.manager import ClientManager, _remote_headers
 from pmcp.config import loader as config_loader
 from pmcp.env_store import read_store
 from pmcp.policy.policy import PolicyManager
@@ -205,7 +205,7 @@ def test_every_failure_to_store_exits_1_and_prints_json(
     with pytest.raises(SystemExit) as exit_info:
         _run(monkeypatch, *argv, *(["--json"] if as_json else []))
     assert exit_info.value.code == 1
-    assert "provision" not in gateway.called
+    assert gateway.called == (["auth_connect"] if fault == "timeout" else [])
     captured = capsys.readouterr()
     assert "Fatal error: " in captured.err
     if as_json:
@@ -283,60 +283,145 @@ def _connect(monkeypatch: pytest.MonkeyPatch, name: str, *more: str) -> None:
     _run(monkeypatch, *argv, *more)
 
 
+def _overlay(name: str, entry: dict[str, Any]) -> None:
+    path = Path(os.environ["HOME"]) / ".pmcp" / "manifest.yaml"
+    path.parent.mkdir(exist_ok=True)
+    entry = {"description": name, "keywords": [name], **entry}
+    path.write_text(json.dumps({"servers": {name: entry}}))
+
+
+#: README's own example of a hosted server in an overlay: no ``env_var``.
+MY_REMOTE = {
+    "url": "https://mine.invalid/mcp",
+    "headers": {"Authorization": "Bearer ${MINE_TOKEN}"},
+}
+
+
+def test_a_hosted_overlay_server_gets_the_key_its_header_names(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _overlay("my-remote", MY_REMOTE)
+    sent: list[Any] = []
+
+    async def connect(configs: list[Any]) -> list[str]:
+        for config in configs:
+            sent.append(_remote_headers(config.name, config.config))
+        return []
+
+    tools = _real_gateway(monkeypatch, project)
+    monkeypatch.setattr(tools._client_manager, "connect_all", connect)
+    argv = ["auth", "connect", "my-remote", "--env-var", "MINE_TOKEN"]
+    _run(monkeypatch, *argv, "--credential", "k-1", "--json")
+    assert read_store("user") == {"MINE_TOKEN": "k-1"}
+    assert sent == [{"Authorization": "Bearer k-1"}]
+    assert json.loads(capsys.readouterr().out)["provision"]["ok"] is True
+
+
 @pytest.mark.parametrize("name", ["mine", "zapier"])
-@pytest.mark.parametrize("variable", ["MINE_TOKEN", "WEB_BEARER"])
-def test_a_hosted_entry_gets_the_key_its_header_names(
-    project: Path, monkeypatch: pytest.MonkeyPatch, name: str, variable: str
+def test_a_hosted_entry_gets_the_key_it_is_named(
+    project: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     """Also one with the name of a catalog server, which reads another one."""
+    _user_config({name: _hosted("MINE_TOKEN")})
+    _real_gateway(monkeypatch, project)
+    _connect(monkeypatch, name, "--env-var", "MINE_TOKEN")
+    assert read_store("user") == {"MINE_TOKEN": "k-1"}
+
+
+@pytest.mark.parametrize("name", ["mine", "zapier"])
+@pytest.mark.parametrize(
+    ("variable", "more", "reason"),
+    [
+        ("MINE_TOKEN", [], "Pass env_var"),
+        # A name from a header is held to the rule for every other name.
+        *(
+            (variable, ["--env-var", variable], "not permitted")
+            for variable in ("UV_INDEX_URL", "OPENAI_BASE_URL", "SHELL", "LD_PRELOAD")
+        ),
+        ("PMCP_AUTH_TOKEN", ["--env-var", "PMCP_AUTH_TOKEN"], "not permitted"),
+    ],
+)
+def test_a_hosted_entry_whose_key_is_not_stored(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    variable: str,
+    more: list[str],
+    reason: str,
+) -> None:
+    before = os.environ.get(variable)
     _user_config({name: _hosted(variable)})
     _real_gateway(monkeypatch, project)
-    _connect(monkeypatch, name)
-    assert read_store("user") == {variable: "k-1"}
-    _connect(monkeypatch, name, "--env-var", variable, "--credential", "k-2")
-    assert read_store("user") == {variable: "k-2"}
+    with pytest.raises(SystemExit) as exit_info:
+        _connect(monkeypatch, name, *more)
+    assert exit_info.value.code == 1
+    assert reason in capsys.readouterr().err
+    assert read_store("user") == {}
+    assert os.environ.get(variable) == before
 
 
-def test_a_hosted_entry_asks_for_its_missing_key(
-    project: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("where", ["entry", "overlay"])
+def test_a_missing_header_variable_is_reported_and_no_key_asked_for(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    where: str,
 ) -> None:
-    _user_config({"mine": _hosted("MINE_TOKEN")})
+    """The server's own key is there: what is typed would take its place."""
+    if where == "entry":
+        _user_config({"mine": _hosted("MINE_TOKEN", "OTHER_ID")})
+    else:
+        headers = _hosted("MINE_TOKEN", "OTHER_ID")["headers"]
+        entry = {"env_var": "MINE_TOKEN", "requires_api_key": True}
+        _overlay("mine", {**MY_REMOTE, **entry, "headers": headers})
     _real_gateway(monkeypatch, project)
-    monkeypatch.setattr("getpass.getpass", lambda _prompt: "typed")
-    _run(monkeypatch, "auth", "connect", "mine", "--no-provision")
-    assert read_store("user") == {"MINE_TOKEN": "typed"}
+    _connect(monkeypatch, "mine", "--env-var", "MINE_TOKEN")
+
+    def ask(_prompt: str) -> str:
+        raise AssertionError("asked for a key")
+
+    monkeypatch.setattr("getpass.getpass", ask)
+    _run(monkeypatch, "auth", "connect", "mine")
+    assert "OTHER_ID" in capsys.readouterr().out
+    assert read_store("user") == {"MINE_TOKEN": "k-1"}
 
 
 @pytest.mark.parametrize(
-    ("entry", "more", "reason"),
-    [
-        (_hosted("A_TOKEN", "B_TOKEN"), [], "A_TOKEN, B_TOKEN"),
-        (_hosted("A_TOKEN", "B_TOKEN"), ["--env-var", "C_TOKEN"], "A_TOKEN, B_TOKEN"),
-        (_hosted("A_TOKEN"), ["--env-var", "C_TOKEN"], "A_TOKEN"),
-        (_hosted(), ["--env-var", "C_TOKEN"], "name no variable"),
-        (_hosted("LD_PRELOAD"), [], "not permitted"),
-        (_hosted("PMCP_AUTH_TOKEN"), [], "not permitted"),
-        # A local server of one's own never gets a stored key.
-        ({"command": "mine"}, [], '"env" of its entry'),
-        ({"command": "mine"}, ["--env-var", "C_TOKEN"], '"env" of its entry'),
-    ],
+    ("entry", "used"), [(_hosted("MINE_TOKEN"), True), ({"command": "mine"}, False)]
 )
-def test_a_key_that_the_server_would_not_get_is_refused(
+def test_a_restart_is_advised_only_where_it_brings_the_new_key(
     project: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     entry: dict[str, Any],
-    more: list[str],
-    reason: str,
+    used: bool,
 ) -> None:
+    """A local server of one's own never gets a stored key."""
     _user_config({"mine": entry})
+    tools = _real_gateway(monkeypatch, project)
+    monkeypatch.setattr(tools._client_manager, "is_server_online", lambda _name: True)
+    _connect(monkeypatch, "mine", "--env-var", "MINE_TOKEN")
+    assert ("gateway.restart_server" in capsys.readouterr().out) is used
+
+
+def test_a_fork_with_its_own_key_does_not_use_the_stored_one(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _user_config({"square": {"command": "fork", "env": {"ACCESS_TOKEN": "own"}}})
     _real_gateway(monkeypatch, project)
-    with pytest.raises(SystemExit) as exit_info:
-        _connect(monkeypatch, "mine", *more)
-    assert exit_info.value.code == 1
-    err = capsys.readouterr().err
-    assert reason in err and "C_TOKEN" not in err
-    assert read_store("user") == {}
+    _connect(monkeypatch, "square")
+    assert "does not use it: your MCP config entry" in capsys.readouterr().out
+
+
+def test_a_closing_error_after_the_key_is_stored_is_no_failure(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _Gateway(monkeypatch, provision=RUNNING, auth_connect=STORED)
+    closing = AsyncMock(side_effect=RuntimeError("closed"))
+    monkeypatch.setattr(ClientManager, "disconnect_all", closing)
+    _run(monkeypatch, "auth", "connect", "srv", "--credential", "k", "--json")
+    assert json.loads(capsys.readouterr().out)["stored"] is True
 
 
 @pytest.mark.parametrize("running", [False, True])
@@ -552,6 +637,14 @@ def test_another_program_of_a_catalog_name_needs_no_catalog_key(
     out = _check(monkeypatch, capsys)
     assert out["ok"] is True
     assert out["required_keys"] == []
+
+
+def test_a_stored_key_does_not_make_it_a_needed_one(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("LINEAR_API_KEY", "exported")
+    _user_config({"linear": LINEAR_OAUTH})
+    assert _check(monkeypatch, capsys)["required_keys"] == []
 
 
 def test_one_that_launch_would_skip_still_does(

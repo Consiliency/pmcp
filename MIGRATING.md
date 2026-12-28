@@ -1662,8 +1662,8 @@ stops it when it finds `command_required` or `entry_unusable`, and leaves it run
 `config_unreadable`.
 
 **How to verify.** `pmcp secrets check` answers with an empty `unavailable_servers`, and
-`pmcp doctor` prints no `[FAIL] config` line. Neither reads a file you pass with `-c`. For that
-one, run `pmcp -c FILE config status`, which shows such an entry as `skipped`.
+`pmcp doctor` prints no `[FAIL] config` line. If your gateway runs with `-c FILE`, check that file
+with `pmcp -c FILE secrets check`; `pmcp doctor` does not read it.
 
 ### Entries with `"type": "stdio"` load
 
@@ -2154,7 +2154,8 @@ in an error.
     because it refused the key or could not be reached. If the server then does not start,
     because the key is wrong, the policy blocks the server or it is slow, the status is
     still 0: a line on stderr says so, and with `--json` the field `provision.ok` is not
-    `true`.
+    `true`. If the server was running before, `provision.ok` is `true` and
+    `provision.status` is `already_running`: the new key has not been tried yet.
   - With `--json` it always prints one object: `stored` (true or false), `auth` (the answer
     about storing), `provision` (the answer about the start), the last two `null` if there
     is none, and with exit status 1 `error`. It used to print the answer about the start
@@ -2162,14 +2163,16 @@ in an error.
   - It stores the key before it provisions the server, also in place of one that works. It
     used to drop the key then. So check that your script passes the key you want to keep.
     With `--no-provision` it only stores.
-  - It refuses a key that nothing would use: for a local server of your own (write the key
-    in the entry's `env`), and for a remote one whose headers name no variable. For a remote
-    server of your own it takes the variable that the headers name. If they name several,
-    choose one with `--env-var`.
-  - Its message says when the server does not use the new key yet, or not at all because
-    your entry, your overlay or the gateway's environment sets another one.
-  - Without `--credential`, it now also asks for the variable that a header of your own
-    remote server is missing. The exit status and the output are otherwise as before.
+  - For a remote server of your own, also one with a catalog server's name, give the
+    variable that its header names with `--env-var`. As before, only a name such as
+    `MY_REMOTE_TOKEN` or `MY_API_KEY` is accepted; store any other variable with
+    `pmcp secrets set NAME --scope user`.
+  - Without `--credential`, it tries the server first and asks for a key only if the
+    server's own is missing, as before. Once it has asked, the exit status and the JSON are
+    those above; it used to exit 0 also when the gateway refused the key. If it needs no key,
+    its answer is as before.
+  - When the gateway cannot be reached, the line on stderr starts with `Fatal error:`, not
+    `Error:`.
 - **`pmcp config` reads the file you give with `-c`.** `pmcp -c FILE config
   set-startup-policy --source custom --apply` now writes FILE and exits 0; it used to exit
   1 and write nothing. `pmcp config status` shows `lazy` for a server that is in both
@@ -2186,8 +2189,9 @@ in an error.
   hosted catalog server that is in `autoStart` or that you provisioned. As before, it has
   the header key of a server you added in a manifest overlay, and the key of a local
   server in your MCP config that has not started yet. It also reads the file you give
-  with `-c`. An entry whose key cannot be read, for example because the store cannot, is
-  in `unavailable_servers` too. The exit status stays 0, so read `ok`.
+  with `-c`. A local entry whose key cannot be read, for example because the store cannot,
+  is in `unavailable_servers` too, where `next_step` can be `null`. The exit status stays
+  0, so read `ok`.
 - **`pmcp secrets check` can also answer `ok: true` where it said `false`.** It no longer
   lists two things:
   - a variable to which an entry gives a value in its own `env`. An empty value, a
@@ -2222,6 +2226,13 @@ in an error.
 
 ### Answers that clients may depend on
 
+- **`gateway.auth_connect` says when the server does not use the key it stored**: because
+  your MCP config entry or manifest overlay sets one, or, for a server that runs, until
+  `gateway.restart_server`, which is then the `next_step`. The key is stored in each case.
+  For a remote entry of your own that has a catalog server's name and another variable in
+  its headers, pass that variable as `env_var`. It used to be refused, and a call without
+  `env_var` stored the key under the catalog's variable, which such an entry does not send.
+  That call is now refused.
 - **`gateway.tasks_cancel` can answer `ok: false` with `status: "unconfirmed"`.**
   The server did not confirm the cancel, and the task may still be running.
   Check it with `gateway.tasks_get`, or cancel it again. With `ok: true`, `status`
