@@ -17,7 +17,7 @@ import subprocess  # noqa: F401 -- tests patch `cli.subprocess`
 import sys
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any, TYPE_CHECKING
+from typing import Any, NoReturn, TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import find_dotenv
@@ -94,6 +94,9 @@ LOG_FILE = LOG_DIR / "gateway.log"
 _LOG_BACKUPS = 5
 #: What ``PMCP_LOG_LEVEL`` may hold, in any case.
 _LOG_LEVEL_VALUES = ("debug", "info", "warn", "warning", "error", "critical")
+
+#: What ``--transport`` and ``PMCP_TRANSPORT`` may be.
+_TRANSPORTS = ("stdio", "http")
 
 
 class _JsonFormatter(logging.Formatter):
@@ -199,6 +202,24 @@ def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
         log_file.setLevel(level)
 
 
+def _refuse_to_start(message: str) -> NoReturn:
+    """Print why the gateway does not start, and exit 1.
+
+    The reason goes to ``gateway.log`` as well, where a service's operator looks
+    for it, whatever the log level. To the file alone: stderr has the line.
+    """
+    print(f"error: {message}", file=sys.stderr)
+    root = logging.getLogger()
+    for handler in root.handlers:
+        if isinstance(handler, RotatingFileHandler):
+            handler.handle(
+                root.makeRecord(
+                    __name__, logging.ERROR, __file__, 0, "%s", (message,), None
+                )
+            )
+    sys.exit(1)
+
+
 def _manifest_for(project_root: Path | None) -> Any:
     """``load_manifest`` for ``project_root``; ``None`` is the served project.
 
@@ -301,7 +322,7 @@ Used only when the flag is not given:
     )
     parser.add_argument(
         "--transport",
-        choices=["stdio", "http"],
+        choices=_TRANSPORTS,
         default="stdio",
         help="Transport mode (default: stdio)",
     )
@@ -2607,7 +2628,8 @@ def _load_local_mcp_json(project_root: Path | None) -> tuple[Path, dict | None]:
     # The served project, or the one named (Consiliency/pmcp#372 round 12).
     base_dir = resolve_project_root(project_root)
     config_path = base_dir / ".mcp.json"
-    if not config_path.exists():
+    # Not `Path.exists`, which raises for a folder pmcp may not search.
+    if not os.path.exists(config_path):
         return config_path, None
 
     try:
@@ -3160,13 +3182,13 @@ def _check_auth_args(args: argparse.Namespace) -> None:
         check_auth_config(required_scopes=getattr(args, "required_scopes", None))
         validate_principal_claim(getattr(args, "principal_claim", "sub"))
     except ValueError as exc:
-        print(f"error: {exception_text(exc)}", file=sys.stderr)
-        sys.exit(1)
+        _refuse_to_start(exception_text(exc))
 
 
 def _authorization_server_issuers_from_env(raw: str) -> list[str]:
     """`PMCP_AUTHORIZATION_SERVER_ISSUERS`: a JSON array of strings, kept
-    exactly. Anything else refuses to start with a fixed, value-free message."""
+    exactly. Anything else, an empty value too, refuses to start with a fixed,
+    value-free message."""
     from pmcp.parsing import JSONParseError, load_json
 
     try:
@@ -3174,12 +3196,11 @@ def _authorization_server_issuers_from_env(raw: str) -> list[str]:
     except JSONParseError:
         value = None
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        print(
-            "error: PMCP_AUTHORIZATION_SERVER_ISSUERS must be a JSON array of "
-            "issuer URL strings.",
-            file=sys.stderr,
+        _refuse_to_start(
+            "PMCP_AUTHORIZATION_SERVER_ISSUERS must be a JSON array of "
+            "issuer URL strings."
+            + ("" if raw.strip() else " It is empty: unset it to use the default.")
         )
-        sys.exit(1)
     return list(value)
 
 
@@ -3192,8 +3213,7 @@ def _int_setting(name: str, raw: str | None, kind: str) -> int | None:
         return int(raw)
     except ValueError:
         pass  # its text holds the value: the exit below must not carry it
-    print(f"error: {name} must be {kind}.", file=sys.stderr)
-    sys.exit(1)
+    _refuse_to_start(f"{name} must be {kind}.")
 
 
 async def run_server(args: argparse.Namespace) -> None:
@@ -3231,8 +3251,12 @@ async def run_server(args: argparse.Namespace) -> None:
         args.audit_jsonl = Path(os.environ["PMCP_AUDIT_JSONL"])
 
     # Transport environment overrides
-    if os.environ.get("PMCP_TRANSPORT"):
-        args.transport = os.environ["PMCP_TRANSPORT"]
+    if env_transport := os.environ.get("PMCP_TRANSPORT"):
+        if env_transport not in _TRANSPORTS:
+            _refuse_to_start(
+                f"PMCP_TRANSPORT must be {' or '.join(_TRANSPORTS)}, in lower case."
+            )
+        args.transport = env_transport
     if os.environ.get("PMCP_HOST"):
         args.host = os.environ["PMCP_HOST"]
     env_port = _int_setting("PMCP_PORT", os.environ.get("PMCP_PORT"), "a port number")
@@ -3242,20 +3266,12 @@ async def run_server(args: argparse.Namespace) -> None:
     auth_token_from_cli = bool(args.auth_token)
     auth_token_file = getattr(args, "auth_token_file", None)
     if auth_token_file and args.auth_token:
-        print(
-            "error: --auth-token and --auth-token-file are mutually exclusive",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        _refuse_to_start("--auth-token and --auth-token-file are mutually exclusive")
     if auth_token_file:
         try:
             args.auth_token = Path(auth_token_file).read_text().strip()
         except OSError as e:
-            print(
-                f"error: Cannot read --auth-token-file: {exception_text(e)}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+            _refuse_to_start(f"Cannot read --auth-token-file: {exception_text(e)}")
     elif not args.auth_token and os.environ.get("PMCP_AUTH_TOKEN"):
         args.auth_token = os.environ["PMCP_AUTH_TOKEN"]
         auth_token_from_cli = False
@@ -3330,7 +3346,9 @@ async def run_server(args: argparse.Namespace) -> None:
     ):
         env_issuers = os.environ.get("PMCP_AUTHORIZATION_SERVER_ISSUERS")
         args.authorization_server_issuers = (
-            _authorization_server_issuers_from_env(env_issuers) if env_issuers else None
+            None
+            if env_issuers is None
+            else _authorization_server_issuers_from_env(env_issuers)
         )
     # Refuse, before anything starts, a JWKS URL or required scope a
     # rejection could not carry (Consiliency/pmcp#326): the same validators
@@ -4165,13 +4183,11 @@ def _refuse_reference_auth_token(args: argparse.Namespace) -> None:
             and not token
         )
     ):
-        print(
-            "error: PMCP_AUTH_TOKEN (or --auth-token/--auth-token-file) is a "
+        _refuse_to_start(
+            "PMCP_AUTH_TOKEN (or --auth-token/--auth-token-file) is a "
             "secret reference (op://...); pmcp's own token is never resolved. "
-            "Refusing to start.",
-            file=sys.stderr,
+            "Refusing to start."
         )
-        sys.exit(1)
 
 
 def _load_project_store_at_startup(path: Path) -> None:

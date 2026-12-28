@@ -562,6 +562,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 |---|---|
 | run pmcp over HTTP without a login, and reach it by another address than `localhost` or `127.0.0.1` | [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) |
 | have a policy file, `~/.claude/gateway-policy.yaml` or `.json` | [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) |
+| set `PMCP_TRANSPORT` or `PMCP_AUTHORIZATION_SERVER_ISSUERS` | [transport and issuer list](#an-unknown-transport-or-an-empty-issuer-list-stops-the-start) |
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
 | use `sentry`, `linear`, `todoist`, `excel` or `okta` from pmcp's catalog, or name their packages in a policy | [catalog entries](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) |
 | have used `wordpress` from the catalog | [`wordpress`](#the-wordpress-catalog-entry-is-removed) |
@@ -669,13 +670,19 @@ on. The reason is in `journalctl --user -u pmcp` and in `~/.pmcp/logs/gateway.lo
 line that starts with `Fatal error:`. To end the restarts, run `systemctl --user stop pmcp`. Correct the
 file, then run `systemctl --user reset-failed pmcp` and `systemctl --user start pmcp`.
 
-**What to do before you install.** Check the file you have with the version you have. Use
-the command with its name:
+**What to do before you install.** See which file you have:
 
 ```bash
 ls -lL ~/.claude/gateway-policy.*
-pmcp status --policy ~/.claude/gateway-policy.yaml
-pmcp status --policy ~/.claude/gateway-policy.json
+```
+
+Check it with the version you have. Most people have only one of the two files: run only
+the command for that one, because the other stops with an error about a missing file. If you
+have both, pmcp uses the `.yaml` file.
+
+```bash
+pmcp status --policy ~/.claude/gateway-policy.yaml    # if you have the .yaml file
+pmcp status --policy ~/.claude/gateway-policy.json    # if you have the .json file
 ```
 
 `pmcp status` stops at the first mistake and names the line. For an invalid
@@ -690,6 +697,32 @@ some correct files. They load now, so their rules take effect.
 
 **How to verify.** The gateway starts, and `pmcp doctor` prints a `policy` line with
 `Policy in effect` and your file.
+
+### An unknown transport or an empty issuer list stops the start
+
+**Am I affected?** You are if the gateway's environment sets `PMCP_TRANSPORT` to anything
+but `stdio` or `http`, such as `HTTP` or `sse`, or, for a gateway over HTTP, sets
+`PMCP_AUTHORIZATION_SERVER_ISSUERS` to nothing. Look in the service, in the files its
+`EnvironmentFile=` lines name, and in `~/.env` and `~/.config/pmcp/pmcp.env`:
+
+```bash
+systemctl --user cat pmcp | grep -E 'PMCP_TRANSPORT|PMCP_AUTHORIZATION_SERVER_ISSUERS'
+```
+
+**What changed.** 4.0.1 served stdio for an unknown transport, so nothing listened on the
+port, and took an empty issuer list as not set. Now pmcp exits 1 and names the variable.
+An empty `PMCP_TRANSPORT` still counts as not set, and a gateway over stdio does not read
+the issuer list.
+
+**What to do.** Correct the line, or remove it to use the default. 4.0.1 accepts both:
+
+```ini
+[Service]
+Environment=PMCP_TRANSPORT=http
+```
+
+**How to verify.** The gateway starts, and `gateway.log` has no `[ERROR]` line that names
+one of the two variables.
 
 ### Where pmcp finds a key
 
@@ -2039,7 +2072,8 @@ in an error.
   the policy that your script passes before you upgrade.
 - **`pmcp doctor` exits 1 when a config file cannot be read or is not valid JSON**:
   your user config, the file `PMCP_CONFIG` names, or a project's file you approved.
-  An empty or missing file does not count. Until you fix your user config or that
+  An empty or missing file does not count; for a missing file that `PMCP_CONFIG` names,
+  doctor prints a warning. Until you fix your user config or that
   `PMCP_CONFIG` file and run `gateway.refresh`, every `op://` reference is refused with
   `op_path_unknown`, unless a config read before it sets `op_path`. It also exits 1
   when [an entry keeps a hosted server from starting](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting).

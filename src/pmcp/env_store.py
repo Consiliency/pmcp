@@ -2454,11 +2454,12 @@ def first_party_skills_switch_on() -> bool:
 
 
 def describe_ignored_trust_env_var(variable: str, path: str) -> str:
-    """Operator-safe log line: a trust-bearing env var from a project file was ignored.
+    """Operator-safe log line: a trust-bearing env var from a loaded file was ignored.
 
-    Names the variable and the path it pointed at, and says the value was ignored
-    because it came from a project file rather than the operator's environment. The
-    path is agent- or checkout-controlled text, so it is rendered through
+    Names the variable, the path it pointed at and the file that set it
+    (:func:`env_origin`), and says where the setting has to come from. No project
+    file is among them: none reaches the environment (:func:`load_store`). The
+    path is text from a file, so it is rendered through
     :func:`pmcp.provision_gate.operator_safe` (escape every non-printable, then
     ``shlex.quote``) before it reaches a terminal. Imported inside the function so
     ``env_store`` -- a low-level module many others import -- keeps no import-time
@@ -2466,10 +2467,17 @@ def describe_ignored_trust_env_var(variable: str, path: str) -> str:
     """
     from pmcp.provision_gate import operator_safe
 
+    origin = env_origin(variable)
+    if origin == "user_store":
+        file = "your credential store (~/.config/pmcp/pmcp.env)"
+    elif origin == "home_dotenv":
+        file = "~/.env (or a .env in a folder above your home directory)"
+    else:
+        file = "a file that pmcp loaded"
     return (
-        f"Ignoring {variable}={operator_safe(path)}: it was set by a project file "
-        f"(.env or .env.pmcp) rather than exported in the operator's environment, "
-        f"so pmcp will not let a checkout redirect itself through it."
+        f"Ignoring {variable}={operator_safe(path)}: it was set by {file}. pmcp takes "
+        f"this setting only from the environment it is started in, so export it in "
+        f"the shell or service that starts pmcp."
     )
 
 
