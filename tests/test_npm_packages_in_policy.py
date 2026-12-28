@@ -168,7 +168,7 @@ def test_an_unreadable_command_is_refused_only_under_a_denylist(
     assert refusal is not None
     runner = argv[0]
     assert f"{runner} command would fetch could not be determined" in refusal
-    assert "The pmcp README lists what pmcp can read" in refusal
+    assert "What can be read is listed in the README" in refusal
     assert shown in refusal
     assert "hunter2" not in refusal
     assert _refusal(_policy(tmp_path, NO_LISTS), argv) is None

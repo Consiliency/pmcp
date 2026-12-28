@@ -569,8 +569,8 @@ def _undetermined_remedy(argument: str, runner: str) -> str:
         "checked against a package that cannot be named. To start this server, "
         "remove that argument from the entry, or remove the packages.denylist "
         "from the operator's policy file (~/.claude/gateway-policy.yaml, or an "
-        "approved project .mcp-gateway-policy.yaml). The pmcp README lists what "
-        "pmcp can read there, under \"Discovered packages need an operator's "
+        "approved project .mcp-gateway-policy.yaml). What can be read is listed "
+        "in the README, under \"Discovered packages need an operator's "
         'approval".'
     )
 
