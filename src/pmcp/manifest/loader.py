@@ -36,6 +36,7 @@ from pmcp.validation import (
     is_valid_package_version,
     parse_package_spec,
 )
+from pmcp.types import RISK_KINDS, ServerRisk
 
 logger = quiet_during_attribution(__name__)
 
@@ -317,6 +318,10 @@ class ServerConfig:
     status: str | None = None
     source: str | None = None
     replacement: str | None = None
+    # What this server can do (send, spend, delete, computer). Set by the
+    # manifest build from pmcp's SHIPPED file only; a ``risk`` in an overlay is
+    # ignored. ``None``: no shipped entry, so nobody decided.
+    risk: ServerRisk | None = None
     # The exact client version this entry runs (Consiliency/pmcp#294). Set by
     # `version:` on an entry or by an overlay's `server_version:` patch, and
     # materialised by `load_manifest` into the npx package slot of `args` and
@@ -1850,6 +1855,8 @@ def _parse_overlay_document(
                     f"{AUTH_CHECK_NOT_ALLOWED_HERE}"
                 )
                 server = replace(server, auth_check_refused=AUTH_CHECK_NOT_ALLOWED_HERE)
+            if "risk" in server_data:
+                _warn_risk_ignored(name, f"an overlay entry in {path}")
             servers[name] = server
     elif raw_servers:
         logger.warning(f"Skipping 'servers' in overlay {path}: not a mapping")
@@ -2202,6 +2209,47 @@ def _with_auth_check(entry: ServerConfig, data: Any) -> ServerConfig:
     return replace(entry, auth_check=check)
 
 
+def _warn_risk_ignored(name: object, where: str) -> None:
+    """The declaration is not shown: an overlay's values are free text."""
+    logger.warning(
+        f"Ignored the 'risk' of {_server_label(name)} in {where}: only pmcp's own "
+        "catalog says what a server can do"
+    )
+
+
+def _parse_risk(name: object, raw: Any) -> ServerRisk:
+    """The ``risk`` of one shipped entry.
+
+    A form pmcp does not know is an error, not "no risk": the file ships with
+    pmcp, so only a mistake in it can get here, and a test reads it first.
+    """
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"can", "why"}
+        or not isinstance(raw["can"], list)
+        or any(kind not in RISK_KINDS for kind in raw["can"])
+        or not isinstance(raw["why"], str)
+    ):
+        raise ValueError(
+            f"The 'risk' of {_server_label(name)} in pmcp's own catalog must have "
+            f"'can', a list of {', '.join(RISK_KINDS)}, and 'why', a text, and nothing else"
+        )
+    return ServerRisk(can=raw["can"], why=raw["why"])
+
+
+def _with_risk(entry: ServerConfig, data: dict[str, Any]) -> ServerConfig:
+    """``entry`` with the ``risk`` its base-manifest ``data`` declares.
+
+    Honoured for pmcp's own shipped file only.
+    """
+    if "risk" not in data:
+        return entry
+    if entry.entry_origin != "shipped_manifest":
+        _warn_risk_ignored(entry.name, "a manifest that is not pmcp's own")
+        return entry
+    return replace(entry, risk=_parse_risk(entry.name, data["risk"]))
+
+
 def _warn_patch_without_effect(overlay: _OverlaySource, name: str) -> None:
     """The variables are not named: an overlay's keys are free text."""
     logger.warning(
@@ -2237,10 +2285,8 @@ def _build_manifest(
     servers: dict[str, ServerConfig] = {}
     base_origin = "shipped_manifest" if trusted else "unknown"
     for name, server_data in data.get("servers", {}).items():
-        servers[name] = _with_auth_check(
-            _with_origin(_parse_server_config(name, server_data), base_origin),
-            server_data,
-        )
+        entry = _with_origin(_parse_server_config(name, server_data), base_origin)
+        servers[name] = _with_risk(_with_auth_check(entry, server_data), server_data)
 
     # Weights come from the base alone, before any overlay
     # (Consiliency/pmcp#342): an overlay may add or replace servers, but it

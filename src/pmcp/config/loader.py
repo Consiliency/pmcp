@@ -2282,6 +2282,7 @@ def _manifest_server_to_config(
         return ResolvedServerConfig(
             name=server.name,
             source="manifest",
+            risk=server.risk,
             credential_lookup=lookup if lookup and lookup.required else None,
             config=RemoteMcpServerConfig(
                 type=cast(
@@ -2335,6 +2336,7 @@ def _manifest_server_to_config(
     resolved = ResolvedServerConfig(
         name=server.name,
         source="manifest",
+        risk=server.risk,
         config=LocalMcpServerConfig(
             command=server.command,
             args=server.args,
