@@ -137,6 +137,12 @@ def test_where_the_query_of_an_inner_url_opens(inner: str) -> None:
             assert "quokka" not in out and "size=10" in out, (surface, text)
 
 
+def test_a_question_in_a_value_opens_no_query() -> None:
+    """As in plain text: a `?` after a word without a `/` is prose."""
+    text = f"/go?to={_encoded('is it ready?sig=1', 1)}&size=10"
+    assert E(text) == P(text) == text
+
+
 def test_an_unencoded_inner_url_loses_only_the_value() -> None:
     for run in SURFACES.values():
         out = run("/go?to=/docs%20a/b?token=quokka&size=10")
@@ -146,7 +152,11 @@ def test_an_unencoded_inner_url_loses_only_the_value() -> None:
 
 def test_a_value_is_judged_alone_and_with_what_follows() -> None:
     """A credential-shaped value before another URL, and one that holds a `?`."""
-    for value in ("fakeQuokka9#z?u=https://c.test/", "ab?cd9Quokka"):
+    for value in (
+        "fakeQuokka9#z?u=https://c.test/",
+        "fakeQuokka9;u=https://c.test/",
+        "ab?cd9Quokka",
+    ):
         for text in (f"/a?x=1&token.x={value}", f"/a?q=/b?token.x={value}"):
             assert A._holds_a_named_secret(_encoded(text, 1)), text
 

@@ -2228,15 +2228,19 @@ def _holds_a_named_secret(value: str) -> bool:
     return unquote(read) != read
 
 
+#: Where a value may end before its pair does.
+_VALUE_END_RE = re.compile(r"[?#]|https?://", re.IGNORECASE)
+
+
 def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
     """The query pairs with a value of the URLs in ``text``, a decoded query
     value. A query opens as in `_queries`. In it each `&` starts a pair, and so
     does each `?` or `#` in the value of one: a URL there brings its own.
 
-    A value can hold a `?` or a `#`, or end before it, and the rules for a name
-    can tell the two apart. So a value is given up to the next one and up to the
-    next `&`; the latter for the first `_MAX_DECODE_DEPTH` pairs inside another
-    one only, so that many of them take no longer."""
+    A value can hold a `?`, a `#` or an address, or end before it, and the rules
+    for a name can tell the two apart. So a value is given up to the next of them
+    and up to the next `&`; the latter for the first `_MAX_DECODE_DEPTH` pairs
+    inside another one only, so that many of them take no longer."""
     if "?" not in text:
         return
     for match in _counted(_URL_TEXT_RE.finditer(text)):
@@ -2250,12 +2254,16 @@ def _nested_pairs(text: str) -> Iterator[tuple[str, str]]:
                 continue
             ends = [end.start() for end in _INNER_QUERY_RE.finditer(inner)]
             yield key, inner
-            if ends and ends[0]:
-                yield key, inner[: ends[0]]
+            alone = _VALUE_END_RE.split(inner, maxsplit=1)[0]
+            if alone and alone != inner:
+                yield key, alone
             for i, (at, end) in enumerate(zip(ends, [*ends[1:], len(inner)])):
                 key, equals, held = inner[at + 1 : end].partition("=")
                 if held or (equals and end < len(inner)):
                     yield key, held or "?"  # `sig=?x`: the value opens with it
+                alone = _VALUE_END_RE.split(held, maxsplit=1)[0]
+                if alone and alone != held:
+                    yield key, alone
                 if held and end < len(inner) and i < _MAX_DECODE_DEPTH:
                     yield key, inner[at + 2 + len(key) :]
 
