@@ -16,7 +16,8 @@ import signal
 import subprocess  # noqa: F401 -- tests patch `cli.subprocess`
 import sys
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, NoReturn, TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 
@@ -164,6 +165,23 @@ _MAX_STARTUP_NOTICES = 50
 _MAX_STARTUP_NOTICE_CHARS = 500
 
 
+@contextmanager
+def _log_file_only(log_file: logging.Handler) -> Iterator[logging.Logger]:
+    """A logger that writes to ``log_file`` alone, warnings and errors, whatever
+    the log level: for what stderr has already."""
+    notices = logging.getLogger(f"{__name__}.startup_files")
+    notices.propagate = False
+    notices.setLevel(logging.WARNING)
+    level = log_file.level
+    log_file.setLevel(logging.WARNING)
+    notices.addHandler(log_file)
+    try:
+        yield notices
+    finally:
+        notices.removeHandler(log_file)
+        log_file.setLevel(level)
+
+
 def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
     """Copy the credential-file notices of the startup load to the log file.
 
@@ -177,13 +195,7 @@ def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
     """
     if log_file is None:
         return
-    notices = logging.getLogger(f"{__name__}.startup_files")
-    notices.propagate = False
-    notices.setLevel(logging.WARNING)
-    level = log_file.level
-    log_file.setLevel(logging.WARNING)
-    notices.addHandler(log_file)
-    try:
+    with _log_file_only(log_file) as notices:
         # The settings that redirect pmcp come first, by exact name: whatever
         # else a checkout names cannot push them past the limit.
         first = tuple(f"Ignoring {n} in " for n in env_store.PROVENANCE_GATED_ENV_VARS)
@@ -197,9 +209,6 @@ def _log_startup_store_notices(log_file: logging.Handler | None) -> None:
             notices.warning("%s", message)
         if (more := len(messages) - _MAX_STARTUP_NOTICES) > 0:
             notices.warning("%d more startup notices are on stderr only", more)
-    finally:
-        notices.removeHandler(log_file)
-        log_file.setLevel(level)
 
 
 def _refuse_to_start(message: str) -> NoReturn:
@@ -209,14 +218,10 @@ def _refuse_to_start(message: str) -> NoReturn:
     for it, whatever the log level. To the file alone: stderr has the line.
     """
     print(f"error: {message}", file=sys.stderr)
-    root = logging.getLogger()
-    for handler in root.handlers:
+    for handler in logging.getLogger().handlers:
         if isinstance(handler, RotatingFileHandler):
-            handler.handle(
-                root.makeRecord(
-                    __name__, logging.ERROR, __file__, 0, "%s", (message,), None
-                )
-            )
+            with _log_file_only(handler) as log:
+                log.error("%s", message)
     sys.exit(1)
 
 
