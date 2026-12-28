@@ -312,6 +312,10 @@ def test_the_serving_gateway_decides(
     before = _tree(ready.store.parent)
     out = _migrate(ready, MAPS)
     assert out["ok"] is False and out["reason"] == reason
+    if reason == "gateway_names_hidden":
+        # Both causes: HTTP auth, and an address not served without a login.
+        assert "HTTP auth is on" in str(out)
+        assert "gateway without a login does not serve" in str(out)
     assert ready.op.calls() == []
     _unchanged(ready, before)
 

@@ -537,14 +537,17 @@ systemctl --user enable --now pmcp
 Or with nohup:
 
 ```bash
-cd ~ && PMCP_AUTH_TOKEN=replace-with-secret-token nohup pmcp --transport http > /dev/null 2>&1 &
+cd ~ && PMCP_AUTH_TOKEN=replace-with-secret-token nohup pmcp --transport http > /dev/null 2> ~/pmcp-stderr.log &
 ```
 
 The gateway writes its own log to `.pmcp/logs/gateway.log` relative to its
 working directory (rotated at 1 MB, 5 backups), so started from `~` as above —
 or as a systemd user service, whose working directory is your home — it lands
-in `~/.pmcp/logs/gateway.log`. Don't redirect stderr onto that same file: every
-line would be written twice.
+in `~/.pmcp/logs/gateway.log`. If pmcp refuses to start, for example because of a
+broken policy file, the reason is there too. A refusal before the log is open, such as a
+setting that is not a number, goes to stderr only: read `~/pmcp-stderr.log`, or
+`journalctl --user -u pmcp` for the service. Don't redirect stderr onto `gateway.log`
+itself: every line would be written twice.
 
 ### TLS / Reverse Proxy
 
@@ -581,6 +584,9 @@ pmcp.example.com {
 ```
 
 Caddy handles TLS automatically via Let's Encrypt.
+
+Set a login behind a proxy: one that sends its upstream address as `Host`, as this Nginx
+example does, counts as this computer, so the `Host` check does not tell its clients apart.
 
 ### Other MCP Clients
 
@@ -2741,14 +2747,17 @@ startup.
 
 Your own policy at a default location is fail-closed too. If the file is there but
 cannot be read, does not parse, or is not a valid policy, pmcp does not start and
-names the file and, for a parse error, the line. An empty file and a link to a
-missing file count as broken. Only a missing file means "no policy". To run without
-one, move the file away.
+names the file and, for a parse error, the line. An empty file and a
+`redaction.patterns` entry that is not a valid regular expression count as broken. So
+does a link that leads nowhere, whether it is the file or a folder above it, such as
+`~/.claude`. Only a file that is not there means "no policy". To run without one, move
+the file away.
 
 A project policy you approved can only narrow yours, so one that cannot be read or
 parsed does not stop pmcp: it is ignored with a warning, and your own policy stays in
 force. One that parses but is not a valid policy, such as a list or an empty `.yaml`
-file, does stop the start.
+file, does stop the start. An invalid `redaction.patterns` entry in it is ignored with a
+warning; the other entries, and the default patterns, count as if it were not there.
 
 pmcp reads the policy when it starts. A change, or a mistake, in the file takes effect
 at the next start; `gateway.refresh` does not read it again. `pmcp doctor` reports the

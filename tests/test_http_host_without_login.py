@@ -181,6 +181,12 @@ def test_auth_mode_none_counts_as_no_login_even_with_a_token() -> None:
 # === without a login: --allowed-origin is the list ===
 
 
+def test_a_host_listed_with_a_trailing_dot_is_the_same_host() -> None:
+    hosts = ["pmcp.example.com", "pmcp.example.com."]
+    listed = ["https://pmcp.example.com."]
+    assert _statuses(hosts, allowed_origins=listed) == dict.fromkeys(hosts, 200)
+
+
 def test_a_listed_origin_also_lists_its_host() -> None:
     served = ["pmcp.example.com", "PMCP.Example.com:8443", "pmcp.example.com."]
     served += ["localhost:3344"]

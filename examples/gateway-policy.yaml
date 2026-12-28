@@ -41,7 +41,8 @@ limits:
   max_output_bytes: 50000
 
 redaction:
-  # Regex patterns for secret detection and redaction.
+  # Regex patterns for secret detection and redaction. pmcp does not start with
+  # one that is not valid, and names its place in this list.
   # In each match, the text after the first : or = is replaced with
   # [REDACTED]; with neither, the whole match is.
   # This list replaces pmcp's default patterns. Leave out the redaction

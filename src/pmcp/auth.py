@@ -263,7 +263,7 @@ class AuthMessage:
     # repeats the Host the caller sent.
     HOST_NEEDS_LOGIN = AuthText(
         "Forbidden: this gateway has no login, so it accepts only requests "
-        "addressed to this computer (localhost, 127.0.0.1 or [::1]); to use "
+        "addressed to this computer (localhost, 127.x.x.x or [::1]); to use "
         "another address, set PMCP_AUTH_TOKEN on the gateway, or list the address "
         "with --allowed-origin http://host."
     )

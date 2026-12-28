@@ -3365,43 +3365,45 @@ async def run_server(args: argparse.Namespace) -> None:
     # cwd-derived behaviour.
     trust_store.set_active_project_root(args.project)
 
-    server = GatewayServer(
-        project_root=args.project,
-        custom_config_path=args.config,
-        policy_path=args.policy,
-        host=args.host,
-        port=args.port,
-        lock_dir=lock_dir,
-        audit_jsonl=getattr(args, "audit_jsonl", None),
-        auth_token=getattr(args, "auth_token", None),
-        max_concurrent_spawns=getattr(args, "max_concurrent_spawns", 8),
-        rate_limit_rpm=getattr(args, "rate_limit", 0),
-        request_timeout=getattr(args, "request_timeout", 60),
-        auth_mode=getattr(args, "auth_mode", None),
-        resource_server_issuer=getattr(args, "oauth_issuer", None),
-        resource_server_jwks_url=getattr(args, "oauth_jwks_url", None),
-        resource_server_audience=getattr(args, "oauth_audience", None),
-        required_scopes=getattr(args, "required_scopes", None),
-        allowed_origins=getattr(args, "allowed_origins", None),
-        principal_claim=getattr(args, "principal_claim", "sub"),
-        protected_resource_metadata_url=getattr(
-            args, "protected_resource_metadata_url", None
-        ),
-        authorization_server_issuers=getattr(
-            args, "authorization_server_issuers", None
-        ),
-    )
-
-    # Handle graceful shutdown
-    shutdown_event = asyncio.Event()
-
-    def handle_signal(sig: signal.Signals) -> None:
-        logger.info(f"Received {sig.name}, shutting down...")
-        shutdown_event.set()
-
-    install_shutdown_signals(asyncio.get_event_loop(), handle_signal)
-
     try:
+        # In here too: a refusal to start, such as a broken policy, is then in
+        # gateway.log, the one place a service keeps it.
+        server = GatewayServer(
+            project_root=args.project,
+            custom_config_path=args.config,
+            policy_path=args.policy,
+            host=args.host,
+            port=args.port,
+            lock_dir=lock_dir,
+            audit_jsonl=getattr(args, "audit_jsonl", None),
+            auth_token=getattr(args, "auth_token", None),
+            max_concurrent_spawns=getattr(args, "max_concurrent_spawns", 8),
+            rate_limit_rpm=getattr(args, "rate_limit", 0),
+            request_timeout=getattr(args, "request_timeout", 60),
+            auth_mode=getattr(args, "auth_mode", None),
+            resource_server_issuer=getattr(args, "oauth_issuer", None),
+            resource_server_jwks_url=getattr(args, "oauth_jwks_url", None),
+            resource_server_audience=getattr(args, "oauth_audience", None),
+            required_scopes=getattr(args, "required_scopes", None),
+            allowed_origins=getattr(args, "allowed_origins", None),
+            principal_claim=getattr(args, "principal_claim", "sub"),
+            protected_resource_metadata_url=getattr(
+                args, "protected_resource_metadata_url", None
+            ),
+            authorization_server_issuers=getattr(
+                args, "authorization_server_issuers", None
+            ),
+        )
+
+        # Handle graceful shutdown
+        shutdown_event = asyncio.Event()
+
+        def handle_signal(sig: signal.Signals) -> None:
+            logger.info(f"Received {sig.name}, shutting down...")
+            shutdown_event.set()
+
+        install_shutdown_signals(asyncio.get_event_loop(), handle_signal)
+
         # Run server with shutdown handling
         server_task = asyncio.create_task(server.run(transport=args.transport))
         shutdown_task = asyncio.create_task(shutdown_event.wait())

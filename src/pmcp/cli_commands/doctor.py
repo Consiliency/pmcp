@@ -295,7 +295,7 @@ def collect_policy_diagnostics(
     explicit = (
         Path(named) if named and env_key_is_operator_supplied("PMCP_POLICY") else None
     )
-    # Its log lines are for a gateway's start; the checks here say the same.
+    # Its log lines are for a gateway's start; the checks below say the same.
     policy_logger = logging.getLogger("pmcp.policy.policy")
     was_disabled = policy_logger.disabled
     policy_logger.disabled = True
@@ -312,6 +312,7 @@ def collect_policy_diagnostics(
         checks.append(
             ("policy", "warn", f"{operator_safe(str(path))} is ignored: {reason}.")
         )
+    checks.extend(("policy", "warn", text) for text in policy.file_warnings)
     if policy.loaded_files:
         named_files = ", ".join(operator_safe(str(p)) for p in policy.loaded_files)
         checks.append(("policy", "ok", f"Policy in effect: {named_files}."))

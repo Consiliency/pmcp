@@ -641,27 +641,48 @@ A gateway that listens on another address than this computer's own, such as
 
 **Am I affected?** You are if `~/.claude/gateway-policy.yaml` or
 `~/.claude/gateway-policy.json` is there but is not valid YAML or JSON, or your user
-cannot read it. An empty `.json` file and a link to a missing file count too. With
-4.0.1 the gateway's log then has a WARNING `Could not parse policy file`. If you never
-made such a file, you are not affected.
+cannot read it. With 4.0.1 the gateway's log then has a WARNING `Could not parse policy
+file`. These count too:
+
+- an empty `.json` file;
+- an entry of `redaction.patterns` that is not a valid regular expression: 4.0.1 logs a
+  WARNING `Invalid redaction pattern`;
+- a link that leads nowhere: the file itself, or a folder above it such as `~/.claude`.
+  4.0.1 logs nothing about it.
+
+If you have no such file and no such link, you are not affected.
 
 **What changed.** 4.0.1 went on without a policy, so nothing in the file was in force.
 Now pmcp does not start. It prints `Could not load policy file`, the file, the line and
 the reason. The commands `status`, `refresh`, `update`, `auth` and `doctor --probe` stop
-in the same way. A file named with `--policy` or `PMCP_POLICY` always did this. A missing
-default file still means no policy. A project's broken `.mcp-gateway-policy.yaml` still
-only logs a warning.
+in the same way. A file named with `--policy` or `PMCP_POLICY` did this before, except
+for an invalid `redaction.patterns` entry. A missing default file still means no policy.
 
-**What to do before you install.** Check the file with the version you have. This stops
-at the first mistake and names the line:
+A project's `.mcp-gateway-policy.yaml` or `.json` works as in 4.0.1: one that does not
+parse only logs a warning, and one that you approved and that parses, but is not a valid
+policy, stops the start. An invalid `redaction.patterns` entry in it only logs a warning.
+
+**What a service shows.** A systemd service with `Restart=on-failure` starts again and
+again, until systemd gives up and shows it as `failed`. The reason is in
+`journalctl --user -u pmcp` and in `~/.pmcp/logs/gateway.log`, as `Fatal error: Could not
+load policy file`. To end the restarts, run `systemctl --user stop pmcp`. Correct the
+file, then run `systemctl --user reset-failed pmcp` and `systemctl --user start pmcp`.
+
+**What to do before you install.** Check the file you have with the version you have. Use
+the command with its name:
 
 ```bash
+ls -lL ~/.claude/gateway-policy.*
 pmcp status --policy ~/.claude/gateway-policy.yaml
+pmcp status --policy ~/.claude/gateway-policy.json
 ```
 
-Correct the line, and read the rules: they take effect with the next start, also in
-4.0.1. If you want no policy, move the file away. If your user cannot read it, correct
-its owner or mode, for example with `chmod 600`.
+`pmcp status` stops at the first mistake and names the line. For an invalid
+`redaction.patterns` entry it goes on, but prints the WARNING above. Correct the line, and
+read the rules: they take effect with the next start, also in 4.0.1. If you want no
+policy, move the file away. If your user cannot read it, correct its owner or mode, for
+example with `chmod 600`. If `ls` says that `~/.claude` or the file is missing although
+you made it, look at the link: restore its target, or remove the link.
 
 On Windows, or with a JSON file that starts with a byte order mark, 4.0.1 could not read
 some correct files. They load now, so their rules take effect.

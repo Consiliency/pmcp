@@ -209,8 +209,9 @@ async def _check_gateway(
             "gateway_names_hidden",
             f"the gateway asked at {url} does not list the names its remote servers use "
             "in headers (a config or manifest file it could not read, an older "
-            "pmcp, or its /health hides names while HTTP auth is on); nothing was "
-            "written",
+            "pmcp, or its /health hides names: while HTTP auth is on, or when "
+            "PMCP_GATEWAY_URL names an address that a gateway without a login does "
+            "not serve); nothing was written",
         )
     for mapping in mappings:
         if mapping.name in remote:

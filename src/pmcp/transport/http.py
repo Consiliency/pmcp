@@ -753,7 +753,10 @@ def create_http_app(
         for _origin in allowed_origins:
             parsed = _origin_host_port(_origin)
             if parsed is not None:
-                _allowed_host_names.add(parsed[0])
+                # A request's trailing dot is dropped only without a login.
+                _allowed_host_names.add(
+                    parsed[0] if login_required else parsed[0].removesuffix(".")
+                )
             else:
                 # The value stays out of the log, like every other setting's.
                 logger.warning(

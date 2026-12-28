@@ -37,6 +37,7 @@ policy". Those tests use the real default locations under a HOME of their own.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from collections.abc import Callable
@@ -45,7 +46,7 @@ from typing import Any
 
 import pytest
 
-from pmcp.policy.policy import PolicyManager
+from pmcp.policy.policy import DEFAULT_REDACTION_PATTERNS, PolicyManager
 
 # A policy whose effect is observable: `deny-me` must actually be denied. Without
 # asserting enforcement, a change that refuses *everything* would pass this file.
@@ -184,12 +185,13 @@ def test_non_mapping_discovered_policy_refuses_to_start(
     content: str,
     approve_project_file: Callable[[Path], None],
 ) -> None:
+    reason = "policy root must be an object" if content else "the file is empty"
     policy_file = tmp_path / ".mcp-gateway-policy.yaml"
     policy_file.write_text(content)
     approve_project_file(policy_file)
     _discovery_paths(monkeypatch, policy_file)
 
-    with pytest.raises(ValueError, match="policy root must be an object") as excinfo:
+    with pytest.raises(ValueError, match=reason) as excinfo:
         PolicyManager()
     assert str(policy_file) in str(excinfo.value), label
 
@@ -395,17 +397,112 @@ def test_a_package_entry_with_a_version_is_named_by_its_position(
     assert "deny-me" not in text and "ok-1" not in text
 
 
-@pytest.mark.parametrize("kind", ["no permission", "directory", "dangling link"])
+@pytest.mark.parametrize("named", [False, True], ids=["default file", "named file"])
+@pytest.mark.parametrize("content", ["", "# servers: {}\n"], ids=["empty", "comments"])
+def test_an_empty_user_policy_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    content: str,
+    named: bool,
+) -> None:
+    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    policy.write_text(content)
+    with pytest.raises(ValueError) as refused:
+        PolicyManager(policy if named else None)
+    text = str(refused.value)
+    assert f"{policy}: the file is empty, or has only comments" in text
+    assert named or "move it away" in text
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["default file", "named file"])
+def test_a_user_pattern_that_is_no_regular_expression_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    named: bool,
+) -> None:
+    """Named by its place: the text of a pattern can say what it protects."""
+    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    policy.write_text(
+        "redaction:\n  patterns: ['ok-[a-z]+', 'PIN[', 'PIN(?<x)', 'PINa{99999999999}']\n"
+    )
+    with pytest.raises(ValueError) as refused:
+        PolicyManager(policy if named else None)
+    text = str(refused.value)
+    assert str(policy) in text
+    assert (
+        "not a valid regular expression: entry 2 of redaction.patterns "
+        "(at character 4), entry 3 of redaction.patterns (at character "
+    ) in text
+    assert "entry 4 of redaction.patterns" in text and "entry 1 " not in text
+    assert "PIN" not in text
+    assert named or "move it away" in text
+
+
+@pytest.mark.parametrize("user_patterns", [[], ["PIN-[0-9]+"]], ids=["none", "own"])
+def test_a_projects_invalid_pattern_warns_and_keeps_the_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    caplog: pytest.LogCaptureFixture,
+    approve_project_file: Callable[[Path], None],
+    user_patterns: list[str],
+) -> None:
+    """The same patterns are in force as with a project file that lists none."""
+    user = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    user.write_text(json.dumps({"redaction": {"patterns": user_patterns}}))
+    overlay = tmp_path / ".mcp-gateway-policy.json"
+    monkeypatch.chdir(tmp_path)
+
+    def in_force(patterns: list[str]) -> list[str]:
+        overlay.write_text(json.dumps({"redaction": {"patterns": patterns}}))
+        approve_project_file(overlay)
+        manager = PolicyManager()
+        assert manager.loaded_files == [user, overlay]
+        return [regex.pattern for regex in manager._redaction_regexes]
+
+    without = in_force([])
+    assert set(without) == {*DEFAULT_REDACTION_PATTERNS, *user_patterns}
+    with caplog.at_level(logging.WARNING, logger="pmcp.policy.policy"):
+        assert in_force(["SENTINEL["]) == without
+    assert "entry 1 of redaction.patterns (at character 9)" in caplog.text
+    assert "SENTINEL" not in caplog.text
+    # A good pattern beside a bad one counts as it would alone.
+    assert in_force(["SENTINEL[", "ok-[a-z]+"]) == in_force(["ok-[a-z]+"])
+
+
+_BROKEN_LINKS = {
+    "home link": "gone is a link to a missing folder",
+    "dangling link": "it is a link to a missing file",
+    "folder link": ".claude is a link to a missing folder",
+    "link above": "elsewhere is a link to a missing folder",
+}
+
+
+@pytest.mark.parametrize("kind", ["no permission", "directory", *_BROKEN_LINKS])
 def test_a_user_policy_that_cannot_be_read_refuses_to_start(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path_factory: pytest.TempPathFactory,
     kind: str,
 ) -> None:
-    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    home = _home(monkeypatch, tmp_path_factory)
+    policy = home / ".claude/gateway-policy.yaml"
     if kind == "directory":
         policy.mkdir()
     elif kind == "dangling link":
         policy.symlink_to(policy.parent / "moved-away.yaml")
+    elif kind == "folder link":
+        policy.parent.rmdir()
+        policy.parent.symlink_to(home / "not-mounted")
+    elif kind == "home link":
+        (home / "gone").symlink_to(home / "not-mounted")
+        monkeypatch.setenv("HOME", str(home / "gone"))
+        monkeypatch.setenv("USERPROFILE", str(home / "gone"))
+        policy = home / "gone/.claude/gateway-policy.yaml"
+    elif kind == "link above":
+        (home / "elsewhere").symlink_to(home / "not-mounted")
+        monkeypatch.setenv("HOME", str(home / "elsewhere/me"))
+        monkeypatch.setenv("USERPROFILE", str(home / "elsewhere/me"))
+        policy = home / "elsewhere/me/.claude/gateway-policy.yaml"
     else:
         policy.write_text(json.dumps(_VALID_POLICY))
         policy.chmod(0o000)
@@ -414,7 +511,22 @@ def test_a_user_policy_that_cannot_be_read_refuses_to_start(
 
     with pytest.raises(ValueError, match="Could not load policy file") as refused:
         PolicyManager()
-    assert str(policy) in str(refused.value)
+    text = str(refused.value)
+    assert str(policy) in text
+    if kind in _BROKEN_LINKS:
+        assert _BROKEN_LINKS[kind] in text and "Correct the link" in text
+
+
+def test_a_policy_behind_good_links_loads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    folder = _home(monkeypatch, tmp_path_factory) / ".claude"
+    real = folder.rename(folder.parent / "dotfiles")
+    folder.symlink_to(real)
+    assert PolicyManager().loaded_files == []  # a good link, and no policy in it
+    (real / "kept.yaml").write_text(json.dumps(_VALID_POLICY))
+    (real / "gateway-policy.yaml").symlink_to("kept.yaml")
+    assert PolicyManager().is_server_allowed("deny-me") is False
 
 
 def test_a_user_policy_folder_that_may_not_be_searched_refuses_to_start(
@@ -557,6 +669,56 @@ def test_every_command_that_uses_the_policy_stops_and_names_the_line(
     error = capsys.readouterr().err
     assert f"Fatal error: Could not load policy file {policy}: " in error
     assert "at line 3" in error
+    if command in ([], ["--transport", "http"]):
+        # A service often keeps nothing but this file.
+        log = (tmp_path / ".pmcp/logs/gateway.log").read_text()
+        assert f"Fatal error: Could not load policy file {policy}: " in log
+        assert "at line 3" in log and "deny-me" not in log
+
+
+@pytest.mark.parametrize(
+    "command", [["update", "--all"], ["auth", "connect", "github"], ["doctor"]]
+)
+@pytest.mark.parametrize("exported", [True, False])
+def test_an_exported_policy_is_used_instead_of_a_broken_default_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    exported: bool,
+) -> None:
+    """As the gateway does: a named policy only counts when the operator
+    exported the variable, not when a project's `.env` set it."""
+    from pmcp import cli
+
+    default = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    default.write_text("servers: [\n")
+    named = tmp_path / "named.yaml"
+    named.write_text(json.dumps(_VALID_POLICY))
+    monkeypatch.setenv("PMCP_POLICY", str(named))
+    for module in ("pmcp.cli", "pmcp.env_store"):
+        monkeypatch.setattr(
+            f"{module}.env_key_is_operator_supplied", lambda key: exported
+        )
+
+    async def no_gateway(*args: object, **kwargs: object) -> tuple[bool, str, None]:
+        return False, "not asked", None
+
+    async def not_connected(*args: object, **kwargs: object) -> list[str]:
+        return ["not asked"]
+
+    monkeypatch.setattr(cli, "_probe_http_health", no_gateway)
+    monkeypatch.setattr(cli, "_is_pmcp_system_service_active", lambda: False)
+    monkeypatch.setattr("pmcp.client.manager.ClientManager.connect_all", not_connected)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["pmcp", *command])
+    with contextlib.suppress(SystemExit):
+        cli.main()
+    shown = capsys.readouterr()
+    assert (f"policy file {default}" in shown.out + shown.err) is not exported
+    if command == ["doctor"] and exported:
+        assert f"Policy in effect: {named}" in shown.out
 
 
 @pytest.mark.parametrize(
@@ -566,6 +728,18 @@ def test_every_command_that_uses_the_policy_stops_and_names_the_line(
         ("servers: 5\n", None, "[FAIL] policy: pmcp does not start: Invalid", 1),
         ("servers: {}\n", None, "[OK] policy: Policy in effect: ", 0),
         ("servers: {}\n", "{", ".mcp-gateway-policy.json is ignored: ", 0),
+        (
+            "gateway_tools: {denylist: ['*_provision']}\n",
+            None,
+            "deny nothing: '*_provision'",
+            0,
+        ),
+        (
+            "servers: {}\n",
+            '{"redaction": {"patterns": ["PIN["]}}',
+            "not a valid regular expression: entry 1 of redaction.patterns",
+            0,
+        ),
         (None, None, "[OK] policy: No policy file is in effect", 0),
     ],
 )
