@@ -1534,7 +1534,15 @@ on every content type of the protocol: text, images, audio, resource links and
 embedded resources.
 
 - Registered secret values are redacted in all text, the text of an embedded
-  resource included.
+  resource included. The patterns listed under the policy's `redaction.patterns`
+  are applied, as for [resource text](#resources), to message text, embedded
+  text, the prompt's description, and the name, title and description of a link.
+  They are not applied to URIs, MIME types, annotations or `_meta`.
+- An embedded resource must be one that the policy lets a client read. If
+  `resources/read` would refuse it with `Resource blocked by policy`, the whole
+  prompt is refused. This includes a resource that the server does not list,
+  under the same rule as a read. A resource link is passed on; reading it is
+  checked by `resources/read`.
 - Binary data (an image, audio, or an embedded `blob`) follows the rules for
   [resource blobs](#resources): it arrives byte-identical, or the whole prompt is
   refused. A prompt may hold up to 64 such items, with 8 MiB of base64 text and
@@ -1543,7 +1551,7 @@ embedded resources.
   remote server and 10 MiB from a local one.
 - The URI of a resource link or an embedded resource is the one under which
   `resources/read` finds it at that server, so it can be a `pmcp://resource/...`
-  URI. A web address that the server does not list stays as it is.
+  URI. A web address that no server lists stays as it is.
 - Content that is not valid is an error that starts with
   `The server's prompt cannot be passed on:` and says what is wrong and in which
   message. It never contains what the server sent.

@@ -1993,6 +1993,10 @@ in an error.
   resources**, where an empty text arrived. A client that handles only text must
   accept or skip the others. A prompt that is not valid, or whose binary data is
   over the limits or holds a secret value, is now an error with code `-32603`.
+- **Your policy applies to more of `prompts/get`.** A prompt is refused if it
+  embeds a resource that your `resources` policy does not let a client read, and
+  your `redaction.patterns` redact its text. If you use a `resources` allowlist,
+  add the `server::uri` IDs that your prompts embed.
 - **More text is redacted**, and your own `redaction.patterns` now also match
   JSON-escaped text. The [CHANGELOG](CHANGELOG.md) lists harmless values that are
   now withheld. A signed URL in a result loses its signature or token in more

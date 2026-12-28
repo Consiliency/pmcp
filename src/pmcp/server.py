@@ -1945,21 +1945,32 @@ class GatewayServer:
             ):
                 raise _RequestRefused(f"Prompt blocked by policy: {name}")
 
-            result = await _modern_wire(
-                _proxied(
-                    self._client_manager.get_prompt(name, arguments),
-                    prompt_server,
-                    "prompts/get",
-                    prompt_id=name,
+            def may_read(uri: str, listed: bool) -> bool:
+                # The rule of resources/read; the server passed its own above.
+                return self._policy_manager.is_resource_allowed(
+                    f"{prompt_server}::{uri}"
+                ) and (
+                    listed
+                    or self._policy_manager.is_unlisted_resource_allowed(prompt_server)
                 )
-            )
-            # The manager checked the base64 payloads of the answer; they are
-            # held out of this redaction and passed on unchanged.
+
             try:
+                result = await _modern_wire(
+                    _proxied(
+                        self._client_manager.get_prompt(name, arguments),
+                        prompt_server,
+                        "prompts/get",
+                        prompt_id=name,
+                    )
+                )
+                # The manager checked the base64 payloads of the answer; they
+                # are held out of the redaction and passed on unchanged.
                 return build_prompt_result(
                     redact_prompt_result(result),
                     prompt_server,
                     listed_resource_uris(self._client_manager.get_all_resources()),
+                    may_read=may_read,
+                    redact=self._policy_manager.redact_configured_patterns,
                 )
             except PromptContentError as error:
                 logger.warning(f"[{prompt_server}] {exception_text(error)}")

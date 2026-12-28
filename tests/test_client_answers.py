@@ -23,6 +23,8 @@ from starlette.testclient import TestClient
 
 import pmcp
 from pmcp import secret_registry as registry
+from pmcp.client.result_guard import FILES_META_KEY
+from pmcp.policy.policy import PolicyManager
 from pmcp.resource_routing import (
     MAX_RESOURCE_BLOB_ENCODED_BYTES,
     listed_resource_uris,
@@ -90,8 +92,8 @@ def _client(server: GatewayServer, era: str) -> Iterator[Any]:
             }
             frame["params"] = {**params, "_meta": meta}
             extra = {"MCP-Protocol-Version": era, "Mcp-Method": method}
-            if "name" in params:
-                extra["Mcp-Name"] = params["name"]
+            if "name" in params or "uri" in params:
+                extra["Mcp-Name"] = params.get("name") or params["uri"]
             return post(frame, extra)[1]
 
         session: dict[str, str] = {}
@@ -117,21 +119,33 @@ def _client(server: GatewayServer, era: str) -> Iterator[Any]:
 
 class Prompts:
     """A gateway with one legacy server ``A`` whose prompt ``p`` answers
-    ``self.result``."""
+    ``self.result``. Either server answers a read with its own name."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        policy: dict[str, Any] | None = None,
+    ) -> None:
         self.gw = Gateway(
             tmp_path,
             monkeypatch,
             {
                 "A": [{"uri": "file:///listed.txt", "name": "listed"}],
-                "B": [{"uri": "file:///b-only.txt", "name": "b"}],
+                "B": [
+                    {"uri": "file:///b-only.txt", "name": "b"},
+                    {"uri": "https://docs.example/b", "name": "b-web"},
+                ],
             },
+            policy=policy,
         )
         self.gw.manager._index_prompts("A", [{"name": "p"}])
         self.result: Any = None
 
         async def send(managed: Any, method: str, params: Any, **_: Any) -> Any:
+            if method == "resources/read":
+                served = {"uri": params["uri"], "text": f"from {managed.status.name}"}
+                return {"contents": [served]}
             assert (managed.status.name, method) == ("A", "prompts/get")
             return self.result
 
@@ -367,6 +381,14 @@ INVALID: dict[str, tuple[Any, str]] = {
         },
         "has an embedded resource without exactly one of text and blob",
     ),
+    "resource-text-number": (
+        {"type": "resource", "resource": {"uri": "file:///SENTINEL", "text": 5}},
+        "has an embedded resource whose text or blob is not a string",
+    ),
+    "resource-blob-number": (
+        {"type": "resource", "resource": {"uri": "file:///SENTINEL", "blob": 5}},
+        "has an embedded resource whose text or blob is not a string",
+    ),
     "resource-without-uri": (
         {"type": "resource", "resource": {"text": "SENTINEL"}},
         "has an embedded resource without a usable URI",
@@ -447,9 +469,16 @@ def test_a_resource_in_a_prompt_names_the_server_that_sent_it(
     prompts: Prompts,
 ) -> None:
     """`resources/read` of the URI in the answer must reach server A: never
-    server B, which lists the same URI, and not "Unknown resource"."""
+    server B, which lists the same URI, and not "Unknown resource". Only a web
+    address no server lists stays as it is."""
     web = "https://docs.example/page"
-    uris = ["file:///listed.txt", "file:///unlisted.txt", "file:///b-only.txt", web]
+    uris = [
+        "file:///listed.txt",
+        "file:///unlisted.txt",
+        "file:///b-only.txt",
+        "https://docs.example/b",
+        web,
+    ]
     links = [{"type": "resource_link", "uri": uri, "name": "n"} for uri in uris]
     embedded = [
         {"type": "resource", "resource": {"uri": uri, "text": "t"}} for uri in uris
@@ -459,12 +488,207 @@ def test_a_resource_in_a_prompt_names_the_server_that_sent_it(
         "file:///listed.txt",
         qualify_resource_uri("A", "file:///unlisted.txt"),
         qualify_resource_uri("A", "file:///b-only.txt"),
+        qualify_resource_uri("A", "https://docs.example/b"),
         web,
     ]
-    assert [content["uri"] for content in answer[:4]] == expected
-    assert [content["resource"]["uri"] for content in answer[4:]] == expected
+    assert [content["uri"] for content in answer[:5]] == expected
+    assert [content["resource"]["uri"] for content in answer[5:]] == expected
+    with _client(prompts.gw.server, LEGACY) as ask:
+        for uri in expected[:-1]:
+            read = ask("resources/read", {"uri": uri})
+            assert read["result"]["contents"][0]["text"] == "from A", uri
     listed = listed_resource_uris(prompts.gw.manager.get_all_resources())
     assert listed[("A", "file:///listed.txt")] == expected[0]
+
+
+@pytest.mark.parametrize("era", [LEGACY, MODERN])
+def test_only_the_protocols_field_names_count(prompts: Prompts, era: str) -> None:
+    """The SDK's models also read their Python names. A `meta` that became
+    `_meta` would skip every check of `_meta`."""
+    registry.register_secret_value(SECRET)
+    meta = {FILES_META_KEY: {"uri": "SENTINEL"}, "x.example/k": SECRET, "ok": 1}
+    embedded = CONTENT["resource-text"]
+    resource = {k: v for k, v in embedded["resource"].items() if k != "_meta"}
+    contents = [
+        {**CONTENT["image"], "meta": meta},
+        {**embedded, "meta": meta, "resource": {**resource, "meta": meta}},
+        {"type": "resource_link", "uri": "file:///listed.txt", "name": "n"}
+        | {"meta": meta},
+    ]
+    assert prompts.contents(*contents, era=era) == [
+        CONTENT["image"],
+        {**embedded, "resource": resource},
+        {"type": "resource_link", "uri": "file:///listed.txt", "name": "n"},
+    ]
+    # The protocol's spelling is checked as before.
+    kept = prompts.contents({**CONTENT["image"], "_meta": meta}, era=era)
+    assert kept == [{**CONTENT["image"], "_meta": {"ok": 1}}]
+
+
+DENIED = f"{PREFIX}message 2 has an embedded resource that the policy denies"
+URIS = [
+    "file:///listed.txt",  # listed by A
+    "file:///./listed.txt",
+    "file:///unlisted.txt",
+    "file:///b-only.txt",  # listed by B
+    "https://docs.example/page",
+    "pmcp://resource/Qg/eA",
+]
+
+
+@pytest.mark.parametrize("era", [LEGACY, MODERN])
+@pytest.mark.parametrize(
+    ("resources", "readable"),
+    [
+        ({}, URIS),
+        ({"denylist": ["A::file:///listed.txt"]}, []),
+        ({"denylist": ["A::file:///other/*"]}, URIS[:1]),
+        ({"denylist": ["B::*"]}, URIS),
+        ({"denylist": ["*.env"]}, URIS[:1]),
+        ({"allowlist": ["A::file:///listed.txt"]}, URIS[:1]),
+        ({"allowlist": ["A::file:///*"]}, URIS[:4]),
+    ],
+    ids=["none", "listed", "other-path", "other-server", "any", "allow", "allow-path"],
+)
+def test_an_embedded_resource_follows_the_rule_of_resources_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    resources: dict[str, Any],
+    readable: list[str],
+    era: str,
+) -> None:
+    """The prompt is refused exactly when reading that resource of server A
+    is, whichever of text and blob it holds. A link carries no content."""
+    prompts = Prompts(tmp_path, monkeypatch, {"resources": resources})
+    for uri in URIS:
+        with _client(prompts.gw.server, era) as ask:
+            read = ask("resources/read", {"uri": qualify_resource_uri("A", uri)})
+        assert ("result" in read) == (uri in readable), (uri, read)
+        for body in ({"text": "SENTINEL"}, {"blob": IMAGE}):
+            embedded = {"type": "resource", "resource": {"uri": uri, **body}}
+            reply = prompts.get(CONTENT["text"], embedded, era=era)
+            if uri in readable:
+                assert "result" in reply, (uri, reply)
+            else:
+                assert reply["error"] == {"code": -32603, "message": DENIED}, uri
+        link = {"type": "resource_link", "uri": uri, "name": "n"}
+        assert "result" in prompts.get(link, era=era), uri
+    assert "SENTINEL" not in caplog.text
+
+
+@pytest.mark.parametrize("era", [LEGACY, MODERN])
+def test_the_policys_redaction_patterns_apply_to_prompt_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, era: str
+) -> None:
+    policy = {
+        "redaction": {"patterns": ["OPPAT-[0-9]+"]},
+        "limits": {"max_output_bytes": 1000},
+    }
+    prompts = Prompts(tmp_path, monkeypatch, policy)
+    long = "x" * 5000
+    contents = [
+        {"type": "text", "text": f"a OPPAT-1 {long}"},
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///listed.txt", "text": f"a OPPAT-2 {long}"},
+        },
+        {
+            "type": "resource_link",
+            "uri": "file:///listed.txt",
+            "name": "OPPAT-3",
+            "title": "a OPPAT-4",
+            "description": "a OPPAT-5",
+        },
+        CONTENT["image"],
+    ]
+    reply = prompts.get_raw(
+        {
+            "description": "a OPPAT-6",
+            "messages": [{"role": "user", "content": c} for c in contents],
+        },
+        era,
+    )["result"]
+    assert "OPPAT" not in json.dumps(reply)
+    text, embedded, link, image = [m["content"] for m in reply["messages"]]
+    # Redacted, and not cut at the output limit.
+    assert text["text"] == embedded["resource"]["text"] == f"a [REDACTED] {long}"
+    assert link["name"] == "[REDACTED]"
+    assert link["title"] == link["description"] == "a [REDACTED]"
+    assert reply["description"] == "a [REDACTED]"
+    assert image == CONTENT["image"]
+
+
+async def test_a_modern_servers_prompt_follows_the_policy_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        json.dumps(
+            {
+                "resources": {"denylist": ["peer::file:///private/*"]},
+                "redaction": {"patterns": ["OPPAT-[0-9]+"]},
+            }
+        )
+    )
+    async with Peer() as peer:
+        gw = ModernGateway(tmp_path, monkeypatch)
+        gw.server._policy_manager = gw.tools._policy_manager = PolicyManager(policy)
+        peer.list_pages["resources/list"] = [
+            ([{"uri": "file:///listed.txt", "name": "listed"}], None)
+        ]
+        await enabled(gw, peer, ("resources/read", "prompts/get"))
+
+        async def get(uri: str) -> Any:
+            embedded = {
+                "type": "resource",
+                "resource": {"uri": uri, "text": "a OPPAT-1"},
+            }
+            peer.override["prompts/get"] = answer_with(
+                {
+                    "resultType": "complete",
+                    "messages": [{"role": "user", "content": embedded}],
+                }
+            )
+            return await _prompt_wire(gw, "peer::greet")
+
+        result = await get("file:///listed.txt")
+        assert result.messages[0].content.resource.text == "a [REDACTED]"
+        for uri in ("file:///private/k", "file:///./private/k"):
+            assert await get(uri) == (-32603, DENIED.replace("2", "1"), None)
+
+
+@pytest.mark.parametrize("era", [LEGACY, MODERN])
+def test_a_wrong_mime_type_of_a_resource_is_left_out(
+    prompts: Prompts, era: str
+) -> None:
+    link = {"type": "resource_link", "uri": "file:///listed.txt", "name": "n"}
+    resource = {"uri": "file:///listed.txt", "text": "t"}
+    assert prompts.contents(
+        {**link, "mimeType": 7},
+        {"type": "resource", "resource": {**resource, "mimeType": ["x"]}},
+        era=era,
+    ) == [link, {"type": "resource", "resource": resource}]
+
+
+@pytest.mark.parametrize("word", ["messages", "resource", "contents"])
+def test_a_secret_that_is_a_field_name_never_crashes_the_answer(
+    prompts: Prompts, word: str
+) -> None:
+    registry.register_secret_value(word)
+    reply = prompts.get(CONTENT["image"], CONTENT["resource-blob"])
+    if "error" in reply:
+        assert reply["error"]["code"] == -32603
+        assert reply["error"]["message"].startswith(PREFIX)
+
+
+def test_refused_binary_data_is_logged(
+    prompts: Prompts, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="pmcp")
+    reply = prompts.get(_binary("image", "not base64!"))
+    message = reply["error"]["message"]
+    assert [m for m in caplog.messages if message in m] == [f"[A] {message}"]
 
 
 # --- 2. the tool count follows tools/list_changed ---------------------------
