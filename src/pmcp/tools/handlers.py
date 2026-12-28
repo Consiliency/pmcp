@@ -577,6 +577,20 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
     )
 
 
+def _record_as_started(config: ResolvedServerConfig, evidence: SpawnEvidence) -> None:
+    """Give the fresh ``config`` the environment its process was started with: a
+    key that changed since then is a change that ``gateway.refresh`` sees."""
+    given = evidence.config
+    if given is None:
+        return
+    run, started = config.config, given.config
+    if isinstance(run, LocalMcpServerConfig) and isinstance(
+        started, LocalMcpServerConfig
+    ):
+        run.env = started.env or None
+        config.credential_sources = given.credential_sources
+
+
 def _looked_up_differently(
     entry: ServerConfig | None, config: ResolvedServerConfig
 ) -> bool:
@@ -952,8 +966,10 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "or changed, or to recover from connection errors. Servers whose "
             "config is unchanged keep running; removed or changed ones are "
             "stopped, and auto-start ones are reconnected. A server added with "
-            "gateway.register_discovered_server is also stopped; start it again "
-            "with gateway.connect_server. Refuses while downstream requests or "
+            "gateway.register_discovered_server is also stopped when its "
+            "approval is withdrawn, the policy denies it, a key it was started "
+            "with is deleted or changed, or it was registered again with a new "
+            "version. Refuses while downstream requests or "
             "MCP tasks are active; set force=true to cancel them."
         ),
     ),
@@ -1046,9 +1062,9 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
             "started and a job_id: poll gateway.provision_status until it "
             "reports complete or a failure, because that poll connects the "
             "server. If you "
-            "don't know the server name, use gateway.request_capability. For a "
-            "server added with gateway.register_discovered_server, use "
-            "gateway.connect_server."
+            "don't know the server name, use gateway.request_capability. A "
+            "server added with gateway.register_discovered_server can also be "
+            "started with gateway.connect_server, without a job."
         ),
     ),
     _GatewayToolSpec(
@@ -3447,8 +3463,28 @@ class GatewayTools:
             )
 
     def _manifest_refusal(self, server: ServerConfig) -> str | None:
-        """`manifest_refusal` under this gateway's policy."""
-        return manifest_refusal(server, self._policy_manager)
+        """`manifest_refusal` under this gateway's policy. A server that an agent
+        registered is judged as one, and never as a catalog server that is off."""
+        if server is not self._discovered_server_configs.get(server.name):
+            return manifest_refusal(server, self._policy_manager)
+        decision = evaluate_provision(
+            server,
+            self._discovered_server_identities.get(server.name),
+            source="discovered",
+            policy=self._policy_manager,
+        )
+        return None if decision.allowed else str(decision.remedy)
+
+    def _found_servers(
+        self,
+        manifest: Mapping[str, ServerConfig],
+        configs: list[ResolvedServerConfig],
+    ) -> dict[str, ServerConfig]:
+        """The servers that agents registered, without a name that the manifest or
+        the user's own ``configs`` define too: that is theirs."""
+        taken = {*manifest, *(config.name for config in configs)}
+        registered = self._discovered_server_configs.items()
+        return {name: entry for name, entry in registered if name not in taken}
 
     def _starting_configs(self) -> dict[str, ResolvedServerConfig]:
         """The config of each server start in flight, by server name."""
@@ -3535,9 +3571,24 @@ class GatewayTools:
             )
 
             def resolve(running: set[str]) -> StartupResolution:
+                # Of the servers that agents registered, only those that were
+                # started: a registration alone makes none startable, also not
+                # when the user's own server of that name was.
+                started = self._found_servers(manifest_servers, configs)
+                if started:
+                    held = {
+                        **self._client_manager.lazy_configs(),
+                        **self._starting_configs(),
+                        **self._client_manager.get_connected_configs(),
+                    }
+                    started = {
+                        name: entry
+                        for name, entry in started.items()
+                        if name in held and held[name].found
+                    }
                 return resolve_startup_configs(
                     configs,
-                    manifest_servers=manifest_servers,
+                    manifest_servers={**manifest_servers, **started},
                     enabled_auto_start=enabled_auto_start,
                     disabled_auto_start=disabled_auto_start,
                     provisioned_server_names=set(provisioned),
@@ -4324,7 +4375,7 @@ class GatewayTools:
 
         resolution = resolve_startup_configs(
             configured,
-            manifest_servers={**manifest, **discovered},
+            manifest_servers={**manifest, **self._found_servers(manifest, configured)},
             enabled_auto_start=enabled,
             disabled_auto_start=disabled,
             provisioned_server_names=provisioned,
@@ -7580,8 +7631,8 @@ class GatewayTools:
     def _start_tool(self, server_name: str) -> str:
         """The tool a reply names for starting ``server_name``.
 
-        ``gateway.provision`` cannot finish connecting a registered server: its
-        poll looks the server up in the manifest only.
+        For one that an agent registered it is ``gateway.connect_server``, which
+        needs no poll.
         """
         if server_name in self._discovered_server_configs:
             return "gateway.connect_server"
@@ -9454,10 +9505,16 @@ class GatewayTools:
         job.answered = None
         if not isinstance(evidence, SpawnEvidence):
             evidence = None
+        refused: str | None = None
         try:
+            started: ServerConfig | None = getattr(job, "server_config", None)
+            registered = started and started.entry_origin == "discovered"
             # Build config from manifest
             manifest = self._read_manifest()
             server_config = manifest.get_server(job_server_name)
+            if started and registered:
+                self._refuse_if_replaced(started)
+                server_config = started
             if not server_config:
                 raise ValueError(f"Server '{job_server_name}' not found in manifest")
 
@@ -9476,6 +9533,16 @@ class GatewayTools:
                 server_config, self._project_root
             )
 
+            if registered:
+                # Policy, approval and keys may have changed during the install.
+                _config, refusal = self._check_registered(resolved_config)
+                if refusal is not None:
+                    refused = refusal.message
+                    raise _LazyStartRefused(refusal)
+
+            if evidence is not None:
+                _record_as_started(resolved_config, evidence)
+
             # Adopt the process into ClientManager
             known: dict[str, Any] = {}
             if evidence is not None:
@@ -9493,10 +9560,12 @@ class GatewayTools:
             job.process = None
             self._provision_finalized.add(job_id)
 
-            # Persist to provisioned registry so refresh() can reconnect it
-            self._register_provisioned_server(
-                job_server_name, credential_name(server_config)
-            )
+            # Persist to provisioned registry so refresh() can reconnect it. Not
+            # one that an agent registered: a registration ends with the gateway.
+            if not registered:
+                self._register_provisioned_server(
+                    job_server_name, credential_name(server_config)
+                )
 
             # Get the new tools
             tools = [
@@ -9532,8 +9601,11 @@ class GatewayTools:
         except Exception as e:
             # A typed credential failure (the user store became unreadable
             # during the install) is a state, not a crash: no traceback
-            # (Consiliency/pmcp#487).
-            if isinstance(e, (CredentialUnavailableError, MissingApiKeyError)):
+            # (Consiliency/pmcp#487). So is a refusal, whose message is complete:
+            # it can name commands to run.
+            if refused is not None or isinstance(
+                e, (CredentialUnavailableError, MissingApiKeyError)
+            ):
                 logger.error(
                     f"Handoff failed for {job_server_name}: {exception_text(e)}"
                 )
@@ -9543,7 +9615,7 @@ class GatewayTools:
                     exc_info=safe_exc_info(e),
                 )
             job.status = "failed"
-            job.error = f"Handoff failed: {exception_text(e)}"
+            job.error = f"Handoff failed: {refused or exception_text(e)}"
             # The group, unconditionally (round 10): a refusal before
             # registration -- the leader exited during the handoff -- leaves
             # its descendants to this path alone; after ClientManager's own
@@ -9558,10 +9630,29 @@ class GatewayTools:
                 server=job_server_name,
                 status="failed",
                 progress=job_progress,
-                message=f"Failed to connect to '{job_server_name}': {self._sanitize_error(e)}",
+                message=f"Failed to connect to '{job_server_name}': "
+                f"{refused or self._sanitize_error(e)}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
-                error=self._sanitize_error(e),
+                error=refused or self._sanitize_error(e),
+            )
+
+    def _refuse_if_replaced(self, started: ServerConfig) -> None:
+        """Raise unless its name still stands for ``started``, which an agent
+        registered and an installation runs: the process is of no other server."""
+        name = started.name
+        now = self._discovered_server_configs.get(name)
+        if (
+            name in self._load_all_configured_servers()
+            or self._read_manifest().get_server(name) is not None
+            or now is None
+            or now.args != started.args
+            or set(now.package_env_vars) != set(started.package_env_vars)
+        ):
+            raise ValueError(
+                "since the installation started, this name stands for another "
+                "server, package version or list of keys, so the installed server "
+                "was stopped. Start it again with gateway.connect_server."
             )
 
     async def _finalize_complete(
