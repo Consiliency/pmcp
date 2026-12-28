@@ -1903,8 +1903,9 @@ class PolicyManager:
             total += size
         if any(marks.find(0, *part) >= 0 for part in parts):
             return False
+        # The key holds an escape: with one, a result applies every match.
         return total == marks.count(1) or (
-            self._as_shown_under("", string, False) == self.redact_secrets(string)
+            self._as_shown_under("\n", string, False) == self.redact_secrets(string)
         )
 
     def process_output(

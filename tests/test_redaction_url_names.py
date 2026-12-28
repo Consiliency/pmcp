@@ -463,6 +463,7 @@ def test_a_task_follows_configured_patterns_value_by_value() -> None:
         # one match spoils another, in a string on its own
         ([r"^red", r"red \w+"], {"t": "red quokka, blue"}, {"t": "*"}),
         ([r"\d{4}", r'\w+(?=",)'], {"t": '["quokka1234", 1]'}, {"t": "*"}),
+        ([r"\d{4}", r"PIN \d+"], {"t": "a PIN 1234 b"}, {"t": "*"}),
         # or does not
         ([r"to=\w+", r"ghp\w+"], {"t": "a to=ghp1 b"}, {"t": "a to= * b"}),
     ],
