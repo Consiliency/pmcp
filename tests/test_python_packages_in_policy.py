@@ -332,9 +332,9 @@ def test_an_entry_with_a_version_is_refused_at_load(tmp_path: Path, entry: str) 
     with pytest.raises(ValueError, match="remove the version") as refused:
         _policy(tmp_path, body)
     message = str(refused.value)
-    assert "$.packages.denylist[1]: " in message
-    assert "$.packages.denylist[2]: " in message
-    assert "denylist[0]" not in message and entry not in message
+    assert "entry 2 of packages.denylist: " in message
+    assert "entry 3 of packages.denylist: " in message
+    assert "entry 1 of" not in message and entry not in message
 
 
 def test_npm_names_stay_case_sensitive(tmp_path: Path) -> None:

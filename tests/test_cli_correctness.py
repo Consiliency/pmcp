@@ -448,7 +448,11 @@ def test_doctor_gives_approval_advice_only_for_a_policy_that_is_read(
     project = tmp_path / "project"
     project.mkdir()
     policy = project / ".mcp-gateway-policy.yaml"
-    policy.write_text("{sentinel-content: [")
+    # Doctor also loads a policy the operator named, so that one must be valid.
+    policy.write_text(
+        "servers: {}\n" if named == "same-file" else "{sentinel-content: ["
+    )
+    (tmp_path / "my.yaml").write_text("servers: {}\n")
     value = {"same-file": str(policy), "empty": ""}.get(
         named, str(tmp_path / "my.yaml")
     )

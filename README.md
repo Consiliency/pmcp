@@ -172,7 +172,9 @@ liveness check.
 
 ### Security
 
-**HTTP transport is unauthenticated by default.** For any non-localhost exposure,
+**HTTP transport is unauthenticated by default.** Without a login, pmcp serves only
+requests addressed to this computer (`localhost`, `127.0.0.1` or `[::1]`) or to an
+address you list. For any non-localhost exposure,
 choose an HTTP auth mode and terminate TLS in front of PMCP.
 
 `shared-secret` mode is the backward-compatible single-tenant guard. It accepts
@@ -382,7 +384,7 @@ is unset):
 | `--principal-claim` | `PMCP_PRINCIPAL_CLAIM` | The one token claim that names the principal each session is bound to (resource-server mode; default `sub`). |
 | `--protected-resource-metadata-url` | `PMCP_PROTECTED_RESOURCE_METADATA_URL` | Public `https` protected-resource metadata URL, advertised in challenges and served at its literal path (default unset: derived from the audience in resource-server mode; required for a non-URL audience). |
 | `--authorization-server-issuer` (repeatable) | `PMCP_AUTHORIZATION_SERVER_ISSUERS` (JSON array of strings) | Issuer identities advertised in `authorization_servers` (default unset: the `--oauth-issuer` in resource-server mode, nothing otherwise). |
-| `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Browser Origins permitted on `/mcp`; also enables Host-header validation. |
+| `--allowed-origin` (repeatable) | `PMCP_ALLOWED_ORIGINS` (comma-separated) | Origins permitted on `/mcp`, such as `https://pmcp.example.com`; their hosts are accepted in the `Host` header too. [Which requests need it](#security). |
 
 **Authorization discovery (resource-server mode).** Normal resource-server startup publishes protected-resource metadata when explicitly configured or derivable under the public-URL rule. Non-public derived URLs keep startup behavior with one warning and no metadata advertisement; explicit invalid URLs fail startup. `authorization_servers` now contains the validating issuer identity, not its metadata-document URL. The deprecated `authorization_server_metadata_url` parameter remains a document hint. Advertisement and validation issuer sets must agree exactly at startup, including trailing slash.
 With `--protected-resource-metadata-url` unset (the default) and an audience
@@ -458,20 +460,40 @@ surrounding whitespace or a non-printable character, or is one of `iss`, `aud`,
 from a project file. Shared-secret mode keeps one identity for every holder of
 the secret, and `none` mode binds nothing.
 
-**Origin and Host posture (DNS-rebinding defense).** The `Origin` check runs by
-default in every auth mode, even when no `--allowed-origin` is configured: a
-request carrying a browser `Origin` header is rejected with `403` unless the
-origin is loopback, same-origin with the request `Host`, or explicitly
-allow-listed. Requests with no `Origin` header — the normal case for
-non-browser MCP clients — always pass. Configuring `--allowed-origin` (or
-`PMCP_ALLOWED_ORIGINS`) additionally turns on `Host`-header validation: the
-request `Host` must be loopback or one of the hosts derived from the configured
-origins and the gateway's own canonical resource host (`--oauth-audience` /
-protected-resource metadata URL); other Hosts get `403`. Host validation stays
-off by default so that reverse-proxy deployments that forward an arbitrary
-public `Host` keep working; if you enable it behind a proxy, make sure your
-gateway's public hostname is reachable through the configured origins or
-audience so the proxied `Host` is accepted.
+**Origin and Host checks.** pmcp looks at two headers before it serves a
+request on `/mcp`, and answers `403` if one does not fit:
+
+- **`Host`, without a login:** the request must be addressed to this computer:
+  `localhost`, a name under `localhost`, `127.0.0.0/8` or `[::1]`, with any port.
+  Without a login pmcp cannot tell who sends a request, so one from elsewhere needs
+  a login, or its address in the list below. The answer says so.
+- **`Host`, with a login:** checked only when you set `--allowed-origin`. The host
+  must then be loopback, the host of a listed origin, or the gateway's own
+  resource host (`--oauth-audience` / protected-resource metadata URL).
+- **`Origin`, in every auth mode:** a request that carries this browser header is
+  served only if the origin is loopback, the same as the request's `Host`, or
+  listed. Clients that are not browsers send none, and pass.
+
+`--allowed-origin` (or `PMCP_ALLOWED_ORIGINS`) is the list for both headers.
+Write the address clients use, with `http://` or `https://`; for `Host` its port does not
+matter:
+
+```bash
+pmcp --transport http --host 192.168.1.5 --allowed-origin http://192.168.1.5:3344
+```
+
+The list is not a login: anyone who can reach the port can use a gateway without
+one. Prefer `PMCP_AUTH_TOKEN` for every address but this computer's own. These need one of
+the two:
+
+- a LAN address or host name, a WSL or virtual machine's address, a container name, or
+  `host.docker.internal`. A Docker or WSL port that you reach as `localhost` works as it is;
+- `0.0.0.0` as the client's address: use `127.0.0.1` instead;
+- a proxy or tunnel that passes a public name on, such as Caddy. List that public
+  address.
+
+A gateway without a login that listens beyond this computer (`--host 0.0.0.0`, say)
+logs a warning at the start. `/health` and `/metrics` answer at every address.
 
 **Assumptions and trust model:**
 
@@ -515,14 +537,18 @@ systemctl --user enable --now pmcp
 Or with nohup:
 
 ```bash
-cd ~ && PMCP_AUTH_TOKEN=replace-with-secret-token nohup pmcp --transport http > /dev/null 2>&1 &
+cd ~ && PMCP_AUTH_TOKEN=replace-with-secret-token nohup pmcp --transport http > /dev/null 2> ~/pmcp-stderr.log &
 ```
 
 The gateway writes its own log to `.pmcp/logs/gateway.log` relative to its
 working directory (rotated at 1 MB, 5 backups), so started from `~` as above —
 or as a systemd user service, whose working directory is your home — it lands
-in `~/.pmcp/logs/gateway.log`. Don't redirect stderr onto that same file: every
-line would be written twice.
+in `~/.pmcp/logs/gateway.log`. If pmcp refuses to start, for example because of a
+broken policy file, the reason is there too. A refusal before the log is open, such as a
+setting that is not a number, goes to stderr only: read `~/pmcp-stderr.log`, or
+`journalctl --user -u pmcp` for the service. Don't redirect stderr onto `gateway.log`
+itself: every line would be written twice. `~/pmcp-stderr.log` is not rotated; each
+start begins it anew.
 
 ### TLS / Reverse Proxy
 
@@ -559,6 +585,9 @@ pmcp.example.com {
 ```
 
 Caddy handles TLS automatically via Let's Encrypt.
+
+Set a login behind a proxy: one that sends its upstream address as `Host`, as this Nginx
+example does, counts as this computer, so the `Host` check does not tell its clients apart.
 
 ### Other MCP Clients
 
@@ -2587,7 +2616,8 @@ pmcp secrets migrate-op --backup \
   the token file. A gateway whose config or manifest overlay could not be loaded
   lists no such names, and one that dropped a remote server lists its names until
   it restarts; `migrate-op` refuses in both cases. `/health` lists names
-  only while HTTP auth is off. The gate believes whatever answers `/health` at
+  only while HTTP auth is off, and only for a request sent to this computer's own
+  address or a listed one. The gate believes whatever answers `/health` at
   the gateway URL (`PMCP_GATEWAY_URL`, else the local default); pmcp does not
   authenticate that answer (Consiliency/pmcp#501). On a shared host that can be
   another user's gateway, so check the URL that both commands report as
@@ -2768,22 +2798,23 @@ An explicitly requested policy (`--policy` or `PMCP_POLICY`) is a fail-closed
 boundary: a missing, unreadable, malformed, or schema-invalid file terminates
 startup.
 
-An automatically discovered policy at a default location is fail-closed too,
-with one deliberate exception. A discovered file that **parses but is not a valid
-policy** terminates startup exactly like an explicit one, because falling back
-would replace it with the default allow-all policy and silently unrestrict the
-gateway. Best-effort fallback now covers only a file that cannot be read, or that
-the parser **rejects outright** — which could be anything rather than a policy;
-that case warns, says that no policy is in effect, and continues.
+Your own policy at a default location is fail-closed too. If the file is there but
+cannot be read, does not parse, or is not a valid policy, pmcp does not start and
+names the file and, for a parse error, the line. An empty file and a
+`redaction.patterns` entry that is not a valid regular expression count as broken. So
+does a link that leads nowhere, whether it is the file or a folder above it, such as
+`~/.claude`. Only a file that is not there means "no policy". To run without one, move
+the file away.
 
-The line between the two is drawn by the parser, not by the file's shape, so it
-falls in different places for the two formats. In a `.yaml` file a list root, a
-scalar root and an **empty file** all load cleanly — `yaml.safe_load` returns a
-`list`, a `str` and `None` — and so all three are fatal. In a `.json` file, a
-document whose root is valid JSON but not an object (`[]`, `42`, `null`) is
-likewise fatal, but an **empty `.json` file is not valid JSON at all**, so it
-takes the warn-and-continue path. If you are testing this behaviour, use an empty
-`.yaml` file to see the refusal.
+A project policy you approved can only narrow yours, so one that cannot be read or
+parsed does not stop pmcp: it is ignored with a warning, and your own policy stays in
+force. One that parses but is not a valid policy, such as a list or an empty `.yaml`
+file, does stop the start. An invalid `redaction.patterns` entry in it is ignored with a
+warning; the other entries, and the default patterns, count as if it were not there.
+
+pmcp reads the policy when it starts. A change, or a mistake, in the file takes effect
+at the next start; `gateway.refresh` does not read it again. `pmcp doctor` reports the
+policy a start would use, or why it would fail. Run it after each edit.
 
 #### Discovered packages need an operator's approval
 
@@ -2835,8 +2866,8 @@ A `packages.denylist` match refuses the package in every case, including when an
 approval is recorded; such a refusal reports `auth_state="policy_denied"`, and
 every other package refusal reports `auth_state="unknown"`. Package globs match the
 name alone. A version-bearing entry such as `pkg@1.2.3` or `pkg==1.2.3` is rejected
-when the policy loads, because it could never match; the message says which entry it is
-(`$.packages.denylist[0]` is the first one). A project `.mcp-gateway-policy.yaml`
+when the policy loads, because it could never match; the message says which entry it is,
+such as `entry 2 of packages.denylist`. A project `.mcp-gateway-policy.yaml`
 can deny a package but cannot allow one the operator's policy does not.
 
 `gateway.update_server` never updates a discovered server, approved or not. To move
@@ -3092,7 +3123,7 @@ Options for the gateway itself (`pmcp` with no subcommand):
 | Flag | Env var | Default | Purpose |
 | --- | --- | --- | --- |
 | `--transport {stdio,http}` | `PMCP_TRANSPORT` | `stdio` | Transport to serve. |
-| `--host` | `PMCP_HOST` | `127.0.0.1` | HTTP bind address. |
+| `--host` | `PMCP_HOST` | `127.0.0.1` | HTTP bind address. Any other than this computer's own needs [a login](#security). |
 | `--port` | `PMCP_PORT` | `3344` | HTTP port. |
 | `-l`, `--log-level` | `PMCP_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`; `--debug` and `-q` are shorthands. |
 | `--log-format {text,json}` | — | `text` | `json` emits one JSON object per line. |
@@ -3136,6 +3167,7 @@ Use `pmcp doctor` to diagnose common PMCP startup and connectivity issues. It ch
 - `lock`: reports whether a gateway holds the singleton lock at `~/.pmcp/gateway.lock` (the file itself stays between runs and is harmless when nothing holds it). If the gateway runs with `--lock-dir` or `PMCP_LOCK_DIR`, give doctor the same one: `pmcp doctor --lock-dir /custom/path`
 - `mode`: detects local command-mode MCP config conflicts when a shared PMCP system service is running
 - `http`: probes the unauthenticated `/health` endpoint derived from `PMCP_GATEWAY_URL` or `http://127.0.0.1:3344/mcp`
+- `policy`: names the policy files a gateway started here would use, or the file and line that would stop it. It reads the default files and an exported `PMCP_POLICY`, not the options of a running service
 - `trust`: names each project file pmcp is ignoring because you have not approved its current content (`.mcp.json`, `.pmcp/manifest.yaml`, `.mcp-gateway-policy.yaml` or `.json`), with the `pmcp trust approve` command to run once you have read it
 - `remote`: detects unresolved remote downstream header environment references
 - `install`: detects conflicting `uv tool` and `pip --user` installs
@@ -3385,6 +3417,17 @@ docker run -i --rm \
 From `/app/.env` pmcp takes credentials only, not `PMCP_*` settings. The image
 has no Node or uv, so servers started with `npx` or `uvx` need an image you
 extend; remote servers work as they are.
+
+To serve HTTP from a container, pmcp must listen on `0.0.0.0` inside it. Publish the
+port on this computer only, and reach it as `http://127.0.0.1:3344/mcp`:
+
+```bash
+docker run --rm -p 127.0.0.1:3344:3344 -v ~/.mcp.json:/home/appuser/.mcp.json:ro \
+  pmcp --transport http --host 0.0.0.0
+```
+
+The warning about the missing login at the start is expected here. Other containers and
+computers use another address, so they need [a login](#security).
 
 ## Development
 

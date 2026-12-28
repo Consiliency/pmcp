@@ -30,6 +30,7 @@ from pmcp.cli_commands.doctor import (
     collect_credential_diagnostics,
     collect_credential_sources,
     collect_gateway_secret_refs,
+    collect_policy_diagnostics,
     collect_project_consent_diagnostics,
     collect_token_diagnostics,
     collect_remote_header_diagnostics,
@@ -442,8 +443,10 @@ Used only when the flag is not given:
         default=None,
         dest="allowed_origins",
         metavar="ORIGIN",
-        help="Allowed browser Origin for /mcp (repeatable). Also enables Host "
-        "header validation. Also read from PMCP_ALLOWED_ORIGINS (comma-separated).",
+        help="Allowed browser Origin for /mcp, such as https://pmcp.example.com "
+        "(repeatable). Its host is then also accepted in the Host header: without "
+        "a login, only this computer's own addresses and the listed hosts are. "
+        "Also read from PMCP_ALLOWED_ORIGINS (comma-separated).",
     )
     parser.add_argument(
         "--version",
@@ -1304,6 +1307,9 @@ async def run_update(args: argparse.Namespace) -> None:
         print("Error: provide a server name or --all", file=sys.stderr)
         sys.exit(2)
 
+    # The policy an exported PMCP_POLICY names, as every other command: a broken
+    # default file the gateway never reads must not stop this one.
+    resolve_env_config_and_policy(args)
     policy_path = args.policy if hasattr(args, "policy") else None
     policy_manager = PolicyManager(
         policy_path, project_root=getattr(args, "project", None)
@@ -2881,6 +2887,10 @@ async def run_doctor(args: argparse.Namespace) -> None:
         )
 
     checks.extend(
+        collect_policy_diagnostics(args.project if hasattr(args, "project") else None)
+    )
+
+    checks.extend(
         collect_project_consent_diagnostics(
             args.project if hasattr(args, "project") else None
         )
@@ -3095,12 +3105,12 @@ def resolve_env_config_and_policy(args: argparse.Namespace) -> None:
     ``--config``/``--policy`` on the command line already takes precedence here --
     and the refusal is logged operator-safe, naming the variable and path.
     """
-    if not args.config and os.environ.get("PMCP_CONFIG"):
+    if not getattr(args, "config", None) and os.environ.get("PMCP_CONFIG"):
         if env_key_is_operator_supplied("PMCP_CONFIG"):
             args.config = Path(os.environ["PMCP_CONFIG"])
         else:
             _drop_ignored_trust_env_var("PMCP_CONFIG")
-    if not args.policy and os.environ.get("PMCP_POLICY"):
+    if not getattr(args, "policy", None) and os.environ.get("PMCP_POLICY"):
         if env_key_is_operator_supplied("PMCP_POLICY"):
             args.policy = Path(os.environ["PMCP_POLICY"])
         else:
@@ -3355,43 +3365,45 @@ async def run_server(args: argparse.Namespace) -> None:
     # cwd-derived behaviour.
     trust_store.set_active_project_root(args.project)
 
-    server = GatewayServer(
-        project_root=args.project,
-        custom_config_path=args.config,
-        policy_path=args.policy,
-        host=args.host,
-        port=args.port,
-        lock_dir=lock_dir,
-        audit_jsonl=getattr(args, "audit_jsonl", None),
-        auth_token=getattr(args, "auth_token", None),
-        max_concurrent_spawns=getattr(args, "max_concurrent_spawns", 8),
-        rate_limit_rpm=getattr(args, "rate_limit", 0),
-        request_timeout=getattr(args, "request_timeout", 60),
-        auth_mode=getattr(args, "auth_mode", None),
-        resource_server_issuer=getattr(args, "oauth_issuer", None),
-        resource_server_jwks_url=getattr(args, "oauth_jwks_url", None),
-        resource_server_audience=getattr(args, "oauth_audience", None),
-        required_scopes=getattr(args, "required_scopes", None),
-        allowed_origins=getattr(args, "allowed_origins", None),
-        principal_claim=getattr(args, "principal_claim", "sub"),
-        protected_resource_metadata_url=getattr(
-            args, "protected_resource_metadata_url", None
-        ),
-        authorization_server_issuers=getattr(
-            args, "authorization_server_issuers", None
-        ),
-    )
-
-    # Handle graceful shutdown
-    shutdown_event = asyncio.Event()
-
-    def handle_signal(sig: signal.Signals) -> None:
-        logger.info(f"Received {sig.name}, shutting down...")
-        shutdown_event.set()
-
-    install_shutdown_signals(asyncio.get_event_loop(), handle_signal)
-
     try:
+        # In here too: a refusal to start, such as a broken policy, is then in
+        # gateway.log, the one place a service keeps it.
+        server = GatewayServer(
+            project_root=args.project,
+            custom_config_path=args.config,
+            policy_path=args.policy,
+            host=args.host,
+            port=args.port,
+            lock_dir=lock_dir,
+            audit_jsonl=getattr(args, "audit_jsonl", None),
+            auth_token=getattr(args, "auth_token", None),
+            max_concurrent_spawns=getattr(args, "max_concurrent_spawns", 8),
+            rate_limit_rpm=getattr(args, "rate_limit", 0),
+            request_timeout=getattr(args, "request_timeout", 60),
+            auth_mode=getattr(args, "auth_mode", None),
+            resource_server_issuer=getattr(args, "oauth_issuer", None),
+            resource_server_jwks_url=getattr(args, "oauth_jwks_url", None),
+            resource_server_audience=getattr(args, "oauth_audience", None),
+            required_scopes=getattr(args, "required_scopes", None),
+            allowed_origins=getattr(args, "allowed_origins", None),
+            principal_claim=getattr(args, "principal_claim", "sub"),
+            protected_resource_metadata_url=getattr(
+                args, "protected_resource_metadata_url", None
+            ),
+            authorization_server_issuers=getattr(
+                args, "authorization_server_issuers", None
+            ),
+        )
+
+        # Handle graceful shutdown
+        shutdown_event = asyncio.Event()
+
+        def handle_signal(sig: signal.Signals) -> None:
+            logger.info(f"Received {sig.name}, shutting down...")
+            shutdown_event.set()
+
+        install_shutdown_signals(asyncio.get_event_loop(), handle_signal)
+
         # Run server with shutdown handling
         server_task = asyncio.create_task(server.run(transport=args.transport))
         shutdown_task = asyncio.create_task(shutdown_event.wait())
@@ -3688,6 +3700,7 @@ def _build_gateway_auth_client(args: argparse.Namespace) -> tuple[Any, Any]:
 
     setup_logging(args.log_level)
 
+    resolve_env_config_and_policy(args)  # as `run_update` does, and why
     policy_path = args.policy if hasattr(args, "policy") else None
     policy_manager = PolicyManager(
         policy_path, project_root=getattr(args, "project", None)

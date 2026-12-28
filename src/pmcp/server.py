@@ -205,6 +205,15 @@ def _literal_loopback_bind(host: str) -> bool:
     return address.is_loopback
 
 
+def _names_this_computer(host: str) -> bool:
+    """Does a gateway bound to ``host`` listen on this computer only?
+
+    A literal loopback address, or ``localhost`` -- which only decides whether
+    the start warns, so the name is enough here.
+    """
+    return _literal_loopback_bind(host) or host.strip().lower() == "localhost"
+
+
 def _manifest_for(project_root: Path | None) -> Any:
     """``load_manifest`` for ``project_root``; ``None`` is the served project.
 
@@ -2214,7 +2223,7 @@ class GatewayServer:
         """Run with HTTP/SSE transport."""
         import uvicorn
 
-        from pmcp.transport.http import create_http_app
+        from pmcp.transport.http import create_http_app, resolved_auth_mode
 
         # Acquire singleton lock to prevent multiple gateway instances
         # Uses self._lock_dir (None = global lock at ~/.pmcp)
@@ -2259,6 +2268,18 @@ class GatewayServer:
             logger.info(
                 f"MCP Gateway server started (http://{self._host}:{self._port})"
             )
+
+            if resolved_auth_mode(
+                self._auth_mode, self._auth_token
+            ) == "none" and not _names_this_computer(self._host):
+                logger.warning(
+                    "This gateway listens beyond this computer and has no login. "
+                    "/mcp serves only requests addressed to localhost, 127.0.0.1, "
+                    "[::1] or a listed --allowed-origin host, but that is not a "
+                    "login: anyone who can reach the port may be able to use the "
+                    "gateway. Set PMCP_AUTH_TOKEN, or use --host 127.0.0.1. In a "
+                    "container, publish the port on 127.0.0.1 only."
+                )
 
             config = uvicorn.Config(
                 app,

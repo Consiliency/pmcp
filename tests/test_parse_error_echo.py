@@ -1158,9 +1158,9 @@ def test_a_versioned_package_pattern_is_refused_without_its_value(
     text = exception_text(raised.value)
     assert text == (
         f"Failed to load explicit policy {path}: 1 validation error for "
-        "GatewayPolicy: $.packages.denylist[1]: a package pattern names a version; "
-        "package patterns match the package name only, so remove the version from "
-        "this entry"
+        "GatewayPolicy: entry 2 of packages.denylist: a package pattern names a "
+        "version; package patterns match the package name only, so remove the "
+        "version from this entry"
     ), text
     assert not any(form in text for form in _forbidden(s)), text
 
@@ -1221,6 +1221,8 @@ _NOT_HTTP_CLIENTS = frozenset(
         "ipaddress",
         "itertools",
         "json",
+        # the encoding of a policy file that is not UTF-8
+        "locale",
         "logging",
         "math",
         "msvcrt",

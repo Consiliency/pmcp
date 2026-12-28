@@ -451,7 +451,8 @@ def gateway_reference_refusal(
         return (
             "gateway_names_hidden",
             f"the gateway asked at {url} does not list name origins (its /health hides "
-            "them while HTTP auth is on), so it cannot confirm that "
+            "them while HTTP auth is on, or when PMCP_GATEWAY_URL names an address "
+            "that a gateway without a login does not serve), so it cannot confirm that "
             f"{key} is not shadowed; nothing was written",
         )
     if key in shadowed or key in from_environment:
