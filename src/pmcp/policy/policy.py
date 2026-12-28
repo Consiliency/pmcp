@@ -202,7 +202,7 @@ def _matches_a_spelling(reduced: str, pattern: str) -> bool:
             if place == len(steps):
                 continue
             step = steps[place]
-            excludes = step.startswith("[!")
+            excludes = step[:2] == "[!"
             if step == "*":
                 reached.add(place)
             elif more and (excludes or step == "?"):
