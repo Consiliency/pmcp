@@ -294,14 +294,27 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   digest (32 digits or more), so `hmac=sha256` and `sign=leo` are kept.
 - **Relative URLs (#411).** All of these names, and those below, are also read
   in a query without `http(s)://`: `/a?sig=...`, `//host/a?...`, `wss://...` and
-  a query on its own (`?sig=...`). The `?` must follow a path with a `/` in it
-  or start its word, so `ready?sig=1` is prose, and it must not follow a bracket
-  or quantifier, as in a regular expression (`/v1/(?:token)=`). A known limit: a
+  a query on its own (`?sig=...`). The `?` must start its word or follow a path
+  with a `/` in it, `mailto:`, or a file or host name (`page.html?sig=...`), or
+  two pairs must follow it (`download?page=2&sig=...`). So `ready?sig=1` is
+  prose. It must not follow a quantifier, and a bracket only where a path ends in
+  one (`/items(5)?sig=...`), not as in a regular expression (`/v1/(?:token)=`) or
+  before a template's value (`/items/{id}?sig={sig}`). A known limit: a
   value runs to the next `&`, `#`, white space, quote, `<`, `>` or backtick,
   less any `).,;\` at its end, so in `path=/a?sig=1,status=500` and
   `|/a?sig=1|200|` the text after the `,` or `|` goes with it. Neither can end a
   value: a password or an Akamai token can hold both, and the rest of it would
   show.
+- **Where a name can stand.** After a `?` or a `&`, and after a `;` that a name
+  and a `=` follow; any other `;` belongs to the value before it. After a `;` in
+  an `http(s)://` URL the base pass's own names (`code`, `key`, ...) count too.
+  The fragment of a relative URL is read as its query is (`/a#sig=...`); that of
+  an `http(s)://` one is dropped, as before. A word in quotes right behind the
+  `=` of a link's last name (`https://h.test/a?token="x"`) is that name's value.
+- **A URL that is encoded as a whole.** In a text, a path or a form
+  (`https%3A%2F%2Fh.test%2Ff%3F...`, `%2Ff%3F...`, `mailto%3A...`) it is read as one
+  in a query value is, by the next rule, and withheld whole when it holds a
+  secret.
 - **A URL in a query value.** A URL is encoded again each time it is put into
   another one, so a query value is percent-decoded until it stops changing, up
   to three times, and read each time. When a URL in it has one of these names
@@ -311,8 +324,12 @@ They hold on raw text and at JSON-escape depths 1 and 2, and are pinned in
   encoded URL the plain names `token`, `api_key`,
   `password`, `passwd`, `pwd`, `secret`, `jwt` and `private_key` count too, alone
   or as a part of a name, by the rules below, but not over a number
-  (`max_tokens=512`). `code`, `session`, `sid`, `key` and `ticket` do not in this
-  rule. A value that would still change after the third time is withheld,
+  (`max_tokens=512`). So does what the base pass withholds in a plain URL:
+  `session`, `sid` and, over three characters or more, `code`; and in an inner
+  `http(s)://` URL a login in the address and all of the base pass's names (`key`,
+  `ticket`, ...). `key` and `ticket` in an inner relative URL do not, nor does a
+  login in one with another scheme, as in a plain one. With a word alone before
+  its `?` or `#` (`download?sig=...`), the whole value is read as a link. A value that would still change after the third time is withheld,
   whatever it holds, so an ordinary link that was encoded four times is too.
   There is one read for each time, however many URLs a value holds.
 - **Query names with other joiners (#422).** A name is percent-decoded up to
@@ -380,8 +397,6 @@ Left visible on purpose:
   often hold ordinary data (`code[]=SKU-12345`, `ticket[0]=OPS-12345`);
 - generic names that a CDN or server can be set up to sign with: `md5`,
   `hash`, `verify`, `st`. A checksum has the same shape;
-- a query after a word with no `/` (`index.php?sig=…`) without `http(s)://`, and
-  a relative URL inside such a query (`index.php?u=/a?sig=…`);
 - a suffixed strong name whose value is a plain word (`token.x=quokka`);
 - a single-quoted value that is one single-case or Titlecase word
   (`response='qzhunterwombat'`), as for a bare one;
@@ -484,6 +499,17 @@ What is still lost, as before:
   (`?page=2\u0026per_page=5` in nested JSON);
 - half of a surrogate pair in a query, which stays `%5Cud83d`;
 - string results and `redact_secrets` on JSON text, which are unchanged.
+
+## The `raw` of a task
+
+A task's `raw` is redacted field by field, not as one JSON text, so it keeps its
+shape whatever is withheld. Each string and each key is read on its own by
+`redact_secrets`. Under a key that holds a keyword, a string, or a string in a
+list, is then judged with that key, as the JSON text of a tool result is, and
+withheld whole when the key makes it a secret (`{"password": "two words"}`). With
+configured patterns every key and value is judged so. A pattern that needs two
+fields at once does not match there. A number under a secret key is kept, as in a
+result. The output budget does not apply to `raw`.
 
 ## Quoted values in a structured result (Consiliency/pmcp#290)
 
@@ -593,7 +619,9 @@ three times added about 30%. The rule for a keyword and white space and the
 reads of nested URLs added 4 to 5% on ordinary JSON text, up to about 20% on text
 made of keywords, up to about 40% on a value made of nothing but nested queries or
 on parameters that each hold an encoded URL, and up to about 75% on text made of
-nothing but encoded URLs as bare parameters. Peak memory was 11 bytes per
+nothing but encoded URLs as bare parameters. The names after a `;`, in fragments
+and in lone encoded URLs added 1 to 2% on ordinary JSON text, and up to about 65%
+on text made of nothing but such names. Peak memory was 11 bytes per
 character on ordinary JSON text, and up to about 120 with an anchored pattern.
 **pmcp does not limit how long an operator's own pattern backtracks**: one that is
 slow on a text is slow on each of its views.

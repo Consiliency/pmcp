@@ -895,8 +895,6 @@ def test_structured_results_stay_structured() -> None:
 #: Kept, as the redactor before these rules keeps them; pinned so that a fix
 #: has to flip them on purpose (docs/redaction-401-narrow.md).
 KEPT = [
-    # no `/` before the `?`: it reads as prose
-    (f"GET index.php?X-Amz-Signature={FAKE} 200", FAKE),
     # names that often hold ordinary data
     (f"https://h.test/a?code[0]={FAKE}", FAKE),
     (f"https://h.test/a?sid[0]={FAKE}", FAKE),

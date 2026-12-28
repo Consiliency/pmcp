@@ -2322,7 +2322,8 @@ in an error.
 - **More text is redacted**, and your own `redaction.patterns` now also match
   JSON-escaped text. The [CHANGELOG](CHANGELOG.md) lists harmless values that are
   now withheld. A signed URL in a result loses its signature or token in more
-  spellings, `sig[0]=…` included, so that link does not open. There is no switch for
+  spellings, `sig[0]=…` included, so that link does not open. A task's `raw` loses
+  the strings under secret keys, a `nextToken` included. There is no switch for
   the built-in rules. If an agent needs a harmless value that is now withheld, have
   the downstream tool return it in another form.
 

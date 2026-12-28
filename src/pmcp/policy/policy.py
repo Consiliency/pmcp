@@ -54,6 +54,7 @@ from pmcp.redaction_additive import (
     _clip_to_json_strings,
     apply_redaction_spans,
     _context_spans,
+    _may_hold_a_key,
     carried_view_spans,
     carry_escaped_spans,
     collect_redaction_spans,
@@ -498,6 +499,15 @@ def _every_pair(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """An `object_pairs_hook` that keeps a repeated key's entries. Which of
     two equal keys was redacted is not known here, so the first keeps it."""
     return keep_every_entry([(key, item, False) for key, item in pairs])
+
+
+#: `_under_key`: the characters `json.dumps` escapes in ASCII text.
+_WITHOUT_ESCAPES = {
+    **dict.fromkeys(range(0x20), " "),
+    0x7F: " ",
+    ord('"'): "'",
+    ord("\\"): "/",
+}
 
 
 def _utf8(text: str) -> bytes:
@@ -1757,6 +1767,71 @@ class PolicyManager:
                 if start < end:
                     spans.append((start, end, REDACTED))
         return widen_over_escapes(text, spans)
+
+    def redact_fields(self, value: Any) -> Any:
+        """``value``, JSON data, with every string and key redacted by
+        `redact_secrets`, in the shape it has. A string, or a list of them, is
+        also judged under its key, as in the JSON text of a tool result: the
+        key can be what makes it a secret. `process_output` reads that text as
+        one, and when redaction breaks it the whole result becomes a string."""
+        shown_keys: dict[str, str] = {}
+
+        def walk(item: Any) -> Any:
+            if isinstance(item, str):
+                return self.redact_secrets(item)
+            if isinstance(item, list):
+                return [walk(part) for part in item]
+            if not isinstance(item, dict):
+                return item
+            entries = []
+            for key, held in item.items():
+                if key not in shown_keys:
+                    shown_keys[key] = self.redact_secrets(key)
+                shown = shown_keys[key]
+                entries.append((shown, self._under_key(key, walk(held)), shown == key))
+            return keep_every_entry(entries)
+
+        return walk(value)
+
+    def _under_key(self, key: str, value: Any) -> Any:
+        """``value``, whose strings are redacted, with what a rule withholds
+        because it stands under ``key``. Only a keyword or a configured pattern
+        reads a key."""
+        if isinstance(value, dict) or not (
+            self._configured_redaction_regexes or _may_hold_a_key(key)
+        ):
+            return value
+        # Without an escape in it, so that no rule can take half of one and
+        # break the text. Containers in a list are judged on their own.
+        parts = value if isinstance(value, list) else [value]
+        plain = [
+            part.translate(_WITHOUT_ESCAPES)
+            if isinstance(part, str)
+            else None
+            if isinstance(part, (list, dict))
+            else part
+            for part in parts
+        ]
+        text = json.dumps({key: plain if isinstance(value, list) else plain[0]})
+        redacted = self.redact_secrets(text, json_text=True)
+        if redacted == text:
+            return value
+        try:
+            [held] = load_json(redacted, source="redacted field").values()
+        except ValueError:  # no JSON any more
+            return REDACTED
+        after = held if isinstance(held, list) else [held]
+        if len(after) != len(parts):
+            return REDACTED
+        # `redact_secrets` has read each string alone already.
+        clean = [
+            now
+            if now != was
+            and not (isinstance(was, str) and now == self.redact_secrets(was))
+            else part
+            for part, was, now in zip(parts, plain, after)
+        ]
+        return clean if isinstance(value, list) else clean[0]
 
     def process_output(
         self,
