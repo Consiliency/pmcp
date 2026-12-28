@@ -485,6 +485,7 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - A checkout-supplied token or repository override is refused and a malformed or hostile override is rendered inert, so the destination stays the packaged repository [C-23].
 - No egress door survives in the handler beyond the gated path, and a dispatched post is reported as submitted only when its creation is observed, never when the outcome is unconfirmed [C-24].
 - Feedback provenance is tracked by a registry that records what the gateway wrote at runtime; that record, not a store's list of names, is what strips such a key from other servers' environments [C-25].
+- `gateway.search_registry` sends up to five words of its query, as the agent typed them but in lower case, to the MCP Registry or to the private registry the operator configured; apart from those words the request carries nothing from the operator, no key, path or user name, and no other tool sends its query there [C-42]. pmcp takes ordinary words only and stops at the first path, assignment or address in the query, but it cannot tell a secret that is an ordinary word from another word [C-42]. While a private registry is switched on without a usable address, nothing goes to the public one [C-42].
 - The credential store is written atomically, through a temporary file that is synced and then renamed over the store, so an interrupted write leaves the previous store intact [C-35].
 
 #### Limitations
@@ -545,6 +546,7 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 | C-39 | guarantee | `tests/test_mcp_annotation_trust.py::test_default_filtering_preserved_low_unverified`, `tests/test_mcp_annotation_trust.py::test_strict_floors_live_and_cached_low`, `tests/test_mcp_annotation_trust.py::test_search_describe_agree`, `tests/test_mcp_annotation_trust.py::test_trust_never_overrides_policy_denial` |
 | C-40 | guarantee | `tests/test_mcp_annotation_trust.py::test_strict_env_rejects_nonoperator_sources`, `tests/test_mcp_annotation_trust.py::test_strict_env_invalid_operator_input_is_value_free`, `tests/test_mcp_annotation_trust.py::test_strict_env_loaded_files_are_not_operator_exports` |
 | C-41 | guarantee | `tests/test_mcp_annotation_trust.py::test_operator_trust_restores_low_only_for_effective_definition`, `tests/test_mcp_annotation_trust.py::test_project_shadow_cannot_inherit_operator_trust`, `tests/test_mcp_annotation_trust.py::test_manifest_and_provisioning_cannot_supply_trust`, `tests/test_mcp_annotation_trust.py::test_cached_operator_spoof_is_not_authority`, `tests/test_mcp_annotation_trust.py::test_destructive_wins` |
+| C-42 | guarantee | `tests/test_registry_search.py::test_only_the_words_of_the_query_are_sent`, `tests/test_registry_search.py::test_registration_sends_no_name_and_knows_what_a_search_showed`, `tests/test_registry_search.py::test_the_other_discovery_tools_do_not_send_the_query`, `tests/test_registry_search.py::test_the_words_of_a_query`, `tests/test_registry_search.py::test_an_unusable_private_registry_is_not_replaced_by_the_public_one` |
 <!-- CLAIM-LEDGER: END -->
 <!-- TRUST-MODEL-CLAIMS: END -->
 
