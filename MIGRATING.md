@@ -654,7 +654,10 @@ pmcp trust approve-server github playwright
 `autoStart`, and at the keys in pmcp's store, `~/.env` and the environment. A server that needs no
 key and that only tool calls started, such as `git`, is not in it: its next use answers with the
 command. A server whose key is only in the project's `.env` or `.env.pmcp` is shown, but not in the
-command, because the key may be for the project's own app. `--all` lists every server that is off.
+command, because the key may be for the project's own app. The same holds for a key that could
+also be for something else: `OPENAI_API_KEY`, or `GITHUB_PERSONAL_ACCESS_TOKEN`, which both `github`
+and `github-remote` read. A server whose key has a new name in this version, such as `todoist` or
+`circleci`, is found only once you stored the key under it. `--all` lists every server that is off.
 
 **What you approved earlier still counts.** The list also shows the project files and the packages
 you approved before that let such a server start, each with the command that withdraws it.

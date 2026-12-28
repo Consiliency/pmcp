@@ -16,18 +16,26 @@ import pytest
 
 from pmcp import cli
 from pmcp.config import loader as config_loader
-from pmcp.manifest.loader import load_manifest
+from pmcp.manifest.loader import credential_lookup_keys, load_manifest
+from pmcp.provision_gate import marked_servers
+from pmcp.servers_off import GENERAL_KEYS
 from tests.test_policy_at_automatic_start import _launching
 from tests.test_server_approval import NO_LISTS, _manifest
 
 SECRET = "sentinel-value"
-KEYS = ("SLACK_BOT_TOKEN", "NOTION_TOKEN", "RESEND_API_KEY", "STRIPE_SECRET_KEY")
 
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    for key in (*KEYS, "PMCP_MANIFEST_PATH", "PMCP_CONFIG", "PMCP_POLICY"):
+    for server in load_manifest().servers.values():
+        for key in credential_lookup_keys(server):
+            monkeypatch.delenv(key, raising=False)
+    for key in ("PMCP_MANIFEST_PATH", "PMCP_CONFIG", "PMCP_POLICY"):
         monkeypatch.delenv(key, raising=False)
+    # Never the gateway of the person who runs the tests.
+    monkeypatch.setenv("PMCP_GATEWAY_URL", "http://127.0.0.1:9/mcp")
+    # As for a pmcp installed under the home directory.
+    monkeypatch.setattr(cli, "find_dotenv", lambda: os.environ["HOME"] + "/.env")
     config_loader.begin_config_report_cycle()
     root = tmp_path / "project"
     root.mkdir()
@@ -111,6 +119,78 @@ def test_a_key_in_the_environment(
     assert "SLACK_BOT_TOKEN is in the environment" in out
 
 
+@pytest.mark.parametrize("value", ["", "  ", "${SLACK_BOT_TOKEN}"])
+@pytest.mark.parametrize("layer", ["environment", "store", "home", "project"])
+def test_an_empty_key_is_no_key(
+    listed: Callable[..., str],
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layer: str,
+    value: str,
+) -> None:
+    line = f"SLACK_BOT_TOKEN='{value}'\n"
+    if layer == "environment":
+        monkeypatch.setenv("SLACK_BOT_TOKEN", value)
+        # Nor does one behind it count: the gateway takes the first it finds.
+        _home(".config/pmcp/pmcp.env", f"SLACK_BOT_TOKEN={SECRET}\n")
+    elif layer == "store":
+        _home(".config/pmcp/pmcp.env", line)
+    elif layer == "home":
+        _home(".env", line)
+    else:
+        (project / ".env").write_text(line)
+    assert "slack" not in listed()
+
+
+def test_a_key_that_could_be_for_something_else_is_not_in_the_command(
+    listed: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+    allow_servers: Callable[..., None],
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+    _home(".config/pmcp/pmcp.env", f"GITHUB_PERSONAL_ACCESS_TOKEN={SECRET}\n")
+    out = listed()
+    assert _command(out) == [] and "seem to use" not in out
+    assert "OPENAI_API_KEY could also belong to: browser-use\n" in out
+    token = "GITHUB_PERSONAL_ACCESS_TOKEN could also belong to:"
+    assert f"{token} github, github-remote\n" in out
+    # What shows that one of the two is used says nothing about the other.
+    _auto_start("github")
+    out = listed()
+    assert _command(out) == ["github"] and f"{token} github-remote\n" in out
+    allow_servers("github")
+    out = listed()
+    assert _command(out) == [] and f"{token} github-remote\n" in out
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"command": "mine", "env": {"SLACK_BOT_TOKEN": "x"}},
+        {"command": "mine", "env": {"TOKEN": "${SLACK_BOT_TOKEN}"}},
+        {"url": "https://x.example", "headers": {"A": "Bearer ${SLACK_BOT_TOKEN}"}},
+        {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-slack"]},
+    ],
+)
+def test_a_key_that_the_users_own_entry_explains(
+    listed: Callable[..., str], monkeypatch: pytest.MonkeyPatch, entry: dict[str, Any]
+) -> None:
+    monkeypatch.setenv("SLACK_BOT_TOKEN", SECRET)
+    assert _command(listed()) == ["slack"]
+    _home(".mcp.json", json.dumps({"mcpServers": {"mine": entry}}))
+    out = listed()
+    assert _command(out) == []
+    assert "SLACK_BOT_TOKEN could also belong to: slack" in out
+
+
+def test_every_model_key_of_a_marked_server_counts_as_a_general_one() -> None:
+    marked = [server for server, _risk in marked_servers().values()]
+    keys = {key for server in marked for key in credential_lookup_keys(server)}
+    assert GENERAL_KEYS <= keys
+    makers = ("OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API", "MISTRAL_")
+    assert {key for key in keys if key.startswith(makers)} <= GENERAL_KEYS
+
+
 @pytest.mark.parametrize("file", [".env", ".env.pmcp"])
 def test_a_key_of_the_project_is_shown_but_not_in_the_command(
     listed: Callable[..., str], project: Path, file: str
@@ -144,10 +224,27 @@ def test_servers_that_need_no_approval_are_left_out(
     assert "playwright" in out.split("\nOn:")[1]
 
 
-def test_a_key_store_that_cannot_be_read_is_said(listed: Callable[..., str]) -> None:
-    assert "could not read" not in listed()
+def test_what_cannot_be_read_is_said(
+    listed: Callable[..., str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "Could not read" not in listed()
     _home(".config/pmcp/provisioned.json", "[broken")
-    assert "could not read" in listed()
+    Path(os.environ["HOME"], ".env").write_bytes(b"A=\xff\n")
+    assert "Could not read ~/.config/pmcp/provisioned.json, ~/.env: " in listed()
+    monkeypatch.setattr("pmcp.env_store.user_store_state", lambda: "unreadable")
+    assert "provisioned.json, pmcp's key store, ~/.env: " in listed()
+
+
+@pytest.mark.parametrize("name", ["trust.json", "package_approvals.json"])
+def test_a_damaged_approval_file_does_not_stop_the_list(
+    listed: Callable[..., str], name: str
+) -> None:
+    _provisioned()
+    _home(f".config/pmcp/{name}", "{broken")
+    out = listed()
+    assert _command(out) == ["playwright"]
+    assert "are not listed: " in out and name in out
+    assert out.rstrip().endswith("pmcp trust list-servers --all")
 
 
 def test_the_full_list_is_behind_an_option(
@@ -219,6 +316,54 @@ async def test_the_start_writes_one_line(
     assert (command if auto_start else "approve-server playwright (") in said.message
 
 
+@pytest.mark.parametrize("why", ["own entry", "server", "package", "disabled"])
+async def test_the_start_leaves_out_what_needs_no_approval(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    why: str,
+) -> None:
+    _home(".config/pmcp/provisioned.json", '{"playwright": null, "git": null}')
+    body, names = NO_LISTS, set[str]()
+    if why == "server":
+        body = "servers:\n  denylist: [git]\n"
+    elif why == "package":
+        body = "packages:\n  denylist: [mcp-server-git]\n"
+    elif why == "disabled":
+        _home(".config/pmcp/provisioned.json", '{"playwright": null}')
+        names = {"git"}
+    own = config_loader.manifest_server_to_config(load_manifest().servers["git"])
+    gateway, _ = _launching(
+        tmp_path,
+        monkeypatch,
+        body,
+        load_manifest(),
+        auto_start=names,
+        configured=[own] if why == "own entry" else [],
+    )
+    if why == "disabled":
+        monkeypatch.setattr("pmcp.server.load_disabled_auto_start", lambda **_: {"git"})
+    with caplog.at_level(logging.INFO):
+        await gateway.initialize()
+    (said,) = [m for m in caplog.messages if "approve-server" in m]
+    assert "pmcp trust approve-server playwright (" in said
+
+
+async def test_the_start_warns_once_about_a_broken_list_of_installed_servers(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _home(".config/pmcp/provisioned.json", "[broken")
+    gateway, _ = _launching(
+        tmp_path, monkeypatch, NO_LISTS, _manifest(), auto_start=set()
+    )
+    await gateway.initialize()
+    assert caplog.text.count("Could not load provisioned registry") == 1
+
+
 async def test_a_failure_to_list_them_does_not_stop_the_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -277,6 +422,11 @@ def test_doctor_shows_the_command(
         return said
 
     assert line() == "[OK] servers: No server that you seem to use is off."
+    _home(".env", f"OPENAI_API_KEY={SECRET}\n")  # not sure, so not said here
+    assert line().startswith("[OK]")
     _auto_start("git")
     assert line().startswith("[WARN]")
     assert "run: pmcp trust approve-server git (" in line()
+    _auto_start()
+    _home(".config/pmcp/provisioned.json", "[broken")
+    assert line().startswith("[WARN] servers: Could not read ~/.config/pmcp/prov")

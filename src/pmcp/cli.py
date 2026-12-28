@@ -3031,13 +3031,16 @@ async def run_doctor(args: argparse.Namespace) -> None:
     from pmcp.servers_off import servers_off_message
 
     try:
-        in_use = _servers_off(args).in_use
+        off = _servers_off(args)
     except Exception as exc:  # the other checks say what is wrong
         checks.append(("servers", "warn", f"Not checked: {exception_text(exc)}"))
     else:
-        if in_use:
-            checks.append(("servers", "warn", servers_off_message(in_use)))
-        else:
+        if off.unread:
+            text = f"Could not read {', '.join(off.unread)}: servers can be missing."
+            checks.append(("servers", "warn", text))
+        if off.in_use:
+            checks.append(("servers", "warn", servers_off_message(off.in_use)))
+        elif not off.unread:
             checks.append(("servers", "ok", "No server that you seem to use is off."))
 
     remote_checks = collect_remote_header_diagnostics(
@@ -3937,7 +3940,7 @@ def _servers_off(args: argparse.Namespace) -> "ServersOff":
     )
     return find_servers_off(
         load_manifest(),
-        {entry.name for entry in configs},
+        configs,
         load_enabled_auto_start(project, custom_config_path=config)
         - load_disabled_auto_start(project, custom_config_path=config),
         policy=policy,
@@ -3949,7 +3952,17 @@ def _print_earlier_approvals() -> None:
     """The other approvals that let a marked server start, and how to withdraw
     them: project files, and packages for a server that an agent registers."""
     lines: list[str] = []
-    for rec in trust_store.list_records():
+    files: list[trust_store.TrustRecord] = []
+    packages: list[package_approvals.PackageApproval] = []
+    try:
+        files = trust_store.list_records()
+    except trust_store.TrustStoreError as exc:
+        print(f"\nApproved files are not listed: {exception_text(exc)}")
+    try:
+        packages = package_approvals.list_package_approvals()
+    except trust_store.TrustStoreError as exc:
+        print(f"\nApproved packages are not listed: {exception_text(exc)}")
+    for rec in files:
         path = rec.absolute_path
         try:
             content = path.read_bytes() if path.is_file() else b""
@@ -3961,7 +3974,7 @@ def _print_earlier_approvals() -> None:
             names = ", ".join(_marked_name(*found) for found in marked)
             shown = operator_safe(str(path))
             lines.append(f"{shown} turns on {names}\n    pmcp trust revoke {shown}")
-    for package in package_approvals.list_package_approvals():
+    for package in packages:
         entry = ServerConfig("", "", [], {}, "", [], package=package.name)
         servers = ", ".join(server.name for server in marked_catalog_servers(entry))
         if servers and package.decision == package_approvals.APPROVED:
@@ -3990,8 +4003,16 @@ def _run_trust_list_servers(args: argparse.Namespace) -> None:
             print(f"  {name}: {marked[name]} ({why})")
         print("To allow them, run this without the names you do not use:")
         print(f"  {approve_command(off.in_use)}")
-    else:
+    elif not (off.unsure or off.project_key or off.unread):
         print("No server that you seem to use is off.")
+    if off.unsure:
+        print(
+            "\nOff, with a key that could also be for something else. Allow only those"
+        )
+        print("you use:")
+        for key in sorted(set(off.unsure.values())):
+            names = [name for name, its_key in off.unsure.items() if its_key == key]
+            print(f"  {key} could also belong to: {', '.join(names)}")
     if off.project_key:
         print(
             "\nOff, with a key only in this project's files. Allow them only if you use"
@@ -3999,8 +4020,8 @@ def _run_trust_list_servers(args: argparse.Namespace) -> None:
         print("them; the key may be for the project's own app:")
         for name, key in off.project_key.items():
             print(f"  {name}: {marked[name]} ({key})")
-    if off.incomplete:
-        print("\npmcp could not read all keys or installed servers; run pmcp doctor.")
+    if off.unread:
+        print(f"\nCould not read {', '.join(off.unread)}: servers can be missing here.")
     print("\npmcp cannot recognise a server that needs no key and that only tool calls")
     print("started, such as git: its next use answers with the command that allows it.")
 

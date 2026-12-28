@@ -7,6 +7,7 @@ does. The answers name servers and variables, never a value.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,16 +16,46 @@ from typing import TYPE_CHECKING
 from pmcp import env_store
 from pmcp.config.loader import load_provisioned_registry, provisioned_registry_usable
 from pmcp.credential_state import CredentialUnavailableError
-from pmcp.manifest.loader import Manifest, ServerConfig, credential_lookup_keys
+from pmcp.manifest.loader import (
+    Manifest,
+    ServerConfig,
+    credential_lookup_keys,
+    is_usable_credential_value,
+)
 from pmcp.provision_gate import (
     APPROVE_SERVER_COMMAND,
     ServerOff,
     manifest_refusal,
+    marked_catalog_servers,
     server_off,
 )
+from pmcp.remote_auth import collect_remote_header_env_vars
 
 if TYPE_CHECKING:
+    from pmcp.types import ResolvedServerConfig
     from pmcp.policy.policy import PolicyManager
+
+
+#: Keys of marked servers that people also have for other programs: a model's key,
+#: the address of a database. One of them alone does not say that the server is used.
+GENERAL_KEYS = frozenset(
+    {
+        "API_TOKEN",
+        "AZURE_SUBSCRIPTION_ID",
+        "NEO4J_URL",
+        "OPENAI_API_KEY",
+        "POSTGRES_URL",
+        "REDIS_URL",
+    }
+)
+
+#: Where `env_store` found a key -> how the list says it. The others are a project's.
+_WHERE = {
+    "environment": "in the environment",
+    "home_dotenv": "in ~/.env",
+    "user_store": "in pmcp's store",
+    "interpolated": "in pmcp's store",
+}
 
 
 @dataclass
@@ -33,27 +64,58 @@ class ServersOff:
     all: dict[str, ServerConfig] = field(default_factory=dict)
     #: Those the user seems to use, with what says so.
     in_use: dict[str, str] = field(default_factory=dict)
+    #: Those with only a key that could also be for something else, and the key.
+    unsure: dict[str, str] = field(default_factory=dict)
     #: Those with a key only in a project's files, which the user may not have
-    #: put there, and the key's variable.
+    #: put there, and the key.
     project_key: dict[str, str] = field(default_factory=dict)
-    #: A key store or the list of installed servers could not be read.
-    incomplete: bool = False
+    #: What could not be read, so that servers can be missing.
+    unread: list[str] = field(default_factory=list)
+
+
+def _own_keys(configured: Iterable[ResolvedServerConfig]) -> set[str]:
+    """The keys that the user's own entries explain: those they name, and those of
+    the catalog's server with the same package or address."""
+    keys: set[str] = set()
+    for config in configured:
+        run = config.config
+        env, headers = getattr(run, "env", None), getattr(run, "headers", None)
+        keys.update(env or {}, collect_remote_header_env_vars(env))
+        keys.update(collect_remote_header_env_vars(headers))
+        command, args = getattr(run, "command", ""), getattr(run, "args", [])
+        url = getattr(run, "url", None)
+        entry = ServerConfig("", "", [], {}, command or "", list(args), url=url)
+        for server in marked_catalog_servers(entry):
+            keys.update(credential_lookup_keys(server))
+    return keys
+
+
+def _key_source(key: str, root: Path | None) -> str | None:
+    """Where the gateway would find a value for ``key``, else ``None``."""
+    try:
+        value = env_store.credential_value_sourced(key, root=root)
+    except CredentialUnavailableError:
+        return None
+    if value is None or not is_usable_credential_value(str(value)):
+        return None
+    return value.source
 
 
 def find_servers_off(
     manifest: Manifest,
-    configured: Collection[str],
+    configured: Collection[ResolvedServerConfig],
     auto_start: Collection[str],
     *,
     policy: PolicyManager | None = None,
     project_root: Path | None = None,
 ) -> ServersOff:
-    """``configured``: the names with an entry in the user's MCP config, which are
-    on. ``policy``: a server it refuses is not in use, for an approval alone would
-    not start it."""
+    """``configured``: the entries of the user's MCP config, which are on.
+    ``policy``: a server it refuses is not in use, for an approval alone would not
+    start it."""
     found = ServersOff()
+    own = {config.name for config in configured}
     for name, server in manifest.servers.items():
-        if name in configured:
+        if name in own:
             continue
         if server_off(server, project_root=project_root) is not None:
             found.all[name] = server
@@ -64,42 +126,50 @@ def find_servers_off(
             and isinstance(manifest_refusal(server, policy), ServerOff)
         )
 
-    provisioned = load_provisioned_registry()
-    tenants = env_store.tenant_store_names(project_root)
-    home: frozenset[str] = frozenset()
+    provisioned: Collection[str] = ()
+    if provisioned_registry_usable():
+        provisioned = load_provisioned_registry()
+    else:
+        found.unread.append("~/.config/pmcp/provisioned.json")
+    if env_store.user_store_state() == "unreadable":
+        found.unread.append("pmcp's key store")
     try:
-        home = env_store.home_dotenv_names()
+        env_store.home_dotenv_names()
     except CredentialUnavailableError:
-        found.incomplete = True
-    if (
-        env_store.user_store_state() == "unreadable"
-        or not provisioned_registry_usable()
-    ):
-        found.incomplete = True
+        found.unread.append("~/.env")
+
+    holders = Counter(
+        key
+        for server in manifest.servers.values()
+        for key in credential_lookup_keys(server)
+    )
+    unsure = GENERAL_KEYS | _own_keys(configured)
+    unsure |= {key for key, count in holders.items() if count > 1}
 
     for name, server in found.all.items():
         why = ["in autoStart"] if name in auto_start else []
-        project_key: str | None = None
         if name in provisioned:
             why.append("installed before")
+        other: str | None = None
+        project: str | None = None
         for key in credential_lookup_keys(server):
-            layers = env_store.credential_layers(
-                key, root=project_root, tenants=tenants
-            )
-            if "user store" in layers:
-                why.append(f"{key} is in pmcp's store")
-            elif "environment (external)" in layers:
-                why.append(f"{key} is in the environment")
-            elif "environment (home_dotenv)" in layers or key in home:
-                why.append(f"{key} is in ~/.env")
-            elif layers:
-                project_key = key
-        if not (why or project_key) or refused(server):
+            source = _key_source(key, project_root)
+            if source is None:
+                continue
+            if source not in _WHERE:
+                project = key
+            elif key in unsure:
+                other = key
+            else:
+                why.append(f"{key} is {_WHERE[source]}")
+        if not (why or other or project) or refused(server):
             continue
         if why:
             found.in_use[name] = ", ".join(why)
-        elif project_key:
-            found.project_key[name] = project_key
+        elif other:
+            found.unsure[name] = other
+        elif project:
+            found.project_key[name] = project
     return found
 
 

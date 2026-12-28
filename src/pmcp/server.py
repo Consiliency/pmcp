@@ -2085,7 +2085,7 @@ class GatewayServer:
             try:
                 servers_off = find_servers_off(
                     manifest,
-                    {config.name for config in configs},
+                    configs,
                     enabled_auto_start - disabled_auto_start,
                     policy=self._policy_manager,
                     project_root=self._project_root,

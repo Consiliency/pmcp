@@ -457,7 +457,16 @@ def _consumers(
             probe_eligible_target(config, timeout=0, project_root=p)
         ).reason
 
+    def servers_off(p: Path | None) -> object:
+        from pmcp.servers_off import find_servers_off
+
+        for name, key in (("a", "LINEAR_API_KEY"), ("b", "SLACK_BOT_TOKEN")):
+            monkeypatch.delenv(key, raising=False)
+            (roots[name] / ".env.pmcp").write_text(f"{key}=x\n")
+        return list(find_servers_off(manifest, [], [], project_root=p).project_key)
+
     return {
+        "servers off": servers_off,
         "modern probe credential": modern_probe_credential,
         "modern credential": modern_credential,
         "install child": install_child,
@@ -480,6 +489,7 @@ def _consumers(
 
 #: What each consumer answers when it answers for B.
 B_ANSWERS: dict[str, object] = {
+    "servers off": ["slack"],
     "modern probe credential": "credential_unavailable",
     # Not B's answer, nor A's: no project file is read at all.
     "modern credential": "operator sources only",
@@ -609,6 +619,7 @@ GRID_COVERAGE = {
     "pmcp.server:GatewayServer.initialize": "gateway availability",
     "pmcp.cli:run_init": "init",
     "pmcp.cli_commands.secrets:run_secrets_check": "secrets check",
+    "pmcp.servers_off:_key_source": "servers off",
     "pmcp.remote_auth:build_remote_header_env_lookup": "header lookup",
     "pmcp.remote_auth:resolve_remote_headers_for_tenant": "tenant headers",
     "pmcp.env_store:credential_lookup": "credential_lookup",
