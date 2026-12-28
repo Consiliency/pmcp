@@ -217,6 +217,19 @@ def _first_str(mapping: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
+def _registry_base_url(data: dict[str, Any]) -> str | None:
+    """The address of the package's registry, or ``None`` where none is given.
+
+    One that is empty or not text is kept as a text that is no address, so that
+    it never counts as npmjs.org. ``null`` is how the cache writes an absent one.
+    """
+    keys = ("registryBaseUrl", "registry_base_url")
+    given = [data[key] for key in keys if data.get(key) is not None]
+    if any(not isinstance(value, str) or not value.strip() for value in given):
+        return "<no address>"
+    return _first_str(data, *keys)
+
+
 def _parse_package(data: Any) -> RegistryPackage | None:
     if not isinstance(data, dict):
         return None
@@ -248,7 +261,7 @@ def _parse_package(data: Any) -> RegistryPackage | None:
         env_vars=env_vars,
         url=url,
         raw=dict(data),
-        registry_base_url=_first_str(data, "registryBaseUrl", "registry_base_url"),
+        registry_base_url=_registry_base_url(data),
     )
 
 

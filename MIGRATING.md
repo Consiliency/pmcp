@@ -1644,16 +1644,27 @@ provisioned, connected, restarted or updated on request, but not when pmcp start
 it at launch, in `gateway.refresh`, at a first tool call or in an automatic
 reconnect. Now every start is checked. A refused server does not start and is
 reported as `policy_denied`, and `gateway.refresh` stops one that is already running. While any `packages.denylist`
-is in force, the same happens to an entry whose npx package pmcp cannot determine:
-one with an option such as `--registry` or `-c`, or a package given as
-`github:owner/repo` or `./dir`. No entry that pmcp ships is like that; one in your
-overlay can be. Servers in an MCP config are not checked against the package lists.
+is in force, the same happens to an entry whose npm package pmcp cannot determine. No
+entry that pmcp ships is like that; one in your overlay can be. Servers in an MCP config
+are not checked against the package lists.
+
+`npm exec` (or `npm x`) commands are read as `npx` commands are, and for an alias such as
+`short@npm:pkg` the denylist is compared with the package behind it, `pkg`. An entry of your
+denylist that names the alias (`short`) does not stop it, so deny `pkg`. While a denylist
+is in force, these are refused:
+
+- an option other than [those pmcp knows](README.md#discovered-packages-need-an-operators-approval),
+  such as `--registry` or `-c`; in `npm exec`, also one behind the package without `--` before it.
+- a package given as a URL, a git repository, a file or a folder, with a name before it or not:
+  `github:owner/repo`, `pkg@https://...`, `./dir`.
+- `npm`, `npx`, `uv` or `uvx` started through `npx`, such as `npx npm exec pkg`.
 
 **What to do before you install.** Compare the denylist with every manifest and
 overlay server you use, not only those in `autoStart`.
 Remove a pattern that names a package you want to run. For an entry pmcp cannot
-determine, take the argument out, or move the server to your user MCP config
-(`~/.mcp.json`).
+determine, take the argument out, write the inner command alone (`npx pkg`), write `--`
+before the server's own options (`npm exec -y pkg -- --port 80`), or move the server to
+your user MCP config (`~/.mcp.json`).
 
 **How to verify.** `gateway.health` shows a server in `autoStart` that was refused as
 `policy_denied`, with what to change. It shows any other server as `lazy`, refused or not:
@@ -1699,12 +1710,15 @@ matches the package:
   `package` field, whose names had to be written exactly before.
 - An overlay entry stops if pmcp cannot determine its uvx packages while any
   `packages.denylist` is in force: one with an option pmcp does not know, with
-  `--with-requirements` or `--with-editable`, with an empty value such as `-p=`, or with a
-  package given as `git+https://...`, `name @ https://...`, a file or a folder. No entry that
-  pmcp ships is like that.
+  `--with-requirements` or `--with-editable`, with an empty value such as `-p=`, with a
+  package given as `git+https://...`, `name @ https://...`, a file or a folder, or one that
+  starts `uv`, `uvx`, `npm` or `npx` through `uvx`, such as `uvx uv tool run pkg`. No entry
+  that pmcp ships is like that.
 - An entry of `packages.denylist` or `packages.allowlist` that names a version as
   `pkg==1.2.3` or `pkg>=1` makes the policy file invalid, as `pkg@1.2.3` did before, and
-  pmcp does not start with an invalid policy. 4.0.1 loaded it, but it matched nothing.
+  pmcp does not start with an invalid policy. 4.0.1 loaded it, but it matched nothing. The
+  message gives the entry's place in the list, counted from 0 (`$.packages.denylist[2]` is
+  the third), and says to remove the version.
 
 Servers in an MCP config are not checked against the package lists.
 
@@ -1727,7 +1741,9 @@ affected.
 
 **What changed.** pmcp now checks how the MCP Registry lists a package before it looks the
 name up on npm. A package listed as anything other than npm, or without a type, is refused,
-and so is an npm package listed on another server than `registry.npmjs.org`.
+and so is an npm package listed on another server than `registry.npmjs.org`, or with a
+server address that is empty or not text. A name that differs from the listed npm name only in upper
+or lower case letters is refused too: use the name as the registry writes it.
 If the registry lists a name for several servers, once as npm and once as something else, the
 call needs `registry_type="npm"`. A name the registry does not list still counts as an npm
 name, and every package still needs your approval or a `packages.allowlist` match.
