@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import find_dotenv
 from pmcp.argument_errors import exception_text, safe_exc_info
-from pmcp import env_store, package_approvals, trust_store
+from pmcp import env_store, package_approvals, server_approvals, trust_store
 from pmcp.atomic_write import atomic_write, is_absent
 from pmcp.auth import redact_auth_url, sanitize_auth_diagnostic
 from pmcp.cli_commands.doctor import (
@@ -80,7 +80,13 @@ from pmcp.manifest.loader import load_manifest
 from pmcp.manifest.refresher import DEFAULT_CACHE_DIR
 from pmcp.parsing import load_json, load_json_file
 from pmcp.child_output import run_captured, run_echoed
-from pmcp.provision_gate import operator_safe
+from pmcp.provision_gate import (
+    ServerOff,
+    marked_catalog_servers,
+    marked_servers,
+    off_for_operator,
+    operator_safe,
+)
 from pmcp.types import ResolvedServerConfig, StartupPolicyOperation
 
 
@@ -1121,8 +1127,9 @@ Used only when the flag is not given:
     trust_parser = subparsers.add_parser(
         "trust",
         help="Approve, list, and revoke content PMCP is allowed to trust",
-        description="Manage file approvals (~/.config/pmcp/trust.json) and package "
-        "approvals (~/.config/pmcp/package_approvals.json).",
+        description="Manage file approvals (~/.config/pmcp/trust.json), package "
+        "approvals (~/.config/pmcp/package_approvals.json) and server approvals "
+        "(~/.config/pmcp/server_approvals.json).",
     )
     trust_subparsers = trust_parser.add_subparsers(
         dest="trust_command",
@@ -1180,6 +1187,30 @@ Used only when the flag is not given:
         help="Package name, or name@version to drop only that version",
     )
 
+    # Server verbs. Same contract: the refusal of a marked catalog server
+    # prints the runnable `pmcp trust approve-server <name>`.
+    trust_approve_server_parser = trust_subparsers.add_parser(
+        "approve-server",
+        help="Turn on catalog servers that can send, spend, delete or control "
+        "this computer",
+    )
+    trust_approve_server_parser.add_argument(
+        "names", nargs="+", metavar="NAME", help="Catalog name of a server"
+    )
+
+    trust_subparsers.add_parser(
+        "list-servers",
+        help="List the catalog servers that need an approval, on and off",
+    )
+
+    trust_revoke_server_parser = trust_subparsers.add_parser(
+        "revoke-server",
+        help="Turn servers off again",
+    )
+    trust_revoke_server_parser.add_argument(
+        "names", nargs="+", metavar="NAME", help="Name of an approved server"
+    )
+
     args = parser.parse_args()
     if args.command == "doctor" and args.probe is None and (args.config or args.policy):
         parser.error("doctor --config and --policy require --probe")
@@ -1207,7 +1238,6 @@ async def run_refresh(args: argparse.Namespace) -> None:
         refused_targets,
     )
     from pmcp.policy.policy import PolicyManager
-    from pmcp.provision_gate import operator_safe
 
     setup_logging(args.log_level)
     logger = logging.getLogger(__name__)
@@ -1295,9 +1325,11 @@ async def run_refresh(args: argparse.Namespace) -> None:
     # Refresh descriptions
     refused = refused_targets(manifest, servers or list(manifest.servers), policy)
     if args.server in refused:
+        reason = refused[args.server]
+        if isinstance(reason, ServerOff):
+            reason = off_for_operator(reason, reason.approve_command)
         print(
-            f"Error: refused to refresh {operator_safe(args.server)}: "
-            f"{refused[args.server]}",
+            f"Error: refused to refresh {operator_safe(args.server)}: {reason}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1322,9 +1354,14 @@ async def run_refresh(args: argparse.Namespace) -> None:
         print(f"\nRefreshed {len(shown)} servers:")
         for name, desc in shown.items():
             print(f"  {name}: {len(desc.tools)} tools (v{desc.version})")
-        if refused:
-            print(f"\nNot refreshed, refused by policy: {', '.join(refused)}")
+        off = {n for n, reason in refused.items() if isinstance(reason, ServerOff)}
+        denied = [name for name in refused if name not in off]
+        if denied:
+            print(f"\nNot refreshed, refused by policy: {', '.join(denied)}")
             print("Run 'pmcp refresh --server <name>' to see why.")
+        if off:
+            print(f"\nNot refreshed: {len(off)} servers are off until you allow them.")
+            print("Run 'pmcp trust list-servers' to see them.")
 
         if shown or cache_path.exists():
             print(f"\nCache saved to: {cache_path}")
@@ -1392,22 +1429,43 @@ async def run_update(args: argparse.Namespace) -> None:
         # Keep insertion order but dedupe
         deduped_targets = list(dict.fromkeys(targets))
         results: list[dict[str, object]] = []
+        servers_off = 0
         for server_name in deduped_targets:
             result = await _call("gateway.update_server", {"server_name": server_name})
-            results.append(result)
+            if server_name != args.server and _is_off(result):
+                servers_off += 1  # nobody asked for this one
+            else:
+                results.append(result)
 
         if args.json:
-            print(json.dumps({"results": results}, indent=2))
+            told: dict[str, object] = {"results": results}
+            if args.all:
+                told["servers_off"] = servers_off
+            print(json.dumps(told, indent=2))
             return
 
         if not results:
             print("No servers found to update.")
-            return
 
         for item in results:
             print(_format_update_result(item))
+        if servers_off:
+            print(f"\nNot updated: {servers_off} servers are off until you allow them.")
+            print("Run 'pmcp trust list-servers' to see them.")
     finally:
         await client_manager.disconnect_all()
+
+
+def _is_off(answer: dict[str, object]) -> bool:
+    """Did the gateway refuse a server because the user has not allowed it?"""
+    return answer.get("refusal_reason") == ServerOff.refusal_reason
+
+
+def _for_operator(answer: dict[str, object]) -> str:
+    """A gateway answer's message, in words for the person at the terminal when
+    it says that a server is off."""
+    message, command = str(answer.get("message") or ""), answer.get("approve_command")
+    return off_for_operator(message, command) if command else message
 
 
 def _format_update_result(item: dict[str, object]) -> str:
@@ -1422,7 +1480,7 @@ def _format_update_result(item: dict[str, object]) -> str:
     if pinned:
         return f"[PINNED] {server}: pinned at {pinned}"
     status = "OK" if bool(item.get("ok")) else "FAILED"
-    return f"[{status}] {server}: {item.get('message', '')}"
+    return f"[{status}] {server}: {_for_operator(item)}"
 
 
 def _get_gateway_url() -> str:
@@ -3663,6 +3721,55 @@ def _format_trust_record(rec: trust_store.TrustRecord) -> str:
     )
 
 
+def _name_marked_servers(content: bytes) -> None:
+    """Print the marked catalog servers a project file defines, by name, address
+    or package. Approving the file turns them on, so this comes before that."""
+    from pmcp.manifest.loader import ServerConfig
+    from pmcp.parsing import load_json, load_yaml
+
+    def words(value: object) -> list[str]:
+        return [str(word) for word in value] if isinstance(value, list) else []
+
+    try:
+        data = load_json(content, source="project file")
+    except ValueError:
+        try:
+            data = load_yaml(content, source="project file")
+        except ValueError:
+            return  # pmcp will load nothing from it either
+    found: list[str] = []
+    # `.mcp.json` and the manifest overlay. An entry pmcp cannot use may be named
+    # too; an empty one leaves its name to the catalog.
+    for section in ("mcpServers", "servers"):
+        entries = data.get(section) if isinstance(data, dict) else None
+        for name, raw in entries.items() if isinstance(entries, dict) else ():
+            if not isinstance(raw, dict) or not raw:
+                continue
+            install = raw.get("install")
+            installs = install.items() if isinstance(install, dict) else ()
+            command, args = str(raw.get("command") or ""), words(raw.get("args"))
+            if command.lower() in ("cmd", "cmd.exe") and len(args) > 1:
+                # `cmd /c npx ...`, as many Windows guides write it.
+                if args[0].lower() == "/c":
+                    command, args = args[1], args[2:]
+            entry = ServerConfig(
+                name=str(name),
+                description="",
+                keywords=[],
+                install={platform: words(argv) for platform, argv in installs},
+                command=command,
+                args=args,
+                url=str(raw["url"]) if raw.get("url") else None,
+            )
+            for server in marked_catalog_servers(entry):
+                same = "" if entry.name == server.name else f" ({server.name})"
+                why = server.risk.why if server.risk else ""
+                found.append(f"  {operator_safe(entry.name)}{same}: {why}")
+    if found:
+        print("This also turns on servers that pmcp keeps off until you allow them:")
+        print("\n".join(found))
+
+
 def _run_trust_approve(args: argparse.Namespace) -> None:
     """Approve the file's current bytes, replacing any earlier decision."""
     path = Path(args.path)
@@ -3677,6 +3784,7 @@ def _run_trust_approve(args: argparse.Namespace) -> None:
     # which `run_trust` maps to a non-zero exit -- the same contract as the
     # served/cwd residency guard in `trust_store_path`).
     trust_store.assert_store_outside_path_checkout(path)
+    _name_marked_servers(content)
     rec = trust_store.record(
         path, content, trust_store.PROJECT_SCOPE, trust_store.APPROVED
     )
@@ -3760,6 +3868,59 @@ def _run_trust_revoke_package(args: argparse.Namespace) -> None:
     print(f"Revoked {label}")
 
 
+def _marked_servers() -> dict[str, str]:
+    """What each marked server of pmcp's own catalog can do, by name."""
+    return {name: risk.why for name, (_server, risk) in marked_servers().items()}
+
+
+def _run_trust_approve_server(args: argparse.Namespace) -> None:
+    """Allow marked catalog servers: all of the names, or none."""
+    from pmcp.manifest.loader import shipped_servers
+
+    marked = _marked_servers()
+    names = list(dict.fromkeys(args.names))
+    for name in names:
+        if name in marked:
+            continue
+        why = (
+            "needs no approval"
+            if name in shipped_servers()
+            else "is not a server of pmcp's catalog"
+        )
+        _trust_fail(f"{operator_safe(name)} {why}; nothing was stored")
+        return
+    store = server_approvals.approve_servers(names)
+    for name in names:
+        print(f"Approved {name}: {marked[name]}")
+    print(f"Stored in {operator_safe(str(store))}, for every version of the server")
+
+
+def _run_trust_list_servers(args: argparse.Namespace) -> None:
+    """Print the marked catalog servers: first those that are on."""
+    approved = server_approvals.server_approvals()
+    marked = _marked_servers()
+    print("On:" if approved else "No server approvals.")
+    for name, rec in approved.items():
+        why = marked.get(name, "No server of this pmcp's catalog needs it.")
+        print(f"  {operator_safe(name)}  {rec.recorded_at.isoformat()}  {why}")
+    print("\nOff until you run pmcp trust approve-server NAME:")
+    for name in sorted(set(marked) - set(approved)):
+        print(f"  {name}  {marked[name]}")
+    print("\nA server with an entry of its own in your MCP config is on without this.")
+
+
+def _run_trust_revoke_server(args: argparse.Namespace) -> None:
+    """Turn servers off again: all of the names, or none."""
+    names = list(dict.fromkeys(args.names))
+    missing = server_approvals.revoke_servers(names)
+    if missing:
+        shown = ", ".join(operator_safe(name) for name in missing)
+        _trust_fail(f"no server approval for {shown}; nothing was changed")
+        return
+    print(f"Revoked {', '.join(operator_safe(name) for name in names)}")
+    print("A running server stops at the next gateway.refresh or restart of pmcp.")
+
+
 def run_trust(args: argparse.Namespace) -> None:
     """Dispatch `pmcp trust <verb>` over the user-scoped trust stores."""
     handlers = {
@@ -3769,6 +3930,9 @@ def run_trust(args: argparse.Namespace) -> None:
         "approve-package": _run_trust_approve_package,
         "list-packages": _run_trust_list_packages,
         "revoke-package": _run_trust_revoke_package,
+        "approve-server": _run_trust_approve_server,
+        "list-servers": _run_trust_list_servers,
+        "revoke-server": _run_trust_revoke_server,
     }
     handler = handlers.get(args.trust_command)
     if handler is None:
@@ -3925,6 +4089,10 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
                 else:
                     _print_provision(first, "URL-mode elicitation required.")
                 return False
+            if _is_off(first):
+                # The gateway did not get as far as asking for a key.
+                report["provision"] = first
+                raise RuntimeError(f"No credential was stored. {_for_operator(first)}")
             if not (first.get("needs_api_key") or first.get("auth_required")):
                 if args.json:
                     print(json.dumps(first, indent=2))
@@ -3958,7 +4126,7 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
         # Before the provisioning, which can fail. The gateway says here whether
         # and when the server uses the key.
         if not args.json:
-            print(auth_result.get("message", "Credential stored."))
+            print(_for_operator(auth_result) or "Credential stored.")
         if args.no_provision:
             return True
 
@@ -3971,9 +4139,11 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
             second = {"ok": False, "message": exception_text(exc)}
         report["provision"] = second
         if second.get("ok") is not True and not _is_elicitation(second):
+            if _is_off(second) and auth_result.get("approve_command") and not args.json:
+                return True  # said above, with the key
             print(
                 "The key is stored, but the gateway did not confirm that the "
-                f"server starts: {second.get('message') or 'it gave no reason'}",
+                f"server starts: {_for_operator(second) or 'it gave no reason'}",
                 file=sys.stderr,
             )
         elif not args.json:

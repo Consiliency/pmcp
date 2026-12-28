@@ -7,7 +7,7 @@ tests in `test_python_packages_in_policy.py`.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -85,9 +85,12 @@ def test_a_usual_command_is_read(
         assert f"{name} is on a packages.denylist" in (_refusal(policy, argv) or "")
 
 
-def test_no_catalog_entry_is_refused_by_an_unrelated_denylist(tmp_path: Path) -> None:
+def test_no_catalog_entry_is_refused_by_an_unrelated_denylist(
+    tmp_path: Path, allow_servers: Callable[..., None]
+) -> None:
     policy = _policy(tmp_path, UNRELATED)
     servers = load_manifest().servers
+    allow_servers(*servers)
     assert sum(server.command == "npx" for server in servers.values()) > 50
     assert not [n for n, s in servers.items() if manifest_refusal(s, policy)]
 

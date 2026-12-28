@@ -6,7 +6,7 @@ real one does: names only, one text of at least 3 characters, 30 to a page.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -452,3 +452,84 @@ async def test_the_other_discovery_tools_do_not_send_the_query(
     await gateway._registry_candidates_for_query("canary382")
     assert mcp_registry.searches == [None] * 5  # read once, then from memory
     assert "canary382" not in str(mcp_registry.requests)
+
+
+async def test_a_package_of_a_catalog_server_that_is_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_registry: _Registry,
+    allow_servers: Callable[..., None],
+) -> None:
+    """Nobody is sent to register it without hearing that the user must allow it."""
+    mcp_registry.servers = {"com.x/browser-two": "npm", "com.x/browser-one": "npm"}
+    entry = mcp_registry.entry
+
+    def with_package(name: str) -> dict[str, Any]:
+        made = entry(name)
+        if name.endswith("one"):
+            made["server"]["packages"][0]["identifier"] = "@playwright/mcp"
+        return made
+
+    monkeypatch.setattr(mcp_registry, "entry", with_package)
+    command = "pmcp trust approve-server playwright"
+
+    def serving(body: str) -> GatewayTools:
+        return _gateway(monkeypatch, _policy(tmp_path, body))[0]
+
+    async def told(gateway: GatewayTools) -> tuple[str, dict[str, Any], str]:
+        found = await gateway.search_registry({"query": "browser"})
+        assert len(found.results) == 2
+        asked = await gateway.request_capability({"query": "use Browser-One Zyxxy"})
+        assert asked.status == "candidates"
+        commands = {
+            c.name: c.approve_command for c in asked.candidates if c.needs_user_approval
+        }
+        return found.next_step, commands, asked.recommendation or ""
+
+    gateway = serving("servers: {}\n")
+    step, commands, advice = await told(gateway)
+    assert f"@playwright/mcp: `{command}`" in step and "browser-two" not in step
+    assert "Do not register" in step and "Ask the user" in step
+    assert commands == {"com.x/browser-one": command}
+    assert "Do not register one with needs_user_approval" in advice
+
+    # One that the policy refuses is not to be allowed.
+    denied = [
+        await told(serving(body))
+        for body in (
+            "servers:\n  denylist: [playwright]\n",
+            'packages:\n  denylist: ["@playwright/mcp"]\n',
+        )
+    ]
+    allow_servers("playwright")
+    for step, commands, advice in (*denied, await told(gateway)):
+        assert "approve-server" not in step and "Do not register" not in step
+        assert commands == {} and "needs_user_approval" not in advice
+
+
+@pytest.mark.parametrize(
+    ("identifier", "named"),
+    [
+        ("@playwright/mcp@1.2.3", True),
+        ("@playwright/mcp@1 and more words", True),
+        ("@playwright/mcp@1\nand more words", False),
+        ("@playwright/mcp@1`, and more words: `x", False),
+    ],
+)
+async def test_the_next_step_repeats_only_the_name_of_a_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_registry: _Registry,
+    identifier: str,
+    named: bool,
+) -> None:
+    mcp_registry.servers = {"com.x/browser-one": "npm"}
+    made = mcp_registry.entry("com.x/browser-one")
+    made["server"]["packages"][0]["identifier"] = identifier
+    monkeypatch.setattr(mcp_registry, "entry", lambda _name: made)
+    gateway = _gateway(monkeypatch, _policy(tmp_path, "servers: {}\n"))[0]
+    found = await gateway.search_registry({"query": "browser"})
+    assert found.results[0].package == identifier
+    assert "more words" not in found.next_step and "\n" not in found.next_step
+    command = "@playwright/mcp: `pmcp trust approve-server playwright`"
+    assert (command in found.next_step) is named

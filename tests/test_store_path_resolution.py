@@ -38,6 +38,8 @@ WRITERS = {"atomic_write", "write_env_file"}
 PRODUCERS = {
     ("trust_store.py", "trust_store_path"),
     ("package_approvals.py", "package_approvals_path"),
+    ("package_approvals.py", "approvals_path"),
+    ("server_approvals.py", "server_approvals_path"),
     ("env_store.py", "resolve_scope_path"),
     ("env_store.py", "resolve_project_root"),
     ("env_store.py", "scope_confinement"),
@@ -314,6 +316,19 @@ def _drive_package_approvals(home: Path, project: Path) -> Path:
     return unrelated
 
 
+def _drive_server_approvals(home: Path, project: Path) -> Path:
+    from pmcp import server_approvals
+    from pmcp.trust_store import TrustStoreError
+
+    unrelated = _plant(
+        home / ".config" / "pmcp" / "server_approvals.json",
+        b'{"version": 1, "records": []}\n',
+    )
+    with pytest.raises((OSError, TrustStoreError)):
+        server_approvals.approve_servers(["playwright"])
+    return unrelated
+
+
 def _drive_registry_cache(home: Path, project: Path) -> Path:
     from pmcp.manifest.registry import RegistryCache, save_registry_cache
 
@@ -348,6 +363,7 @@ DRIVERS: dict[tuple[str, str], Callable[[Path, Path], Path]] = {
     ("cli_commands/secrets.py", "run_secrets_sync"): _drive_secrets_sync,
     ("trust_store.py", "_write_store"): _drive_trust_store,
     ("package_approvals.py", "_write_store"): _drive_package_approvals,
+    ("server_approvals.py", "_write_store"): _drive_server_approvals,
     ("manifest/registry.py", "save_registry_cache"): _drive_registry_cache,
     ("cli.py", "_atomic_write_json"): _drive_setup,
 }
@@ -386,7 +402,8 @@ def test_a_missing_dotdot_link_never_lands_on_the_unrelated_file(
     unrelated = DRIVERS[caller](home, project)
     planted = (
         b'{"version": 1, "records": []}\n'
-        if caller == ("trust_store.py", "_write_store")
+        if caller
+        in (("trust_store.py", "_write_store"), ("server_approvals.py", "_write_store"))
         else UNRELATED
     )
     assert unrelated.read_bytes() == planted
@@ -401,6 +418,7 @@ def test_a_missing_dotdot_link_never_lands_on_the_unrelated_file(
 IDENTITY_MODULES = (
     "trust_store.py",
     "package_approvals.py",
+    "server_approvals.py",
     "env_store.py",
     "atomic_write.py",
     "project_consent.py",
@@ -483,6 +501,7 @@ EXISTENCE_MODULES = (
     "atomic_write.py",
     "trust_store.py",
     "package_approvals.py",
+    "server_approvals.py",
 )
 #: Config writers that live in larger modules: checked function by function.
 EXISTENCE_FUNCTIONS = {
@@ -706,6 +725,7 @@ OPENER_MODULES = (
     "atomic_write.py",
     "trust_store.py",
     "package_approvals.py",
+    "server_approvals.py",
     "env_store.py",
     # The singleton lock (Consiliency/pmcp#372 round 38: its folder was opened
     # with a raw os.open that Windows cannot do and a 0300 folder refuses).

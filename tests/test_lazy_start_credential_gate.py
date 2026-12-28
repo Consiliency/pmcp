@@ -65,7 +65,10 @@ from tests.test_secret_refs_487 import (  # noqa: F401 - fixtures
     host,
 )
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="posix spawns")
+pytestmark = [
+    pytest.mark.skipif(os.name != "posix", reason="posix spawns"),
+    pytest.mark.allow_servers("brightdata", "firecrawl", "filesystem"),
+]
 
 TOOL = "brightdata::search"
 _BRIGHT = {"command": "npx", "args": ["-y", "@brightdata/mcp"]}

@@ -102,19 +102,29 @@ class PackageApproval:
 
 
 def package_approvals_path(*, project_root: Path | None = None) -> Path:
-    """Where the store lives. Raises ``TrustStoreError`` if checkout-resident.
+    """Where the store lives. Raises ``TrustStoreError`` if checkout-resident."""
+    return approvals_path(
+        PACKAGE_APPROVALS_FILENAME, "Package approvals", project_root=project_root
+    )
+
+
+def approvals_path(
+    filename: str, label: str, *, project_root: Path | None = None
+) -> Path:
+    """Where the approval store *filename* lives, beside the trust store.
+    Raises ``TrustStoreError`` if checkout-resident.
 
     The directory is the trust store's, whose residency ``trust_store_path``
     checks. Writes follow a symlinked store's final link chain
     (``pmcp.atomic_write``), and reads always did, so where that chain lands is
     checked too -- found by the writer's own chain follower, judged by file
-    identity -- or a ``package_approvals.json`` linked into a judged checkout
+    identity -- or, say, a ``package_approvals.json`` linked into a judged checkout
     would be a checkout-resident store reached through its final component.
     """
     # Residency is judged against the reader's bound project too
     # (Consiliency/pmcp#372 round 17), never the working directory alone.
     also = (Path(project_root),) if project_root is not None else ()
-    path = trust_store_path(also=also).parent / PACKAGE_APPROVALS_FILENAME
+    path = trust_store_path(also=also).parent / filename
     try:
         if is_absent(path.parent):
             # A fresh install: no store, no link to follow. Judge where it will
@@ -141,7 +151,7 @@ def package_approvals_path(*, project_root: Path | None = None) -> Path:
         ) from exc
     try:
         refuse_checkout_resident(
-            target if fd is None else path, "Package approvals", dir_fd=fd, also=also
+            target if fd is None else path, label, dir_fd=fd, also=also
         )
     finally:
         if fd is not None:

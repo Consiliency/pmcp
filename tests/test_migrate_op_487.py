@@ -679,6 +679,7 @@ def test_the_gateway_lists_the_key_of_an_auto_started_catalog_server(
 
 
 @pytest.mark.parametrize("how", ["provision", "connect", "restart", "invoke", "start"])
+@pytest.mark.allow_servers("github-remote")
 def test_a_catalog_server_started_with_a_reference_sends_nothing(
     github: Host, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:

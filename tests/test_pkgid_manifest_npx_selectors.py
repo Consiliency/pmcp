@@ -320,8 +320,11 @@ def test_an_unplaceable_option_hostile_to_a_terminal_is_rendered_inert(
     assert "'--x<redacted>'" in decision.remedy
 
 
-def test_no_shipped_manifest_entry_is_undetermined(tmp_path: Path) -> None:
+def test_no_shipped_manifest_entry_is_undetermined(
+    tmp_path: Path, allow_servers: Any
+) -> None:
     """An operator who adds any denylist keeps every shipped server."""
+    allow_servers(*load_manifest().servers)
     policy = _policy(tmp_path, UNRELATED_DENYLIST)
     refused = {
         name: decision.remedy

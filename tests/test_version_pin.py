@@ -575,6 +575,7 @@ def _gateway(
 
 
 @pytest.mark.asyncio
+@pytest.mark.allow_servers("firecrawl")
 async def test_update_server_reports_a_materialised_pin_as_pinned(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1330,6 +1331,7 @@ def test_the_invalid_pin_text_is_true_with_sources_before_and_after_it(
 
 @pytest.mark.parametrize("cause", ["gateway-env-npm-config", "local-prefix"])
 @pytest.mark.asyncio
+@pytest.mark.allow_servers("firecrawl")
 async def test_a_pinned_server_reports_failed_when_npm_config_is_out_of_sight(
     cause: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

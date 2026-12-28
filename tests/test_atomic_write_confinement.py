@@ -558,6 +558,10 @@ CALL_SITES: dict[tuple[str, str, str], tuple[str, str]] = {
         "None",
         "beside trust.json, resolved and refused if checkout-resident",
     ),
+    ("server_approvals.py", "_write_store", "atomic_write"): (
+        "None",
+        "beside trust.json, resolved and refused if checkout-resident",
+    ),
     ("manifest/registry.py", "save_registry_cache", "atomic_write"): (
         "None",
         "$XDG_CACHE_HOME or ~/.cache, or a library caller's explicit path",

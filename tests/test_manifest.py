@@ -8,7 +8,7 @@ import json
 import logging
 import shutil
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -419,10 +419,11 @@ def test_a_remote_entry_names_no_package_that_npm_does_not_have() -> None:
     ],
 )
 def test_a_denylist_line_for_the_package_an_entry_ran_still_refuses_it(
-    name: str, package: str, tmp_path: Path
+    name: str, package: str, tmp_path: Path, allow_servers: Callable[..., None]
 ) -> None:
     from pmcp.provision_gate import manifest_refusal
 
+    allow_servers(name)
     path = tmp_path / "policy.yaml"
     server = load_manifest().servers[name]
     path.write_text(f"packages:\n  denylist: ['{package}']\n")

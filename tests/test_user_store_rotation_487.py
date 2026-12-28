@@ -42,6 +42,8 @@ from tests.test_tools import MockClientManager
 NAMESPACED = "BRIGHTDATA_API_TOKEN"
 LEGACY = "API_TOKEN"
 EXA = "EXA_API_KEY"
+#: Its key is the subject of most tests here, so it is allowed.
+pytestmark = pytest.mark.allow_servers("brightdata")
 KEYS = (
     NAMESPACED,
     LEGACY,
@@ -65,13 +67,14 @@ class Host:
 
 
 @pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_servers: Any) -> Host:
     base = Path(os.path.realpath(tmp_path))
     home = base / "home"
     (home / ".config" / "pmcp").mkdir(parents=True)
     root = base / "project"
     (root / ".git").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    allow_servers()
     monkeypatch.chdir(root)
     for key in KEYS:
         monkeypatch.delenv(key, raising=False)

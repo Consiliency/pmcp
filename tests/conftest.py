@@ -54,7 +54,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from pmcp import trust_store
+from pmcp import server_approvals, trust_store
 from pmcp.manifest import npm_resolver, package_identity, registry, version_checker
 from pmcp.manifest import loader as manifest_loader
 from pmcp.transport import http as transport_http
@@ -375,6 +375,31 @@ def isolate_cwd(
     isolated = tmp_path_factory.mktemp("cwd")
     monkeypatch.chdir(isolated)
     yield isolated
+
+
+@pytest.fixture(autouse=True)
+def allow_servers(
+    request: pytest.FixtureRequest, isolate_trust_store: None
+) -> Callable[..., None]:
+    """Allow marked catalog servers, as `pmcp trust approve-server` does.
+
+    The one way for a test to have such a server on. Autouse only so that
+    ``@pytest.mark.allow_servers("github")`` works on its own: without the mark
+    nothing is allowed. Request the fixture to allow one in the middle of a test.
+    A test or fixture that moves HOME calls it again, for the names in the mark.
+    """
+    marked = [
+        name
+        for mark in request.node.iter_markers("allow_servers")
+        for name in mark.args
+    ]
+
+    def allow(*names: str) -> None:
+        if marked or names:
+            server_approvals.approve_servers([*marked, *names])
+
+    allow()
+    return allow
 
 
 @pytest.fixture
