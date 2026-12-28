@@ -199,6 +199,7 @@ class InstallJob:
     process: asyncio.subprocess.Process | None = None
     error: str | None = None
     command: str = ""  # The command used (e.g., "uvx", "npx")
+    server_config: ServerConfig | None = field(default=None, repr=False)
     # What the spawned server was really started with, for the provider check,
     # kept until the handoff (Consiliency/pmcp#487 plan 3.8).
     spawn_evidence: SpawnEvidence | None = field(default=None, repr=False)
@@ -263,6 +264,7 @@ class JobManager:
             server_name=server_config.name,
             status="pending",
             command=install_cmd[0] if install_cmd else "",
+            server_config=server_config,
         )
         self._jobs[job_id] = job
 

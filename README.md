@@ -2972,6 +2972,11 @@ when the policy loads, because it could never match; the message says which entr
 such as `entry 2 of packages.denylist`. A project `.mcp-gateway-policy.yaml`
 can deny a package but cannot allow one the operator's policy does not.
 
+`gateway.refresh` keeps a discovered server running while its package is approved, the
+policy allows it and its keys are stored, and stops it otherwise: call it after you withdraw
+an approval. If your MCP config or the catalog also has a server of that name, the name
+stands for that one. A registration lasts until the gateway restarts.
+
 `gateway.update_server` never updates a discovered server, approved or not. To move
 one to a newer version, call `gateway.register_discovered_server` again with the
 same `server_name` and `package`, approve the version it resolves, then connect it.

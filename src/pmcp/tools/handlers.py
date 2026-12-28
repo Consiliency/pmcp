@@ -3436,8 +3436,28 @@ class GatewayTools:
             )
 
     def _manifest_refusal(self, server: ServerConfig) -> str | None:
-        """`manifest_refusal` under this gateway's policy."""
-        return manifest_refusal(server, self._policy_manager)
+        """`manifest_refusal` under this gateway's policy. A server that an agent
+        registered is judged as one, and never as a catalog server that is off."""
+        if server is not self._discovered_server_configs.get(server.name):
+            return manifest_refusal(server, self._policy_manager)
+        decision = evaluate_provision(
+            server,
+            self._discovered_server_identities.get(server.name),
+            source="discovered",
+            policy=self._policy_manager,
+        )
+        return None if decision.allowed else str(decision.remedy)
+
+    def _found_servers(
+        self,
+        manifest: Mapping[str, ServerConfig],
+        configs: list[ResolvedServerConfig],
+    ) -> dict[str, ServerConfig]:
+        """The servers that agents registered, without a name that the manifest or
+        the user's own ``configs`` define too: that is theirs."""
+        taken = {*manifest, *(config.name for config in configs)}
+        registered = self._discovered_server_configs.items()
+        return {name: entry for name, entry in registered if name not in taken}
 
     def _starting_configs(self) -> dict[str, ResolvedServerConfig]:
         """The config of each server start in flight, by server name."""
@@ -3524,9 +3544,18 @@ class GatewayTools:
             )
 
             def resolve(running: set[str]) -> StartupResolution:
+                # Of the servers that agents registered, only those that were
+                # started: a registration alone makes none startable.
+                started = {
+                    name: entry
+                    for name, entry in self._found_servers(
+                        manifest_servers, configs
+                    ).items()
+                    if name in running or self._client_manager.is_lazy_server(name)
+                }
                 return resolve_startup_configs(
                     configs,
-                    manifest_servers=manifest_servers,
+                    manifest_servers={**manifest_servers, **started},
                     enabled_auto_start=enabled_auto_start,
                     disabled_auto_start=disabled_auto_start,
                     provisioned_server_names=set(provisioned),
@@ -4317,7 +4346,7 @@ class GatewayTools:
 
         resolution = resolve_startup_configs(
             configured,
-            manifest_servers={**manifest, **discovered},
+            manifest_servers={**manifest, **self._found_servers(manifest, configured)},
             enabled_auto_start=enabled,
             disabled_auto_start=disabled,
             provisioned_server_names=provisioned,
@@ -7573,8 +7602,8 @@ class GatewayTools:
     def _start_tool(self, server_name: str) -> str:
         """The tool a reply names for starting ``server_name``.
 
-        ``gateway.provision`` cannot finish connecting a registered server: its
-        poll looks the server up in the manifest only.
+        For one that an agent registered it is ``gateway.connect_server``, which
+        needs no poll.
         """
         if server_name in self._discovered_server_configs:
             return "gateway.connect_server"
@@ -9443,9 +9472,14 @@ class GatewayTools:
         if not isinstance(evidence, SpawnEvidence):
             evidence = None
         try:
+            started: ServerConfig | None = getattr(job, "server_config", None)
+            registered = started and started.entry_origin == "discovered"
             # Build config from manifest
             manifest = self._read_manifest()
             server_config = manifest.get_server(job_server_name)
+            if started and registered:
+                self._refuse_if_replaced(started)
+                server_config = started
             if not server_config:
                 raise ValueError(f"Server '{job_server_name}' not found in manifest")
 
@@ -9464,6 +9498,14 @@ class GatewayTools:
                 server_config, self._project_root
             )
 
+            if registered:
+                # Policy, approval and keys may have changed during the install.
+                resolved_config, refusal = self._check_registered(
+                    resolved_config, running=True
+                )
+                if refusal is not None:
+                    raise _LazyStartRefused(refusal)
+
             # Adopt the process into ClientManager
             if evidence is None:
                 await self._client_manager.adopt_process(
@@ -9480,10 +9522,12 @@ class GatewayTools:
             job.process = None
             self._provision_finalized.add(job_id)
 
-            # Persist to provisioned registry so refresh() can reconnect it
-            self._register_provisioned_server(
-                job_server_name, credential_name(server_config)
-            )
+            # Persist to provisioned registry so refresh() can reconnect it. Not
+            # one that an agent registered: a registration ends with the gateway.
+            if not registered:
+                self._register_provisioned_server(
+                    job_server_name, credential_name(server_config)
+                )
 
             # Get the new tools
             tools = [
@@ -9519,8 +9563,12 @@ class GatewayTools:
         except Exception as e:
             # A typed credential failure (the user store became unreadable
             # during the install) is a state, not a crash: no traceback
-            # (Consiliency/pmcp#487).
-            if isinstance(e, (CredentialUnavailableError, MissingApiKeyError)):
+            # (Consiliency/pmcp#487). So is a refusal, whose message is complete:
+            # it can name commands to run.
+            refused = e.output.message if isinstance(e, _LazyStartRefused) else None
+            if refused is not None or isinstance(
+                e, (CredentialUnavailableError, MissingApiKeyError)
+            ):
                 logger.error(
                     f"Handoff failed for {job_server_name}: {exception_text(e)}"
                 )
@@ -9530,7 +9578,7 @@ class GatewayTools:
                     exc_info=safe_exc_info(e),
                 )
             job.status = "failed"
-            job.error = f"Handoff failed: {exception_text(e)}"
+            job.error = f"Handoff failed: {refused or exception_text(e)}"
             # The group, unconditionally (round 10): a refusal before
             # registration -- the leader exited during the handoff -- leaves
             # its descendants to this path alone; after ClientManager's own
@@ -9545,10 +9593,26 @@ class GatewayTools:
                 server=job_server_name,
                 status="failed",
                 progress=job_progress,
-                message=f"Failed to connect to '{job_server_name}': {self._sanitize_error(e)}",
+                message=f"Failed to connect to '{job_server_name}': "
+                f"{refused or self._sanitize_error(e)}",
                 output_tail=job_output_lines[-5:],
                 elapsed_seconds=elapsed,
-                error=self._sanitize_error(e),
+                error=refused or self._sanitize_error(e),
+            )
+
+    def _refuse_if_replaced(self, started: ServerConfig) -> None:
+        """Raise unless its name still stands for ``started``, which an agent
+        registered and an installation runs: the process is of no other server."""
+        name = started.name
+        if (
+            name in self._load_all_configured_servers()
+            or self._read_manifest().get_server(name) is not None
+            or self._discovered_server_configs.get(name) != started
+        ):
+            raise ValueError(
+                "this name stands for another server or package since the "
+                "installation started, so it was stopped. Start the server again "
+                "with gateway.connect_server."
             )
 
     async def _finalize_complete(
