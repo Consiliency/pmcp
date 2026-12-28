@@ -2520,7 +2520,7 @@ downstream in milliseconds, which is the unit MCP 2025-11-25 uses (`ttl: 300`
 reaches the server as `ttl: 300000`). The `ttl` and `poll_interval` of every
 task PMCP returns are converted back from the server's milliseconds to seconds,
 and may be fractional (`1500` ms is reported as `1.5`). A task's `raw` object
-keeps the values exactly as the server sent them. The returned downstream MCP
+keeps the server's own units; secrets in it are redacted. The returned downstream MCP
 task ID is then used with `gateway.tasks_list`, `gateway.tasks_get`,
 `gateway.tasks_result`, and `gateway.tasks_cancel`. Do not use PMCP request IDs
 from `gateway.list_pending` or `gateway.cancel` for tenant task operations.
