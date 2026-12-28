@@ -9471,6 +9471,7 @@ class GatewayTools:
         job.spawn_evidence = None
         if not isinstance(evidence, SpawnEvidence):
             evidence = None
+        refused: str | None = None
         try:
             started: ServerConfig | None = getattr(job, "server_config", None)
             registered = started and started.entry_origin == "discovered"
@@ -9504,6 +9505,7 @@ class GatewayTools:
                     resolved_config, running=True
                 )
                 if refusal is not None:
+                    refused = refusal.message
                     raise _LazyStartRefused(refusal)
 
             # Adopt the process into ClientManager
@@ -9565,7 +9567,6 @@ class GatewayTools:
             # during the install) is a state, not a crash: no traceback
             # (Consiliency/pmcp#487). So is a refusal, whose message is complete:
             # it can name commands to run.
-            refused = e.output.message if isinstance(e, _LazyStartRefused) else None
             if refused is not None or isinstance(
                 e, (CredentialUnavailableError, MissingApiKeyError)
             ):
