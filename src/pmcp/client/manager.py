@@ -104,6 +104,7 @@ from pmcp.client.sse_limits import (
     sse_limit_bytes,
     streamable_limit_kwargs,
 )
+from pmcp.prompt_content import admit_prompt_result, redact_prompt_result
 from pmcp.resource_routing import (
     ResolvedResource,
     ResourceReadRefused,
@@ -624,16 +625,16 @@ def effective_task_mode(
     requested and not `enabled: false`): the one derivation for `call_tool`
     and `gateway.invoke` (rev 17). Otherwise the answer is opaque data."""
     support = (tool_info.execution or {}).get("taskSupport")
-    if support == "required":
-        return True
+    return support == "required" or _task_asked_for(task)
+
+
+def _task_asked_for(task: TaskMetadataInput | dict[str, Any] | None) -> bool:
+    """Whether the caller asked for a task. `enabled: false` means no task,
+    the same as leaving `task` out."""
     if task is None:
         return False
-    parsed = (
-        task
-        if isinstance(task, TaskMetadataInput)
-        else TaskMetadataInput.model_validate(task)
-    )
-    return parsed.enabled
+    enabled = task.get("enabled") if isinstance(task, dict) else task.enabled
+    return enabled is not False
 
 
 def _task_candidate(result: Any) -> dict[str, Any] | None:
@@ -5171,12 +5172,19 @@ class ClientManager:
             # `drop_tasks=False`: the server is still connected, so its tracked
             # task records must survive a catalog refresh.
             self._remove_server_indexes(name, drop_tasks=False, kinds=refreshed)
+            # The counts move with the catalog, as at connect: `gateway.health`
+            # reports them.
+            status = managed.status
             if usable["tools"] and tools is not None:
-                self._index_tools(name, tools, parsed=parsed_tools)
+                status.tool_count = self._index_tools(name, tools, parsed=parsed_tools)
             if usable["resources"] and resources is not None:
-                self._index_resources(name, resources, parsed=parsed_resources)
+                status.resource_count = self._index_resources(
+                    name, resources, parsed=parsed_resources
+                )
             if usable["prompts"] and prompts is not None:
-                self._index_prompts(name, prompts, parsed=parsed_prompts)
+                status.prompt_count = self._index_prompts(
+                    name, prompts, parsed=parsed_prompts
+                )
         finally:
             depth = self._catalog_suppressed.get(name, 1) - 1
             if depth > 0:
@@ -8311,7 +8319,7 @@ class ClientManager:
         managed = self._clients.get(tool_info.server_name)
         adapter = self._modern_adapter_for(tool_info.server_name)
         if adapter is not None:
-            if task is not None:
+            if _task_asked_for(task):
                 # The Tasks route is disabled in this slice: no dispatch.
                 raise AdapterRefused("unqualified_route")
             result = await self._modern_dispatch(
@@ -8337,7 +8345,7 @@ class ClientManager:
             )
 
         support = self._tool_task_support(tool_info)
-        asked = task is not None or support == "required"
+        asked = effective_task_mode(tool_info, task)
         if asked and support == "forbidden":
             raise RuntimeError(f"Tool {tool_id} does not support MCP task execution")
         if asked and not self._server_supports_tasks(managed):
@@ -8350,7 +8358,7 @@ class ClientManager:
         if trace_meta:
             params["_meta"] = {**params.get("_meta", {}), **trace_meta}
         requestor_context: dict[str, Any] | None = None
-        task_requested = effective_task_mode(tool_info, task)
+        task_requested = asked
         if task_requested:
             parsed_task = (
                 task
@@ -8878,7 +8886,12 @@ class ClientManager:
         arguments: dict[str, str] | None = None,
         timeout_ms: int = 30000,
     ) -> Any:
-        """Get a prompt from a downstream server."""
+        """Get a prompt from a downstream server.
+
+        Its base64 payloads are checked as the blobs of a resource read are
+        (`admit_prompt_result`) and returned unchanged; registered secrets are
+        redacted in the rest.
+        """
         prompt_info = self.get_prompt_info(prompt_id)
         if not prompt_info:
             raise ValueError(f"Unknown prompt: {prompt_id}")
@@ -8891,7 +8904,8 @@ class ClientManager:
             result = await self._modern_dispatch(
                 adapter, "prompts/get", modern_params, timeout_ms
             )
-            return redact_registered_in(result)
+            await admit_prompt_result(result)
+            return redact_prompt_result(result)
 
         managed = self._clients.get(prompt_info.server_name)
         if (
@@ -8917,8 +8931,8 @@ class ClientManager:
             timeout_ms=timeout_ms,
         )
         result = self._guard_result(managed, "prompts/get", result)
-
-        return redact_registered_in(result)
+        await admit_prompt_result(result)
+        return redact_prompt_result(result)
 
     def get_tool(self, tool_id: str) -> ToolInfo | None:
         """Get tool info by ID: the shared catalog, or the calling

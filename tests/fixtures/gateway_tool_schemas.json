@@ -364,7 +364,7 @@
       "properties": {
        "enabled": {
         "default": true,
-        "description": "Run as an MCP task. The call fails if the tool or server does not support tasks; leave out `task` for a normal call",
+        "description": "Run as an MCP task. The call fails if the tool or server does not support tasks; false, or no `task`, is a normal call",
         "type": "boolean"
        },
        "metadata": {
