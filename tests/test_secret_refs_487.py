@@ -21,6 +21,7 @@ import os
 import stat
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,9 +37,12 @@ from pmcp.manifest.installer import build_install_child_env, resolve_install_sec
 from pmcp.manifest.loader import load_manifest
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
-pytestmark = pytest.mark.skipif(
-    os.name != "posix", reason="secret references are POSIX-only (plan 3.1)"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        os.name != "posix", reason="secret references are POSIX-only (plan 3.1)"
+    ),
+    pytest.mark.allow_servers("brightdata"),
+]
 
 TOKEN = "ops_" + "T0k3n" * 12  # fake service-account token
 NAMESPACED = "BRIGHTDATA_API_TOKEN"
@@ -143,7 +147,11 @@ def _private_dir(path: Path) -> Path:
 
 
 @pytest.fixture
-def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
+def host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_servers: Callable[..., None],
+) -> Host:
     base = Path(os.path.realpath(tmp_path))
     base.chmod(0o700)
     home = base / "home"
@@ -151,6 +159,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     root = base / "project"
     (root / ".git").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    allow_servers()
     monkeypatch.chdir(root)
     # The runner's own proxy and CA variables would reach op legitimately
     # (operator-supplied); the env tests assume none (#499 r1 F4).

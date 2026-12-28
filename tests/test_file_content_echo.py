@@ -517,6 +517,10 @@ _REVIEWED: dict[tuple[str, str, str], str] = {
         "the operator's own package-approval store: names and versions are "
         "re-validated when it is read (`_read_store_and_stale`)" + _WRAPPED
     ),
+    ("cli.py", "_run_trust_list_servers", "print"): (
+        "the operator's own server-approval store: a date is parsed when it is "
+        "read, and a name is shown through `operator_safe`" + _WRAPPED
+    ),
     ("package_approvals.py", "_read_store_and_stale", "logger.warning"): (
         "a stale record of the operator's own package-approval store, which "
         "pmcp wrote; its name passed the package-name check, and the line is "

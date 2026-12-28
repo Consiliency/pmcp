@@ -879,6 +879,8 @@ class StartRefusal(str):
     `SupersededEntry` is; ``auth_state`` is what a tool answers with."""
 
     auth_state: Literal["policy_denied", "unknown"] = "unknown"
+    #: What allows a server its user has not turned on (`ServerOff`).
+    approve_command: str | None = None
 
 
 class _StartDenied(Exception):

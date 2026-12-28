@@ -182,6 +182,10 @@ class Box:
         return answer
 
 
+#: Which key these two get is the subject here, so they are allowed.
+pytestmark = pytest.mark.allow_servers("square", "line")
+
+
 @pytest.fixture
 def box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Box:
     names = {name for server in SERVERS.values() for name in server[:2]}

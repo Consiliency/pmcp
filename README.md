@@ -1225,6 +1225,44 @@ gateway.provision({ server_name: "github" })
 If the result has `status: "started"`, poll `gateway.provision_status` with its
 `job_id`. To store the key without restarting PMCP, use `gateway.auth_connect`.
 
+## Some Catalog Servers Are Off Until You Allow Them
+
+pmcp's catalog marks the servers that can send something in your name, spend money, change
+or delete your data, or reach widely into your computer: for example `playwright`, `github`,
+`slack` and `stripe`. Each of them stays off until you allow it once:
+
+```bash
+pmcp trust approve-server playwright github   # one or more names
+pmcp trust list-servers                       # which are on and which are off
+pmcp trust revoke-server github               # then gateway.refresh, or restart pmcp
+```
+
+`approve-server` prints what each server can do. It works at once, without a restart, and for
+every version of the server. The other catalog servers, such as `context7`, need no approval.
+
+- **Agents:** when an agent asks for a server that is off, the answer says what the server can
+  do and which command turns it on, and tells the agent not to run it. It also has the fields
+  `refusal_reason: "server_not_allowed"` and `approve_command`. `gateway.catalog_search` still
+  lists the server, with `needs_user_approval: true`.
+- **Your own entries are on.** A server with a `command` or `url`, or other settings, in your
+  user MCP config or `-c` file, or with a whole entry in your own manifest overlay, needs no
+  approval. An empty entry (`{}`), or an overlay that only sets a variable or a version, does
+  not turn a server on.
+- **Project files** turn a server on only once you approve the file with `pmcp trust approve`,
+  which prints the servers of this kind that it finds in the file.
+- **What does not turn a server on:** `autoStart`, a `servers.allowlist` or
+  `packages.allowlist`, a key that pmcp finds, or a server that was provisioned before. A
+  `servers.denylist` or `packages.denylist` wins over an approval.
+- **A server that runs** when you revoke it stops at the next `gateway.refresh` or restart.
+
+The answers are in `~/.config/pmcp/server_approvals.json`. There is one such file for each
+account on the computer, and it counts for every client of a gateway that runs as this account.
+If pmcp cannot use the file, because it is damaged, lies in a project checkout, or belongs to
+or can be written by another user, all these servers are off, and `pmcp trust list-servers`
+says why. In a container or in CI, run the command during setup with the `HOME` the gateway
+has. An agent with a shell under your account can run the command too, so also limit
+[what such an agent may do](SECURITY.md).
+
 ## Optional Eager Startup
 
 Packaged manifest servers do not start automatically. They are lazy by default:
@@ -1239,6 +1277,10 @@ To eagerly start a server every time PMCP starts, list it in top-level
   "mcpServers": {}
 }
 ```
+
+`playwright` also needs your approval, `pmcp trust approve-server playwright`
+([why](#some-catalog-servers-are-off-until-you-allow-them)). Without it pmcp skips the server
+with the reason `not_allowed`.
 
 Common opt-in choices:
 
@@ -1255,7 +1297,7 @@ Startup policy decisions are visible through `gateway.health` and live
 |-------|---------|
 | `startup_policy` | `eager`, `lazy`, `skipped`, or `unknown` |
 | `startup_source` | Resolver source such as `project`, `user`, `manifest`, `configured`, or `auto_start` |
-| `startup_skip_reason` | Machine-readable skip reason such as `policy_denied`, `missing_auth`, or `unknown_auto_start` |
+| `startup_skip_reason` | Machine-readable skip reason such as `policy_denied`, `not_allowed`, `missing_auth`, or `unknown_auto_start` |
 | `startup_env_var` | Required environment variable name for missing-auth skips |
 | `auth_state` | Machine-readable downstream auth state such as `missing_auth`, `credential_rejected`, `insufficient_scope`, `elicitation_required`, or `policy_denied` |
 | `next_step` | Non-secret suggested next action when an auth state needs operator action |
@@ -2871,7 +2913,8 @@ or an automatic reconnect) until one of these holds:
   Then provision again. The approval covers that one version: a registration that
   resolves to a newer version needs a new approval.
 - **The operator's policy allowlists the package name** under
-  `packages.allowlist`, as in the example above.
+  `packages.allowlist`, as in the example above. That does not cover the package of a
+  catalog server that is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them).
 
 A `packages.denylist` match refuses the package in every case, including when an
 approval is recorded; such a refusal reports `auth_state="policy_denied"`, and
@@ -2893,8 +2936,9 @@ Names that start with `NPM_CONFIG_`, `NODE_`, `COREPACK_`, `YARN_`, `PNPM_` or
 credential-shaped, because they change what `npx` fetches or how it runs. Configure
 a server that needs any other variable in `.mcp.json` instead.
 
-Manifest-backed and `.mcp.json` servers need no approval and keep their env var
-rules. The one exception is the denylist: a `packages.denylist` entry also refuses
+`.mcp.json` servers need no package approval and keep their env var rules. Neither do
+manifest-backed servers, though [some of them](#some-catalog-servers-are-off-until-you-allow-them)
+are off until you allow them. Beside that there is the denylist: a `packages.denylist` entry also refuses
 a **manifest-backed** server whose package it names: in its `package` field, or in its
 command or install command. pmcp reads these commands:
 
@@ -3125,6 +3169,9 @@ pmcp trust revoke /abs/path/to/project/.mcp.json
 pmcp trust approve-package @acme/example-server@1.4.2  # a discovered package, one exact version
 pmcp trust list-packages
 pmcp trust revoke-package @acme/example-server         # every version, or name@version for one
+pmcp trust approve-server playwright                   # a catalog server that is off until you allow it
+pmcp trust list-servers
+pmcp trust revoke-server playwright
 ```
 
 ### Gateway options and environment variables

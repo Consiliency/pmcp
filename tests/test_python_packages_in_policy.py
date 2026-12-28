@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -240,8 +240,9 @@ def _python_servers() -> dict[str, ServerConfig]:
 
 @pytest.mark.parametrize("name", sorted(_python_servers()))
 def test_every_catalog_uvx_server_is_stopped_by_its_package(
-    tmp_path: Path, name: str
+    tmp_path: Path, allow_servers: Callable[..., None], name: str
 ) -> None:
+    allow_servers(name)
     server = _python_servers()[name]
     read = uv_tool_requirements(server.command, list(server.args))
     assert read is not None and read[1] is None and len(read[0]) == 1
@@ -259,7 +260,10 @@ def test_every_catalog_uvx_server_is_stopped_by_its_package(
     assert refusal("nothing-of-this-name") is None
 
 
-def test_an_allowlist_stops_no_catalog_server(tmp_path: Path) -> None:
+def test_an_allowlist_stops_no_catalog_server(
+    tmp_path: Path, allow_servers: Callable[..., None]
+) -> None:
+    allow_servers(*load_manifest().servers)
     policy = _policy(tmp_path, ALLOW_OTHER)
     for server in load_manifest().servers.values():
         assert manifest_refusal(server, policy) is None

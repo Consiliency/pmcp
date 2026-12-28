@@ -450,12 +450,18 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 #### Identity, not labels
 
 - A discovered server is provisioned only after its package is resolved to a concrete registry entry, pinned to an exact version, and either approved by identity or named in the operator policy's `packages.allowlist`, never by the name its configuration gives it [C-01].
-- Default-deny holds for a discovered server across `provision`, `connect`, `restart` and `update`, while a manifest-backed server provisions unchanged [C-02].
+- Default-deny holds for a discovered server across `provision`, `connect`, `restart` and `update`, while an unmarked manifest-backed server provisions unchanged [C-02].
 - A `packages.denylist` entry outranks an operator approval, so a package the operator trusted is still refused when policy denies it [C-03].
 - An approved pin still refuses an unpinned argv, so an approved server whose command is a bare `npx -y pkg` cannot re-resolve a floating version at spawn [C-04].
 - An agent-supplied package-manager variable is part of a package's identity and is refused at registration and at `auth_connect` for a discovered server [C-05].
 - The install argv is logged before the spawn with credentials redacted and the package identity left intact [C-06].
 - A denylisted manifest package is refused at every spawning door, `autoStart` at launch and at `gateway.refresh` and the description refresh included, and so is one named only by its install argv, selected by an `npx` option, or run by `uvx` or `uv tool run` [C-07].
+
+#### Catalog servers that need the user's answer
+
+- A catalog server that the shipped manifest marks as able to send, spend, delete or reach widely into the computer starts at no spawning door until the user has allowed it with `pmcp trust approve-server`, and a denylist outranks that answer [C-42].
+- No policy allowlist, `autoStart` entry, provisioning record, unapproved project file, overlay patch or registered server with the package of a marked one stands in for that answer [C-43].
+- An approval file that is unreadable, malformed, in a checkout, or owned or writable by another user allows nothing [C-44].
 
 #### Consent for repository-supplied configuration
 
@@ -470,7 +476,7 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 - A record marked denied is never treated as approved, and an absent record refuses [C-16].
 - A checkout-set `PMCP_MANIFEST_PATH`, `PMCP_CONFIG` or `PMCP_POLICY` is refused by provenance at both the startup and runtime doors, while an override the operator exported into their own shell still applies [C-17].
 - Keys that a `.env` load introduced, and credentials pmcp itself put into its environment, are stripped from every spawned server wherever the gateway runs; a name a project store merely lists strips nothing, so the operator's own exported value survives; and a server's own declared credential still resolves [C-18].
-- A fresh operator with no approval store and no project files provisions, connects and restarts a manifest-backed server unchanged, consults no consent gate, and sees no new startup warning [C-19].
+- A fresh operator with no approval store and no project files provisions, connects and restarts an unmarked manifest-backed server unchanged, consults no consent gate, and sees no new startup warning [C-19].
 - Every refusal across the consent, provision and feedback gates carries a non-empty remedy that is runnable as printed, names only `pmcp` verbs the CLI dispatches, and renders a path holding a space or shell metacharacters inert [C-20].
 - Setting the startup policy carries an operator's prior content-keyed approval of the project `.mcp.json` forward onto the exact bytes the edit writes, keyed on the opened descriptor's verified identity — the resolved key is accepted only when it names the same file (`st_dev`, `st_ino`) the descriptor holds open — and never records an approval for a file that was not already approved [C-28].
 
@@ -489,7 +495,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 
 #### Limitations
 
-- **Limitation.** The approval stores reserve a denied decision that nothing shipped writes: the CLI dispatches `approve`, `list`, `revoke`, `approve-package`, `list-packages` and `revoke-package`, and no verb records a denial [C-26].
+- **Limitation.** The approval stores reserve a denied decision that nothing shipped writes: the CLI dispatches `approve`, `list`, `revoke`, `approve-package`, `list-packages`, `revoke-package`, `approve-server`, `list-servers` and `revoke-server`, and no verb records a denial [C-26].
+- **Limitation.** An agent that has a shell of its own under the user's account can run `pmcp trust approve-server` or edit the approval file, so the mark on catalog servers stops an agent that works through the gateway and not one that also controls the account; one answer counts for every client of a gateway under that account, and a program that embeds `ClientManager` without the gateway tools has no such check [C-45].
 - **Limitation.** An operator approval binds no integrity digest, because the CLI records it as none, so the pin is a name and a version and not the bytes the registry serves [C-27].
 - **Limitation.** For a server name in neither the manifest nor the discovered table, `auth_connect` admits a credential-shaped override whose value is written to a gateway-managed store and inherited by no spawned server, though the gateway process itself holds it [C-29].
 - **Limitation.** No per-socket timeout bounds a whole request, so a feedback worker abandoned by a cancelled handler can outlive it, although it is forbidden to send by then [C-30].
@@ -545,6 +552,10 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 | C-39 | guarantee | `tests/test_mcp_annotation_trust.py::test_default_filtering_preserved_low_unverified`, `tests/test_mcp_annotation_trust.py::test_strict_floors_live_and_cached_low`, `tests/test_mcp_annotation_trust.py::test_search_describe_agree`, `tests/test_mcp_annotation_trust.py::test_trust_never_overrides_policy_denial` |
 | C-40 | guarantee | `tests/test_mcp_annotation_trust.py::test_strict_env_rejects_nonoperator_sources`, `tests/test_mcp_annotation_trust.py::test_strict_env_invalid_operator_input_is_value_free`, `tests/test_mcp_annotation_trust.py::test_strict_env_loaded_files_are_not_operator_exports` |
 | C-41 | guarantee | `tests/test_mcp_annotation_trust.py::test_operator_trust_restores_low_only_for_effective_definition`, `tests/test_mcp_annotation_trust.py::test_project_shadow_cannot_inherit_operator_trust`, `tests/test_mcp_annotation_trust.py::test_manifest_and_provisioning_cannot_supply_trust`, `tests/test_mcp_annotation_trust.py::test_cached_operator_spoof_is_not_authority`, `tests/test_mcp_annotation_trust.py::test_destructive_wins` |
+| C-42 | guarantee | `tests/test_server_approval.py::test_a_start_by_name`, `tests/test_server_approval.py::test_an_update_probe`, `tests/test_server_approval.py::test_the_first_call_a_reconnect_and_an_adoption`, `tests/test_server_approval.py::test_auto_start_at_launch`, `tests/test_server_approval.py::test_gateway_refresh_starts_it_once_allowed_and_stops_it_once_revoked`, `tests/test_server_approval.py::test_pmcp_refresh`, `tests/test_server_approval.py::test_a_denylist_wins_over_an_approval` |
+| C-43 | guarantee | `tests/test_server_approval.py::test_no_allowlist_is_an_approval`, `tests/test_server_approval.py::test_auto_start_and_a_provisioned_record_turn_nothing_on`, `tests/test_server_approval.py::test_a_whole_entry_of_a_project_is_on_only_once_the_file_is_approved`, `tests/test_server_approval.py::test_an_entry_in_a_config_file`, `tests/test_server_approval.py::test_a_patch_in_an_overlay_turns_nothing_on`, `tests/test_server_approval.py::test_a_registered_server_with_the_package_of_a_marked_one` |
+| C-44 | guarantee | `tests/test_server_approval.py::test_a_malformed_file_turns_nothing_on`, `tests/test_server_approval.py::test_a_file_others_can_write_turns_nothing_on`, `tests/test_server_approval.py::test_a_file_of_another_user_turns_nothing_on`, `tests/test_server_approval.py::test_something_that_is_no_file_turns_nothing_on_and_does_not_hang`, `tests/test_server_approval.py::test_a_file_in_a_checkout_turns_nothing_on` |
+| C-45 | limitation | — |
 <!-- CLAIM-LEDGER: END -->
 <!-- TRUST-MODEL-CLAIMS: END -->
 

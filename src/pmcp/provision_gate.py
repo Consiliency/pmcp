@@ -11,13 +11,18 @@ resolved identity instead, and on nothing the agent can relabel.
 1. the composed package policy says ``"denied"`` -> deny (``denied``) -- for
    the resolved identity, or, for a manifest lookup (which has none), for any
    npm or Python package name the trusted manifest config names;
-2. the config came from the shipped manifest -> allow (``manifest_backed``);
+2. the config came from a manifest lookup: if pmcp's own catalog marks it as
+   able to send, spend, delete or reach widely into the computer (``risk``) and
+   the user has not allowed it (`pmcp.server_approvals`) -> deny
+   (``server_not_allowed``); else allow (``manifest_backed``);
 3. no usable identity -> deny (``unresolvable_identity``);
 4. the argv does not run exactly ``name@resolved_version`` -> deny
    (``unpinned_configured_argv``);
 5. an operator approval is recorded for the identity -> allow
    (``package_approved``);
-6. the composed package policy says ``"allowed"`` -> allow (``policy_allowed``);
+6. the composed package policy says ``"allowed"`` -> allow (``policy_allowed``),
+   but not for the package of a marked catalog server that is off: a policy
+   pattern is no answer to "may this server run", and an agent registers it;
 7. anything else, ``"unspecified"`` included -> deny (``not_approved``);
 8. any exception along the way -> deny.
 
@@ -38,11 +43,12 @@ import logging
 import re
 import shlex
 from dataclasses import dataclass
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal
 
 from pmcp.argument_errors import exception_text
 from pmcp.package_approvals import is_package_approved
+from pmcp.server_approvals import server_approvals
 from pmcp.uv_command import (
     PACKAGE_RUNNERS,
     is_package_runner,
@@ -73,6 +79,7 @@ ProvisionSource = Literal["manifest", "configured", "discovered"]
 PROVISION_REASONS = frozenset(
     {
         "denied",
+        "server_not_allowed",
         "manifest_backed",
         "unresolvable_identity",
         "unpinned_configured_argv",
@@ -83,6 +90,7 @@ PROVISION_REASONS = frozenset(
 )
 
 APPROVE_PACKAGE_COMMAND = "pmcp trust approve-package"
+APPROVE_SERVER_COMMAND = "pmcp trust approve-server"
 
 #: Flags that may precede the package in a pinned `npx` argv. An allowlist, and
 #: short on purpose: `-p`/`--package` installs a *second* package before the
@@ -128,6 +136,17 @@ class ProvisionDecision:
     identity: PackageIdentity | None
 
 
+class ServerOff(str):
+    """What an agent is told about a marked server its user has not allowed.
+
+    A type, so that the text keeps its reason and its command on the way through
+    the answers that carry it.
+    """
+
+    refusal_reason = "server_not_allowed"
+    approve_command: str
+
+
 def operator_safe(value: str) -> str:
     """Render an agent- or registry-controlled value for an operator's terminal.
 
@@ -150,6 +169,56 @@ def approve_package_command(identity: PackageIdentity) -> str:
     return (
         f"{APPROVE_PACKAGE_COMMAND} "
         f"{operator_safe(f'{identity.name}@{identity.resolved_version}')}"
+    )
+
+
+def server_off(
+    server: ServerConfig, *, project_root: Path | None = None
+) -> ServerOff | None:
+    """THE rule for marked servers: the refusal of a manifest server that pmcp's
+    catalog marks and the user has not allowed, else ``None``.
+
+    Only the shipped catalog sets ``risk``, so a whole entry in an overlay,
+    which only the user's own files or an approved one can hold, has none.
+    Approvals that cannot be read allow nothing.
+    """
+    if server.risk is None or not server.risk.can:
+        return None
+    unusable = ""
+    try:
+        if server.name in server_approvals(project_root=project_root):
+            return None
+    except Exception:  # noqa: BLE001 -- fail closed
+        unusable = (
+            " pmcp cannot use its list of allowed servers at the moment; the "
+            "command says why."
+        )
+    name = operator_safe(server.name)
+    command = f"{APPROVE_SERVER_COMMAND} {name}"
+    off = ServerOff(
+        f"{name} is off. {server.risk.why} Only the user can turn it on.{unusable} "
+        "Ask them to run this in their own terminal, then try again: "
+        f"`{command}`. Do not run this command yourself."
+    )
+    off.approve_command = command
+    return off
+
+
+def marked_catalog_server(entry: ServerConfig) -> ServerConfig | None:
+    """The marked server of pmcp's own catalog that *entry* is, by its name, its
+    address or a package it runs, else ``None``."""
+    from pmcp.manifest.loader import shipped_servers
+
+    marked = {n: s for n, s in shipped_servers().items() if s.risk and s.risk.can}
+    packages = set(_manifest_packages(entry).names)
+    return marked.get(entry.name) or next(
+        (
+            server
+            for server in marked.values()
+            if (server.url and entry.url == server.url)
+            or packages.intersection(_manifest_packages(server).names)
+        ),
+        None,
     )
 
 
@@ -617,8 +686,12 @@ def _evaluate(
         if manifest_remedy is not None:
             return _deny("denied", manifest_remedy, identity)
 
-    # (2) Only a manifest LOOKUP exempts; nothing on the config can claim it.
+    # (2) Only a manifest LOOKUP exempts; nothing on the config can claim it. A
+    # marked server needs the user's answer first.
     if source == "manifest":
+        off = server_off(server_config, project_root=policy.project_root)
+        if off is not None:
+            return _deny(off.refusal_reason, off, identity)
         return _allow("manifest_backed", identity)
 
     # (3) Nothing resolvable, nothing to approve.
@@ -641,7 +714,12 @@ def _evaluate(
 
     # (6) The policy names it. Only the exact verdict "allowed" grants.
     if verdict == "allowed":
-        return _allow("policy_allowed", identity)
+        marked = marked_catalog_server(server_config)
+        if (
+            marked is None
+            or server_off(marked, project_root=policy.project_root) is None
+        ):
+            return _allow("policy_allowed", identity)
 
     # (7) "unspecified" is not permission.
     return _deny("not_approved", approve_package_command(identity), identity)
@@ -690,7 +768,7 @@ def manifest_refusal(server_config: ServerConfig, policy: PolicyManager) -> str 
 
     `evaluate_provision` for the starts no caller names -- at launch, at
     ``gateway.refresh`` and for a description refresh. The answer is the
-    decision's remedy.
+    decision's remedy, a `ServerOff` when the user has not allowed the server.
     """
     decision = evaluate_provision(server_config, None, source="manifest", policy=policy)
     if decision.allowed:

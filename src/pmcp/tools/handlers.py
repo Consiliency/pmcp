@@ -223,10 +223,12 @@ from pmcp.prompt_content import (
 from pmcp.provision_gate import (
     ProvisionDecision,
     ProvisionSource,
+    ServerOff,
     evaluate_provision,
     manifest_refusal,
     npx_selected_command,
     operator_safe,
+    server_off,
 )
 from pmcp.redaction_additive import REDACTED
 from pmcp.resource_routing import listed_resource_uris
@@ -286,6 +288,7 @@ from pmcp.types import (
     SearchRegistryResult,
     ServerHealthInfo,
     ServerStatusEnum,
+    StartupPolicyDiagnostic,
     StartupPolicyOperation,
     StartupPolicyOutput,
     StartupPolicyPreview,
@@ -445,6 +448,8 @@ def _package_refusal(
     match; every other refusal is a missing operator decision or an unusable
     identity, not a policy verdict, so it reports ``unknown``.
     """
+    if isinstance(decision.remedy, ServerOff):
+        return decision.remedy, "unknown"
     summary = _PROVISION_REFUSAL_SUMMARY.get(
         decision.reason, "the provisioning gate refused it."
     )
@@ -1321,6 +1326,8 @@ class GatewayTools:
             self._load_provisioned_registry()
         )
         self._startup_observations: StartupObservationSnapshot = {}
+        #: Marked servers that were asked for and are, or were, off.
+        self._refused_off: set[str] = set()
         # The modern-peer definition last delivered to the client manager's
         # ``on_modern_config_changed`` (IF-M2); ``None`` until an accepted
         # refresh delivers one.
@@ -1828,7 +1835,7 @@ class GatewayTools:
             active_task_count=active_tasks,
             cancelled_task_count=tasks.cancelled,
             skipped_task_count=tasks.skipped,
-            message=str(refusal),
+            message=refusal,
             errors=[str(refusal)],
             auth_state=refusal.auth_state,
         )
@@ -1930,7 +1937,8 @@ class GatewayTools:
             run, command, args = config.config, "", list[str]()
             if isinstance(run, LocalMcpServerConfig):
                 command, args = run.command, run.args
-            judged = ServerConfig(name, "", [], {}, command, args)
+            # With the mark of what was registered: the entry may have changed.
+            judged = ServerConfig(name, "", [], {}, command, args, risk=config.risk)
         decision = evaluate_provision(
             judged,
             self._discovered_server_identities.get(name)
@@ -1939,7 +1947,37 @@ class GatewayTools:
             source=source,
             policy=self._policy_manager,
         )
-        return None if decision.allowed else _package_refusal(verb, name, decision)
+        return None if decision.allowed else self._note_refusal(verb, name, decision)
+
+    def _note_refusal(
+        self, verb: str, name: str, decision: ProvisionDecision
+    ) -> tuple[str, AuthState]:
+        """`_package_refusal`, noted for ``gateway.health`` if the server is off."""
+        if isinstance(decision.remedy, ServerOff):
+            self._refused_off.add(name)
+        return _package_refusal(verb, name, decision)
+
+    def _server_off(
+        self, name: str, configured: Mapping[str, ResolvedServerConfig]
+    ) -> ServerOff | None:
+        """What to tell an agent about ``name`` if it is a marked server that the
+        user has not allowed. One in their own ``configured`` entries is on."""
+        entry = None if name in configured else self._read_manifest().get_server(name)
+        root = self._policy_manager.project_root
+        return None if entry is None else server_off(entry, project_root=root)
+
+    def _off_in_use(self) -> dict[str, ServerOff]:
+        """The marked servers somebody wanted to start and that are off now:
+        never every marked one."""
+        wanted = self._refused_off | {
+            name
+            for name, seen in self._startup_observations.items()
+            if seen.startup_skip_reason == StartupSkipReason.NOT_ALLOWED.value
+        }
+        wanted = {n for n in wanted if not self._client_manager.is_server_online(n)}
+        configured = self._load_all_configured_servers() if wanted else {}
+        offs = {name: self._server_off(name, configured) for name in wanted}
+        return {name: off for name, off in offs.items() if off is not None}
 
     def start_refusal(self, config: ResolvedServerConfig) -> StartRefusal | None:
         """`ClientManager.set_start_check`: why the policy forbids a start."""
@@ -1955,6 +1993,7 @@ class GatewayTools:
         refusal = StartRefusal(found[0])
         if found[1] == "policy_denied":
             refusal.auth_state = "policy_denied"
+        refusal.approve_command = getattr(found[0], "approve_command", None)
         return refusal
 
     def _check_registered_now(
@@ -2295,7 +2334,9 @@ class GatewayTools:
                 requires_api_key, env_var, env_instructions = (
                     self._get_server_env_metadata(name, manifest, configured_servers)
                 )
-                startable = self._held_entry(name, configured_servers) is None
+                off = self._server_off(name, configured_servers)
+                held = self._held_entry(name, configured_servers) is not None
+                startable = off is None and not held
                 candidate = CapabilityCandidate(
                     name=name,
                     candidate_type="server",
@@ -2312,6 +2353,8 @@ class GatewayTools:
                     provision_tool="gateway.provision" if startable else None,
                     request_capability_tool="gateway.request_capability",
                     auth_tool="gateway.auth_connect" if startable else None,
+                    needs_user_approval=off is not None,
+                    approve_command=off and off.approve_command,
                     **manifest_candidate_fields(server),
                 )
             except Exception as exc:
@@ -2461,10 +2504,19 @@ class GatewayTools:
         # (no cached tools) so agents can provision them directly (#78).
         manifest_candidates: list[CapabilityCandidate] = []
         if parsed.include_offline and parsed.query and not scoped_advisor:
+            configured_servers = self._load_configured_servers()
+            # Also one that is off, whose cached tools are listed: its candidate
+            # says who can turn it on.
+            represented_servers = {
+                name
+                for name in represented_servers
+                if self._client_manager.is_server_online(name)
+                or self._server_off(name, configured_servers) is None
+            }
             manifest_candidates = self._manifest_candidates_for_query(
                 parsed.query,
                 manifest=self._read_manifest(),
-                configured_servers=self._load_configured_servers(),
+                configured_servers=configured_servers,
                 exclude_servers=represented_servers,
                 limit=min(5, parsed.limit),
             )
@@ -2821,7 +2873,10 @@ class GatewayTools:
                             refused.code,
                             message=refusal.message,
                             # That code's own advice is to look for the tool.
-                            suggestion=refusal.next_step
+                            # An off server's needs no other text than its own.
+                            suggestion="Ask the user to turn the server on"
+                            if refusal.approve_command
+                            else refusal.next_step
                             if refused.code == ErrorCode.E301_TOOL_NOT_FOUND
                             else None,
                             tool_id=parsed.tool_id,
@@ -2848,6 +2903,8 @@ class GatewayTools:
                             truncated=False,
                             raw_size_estimate=0,
                             errors=[error.model_dump_json()],
+                            refusal_reason=refusal.refusal_reason,
+                            approve_command=refusal.approve_command,
                             missing_env_vars=refusal.missing_env_vars,
                             auth_state=refusal.auth_state,
                             auth_methods=refusal.auth_methods,
@@ -3506,9 +3563,17 @@ class GatewayTools:
             current_configs = self._client_manager.get_connected_configs()
             header_env_lookup = build_remote_header_env_lookup(self._project_root)
             eager_by_name = {config.name: config for config in resolution.eager_configs}
+            # A server that the user has not allowed, or no longer allows, is
+            # registered for a first use but does not keep running.
+            off = {
+                skip.name
+                for skip in resolution.skipped
+                if skip.reason == StartupSkipReason.NOT_ALLOWED
+            }
             keep_by_name = {
                 config.name: config
                 for config in resolution.eager_configs + resolution.lazy_configs
+                if config.name not in off
             }
             if modern_current is not None:
                 # The opted-in entry never stays on, or returns to, the legacy
@@ -3547,6 +3612,7 @@ class GatewayTools:
                 skip.name
                 for skip in resolution.skipped
                 if skip.reason == StartupSkipReason.CREDENTIAL_UNAVAILABLE
+                and skip.name not in off
                 and skip.credential_reason
                 not in HELD_NAME_REASONS - {CONFIG_UNREADABLE}
             }
@@ -3683,7 +3749,7 @@ class GatewayTools:
             # The connection attempt clears superseded lazy hint authority;
             # discovery uses the published definition even if preparation
             # fails before a new connection can be attempted.
-            self._client_manager.prune_lazy_configs(set(keep_by_name))
+            self._client_manager.prune_lazy_configs(set(keep_by_name) | off)
 
             errors: list[str] = modern_errors + disconnect_errors
             to_connect = [
@@ -4028,9 +4094,16 @@ class GatewayTools:
                 )
             )
 
+        offs = self._off_in_use()
         for info in servers:
             observation = self._startup_observations.get(info.name)
-            if observation is not None and observation.remedy is not None:
+            if info.name in offs:
+                info.startup_skip_reason = StartupSkipReason.NOT_ALLOWED.value
+                info.next_step = offs[info.name]
+            elif info.startup_skip_reason == StartupSkipReason.NOT_ALLOWED.value:
+                # Allowed since: the first use starts it.
+                info.startup_policy, info.startup_skip_reason = "lazy", None
+            elif observation is not None and observation.remedy is not None:
                 info.next_step = info.next_step or observation.remedy
 
         diagnostics = self._transport_diagnostics.model_copy()
@@ -4089,11 +4162,14 @@ class GatewayTools:
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
-        remedies = {
+        # Whether a server is off is judged now: the user's answer counts at once.
+        remedies: dict[str, str] = {
             name: observation.remedy
             for name, observation in self._startup_observations.items()
             if observation.remedy is not None
+            and not isinstance(observation.remedy, ServerOff)
         }
+        remedies.update(self._off_in_use())
         judged = {*self._startup_observations, *self._running_names()}
 
         def package_refusal(server: ServerConfig) -> str | None:
@@ -4181,6 +4257,8 @@ class GatewayTools:
                 credential_reason = None
             if skip_reason:
                 diagnostics.append(skip_reason)
+            if observation and isinstance(observation.remedy, ServerOff):
+                diagnostics.append(observation.remedy)
             if credential_reason in HELD_NAME_REASONS:
                 diagnostics.append(next_step_for(credential_reason) or "")
             refused = refused_auth_checks.get(name)
@@ -4235,11 +4313,21 @@ class GatewayTools:
     ) -> StartupPolicyPreview:
         """gateway.set_startup_policy - Preview/apply an autoStart mutation."""
         operation = StartupPolicyOperation.model_validate(input_data)
-        return set_startup_policy(
+        preview = set_startup_policy(
             operation,
             project_root=self._project_root,
             custom_config_path=self._custom_config_path,
         )
+        # autoStart is no permission: say so for a server that is added and off.
+        added = set(preview.after_autoStart) - set(preview.before_autoStart)
+        configured = self._load_all_configured_servers() if added else {}
+        for name in sorted(added):
+            off = self._server_off(name, configured)
+            if off is not None:
+                preview.diagnostics.append(
+                    StartupPolicyDiagnostic(code=off.refusal_reason, message=off)
+                )
+        return preview
 
     @_reports_rejection
     async def connect_server(self, input_data: dict[str, Any]) -> LifecycleServerOutput:
@@ -5338,7 +5426,10 @@ class GatewayTools:
                 auth_event=auth_event,
                 error="; ".join(errors) if errors else None,
             )
+        approve_command = getattr(message, "approve_command", None)
         return LifecycleServerOutput(
+            refusal_reason=ServerOff.refusal_reason if approve_command else None,
+            approve_command=approve_command,
             ok=ok,
             server=server,
             action=action,
@@ -5611,7 +5702,7 @@ class GatewayTools:
                     policy=self._policy_manager,
                 )
                 if not decision.allowed:
-                    message, refusal_auth_state = _package_refusal(
+                    message, refusal_auth_state = self._note_refusal(
                         action, server_name, decision
                     )
                     logger.warning(message)
@@ -6364,11 +6455,24 @@ class GatewayTools:
                 env_instructions=env_instructions,
                 is_running=name_match in request.running_servers,
             )
+            off = self._server_off(name_match, configured_servers)
         except Exception as exc:
             _log_unusable_manifest_entry("request_capability", name_match, exc)
             return None
 
         msg = f"Matched '{name_match}' by name."
+        if off is not None:
+            candidate.needs_user_approval = True
+            candidate.approve_command = off.approve_command
+            return CapabilityResolution(
+                status="candidates",
+                message=f"{msg} {off}",
+                candidates=[candidate],
+                recommendation=(
+                    f"Ask the user whether to turn on '{name_match}'. When they "
+                    f"have, call gateway.provision(server_name='{name_match}')"
+                ),
+            )
         if requires_api_key:
             if api_key_available:
                 msg += f" API key ({env_var}) is already set — ready to provision."
@@ -6447,6 +6551,10 @@ class GatewayTools:
                     env_instructions=env_instructions,
                     is_running=scfg.name in request.running_servers,
                 )
+                off = self._server_off(scfg.name, configured_servers)
+                if off is not None:
+                    category_candidate.needs_user_approval = True
+                    category_candidate.approve_command = off.approve_command
             except Exception as exc:
                 _log_unusable_manifest_entry("request_capability", scfg.name, exc)
                 continue
@@ -6455,8 +6563,11 @@ class GatewayTools:
         if not all_candidates:
             return self._held_resolution(held) if held else None
 
-        # Sort: no-key-required first, then key-available, then key-missing
+        # Sort: no-key-required first, then key-available, then key-missing, and
+        # last those that only the user can turn on
         def _sort_key(c: CapabilityCandidate) -> int:
+            if c.needs_user_approval:
+                return 3
             if not c.requires_api_key:
                 return 0
             if c.api_key_available:
@@ -6466,12 +6577,12 @@ class GatewayTools:
         all_candidates.sort(key=_sort_key)
 
         # Build a human-readable message grouping the three tiers
-        free = [c for c in all_candidates if not c.requires_api_key]
-        key_ready = [
-            c for c in all_candidates if c.requires_api_key and c.api_key_available
-        ]
+        off_names = [c.name for c in all_candidates if c.needs_user_approval]
+        startable = [c for c in all_candidates if not c.needs_user_approval]
+        free = [c for c in startable if not c.requires_api_key]
+        key_ready = [c for c in startable if c.requires_api_key and c.api_key_available]
         key_missing = [
-            c for c in all_candidates if c.requires_api_key and not c.api_key_available
+            c for c in startable if c.requires_api_key and not c.api_key_available
         ]
 
         parts: list[str] = [
@@ -6489,6 +6600,12 @@ class GatewayTools:
             parts.append(
                 f"Requires API key (not set): {names}. "
                 "Provide the key or call gateway.auth_connect first."
+            )
+        if off_names:
+            parts.append(
+                f"Off until the user turns them on: {', '.join(off_names)}. For one "
+                "of these, ask the user to run its approve_command in their own "
+                "terminal first. Do not run it yourself."
             )
         if held:
             names = ", ".join(f"{name} ({reason})" for name, reason in held.items())
@@ -6741,6 +6858,8 @@ class GatewayTools:
                     server=server_name,
                     status="failed",
                     message=refusal.message,
+                    refusal_reason=refusal.refusal_reason,
+                    approve_command=refusal.approve_command,
                     missing_env_vars=refusal.missing_env_vars,
                     auth_methods=refusal.auth_methods,
                     auth_state=refusal.auth_state,
@@ -6833,9 +6952,10 @@ class GatewayTools:
             server_config, identity, source=source, policy=self._policy_manager
         )
         if not decision.allowed:
-            message, refusal_auth_state = _package_refusal(
+            message, refusal_auth_state = self._note_refusal(
                 "provision", server_name, decision
             )
+            off = decision.remedy if isinstance(decision.remedy, ServerOff) else None
             logger.warning(message)
             self._record_feedback_event(
                 "provision_failure",
@@ -6846,6 +6966,8 @@ class GatewayTools:
                 server=server_name,
                 status="failed",
                 message=message,
+                refusal_reason=off and off.refusal_reason,
+                approve_command=off and off.approve_command,
                 auth_state=refusal_auth_state,
                 feedback_hint=self._feedback_hint(),
             )
@@ -7551,6 +7673,9 @@ class GatewayTools:
             auth_state="none",
             auth_event="credential_stored",
         )
+        # Storing starts nothing, so it is allowed for a server that is off.
+        off = self._server_off(server_name, self._load_all_configured_servers())
+        start = f"You can now call {start_tool}." if off is None else ""
         return AuthConnectOutput(
             ok=True,
             server=server_name,
@@ -7561,14 +7686,16 @@ class GatewayTools:
                 "that one, then run gateway.refresh."
                 if unused
                 else f"Stored credential for '{server_name}' in {parsed.scope} scope. "
-                f"You can now call {start_tool}."
+                f"{start}"
                 if not shadowed
                 else f"Stored credential for '{server_name}' in {parsed.scope} "
                 f"scope, but {env_var} is also set in the gateway's own "
                 "environment (or ~/.env), which takes precedence over pmcp's "
                 "stores: the stored value is not used until that is removed "
                 "and the gateway restarted."
-            ),
+            ).strip()
+            + (f" The server does not start yet: {off}" if off else ""),
+            approve_command=off and off.approve_command,
             env_var=env_var,
             env_path=str(path),
             next_step=f"{start_tool}(server_name='{server_name}')",
@@ -7886,6 +8013,8 @@ class GatewayTools:
                 server=server_name,
                 package_type="unknown",
                 message=resolve_failure.message,
+                refusal_reason=resolve_failure.refusal_reason,
+                approve_command=resolve_failure.approve_command,
             )
         if resolved_config is None:
             return UpdateServerOutput(

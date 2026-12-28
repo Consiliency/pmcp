@@ -2588,6 +2588,12 @@ def load_manifest(
         return manifest
 
 
+def shipped_servers() -> dict[str, ServerConfig]:
+    """The entries of pmcp's own catalog, without any overlay."""
+    base = _SHIPPED_MANIFEST_PATH.read_bytes()
+    return _build_manifest(_SHIPPED_MANIFEST_PATH, base, [], trusted=True)[0].servers
+
+
 #: Overlay label -> source kind (Consiliency/pmcp#487 plan 3.2.2). The env
 #: overlay is only ever applied when the operator exported
 #: ``$PMCP_MANIFEST_PATH`` (``_overlay_manifest_paths``).
