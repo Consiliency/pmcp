@@ -3955,7 +3955,7 @@ def _print_earlier_approvals() -> None:
             content = path.read_bytes() if path.is_file() else b""
         except OSError:
             continue
-        if not trust_store.is_approved(path, content):
+        if not trust_store.is_approved(path, content, project_root=path.parent):
             continue  # changed since: the approval counts for nothing now
         if marked := _marked_in_file(content):
             names = ", ".join(_marked_name(*found) for found in marked)
