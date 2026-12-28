@@ -1973,7 +1973,8 @@ def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> 
     The spans of `escape_view_spans`, found in the raw input, are carried
     through the base pass's recorded edits and applied with the additive
     rules (Consiliency/pmcp#478). Tokens with a fixed form that only a decoded
-    view shows are withheld last, over the finished text.
+    view shows, and the word after a keyword and escaped white space, are
+    withheld last, over the finished text.
     """
     # An exception goes through `exception_text`: a validation error's own
     # text carries the rejected value (Consiliency/pmcp#297).
@@ -1985,15 +1986,19 @@ def sanitize_auth_diagnostic(value: object, *, max_length: int | None = 400) -> 
     with _url_tail_restore() as record:
         base = _sanitize_base(raw)
         carried = carried_view_spans(raw, base, _usable_edits(record))
-        # Tokens with a fixed form behind an escape (Consiliency/pmcp#482)
-        [shapes] = escaped_spans(raw, [fixed_shape_spans])
-        if shapes:
+        # Tokens with a fixed form behind an escape (Consiliency/pmcp#482), and
+        # the word after a keyword and escaped white space
+        found = escaped_spans(raw, [fixed_shape_spans])
+        if any(found):
             merged = additive_spans(base, None, carried)
             redacted = apply_redaction_spans(base, merged)
             text = _restore_url_tails(redacted, record)
             edits = _usable_edits(record) or [[]]
             edits += [_span_edits(base, merged), _put_back(redacted, text, record)]
-            text = withhold_spans(text, carry_escaped_spans(raw, shapes, edits, text))
+            spans: list[Span] = []
+            for number, each in enumerate(found):  # a keyword is read in keys too
+                spans += carry_escaped_spans(raw, each, edits, text, keys=number == 1)
+            text = withhold_spans(text, spans)
             return text if max_length is None else text[:max_length]
         # Not merely redundant: with nothing carried (the common case) the
         # call stays today's one-argument `redact_additive(base)`, which
