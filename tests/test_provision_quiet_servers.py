@@ -239,16 +239,6 @@ def test_a_server_that_only_writes_is_stopped(
     assert npx.alive() == []
 
 
-#: The launcher exits, then the program it started answers.
-REFUSES = """def refuse(message):
-    if os.fork():
-        os._exit({code})
-    time.sleep(0.5)
-    answer(message, error={{"code": -32000, "message": "no key"}})
-    os._exit(0)
-serve(refuse)"""
-
-
 @pytest.mark.parametrize(
     ("body", "words"),
     [
@@ -264,15 +254,16 @@ serve(refuse)"""
             'serve(lambda m: answer(m, error={"code": -32000, "message": "no key"}))',
             ["Failed to connect", "no key"],
         ),
-        (REFUSES.format(code=1), ["exited with code 1: no key"]),
-        (REFUSES.format(code=0), ["exited with code 0: no key"]),
+        (
+            'serve(lambda m: answer(m, result={"capabilities": {"tools": {}}}))',
+            ["Failed to connect", "no protocolVersion"],
+        ),
     ],
     ids=[
         "no such package",
         "exits when asked",
         "answers with an error",
-        "answers with an error after an exit",
-        "answers with an error after a good exit",
+        "answers without a version",
     ],
 )
 def test_a_failure_says_why(
@@ -286,13 +277,44 @@ def test_a_failure_says_why(
     assert npx.alive() == []
 
 
+@pytest.mark.parametrize("code", [0, 1])
+def test_an_answer_after_the_exit_keeps_its_reason(
+    tmp_path: Path, npx: Npx, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """The launcher exits, then the program it started answers."""
+    monitor = installer.JobManager._monitor_install
+
+    async def after_the_exit(self: installer.JobManager, job: Any) -> None:
+        await eventually(lambda: job.process.returncode is not None)
+        await monitor(self, job)
+
+    monkeypatch.setattr(installer.JobManager, "_monitor_install", after_the_exit)
+    # Reading ends sooner: with the last process that holds the pipes.
+    monkeypatch.setattr(installer, "EXIT_DRAIN_SECONDS", 30.0)
+    npx.runs(
+        "child.kill()\n"
+        "child.wait()\n"
+        f"if os.fork():\n    os._exit({code})\n"
+        'note("pids", str(os.getpid()))\n'
+        "def refuse(message):\n"
+        '    answer(message, error={"code": -32000, "message": "no key"})\n'
+        "    os._exit(0)\n"
+        "serve(refuse)"
+    )
+    done = _run(tmp_path, _provision)
+    assert done.status == "failed"
+    assert f"exited with code {code}: no key" in done.message
+    assert npx.alive() == []
+
+
 def test_a_server_that_exits_before_the_poll_keeps_its_reason(
     tmp_path: Path, npx: Npx
 ) -> None:
     npx.runs(
         "def refuse(message):\n"
         '    answer(message, error={"code": -32000, "message": "no key"})\n'
-        "    time.sleep(0.5)\n"
+        '    while not os.path.exists(os.path.join(HERE, "exit")):\n'
+        "        time.sleep(0.01)\n"
         "    os._exit(1)\n"
         "serve(refuse)"
     )
@@ -303,6 +325,7 @@ def test_a_server_that_exits_before_the_poll_keeps_its_reason(
         assert job is not None and job.process is not None
         process = job.process
         await eventually(lambda: job.status == "server_ready")
+        (npx.directory / "exit").touch()
         await eventually(lambda: process.returncode is not None)
         done = await tools.provision_status({"job_id": started.job_id})
         assert job.answered is None
@@ -311,6 +334,30 @@ def test_a_server_that_exits_before_the_poll_keeps_its_reason(
     done = _run(tmp_path, scenario)
     assert done.status == "failed"
     assert "exited unexpectedly: no key" in done.message
+    assert npx.alive() == []
+
+
+def test_replies_to_a_server_that_does_not_read_are_limited(
+    tmp_path: Path, npx: Npx
+) -> None:
+    npx.runs(
+        "for _ in range(1000):\n"
+        '    say({"jsonrpc": "2.0", "id": "p" * 1000, "method": "ping"})\n'
+        'print("sent", flush=True)\n'
+        "time.sleep(300)"
+    )
+
+    async def scenario(tools: GatewayTools) -> None:
+        started = await tools.provision({"server_name": "quiet"})
+        job = installer.get_job_manager().get_job(started.job_id)
+        assert job is not None and job.process is not None and job.process.stdin
+        waiting = job.process.stdin.transport.get_write_buffer_size
+        await eventually(lambda: "[stdout] sent" in job.output_lines)
+        limit = installer.KEPT_LINE_BYTES
+        assert limit < waiting() < limit + 2000
+        assert await installer.get_job_manager().cancel_job(started.job_id)
+
+    _run(tmp_path, scenario)
     assert npx.alive() == []
 
 
