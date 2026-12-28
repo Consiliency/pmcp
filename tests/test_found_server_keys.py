@@ -50,6 +50,7 @@ FAKE_NPX = """#!{python} -I
 import json, os, sys
 with open({log!r}, "a") as out:
     out.write(json.dumps([sys.argv[1:], dict(os.environ)]) + "\\n")
+print("Server running on stdio", file=sys.stderr, flush=True)
 for line in sys.stdin:
     message = json.loads(line)
     if "id" not in message:
@@ -96,6 +97,17 @@ class Box:
             return []
         return [tuple(json.loads(line)) for line in self.log.read_text().splitlines()]
 
+    async def _finished(self, job_id: str) -> Any:
+        """What ``provision_status`` says once the job is over."""
+        while True:  # `run` has a time limit
+            answer = await self.tools.provision_status({"job_id": job_id})
+            if answer.status in ("complete", "failed", "timeout", "not_found"):
+                return answer
+            await asyncio.sleep(0.02)
+
+    def online(self) -> bool:
+        return bool(self.tools._client_manager.is_server_online("srv"))
+
     def run(
         self, *steps: tuple[str, dict[str, Any] | None] | Callable[[], object]
     ) -> Any:
@@ -109,8 +121,10 @@ class Box:
                 policy_manager=PolicyManager(),
                 project_root=self.project,
             )
+            manager.set_start_check(tools.start_refusal)  # as the gateway does
             self.tools = tools
             answers: list[Any] = []
+            job_id = ""
             try:
                 await tools.refresh({})
                 for step in steps:
@@ -118,6 +132,9 @@ class Box:
                         await asyncio.to_thread(step)  # it may run a loop
                         continue
                     method, arguments = step
+                    if step == FINISH:
+                        answers.append(await self._finished(job_id))
+                        continue
                     before = len(self.spawns())
                     try:
                         answer = await getattr(tools, method)(
@@ -128,6 +145,7 @@ class Box:
                     if method == "provision" and getattr(answer, "job_id", None):
                         while len(self.spawns()) == before:  # bounded below
                             await asyncio.sleep(0.02)
+                        job_id = answer.job_id
                     answers.append(answer)
             finally:
                 await manager.disconnect_all()
@@ -176,6 +194,9 @@ def approve(*keys: str, package: str = FOUND) -> Callable[[], None]:
 
 CONNECT = ("connect_server", {"server_name": "srv"})
 PROVISION = ("provision", {"server_name": "srv"})
+#: Polls the installation that the step before started, until it is over.
+FINISH = ("provision_status", None)
+REFRESH = ("refresh", {})
 
 
 def auth(credential: str = OWN, **more: str) -> Any:
