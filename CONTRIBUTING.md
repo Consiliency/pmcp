@@ -100,6 +100,7 @@ that can be provisioned on-demand via `gateway.provision`.
 my-server:
   description: "Brief description of what this server does"
   keywords: [keyword1, keyword2, keyword3]
+  risk: {can: [], why: "It only looks up documentation."}  # Required; see below
   install:
     mac: ["npx", "-y", "@scope/server-name"]
     linux: ["npx", "-y", "@scope/server-name"]
@@ -127,8 +128,53 @@ my-server:
    people to run, then add it to
    `tests/fixtures/reviewed_manifest_packages.yaml`. The steps are at the top of
    that file, and `tests/test_manifest_packages.py` fails until it is listed.
-4. Add tests in `tests/test_manifest.py`
-5. Run tests and submit a PR
+4. Decide what the server can do (next section). `tests/test_server_risk.py`
+   fails until the entry says it.
+5. Add tests in `tests/test_manifest.py`
+6. Run tests and submit a PR
+
+### Decide What the Server Can Do
+
+Every entry has a `risk` with two parts:
+
+- `can`: a list of `send`, `spend`, `delete` and `computer`. Leave it empty if
+  none of them fits.
+- `why`: one short sentence for the user, from "It" to a full stop. If `can` is
+  not empty, say what can happen: "It can post messages in your Slack channels."
+
+Read the tool list on the vendor's own page or in the published package. Do not
+decide from the description alone. Then use these rules:
+
+1. Judge the entry as listed, with its address, options and package. A read-only
+   address or option means an empty list. So does a setting in the entry that
+   offers only harmless tools, if the vendor documents it and it also holds for
+   tools the vendor adds later: a list of allowed tools does, a list of
+   forbidden tools does not.
+2. In doubt, name it.
+3. `send`: messages, posts, comments, invitations and public pages that other
+   people see. Also a browser or an agent that can click, type and send forms on
+   websites, on the user's computer or in a vendor's cloud.
+4. `delete`: also overwriting or closing the user's content. A server that
+   changes and deletes only notes of its own, like `memory`, stays unmarked, but
+   its sentence must say so.
+5. `spend`: buying, paying, creating things that cost money, and starting a run
+   or a job with a price of its own, such as an agent run with a budget or a data
+   collection billed per record. The normal price of a search, a read request or
+   a browser session does not count.
+6. `computer`: wide access to the files or the system of the user's computer, or
+   to real devices such as phones and door locks. Also a browser that can use the
+   user's own logins: every browser on the user's computer, and a browser in a
+   vendor's cloud if the entry lets it use logins saved there. A cloud browser
+   without saved logins is only `send`.
+
+If `can` is not empty, add the name under the same kinds in
+`tests/test_server_risk.py`, and name your source in the pull request. Check the
+decision again when you change the address, the options or the package of an
+entry.
+
+Only the shipped manifest decides this. A `risk` in an overlay is ignored, with a
+line in the log. So far `risk` is only information: pmcp refuses nothing because
+of it.
 
 ### Auto-Start Servers
 
