@@ -526,10 +526,10 @@ _GATE_EXPECTED: dict[tuple[Any, str], str] = {
     ("optional", "disabled"): "sync",
     ("forbidden", "absent"): "sync",
     ("forbidden", "enabled"): "refused",
-    ("forbidden", "disabled"): "refused",
+    ("forbidden", "disabled"): "sync",
     (None, "absent"): "sync",
     (None, "enabled"): "refused",
-    (None, "disabled"): "refused",
+    (None, "disabled"): "sync",
 }
 _GATE_CASES = [
     (support, arg, reply)

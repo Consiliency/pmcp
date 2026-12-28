@@ -35,7 +35,6 @@ from mcp.types import (
     PaginatedRequestParams,
     Prompt,
     PromptArgument,
-    PromptMessage,
     ReadResourceRequestParams,
     ReadResourceResult,
     Resource,
@@ -44,6 +43,7 @@ from mcp.types import (
     Tool,
 )
 
+from pmcp import __version__
 from pmcp.argument_errors import (
     describe_model_error,
     describe_schema_error,
@@ -111,6 +111,11 @@ from pmcp.manifest.refresher import (
     refresh_all,
 )
 from pmcp.policy.policy import PolicyManager
+from pmcp.prompt_content import (
+    PromptContentError,
+    build_prompt_result,
+    redact_prompt_result,
+)
 from pmcp.provision_gate import manifest_refusal
 from pmcp.resource_routing import (
     GUIDANCE_RESOURCE_ID,
@@ -749,6 +754,7 @@ class GatewayServer:
         """Create the MCP server with optional capability instructions."""
         self._server = Server(
             "mcp-gateway",
+            version=__version__,
             instructions=instructions,
             on_list_tools=_described_errors(self._handle_list_tools),
             on_call_tool=_described_errors(self._handle_call_tool),
@@ -1947,22 +1953,17 @@ class GatewayServer:
                     prompt_id=name,
                 )
             )
-            result = redact_registered_in(result)
-
-            # Convert result to GetPromptResult
-            messages = result.get("messages", [])
-            return GetPromptResult(
-                description=result.get("description"),
-                messages=[
-                    PromptMessage(
-                        role=m.get("role", "user"),
-                        content=TextContent(
-                            type="text", text=m.get("content", {}).get("text", "")
-                        ),
-                    )
-                    for m in messages
-                ],
-            )
+            # The manager checked the base64 payloads of the answer; they are
+            # held out of this redaction and passed on unchanged.
+            try:
+                return build_prompt_result(
+                    redact_prompt_result(result),
+                    prompt_server,
+                    listed_resource_uris(self._client_manager.get_all_resources()),
+                )
+            except PromptContentError as error:
+                logger.warning(f"[{prompt_server}] {exception_text(error)}")
+                raise
 
         return await self._audited_modern_wire(
             "prompts/get", get_prompt(params.name, params.arguments)

@@ -1948,6 +1948,10 @@ in an error.
   `evidence_label_digest` and `source_reference_hash` only for `gateway.invoke`.
   They are `null` for every other tool. To correlate records, pass
   `run_correlation_id` to `gateway.invoke`.
+- **`prompts/get` can answer with images, audio, resource links and embedded
+  resources**, where an empty text arrived. A client that handles only text must
+  accept or skip the others. A prompt that is not valid, or whose binary data is
+  over the limits or holds a secret value, is now an error with code `-32603`.
 - **More text is redacted**, and your own `redaction.patterns` now also match
   JSON-escaped text. The [CHANGELOG](CHANGELOG.md) lists harmless values that are
   now withheld. A signed URL in a result loses its signature or token in more

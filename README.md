@@ -726,6 +726,9 @@ The policy's redaction patterns apply to a `gateway.invoke` result only when the
 call sets `options.redact_secrets: true`; without `options`, only task results
 get them. Values PMCP resolved from `op://` references are always removed.
 
+`task: {"enabled": false}` in `gateway.invoke` means "no task", the same as
+leaving `task` out. A tool that requires tasks runs as one either way.
+
 ### Lifecycle Tools
 
 | Tool | Purpose |
@@ -1523,6 +1526,27 @@ unqualified URI answers `Unknown resource`, and a denied qualified one gets
 error `-31004`. Text whose truncation marker cannot fit fails with
 `Resource text exceeds output limit`; the guide fails with
 `Code execution guidance resource is disabled` when `level` is `off`.
+
+## Prompts
+
+`prompts/list` names each downstream prompt `server::name`. `prompts/get` passes
+on every content type of the protocol: text, images, audio, resource links and
+embedded resources.
+
+- Registered secret values are redacted in all text, the text of an embedded
+  resource included.
+- Binary data (an image, audio, or an embedded `blob`) follows the rules for
+  [resource blobs](#resources): it arrives byte-identical, or the whole prompt is
+  refused. A prompt may hold up to 64 such items, with 8 MiB of base64 text and
+  6 MiB of decoded data in total. The policy's `limits.max_output_bytes` does not
+  apply. The transport limits for a server's answer do, by default 1 MiB from a
+  remote server and 10 MiB from a local one.
+- The URI of a resource link or an embedded resource is the one under which
+  `resources/read` finds it at that server, so it can be a `pmcp://resource/...`
+  URI. A web address that the server does not list stays as it is.
+- Content that is not valid is an error that starts with
+  `The server's prompt cannot be passed on:` and says what is wrong and in which
+  message. It never contains what the server sent.
 
 ## First-party Skills (opt-in)
 

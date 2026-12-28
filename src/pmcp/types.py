@@ -1053,7 +1053,7 @@ class TaskMetadataInput(GatewayArguments):
         default=True,
         description=(
             "Run as an MCP task. The call fails if the tool or server does not "
-            "support tasks; leave out `task` for a normal call"
+            "support tasks; false, or no `task`, is a normal call"
         ),
     )
     metadata: dict[str, Any] | None = Field(

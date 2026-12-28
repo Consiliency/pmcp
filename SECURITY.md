@@ -168,7 +168,8 @@ PMCP is a local-first MCP gateway. Its default security posture assumes:
 
 ### Known limitations
 
-- **Binary resource contents**: a `resources/read` blob is scanned for the
+- **Binary resource contents**: a `resources/read` blob, and binary data in a
+  prompt (image, audio or an embedded resource's blob), is scanned for the
   registered secret values (the service-account token and every value an
   `op://` reference resolved to) in two representations, its base64 text and
   its decoded bytes, against the UTF-8 encoding of each value and of its
