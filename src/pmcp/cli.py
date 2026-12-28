@@ -1029,9 +1029,9 @@ Used only when the flag is not given:
 
     auth_connect_parser = auth_subparsers.add_parser(
         "connect",
-        help="Provision a server and store its credential: the one given with "
-        "--credential, or one you are asked for if the server reports it is "
-        "missing",
+        help="Store a server's credential and provision the server: the one given "
+        "with --credential, or one you are asked for if the server reports it is "
+        "missing. Exits 1 if it was not stored",
     )
     auth_connect_parser.add_argument(
         "server_name", type=str, help="Server name requiring authentication"
@@ -1045,8 +1045,8 @@ Used only when the flag is not given:
     auth_connect_parser.add_argument(
         "--env-var",
         type=str,
-        help="Environment variable to store it under (needed only when the server "
-        "declares none, such as a remote server of your own whose header names one)",
+        help="Environment variable to store it under (needed only when the headers "
+        "of a remote server of your own name more than one)",
     )
     auth_connect_parser.add_argument(
         "--scope",
@@ -1057,7 +1057,8 @@ Used only when the flag is not given:
     auth_connect_parser.add_argument(
         "--no-provision",
         action="store_true",
-        help="Do not provision the server after storing the credential",
+        help="Do not provision the server after storing the credential; without "
+        "--credential, the server is still tried first to see if it needs one",
     )
     auth_connect_parser.add_argument(
         "--json",
@@ -1239,7 +1240,8 @@ async def run_refresh(args: argparse.Namespace) -> None:
             print(f"Found {len(outdated)} servers with newer versions:")
             for name, (old, new) in outdated.items():
                 print(f"  {name}: {old} -> {new}")
-            print("\nRun 'pmcp refresh --force' to update.")
+            only = f" --server {operator_safe(args.server)}" if servers else ""
+            print(f"\nRun 'pmcp refresh --force{only}' to update.")
 
         if unresolved:
             if outdated:
@@ -2479,21 +2481,28 @@ def run_setup(args: argparse.Namespace) -> None:
     print(f"Wrote PMCP setup to: {target_path}")
 
 
+def _warn_missing_config(args: argparse.Namespace) -> None:
+    """A mistyped ``-c`` file reads like one that says nothing."""
+    path = getattr(args, "config", None)
+    if path is not None and not os.path.lexists(path):
+        print(f"Warning: the -c file {path} does not exist", file=sys.stderr)
+
+
 def run_config(args: argparse.Namespace) -> None:
     """Run local config administration commands."""
     command = getattr(args, "config_command", None)
-    # `pmcp config` takes no --project: the served project, said explicitly.
-    # The global `-c/--config` file is read too, as the gateway reads it.
-    project_root = getattr(args, "project", None)
+    _warn_missing_config(args)
+    # The served project (`main` serves --project) and the global `-c/--config`
+    # file, as the gateway reads them.
     custom_config_path = getattr(args, "config", None)
     configs = load_configs(
-        project_root=project_root, custom_config_path=custom_config_path
+        project_root=getattr(args, "project", None),
+        custom_config_path=custom_config_path,
     )
     manifest = load_manifest().servers
     known_names = {config.name for config in configs} | set(manifest)
     if command == "startup-policy":
         policy_output = get_startup_policy(
-            project_root=project_root,
             custom_config_path=custom_config_path,
             known_server_names=known_names,
         )
@@ -2517,7 +2526,6 @@ def run_config(args: argparse.Namespace) -> None:
                 apply=args.apply,
                 dry_run=not args.apply,
             ),
-            project_root=project_root,
             custom_config_path=custom_config_path,
         )
         # A refused write is a failure (Consiliency/pmcp#365). A refused
@@ -2544,7 +2552,6 @@ def run_config(args: argparse.Namespace) -> None:
         return
     if command == "status":
         policy = get_startup_policy(
-            project_root=project_root,
             custom_config_path=custom_config_path,
             known_server_names=known_names,
         )
@@ -3815,10 +3822,30 @@ def _print_provision(provision: dict[str, object], default: str) -> None:
 async def run_auth_connect(args: argparse.Namespace) -> None:
     """Connect auth for a server and optionally provision it.
 
-    A key given with ``--credential`` is always stored, also for a server that
-    works already; anything else is a failure with exit status 1. Without one,
-    the server is provisioned first, to see whether it needs a key at all.
+    Exit status 1 means that a key was given, or needed and asked for, and is
+    not stored; or that the gateway did not answer. Once the key is stored it is
+    0, whatever the server does then: that is said on stderr, and is
+    ``provision.ok`` with ``--json``.
     """
+    report: dict[str, Any] = {"stored": False, "auth": None, "provision": None}
+    try:
+        if not await _store_key(args, report):
+            return
+    except Exception as exc:
+        # After the key is stored, only closing the connection can fail.
+        if not report["stored"]:
+            error = exception_text(exc)
+            if args.json:
+                print(json.dumps({**report, "error": error}, indent=2))
+            print(f"Error: {error}", file=sys.stderr)
+            sys.exit(1)
+    if args.json:
+        print(json.dumps(report, indent=2))
+
+
+async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
+    """Store the key and provision the server; ``report`` gets the answers.
+    ``False``: no key was given and none is needed, and all is said."""
     import getpass
 
     credential = args.credential
@@ -3830,7 +3857,7 @@ async def run_auth_connect(args: argparse.Namespace) -> None:
     try:
         errors = await client_manager.connect_all([gateway_config])
         if errors:
-            _exit_gateway_unreachable(errors)
+            raise RuntimeError(f"cannot reach PMCP gateway: {'; '.join(errors)}")
 
         server_name = args.server_name
         if credential is None:
@@ -3842,13 +3869,18 @@ async def run_auth_connect(args: argparse.Namespace) -> None:
                     print(json.dumps({"provision": first}, indent=2))
                 else:
                     _print_provision(first, "URL-mode elicitation required.")
-                return
-            if not (first.get("needs_api_key") or first.get("auth_required")):
+                return False
+            if not (
+                first.get("needs_api_key")
+                or first.get("auth_required")
+                # A remote server whose header names a variable that is not set.
+                or first.get("auth_state") == "missing_auth"
+            ):
                 if args.json:
                     print(json.dumps(first, indent=2))
                 else:
                     _print_provision(first, "Provision request completed.")
-                return
+                return False
 
             credential = getpass.getpass(f"Enter credential for {server_name}: ")
             if not credential:
@@ -3865,48 +3897,38 @@ async def run_auth_connect(args: argparse.Namespace) -> None:
         auth_result = await _call_gateway_tool(
             client_manager, "gateway.auth_connect", auth_args
         )
-        output: dict[str, object] = {"auth": auth_result, "provision": None}
-
+        report["auth"] = auth_result
         if auth_result.get("ok") is not True:
             # Also an answer without ``ok``: a refused call has only a message.
-            if args.json:
-                print(json.dumps(output, indent=2))
-            reason = auth_result.get("message") or "it gave no reason"
-            print(
-                f"Error: the gateway did not confirm that it stored the key: {reason}",
-                file=sys.stderr,
+            raise RuntimeError(
+                "the gateway did not confirm that it stored the key: "
+                f"{auth_result.get('message') or 'it gave no reason'}"
             )
-            if not args.env_var:
-                print(
-                    "If the server declares no variable for its key, name it "
-                    "with --env-var.",
-                    file=sys.stderr,
-                )
-            sys.exit(1)
-
-        # Before the provisioning, which can fail: the key is stored.
+        report["stored"] = True
+        # Before the provisioning, which can fail. The gateway says here whether
+        # and when the server uses the key.
         if not args.json:
             print(auth_result.get("message", "Credential stored."))
+        if args.no_provision:
+            return True
 
-        if not args.no_provision:
+        try:
             second = await _call_gateway_tool(
                 client_manager, "gateway.provision", {"server_name": server_name}
             )
-            output["provision"] = second
-            if not args.json:
-                _print_provision(second, "Provision retried.")
-            if second.get("status") == "already_running":
-                output["next_step"] = (
-                    f"'{server_name}' still runs with the key it was started "
-                    "with. To use the new one, call "
-                    f"gateway.restart_server(server_name='{server_name}') or "
-                    "restart the gateway."
-                )
-                if not args.json:
-                    print(output["next_step"])
-
-        if args.json:
-            print(json.dumps(output, indent=2))
+        except Exception as exc:
+            # A first start can take longer than the call may.
+            second = {"ok": False, "message": exception_text(exc)}
+        report["provision"] = second
+        if second.get("ok") is not True and not _is_elicitation(second):
+            print(
+                "The key is stored, but the gateway did not confirm that the "
+                f"server starts: {second.get('message') or 'it gave no reason'}",
+                file=sys.stderr,
+            )
+        elif not args.json:
+            _print_provision(second, "Provision retried.")
+        return True
     finally:
         await client_manager.disconnect_all()
 
@@ -4026,6 +4048,7 @@ async def _dispatch(args: argparse.Namespace) -> None:
         elif args.secrets_command == "sync":
             output = await run_secrets_sync(args)
         elif args.secrets_command == "check":
+            _warn_missing_config(args)
             output = await run_secrets_check(args)
         elif args.secrets_command == "migrate-op":
             output = await run_secrets_migrate_op(args)

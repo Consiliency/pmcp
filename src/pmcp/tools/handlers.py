@@ -102,6 +102,7 @@ from pmcp.config.loader import (
     load_provisioned_registry,
     manifest_headers_in_use,
     manifest_server_to_config,
+    own_key,
     provisioned_registry_path,
     resolve_startup_configs,
     set_startup_policy,
@@ -7147,7 +7148,8 @@ class GatewayTools:
                 url_elicitation=url_elicitation,
             )
 
-        held = self._held_entry(server_name, self._load_all_configured_servers())
+        all_configured = self._load_all_configured_servers()
+        held = self._held_entry(server_name, all_configured)
         if held is not None:
             # A stored key would start nothing now, and be the hosted server's
             # once the entry is gone.
@@ -7209,6 +7211,18 @@ class GatewayTools:
                 from_discovered = True
                 declared_env_var = discovered.env_var
                 declared_storage_key = credential_storage_key(discovered)
+        entry = all_configured.get(server_name)
+        header_vars: list[str] | None = None
+        if entry is not None and isinstance(entry.config, RemoteMcpServerConfig):
+            # A configured remote server sends what its own headers name, also
+            # when the manifest has a server of its name.
+            header_vars = sorted(collect_remote_header_env_vars(entry.config.headers))
+            from_discovered = False
+            chosen = parsed.env_var
+            if chosen is None and len(header_vars) == 1:
+                chosen = header_vars[0]
+            declared_env_var = chosen if chosen in header_vars else None
+            declared_storage_key = declared_env_var
         # Persist under the (optionally namespaced) storage key so generic runtime
         # names like API_TOKEN do not collide in the flat secret store. An explicit
         # override that names the runtime env_var (following env_instructions like
@@ -7227,6 +7241,41 @@ class GatewayTools:
             env_var = declared_storage_key
         else:
             env_var = parsed.env_var or declared_storage_key or declared_env_var
+
+        no_use = None
+        if declared_storage_key is None and header_vars:
+            no_use = (
+                f"The headers of your entry '{server_name}' use "
+                f"{', '.join(header_vars)}. Pass one of them as env_var."
+            )
+        elif declared_storage_key is None and header_vars is not None:
+            no_use = (
+                f"The headers of your entry '{server_name}' name no variable. "
+                'Write "${NAME}" where its key belongs.'
+            )
+        elif declared_storage_key is None and entry is not None:
+            no_use = (
+                f"pmcp passes no stored key to '{server_name}', a local server of "
+                'your own. Set the key in "env" of its entry in your MCP config.'
+            )
+        elif declared_storage_key is None and server_config is not None:
+            no_use = f"pmcp passes no stored key to '{server_name}'."
+        if no_use is not None:
+            # Stored, the key would be used by nothing, or by another server.
+            message = f"No key was stored. {no_use}"
+            self._audit(
+                method="gateway.auth_connect",
+                action="auth_connect",
+                outcome="refused",
+                started_at=audit_started_at,
+                server_name=server_name,
+                auth_state="missing_auth",
+                auth_event="missing_credential",
+                error=message,
+            )
+            return AuthConnectOutput(
+                ok=False, server=server_name, message=message, auth_state="missing_auth"
+            )
 
         if not env_var:
             self._audit(
@@ -7450,6 +7499,36 @@ class GatewayTools:
             auth_state="none",
             auth_event="credential_stored",
         )
+        stored = f"Stored credential for '{server_name}' in {parsed.scope} scope"
+        if (
+            entry is not None
+            and server_config is not None
+            and own_key(server_config, entry) is not None
+        ):
+            return AuthConnectOutput(
+                ok=True,
+                server=server_name,
+                message=(
+                    f"{stored}, but the server does not use it: your MCP config "
+                    f"entry or manifest overlay sets {server_config.env_var}, which "
+                    "wins over the store. Change or remove that one, then run "
+                    "gateway.refresh."
+                ),
+                env_var=env_var,
+                env_path=str(path),
+            )
+        if not shadowed and self._client_manager.is_server_online(server_name):
+            return AuthConnectOutput(
+                ok=True,
+                server=server_name,
+                message=(
+                    f"{stored}. The server still runs with the key it was started "
+                    "with. Call gateway.restart_server to use the new one."
+                ),
+                env_var=env_var,
+                env_path=str(path),
+                next_step=f"gateway.restart_server(server_name='{server_name}')",
+            )
         return AuthConnectOutput(
             ok=True,
             server=server_name,

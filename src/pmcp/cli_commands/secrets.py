@@ -112,6 +112,7 @@ def _extract_required_keys(
     ``custom_config_path`` (the global ``-c``).
     """
     from pmcp.config.loader import (
+        is_unresolved_reference,
         load_disabled_auto_start,
         load_enabled_auto_start,
         may_need_stored_key,
@@ -214,9 +215,10 @@ def _extract_required_keys(
                 and manifest_extra_env[env_key] == env_value
             ):
                 continue
-            # What the entry sets itself is there; no store has to hold it. (An
-            # entry whose value is refused, ``credential_unavailable``, has none.)
-            if cfg.credential_unavailable or not is_usable_credential_value(env_value):
+            # What the entry sets itself is there; no store has to hold it.
+            if not is_usable_credential_value(env_value) or is_unresolved_reference(
+                cfg, env_value
+            ):
                 server_keys.add(env_key)
                 all_keys.add(env_key)
 
@@ -743,11 +745,11 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         auth_metadata_by_server,
         credential_fallbacks,
     ) = _extract_required_keys(project_root, configs, custom_config_path)
-    # Entries that start nothing, whatever keys there are.
+    # Entries that start nothing: they are held, or their key cannot be read.
     held = {
         config.name: config.credential_unavailable
         for config in configs
-        if config.credential_unavailable in HELD_NAME_REASONS
+        if config.credential_unavailable is not None
     }
 
     def _satisfied(key: str) -> bool:

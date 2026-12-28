@@ -650,7 +650,11 @@ def _gate_project_config(path: Path) -> tuple[bytes | None, ConsentDecision | No
         path, "project_mcp_json", project_root=path.parent
     )
     if not decision.allowed:
-        log_refusal(decision, logger)
+        # Once for each file and reason: one command reads a file several times.
+        about = ("refused", str(path), str(decision.reason))
+        if about not in _reported_unusable:
+            _reported_unusable.add(about)
+            log_refusal(decision, logger)
         return None, decision
     return content, decision
 
@@ -2782,6 +2786,31 @@ def configured_requires_credential(
     return requires_credential(manifest_server, child_env=_local_env(config))
 
 
+def own_key(
+    manifest_server: "ManifestServerConfig", config: ResolvedServerConfig
+) -> str | None:
+    """What a local entry, or the operator's overlay, itself sets for the variable
+    the server reads at run time. It wins over every store. A value under the
+    storage name only is none: the server never reads that one."""
+    from pmcp.manifest.loader import is_usable_credential_value
+
+    env_var = manifest_server.env_var
+    value = (_local_env(config) or {}).get(env_var or "")
+    # A value without a source, or with one of these, was not looked up.
+    source = config.credential_sources.get(env_var or "", "shipped_manifest")
+    if is_usable_credential_value(value) and source in _DEFINITION_KINDS:
+        return value
+    return None
+
+
+def is_unresolved_reference(config: ResolvedServerConfig, value: str) -> bool:
+    """An ``op://`` text in an entry that has not asked pmcp to resolve it: the
+    child gets it as it is."""
+    from pmcp.secret_refs import is_reference_shaped
+
+    return is_reference_shaped(value) and not config.resolve_secret_refs
+
+
 def may_need_stored_key(
     manifest_server: "ManifestServerConfig",
     config: ResolvedServerConfig,
@@ -2791,39 +2820,40 @@ def may_need_stored_key(
     """Can a local entry need the key of the manifest's server of its name from
     pmcp's stores? For ``pmcp secrets check``.
 
-    Not if the entry, or the operator's overlay, sets the key itself. Nor if it
-    runs another command (``npx mcp-remote ...``): it only shares the name, and
-    a tool call starts it without the key. Launch still skips an auto-started
-    one that has no key, so for that one the answer is yes.
+    "Yes" unless it is certain: a key reported as needed is a nuisance, one left
+    out is a server that fails. It is certain when the entry sets the key itself,
+    and for a plain ``mcp-remote``, which signs in by OAuth. Launch still skips
+    an auto-started one of those without the key, so for that one it is "yes".
     """
-    from pmcp.manifest.loader import (
-        credential_lookup_keys,
-        is_usable_credential_value,
-    )
-    from pmcp.secret_refs import is_reference_shaped
-
-    env = _local_env(config) or {}
-    own = [
-        env[key]
-        for key in credential_lookup_keys(manifest_server)
-        if is_usable_credential_value(env.get(key))
-        # A value without a source, or with one of these, was not looked up.
-        and config.credential_sources.get(key, "shipped_manifest") in _DEFINITION_KINDS
-    ]
-    if own and config.credential_unavailable is None:
-        # A reference nothing resolves is a key only for another command, which
-        # may resolve it itself (``op run -- ...``).
-        if config.resolve_secret_refs or not all(map(is_reference_shaped, own)):
-            return False
-    elif auto_started:
+    if config.credential_unavailable is not None:
         return True
-    # Only the command counts here: another ``env`` value is no key for sure.
-    bare = config.model_copy()  # shallow: only replace its attributes
-    if isinstance(config.config, LocalMcpServerConfig):
-        run = config.config.model_copy()
-        run.env = None
-        bare.config = run
-    return _runs_the_manifests_server(manifest_server, bare)
+    value = own_key(manifest_server, config)
+    if value is not None and not is_unresolved_reference(config, value):
+        return False
+    return auto_started or not _is_plain_mcp_remote(manifest_server, config)
+
+
+def _is_plain_mcp_remote(
+    manifest_server: "ManifestServerConfig", config: ResolvedServerConfig
+) -> bool:
+    """Does the entry run ``mcp-remote`` with no sign of a key: no header, and
+    the key's name neither in its arguments nor in its ``env``?"""
+    from pmcp.manifest.loader import credential_lookup_keys
+
+    run = config.config
+    if not isinstance(run, LocalMcpServerConfig):
+        return False
+    own_env = [
+        name
+        for name in run.env or {}
+        if config.credential_sources.get(name, "shipped_manifest") in _DEFINITION_KINDS
+    ]
+    package = _run_package(run.args) if run.command == "npx" else run.command
+    return package == "mcp-remote" and not any(
+        name in text
+        for name in ("--header", *credential_lookup_keys(manifest_server))
+        for text in (*run.args, *own_env)
+    )
 
 
 def manifest_headers_in_use(

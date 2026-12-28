@@ -20,6 +20,7 @@ from pmcp.config import loader as config_loader
 from pmcp.env_store import read_store
 from pmcp.policy.policy import PolicyManager
 from pmcp.tools.handlers import GatewayTools
+from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 
 NOTION = {"command": "npx", "args": ["-y", "@notionhq/notion-mcp-server"]}
 LINEAR_OAUTH = {
@@ -113,11 +114,13 @@ def test_a_new_key_is_stored_for_a_server_that_works(
         {"server_name": "srv", "credential": "new-key", "scope": "user"},
     )
     out = capsys.readouterr().out
-    # The running server still has the old one.
-    assert "gateway.restart_server(server_name='srv')" in out
     assert "new-key" not in out
     if as_json:
-        assert json.loads(out)["auth"] == STORED
+        assert json.loads(out) == {
+            "stored": True,
+            "auth": STORED,
+            "provision": RUNNING,
+        }
     else:
         assert STORED["message"] in out
 
@@ -161,7 +164,9 @@ def test_a_key_that_was_not_stored_is_a_failure(
     assert answer.get("message", "") in captured.err
     assert "tored credential" not in captured.out
     if as_json:
-        assert json.loads(captured.out) == {"auth": answer, "provision": None}
+        report = json.loads(captured.out)
+        assert report["stored"] is False and report["auth"] == answer
+        assert report["error"] in captured.err
 
 
 def test_a_prompted_key_that_was_not_stored_is_a_failure(
@@ -178,15 +183,64 @@ def test_a_prompted_key_that_was_not_stored_is_a_failure(
     assert exit_info.value.code == 1
 
 
-@pytest.mark.parametrize("empty", ["", "  "])
-def test_an_empty_credential_is_refused(
-    project: Path, monkeypatch: pytest.MonkeyPatch, empty: str
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("fault", ["empty", "blank", "unreachable", "timeout"])
+def test_every_failure_to_store_exits_1_and_prints_json(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+    as_json: bool,
 ) -> None:
-    """``--credential "$KEY"`` with ``KEY`` unset."""
-    gateway = _Gateway(monkeypatch, provision=RUNNING, auth_connect=STORED)
-    with pytest.raises(RuntimeError, match="empty"):
-        _run(monkeypatch, "auth", "connect", "srv", "--credential", empty)
-    assert gateway.called == []
+    async def slow(_arguments: dict[str, Any]) -> Any:
+        raise TimeoutError("Request tools/call timed out")
+
+    # ``--credential "$KEY"`` with ``KEY`` unset is empty.
+    key = {"empty": "", "blank": "  "}.get(fault, "k")
+    gateway = _Gateway(monkeypatch, provision=RUNNING, auth_connect=slow)
+    if fault == "unreachable":
+        monkeypatch.setattr(
+            ClientManager, "connect_all", AsyncMock(return_value=["refused"])
+        )
+    argv = ["auth", "connect", "srv", "--credential", key]
+    with pytest.raises(SystemExit) as exit_info:
+        _run(monkeypatch, *argv, *(["--json"] if as_json else []))
+    assert exit_info.value.code == 1
+    assert "provision" not in gateway.called
+    captured = capsys.readouterr()
+    assert "Error: " in captured.err
+    if as_json:
+        assert json.loads(captured.out)["stored"] is False
+    else:
+        assert captured.out == ""
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("fault", ["refused", "timeout"])
+def test_a_server_that_does_not_start_after_the_key_is_stored(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+    as_json: bool,
+) -> None:
+    """Exit status 0: it says whether the key is stored, and nothing else."""
+
+    async def slow(_arguments: dict[str, Any]) -> Any:
+        raise TimeoutError("timed out: why")
+
+    provision = slow if fault == "timeout" else {"ok": False, "message": "no: why"}
+    _Gateway(monkeypatch, provision=provision, auth_connect=STORED)
+    argv = ["auth", "connect", "srv", "--credential", "k"]
+    _run(monkeypatch, *argv, *(["--json"] if as_json else []))
+    captured = capsys.readouterr()
+    assert "The key is stored, but" in captured.err and "why" in captured.err
+    if as_json:
+        report = json.loads(captured.out)
+        assert report["stored"] is True and report["auth"] == STORED
+        assert report["provision"]["ok"] is False
+    else:
+        assert STORED["message"] in captured.out
 
 
 def test_a_url_to_open_is_shown_after_the_key_is_stored(
@@ -209,37 +263,109 @@ def test_a_url_to_open_is_shown_after_the_key_is_stored(
     assert "https://auth.example/consent" in out and "e-1" in out
 
 
-def test_a_hosted_entry_with_a_missing_header_variable(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The gateway's own handlers: it knows no variable for the key of an entry
-    of the user's own, so the key is refused, or stored where ``--env-var``
-    says."""
-    _user_config(
-        {
-            "mine": {
-                "type": "http",
-                "url": "https://mine.invalid/mcp",
-                "headers": {"Authorization": "Bearer ${MINE_TOKEN}"},
-            }
-        }
-    )
+def _hosted(*variables: str) -> dict[str, Any]:
+    headers = {f"X-{name}": f"Bearer ${{{name}}}" for name in variables}
+    return {"type": "http", "url": "https://mine.invalid/mcp", "headers": headers}
+
+
+def _real_gateway(monkeypatch: pytest.MonkeyPatch, project: Path) -> GatewayTools:
+    """The gateway's own handlers behind the command."""
     tools = GatewayTools(
         client_manager=ClientManager(project_root=project),
         policy_manager=PolicyManager(),
         project_root=project,
     )
     _Gateway(monkeypatch, provision=tools.provision, auth_connect=tools.auth_connect)
-    argv = ["auth", "connect", "mine", "--credential", "k-1", "--no-provision"]
+    return tools
 
+
+def _connect(monkeypatch: pytest.MonkeyPatch, name: str, *more: str) -> None:
+    argv = ["auth", "connect", name, "--credential", "k-1", "--no-provision"]
+    _run(monkeypatch, *argv, *more)
+
+
+@pytest.mark.parametrize("name", ["mine", "zapier"])
+@pytest.mark.parametrize("variable", ["MINE_TOKEN", "WEB_BEARER"])
+def test_a_hosted_entry_gets_the_key_its_header_names(
+    project: Path, monkeypatch: pytest.MonkeyPatch, name: str, variable: str
+) -> None:
+    """Also one with the name of a catalog server, which reads another one."""
+    _user_config({name: _hosted(variable)})
+    _real_gateway(monkeypatch, project)
+    _connect(monkeypatch, name)
+    assert read_store("user") == {variable: "k-1"}
+    _connect(monkeypatch, name, "--env-var", variable, "--credential", "k-2")
+    assert read_store("user") == {variable: "k-2"}
+
+
+def test_a_hosted_entry_asks_for_its_missing_key(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _user_config({"mine": _hosted("MINE_TOKEN")})
+    _real_gateway(monkeypatch, project)
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "typed")
+    _run(monkeypatch, "auth", "connect", "mine", "--no-provision")
+    assert read_store("user") == {"MINE_TOKEN": "typed"}
+
+
+@pytest.mark.parametrize(
+    ("entry", "more", "reason"),
+    [
+        (_hosted("A_TOKEN", "B_TOKEN"), [], "A_TOKEN, B_TOKEN"),
+        (_hosted("A_TOKEN", "B_TOKEN"), ["--env-var", "C_TOKEN"], "A_TOKEN, B_TOKEN"),
+        (_hosted("A_TOKEN"), ["--env-var", "C_TOKEN"], "A_TOKEN"),
+        (_hosted(), ["--env-var", "C_TOKEN"], "name no variable"),
+        (_hosted("LD_PRELOAD"), [], "not permitted"),
+        (_hosted("PMCP_AUTH_TOKEN"), [], "not permitted"),
+        # A local server of one's own never gets a stored key.
+        ({"command": "mine"}, [], '"env" of its entry'),
+        ({"command": "mine"}, ["--env-var", "C_TOKEN"], '"env" of its entry'),
+    ],
+)
+def test_a_key_that_the_server_would_not_get_is_refused(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entry: dict[str, Any],
+    more: list[str],
+    reason: str,
+) -> None:
+    _user_config({"mine": entry})
+    _real_gateway(monkeypatch, project)
     with pytest.raises(SystemExit) as exit_info:
-        _run(monkeypatch, *argv)
+        _connect(monkeypatch, "mine", *more)
     assert exit_info.value.code == 1
-    assert "--env-var" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert reason in err and "C_TOKEN" not in err
     assert read_store("user") == {}
 
-    _run(monkeypatch, *argv, "--env-var", "MINE_TOKEN")
-    assert read_store("user") == {"MINE_TOKEN": "k-1"}
+
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("winner", ["entry", "environment", None])
+def test_the_answer_says_whether_the_server_uses_the_new_key(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    winner: str | None,
+    running: bool,
+) -> None:
+    own = {"env": {"NOTION_TOKEN": "own"}} if winner == "entry" else {}
+    _user_config({"notion": {**NOTION, **own}})
+    if winner == "environment":
+        monkeypatch.setenv("NOTION_TOKEN", "exported")
+        from pmcp.env_store import record_env_origin
+
+        record_env_origin("NOTION_TOKEN", "external")
+    tools = _real_gateway(monkeypatch, project)
+    monkeypatch.setattr(
+        tools._client_manager, "is_server_online", lambda _name: running
+    )
+    _connect(monkeypatch, "notion")
+    out = capsys.readouterr().out
+    assert read_store("user") == {"NOTION_TOKEN": "k-1"}
+    assert ("does not use it: your MCP config entry" in out) is (winner == "entry")
+    assert ("the gateway's own environment" in out) is (winner == "environment")
+    assert ("gateway.restart_server" in out) is (winner is None and running)
 
 
 # --- pmcp secrets check -------------------------------------------------------
@@ -278,16 +404,136 @@ def test_an_entry_without_a_key_of_its_own_still_needs_one(
     assert out["missing_keys"] == ["NOTION_TOKEN"]
 
 
-def test_a_reference_another_command_resolves_is_a_key(
+GITHUB_KEY = "GITHUB_PERSONAL_ACCESS_TOKEN"
+GITHUB_ARGS = ["-y", "@modelcontextprotocol/server-github"]
+
+
+@pytest.mark.parametrize(
+    ("name", "entry", "key"),
+    [
+        # Names the key without a value.
+        *(
+            ("github", {"command": "docker", "env": {GITHUB_KEY: value}}, GITHUB_KEY)
+            for value in ("", "${OTHER}", "${" + GITHUB_KEY + "}")
+        ),
+        (
+            "linear",
+            {**LINEAR_OAUTH, "env": {"LINEAR_API_KEY": "${LINEAR_API_KEY}"}},
+            "LINEAR_API_KEY",
+        ),
+        # Names it, or a header, only in the arguments.
+        (
+            "github",
+            {"command": "docker", "args": ["run", "-e", GITHUB_KEY, "image"]},
+            GITHUB_KEY,
+        ),
+        (
+            "linear",
+            {
+                **LINEAR_OAUTH,
+                "args": [*LINEAR_OAUTH["args"], "--header", "Authorization:${AUTH}"],
+            },
+            "LINEAR_API_KEY",
+        ),
+        # Runs the catalog's package another way, or another package.
+        ("notion", {"args": ["--foo"]}, "NOTION_TOKEN"),
+        ("github", {"command": "npx", "args": GITHUB_ARGS[1:]}, GITHUB_KEY),
+        ("github", {"command": "/usr/bin/npx", "args": GITHUB_ARGS}, GITHUB_KEY),
+        (
+            "github",
+            {"command": "cmd", "args": ["/c", "npx", *GITHUB_ARGS]},
+            GITHUB_KEY,
+        ),
+        ("github", {"command": "npx", "args": ["-y", "@me/fork"]}, GITHUB_KEY),
+        ("github", {"command": "my-github"}, GITHUB_KEY),
+        # `op run` may resolve it, or not: the text itself is no key.
+        (
+            "notion",
+            {"command": "op", "args": ["run"], "env": {"NOTION_TOKEN": "op://v/i/f"}},
+            "NOTION_TOKEN",
+        ),
+        # The name in the store; the server reads API_TOKEN.
+        (
+            "brightdata",
+            {
+                "command": "npx",
+                "args": ["-y", "@brightdata/mcp"],
+                "env": {"BRIGHTDATA_API_TOKEN": "own"},
+            },
+            "BRIGHTDATA_API_TOKEN",
+        ),
+    ],
+)
+def test_a_key_that_may_be_needed_is_listed(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    entry: dict[str, Any],
+    key: str,
+) -> None:
+    for variable in (GITHUB_KEY, "BRIGHTDATA_API_TOKEN", "API_TOKEN"):
+        monkeypatch.delenv(variable, raising=False)
+    _user_config({name: entry})
+    out = _check(monkeypatch, capsys)
+    assert out["ok"] is False
+    assert key in out["missing_keys"]
+
+
+def test_a_reference_in_a_server_of_ones_own_is_listed(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    entry = {
-        "command": "op",
-        "args": ["run", "--", "npx", *NOTION["args"]],
-        "env": {"NOTION_TOKEN": "op://vault/item/field"},
-    }
-    _user_config({"notion": entry}, autoStart=["notion"])
-    assert _check(monkeypatch, capsys)["ok"] is True
+    _user_config({"mine": {"command": "mine", "env": {"A": "op://v/i/f", "B": "b"}}})
+    assert _check(monkeypatch, capsys)["missing_keys"] == ["A"]
+
+
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [
+        (LINEAR_OAUTH, "store_unreadable"),
+        (
+            {
+                **LINEAR_OAUTH,
+                "resolve_secret_refs": True,
+                "env": {"LINEAR_API_KEY": "op://vault/item/field", "LOG_LEVEL": "d"},
+            },
+            None,
+        ),
+    ],
+)
+def test_an_entry_whose_key_cannot_be_read_is_not_ok(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entry: dict[str, Any],
+    reason: str | None,
+) -> None:
+    """The gateway does not start it, whatever it runs."""
+    _user_config({"linear": entry})
+    if reason:
+        store = Path(os.environ["HOME"]) / ".config" / "pmcp" / "pmcp.env"
+        store.mkdir(parents=True)  # a directory in its place
+    out = _check(monkeypatch, capsys)
+    assert out["ok"] is False
+    found = out["unavailable_servers"]["linear"]["reason"]
+    assert found == reason if reason else found
+    assert "LINEAR_API_KEY" in {*out["missing_keys"], *out["unavailable_keys"]}
+    # The other values of the entry are there.
+    assert "LOG_LEVEL" not in out["required_keys"]
+
+
+def test_a_reference_that_pmcp_resolves_is_a_key() -> None:
+    from pmcp.manifest.loader import load_manifest
+
+    server = load_manifest().servers["notion"]
+    config = ResolvedServerConfig(
+        name="notion",
+        source="user",
+        config=LocalMcpServerConfig(**NOTION, env={"NOTION_TOKEN": "op://v/i/f"}),
+        credential_sources={"NOTION_TOKEN": "user_config"},
+        resolve_secret_refs=True,
+    )
+    assert not config_loader.may_need_stored_key(server, config, auto_started=True)
 
 
 def test_a_stored_key_is_still_listed_as_required(
@@ -346,6 +592,31 @@ def test_secrets_check_reads_the_custom_config(
     assert out["missing_keys"] == ["LINEAR_API_KEY", "NOTION_TOKEN"]
     assert set(out["required_by_server"]) == {"linear", "notion"}
 
+    # Both of its auto-start lists count for an entry in it, too.
+    lists: dict[str, Any] = {"autoStart": ["linear"]}
+    path = _custom_config(tmp_path, {"linear": LINEAR_OAUTH}, **lists)
+    out = _check(monkeypatch, capsys, "-c", path)
+    assert out["missing_keys"] == ["LINEAR_API_KEY"]
+    lists["disableAutoStart"] = ["linear"]
+    path = _custom_config(tmp_path, {"linear": LINEAR_OAUTH}, **lists)
+    assert _check(monkeypatch, capsys, "-c", path)["missing_keys"] == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["secrets", "check"], ["config", "status"], ["config", "startup-policy"]],
+)
+def test_a_missing_custom_config_is_named(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+) -> None:
+    path = str(tmp_path / "typo.json")
+    _run(monkeypatch, "-c", path, *command)
+    assert f"the -c file {path} does not exist" in capsys.readouterr().err
+
 
 def test_secrets_check_warns_once(
     project: Path,
@@ -362,6 +633,12 @@ def test_secrets_check_warns_once(
     Path(path).write_text("{not json")
     _check(monkeypatch, capsys, "-c", path)
     assert caplog.text.count("Failed to parse config file") == 1
+
+    # A project file that is not approved.
+    caplog.clear()
+    (project / ".mcp.json").write_text('{"mcpServers": {}}')
+    _check(monkeypatch, capsys, "-c", path)
+    assert caplog.text.count("pmcp trust approve") == 1
 
 
 # --- pmcp config --------------------------------------------------------------
@@ -389,6 +666,22 @@ def test_set_startup_policy_edits_the_custom_config(
     argv = ["config", "set-startup-policy", "add", "notion", "--source", "custom"]
     _run(monkeypatch, "-c", path, *argv, "--apply")
     assert json.loads(Path(path).read_text())["autoStart"] == ["notion"]
+
+
+def test_set_startup_policy_edits_the_project_it_is_given(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through ``main``, which serves ``--project``: not the working directory's."""
+    other = tmp_path / "other"
+    other.mkdir()
+    for root in (project, other):
+        (root / ".mcp.json").write_text('{"mcpServers": {}}')
+    monkeypatch.setattr(cli, "load_startup_env", lambda: None)
+    argv = ["config", "set-startup-policy", "add", "notion", "--source", "project"]
+    monkeypatch.setattr("sys.argv", ["pmcp", "-p", str(other), *argv, "--apply"])
+    cli.main()
+    assert json.loads((other / ".mcp.json").read_text())["autoStart"] == ["notion"]
+    assert "autoStart" not in json.loads((project / ".mcp.json").read_text())
 
 
 @pytest.mark.parametrize("disabled_in", ["custom", "user"])
@@ -471,6 +764,7 @@ def test_check_versions_reports_only_the_named_server(
         _run(monkeypatch, *argv, "--server", "notion")
         out = capsys.readouterr().out
         assert "Found 1 servers" in out and "notion: 1.0.0 -> 2.0.0" in out
+        assert "pmcp refresh --force --server notion" in out
         _run(monkeypatch, *argv, "--server", "slack")
         out = capsys.readouterr().out
         assert "no cached description" in out and "up to date" not in out
