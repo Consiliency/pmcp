@@ -633,12 +633,8 @@ def _task_asked_for(task: TaskMetadataInput | dict[str, Any] | None) -> bool:
     the same as leaving `task` out."""
     if task is None:
         return False
-    parsed = (
-        task
-        if isinstance(task, TaskMetadataInput)
-        else TaskMetadataInput.model_validate(task)
-    )
-    return parsed.enabled
+    enabled = task.get("enabled") if isinstance(task, dict) else task.enabled
+    return enabled is not False
 
 
 def _task_candidate(result: Any) -> dict[str, Any] | None:
