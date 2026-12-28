@@ -2476,6 +2476,9 @@ is listed under `"refused"`; the other keys still sync. Set one yourself with
 Passing the value on the command line (`pmcp secrets set API_TOKEN your-token`)
 still works but exposes it in `ps` output and shell history. `pmcp secrets check`
 prints, as JSON, the keys your configured servers require and which are present.
+Give it the gateway's `-c` file too: `pmcp -c FILE secrets check`. A value that an
+entry sets in its own `env` is not listed, unless it is empty, a `${NAME}`, or an
+`op://` reference that the entry does not ask pmcp to resolve.
 Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 
@@ -3075,7 +3078,8 @@ pmcp refresh --server github    # Refresh specific server
 pmcp refresh --force            # Refresh even if not stale
 pmcp refresh --check-versions   # Report newer package versions without refreshing
                                 # (honours --cache-dir; a server whose package cannot
-                                #  be looked up is listed as not confirmed)
+                                #  be looked up is listed as not confirmed;
+                                #  --server NAME checks only that one)
 
 # Update subordinate MCP server packages (needs a running HTTP gateway at PMCP_GATEWAY_URL)
 pmcp update github
@@ -3100,6 +3104,7 @@ pmcp setup --client opencode --mode http --write
 # Show the effective config, startup policy and guidance settings
 pmcp config status --json
 pmcp config startup-policy
+pmcp -c FILE config status      # with the gateway's own -c file, if it has one
 pmcp guidance
 
 # Run diagnostics for lock/mode/http checks
@@ -3115,7 +3120,15 @@ pmcp secrets check              # JSON: keys required by configured servers, pre
 
 # Store a credential for a server and retry provisioning through the running
 # HTTP gateway (CLI form of gateway.auth_connect)
-pmcp auth connect github --scope user     # prompts for the credential
+pmcp auth connect github --scope user     # prompts for the credential, if one is missing
+# --credential stores the key, also a new one for a server that works. Exit 0 means
+# stored, also if the server then does not start (--json: read provision.ok); exit 1
+# means not stored. Like a value given to `secrets set`, it is visible in `ps` output.
+# A server that runs uses the new key after gateway.restart_server. With --scope project,
+# a key of the same name in your user store wins again once the gateway restarts.
+pmcp auth connect github --credential "$NEW_KEY"
+# A remote server of your own: name the variable that its header uses.
+pmcp auth connect my-remote --env-var MY_REMOTE_TOKEN --credential "$KEY"
 pmcp auth acknowledge my-remote --elicitation-id <id>
 
 # Approve, list and revoke trust decisions

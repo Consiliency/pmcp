@@ -3060,6 +3060,7 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     # stdio start (P3b); it is a start attempt, like _connect_stdio.
     ("client/probe.py", "_connection"): _LIFECYCLE,
     ("cli.py", "run_status"): _NOT_A_FIELD,
+    ("cli.py", "_store_key"): _NOT_A_FIELD,
     ("manifest/installer.py", "start_install"): _PROVISION,
     ("manifest/installer.py", "install_server"): _PROVISION,
     ("manifest/installer.py", "verify_installation"): _PROVISION,
