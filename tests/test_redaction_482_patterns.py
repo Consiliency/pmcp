@@ -419,22 +419,27 @@ def test_a_run_of_backslashes_beside_a_marker_takes_linear_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The work count cannot see a regex that starts again at each backslash
-    of a run, so this one is judged on CPU time."""
+    of a run, so this one is judged on CPU time. A shared host can run at half
+    its speed for one size and not for the other. So the sizes are a factor of
+    16 apart, where linear work grows about 14 times and that regex about 150
+    times, and their samples take turns."""
 
-    def costs(count: int, samples: int = 3) -> list[float]:
-        text, taken = _backslashes_beside_a_marker(count), []
+    def costs(samples: int) -> tuple[list[float], list[float]]:
+        taken: tuple[list[float], list[float]] = [], []
         for _ in range(samples):
-            started = time.thread_time()
-            sanitize_auth_diagnostic(text, max_length=None)
-            taken.append(time.thread_time() - started)
+            for count, times in zip((1_000, 16_000), taken, strict=True):
+                text = _backslashes_beside_a_marker(count)
+                started = time.thread_time()
+                sanitize_auth_diagnostic(text, max_length=None)
+                times.append(time.thread_time() - started)
         return taken
 
-    real = costs(4_000), costs(16_000)
-    assert not grew_nonlinearly(*real), real
+    real = costs(5)
+    assert not grew_nonlinearly(*real, limit=48), real
     name = "_CONTROL_ESCAPE_RE"
     monkeypatch.setattr(redaction_additive, name, re.compile(r"\\+[bfnrt]"))
-    slow = costs(4_000), costs(16_000, samples=1)
-    assert grew_nonlinearly(*slow), slow
+    slow = costs(1)
+    assert grew_nonlinearly(*slow, limit=48), slow
 
 
 def test_a_fixed_shape_needs_no_usable_operator_pattern() -> None:

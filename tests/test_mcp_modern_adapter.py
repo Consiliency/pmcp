@@ -7196,6 +7196,26 @@ async def _m1d_lifecycle(
             "_request_ceiling_ms",
             lambda: 95 if case == "absolute" else 1000,
         )
+        # The peer moves the clock of the event loop, and only once the client
+        # has read what was sent, so a slow host cannot use up the limit.
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        read = 0
+        parse = adapter_module.parse_bounded_json
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            nonlocal read
+            read += 1
+            return parse(*args, **kwargs)
+
+        monkeypatch.setattr(adapter_module, "parse_bounded_json", counted)
+        monkeypatch.setattr(loop, "time", lambda: now)
+
+        async def pass_time(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+            for _ in range(2):  # a timer that is due runs before the next bytes
+                await asyncio.sleep(0)
 
         def progress(matching: bool) -> Responder:
             async def stream(seen: Seen) -> AsyncIterator[bytes]:
@@ -7214,20 +7234,25 @@ async def _m1d_lifecycle(
                             "progress": i,
                         },
                     }
+                    before = read
                     yield b"data: " + json.dumps(note).encode() + b"\n\n"
-                    await asyncio.sleep(0.015)
+                    while read == before:
+                        if not gw.manager.get_pending_requests():
+                            return  # the call has ended
+                        await asyncio.sleep(0)
+                    await pass_time(0.03)
                 yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
 
             return stream
 
         peer.override["tools/call"] = progress(True)
         if case == "absolute":
-            started = asyncio.get_running_loop().time()
+            started = now
             assert (
                 await refused(gw.manager.call_tool("peer::echo", {}, timeout_ms=50))
                 == "request_timeout"
             )
-            assert asyncio.get_running_loop().time() - started >= 0.08
+            assert 0.095 <= now - started < 0.13
         else:
             assert (await gw.manager.call_tool("peer::echo", {}, timeout_ms=50))[
                 "resultType"
@@ -7235,7 +7260,7 @@ async def _m1d_lifecycle(
 
             async def silent(seen: Seen) -> AsyncIterator[bytes]:
                 yield sse_head()
-                await asyncio.sleep(0.15)
+                await pass_time(0.06)
                 yield b"data: " + rpc(seen.body, _complete()) + b"\n\n"
 
             peer.override["tools/call"] = (
