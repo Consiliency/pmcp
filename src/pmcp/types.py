@@ -1748,7 +1748,7 @@ class PackagePolicy(BaseModel):
     which a caller must treat as not approved, never as allowed.
 
     Entries are name globs (`@acme/*`, `*-mcp`). A version-qualified entry such
-    as `pkg@1.2.3` is rejected rather than accepted: globs match the name alone,
+    as `pkg@1.2.3` or `pkg==1.2.3` is rejected rather than accepted: globs match the name alone,
     so it would match nothing, and a denylist entry that silently never matches
     is a denial that fails open.
     """
@@ -1762,7 +1762,7 @@ class PackagePolicy(BaseModel):
     @classmethod
     def _reject_version_qualified_entries(cls, value: list[str]) -> list[str]:
         for entry in value:
-            if version_separator_index(entry) != -1:
+            if version_separator_index(entry) != -1 or re.search(r"[<>=;]", entry):
                 # Fixed text: the entry is the operator's own value, and the
                 # error's path names it (Consiliency/pmcp#297 rev 20).
                 raise argument_error(PACKAGE_PATTERN_VERSIONED)
@@ -1871,6 +1871,7 @@ class CapabilityCandidate(BaseModel):
     url: str | None = None
     remote_headers: list[str] = Field(default_factory=list)
     package: str | None = None
+    registry_type: str | None = None  # Which registry has `package`, if known
     server_card_url: str | None = None
     protected_resource_metadata_url: str | None = None
     authorization_server_metadata_url: str | None = None
@@ -1930,11 +1931,24 @@ class CapabilityResolution(BaseModel):
     search_guidance: str | None = None
 
 
+class SearchRegistryPackage(BaseModel):
+    """One package a registry entry lists, and the registry that has it."""
+
+    package: str
+    registry_type: str | None = None
+
+
 class SearchRegistryResult(BaseModel):
     """A single result from the MCP registry search."""
 
     name: str
     package: str
+    # Which registry has `package`: npm, pypi, oci and so on. None for a remote
+    # server, and for a package whose type the MCP Registry does not give; "npm
+    # on another server" for an npm package that npmjs.org does not serve.
+    registry_type: str | None = None
+    # Every package of the entry; `package` is its first npm one, if any.
+    packages: list[SearchRegistryPackage] = Field(default_factory=list)
     description: str
     transport: str | None = None
     env_vars: list[str] = Field(default_factory=list)
@@ -1977,6 +1991,14 @@ class RegisterDiscoveredServerInput(GatewayArguments):
     package: str = Field(
         min_length=1,
         description="npm package identifier (e.g. '@modelcontextprotocol/server-github')",
+    )
+    registry_type: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The registry_type of the search result the package comes from. "
+            "Only 'npm' can be registered"
+        ),
     )
     server_name: str = Field(
         min_length=1,

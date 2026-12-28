@@ -503,6 +503,21 @@ def _no_live_npm_registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]
 
 
 @pytest.fixture(autouse=True)
+def _no_live_mcp_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MCP Registry lists nothing, unless a test stubs it itself.
+
+    ``gateway.register_discovered_server`` asks it which package registry a
+    package is in, so a test would otherwise depend on that day's listing. A
+    direct call of ``registry.fetch_registry_servers`` is not affected.
+    """
+
+    async def _empty(endpoint: str, **_: Any) -> registry.RegistryCache:
+        return registry.RegistryCache("registry-cache.v1", endpoint, "never")
+
+    monkeypatch.setattr("pmcp.tools.handlers.fetch_registry_servers", _empty)
+
+
+@pytest.fixture(autouse=True)
 def _restore_process_environment() -> Iterator[None]:
     """Put ``os.environ`` back as it was before the test. **Autouse.**
 

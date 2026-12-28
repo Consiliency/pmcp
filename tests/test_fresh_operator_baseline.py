@@ -46,7 +46,7 @@ from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest
 from pmcp.package_approvals import package_approvals_path
 from pmcp.policy import policy as policy_module
 from pmcp.policy.policy import PolicyManager
-from pmcp.provision_gate import _manifest_package_names, evaluate_provision
+from pmcp.provision_gate import _manifest_packages, evaluate_provision
 from pmcp.tools import handlers as handlers_module
 from pmcp.tools.handlers import GatewayTools
 
@@ -437,7 +437,7 @@ def test_every_shipped_manifest_entry_is_determinable_without_a_denylist() -> No
     ``packages.denylist`` in force the gate does not even *look* at whether an
     entry's argv could be read, so "it was allowed" proves nothing about
     determinability. The first assertion is therefore the real one -- every
-    shipped entry's npx argv can in fact be placed -- and the second is the
+    shipped entry's npx or uvx argv can in fact be placed -- and the second is the
     behaviour that follows from it.
     """
     policy = PolicyManager(policy_path=None)
@@ -450,9 +450,9 @@ def test_every_shipped_manifest_entry_is_determinable_without_a_denylist() -> No
     assert manifest.servers, "the shipped manifest is empty"
 
     undetermined = {
-        name: _manifest_package_names(server)[1]
+        name: _manifest_packages(server).undetermined
         for name, server in manifest.servers.items()
-        if _manifest_package_names(server)[1] is not None
+        if _manifest_packages(server).undetermined is not None
     }
     assert undetermined == {}, (
         "shipped manifest entries whose install argv cannot be read: "
