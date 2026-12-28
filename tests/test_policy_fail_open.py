@@ -344,7 +344,7 @@ def _home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: Any) -> Path:
         ("yaml", b"servers:\n\tdenylist: [deny-me]\n", "at line 2, column 1"),
         ("yaml", b"servers: {}\n# \x07\n", "at line 2, column 3"),
         ("yaml", b"servers: {}\n\n# \xff\n", "not UTF-8 text at line 3"),
-        ("json", b'{\n  "servers": {},\n}\n', "at line 3, column 1"),
+        ("json", b'{\n  "servers": {},\n  x\n}\n', "at line 3, column 3"),
         ("json", b"", "at line 1, column 1"),
     ],
 )
@@ -367,6 +367,32 @@ def test_a_user_policy_that_does_not_parse_refuses_to_start(
     assert text.startswith(f"Could not load policy file {policy}: ")
     assert reason in text
     assert "Refusing to start" in text and "move it away" in text
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["default file", "named file"])
+def test_a_package_entry_with_a_version_is_named_by_its_position(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    named: bool,
+) -> None:
+    """The refusal leads to the entry, and does not repeat what it says."""
+    policy = _home(monkeypatch, tmp_path_factory) / ".claude/gateway-policy.yaml"
+    policy.write_text(
+        "packages:\n  allowlist: ['@acme/*', 'ok-1@2.0']\n"
+        "  denylist:\n    - left-pad\n    - deny-me==1.0\n    - deny-me>=2\n"
+    )
+
+    with pytest.raises(ValueError) as refused:
+        PolicyManager(policy if named else None)
+
+    text = str(refused.value)
+    assert str(policy) in text
+    assert (
+        "package patterns match the package name only (entry 2 of packages.allowlist, "
+        "entry 2 of packages.denylist, entry 3 of packages.denylist: write the name "
+        "without the version)" in text
+    )
+    assert "deny-me" not in text and "ok-1" not in text
 
 
 @pytest.mark.parametrize("kind", ["no permission", "directory", "dangling link"])

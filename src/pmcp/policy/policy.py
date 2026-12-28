@@ -25,6 +25,7 @@ from pmcp.types import (
     ResourcePolicy,
     ServerPolicy,
     ToolPolicy,
+    names_a_package_version,
 )
 from pmcp.auth import (
     _URL_TAIL_RECORD,
@@ -67,6 +68,7 @@ from pmcp.redaction_additive import (
     withhold_spans,
     work,
 )
+from pmcp.validation import normalized_pypi_name
 
 if TYPE_CHECKING:
     # Annotation only. `pmcp.manifest`'s package `__init__` imports the loader and
@@ -159,6 +161,70 @@ def _deny_pattern_may_cover(pattern: str, server_name: str) -> bool:
         return True
     # `zip` stops at the shorter text: one is a prefix of the other.
     return all(a == b for a, b in zip(literal, f"{server_name}::", strict=False))
+
+
+#: What one step of a glob matches: a ``[...]`` or a single character. An
+#: unclosed ``[`` is a character, as it is to `fnmatch`.
+_GLOB_STEP = re.compile(r"\[!?\]?[^\]]*\]|.", re.DOTALL)
+
+
+def _matches_pypi_name(name: str, patterns: list[str]) -> bool:
+    """Does a glob match the name of a Python package, in any spelling of it?
+
+    PyPI ignores case and takes a run of ``-``, ``_`` and ``.`` for one ``-``.
+    So a pattern counts if it matches the name with any such run for each
+    ``-`` and any letter in either case, and the answer is the same for every
+    spelling of the name. Only what a pattern spells out can stand for the rest
+    of a run: ``?`` and ``[!x]`` are one character of the name, or else
+    ``a-[!b]*`` would match ``a-b``, as ``a--b``.
+    """
+    reduced = normalized_pypi_name(name)
+    return any(_matches_a_spelling(reduced, pattern) for pattern in patterns)
+
+
+def _matches_a_spelling(reduced: str, pattern: str) -> bool:
+    """:func:`_matches_pypi_name` for one pattern and a name in PyPI's form.
+
+    Walks the name once, with the set of all places in the pattern that some
+    spelling of what was read so far can have reached.
+    """
+    steps = _GLOB_STEP.findall(pattern)
+
+    def past_stars(places: set[int]) -> set[int]:
+        reached = set(places)
+        for place in places:
+            while place < len(steps) and steps[place] == "*":
+                place += 1
+                reached.add(place)
+        return reached
+
+    def after(places: set[int], spellings: str, more: bool = False) -> set[int]:
+        reached = set()
+        for place in places:
+            if place == len(steps):
+                continue
+            step = steps[place]
+            excludes = step[:2] == "[!"
+            if step == "*":
+                reached.add(place)
+            elif more and (excludes or step == "?"):
+                continue
+            # `[!g]` excludes a `G` too; of the three marks one is enough.
+            elif (all if excludes and "-" not in spellings else any)(
+                fnmatch.fnmatchcase(char, step) for char in spellings
+            ):
+                reached.add(place + 1)
+        return past_stars(reached)
+
+    places = past_stars({0})
+    for char in reduced:
+        if char != "-":
+            places = after(places, char + char.upper())
+            continue
+        places = after(places, "-_.")
+        while not (longer := after(places, "-_.", more=True)) <= places:
+            places |= longer
+    return len(steps) in places
 
 
 def _pattern_replacement(full_match: str) -> str:
@@ -487,6 +553,27 @@ def _read_policy_text(path: Path) -> str:
     raise ValueError(f"not UTF-8 text at line {number}")
 
 
+def _versioned_package_entries(data: object) -> str:
+    """Which ``packages`` entries of a policy name a version, by position.
+
+    The refusal names the list only, and never a value of the file, so the
+    position is what leads the operator to the entry.
+    """
+    packages = data.get("packages") if isinstance(data, dict) else None
+    if not isinstance(packages, dict):
+        return ""
+    places = [
+        f"entry {number} of packages.{name}"
+        for name in ("allowlist", "denylist")
+        if isinstance(packages.get(name), list)
+        for number, entry in enumerate(packages[name], start=1)
+        if isinstance(entry, str) and names_a_package_version(entry)
+    ]
+    if not places:
+        return ""
+    return f" ({', '.join(places)}: write the name without the version)"
+
+
 class PolicyManager:
     """Manages gateway policy including allow/deny lists, limits, and redaction."""
 
@@ -719,7 +806,7 @@ class PolicyManager:
                 )
             policy = GatewayPolicy.model_validate(data)
         except Exception as e:
-            failure = exception_text(e)
+            failure = exception_text(e) + _versioned_package_entries(data)
         else:
             logger.info(f"Loaded policy from {policy_path}")
             self.loaded_files.append(policy_path)
@@ -812,7 +899,9 @@ class PolicyManager:
             return True
         return self._section_allows(self._project_policy.servers, server_name)
 
-    def _package_verdict(self, section: PackagePolicy, name: str) -> PackageVerdict:
+    def _package_verdict(
+        self, section: PackagePolicy, name: str, *, pypi: bool = False
+    ) -> PackageVerdict:
         """Evaluate ONE policy's package lists. Deliberately not `_section_allows`.
 
         `_section_allows` answers `True` when nothing matches; here nothing
@@ -824,9 +913,10 @@ class PolicyManager:
         well would let a package author satisfy an allowlist through the
         version they publish (`evil@1.0.0-mcp` against `*-mcp`).
         """
-        if section.denylist and self._matches_any(name, section.denylist):
+        matches = _matches_pypi_name if pypi else self._matches_any
+        if section.denylist and matches(name, section.denylist):
             return "denied"
-        if section.allowlist and self._matches_any(name, section.allowlist):
+        if section.allowlist and matches(name, section.allowlist):
             return "allowed"
         return "unspecified"
 
@@ -879,10 +969,21 @@ class PolicyManager:
         delegates here, so the two cannot drift: the same lists, the same
         denied-wins composition described there.
         """
-        user = self._package_verdict(self._policy.packages, name)
+        return self._composed_package_verdict(name, pypi=False)
+
+    def evaluate_pypi_package_name_policy(self, name: str) -> PackageVerdict:
+        """`evaluate_package_name_policy` for the name of a Python package.
+
+        PyPI takes ``Mcp_Server.Git`` and ``mcp-server-git`` for one name, so
+        the lists do too. npm names stay case-sensitive.
+        """
+        return self._composed_package_verdict(name, pypi=True)
+
+    def _composed_package_verdict(self, name: str, *, pypi: bool) -> PackageVerdict:
+        user = self._package_verdict(self._policy.packages, name, pypi=pypi)
         if self._project_policy is None:
             return user
-        project = self._package_verdict(self._project_policy.packages, name)
+        project = self._package_verdict(self._project_policy.packages, name, pypi=pypi)
         if user == "denied" or project == "denied":
             return "denied"
         return user
