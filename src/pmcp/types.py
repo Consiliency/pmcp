@@ -644,7 +644,8 @@ class CredentialFallback:
 
 
 #: What a catalog server can do that its user may not expect. ``computer`` is
-#: wide access to the files or the system of the computer pmcp runs on.
+#: wide access to the files or the system of the computer pmcp runs on, to real
+#: devices, or to a browser that can use the user's own logins.
 RiskKind = Literal["send", "spend", "delete", "computer"]
 
 

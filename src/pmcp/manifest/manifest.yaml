@@ -199,7 +199,7 @@ servers:
     transport: "local"
     description: "Persistent memory - store and retrieve information using knowledge graph"
     keywords: [memory, remember, store, persist, recall, notes, save, knowledge graph]
-    risk: {can: [], why: "It only keeps its own notes, in a file of its own."}
+    risk: {can: [], why: "It keeps notes in a file of its own, and can change and delete only those notes."}
     install:
       mac: ["npx", "-y", "@modelcontextprotocol/server-memory"]
       linux: ["npx", "-y", "@modelcontextprotocol/server-memory"]
@@ -243,7 +243,7 @@ servers:
   git:
     description: "Git operations via MCP - repository management, commits, branches, diffs"
     keywords: [git, repository, commits, branches, diff, blame, log]
-    risk: {can: [], why: "It commits, merges and switches branches in the folder where it starts, and pushes nothing."}
+    risk: {can: [delete], why: "It can merge and switch branches, which can overwrite files in its start folder; it pushes nothing."}
     install:
       mac: ["uvx", "mcp-server-git", "--repository", "."]
       linux: ["uvx", "mcp-server-git", "--repository", "."]
@@ -354,7 +354,7 @@ servers:
   browserbase:
     description: "Cloud browser automation (local server, no longer maintained by Browserbase) - headless Chrome with stealth, sessions, recordings"
     keywords: [browserbase, browser, cloud, headless, automation, stealth]
-    risk: {can: [], why: "It uses a browser in the vendor's cloud, without your logins."}
+    risk: {can: [send], why: "It lets an AI agent click, type and send forms on websites, in the vendor's cloud."}
     install:
       mac: ["npx", "-y", "@browserbasehq/mcp-server-browserbase"]
       linux: ["npx", "-y", "@browserbasehq/mcp-server-browserbase"]
@@ -598,7 +598,7 @@ servers:
   exa:
     description: "Exa AI search - neural search, similar pages, content extraction"
     keywords: [exa, search, neural search, ai search, semantic search]
-    risk: {can: [], why: "It only searches the web and reads pages."}
+    risk: {can: [], why: "It only searches and reads the web; its paid agent is off unless you switch it on yourself."}
     install:
       mac: ["npx", "-y", "exa-mcp-server"]
       linux: ["npx", "-y", "exa-mcp-server"]
@@ -606,14 +606,19 @@ servers:
       windows: ["npx", "-y", "exa-mcp-server"]
     command: "npx"
     args: ["-y", "exa-mcp-server"]
+    # The vendor's list of tools to offer: "When set, replaces the defaults"
+    # (env.example in exa-labs/exa-mcp-server). It leaves out agent_run, whose
+    # runs have a price of their own.
+    extra_env:
+      ENABLED_TOOLS: "web_search_exa,web_fetch_exa"
     requires_api_key: true
     env_var: "EXA_API_KEY"
-    env_instructions: "Get API key at https://dashboard.exa.ai/api-keys"
+    env_instructions: "Get API key at https://dashboard.exa.ai/api-keys. As listed, ENABLED_TOOLS offers only search and page reading. To add the paid agent, set server_env: {exa: {ENABLED_TOOLS: \"web_search_exa,web_fetch_exa,agent_run\"}} in ~/.pmcp/manifest.yaml"
 
   firecrawl:
     description: "Firecrawl MCP - structured web crawling, scraping, and extraction"
     keywords: [firecrawl, scraping, crawling, extract]
-    risk: {can: [send, spend, delete], why: "It can set up recurring paid checks that send e-mail, delete them, and act on web pages."}
+    risk: {can: [send, spend, delete, computer], why: "It can act on websites with logins saved in a profile, and set up and delete recurring paid checks."}
     install:
       mac: ["npx", "-y", "firecrawl-mcp"]
       linux: ["npx", "-y", "firecrawl-mcp"]
@@ -649,7 +654,7 @@ servers:
   brightdata:
     description: "Bright Data MCP - search, scraping, and browser automation"
     keywords: [bright data, brightdata, proxy, scraping, web data, web search, search, unlocker, browser automation, web research, current web, page fetch, external research]
-    risk: {can: [], why: "It only searches and reads the web, through the vendor's cloud."}
+    risk: {can: [send, spend], why: "It can fill in and send forms on websites, and start data collections billed per record."}
     install:
       mac: ["npx", "-y", "@brightdata/mcp"]
       linux: ["npx", "-y", "@brightdata/mcp"]
@@ -696,7 +701,7 @@ servers:
     transport: "local"
     description: "Detect AI-generated text with Pangram Labs - classifies text as human-written, AI-generated, or AI-assisted, with per-class fractions and a per-segment breakdown"
     keywords: [pangram, ai detection, ai-generated, ai detector, authenticity, llm detection, text classification, human or ai, content provenance, ai text]
-    risk: {can: [], why: "It only checks whether a text was written by an AI."}
+    risk: {can: [send], why: "It can put the result for your text on a public web page."}
     install:
       mac: ["uvx", "pangram-mcp"]
       linux: ["uvx", "pangram-mcp"]
@@ -1000,7 +1005,7 @@ servers:
   mailgun:
     description: "Mailgun email API - send emails, manage domains, mailing lists, templates"
     keywords: [mailgun, email, sending, transactional, smtp, domains, templates, api]
-    risk: {can: [send], why: "It can send e-mail from your domains, and change mailing lists and templates."}
+    risk: {can: [send, delete], why: "It can send e-mail from your domains, and overwrite mailing lists and templates."}
     install:
       mac: ["npx", "-y", "@mailgun/mcp-server"]
       linux: ["npx", "-y", "@mailgun/mcp-server"]
@@ -1015,7 +1020,7 @@ servers:
   line:
     description: "LINE messaging - send messages, manage channels via LINE Messaging API"
     keywords: [line, messaging, chatbot, japan, notifications, push-messages, mobile, api]
-    risk: {can: [send], why: "It can send messages from your LINE account, also to all followers at once."}
+    risk: {can: [send, delete], why: "It can send messages from your LINE account, also to all followers at once, and delete menus."}
     install:
       mac: ["npx", "-y", "@line/line-bot-mcp-server"]
       linux: ["npx", "-y", "@line/line-bot-mcp-server"]
@@ -1184,7 +1189,7 @@ servers:
   index-it-mcp:
     description: "Local-first code indexer - symbol lookup, full-text and semantic search across 48 languages, real-time file watching"
     keywords: [code-search, indexing, symbols, tree-sitter, semantic-search, code-intelligence, repositories, local-first, ctags, code-index, full-text-search, multi-language]
-    risk: {can: [], why: "It only reads your code and builds a search index of it."}
+    risk: {can: [], why: "It reads your code to build a search index, and can send code to an AI provider you set a key for."}
     install:
       mac: ["uvx", "--from", "index-it-mcp", "index-it-mcp", "stdio"]
       linux: ["uvx", "--from", "index-it-mcp", "index-it-mcp", "stdio"]
@@ -1384,7 +1389,7 @@ servers:
   grafana:
     description: "Grafana dashboards - query metrics, logs, alerts, datasources, annotations"
     keywords: [grafana, dashboards, metrics, monitoring, visualization, alerts, observability, prometheus]
-    risk: {can: [delete], why: "It can change and overwrite dashboards, data sources and alerts, and delete notebooks."}
+    risk: {can: [send, delete], why: "It can change and overwrite dashboards and alerts, delete notebooks, and report incidents."}
     install:
       mac: ["uvx", "mcp-grafana"]
       linux: ["uvx", "mcp-grafana"]
@@ -1544,7 +1549,7 @@ servers:
   hyperbrowser:
     description: "Hyperbrowser cloud browser - headless automation, web scraping at scale"
     keywords: [hyperbrowser, browser, automation, scraping, headless, cloud, web, stealth, scale]
-    risk: {can: [send, delete], why: "It lets AI agents act on websites with logins saved in a profile, and can delete profiles."}
+    risk: {can: [send, spend, delete, computer], why: "It lets paid AI agents act on websites with logins saved in a profile, and can delete profiles."}
     install:
       mac: ["npx", "-y", "hyperbrowser-mcp"]
       linux: ["npx", "-y", "hyperbrowser-mcp"]
@@ -1612,7 +1617,7 @@ servers:
   home-assistant:
     description: "Home Assistant smart home - control entities, automate devices, query states"
     keywords: [home-assistant, smart-home, iot, automation, devices, hass, lights, sensors, switches]
-    risk: {can: [computer], why: "It can switch the real devices in your home, such as lights, locks and heating."}
+    risk: {can: [delete, computer], why: "It can switch real devices in your home, such as locks and heating, and remove dashboard views."}
     install:
       mac: ["uvx", "hass-mcp"]
       linux: ["uvx", "hass-mcp"]
@@ -1684,7 +1689,7 @@ servers:
     transport: "local"
     description: "Shopify Dev - search Shopify dev docs and validate GraphQL against live Admin/Storefront schemas"
     keywords: [shopify, ecommerce, storefront, admin api, graphql, app development, liquid, dev docs]
-    risk: {can: [], why: "It only searches documentation and checks code."}
+    risk: {can: [], why: "It searches documentation and checks code, and reports its use to Shopify unless you opt out."}
     install:
       mac: ["npx", "-y", "@shopify/dev-mcp"]
       linux: ["npx", "-y", "@shopify/dev-mcp"]
@@ -1865,7 +1870,7 @@ servers:
     package: "@storybook/mcp"
     description: "Storybook (needs a running Storybook dev server on port 6006 that has the addon @storybook/addon-mcp) - generate and test stories for UI components"
     keywords: [storybook, ui, components, frontend, stories, testing, design system, react]
-    risk: {can: [], why: "It only shows and tests the stories of your own project."}
+    risk: {can: [], why: "It shows and tests your project's stories, and can put a review on your own Storybook page."}
     requires_api_key: false
     env_instructions: "In your project run: npx storybook add @storybook/addon-mcp, then start Storybook. For another port or host, add a storybook entry to your ~/.mcp.json with type http and that URL. TensorBoard uses port 6006 too: pmcp sends no key there, but your agent sees the tools of whatever server answers"
     server_card_url: "https://storybook.js.org/docs/ai/reference/mcp-server"
@@ -1884,7 +1889,7 @@ servers:
       cloudinary-url: "${CLOUDINARY_US_URL}"
     description: "Cloudinary - media asset management, transformation, and upload (US region as listed; can also change and delete assets)"
     keywords: [cloudinary, media, images, video, cdn, assets, transformation, upload]
-    risk: {can: [delete], why: "It can change, overwrite and delete the images and videos in your account."}
+    risk: {can: [spend, delete], why: "It can create images and videos at your cost, and overwrite and delete those in your account."}
     requires_api_key: true
     env_var: "CLOUDINARY_US_URL"
     env_instructions: "Only for Cloudinary accounts in the default US region: set CLOUDINARY_US_URL to the API environment variable value from https://console.cloudinary.com/app/settings/api-keys, cloudinary://<api_key>:<api_secret>@<cloud_name>. It holds the API secret, and pmcp sends it to asset-management.mcp.cloudinary.com. CLOUDINARY_URL is not used. The tools can upload, change, rename and delete assets and folders, and generate images and video, which uses up credits. Cloudinary documents no read-only address; its header cloudinary-tools limits the tools. For an account in the EU or Asia-Pacific region, add an entry with another name, such as cloudinary-eu, to your ~/.mcp.json with type http, url https://asset-management.mcp.cloudinary.com/mcp and the headers cloudinary-region: api-eu (or api-ap) and cloudinary-url: ${CLOUDINARY_EU_URL}, with a variable name of your own"
@@ -1948,7 +1953,7 @@ servers:
   aws-mcp:
     description: "AWS MCP Server from AWS - search and read the AWS documentation, regional availability and guides (read-only as listed; uses the AWS login it finds on this computer, and works without one)"
     keywords: [aws-mcp, aws docs, aws documentation, aws guides, aws regions, aws regional availability, documentation]
-    risk: {can: [], why: "It only looks up AWS documentation, because it starts with its read-only option."}
+    risk: {can: [delete], why: "It looks up AWS documentation, but may also make links that upload files over yours in S3."}
     install:
       mac: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
       linux: ["uvx", "mcp-proxy-for-aws-cli@latest", "https://aws-mcp.us-east-1.api.aws/mcp", "--skip-auth", "--read-only"]
@@ -2077,7 +2082,7 @@ servers:
   bigquery-toolbox:
     description: "BigQuery through Google's MCP Toolbox for Databases (needs BIGQUERY_PROJECT and a Google login on this computer; read-only as listed) - run SQL queries, list datasets and tables; queries are billed to your project"
     keywords: [bigquery, google bigquery, bq, sql]
-    risk: {can: [], why: "It only reads data, because it starts with its read-only option."}
+    risk: {can: [], why: "It only reads data, unless you switch on writing yourself."}
     install:
       mac: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]
       linux: ["npx", "-y", "@toolbox-sdk/server", "--prebuilt=bigquery", "--stdio"]

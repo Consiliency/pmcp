@@ -15,10 +15,14 @@ import pytest
 import yaml
 
 from pmcp.client.manager import ClientManager
-from pmcp.config.loader import manifest_server_to_config
+from pmcp.config.loader import (
+    load_configs,
+    manifest_server_to_config,
+    resolve_startup_configs,
+)
 from pmcp.manifest import loader
 from pmcp.manifest.loader import load_manifest
-from pmcp.types import RiskKind, ServerRisk
+from pmcp.types import LocalMcpServerConfig, RiskKind, ServerRisk
 
 KINDS = get_args(RiskKind)
 HOW_TO = (
@@ -26,23 +30,52 @@ HOW_TO = (
     '"Decide What the Server Can Do" in CONTRIBUTING.md says how to decide'
 )
 
-#: Every server that can do one of these things. Adding or removing a name is
-#: a decision for a reviewer, so it is written down twice.
-MARKED = set(
-    """
-    airtable apify argocd asana atlassian-rovo azure azure-devops
-    browser-use chroma chrome-devtools circleci clickup cloudflare
-    cloudinary confluence contentful databricks datadog dbt digitalocean
-    dynatrace elevenlabs everart excel figma filesystem firebase firecrawl
-    github github-remote gitlab gitlab-duo grafana heroku home-assistant
-    hubspot hugging-face hyperbrowser intercom jira kubernetes langfuse line
-    linear mailgun mapbox meilisearch miro mobile-mcp monday-com mongodb
-    motherduck mux neo4j neon netlify notion obsidian paypal pinecone plane
-    playwright postgres postman puppeteer railway redis resend-email
-    salesforce sentry sentry-remote serena slack snowflake sqlite square
-    stripe telnyx todoist twilio vercel webflow xero zapier
-    """.split()
-)
+#: What each marked server can do. A change is a decision for a reviewer, so it
+#: is written down twice.
+_BY_KINDS = {
+    "send": """
+        browserbase dynatrace figma gitlab-duo pangram slack
+    """,
+    "send spend": """
+        brightdata elevenlabs paypal stripe telnyx twilio
+    """,
+    "send spend delete": """
+        hugging-face square zapier
+    """,
+    "send spend delete computer": """
+        firecrawl hyperbrowser
+    """,
+    "send spend computer": """
+        browser-use
+    """,
+    "send delete": """
+        asana atlassian-rovo azure-devops clickup confluence contentful firebase
+        github github-remote gitlab grafana hubspot intercom jira line linear
+        mailgun miro monday-com netlify notion plane postman resend-email sentry
+        sentry-remote todoist webflow
+    """,
+    "send delete computer": """
+        mobile-mcp
+    """,
+    "send computer": """
+        chrome-devtools playwright puppeteer
+    """,
+    "spend": """
+        apify circleci everart
+    """,
+    "spend delete": """
+        azure cloudflare cloudinary databricks dbt digitalocean heroku mongodb
+        motherduck mux neon pinecone railway snowflake vercel xero
+    """,
+    "delete": """
+        airtable argocd aws-mcp chroma datadog git langfuse mapbox meilisearch
+        neo4j obsidian postgres redis salesforce sqlite
+    """,
+    "delete computer": """
+        excel filesystem home-assistant kubernetes serena
+    """,
+}
+MARKED = {n: k.split() for k, names in _BY_KINDS.items() for n in names.split()}
 
 
 def _shipped() -> dict[str, dict[str, Any]]:
@@ -81,11 +114,13 @@ def test_every_catalog_server_has_a_decision() -> None:
 
 
 def test_the_marked_servers_are_exactly_these() -> None:
-    marked = {name for name, entry in _shipped().items() if entry["risk"]["can"]}
-    assert marked == MARKED, (
-        "The servers that can send, spend, delete or reach widely into the computer "
-        "changed. If that is meant, change MARKED here too and say why in the pull "
-        f"request. New: {sorted(marked - MARKED)}. Gone: {sorted(MARKED - marked)}."
+    assert len(MARKED) == sum(len(names.split()) for names in _BY_KINDS.values())
+    marked = {n: e["risk"]["can"] for n, e in _shipped().items() if e["risk"]["can"]}
+    changed = {n for n in marked.keys() | MARKED if marked.get(n) != MARKED.get(n)}
+    assert not changed, (
+        "What these servers can do is not what MARKED says. If the change is meant, "
+        "make it here too and give the reason in the pull request: "
+        f"{sorted(changed)}. The kinds stand in this order: {', '.join(KINDS)}."
     )
 
 
@@ -124,6 +159,66 @@ def test_the_decision_changes_neither_the_fingerprint_nor_the_output(name: str) 
     assert config.risk is not None
     assert ClientManager._fingerprint(config) == ClientManager._fingerprint(other)
     assert config.model_dump() == other.model_dump()
+
+
+@pytest.mark.parametrize(
+    "risk",
+    [
+        None,
+        "free-text",
+        [],
+        {"can": ["send"]},
+        {"why": "It sends."},
+        {"can": "send", "why": "It sends."},
+        {"can": ["free-text"], "why": "It sends."},
+        {"can": [["send"]], "why": "It sends."},
+        {"can": ["send"], "why": None},
+        {"can": ["send"], "why": "It sends.", "free-text": 1},
+    ],
+    ids=repr,
+)
+def test_the_loader_refuses_a_decision_it_does_not_know(risk: Any) -> None:
+    base = json.dumps({"servers": {"slack": {"command": "x", "risk": risk}}}).encode()
+    with pytest.raises(ValueError, match="'risk' of server 'slack'") as refused:
+        loader._build_manifest(loader._SHIPPED_MANIFEST_PATH, base, [], trusted=True)
+    assert "free-text" not in str(refused.value)
+
+
+EXA_TOOLS = "web_search_exa,web_fetch_exa"
+
+
+@pytest.mark.parametrize(
+    ("entry", "tools"),
+    [
+        # MIGRATING.md shows the second one.
+        ({}, EXA_TOOLS),
+        (
+            {"env": {"ENABLED_TOOLS": f"{EXA_TOOLS},agent_run"}},
+            f"{EXA_TOOLS},agent_run",
+        ),
+        ({"command": "npx", "args": ["-y", "exa-mcp-server"]}, EXA_TOOLS),
+        ({"command": "npx", "env": {"TOOLS": "agent_run"}}, EXA_TOOLS),
+    ],
+    ids=["catalog", "own-list", "own-command", "own-command-with-old-name"],
+)
+def test_exa_offers_its_paid_agent_only_if_the_user_asks(
+    entry: dict[str, Any], tools: str, tmp_path: Path
+) -> None:
+    """The entry is unmarked because of this one variable."""
+    path = tmp_path / "own.json"
+    path.write_text(json.dumps({"mcpServers": {"exa": entry} if entry else {}}))
+    servers = load_manifest(project_root=tmp_path).servers
+    resolution = resolve_startup_configs(
+        load_configs(project_root=tmp_path, custom_config_path=path),
+        manifest_servers=servers,
+        enabled_auto_start=["exa"],
+        is_auth_available=lambda key: True,
+        project_root=tmp_path,
+    )
+    (started,) = resolution.eager_configs
+    assert isinstance(started.config, LocalMcpServerConfig)
+    assert (started.config.env or {})["ENABLED_TOOLS"] == tools
+    assert started.config.command == "npx"
 
 
 def _overlay(
