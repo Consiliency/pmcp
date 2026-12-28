@@ -30,6 +30,11 @@ def is_valid_package_name(name: str) -> bool:
     return bool(_PACKAGE_NAME_RE.fullmatch(name))
 
 
+def normalized_pypi_name(name: str) -> str:
+    """The one spelling PyPI reduces a project name to (PEP 503)."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def version_separator_index(spec: str) -> int:
     """Index of the ``@`` separating a name from its version, or ``-1``.
 

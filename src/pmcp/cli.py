@@ -2389,14 +2389,24 @@ def _get_setup_target_path(client: str) -> Path:
 
 
 def _merge_setup_config(existing: dict, generated: dict) -> dict:
-    """Merge generated top-level config keys into existing config."""
+    """Merge generated top-level config keys into existing config.
+
+    The generated ``pmcp`` entry replaces the existing one, but a Claude Code
+    entry keeps the user's ``alwaysLoad``. Only a boolean: with ``null`` there,
+    Claude Code drops the whole server.
+    """
     merged = dict(existing)
     for key, value in generated.items():
         if isinstance(value, dict):
             current = merged.get(key)
             if not isinstance(current, dict):
                 current = {}
-            current.update(value)
+            for name, entry in value.items():
+                old = current.get(name)
+                if key == "mcpServers" and isinstance(old, dict):
+                    if isinstance(old.get("alwaysLoad"), bool):
+                        entry = {**entry, "alwaysLoad": old["alwaysLoad"]}
+                current[name] = entry
             merged[key] = current
         else:
             merged[key] = value

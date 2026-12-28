@@ -23,6 +23,7 @@ from mcp.types import (
     PaginatedRequestParams,
     ReadResourceRequestParams,
 )
+from starlette.testclient import TestClient
 
 from pmcp import env_store
 from pmcp.policy.policy import PolicyManager
@@ -31,6 +32,7 @@ from pmcp.scoped_advisor_audit import ScopedAdvisorAudit
 from pmcp.server import GatewayServer
 from pmcp.summary.generator import generate_capability_summary
 from pmcp.tools.handlers import GATEWAY_TOOL_INPUT_MODELS, get_gateway_tool_definitions
+from pmcp.transport.http import create_http_app
 from pmcp.types import (
     AuthStateSemanticsInfo,
     CapabilityCard,
@@ -45,6 +47,7 @@ from pmcp.types import (
     ToolInfo,
     UrlElicitationInfo,
 )
+from tests.test_http_transport import _MCP_HEADERS, _META, _MODERN, _stdio_exchange
 from tests.test_scoped_advisor_audit import _correlations, _make_ctx, _scoped_server
 
 SETTING = "PMCP_HOST_SAFE_TOOL_NAMES"
@@ -123,6 +126,76 @@ async def test_without_the_setting_the_listing_is_unchanged(
     assert tools == sorted(get_gateway_tool_definitions(), key=lambda t: t.name)
     fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert {tool.name: tool.input_schema for tool in tools} == fixture
+
+
+ALWAYS_LOADED = ("catalog_search", "describe", "invoke", "request_capability")
+
+
+def _assert_marked(tools: list[dict[str, Any]], separator: str) -> None:
+    """Only the four tools have a ``_meta``, exactly Claude Code's key."""
+    assert len(tools) == len(GATEWAY_TOOL_INPUT_MODELS)
+    assert {tool["name"]: tool["_meta"] for tool in tools if "_meta" in tool} == {
+        f"gateway{separator}{name}": {"anthropic/alwaysLoad": True}
+        for name in ALWAYS_LOADED
+    }
+
+
+def _list_frames(era: str) -> list[dict[str, Any]]:
+    if era == "modern":
+        return [
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {"_meta": _META},
+            }
+        ]
+    return [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "c", "version": "1"},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+
+
+@pytest.mark.parametrize("era", ["handshake", "modern"])
+@pytest.mark.parametrize(("value", "separator"), [("0", "."), ("1", "_")])
+def test_the_always_load_mark_is_listed_over_http(
+    monkeypatch: pytest.MonkeyPatch, era: str, value: str, separator: str
+) -> None:
+    monkeypatch.setenv(SETTING, value)
+    app = create_http_app(_server()._server)
+    headers = dict(_MCP_HEADERS)
+    if era == "modern":
+        headers |= {"mcp-protocol-version": _MODERN, "mcp-method": "tools/list"}
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        for frame in _list_frames(era):
+            response = client.post("/mcp", json=frame, headers=headers)
+            assert response.status_code in (200, 202), response.text
+            if session := response.headers.get("mcp-session-id"):
+                headers["mcp-session-id"] = session
+    text = response.text
+    if text.startswith(("event:", "data:", "id:")):
+        text = next(
+            line[5:] for line in text.splitlines() if line.startswith("data: {")
+        )
+    _assert_marked(json.loads(text)["result"]["tools"], separator)
+
+
+@pytest.mark.parametrize("era", ["handshake", "modern"])
+def test_the_always_load_mark_is_listed_over_stdio(tmp_path: Path, era: str) -> None:
+    out, _ = _stdio_exchange(tmp_path, _list_frames(era))
+    replies = [json.loads(line) for line in out.splitlines()]
+    (answer,) = [reply for reply in replies if reply.get("id") == 2]
+    _assert_marked(answer["result"]["tools"], ".")
 
 
 @pytest.mark.asyncio
