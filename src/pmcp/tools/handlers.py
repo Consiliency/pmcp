@@ -3166,18 +3166,19 @@ class GatewayTools:
                     error=error.message,
                     trace_context=trace_context,
                 )
+                # An unknown name is the caller's to correct; a server that
+                # failed is why its tools are not there.
+                server_failed = (
+                    self._status_value(parsed.tool_id.split("::")[0])
+                    == ServerStatusEnum.ERROR.value
+                )
                 return InvokeOutput(
                     tool_id=parsed.tool_id,
                     ok=False,
                     truncated=False,
                     raw_size_estimate=0,
                     errors=[error.model_dump_json()],
-                    # An unknown name is the caller's to correct; a server that
-                    # failed is why its tools are not there.
-                    feedback_hint=self._feedback_hint()
-                    if self._status_value(parsed.tool_id.split("::")[0])
-                    == ServerStatusEnum.ERROR.value
-                    else None,
+                    feedback_hint=self._feedback_hint() if server_failed else None,
                 )
 
         # Pre-dispatch: validate required arguments
