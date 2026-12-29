@@ -16,14 +16,18 @@ MCP servers are available, or why a downstream tool is missing.
    approve the call under its usual permissions; this skill grants no permission
    of its own.
 2. Read the `servers` list in the result. It has a row for every server in
-   pmcp's catalog, also for those that nobody uses. Report the `name`, `status`
-   and `tool_count` of each server that is in use or has a problem: its
-   `status` is not `lazy`, or its row has a `startup_skip_reason`, an `error`, a
-   `credential_reason`, `missing_env_vars`, a `next_step` or an `auth_state`
-   other than `none`. Give the other rows only as a number, and in a second
-   number those whose `startup_skip_reason` is `policy_denied`: the user's own
-   policy keeps them off. List them only if the user asks for all servers, and
-   one of them if the user asks about it.
+   pmcp's catalog too. For each row, use the first line that fits:
+   - `startup_source` is not `manifest`, or is null: report it, also when it is
+     `lazy` or denied by policy.
+   - `startup_skip_reason` is `policy_denied`: only count it, as denied.
+   - `status` is not `lazy`, `auth_state` is not `none`, or one of
+     `startup_skip_reason`, `error`, `credential_reason`, `missing_env_vars` and
+     `next_step` is neither null nor empty: report it.
+   - Any other row: only count it, as not started.
+
+   To report a server, give its `name`, `status` and `tool_count`. Give the two
+   counts as numbers. Name a counted server only if the user asks about it, or
+   asks for all servers.
 3. For a server you report whose status is not `online`, add its `error`,
    `startup_policy`, `startup_skip_reason`, `auth_state` (unless `none`),
    `credential_reason`, `missing_env_vars` and `next_step` when present. `lazy`

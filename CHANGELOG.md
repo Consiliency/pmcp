@@ -75,7 +75,7 @@ Where a note tells you to deny a server, add it to the policy file you already h
   - A server whose answer to `initialize` has no `protocolVersion` does not count as connected any more. MCP requires it; some hosted servers answer that way when the key is wrong.
   - Redaction withholds more text.
 - **Code that embeds pmcp.** It needs new keywords, `is_outranked`, `can_list_tasks` and `set_start_check` where it overrides or fakes `ClientManager`, and `_lifecycle_lock` is no longer held while a server starts. A 1Password control variable your program sets late no longer reaches a server. `create_http_app` refuses an empty `auth_token` when `auth_mode` is unset or `shared-secret`. [Steps](MIGRATING.md#code-that-embeds-pmcp)
-- **First-party Skills need the 5.0.0 manifest pin.** Only if you set `PMCP_SKILLS_FIRST_PARTY=1`: the texts of the packaged skill are new, so review them, and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `7ff5a9c46e8e6317b7fbf695baac9da1ceb632f4d4f2d2283d0b4add1cfc816e`, the value that `python -m pmcp.skills.upstream` prints for 5.0.0. With the old pin, no first-party skill is listed. [Steps](MIGRATING.md#first-party-skills-need-the-500-manifest-pin)
+- **First-party Skills need the 5.0.0 manifest pin.** Only if you set `PMCP_SKILLS_FIRST_PARTY=1`: the texts of the packaged skill are new, so review them, and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `8487d2a91a819be5fe3bae4a8065a5ee8972e0774dd1b55f478ae53427d0af74`, the value that `python -m pmcp.skills.upstream` prints for 5.0.0. With the old pin, no first-party skill is listed. [Steps](MIGRATING.md#first-party-skills-need-the-500-manifest-pin)
 
 ### Added
 

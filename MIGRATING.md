@@ -2364,7 +2364,7 @@ systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<prin
 systemctl --user restart pmcp
 ```
 
-For 5.0.0 it prints `7ff5a9c46e8e6317b7fbf695baac9da1ceb632f4d4f2d2283d0b4add1cfc816e`.
+For 5.0.0 it prints `8487d2a91a819be5fe3bae4a8065a5ee8972e0774dd1b55f478ae53427d0af74`.
 
 **How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
 `gateway-health` skill. An empty list usually means that the pin does not match the installed
