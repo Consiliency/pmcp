@@ -448,7 +448,7 @@ async def test_the_start_names_an_installed_server_that_left_the_catalog(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    names = '{"okta": "K", "fetch": null, "an-overlays-own-name": null}'
+    names = '{"okta": "K", "fetch": null, "an-agents-own-name": null}'
     _home(".config/pmcp/provisioned.json", names)
     gateway, started = _launching(
         tmp_path, monkeypatch, NO_LISTS, load_manifest(), auto_start=set()
@@ -459,7 +459,7 @@ async def test_the_start_names_an_installed_server_that_left_the_catalog(
     assert len(said) == 2 and started == []  # `fetch` is still there
     (gone,) = [m for m in said if "pmcp's catalog no longer has it" in m]
     assert gone.startswith("Skipping startup entry server 'okta' from provisioned")
-    assert "an-overlays-own-name" not in caplog.text
+    assert "an-agents-own-name" not in caplog.text
 
 
 async def test_the_start_warns_once_about_a_broken_list_of_installed_servers(

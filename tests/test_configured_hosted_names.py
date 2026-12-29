@@ -541,6 +541,22 @@ def test_an_entry_held_from_auto_start_stays_held(
     assert "stripe" not in {config.name for config in started}
 
 
+@pytest.mark.parametrize("first", ["{}", "null"])
+def test_an_empty_entry_that_is_repeated_leaves_the_name_to_the_catalog(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first: str,
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "a-value")
+    path = Path(os.environ["HOME"]) / ".mcp.json"
+    path.write_text('{"mcpServers": {"stripe": %s, "stripe": {}}}' % first)
+    resolution = _start(project, provisioned_server_names={"stripe"})
+    assert _skips(resolution, "stripe") == []
+    assert "stripe" in {config.name for config in resolution.lazy_configs}
+    assert "more than once" not in caplog.text
+
+
 def test_a_name_the_policy_denies_is_only_denied(project: Path) -> None:
     _user_config({"stripe": PARTIAL["env"]})
     resolution = _start(project, is_server_allowed=lambda name: name != "stripe")
