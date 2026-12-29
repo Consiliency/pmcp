@@ -630,11 +630,15 @@ def withheld_env_vars(
     the child's own ``env`` has for it is no key.
     """
     line = [command, *(arg for arg in args if isinstance(arg, str))]
+    given = env or {}
     unfilled = [
         name
         for name in credential_lookup_keys(server)
-        for given in (os.environ, env or {})
-        if name in given and not is_usable_credential_value(given[name], name)
+        if (name in given and not is_usable_credential_value(given[name], name))
+        or (
+            name in os.environ
+            and not is_usable_credential_value(os.environ[name], name)
+        )
     ]
     own = shipped_marking(server)
     if own is not None and server.entry_origin == "project_overlay":
