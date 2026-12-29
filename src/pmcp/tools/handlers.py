@@ -8539,7 +8539,8 @@ class GatewayTools:
         done here; it would mean threading a frozen env through ClientManager,
         which is a separate concern from this TOCTOU.
         """
-        answer = await self._update_server(input_data)
+        parsed = UpdateServerInput.model_validate(input_data)
+        answer = await self._update_server(parsed)
         # A package given as an address may hold a login. Only here, on the way
         # out: the update itself and the descriptions cache need the name.
         name = answer.package_name
@@ -8548,9 +8549,8 @@ class GatewayTools:
             answer.message = answer.message.replace(name, answer.package_name)
         return answer
 
-    async def _update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
+    async def _update_server(self, parsed: UpdateServerInput) -> UpdateServerOutput:
         """`update_server`, with the package's name as the entry has it."""
-        parsed = UpdateServerInput.model_validate(input_data)
         server_name = parsed.server_name
 
         # Resolve the server's EFFECTIVE config through the exact same
