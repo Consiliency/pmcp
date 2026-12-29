@@ -54,7 +54,7 @@ def requirement_name(requirement: str) -> str | None:
     text = requirement.strip()
     if "@" in text:
         text, _, version = text.partition("@")
-        if re.search(r"\s", text + version) or not _is_version(version):
+        if re.search(r"\s", text + version) or not is_version(version):
             return None
     try:
         name = Requirement(text).name
@@ -63,7 +63,7 @@ def requirement_name(requirement: str) -> str | None:
     return None if name.lower().endswith(_ARCHIVE_SUFFIXES) else name
 
 
-def _is_version(text: str) -> bool:
+def is_version(text: str) -> bool:
     try:
         return text == "latest" or bool(Version(text))
     except InvalidVersion:
@@ -147,6 +147,22 @@ def _options(args: list[str]) -> Iterator[tuple[str, str | None, int]]:
             value = args[index]
             index += 1
         yield name, value, index
+
+
+def uvx_run_args(args: list[str]) -> tuple[list[str], str | None]:
+    """The arguments of ``uvx`` that say what to install and run: its options and
+    the package, or with ``--from`` the command. None of the server's own.
+
+    ``[]`` when they name nothing to run, or hold an option pmcp cannot place.
+    That option is the second value.
+    """
+    index = 0
+    for name, _value, index in _options(args):
+        if index < 0:
+            return [], name
+    if index < len(args) and args[index] == "--":
+        index += 1
+    return (args[: index + 1] if index < len(args) else []), None
 
 
 def _tool_run_args(command: str, args: list[str]) -> tuple[list[str], str | None]:
