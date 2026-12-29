@@ -121,7 +121,9 @@ class TestParseArgs:
         ("argv", "given"),
         [
             pytest.param(["--json"], {"json": True}, id="json"),
-            pytest.param(["--server", "github"], {"server": "github"}, id="server"),
+            pytest.param(
+                ["--server", "playwright"], {"server": "playwright"}, id="server"
+            ),
             pytest.param(["--pending"], {"pending": True}, id="pending"),
             pytest.param(["-v"], {"verbose": True}, id="verbose"),
         ],
@@ -133,7 +135,10 @@ class TestParseArgs:
         with patch("sys.argv", ["mcp-gateway", "status", *argv]):
             args = parse_args()
         unset = {"json": False, "server": None, "pending": False, "verbose": False}
-        assert {name: getattr(args, name) for name in unset} == unset | given
+        for name, value in (unset | given).items():
+            found = getattr(args, name)
+            assert (type(found), found) == (type(value), value), name
+        assert args.command == "status"
 
     def test_status_all_options(self) -> None:
         """Test status with all options combined."""
