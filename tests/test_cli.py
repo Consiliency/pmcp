@@ -119,33 +119,28 @@ class TestParseArgs:
             args = parse_args()
         assert args.command == "status"
 
-    def test_status_with_json(self) -> None:
-        """Test status with json flag."""
-        with patch("sys.argv", ["mcp-gateway", "status", "--json"]):
+    @pytest.mark.parametrize(
+        ("argv", "given"),
+        [
+            pytest.param(["--json"], {"json": True}, id="json"),
+            pytest.param(
+                ["--server", "playwright"], {"server": "playwright"}, id="server"
+            ),
+            pytest.param(["--pending"], {"pending": True}, id="pending"),
+            pytest.param(["-v"], {"verbose": True}, id="verbose"),
+        ],
+    )
+    def test_status_single_option(
+        self, argv: list[str], given: dict[str, object]
+    ) -> None:
+        """Each option works without the others, and sets only itself."""
+        with patch("sys.argv", ["mcp-gateway", "status", *argv]):
             args = parse_args()
+        unset = {"json": False, "server": None, "pending": False, "verbose": False}
+        for name, value in (unset | given).items():
+            found = getattr(args, name)
+            assert (type(found), found) == (type(value), value), name
         assert args.command == "status"
-        assert args.json is True
-
-    def test_status_with_server_filter(self) -> None:
-        """Test status with specific server filter."""
-        with patch("sys.argv", ["mcp-gateway", "status", "--server", "playwright"]):
-            args = parse_args()
-        assert args.command == "status"
-        assert args.server == "playwright"
-
-    def test_status_with_pending(self) -> None:
-        """Test status with pending flag."""
-        with patch("sys.argv", ["mcp-gateway", "status", "--pending"]):
-            args = parse_args()
-        assert args.command == "status"
-        assert args.pending is True
-
-    def test_status_with_verbose(self) -> None:
-        """Test status with verbose flag."""
-        with patch("sys.argv", ["mcp-gateway", "status", "-v"]):
-            args = parse_args()
-        assert args.command == "status"
-        assert args.verbose is True
 
     def test_status_all_options(self) -> None:
         """Test status with all options combined."""

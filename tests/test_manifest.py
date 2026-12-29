@@ -26,7 +26,6 @@ from pmcp.config.loader import (
 from pmcp.manifest import installer
 from pmcp.manifest.environment import (
     CLIInfo,
-    detect_platform,
     probe_clis,
 )
 from pmcp.manifest.installer import (
@@ -72,16 +71,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # === Environment Detection Tests ===
-
-
-@pytest.mark.skipif(
-    True,  # Platform detection is environment-specific
-    reason="Platform detection depends on actual environment",
-)
-def test_detect_platform():
-    """Test platform detection."""
-    platform = detect_platform()
-    assert platform in ("mac", "wsl", "linux", "windows")
 
 
 @pytest.mark.asyncio
