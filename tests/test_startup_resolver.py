@@ -172,8 +172,10 @@ def test_the_skip_message_names_an_entry_pmcp_has_removed(removed: str) -> None:
     # It may also be a server that an agent registered.
     assert "overlay" not in overlay and "is not in pmcp's catalog" in overlay
     assert "no longer has it" not in overlay
-    for message in (overlay, gone):
-        assert "add an entry of your own" in message and "\n" not in message
+    assert "add an entry of your own" in overlay and "\n" not in overlay
+    # The guide says what to do about each; an own entry may not be the answer.
+    assert gone.endswith("no longer has it. See MIGRATING.md for what to do")
+    assert "entry of your own" not in gone
 
     # pmcp ships it, so only the manifest could not be loaded: no such advice.
     (shipped,) = resolve_startup_configs(

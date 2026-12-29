@@ -2389,17 +2389,17 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
         skipped.reason == StartupSkipReason.UNKNOWN_PROVISIONED
         and skipped.name not in _shipped_manifest_entries()
     ):
-        why = "pmcp's catalog no longer has it"
-        if skipped.name not in REMOVED_ENTRY_NAMES:
-            # From an overlay, or registered by an agent: the list does not say.
-            head = f"Skipping {phase} entry (name not shown) from {skipped.source}: "
-            why = (
-                "~/.config/pmcp/provisioned.json has a server that is not in "
-                "pmcp's catalog"
+        if skipped.name in REMOVED_ENTRY_NAMES:
+            return (
+                f"{head}{skipped.reason.value}; pmcp's catalog no longer has it. "
+                "See MIGRATING.md for what to do"
             )
+        # From an overlay, or registered by an agent: the list does not say.
         return (
-            f"{head}{skipped.reason.value}; {why}. To use it, add an entry of your "
-            "own to your MCP config; if not, ignore this line"
+            f"Skipping {phase} entry (name not shown) from {skipped.source}: "
+            f"{skipped.reason.value}; ~/.config/pmcp/provisioned.json has a server "
+            "that is not in pmcp's catalog. To use it, add an entry of your own to "
+            "your MCP config; if not, ignore this line"
         )
     return f"{head}{skipped.reason.value}"
 
