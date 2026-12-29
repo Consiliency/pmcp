@@ -337,6 +337,7 @@ from pmcp.manifest.loader import (
     credential_storage_key,
     found_server_keys,
     generic_env_var,
+    is_usable_config_value,
     is_usable_credential_value,
     markings,
     operator_key,
@@ -5062,7 +5063,7 @@ class GatewayTools:
             )
         ]
         return isinstance(run, LocalMcpServerConfig) and any(
-            is_usable_credential_value((run.env or {}).get(name), name) for name in own
+            is_usable_config_value((run.env or {}).get(name)) for name in own
         )
 
     @staticmethod
@@ -5202,7 +5203,7 @@ class GatewayTools:
             and configured.config.env
         ):
             for key in child_names:
-                if is_usable_credential_value(configured.config.env.get(key), key):
+                if is_usable_config_value(configured.config.env.get(key)):
                     return None
 
         unavailable = self._credential_unavailable_reason(auth_env_options)

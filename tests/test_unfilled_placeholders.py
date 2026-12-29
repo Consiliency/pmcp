@@ -24,7 +24,7 @@ from pmcp.cli_commands.doctor import (
     collect_config_entry_diagnostics,
     collect_credential_sources,
 )
-from pmcp.cli_commands.secrets import run_secrets_set
+from pmcp.cli_commands.secrets import run_secrets_check, run_secrets_set
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import probe_server
 from pmcp.config.loader import (
@@ -235,9 +235,7 @@ DOLLAR_KEYS = ["$ecretToken1", "$Password1", "$API_TOKEN"]
 
 
 @pytest.mark.parametrize("value", DOLLAR_KEYS)
-@pytest.mark.parametrize(
-    "where", ["exported", "user store", "project", "own entry", "auth_connect"]
-)
+@pytest.mark.parametrize("where", ["exported", "user store", "project", "auth_connect"])
 def test_a_key_that_starts_with_a_dollar_sign_works(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -255,9 +253,6 @@ def test_a_key_that_starts_with_a_dollar_sign_works(
         store.chmod(0o600)
     elif where == "project":
         (tmp_path / ".env").write_text(line)
-    elif where == "own entry":
-        own = {"env": {"BRAVE_API_KEY": value}}
-        _user_file(".mcp.json", {"mcpServers": {"brave-search": own}})
 
     async def scenario(tools: GatewayTools) -> Any:
         if where == "auth_connect":
@@ -268,6 +263,51 @@ def test_a_key_that_starts_with_a_dollar_sign_works(
     answer = _run(tmp_path, scenario)
     assert answer.ok, answer
     assert [run[1] for run in started()] == [value]
+
+
+@pytest.mark.parametrize("where", ["own entry", "overlay"])
+@pytest.mark.parametrize("value", ["$MY_BRAVE", "$ecretToken1", "${MY_BRAVE}"])
+def test_in_a_config_every_whole_name_is_a_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: Callable[[], list[Any]],
+    value: str,
+    where: str,
+) -> None:
+    """The stored key is used; without one, every reader says that it is missing."""
+    names = {"brave-search": "BRAVE_API_KEY", "context7": "CONTEXT7_API_KEY"}
+    own = {name: {"env": {key: value}} for name, key in names.items()}
+    if where == "own entry":
+        _user_file(".mcp.json", {"mcpServers": own})
+    else:
+        patch = {name: entry["env"] for name, entry in own.items()}
+        _user_file(".pmcp/manifest.yaml", {"server_env": patch})
+        _user_file(".mcp.json", {"mcpServers": {"brave-search": {"args": []}}})
+    for connect in (_connect, lambda *a: _run(a[0], lambda t: _provision(t, a[1]))):
+        answer = connect(tmp_path, "brave-search")
+        assert answer.missing_env_vars == ["BRAVE_API_KEY"]
+    report = asyncio.run(run_secrets_check(argparse.Namespace(project=tmp_path)))
+    assert report["missing_keys"] == ["BRAVE_API_KEY"]
+    assert "MY_BRAVE" not in json.dumps(report)
+    assert "ecretToken1" not in json.dumps(report)
+    assert started() == []
+    assert _connect(tmp_path, "context7").ok  # its key is optional
+    assert [run[3] for run in started()] == [None]
+
+    monkeypatch.setenv("BRAVE_API_KEY", "$tored1")
+    assert _connect(tmp_path, "brave-search").ok
+    assert started()[-1][1] == "$tored1"
+    report = asyncio.run(run_secrets_check(argparse.Namespace(project=tmp_path)))
+    assert report["missing_keys"] == []
+    [line] = [c for c in collect_credential_sources(tmp_path) if "brave" in c[2]]
+    assert line[1] == "ok"
+
+
+def test_an_empty_value_clears_a_stored_key(tmp_path: Path) -> None:
+    for value in ("real", ""):
+        args = argparse.Namespace(scope="user", key="BRAVE_API_KEY", value=value)
+        assert asyncio.run(run_secrets_set(args))["ok"]
+        assert env_store.credential_value("BRAVE_API_KEY") == (value or None)
 
 
 def test_a_header_gets_a_token_that_starts_with_a_dollar_sign(

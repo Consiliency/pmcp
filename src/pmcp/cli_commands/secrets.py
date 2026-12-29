@@ -613,7 +613,8 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
                 **asked,
                 "error": f"refusing to write a secret reference: {refusal}",
             }
-    # The rule of `gateway.auth_connect`. (A `${NAME}` in a store is expanded.)
+    # The rule of `gateway.auth_connect`. (A `${NAME}` in a store is expanded,
+    # and an empty value is how a key is cleared.)
     value = args.value or ""
     if value and "${" not in value and not is_usable_credential_value(value, args.key):
         return {

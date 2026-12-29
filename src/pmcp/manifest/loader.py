@@ -526,7 +526,7 @@ def usable_key_env(
         return found
     for name in (generic, server.secret_key):
         value = found.get(name)
-        if not is_usable_credential_value(value, name) or (
+        if not is_usable_config_value(value) or (
             is_reference_shaped(value) and not resolves
         ):
             found.pop(name, None)
@@ -539,12 +539,17 @@ def with_usable_key(
     server: Any, *, resolves: bool | None = None, fill_generic: bool = True
 ) -> Any:
     """``server`` with :func:`usable_key_env` applied to what its overlays set.
+    For any other server, only text for its key that is none is left out.
 
     ``resolves``: by default what holds when no config file has the server.
     """
     generic = generic_env_var(server)
     if not generic:
-        return server
+        own = getattr(server, "env_var", None)
+        env = getattr(server, "extra_env", None) or {}
+        if own not in env or is_usable_config_value(env[own]):
+            return server
+        return replace(server, extra_env={k: v for k, v in env.items() if k != own})
     if resolves is None:
         resolves = (
             server.resolve_secret_refs and server.entry_origin in OPERATOR_OVERLAYS
@@ -626,15 +631,15 @@ def withheld_env_vars(
     A generic variable in pmcp's own environment may be any service's key, and
     this server would send it to its vendor. The shipped entry's marking counts
     too, for an overlay entry that runs the same package under other names.
-    Any other name of the server's key is withheld if what pmcp's environment or
-    the child's own ``env`` has for it is no key.
+    Any other name of the server's key is withheld if what pmcp's environment, or
+    ``env`` (the entry's, as its file has it), has for it is no key.
     """
     line = [command, *(arg for arg in args if isinstance(arg, str))]
     given = env or {}
     unfilled = [
         name
         for name in credential_lookup_keys(server)
-        if (name in given and not is_usable_credential_value(given[name], name))
+        if (name in given and not is_usable_config_value(given[name]))
         or (
             name in os.environ
             and not is_usable_credential_value(os.environ[name], name)
@@ -675,9 +680,19 @@ def _names_of_the_key(name: str) -> set[str]:
     return names
 
 
+def is_usable_config_value(value: Any) -> bool:
+    """:func:`is_usable_credential_value` for text in an entry's ``env`` or an
+    overlay: any whole ``$NAME`` is a placeholder there, for people write one."""
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and _PLACEHOLDER_RE.match(value.strip()) is None
+    )
+
+
 def is_usable_credential_value(value: Any, name: str) -> bool:
-    """True when *value*, set for the variable *name*, is a real, expanded value:
-    not blank and not an unexpanded placeholder. THE rule, for every source.
+    """True when *value*, exported or stored as *name*, is a real, expanded value:
+    not blank and not an unexpanded placeholder.
 
     ``${ANY_NAME}`` is one. ``$NAME`` is one only for *name* itself, or another
     name of the same key: any other (``$ecretToken1``) may be a real key.
@@ -785,7 +800,7 @@ def credential_requirement(
             # that parse step.
             continue
         value = source.get(candidate) if hasattr(source, "get") else None
-        if is_usable_credential_value(value, candidate):
+        if is_usable_config_value(value):
             return CredentialRequirement(
                 required=False, declared=True, relaxed_by=candidate
             )

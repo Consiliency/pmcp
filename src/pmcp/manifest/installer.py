@@ -1074,7 +1074,7 @@ def _install_spawn_config(
         credential_sources=sources,
         resolve_secret_refs=opted_in,
         withheld_env=withheld_env_vars(
-            server_config, server_config.command, server_config.args, own_env
+            server_config, server_config.command, server_config.args
         ),
         found=found_keys is not None,
     )

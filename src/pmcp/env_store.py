@@ -2694,8 +2694,7 @@ def sanitized_subprocess_env(
     deliberately, and out of scope here -- except the names in ``withheld``
     (``ResolvedServerConfig.withheld_env``): the generic variable this server
     reads its key from (``ACCESS_TOKEN``), where an exported value may be another
-    service's key and the server would send it to its own vendor. One of them that
-    ``own_env`` has as a blank or an unfilled placeholder is left out too.
+    service's key and the server would send it to its own vendor.
 
     No repository file decides what is stripped (Consiliency/pmcp#372 round
     11, board round 10 grok F001). The strip used to include every NAME the
@@ -2716,8 +2715,6 @@ def sanitized_subprocess_env(
     one, exported or not (``package_keys.withheld_from_found``). Its own keys
     are in ``own_env``: those stored for its package.
     """
-    from pmcp.manifest.loader import is_usable_credential_value
-
     env = child_process_env()
     strip = (
         operator_managed_secret_keys() | pmcp_introduced_keys() | dotenv_sourced_keys()
@@ -2729,9 +2726,6 @@ def sanitized_subprocess_env(
         env.pop(key, None)
     if own_env:
         env.update(own_env)
-        for key in withheld:
-            if key in own_env and not is_usable_credential_value(own_env[key], key):
-                del env[key]
     return env
 
 
