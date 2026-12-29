@@ -794,7 +794,8 @@ Resources in the `content` of a tool result follow the rules of
 A server that answers with a `result` that is not a JSON object gives an error at
 once: `downstream sent a result that is not a JSON object`.
 
-A failed call says so in two places, and audit records call it `failure`:
+A failed call says so in two places. Audit records call it `failure`, or `refused` or
+`denied` if pmcp did not let it run:
 
 - The answer has `ok: false`. For `gateway.invoke` and `gateway.tasks_result` that
   includes a tool that ran and answered `isError: true`. The tool's own answer is
