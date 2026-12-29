@@ -792,7 +792,9 @@ def _command_start(command: str, args: list[str]) -> str:
     """An entry's command for an answer. What follows may hold a key, so of the
     arguments only the first: with a package manager, a subcommand or package."""
     words = [*command.split(), *args]
-    shown, rest = words[:1], words[1:]
+    # The first may be an address, or a `KEY=value` written before the program.
+    shown = [re.sub("=.*", "=...", _without_login(word)) for word in words[:1]]
+    rest = words[1:]
     if rest and not rest[0].startswith("-") and shown[0] in _PACKAGE_MANAGERS:
         shown.append(_argument_without_values(rest.pop(0)))
     return " ".join([*shown, "..."] if rest else shown)
@@ -8651,6 +8653,11 @@ class GatewayTools:
             # tool to fetch (ah board review, correctness seat).
             invocation = _command_start(command, args)
             detail = f" from `{invocation}`" if invocation else ""
+            if uvx_args:
+                # Short options that share a dash, or `-p3.12`, hide the package.
+                unread = next(
+                    (a for a in uvx_args if re.fullmatch("-[^-=][^=]+", a)), None
+                )
             if unread is not None:
                 option = _argument_without_values(unread)
                 detail += f": pmcp cannot read its option `{option}`"

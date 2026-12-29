@@ -21,7 +21,13 @@ from pydantic import ValidationError
 from pmcp.config.loader import manifest_server_to_config
 from pmcp.manifest import refresher
 from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest
-from pmcp.manifest.version_checker import _UVX_BOOLEAN_FLAGS, _UVX_VALUE_FLAGS
+from pmcp.manifest import version_checker
+from pmcp.manifest.npm_resolver import NpmResolution
+from pmcp.manifest.version_checker import (
+    _UVX_BOOLEAN_FLAGS,
+    _UVX_VALUE_FLAGS,
+    detect_package_type,
+)
 from pmcp.policy.policy import PolicyManager, _matches_pypi_name
 from pmcp.provision_gate import evaluate_provision, manifest_refusal
 from pmcp.tools import handlers as handlers_module
@@ -377,13 +383,22 @@ _KEY = ["--api-key", "sentinel-login", "-ksentinel-login"]
         ("uvx", [*_INDEX, "--from", "name"], "`uvx ...`: it names nothing to run"),
         ("uvx", ["--odd=sentinel-login", "name"], "its option `--odd<redacted>`"),
         ("uvx", ["--odd", "name", *_KEY], "its option `--odd`"),
-        ("uvx", ["-wsentinel-login", "-", "name"], "from `uvx ...`"),
+        ("uvx", ["-q", "-wsentinel-login", "name"], "its option `-w<redacted>`"),
+        ("uvx", ["name==https://u:sentinel-login@host.example/x"], "is pinned to"),
         ("npm", ["run", "mcp", *_KEY], "from `npm run ...`"),
         ("npx", ["-y", "git+https://sentinel-login@host.example/x"], "`npx ...`"),
         ("npx", ["-y", "a@https://u:sentinel-login@host.example/x"], "`npx ...`"),
         ("npm run mcp --key sentinel-login", [], "from `npm run ...`"),
+        (
+            "npx",
+            ["git+https://sentinel-login@host.example/x"],
+            "git+https://<redacted>`",
+        ),
         ("my-server", ["sentinel-login"], "from `my-server ...`"),
+        ("KEY=sentinel-login uvx", ["name"], "from `KEY=... ...`"),
+        ("https://u:sentinel-login@host.example/x", [], "`https://host.example/x`"),
         ("uvx", ["git+https://sentinel-login@host.example/x"], "Update command failed"),
+        ("uvx", ["git+https://host.example/x?token=sentinel-login"], "command failed"),
         ("uvx", ["--with", "name", "python@3.12", *_KEY], "Update command failed"),
     ],
 )
@@ -401,6 +416,19 @@ async def test_an_answer_of_an_update_holds_no_argument_that_may_be_a_key(
     assert not answer.ok and said in answer.message
     assert bool(ran) == ("failed" in said)
     assert "sentinel-login" not in answer.model_dump_json() + caplog.text
+
+
+def test_the_log_leaves_out_what_npm_quotes_of_an_argument(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Refusing:
+        def resolve(self, *_: Any) -> NpmResolution:
+            return NpmResolution(status="REFUSED", reason="not read: sentinel-login")
+
+    monkeypatch.setattr(version_checker, "get_resolver", Refusing)
+    with caplog.at_level("DEBUG"):
+        assert detect_package_type("npx", ["x"], None, None) == ("unknown", None)
+    assert "not read" in caplog.text and "sentinel-login" not in caplog.text
 
 
 @pytest.mark.asyncio
