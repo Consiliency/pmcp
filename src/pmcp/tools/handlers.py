@@ -2232,9 +2232,8 @@ class GatewayTools:
                 return config, self._package_keys_missing_lifecycle_output(
                     name, lookup.package, missing, action="connect", prior_status=status
                 )
-            others = self._other_credential_options(name)
-            if needed and not self._check_any_api_key_available(others):
-                options = list(dict.fromkeys([*lookup.keys, *others]))
+            if needed:
+                options = list(dict.fromkeys(lookup.keys))
                 env_names = ", ".join(options)
                 return config, self._lifecycle_output(
                     ok=False,
@@ -5025,9 +5024,6 @@ class GatewayTools:
                 options.append(key)
         if env_var and env_var not in options:
             options.append(env_var)
-        for key in self._other_credential_options(server_name):
-            if key not in options:
-                options.append(key)
         return options
 
     def _has_own_key(self, server_name: str) -> bool:
@@ -5148,18 +5144,8 @@ class GatewayTools:
                 )
         return ""
 
-    @staticmethod
-    def _other_credential_options(server_name: str) -> list[str]:
-        """Keys that do as well as the server's own, which pmcp does not inject."""
-        # Browser Use supports either OpenAI or Anthropic provider credentials.
-        if server_name == "browser-use":
-            return ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
-        return []
-
     def _auth_methods_for_server(self, server_name: str) -> list[str]:
         """Return supported auth methods for UX hints."""
-        if server_name == "browser-use":
-            return ["api_key", "subscription_token"]
         return ["api_key"]
 
     def _configured_duplicate_missing_credential(

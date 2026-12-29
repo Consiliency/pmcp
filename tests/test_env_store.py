@@ -47,7 +47,7 @@ def test_subprocess_env_strips_other_servers_secrets(
 def test_subprocess_env_readds_own_var_that_collides_with_managed_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A server whose runtime env_var IS a managed key (e.g. browser-use's
+    """A server whose runtime env_var IS a managed key (here
     OPENAI_API_KEY) gets its own value back after the strip, while another
     server's secret is still removed."""
     _write_user_store(tmp_path, "BRIGHTDATA_API_TOKEN=bd\nOPENAI_API_KEY=oai\n")

@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     from pmcp.policy.policy import PolicyManager
 
 
-#: Keys of marked servers that people also have for other programs: a model's key,
-#: the address of a database, a key that a vendor's own command-line tool reads.
+#: Keys of marked servers that people also have for other programs: the
+#: address of a database, a key that a vendor's own command-line tool reads.
 #: One of them alone does not say that the server is used.
 GENERAL_KEYS = frozenset(
     {
@@ -49,7 +49,6 @@ GENERAL_KEYS = frozenset(
         "MAPBOX_ACCESS_TOKEN",
         "NEO4J_URL",
         "NEON_API_KEY",
-        "OPENAI_API_KEY",
         "POSTGRES_URL",
         "RAILWAY_API_TOKEN",
         "REDIS_URL",

@@ -34,13 +34,16 @@ on purpose since, each derived from its cause rather than recorded again:
 * the ``credential_unavailable`` hint in the diagnostics gives the two retry
   tools their full names (Consiliency/pmcp#635);
 * the instructions of ``brightdata`` name only variables its package still reads
-  (Consiliency/pmcp#648).
+  (Consiliency/pmcp#648);
+* ``browser-use`` has no second key and no second way to sign in any more: the
+  code no longer treats a server of that name differently.
 
 The servers no scenario drives come from ``rejection_differential_catalog.json``,
 the names and credential variables pmcp shipped at ``bb4d121`` and which of them
 were remote, not from today's catalog: ``config_status`` and ``gateway.health``
 have a row for each, so an entry added, removed or given another variable would
-change every digest here. The driven ones are today's shipped entries.
+change every digest here. The driven ones are today's shipped entries, but
+``browser-use`` keeps the key that it needed at ``bb4d121``.
 
 Nothing is contacted:
 ``npx`` is a fake that speaks MCP, nothing else is on ``PATH``, and ``op`` is
@@ -82,6 +85,13 @@ GOLDEN = Path(__file__).parent / "fixtures" / "rejection_differential_bb4d121.js
 CATALOG = GOLDEN.with_name("rejection_differential_catalog.json")
 #: The shipped entries the scenarios drive.
 DRIVEN = ("brightdata", "browser-use", "firecrawl", "memory")
+#: ``browser-use`` stands for a server with one plain key, which it had then.
+BROWSER_USE_THEN = {
+    "requires_api_key": True,
+    "env_var": "OPENAI_API_KEY",
+    "env_instructions": "Set OPENAI_API_KEY (or ANTHROPIC_API_KEY in env override) for "
+    "Browser Use local agent",
+}
 
 #: What is compared is each answer once the server may start.
 pytestmark = [
@@ -353,7 +363,6 @@ SCENARIOS: dict[str, Callable[..., Any]] = {
         for kind, store in (
             ("none", MISSING),
             ("openai", "OPENAI_API_KEY=openai-value-0001\n"),
-            ("anthropic", "ANTHROPIC_API_KEY=anthropic-value-0001\n"),
         )
     },
     **{
@@ -409,10 +418,11 @@ SCENARIOS: dict[str, Callable[..., Any]] = {
 
 
 @pytest.fixture(autouse=True)
-def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """A shipped manifest of the driven entries and the pinned other names."""
     document = yaml.safe_load(manifest_loader._SHIPPED_MANIFEST_PATH.read_text())
     servers = {name: document["servers"][name] for name in DRIVEN}
+    servers["browser-use"].update(BROWSER_USE_THEN)
     runs: dict[str, dict[str, Any]] = {
         "local": {"command": "npx", "args": ["-y", "pinned"]},
         "remote": {
@@ -432,6 +442,9 @@ def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "shipped-manifest.yaml"
     path.write_text(yaml.safe_dump({**document, "servers": servers}))
     monkeypatch.setattr(manifest_loader, "_SHIPPED_MANIFEST_PATH", path)
+    yield
+    # It was read from this file; the next test on this worker has the real one.
+    manifest_loader._shipped_manifest_entries.cache_clear()
 
 
 @pytest.fixture

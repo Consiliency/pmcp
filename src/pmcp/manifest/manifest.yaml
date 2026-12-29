@@ -367,9 +367,9 @@ servers:
     env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. pmcp passes only BROWSERBASE_API_KEY from its store: export the other two where the gateway starts, and do not store them too, or put them in the env of a browserbase entry in your ~/.mcp.json. Browserbase no longer maintains this local server. Its package is now called @browserbasehq/mcp, and npm marks that one as no longer maintained too. Browserbase recommends its hosted server, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
 
   browser-use:
-    description: "Browser Use local MCP - AI browser agent with autonomous multi-step actions"
+    description: "Browser Use local MCP - your agent controls a browser, also your own Chrome, with Python code it writes"
     keywords: [browser-use, browseruse, browser automation, mcp]
-    risk: {can: [send, spend, computer], why: "It lets an AI agent act by itself in a browser on this computer, paid with your OpenAI key."}
+    risk: {can: [send, spend, delete, computer], why: "It lets your agent run any code on this computer and use your own Chrome, with the logins in it."}
     install:
       mac: ["uvx", "--from", "browser-use[cli]", "browser-use", "--mcp"]
       linux: ["uvx", "--from", "browser-use[cli]", "browser-use", "--mcp"]
@@ -377,9 +377,7 @@ servers:
       windows: ["uvx", "--from", "browser-use[cli]", "browser-use", "--mcp"]
     command: "uvx"
     args: ["--from", "browser-use[cli]", "browser-use", "--mcp"]
-    requires_api_key: true
-    env_var: "OPENAI_API_KEY"
-    env_instructions: "Set OPENAI_API_KEY (or ANTHROPIC_API_KEY in env override) for Browser Use local agent"
+    requires_api_key: false
 
   chrome-devtools:
     description: "Chrome DevTools MCP - inspect and control a live Chrome instance"

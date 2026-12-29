@@ -1930,7 +1930,7 @@ class TestDoctorAndSecretsIntegration:
                     "pmcp",
                     "auth",
                     "connect",
-                    "browser-use",
+                    "needs-key",
                     "--scope",
                     "user",
                     "--env-var",
@@ -1943,7 +1943,7 @@ class TestDoctorAndSecretsIntegration:
 
         assert args.command == "auth"
         assert args.auth_command == "connect"
-        assert args.server_name == "browser-use"
+        assert args.server_name == "needs-key"
         assert args.scope == "user"
         assert args.env_var == "OPENAI_API_KEY"
         assert args.no_provision is True
@@ -2265,7 +2265,7 @@ class TestGatewayCliRemoteConfig:
         args = argparse.Namespace(
             command="auth",
             auth_command="connect",
-            server_name="browser-use",
+            server_name="needs-key",
             credential=None,
             policy=None,
             log_level="warn",

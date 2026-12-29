@@ -3695,16 +3695,16 @@ class TestCapabilityAndProvision:
             version="1.0",
             cli_alternatives={},
             servers={
-                "browser-use": ServerConfig(
-                    name="browser-use",
-                    description="Browser Use",
-                    keywords=["browser-use"],
+                "needs-key": ServerConfig(
+                    name="needs-key",
+                    description="Needs a key",
+                    keywords=["needs-key"],
                     install={},
                     command="uvx",
-                    args=["--from", "browser-use[cli]", "browser-use", "--mcp"],
+                    args=["--from", "needs-key-mcp", "needs-key"],
                     requires_api_key=True,
                     env_var="OPENAI_API_KEY",
-                    env_instructions="Set OPENAI_API_KEY or ANTHROPIC_API_KEY",
+                    env_instructions="Set OPENAI_API_KEY",
                 )
             },
             discovery_queue_path=".mcp-gateway/discovery_queue.json",
@@ -3713,18 +3713,17 @@ class TestCapabilityAndProvision:
         monkeypatch.setattr("pmcp.tools.handlers.load_manifest", lambda **_k: manifest)
         monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: [])
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         # Prevent the credential lookup from reading the user store on disk
         monkeypatch.setattr("pmcp.env_store._read_user_store_live", lambda: None)
 
-        result = await gateway_tools.provision({"server_name": "browser-use"})
+        result = await gateway_tools.provision({"server_name": "needs-key"})
 
         assert result.ok is False
         assert result.needs_api_key is True
         assert result.auth_required is True
         assert result.auth_mode == "api_key"
         assert result.auth_state == "missing_auth"
-        assert result.alternative_env_vars == ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+        assert result.alternative_env_vars == ["OPENAI_API_KEY"]
 
     @pytest.mark.asyncio
     async def test_auth_connect_stores_credential(self, tmp_path: Path, monkeypatch):
@@ -3740,13 +3739,13 @@ class TestCapabilityAndProvision:
             version="1.0",
             cli_alternatives={},
             servers={
-                "browser-use": ServerConfig(
-                    name="browser-use",
-                    description="Browser Use",
-                    keywords=["browser-use"],
+                "needs-key": ServerConfig(
+                    name="needs-key",
+                    description="Needs a key",
+                    keywords=["needs-key"],
                     install={},
                     command="uvx",
-                    args=["browser-use"],
+                    args=["needs-key"],
                     requires_api_key=True,
                     env_var="OPENAI_API_KEY",
                     env_instructions="Set OPENAI_API_KEY",
@@ -3762,7 +3761,7 @@ class TestCapabilityAndProvision:
 
         result = await gateway_tools.auth_connect(
             {
-                "server_name": "browser-use",
+                "server_name": "needs-key",
                 "credential": "test-token",
                 "scope": "user",
             }

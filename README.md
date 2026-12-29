@@ -1279,7 +1279,7 @@ every version of the server. The other catalog servers, such as `context7`, need
 `list-servers` shows the servers that are off and that you seem to use, with one finished command.
 It finds them by what `gateway.provision` installed, by `autoStart`, and by the keys in pmcp's
 store, `~/.env` and the environment; it prints names, never values. A key only in the project's
-files, or one that could also be for something else, such as `OPENAI_API_KEY`, is shown apart. It
+files, or one that could also be for something else, such as `POSTGRES_URL`, is shown apart. It
 also shows the project files and packages you approved that let such a server start, with the
 command that withdraws each. `--all` lists every server that is off. The log at start and `pmcp
 doctor` show the same command.
