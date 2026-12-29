@@ -223,7 +223,7 @@ Things 4.0.1 accepted that this release refuses, and defaults or output that cha
 - `pmcp refresh --check-versions --server NAME` checks only that server, and refuses a name that is not in the manifest. It used to ignore the name and report on all servers.
 - A manifest overlay's `server_env` for a hosted server reaches only an entry of your own with that name and a `command`, because pmcp runs no program for the hosted one. pmcp now logs a warning that names the server.
 - The log at the start of the gateway names a server you had set up with `gateway.provision` that the catalog no longer has, such as `okta`. Only `gateway.refresh` did this before.
-- A field or server that your MCP config has twice is noticed also when the first one is empty, such as `"headers": {}`.
+- A remote entry with the catalog's URL also counts as your own server, so that it gets no catalog key, if your MCP config has it or one of its fields twice and the first one is empty, such as `"headers": {}`.
 - A remote server in your config that only shares its name with a catalog server no longer needs the catalog's key, also when it is auto-started or started with `gateway.connect_server` or `gateway.provision`. That is one with another URL, a header of its own or any other field, such as `env`: for example your own `zapier` entry with a personal URL. The variables in its own headers are still needed.
 - A remote server whose key is stored as an `op://` reference is still refused with `remote_reference_unsupported` before anything is sent. The answer now has a `next_step` that says why and what to do.
 - `gateway.refresh` now also ends the pending reconnect of a crashed server that was removed from the configuration.
