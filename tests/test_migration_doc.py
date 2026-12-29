@@ -1227,6 +1227,11 @@ _REVERSE_STEPS_5: dict[str, tuple[str, ...]] = {
         "four read their old key names",
         "Keep a renamed server's old name, such as `circleci`, in `servers.denylist`",
     ),
+    "`browser-use` needs no key": (
+        "`gateway.provision` and `autoStart` ask for `OPENAI_API_KEY` again",
+        "A tool call starts the server there without a key and without an approval",
+        "add `browser-use` to `servers.denylist` first",
+    ),
     'Entries with `"type": "stdio"` load': (
         "4.0.1 ignores these entries",
         "Take the `type` out: an entry with a `command` works without it",

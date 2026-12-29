@@ -16,7 +16,9 @@
   - `startup_skip_reason`: why startup skipped the server, when it did.
     `not_allowed` means that the user has not allowed this catalog server. It
     appears only after a start was refused or skipped: a catalog server that is
-    off and that nobody tried to start shows only `lazy`.
+    off and that nobody tried to start shows only `lazy`. `policy_denied` means
+    that the user's policy keeps the server off; its `status` is `offline`. With
+    an allowlist, most of the catalog can be so.
   - `missing_env_vars`: names (never values) of credentials the server needs.
   - `auth_state`: `none`, `missing_auth`, `credential_unavailable`,
     `credential_rejected`, `insufficient_scope`, `policy_denied` or `unknown`.

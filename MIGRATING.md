@@ -50,6 +50,7 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
   [11 new servers](#agents-can-start-11-new-catalog-servers) ·
   [eight new servers with a key](#eight-new-catalog-servers-start-once-their-key-is-there) ·
   [`exa`](#exa-no-longer-offers-its-paid-agent) ·
+  [`browser-use`](#browser-use-needs-no-key) ·
   [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) ·
   [`stdio` entries](#entries-with-type-stdio-load) ·
   [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) ·
@@ -276,7 +277,9 @@ pmcp reads one policy file of yours, the first of these that is there:
 2. `~/.claude/gateway-policy.yaml`;
 3. `~/.claude/gateway-policy.json`.
 
-It does not combine them. **So where this guide tells you to deny a server or to add another
+If you name a file that is not there, pmcp does not start: it does not go on to the other two.
+
+pmcp does not combine them. **So where this guide tells you to deny a server or to add another
 line, write it into the file you already have.** If that is the `.json` file, or a file you
 name, do not create a `gateway-policy.yaml`: next to a `.json` file, pmcp would read only the
 new file, and all your other rules would stop without a message. Create
@@ -1435,15 +1438,16 @@ is.
 **Am I affected?** You are if you use `browser-use` from pmcp's catalog, or have an entry of that
 name in an MCP config or manifest overlay.
 
-**What changed.** 4.0.1 required `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Since 1.0 the package
-uses neither with `--mcp`: your agent writes Python code, and the server runs it on your computer
-and can use your own Chrome. pmcp no longer asks for a key, or passes one from its store or a
-`.env` file. A key exported where the gateway starts can still reach the server.
+**What changed.** 4.0.1 asked for `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` before it started the
+server, except at a tool call. Since 1.0 the package uses neither with `--mcp`: your agent writes
+Python code, and the server runs it on your computer and can use your own Chrome. pmcp no longer
+asks for a key, or passes one from its store or a `.env` file. A key exported where the gateway
+starts can still reach the server.
 
 **What to do.**
 
 - **The catalog's server:** [allow it](#some-catalog-servers-are-off-until-you-allow-them) if you
-  want that.
+  want that, with `pmcp trust approve-server browser-use`.
 - **An entry of your own** is on without an approval, and now also starts without a key, from
   `autoStart` too, where 4.0.1 skipped it. Remove the entry if you do not want that. If it runs a
   version before 1.0, write the key's value in its `env` in `~/.mcp.json`; a `${NAME}` there is
@@ -1451,6 +1455,10 @@ and can use your own Chrome. pmcp no longer asks for a key, or passes one from i
 - **A whole entry in your overlay** that requires `OPENAI_API_KEY` no longer starts with only
   `ANTHROPIC_API_KEY`: set `requires_api_key: false`, or name that variable in `env_var`.
 - **The stored key:** keep it if you may go back to 4.0.1.
+
+**How to verify.** Restart the gateway and connect the server with `gateway.connect_server`. It
+connects without a key. If you did not allow the catalog's server, the answer has
+`refusal_reason: "server_not_allowed"`.
 
 ### An entry pmcp cannot use keeps a hosted server from starting
 
@@ -2356,7 +2364,7 @@ systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<prin
 systemctl --user restart pmcp
 ```
 
-For 5.0.0 it prints `3ab6725f2dfe04e3e637ded2b09433148d961d3ba3a0d7831e997293c8051be6`.
+For 5.0.0 it prints `7ff5a9c46e8e6317b7fbf695baac9da1ceb632f4d4f2d2283d0b4add1cfc816e`.
 
 **How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
 `gateway-health` skill. An empty list usually means that the pin does not match the installed
@@ -2447,6 +2455,7 @@ says. "Reverse:" means there is something to do before you restart on 4.0.1.
 | [Agents can start 11 new catalog servers](#agents-can-start-11-new-catalog-servers) | Safe on 4.0.1: the servers are gone, and their `servers.denylist` lines can stay. To keep one, see [below](#catalog-servers-on-401). |
 | [Eight new catalog servers start once their key is there](#eight-new-catalog-servers-start-once-their-key-is-there) | Safe on 4.0.1: the servers are gone, and their `servers.denylist` lines can stay. To keep one, see [below](#catalog-servers-on-401). |
 | [`exa` no longer offers its paid agent](#exa-no-longer-offers-its-paid-agent) | Safe on 4.0.1: an entry with its own `ENABLED_TOOLS` works there. Without one, `exa` offers `agent_run` again. |
+| [`browser-use` needs no key](#browser-use-needs-no-key) | Reverse: `gateway.provision` and `autoStart` ask for `OPENAI_API_KEY` again, and `gateway.connect_server` for that key or `ANTHROPIC_API_KEY`, also for your own entry. Store it again if you removed it. A tool call starts the server there without a key and without an approval, so add `browser-use` to `servers.denylist` first if you do not want it. |
 | [An entry pmcp cannot use keeps a hosted server from starting](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) | Safe on 4.0.1: entries with their full `command` and `args` work there. An entry it cannot use no longer keeps the catalog's server of that name from starting, and one value of the wrong type disables every server in its file. |
 | [Entries with `"type": "stdio"` load](#entries-with-type-stdio-load) | Reverse: 4.0.1 ignores these entries, and a catalog server of the same name starts instead. Take the `type` out: an entry with a `command` works without it in every version. |
 | [The key from your store is added to an entry with only the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) | Reverse: 4.0.1 sends no key for such an entry. Write its `headers` yourself. |
