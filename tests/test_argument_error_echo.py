@@ -2158,7 +2158,7 @@ _COPIED_INPUT_TRIAGE: dict[tuple[str, str], str] = {
     ("invoke", "GatewayAuditEvent.error"): _LOOKUP,
     ("invoke", "InvokeOutput.task"): _DERIVED,
     ("provision", "ProvisionOutput.server"): _LOOKUP,
-    ("_update_server", "UpdateServerOutput.server"): _LOOKUP,
+    ("update_server", "UpdateServerOutput.server"): _LOOKUP,
     ("provision_status", "ProvisionJobStatus.job_id"): _LOOKUP,
     ("register_discovered_server", "RegisterDiscoveredServerOutput.server_name"): (
         "accepted; the refusals are of the package and env vars, described (rev 12)"
