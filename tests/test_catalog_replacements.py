@@ -10,14 +10,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from pmcp import cli, server_approvals
 from pmcp.client.manager import ClientManager, _remote_headers
 from pmcp.config.loader import load_configs, resolve_startup_configs
 from pmcp.manifest import loader
@@ -28,6 +30,7 @@ from pmcp.provision_gate import manifest_refusal, marked_catalog_servers
 from pmcp.tools.handlers import GatewayTools, _detect_effective_version_pin
 from pmcp.types import LocalMcpServerConfig, RemoteMcpServerConfig
 from tests.test_configured_hosted_names import Vendor, _run
+from tests.test_rejection_differential_506 import NPX
 
 BEARER = ("Authorization", "Bearer ")
 #: name -> (URL, (header, scheme), variable, the package the entry ran)
@@ -565,6 +568,56 @@ def test_sqlite_runs_with_version_1_of_the_mcp_package(
     _own({"sqlite": {"args": ["--db-path", "/data/own.db"]}})
     (started,) = _resolved(project, "sqlite").eager_configs
     assert started.config.args == [*line[1:], "--db-path", "/data/own.db"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a script stands in for uvx")
+def test_browser_use_needs_an_approval_and_no_key(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_servers: Callable[..., None],
+) -> None:
+    """Nothing asks for the model keys it needed up to 4.0.1, or passes them on."""
+    keys = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+    store = Path(os.environ["HOME"]) / ".config/pmcp/pmcp.env"
+    store.parent.mkdir(parents=True, exist_ok=True)
+    started = tmp_path / "started"
+    uvx = tmp_path / "bin" / "uvx"
+    uvx.parent.mkdir()
+    server = NPX.format(python=sys.executable).replace(
+        "import json, sys\n",
+        "import json, os, sys\n"
+        f"open({str(started)!r}, 'a').write(json.dumps(dict(os.environ)) + '\\n')\n",
+    )
+    uvx.write_text(server)
+    uvx.chmod(0o755)
+    monkeypatch.setenv("PATH", str(uvx.parent))
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> list[Any]:
+        name = {"server_name": "browser-use"}
+        asked = await tools.request_capability({"query": "browser-use mcp server"})
+        assert asked.candidates and asked.candidates[0].name == "browser-use"
+        assert asked.candidates[0].needs_user_approval is True
+        call = {"tool_id": "browser-use::search", "arguments": {}}
+        for refused in (await tools.connect_server(name), await tools.provision(name)):
+            said = refused.model_dump_json()
+            assert not refused.ok and "trust approve-server browser-use" in said
+            assert "API_KEY" not in said
+        assert not (await tools.invoke(call)).ok
+        assert not started.exists()
+        allow_servers("browser-use")
+        return [await tools.connect_server(name), await tools.invoke(call)]
+
+    for stored in ("", "".join(f"{key}=stored-value\n" for key in keys)):
+        for key in keys:
+            monkeypatch.delenv(key, raising=False)
+        store.write_text(stored)
+        cli.load_startup_env(dotenv_path=str(tmp_path / "none"))
+        assert all(answer.ok for answer in _run(project, scenario))
+        (line,) = started.read_text().splitlines()
+        assert not {*keys} & json.loads(line).keys()
+        started.unlink()
+        server_approvals.revoke_servers(["browser-use"])
 
 
 def test_memory_takes_its_file_from_an_entry_with_only_env(project: Path) -> None:

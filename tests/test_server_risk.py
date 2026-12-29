@@ -42,10 +42,7 @@ _BY_KINDS = {
         hugging-face square zapier
     """,
     "send spend delete computer": """
-        firecrawl hyperbrowser
-    """,
-    "send spend computer": """
-        browser-use
+        browser-use firecrawl hyperbrowser
     """,
     "send delete": """
         asana atlassian-rovo azure-devops clickup confluence contentful firebase
