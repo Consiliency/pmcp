@@ -1,11 +1,12 @@
 # gateway.health result fields
 
 - `revision_id`: an opaque identifier, renewed together with `last_refresh_ts`.
-- `servers`: one row per server the gateway tracks: configured, previously
-  provisioned, or skipped at startup.
+- `servers`: one row per server in pmcp's catalog, in the MCP configuration,
+  or provisioned earlier, whether or not it was ever started.
   - `name`: the server's configured name.
-  - `status`: `online`, `connecting`, `lazy` (starts on first use), `offline`
-    or `error`.
+  - `status`: `online`, `connecting`, `lazy`, `offline` or `error`. `lazy` means
+    not started: the server starts on first use, unless it is a catalog server
+    that the user has not allowed.
   - `tool_count`: the number of tools the gateway has indexed from the server,
     including any that policy hides. It is 0 until the server has connected.
   - `error`: the last failure's text, only when `status` is `error`. Known
@@ -13,8 +14,9 @@
   - `startup_policy`: `eager`, `lazy` or `skipped`, or null when the gateway has
     no startup record for the server.
   - `startup_skip_reason`: why startup skipped the server, when it did.
-    `not_allowed` means that the user has not allowed this catalog server yet;
-    the row can still say `lazy`, but the server does not start.
+    `not_allowed` means that the user has not allowed this catalog server. It
+    appears only after a start was refused or skipped: a catalog server that is
+    off and that nobody tried to start shows only `lazy`.
   - `missing_env_vars`: names (never values) of credentials the server needs.
   - `auth_state`: `none`, `missing_auth`, `credential_unavailable`,
     `credential_rejected`, `insufficient_scope`, `policy_denied` or `unknown`.

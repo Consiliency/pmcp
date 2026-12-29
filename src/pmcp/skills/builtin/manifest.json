@@ -17,15 +17,15 @@
       "resources": [
         {
           "uri": "skill://pmcp/gateway-health/SKILL.md",
-          "size": 1522,
-          "digest": "sha256:86446253f5f76a8334906376e0076559e07b31c89c56a442080314fc07978557",
+          "size": 1608,
+          "digest": "sha256:e3d5a360d3c797344c5ff520ced6797e8b6bf20702478c64161a25aef19b3f6e",
           "mimeType": "text/markdown",
           "representation": "text"
         },
         {
           "uri": "skill://pmcp/gateway-health/references/health-fields.md",
-          "size": 1989,
-          "digest": "sha256:73794a164b6d101be987ac4abd3d0c24724da2de3b016e9c3378af2d5b60d5a0",
+          "size": 2188,
+          "digest": "sha256:2a81bfcb44c1cf539b938a612e7e34b8ad8d8c5dfcb1d4e02a4bebe90d845750",
           "mimeType": "text/markdown",
           "representation": "text"
         }

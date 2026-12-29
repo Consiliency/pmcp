@@ -298,7 +298,8 @@ def _parser_cached() -> argparse.ArgumentParser:
 _PLACEHOLDER = re.compile(r"<[^<>\s][^<>]*>")
 # `pmcp` as a command word: at the start, or after whitespace, a shell operator,
 # `$(`, a backquote or `do`/`then`; followed by whitespace or the end.
-_INVOCATION = re.compile(r"(?:^|(?<=[\s;|&(`]))pmcp(?=\s|$)")
+# `uvx pmcp@5.0.0 …` runs the same command line.
+_INVOCATION = re.compile(r"(?:^|(?<=[\s;|&(`]))pmcp(?:@\d+\.\d+\.\d+)?(?=\s|$)")
 _CUT = re.compile(r"\s(?:\d?>|\||&|;)|\)|\s#|;\s*(?:fi|done)\b")
 
 
@@ -316,7 +317,7 @@ def _invocations(code: str) -> list[str]:
 
 def _argv(command: str) -> list[str]:
     tokens = shlex.split(_PLACEHOLDER.sub("X", command), comments=True)
-    assert tokens and tokens[0] == "pmcp", command
+    assert tokens and tokens[0].partition("@")[0] == "pmcp", command
     return tokens[1:]
 
 
@@ -731,6 +732,9 @@ def _check_versions(text: str) -> list[str]:
             problems.append(
                 f"pin pmcp=={pinned} is not the previous release {previous}"
             )
+    for run in re.findall(r"pmcp@(\d+\.\d+\.\d+)", text):
+        if run not in (previous, f"{target}.0.0"):
+            problems.append(f"uvx pmcp@{run} is neither {previous} nor {target}.0.0")
     for bound in re.findall(r"pmcp<([0-9]+)", text):
         if bound != target:
             problems.append(
@@ -1196,8 +1200,9 @@ _REVERSE_STEPS_4: dict[str, tuple[str, ...]] = {
 }
 
 #: The same, for MIGRATING.md's rollback to 4.0.1. The commands and flags of
-#: these steps exist in 4.0.1, and what 4.0.1 does with a server's definition
-#: was read from its own manifest and source.
+#: these steps exist in 4.0.1. What 4.0.1 does with a policy file, with
+#: `gateway.auth_connect` and with an embedder's keywords was run on 4.0.1; what
+#: it does with a catalog server was read from its manifest and source.
 _REVERSE_STEPS_5: dict[str, tuple[str, ...]] = {
     "Some catalog servers are off until you allow them": (
         "4.0.1 asks for no approval, so an agent can start every catalog server there",
@@ -1254,9 +1259,27 @@ _REVERSE_STEPS_5: dict[str, tuple[str, ...]] = {
         "`pmcp refresh` reads no policy there",
         "pass `--cache-dir .mcp-gateway`",
     ),
+    "A policy file pmcp cannot read stops the start": (
+        "starts with a byte order mark loads in 5.0.0, but 4.0.1 runs without a policy",
+        "Save the file without the mark",
+        "Check it with `uvx pmcp@4.0.1 status --policy <file>`",
+    ),
+    "Answers that clients may depend on": (
+        "`gateway.auth_connect` refuses `env_var` there",
+        "Store the key with `pmcp secrets set NAME --scope user` instead",
+        "match `-32603` as well as `0` and `E301` as well as `E201`",
+        "put the logger `mcp.shared.jsonrpc_dispatcher` and the level ERROR back",
+    ),
+    "Code that embeds pmcp": (
+        "4.0.1 raises `TypeError` if your code passes `request`, `task_counts`, "
+        "`replacing` or `check`",
+        "Leave them out, also where an override calls `super()`",
+        "Do not call `is_outranked`, `can_list_tasks` or `set_start_check`",
+    ),
     "First-party Skills need the 5.0.0 manifest pin": (
-        "4.0.1 has its own pin",
-        "Print it there with `python -m pmcp.skills.upstream`",
+        "4.0.1 has its own pin, "
+        "`e4659eeca4749f7be5e88ee49a59b08c9df869f22092d9c384764ca4742301e4`",
+        "Export that value",
     ),
 }
 
@@ -1541,6 +1564,15 @@ def test_the_current_guide_follows_the_order_of_the_upgrade_notes() -> None:
     assert [title for title, _link, _status in _rollback_rows(text)] == titles
 
 
+def test_the_checklist_stores_renamed_keys_before_it_lists_the_servers() -> None:
+    """The list finds a server by its key, under the key's new name."""
+    text = _section(_current_guide(), "Upgrade checklist", "##")
+    text += _section(_current_guide(), "Before you install")
+    assert text.index("**Store the keys that have a new name,**") < text.index(
+        "**Allow the catalog servers you use.**"
+    )
+
+
 def test_the_skills_pin_the_documents_print_is_the_packaged_one() -> None:
     """The CHANGELOG and the guide print the pin of one release, by value."""
     import pmcp
@@ -1639,6 +1671,16 @@ def _seeded_wrong_current_guides(text: str) -> dict[str, str]:
         "rollback-calls-the-off-servers-safe": lambda t: t.replace(
             "| Reverse: 4.0.1 asks for no approval",
             "| Safe on 4.0.1: it asks for no approval",
+        ),
+        "rollback-calls-embedding-safe": lambda t: t.replace(
+            "| Reverse: 4.0.1 raises `TypeError` if your code passes",
+            "| Safe on 4.0.1: it ignores what your code passes, such as",
+        ),
+        "uvx-runs-another-release": lambda t: t.replace(
+            "uvx pmcp@5.0.0 trust", "uvx pmcp@5.1.0 trust", 1
+        ),
+        "invented-uvx-command": lambda t: t.replace(
+            "uvx pmcp@5.0.0 status --policy", "uvx pmcp@5.0.0 check --policy", 1
         ),
         "rollback-keeps-the-package-keys": lambda t: t.replace(
             "Store them under their plain name again", "They stay where they are"

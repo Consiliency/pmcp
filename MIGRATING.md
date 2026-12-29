@@ -34,6 +34,7 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
 - [Find what concerns you](#find-what-concerns-you)
 - [Upgrade checklist](#upgrade-checklist)
 - [Where pmcp finds a key](#where-pmcp-finds-a-key)
+- [Which policy file pmcp uses](#which-policy-file-pmcp-uses)
 - Breaking changes, in the order of the Upgrade notes:
   [servers off until allowed](#some-catalog-servers-are-off-until-you-allow-them) ·
   [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) ·
@@ -78,7 +79,7 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
 |---|---|
 | use a server from pmcp's catalog that can send, spend, delete or control your computer, such as `playwright`, `github`, `git`, `slack` or `postgres` | [off until you allow them](#some-catalog-servers-are-off-until-you-allow-them) |
 | run pmcp over HTTP without a login, and reach it by another address than `localhost` or `127.0.0.1` | [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) |
-| have a policy file, `~/.claude/gateway-policy.yaml` or `.json` | [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) |
+| have a policy file, such as `~/.claude/gateway-policy.yaml` or `.json` | [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) |
 | give the gateway its login token with `--auth-token`, `--auth-token-file` or `PMCP_AUTH_TOKEN` | [empty login token](#an-empty-login-token-stops-the-start-over-http) |
 | set `PMCP_TRANSPORT` or `PMCP_AUTHORIZATION_SERVER_ISSUERS` | [transport and issuer list](#an-unknown-transport-or-an-empty-issuer-list-stops-the-start) |
 | use a server without the key pmcp's manifest asks for | [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) |
@@ -130,31 +131,11 @@ you do them.
    done
    ```
 
-   `~/.config/pmcp` holds your stored keys, so keep the copy private.
+   `~/.config/pmcp` holds your stored keys, so keep the copy private. If you name another file
+   with `--policy`, `--config` or an environment variable, copy it too.
 
-2. **Allow the catalog servers you use.** Run the new version once, beside the old one,
-   in your project's folder. It lists the servers that you seem to use and that would be
-   off, with one finished command
-   ([details](#some-catalog-servers-are-off-until-you-allow-them)):
-
-   ```bash
-   uvx pmcp@5.0.0 trust list-servers
-   uvx pmcp@5.0.0 trust approve-server github playwright    # your own list
-   ```
-
-3. **If the gateway serves HTTP,** look at the address in each client's configuration.
-   Without a login, use `127.0.0.1` or `localhost` there, or set a login
-   ([details](#an-http-gateway-without-a-login-serves-only-this-computer)). Correct an
-   [empty token](#an-empty-login-token-stops-the-start-over-http) too.
-
-4. **Check your policy file,** if you have one. pmcp no longer starts with a file it cannot
-   read ([details](#a-policy-file-pmcp-cannot-read-stops-the-start)):
-
-   ```bash
-   pmcp status --policy ~/.claude/gateway-policy.yaml
-   ```
-
-5. **Store the keys that have a new name,** for the servers you use:
+2. **Store the keys that have a new name,** for the servers you use.
+   Do it before step 3, which finds most servers by their key:
 
    | Server | New name | Old name |
    |---|---|---|
@@ -170,8 +151,36 @@ you do them.
    For example `pmcp secrets set TODOIST_API_KEY --scope user`. Keep the old names until you
    are sure that you will not go back.
 
+3. **Allow the catalog servers you use.** Run the new version once, beside the old one,
+   in your project's folder. It lists the servers that you seem to use and that would be
+   off, with one finished command
+   ([details](#some-catalog-servers-are-off-until-you-allow-them)):
+
+   ```bash
+   uvx pmcp@5.0.0 trust list-servers
+   uvx pmcp@5.0.0 trust approve-server github playwright    # your own list
+   ```
+
+   If you have no `uvx`, do this after step 8 and before step 9, with `pmcp` in place of
+   `uvx pmcp@5.0.0`. The same goes for step 5.
+
+4. **If the gateway serves HTTP,** look at the address in each client's configuration.
+   Without a login, use `127.0.0.1` or `localhost` there, or set a login
+   ([details](#an-http-gateway-without-a-login-serves-only-this-computer)). Correct an
+   [empty token](#an-empty-login-token-stops-the-start-over-http) too.
+
+5. **Check your policy file with 5.0.0,** if you have one. pmcp no longer starts with a file it
+   cannot use, and 4.0.1 does not report every such mistake
+   ([details](#a-policy-file-pmcp-cannot-read-stops-the-start)). Run the line for the file you
+   have:
+
+   ```bash
+   uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.yaml
+   uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.json
+   ```
+
 6. **Deny the servers you do not want,** in `servers.denylist` of
-   `~/.claude/gateway-policy.yaml`. Agents can start
+   the [policy file](#which-policy-file-pmcp-uses) you have. Agents can start
    [some new catalog servers](#agents-can-start-11-new-catalog-servers) without asking you.
 
 7. Go through the other sections that [the table](#find-what-concerns-you) names for you,
@@ -179,27 +188,27 @@ you do them.
 
 ### Install
 
-8. **Install the new version.** Use whichever matches how you installed pmcp:
+8. **Install the new version,** in the way you installed pmcp:
 
-   ```bash
-   pmcp upgrade --dry-run     # shows the command it would run (uv tool or pip)
-   pmcp upgrade
-   # or, by hand:
-   uv tool upgrade pmcp
-   pip install --upgrade pmcp
-   # with uv, if you installed with a limit, such as 'pmcp>=4,<5':
-   uv tool install --force pmcp
-   ```
+   | You installed with | Command |
+   |---|---|
+   | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
+   | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
+   | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
+   | nothing: a client or service runs `uvx pmcp` | write `uvx pmcp@5.0.0` there, and for `pmcp` in the commands of this guide |
 
-   `uv` keeps such a limit, so `pmcp upgrade` and `uv tool upgrade pmcp` do not go
-   past it. The last command lifts it.
+   `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
+   `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not
+   auto-detect install method`: use the command from the table. If it shows a command for
+   another copy of pmcp than the one you run, use the table too.
 
-   To stay on 4.x for now, use `uv tool install --force 'pmcp<5'` or
-   `pip install 'pmcp<5'`, and pin `pmcp<5` in any requirements file or
-   lockfile that installs pmcp.
+   To stay on 4.x for now, use `uv tool install --force 'pmcp<5'`, `pip install 'pmcp<5'`,
+   `uv pip install 'pmcp<5'` or `uvx pmcp@4.0.1`, and pin `pmcp<5` in any requirements
+   file or lockfile that installs pmcp.
 
 9. **Restart the gateway**, with `systemctl --user restart pmcp`, or with
-   `pmcp upgrade --restart-service` in step 8. Check that `pmcp --version` prints
+   `pmcp upgrade --restart-service` in step 8 if nothing is left to do before the restart.
+   If a client starts pmcp itself, restart the client. Check that `pmcp --version` prints
    `pmcp 5.0.0` or later. If the gateway does not start, the last lines of its log say
    which setting to correct.
 
@@ -254,9 +263,35 @@ So a key counts even if you never gave it to pmcp. **A common case is a project 
 the vendor's API,** such as a web app with `RESEND_API_KEY` or `STRIPE_SECRET_KEY` in its `.env`:
 in that project, `resend-email` and `stripe` use the app's key once you allow them. 4.0.1 looks in
 the same places. Where a section below speaks of a key that you have or stored, it means all of
-them. To keep a server from starting, deny its name in `~/.claude/gateway-policy.yaml`. To limit
+them. To keep a server from starting, deny its name in your [policy file](#which-policy-file-pmcp-uses). To limit
 what it can do instead, give pmcp a key with fewer rights in its own store, which comes before the
 project's files, but not before the environment or `~/.env`. The server can still start with that key.
+
+## Which policy file pmcp uses
+
+pmcp reads one policy file of yours, the first of these that is there:
+
+1. the file that `--policy` or an exported `PMCP_POLICY` names;
+2. `~/.claude/gateway-policy.yaml`;
+3. `~/.claude/gateway-policy.json`.
+
+It does not combine them. **So where this guide tells you to deny a server or to add another
+line, write it into the file you already have.** If that is the `.json` file, or a file you
+name, do not create a `gateway-policy.yaml`: next to a `.json` file, pmcp would read only the
+new file, and all your other rules would stop without a message. Create
+`~/.claude/gateway-policy.yaml` only if you have no policy file yet.
+
+Add a name to the list that is already there, not a second `servers:`. The guide shows YAML. In
+a `.json` file, `servers:` with a `denylist:` looks like this:
+
+<!-- snippet: policy -->
+```json
+{
+  "servers": {
+    "denylist": ["wordpress", "azure"]
+  }
+}
+```
 
 ## Breaking changes
 
@@ -305,9 +340,11 @@ pmcp trust approve-server github playwright
 ```
 
 - **Before the upgrade:** 4.0.1 does not have these commands, and ignores the file they write. So
-  you can run them from 5.0.0 while 4.0.1 still runs:
+  you can run them from 5.0.0 while 4.0.1 still runs, after you
+  [stored the keys with a new name](#upgrade-checklist):
   `uvx pmcp@5.0.0 trust list-servers`, then `uvx pmcp@5.0.0 trust approve-server github playwright`.
-  Your servers then keep working through the upgrade.
+  Your servers then keep working through the upgrade. Without `uvx`, install 5.0.0 and run
+  `pmcp trust list-servers` before you restart the gateway.
 - **After it:** an approval counts at once, for every version of the server and every client of a
   gateway that runs under your account. A server in `autoStart` that was skipped starts at its
   first use, or at the next `gateway.refresh`. The gateway's log and `pmcp doctor` show the same
@@ -401,6 +438,8 @@ file`. These count too:
 - an empty `.json` file;
 - an entry of `redaction.patterns` that is not a valid regular expression: 4.0.1 logs a
   WARNING `Invalid redaction pattern`;
+- an entry of a `packages` list that names a version, such as `foo==1.2.3`
+  ([details](#the-packages-denylist-also-covers-uvx)): 4.0.1 logs nothing about it;
 - a link that leads nowhere: the file itself, or a folder above it such as `~/.claude`.
   4.0.1 logs nothing about it.
 
@@ -411,7 +450,7 @@ an invalid `redaction.patterns` list it skipped the invalid entries. Now pmcp do
 start. It prints `Could not load policy file` or `Invalid policy file`, the file, the
 reason, and the line or the entry's place. The commands `status`, `refresh`, `update`, `auth` and `doctor --probe` stop
 in the same way. A file named with `--policy` or `PMCP_POLICY` did this before, except
-for an invalid `redaction.patterns` entry. A missing default file still means no policy.
+for an invalid `redaction.patterns` entry and a version in a `packages` list. A missing default file still means no policy.
 
 A project's `.mcp-gateway-policy.yaml` or `.json` works as in 4.0.1: one that does not
 parse only logs a warning, and one that you approved and that parses, but is not a valid
@@ -429,18 +468,20 @@ file, then run `systemctl --user reset-failed pmcp` and `systemctl --user start 
 ls -lL ~/.claude/gateway-policy.*
 ```
 
-Check it with the version you have. Most people have only one of the two files: run only
-the command for that one, because the other stops with an error about a missing file. If you
-have both, pmcp uses the `.yaml` file.
+Check it with 5.0.0, which can run beside your present version. `pmcp status` of 4.0.1 accepts a
+version in a `packages` list, and only warns about an invalid `redaction.patterns` entry. Run the
+command for the file you have, because the other stops with an error about a missing file. If you
+have both, pmcp uses only the `.yaml` file ([details](#which-policy-file-pmcp-uses)).
 
 ```bash
-pmcp status --policy ~/.claude/gateway-policy.yaml    # if you have the .yaml file
-pmcp status --policy ~/.claude/gateway-policy.json    # if you have the .json file
+uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.yaml    # if you have the .yaml file
+uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.json    # if you have the .json file
 ```
 
-`pmcp status` stops at the first mistake and names the line. For an invalid
-`redaction.patterns` entry it goes on, but prints the WARNING above. Correct the line, and
-read the rules: they take effect with the next start, also in 4.0.1. If you want no
+Without `uvx`, run `pmcp status --policy <file>` after you installed 5.0.0 and before you restart the
+gateway. The command stops at a mistake with exit status 1 and says where it is. Correct it, and
+run the command again until it no longer names the policy. Read the rules too: they take effect
+with the next start, also in 4.0.1. If you want no
 policy, move the file away. If your user cannot read it, correct its owner or mode, for
 example with `chmod 600`. If `ls` says that `~/.claude` or the file is missing although
 you made it, look at the link: restore its target, or remove the link.
@@ -609,7 +650,7 @@ keeps its command. A `linear` entry without a `command` or `url`
   pmcp's secret store, `~/.env` or a project's `.env` files. Do not put them in the
   secret store: a name in there is held back even when it is also exported.
 - **Policy:** if your policy denies one of the old packages, add its new name from
-  the table to `packages.denylist`. A pattern such as `@modelcontextprotocol/*` no
+  the table to `packages.denylist` in your [policy file](#which-policy-file-pmcp-uses). A pattern such as `@modelcontextprotocol/*` no
   longer covers `sentry` or `linear`. `linear` runs no package now, so deny it by
   server. Copy only the lines for servers you want to deny:
 
@@ -660,7 +701,7 @@ on your site. pmcp no longer offers it.
   server needs the variable, set it in the entry's `env`. Do not refresh or restart the gateway
   between this step and the next.
 - Stop the catalog's server: add `wordpress` to `servers.denylist` in
-  `~/.claude/gateway-policy.yaml`, next to the names you have there, and restart the gateway:
+  your [policy file](#which-policy-file-pmcp-uses), next to the names you have there, and restart the gateway:
 
   <!-- snippet: policy -->
   ```yaml
@@ -791,7 +832,7 @@ details, such as the permissions a key needs.
   `gitlab-duo` starts, it sends `GITHUB_PERSONAL_ACCESS_TOKEN`, `SENTRY_AUTH_TOKEN` or
   `GITLAB_TOKEN` to the vendor's cloud: `api.githubcopilot.com`, `mcp.sentry.dev` or `gitlab.com`.
   If the variable holds a key for your own server, in [any place where pmcp finds
-  it](#where-pmcp-finds-a-key), deny the name in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys this
+  it](#where-pmcp-finds-a-key), deny the name in your [policy file](#which-policy-file-pmcp-uses). 4.0.1 obeys this
   too, so do it first. Leave out a name that an MCP config entry of yours uses: the denylist would
   stop your entry too, and your entry already takes the catalog server's place:
 
@@ -867,7 +908,7 @@ setup in pmcp. If it is in `autoStart`, it then also starts at launch; 4.0.1 ski
 
 **What to do before you install.**
 
-- **`azure`, if you do not want it:** deny it in `~/.claude/gateway-policy.yaml`. 4.0.1 obeys
+- **`azure`, if you do not want it:** deny it in your [policy file](#which-policy-file-pmcp-uses). 4.0.1 obeys
   this too:
 
   <!-- snippet: policy -->
@@ -1010,7 +1051,7 @@ are gone, such as elevation in `google-maps` and flaky tests in `circleci`.
 
 **What to do before you install.** 4.0.1 accepts each of these steps too:
 
-- **You do not want the hosted server:** deny its name in `~/.claude/gateway-policy.yaml` and
+- **You do not want the hosted server:** deny its name in your [policy file](#which-policy-file-pmcp-uses) and
   restart the gateway, which reads the policy only when it starts. This also stops the server you
   use now:
 
@@ -1207,7 +1248,7 @@ Your own `bigquery-toolbox` entry with `BIGQUERY_WRITE_MODE` set to `allowed` an
 
 **What to do before you install.**
 
-- **Servers you do not want:** deny them in `~/.claude/gateway-policy.yaml`. 4.0.1 accepts these
+- **Servers you do not want:** deny them in your [policy file](#which-policy-file-pmcp-uses). 4.0.1 accepts these
   lines too, so you can add them first:
 
   <!-- snippet: policy -->
@@ -1279,7 +1320,7 @@ customer conversations or analytics data, goes to the agent.
 
 **What to do before you install.**
 
-- **Servers you do not want:** deny them in `~/.claude/gateway-policy.yaml` and restart the
+- **Servers you do not want:** deny them in your [policy file](#which-policy-file-pmcp-uses) and restart the
   gateway, which reads the policy only when it starts. 4.0.1 accepts these names too, so you can do
   it first:
 
@@ -1574,7 +1615,7 @@ send a message to every follower of your account.
 
 **What to do before you install.**
 
-- To keep them off, add `square` and `line` to `servers.denylist` in your policy.
+- To keep them off, add `square` and `line` to `servers.denylist` in your [policy file](#which-policy-file-pmcp-uses).
 - To use Square's sandbox, store a sandbox token and set `SANDBOX`. `DISALLOW_WRITES` makes the
   server read-only. Set them in `~/.pmcp/manifest.yaml`:
 
@@ -2005,7 +2046,7 @@ limit. Now the smaller of the two applies, so such a call can come back
 truncated.
 
 **What to do.** Raise `limits.max_output_bytes` in
-`~/.claude/gateway-policy.yaml`, as shown under
+your [policy file](#which-policy-file-pmcp-uses), as shown under
 [resource reads](docs/migrating-3.x-to-4.0.md#resource-reads-are-routed-by-origin-and-bounded).
 
 **How to verify.** The same call answers with `truncated: false`.
@@ -2292,7 +2333,7 @@ systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<prin
 systemctl --user restart pmcp
 ```
 
-For 5.0.0 it prints `bd611d930a873364b6b3afe6a5327722dffd248f44f61f15a9de85e4f4e37720`.
+For 5.0.0 it prints `3ab6725f2dfe04e3e637ded2b09433148d961d3ba3a0d7831e997293c8051be6`.
 
 **How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
 `gateway-health` skill. An empty list usually means that the pin does not match the installed
@@ -2332,19 +2373,28 @@ Do these steps **before** you install 4.0.1:
 
 1. Go through the [table below](#undo-what-you-changed-for-50), and undo what it says for the
    servers and settings you have.
-2. Deny the catalog servers you do not want: 4.0.1 asks for no approval.
+2. Deny the catalog servers you do not want in your [policy file](#which-policy-file-pmcp-uses):
+   4.0.1 asks for no approval.
 
-Then install 4.0.1 by its exact version, and restart the gateway:
+Lines that you removed for 5.0 are in the copy you made in step 1 of the
+[checklist](#upgrade-checklist), `~/pmcp-backup-4.0.1`. Copy back single lines rather than whole
+files, so that you keep what you added since.
+
+Then install 4.0.1 by its exact version, in the way you installed pmcp, and restart the gateway:
 
 ```bash
 uv tool install --force 'pmcp==4.0.1'
-# or
+# or, in the environment that has pmcp:
 pip install 'pmcp==4.0.1'
+uv pip install 'pmcp==4.0.1'
+# then
 systemctl --user restart pmcp
 pmcp --version
 ```
 
-With `uv`, that version then stays pinned. To upgrade again, run
+Where a client or service runs `uvx pmcp@5.0.0`, write `uvx pmcp@4.0.1` and restart it.
+
+With `uv tool`, that version then stays pinned. To upgrade again, run
 `uv tool install --force pmcp`.
 
 **4.0.1 also gives up the 5.0 protections.** An agent can start every catalog server
@@ -2362,7 +2412,7 @@ says. "Reverse:" means there is something to do before you restart on 4.0.1.
 |---|---|
 | [Some catalog servers are off until you allow them](#some-catalog-servers-are-off-until-you-allow-them) | Reverse: 4.0.1 asks for no approval, so an agent can start every catalog server there. Add those you do not want to `servers.denylist` first. Your approvals stay in their file for the next upgrade. |
 | [An HTTP gateway without a login serves only this computer](#an-http-gateway-without-a-login-serves-only-this-computer) | Safe on 4.0.1: a login and `--allowed-origin` work there. Keep what you set: without both, 4.0.1 does not limit the address a request is sent to. |
-| [A policy file pmcp cannot read stops the start](#a-policy-file-pmcp-cannot-read-stops-the-start) | Safe on 4.0.1: a corrected file loads there too. If it cannot be read or parsed, 4.0.1 runs without a policy, so correct it first. |
+| [A policy file pmcp cannot read stops the start](#a-policy-file-pmcp-cannot-read-stops-the-start) | Reverse: a `.json` policy that starts with a byte order mark loads in 5.0.0, but 4.0.1 runs without a policy then. Save the file without the mark. On Windows, 4.0.1 can also fail to read a file with other than ASCII characters. Check it with `uvx pmcp@4.0.1 status --policy <file>`: that stops at a file 4.0.1 cannot read. Other corrected files load there too. |
 | [An empty login token stops the start over HTTP](#an-empty-login-token-stops-the-start-over-http) | Safe on 4.0.1: it accepts a real token, and no token. |
 | [An unknown transport or an empty issuer list stops the start](#an-unknown-transport-or-an-empty-issuer-list-stops-the-start) | Safe on 4.0.1: it accepts `stdio` and `http`, and an issuer list that is not set. |
 | [A tool call does not start a server without its required key](#a-tool-call-does-not-start-a-server-without-its-required-key) | Safe on 4.0.1: a stored key and an entry with `requires_api_key: false` work there too. |
@@ -2391,9 +2441,9 @@ says. "Reverse:" means there is something to do before you restart on 4.0.1.
 | [`max_output_chars` cannot raise the output limit](#max_output_chars-cannot-raise-the-output-limit) | Safe on 4.0.1: a raised `limits.max_output_bytes` works there. |
 | [Copied example files may need a new copy](#copied-example-files-may-need-a-new-copy) | Safe on 4.0.1: the corrected files work there. |
 | [Commands that scripts may depend on](#commands-that-scripts-may-depend-on) | Reverse: `pmcp refresh` reads no policy there and starts every manifest server it can, so do not run it if you rely on a policy. Otherwise pass `--cache-dir .mcp-gateway`: it writes to `.pmcp/`, which the gateway does not read. |
-| [Answers that clients may depend on](#answers-that-clients-may-depend-on) | Safe on 4.0.1: a client that accepts both forms works there. |
-| [Code that embeds pmcp](#code-that-embeds-pmcp) | Safe on 4.0.1: it passes none of the new keywords and calls none of the new methods. |
-| [First-party Skills need the 5.0.0 manifest pin](#first-party-skills-need-the-500-manifest-pin) | Reverse: 4.0.1 has its own pin. Print it there with `python -m pmcp.skills.upstream`, and export that value. |
+| [Answers that clients may depend on](#answers-that-clients-may-depend-on) | Reverse: `gateway.auth_connect` refuses `env_var` there for a remote entry of your own that has a catalog server's name, and without it stores the key under the catalog's variable. Store the key with `pmcp secrets set NAME --scope user` instead. The error codes and log records have their old form: match `-32603` as well as `0` and `E301` as well as `E201`, and put the logger `mcp.shared.jsonrpc_dispatcher` and the level ERROR back into your log filters. `skipped_task_count` is missing, and a cancel that the server did not confirm still says `cancelled`. |
+| [Code that embeds pmcp](#code-that-embeds-pmcp) | Reverse: 4.0.1 raises `TypeError` if your code passes `request`, `task_counts`, `replacing` or `check`, `refused` to `ValidatedSpawns`, or `protected_resource_metadata_strip_prefix` to `create_http_app`. Leave them out, also where an override calls `super()`. Do not call `is_outranked`, `can_list_tasks` or `set_start_check`, and do not import `StartOvertakenError`: they do not exist there. A fake may keep the additional methods and optional keywords. |
+| [First-party Skills need the 5.0.0 manifest pin](#first-party-skills-need-the-500-manifest-pin) | Reverse: 4.0.1 has its own pin, `e4659eeca4749f7be5e88ee49a59b08c9df869f22092d9c384764ca4742301e4`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
 
 4.0.1 also ignores `PMCP_HOST_SAFE_TOOL_NAMES` and lists the names with a dot, so change your
 host's permission rules back first.
