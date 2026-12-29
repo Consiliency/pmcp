@@ -463,6 +463,13 @@ def _read_npx_args(args: list[str]) -> tuple[list[str], str | None, str | None]:
     return _npx_result(specs, words, stopped_at)
 
 
+def npx_only_package(args: list[str]) -> bool:
+    """Does an `npx` argument list select one package, and is nothing in it left
+    that may fetch another?"""
+    specs, hidden = _npm_command_specs("npx", args) or ([], None)
+    return hidden is None and len(specs) == 1
+
+
 def _npx_result(
     specs: list[str], words: list[str], stopped_at: str | None
 ) -> tuple[list[str], str | None, str | None]:

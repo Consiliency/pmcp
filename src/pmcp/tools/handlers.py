@@ -99,7 +99,6 @@ from pmcp.config.loader import (
     load_disabled_auto_start,
     load_enabled_auto_start,
     load_provisioned_registry,
-    looked_up_key_is_usable,
     manifest_headers_in_use,
     manifest_server_to_config,
     own_key,
@@ -2485,8 +2484,8 @@ class GatewayTools:
                     candidate_type="server",
                     relevance_score=min(1.0, score),
                     requires_api_key=requires_api_key,
-                    api_key_available=self._server_key_available(
-                        name, self._auth_env_options(name, env_var)
+                    api_key_available=self._check_any_api_key_available(
+                        self._auth_env_options(name, env_var)
                     ),
                     env_var=env_var,
                     env_instructions=env_instructions,
@@ -5035,17 +5034,6 @@ class GatewayTools:
             is_usable_credential_value((run.env or {}).get(name)) for name in own
         )
 
-    def _server_key_available(self, server_name: str, env_vars: list[str]) -> bool:
-        """:meth:`_check_any_api_key_available` for *server_name*, whose key is
-        no blank or placeholder if it has a generic variable. Never raises."""
-        if not self._check_any_api_key_available(env_vars):
-            return False
-        server = self._read_manifest().get_server(server_name)
-        try:
-            return looked_up_key_is_usable(server, self._project_root)
-        except CredentialUnavailableError:
-            return False
-
     @staticmethod
     def _package_key_gap(
         server_config: ServerConfig,
@@ -5111,10 +5099,10 @@ class GatewayTools:
         )
 
     def _hidden_key_hint(self, server_name: str) -> str:
-        """Said where a server with a generic variable has no key, and a value in
-        pmcp's own environment, which is none, hides one that is set below it."""
+        """Said where a server has no key, and a value in pmcp's own environment,
+        which is none, hides one that is set below it."""
         server = self._read_manifest().get_server(server_name)
-        for key in credential_lookup_keys(server) if markings(server) else ():
+        for key in credential_lookup_keys(server):
             first, *hidden = credential_layers(key, root=self._project_root) or [""]
             if hidden and first.startswith("environment"):
                 return (
@@ -5185,7 +5173,7 @@ class GatewayTools:
         unavailable = self._credential_unavailable_reason(auth_env_options)
         if unavailable is not None:
             return (manifest_server, auth_env_options, unavailable)
-        if self._server_key_available(server_name, auth_env_options):
+        if self._check_any_api_key_available(auth_env_options):
             return None
 
         return (manifest_server, auth_env_options, None)
@@ -5640,7 +5628,7 @@ class GatewayTools:
         for key in self._auth_env_options(entry.name, env_var):
             if key not in availability_keys:
                 availability_keys.append(key)
-        available = self._server_key_available(entry.name, availability_keys)
+        available = self._check_any_api_key_available(availability_keys)
         if catalog_entry is None and package_registry(package) == "npm" and package:
             # Registered, it gets only what is stored for its package.
             try:
@@ -6097,8 +6085,8 @@ class GatewayTools:
                             ),
                             source,
                         )
-                elif action != "disconnect" and not self._server_key_available(
-                    server_name, auth_env_options
+                elif action != "disconnect" and not self._check_any_api_key_available(
+                    auth_env_options
                 ):
                     # Disconnect is exempt, as it is from the typed failure
                     # above (Consiliency/pmcp#489 round 1, GROK-B1).
@@ -6797,8 +6785,8 @@ class GatewayTools:
             requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
                 name_match, manifest, configured_servers
             )
-            api_key_available = self._server_key_available(
-                name_match, self._auth_env_options(name_match, env_var)
+            api_key_available = self._check_any_api_key_available(
+                self._auth_env_options(name_match, env_var)
             )
             candidate = CapabilityCandidate(
                 name=name_match,
@@ -6893,8 +6881,8 @@ class GatewayTools:
                         scfg.name, manifest, configured_servers
                     )
                 )
-                api_key_available = self._server_key_available(
-                    scfg.name, self._auth_env_options(scfg.name, env_var)
+                api_key_available = self._check_any_api_key_available(
+                    self._auth_env_options(scfg.name, env_var)
                 )
                 category_candidate = CapabilityCandidate(
                     name=scfg.name,
@@ -7036,8 +7024,8 @@ class GatewayTools:
         requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
             server_name, manifest, configured_servers
         )
-        api_key_available = self._server_key_available(
-            server_name, self._auth_env_options(server_name, env_var)
+        api_key_available = self._check_any_api_key_available(
+            self._auth_env_options(server_name, env_var)
         )
         return CapabilityResolution(
             status="candidates",
@@ -7377,7 +7365,7 @@ class GatewayTools:
                 return self._credential_unavailable_provision_output(
                     server_name, unavailable
                 )
-            if not self._server_key_available(server_name, auth_env_options):
+            if not self._check_any_api_key_available(auth_env_options):
                 return ProvisionOutput(
                     ok=False,
                     server=server_name,
@@ -7406,7 +7394,10 @@ class GatewayTools:
                 resolved_config = manifest_server_to_config(
                     server_config, self._project_root
                 )
-                unavailable = self._unavailable_remote_header_reason(resolved_config)
+                unavailable = (
+                    resolved_config.credential_unavailable
+                    or self._unavailable_remote_header_reason(resolved_config)
+                )
                 if unavailable is not None:
                     return self._credential_unavailable_provision_output(
                         server_name, unavailable

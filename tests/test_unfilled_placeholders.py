@@ -1,0 +1,380 @@
+"""A ``${NAME}`` that nobody filled in is no key, and starts no server.
+
+The gateway, its client manager and the installer are the real ones. ``npx`` is
+a script that logs its arguments and the keys it was given.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import stat
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pmcp import env_store
+from pmcp.cli_commands.doctor import collect_credential_sources
+from pmcp.client.manager import ClientManager
+from pmcp.client.probe import probe_server
+from pmcp.config.loader import (
+    StartupSkipReason,
+    load_configs,
+    manifest_server_to_config,
+    resolve_startup_configs,
+)
+from pmcp.manifest.installer import MissingApiKeyError, spawn_argv
+from pmcp.manifest.loader import _pin_npx_args, load_manifest
+from pmcp.manifest.refresher import refresh_server
+from pmcp.policy.policy import PolicyManager
+from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
+from pmcp.tools.handlers import GatewayTools
+
+URL = "postgresql://user:SECRETzz@db.example/x"
+PACKAGE = "@modelcontextprotocol/server-postgres"
+
+FAKE_NPX = """#!{python} -I
+import json, os, sys
+with open({log!r}, "a") as out:
+    keys = [os.environ.get(name) for name in ("BRAVE_API_KEY", "POSTGRES_URL")]
+    out.write(json.dumps([sys.argv[1:], *keys]) + "\\n")
+print("Server running on stdio with", sys.argv[-1], file=sys.stderr, flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    result = {{"tools": [{{"name": "t", "inputSchema": {{"type": "object"}}}}]}}
+    if message["method"] == "initialize":
+        result = {{
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": {{"tools": {{}}}},
+            "serverInfo": {{"name": "fake", "version": "1"}},
+        }}
+    if message["method"] == "tools/call":
+        result = {{"content": [{{"type": "text", "text": "ran " + sys.argv[-1]}}]}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": message["id"], "result": result}}), flush=True)
+"""
+
+
+@pytest.fixture
+def started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[Any]]:
+    """What the ``npx`` runs so far were given: arguments and keys."""
+    script, log = tmp_path / "bin" / "npx", tmp_path / "started"
+    script.parent.mkdir()
+    script.write_text(FAKE_NPX.format(python=sys.executable, log=str(log)))
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", str(script.parent), prepend=os.pathsep)
+    for name in ("BRAVE_API_KEY", "POSTGRES_URL", "DATABRICKS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    return lambda: (
+        [json.loads(line) for line in log.read_text().splitlines()]
+        if log.exists()
+        else []
+    )
+
+
+def _run(project: Path, scenario: Callable[[GatewayTools], Any]) -> Any:
+    async def session() -> Any:
+        manager = ClientManager(project_root=project)
+        tools = GatewayTools(manager, PolicyManager(), project_root=project)
+        try:
+            return await scenario(tools)
+        finally:
+            await manager.disconnect_all()
+
+    return asyncio.run(asyncio.wait_for(session(), 45))
+
+
+def _connect(project: Path, name: str) -> Any:
+    return _run(project, lambda tools: tools.connect_server({"server_name": name}))
+
+
+async def _provision(tools: GatewayTools, name: str) -> Any:
+    done = await tools.provision({"server_name": name})
+    while done.job_id:  # `_run` has a time limit
+        status = await tools.provision_status({"job_id": done.job_id})
+        if status.status in ("complete", "failed", "timeout", "not_found"):
+            return status
+        await asyncio.sleep(0.02)
+    return done
+
+
+def _user_file(name: str, content: Any) -> None:
+    path = Path(os.environ["HOME"]) / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(content))
+
+
+# --- a placeholder or a blank value is no key ----------------------------------
+
+NO_KEY = ["${BRAVE_API_KEY}", "${OTHER}", "$BRAVE_API_KEY", "${BRAVE_API_KEY", "  "]
+
+
+@pytest.mark.parametrize("value", NO_KEY)
+def test_a_server_without_a_real_key_is_not_started(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: Callable[[], list[Any]],
+    value: str,
+) -> None:
+    monkeypatch.setenv("BRAVE_API_KEY", value)
+    connected = _connect(tmp_path, "brave-search")
+    provisioned = _run(tmp_path, lambda tools: _provision(tools, "brave-search"))
+    for answer in (connected, provisioned):
+        assert not answer.ok
+        assert answer.auth_state == "missing_auth"
+        assert answer.missing_env_vars == ["BRAVE_API_KEY"]
+        assert "BRAVE_API_KEY" in answer.message
+    assert started() == []
+    skipped = resolve_startup_configs(
+        load_configs(project_root=tmp_path),
+        load_manifest().servers,
+        enabled_auto_start=["brave-search"],
+        is_auth_available=lambda name: bool(env_store.credential_value(name)),
+    ).skipped
+    assert ("brave-search", StartupSkipReason.MISSING_AUTH) in [
+        (skip.name, skip.reason) for skip in skipped
+    ]
+
+
+def test_a_real_key_starts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
+) -> None:
+    monkeypatch.setenv("BRAVE_API_KEY", "key-$with-{signs}")
+    assert _connect(tmp_path, "brave-search").ok
+    assert [run[1] for run in started()] == ["key-$with-{signs}"]
+
+
+def test_a_placeholder_in_both_places_is_no_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
+) -> None:
+    """A client that expands no ``env`` passes the text on, for pmcp too."""
+    monkeypatch.setenv("BRAVE_API_KEY", "${BRAVE_API_KEY}")
+    brave = load_manifest().servers["brave-search"]
+    own = {
+        "command": brave.command,
+        "args": brave.args,
+        "env": {"BRAVE_API_KEY": "${BRAVE_API_KEY}"},
+    }
+    _user_file(".mcp.json", {"mcpServers": {"brave-search": own}})
+    answer = _connect(tmp_path, "brave-search")
+    assert answer.auth_state == "missing_auth"
+    assert answer.missing_env_vars == ["BRAVE_API_KEY"]
+    assert started() == []
+
+
+def test_the_answer_says_that_the_placeholder_hides_a_stored_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
+) -> None:
+    monkeypatch.setenv("BRAVE_API_KEY", "${BRAVE_API_KEY}")
+    store = Path(os.environ["HOME"]) / ".config" / "pmcp" / "pmcp.env"
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text("BRAVE_API_KEY=stored-key\n")
+    store.chmod(0o600)
+    message = _connect(tmp_path, "brave-search").message
+    assert "BRAVE_API_KEY is set in pmcp's own environment" in message
+    assert "hides the stored one" in message
+    assert started() == []
+    [(_, level, line)] = [
+        check for check in collect_credential_sources(tmp_path) if "brave" in check[2]
+    ]
+    assert level == "warn"
+    assert "an unfilled placeholder, which is no key" in line
+
+
+def test_a_header_gets_no_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REMOTE_TOKEN", "${REMOTE_TOKEN}")
+    resolution = resolve_remote_headers(
+        {"Authorization": "Bearer ${REMOTE_TOKEN}"},
+        build_remote_header_env_lookup(tmp_path),
+    )
+    assert resolution.missing_env_vars == ["REMOTE_TOKEN"]
+
+
+# --- a server that takes its key as an argument --------------------------------
+
+
+@pytest.mark.allow_servers("postgres")
+@pytest.mark.parametrize("how", ["connect", "provision"])
+@pytest.mark.parametrize("listed", ["catalog", "own entry", "own entry and key"])
+def test_postgres_gets_its_address_and_nobody_else_sees_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    started: Callable[[], list[Any]],
+    how: str,
+    listed: str,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    if listed != "own entry and key":
+        monkeypatch.setenv("POSTGRES_URL", URL)
+    if listed != "catalog":
+        own: dict[str, Any] = {
+            "command": "npx",
+            "args": ["-y", PACKAGE, "${POSTGRES_URL}"],
+        }
+        if listed == "own entry and key":
+            own["env"] = {"POSTGRES_URL": URL}
+        _user_file(".mcp.json", {"mcpServers": {"postgres": own}})
+    seen: list[str] = []
+
+    async def scenario(tools: GatewayTools) -> None:
+        if how == "connect":
+            answer = await tools.connect_server({"server_name": "postgres"})
+        else:
+            await tools.refresh({})  # reads the own entry, as a start does
+            answer = await _provision(tools, "postgres")
+        seen.append(answer.model_dump_json())
+        called = await tools.invoke({"tool_id": "postgres::t", "arguments": {}})
+        assert called.ok, called
+        seen.append(called.model_dump_json())
+        seen.append((await tools.health()).model_dump_json())
+        kept = tools._client_manager._clients["postgres"].config.config
+        assert kept.args == ["-y", PACKAGE, "${POSTGRES_URL}"]
+
+    _run(tmp_path, scenario)
+    assert started() == [[["-y", PACKAGE, URL], None, URL]]
+    assert "ran " in seen[1]
+    assert "SECRETzz" not in "".join(seen) + caplog.text
+
+
+@pytest.mark.allow_servers("postgres")
+def test_postgres_without_an_address_is_not_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
+) -> None:
+    monkeypatch.setenv("POSTGRES_URL", "${POSTGRES_URL}")
+    answer = _connect(tmp_path, "postgres")
+    assert answer.missing_env_vars == ["POSTGRES_URL"]
+    postgres = load_manifest().servers["postgres"]
+    # A refresh gives a server no key.
+    assert asyncio.run(refresh_server(postgres, force=True)) is None
+    assert started() == []
+
+
+def test_an_optional_key_that_is_an_argument_has_to_be_there(
+    tmp_path: Path, started: Callable[[], list[Any]]
+) -> None:
+    entry = {
+        "description": "A stand-in",
+        "keywords": ["mine"],
+        "install": {"linux": ["npx", "mine", "${MY_KEY}"]},
+        "command": "npx",
+        "args": ["mine", "${MY_KEY}"],
+        "env_var": "MY_KEY",
+    }
+    _user_file(".pmcp/manifest.yaml", {"servers": {"mine": entry}})
+    answer = _connect(tmp_path, "mine")
+    assert not answer.ok
+    assert started() == []
+
+
+def test_the_spawn_names_the_missing_variable(tmp_path: Path) -> None:
+    argv = ["npx", "mine", "${MY_KEY}"]
+    with pytest.raises(MissingApiKeyError, match="MY_KEY"):
+        spawn_argv(argv, "MY_KEY", {"MY_KEY": "${MY_KEY}"}, tmp_path)
+    # Any other argument is the server's own.
+    assert spawn_argv(argv, None, {"MY_KEY": "x"}) == argv
+
+
+def test_a_probe_gives_the_address_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
+) -> None:
+    monkeypatch.setenv("POSTGRES_URL", URL)
+    config = manifest_server_to_config(load_manifest().servers["postgres"], tmp_path)
+    asyncio.run(probe_server(config, timeout=10, project_root=tmp_path))
+    assert {tuple(run[0]) for run in started()} == {("-y", PACKAGE, URL)}
+
+
+# --- a server whose address is a placeholder -----------------------------------
+
+
+@pytest.mark.allow_servers("databricks")
+@pytest.mark.parametrize("listed", ["catalog", "own entry"])
+@pytest.mark.parametrize("how", ["connect", "provision", "config"])
+def test_databricks_says_what_to_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    listed: str,
+    how: str,
+) -> None:
+    monkeypatch.setenv("DATABRICKS_TOKEN", "dapi-SECRETzz")
+    monkeypatch.setenv("DATABRICKS_MCP_URL", "https://databricks.invalid/mcp")
+    if listed == "own entry":
+        entry = load_manifest().servers["databricks"]
+        own = {"type": "http", "url": entry.url, "headers": entry.headers}
+        _user_file(".mcp.json", {"mcpServers": {"databricks": own}})
+
+    async def scenario(tools: GatewayTools) -> Any:
+        if how == "provision":
+            return await _provision(tools, "databricks")
+        if how == "connect":
+            return await tools.connect_server({"server_name": "databricks"})
+        config = {c.name: c for c in load_configs(project_root=tmp_path)}.get(
+            "databricks"
+        ) or manifest_server_to_config(load_manifest().servers["databricks"])
+        assert config.credential_unavailable == "url_not_set"
+        return None
+
+    answer = _run(tmp_path, scenario)
+    if answer is not None:
+        assert not answer.ok
+        assert answer.credential_reason == "url_not_set"
+        assert 'the full "url"' in answer.message
+    assert "attempt 1" not in caplog.text  # nothing was tried
+
+
+@pytest.mark.parametrize(
+    ("auto_start", "reasons"), [([], []), (["databricks"], ["url_not_set"])]
+)
+def test_a_start_reports_an_address_only_where_it_is_wanted(
+    tmp_path: Path, auto_start: list[str], reasons: list[str]
+) -> None:
+    resolution = resolve_startup_configs(
+        load_configs(project_root=tmp_path),
+        load_manifest().servers,
+        enabled_auto_start=auto_start,
+    )
+    assert [skip.credential_reason for skip in resolution.skipped] == reasons
+
+
+# --- a pin for a package that `-p` names ---------------------------------------
+
+
+def test_todoist_can_be_pinned(started: Callable[[], list[Any]]) -> None:
+    _user_file(".pmcp/manifest.yaml", {"server_version": {"todoist": "1.2.3"}})
+    todoist = load_manifest().servers["todoist"]
+    pinned = ["-y", "-p", "@todoist/mcp@1.2.3", "todoist-mcp"]
+    assert todoist.version == "1.2.3"
+    assert todoist.args == pinned
+    assert {tuple(argv) for argv in todoist.install.values()} == {("npx", *pinned)}
+
+
+@pytest.mark.parametrize(
+    ("args", "pinned"),
+    [
+        (["-p", "pkg", "cmd"], ["-p", "pkg@1.2.3", "cmd"]),
+        (["--package", "pkg@latest", "cmd"], ["--package", "pkg@1.2.3", "cmd"]),
+        (["-y", "--package=@a/b", "cmd"], ["-y", "--package=@a/b@1.2.3", "cmd"]),
+        (["-y", "pkg", "-p", "80"], ["-y", "pkg@1.2.3", "-p", "80"]),
+        # Two packages, no package, or one that starts another package.
+        (["-p", "pkg", "-p", "other", "cmd"], None),
+        (["-p"], None),
+        (["-p", "pkg", "npx", "other"], None),
+        (["-p", "pkg", "--call=other", "cmd"], None),
+        (["-p", "alias@npm:pkg", "cmd"], None),
+        (["-p", "./pkg", "cmd"], None),
+    ],
+)
+def test_the_package_of_an_option_is_pinned(
+    args: list[str], pinned: list[str] | None
+) -> None:
+    found = _pin_npx_args(args, "1.2.3")
+    assert (found and found[0]) == pinned

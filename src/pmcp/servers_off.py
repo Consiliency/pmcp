@@ -20,7 +20,6 @@ from pmcp.manifest.loader import (
     Manifest,
     ServerConfig,
     credential_lookup_keys,
-    is_usable_credential_value,
 )
 from pmcp.provision_gate import (
     APPROVE_SERVER_COMMAND,
@@ -117,9 +116,7 @@ def _key_source(key: str, root: Path | None) -> str | None:
         value = env_store.credential_value_sourced(key, root=root)
     except CredentialUnavailableError:
         return None
-    if value is None or not is_usable_credential_value(str(value)):
-        return None
-    return value.source
+    return value.source if value else None
 
 
 def find_servers_off(

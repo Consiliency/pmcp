@@ -40,8 +40,6 @@ from pmcp.manifest.loader import (
     credential_storage_key,
     is_usable_credential_value,
     load_manifest,
-    markings,
-    usable_lookup,
 )
 from pmcp.package_approvals import list_package_approvals
 from pmcp.package_keys import (
@@ -838,31 +836,15 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         if config.credential_unavailable is not None
     }
 
-    # The keys for which a blank or an unfilled placeholder is none.
-    try:
-        listed = _manifest_for(project_root).servers
-    except Exception:
-        listed = {}
-    strict = {
-        credential_storage_key(listed.get(name)): listed.get(name)
-        for name in required_by_server
-        if markings(listed.get(name))
-    }
-
     def _satisfied(key: str) -> bool:
-        server = strict.get(key)
-        if _available(key) and usable_lookup(server, lookup(key)):
+        if _available(key):
             return True
         if key in unavailable:
             # The lookup stops at the first typed answer: the legacy key is
             # never consulted after it.
             return False
         fallback = credential_fallbacks.get(key)
-        return bool(
-            fallback
-            and _available(fallback)
-            and usable_lookup(server, lookup(fallback))
-        )
+        return bool(fallback and _available(fallback))
 
     missing_keys = sorted(
         key for key in required_keys if not _satisfied(key) and key not in unavailable

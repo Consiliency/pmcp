@@ -87,7 +87,12 @@ from pmcp.secret_registry import (
     redact_registered_in,
     register_secret_value,
 )
-from pmcp.manifest.installer import _operator_safe, _render_install_argv
+from pmcp.manifest.installer import (
+    MissingApiKeyError,
+    _operator_safe,
+    _render_install_argv,
+    spawn_argv,
+)
 from pmcp.parsing import load_json
 from pmcp.remote_auth import (
     MissingRemoteHeaderAuthError,
@@ -5392,10 +5397,15 @@ class ClientManager:
         process: asyncio.subprocess.Process | None = None
         async with self._spawn_semaphore:
             try:
+                argv = spawn_argv(
+                    [local_config.command, *local_config.args],
+                    config.key_argument,
+                    env,
+                    self._project_root,
+                )
                 process = await spawn_owned(
                     lambda: asyncio.create_subprocess_exec(
-                        local_config.command,
-                        *local_config.args,
+                        *argv,
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
@@ -5408,7 +5418,7 @@ class ClientManager:
                         **detached(),
                     )
                 )
-            except OSError as e:
+            except (OSError, MissingApiKeyError) as e:
                 not_spawned = describe_exception(e)
         if process is None:
             # Raised here, not in the handler: see `exception_text`.

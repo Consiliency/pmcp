@@ -912,13 +912,13 @@ def collect_credential_sources(
     from pmcp.env_store import (
         CredentialUnavailableError,
         TenantStoreNames,
+        credential_as_set,
         credential_layers,
-        credential_value_sourced,
     )
     from pmcp.manifest.loader import (
         credential_lookup_keys,
+        is_usable_credential_value,
         own_overlay_key,
-        usable_lookup,
     )
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
@@ -934,7 +934,7 @@ def collect_credential_sources(
             continue
         for key in credential_lookup_keys(server):
             try:
-                value = credential_value_sourced(key, root=project_root)
+                value = credential_as_set(key, root=project_root)
             except CredentialUnavailableError as exc:
                 level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads
@@ -953,7 +953,7 @@ def collect_credential_sources(
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level = "ok"
-                if usable_lookup(server, value) is None:
+                if not is_usable_credential_value(value):
                     level = "warn"
                     what = "blank or an unfilled placeholder, which is no key"
                 elif not _reference_shaped(value):
@@ -984,7 +984,8 @@ def collect_credential_sources(
                     f"{_manifest_name(name)}: {plain_name(key)} from {where}: {what}.",
                 )
             )
-            break
+            if level != "warn":  # the lookup goes on after what is no key
+                break
     return checks
 
 

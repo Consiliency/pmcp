@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pmcp import credential_state as cs
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.credential_state import URL_NOT_SET, CredentialUnavailableError
 from pmcp.secret_registry import register_secret_value
 from pmcp.waits import bounded_wait
 
@@ -956,6 +956,8 @@ def static_failure(config: ResolvedServerConfig) -> str | None:
     something is to be resolved -- the platform and the token file. ``None``
     when nothing static stands in the way.
     """
+    if "${" in getattr(config.config, "url", ""):
+        return URL_NOT_SET
     try:
         plan = spawn_plan(config)
         if not plan.empty:

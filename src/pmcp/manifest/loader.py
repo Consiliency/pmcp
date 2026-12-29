@@ -490,6 +490,13 @@ def credential_name(server: Any) -> str | None:
     return getattr(server, "env_var", None)
 
 
+def key_argument(server: Any, args: Iterable[Any]) -> str | None:
+    """The variable of *server*'s key if one of ``args`` is ``${NAME}`` of it: a
+    server that takes its key on the command line, such as ``postgres``."""
+    name = getattr(server, "env_var", None)
+    return name if name and f"${{{name}}}" in args else None
+
+
 def reads_references(line: Iterable[str]) -> bool:
     """Does this command line run the 1Password CLI, which resolves ``op://``
     text in the variables of the program it starts (``op run``)?"""
@@ -526,19 +533,6 @@ def usable_key_env(
     if fill_generic and generic not in found and server.secret_key in found:
         found[generic] = found[server.secret_key]
     return found
-
-
-def usable_lookup(server: Any, value: _Value | None) -> _Value | None:
-    """What a lookup found for *server*'s key, or ``None`` if it is no key.
-
-    For a server with a marking (:func:`markings`) a blank or an unfilled
-    placeholder is none, exported or stored, as in an ``env``. For any other
-    server ``value`` is returned as it is. A reference is judged by where it was
-    found (``secret_refs``), not here.
-    """
-    if markings(server) and not is_usable_credential_value(value):
-        return None
-    return value
 
 
 def with_usable_key(
@@ -1912,18 +1906,33 @@ def _pin_npx_args(args: list[str], version: str) -> tuple[list[str], str] | None
     registry package ``myalias`` (codex P1), and
     ``firecrawl-mcp@corp-mcp.TGZ`` -> ``firecrawl-mcp@3.25.5`` would turn a
     local tarball into a public-registry fetch (round-2 B1).
+
+    With ``-p``/``--package`` the slot is that option's value, if it is the only
+    one and nothing after it may run another package.
     """
     # Local import: provision_gate is a consumer of this module's ServerConfig.
-    from pmcp.provision_gate import _NPX_LEADING_FLAGS
+    from pmcp.provision_gate import (
+        _NPX_LEADING_FLAGS,
+        _NPX_PACKAGE_OPTIONS,
+        npx_only_package,
+    )
 
     for index, arg in enumerate(args):
         if arg in _NPX_LEADING_FLAGS:
             continue
-        plain = split_plain_registry_spec(arg)
+        option, joined, spec = arg.partition("=")
+        if option not in _NPX_PACKAGE_OPTIONS:
+            option, joined, spec = "", "", arg
+        elif not npx_only_package(args):
+            return None
+        elif not joined:
+            option, index, spec = "", index + 1, args[index + 1]
+        plain = split_plain_registry_spec(spec)
         if plain is None:
             return None
         name, _selector = plain
-        return [*args[:index], f"{name}@{version}", *args[index + 1 :]], name
+        pinned = f"{option}{joined}{name}@{version}"
+        return [*args[:index], pinned, *args[index + 1 :]], name
     return None
 
 

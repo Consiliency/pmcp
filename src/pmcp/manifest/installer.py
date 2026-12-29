@@ -41,7 +41,7 @@ from pmcp.secret_refs import (
     resolve_spawn_env,
     static_failure,
 )
-from pmcp.secret_registry import redact_registered
+from pmcp.secret_registry import redact_registered, register_secret_value
 from pmcp.types import LocalMcpServerConfig, ResolvedServerConfig
 from pmcp.manifest.loader import (
     ServerConfig,
@@ -51,7 +51,8 @@ from pmcp.manifest.loader import (
     found_server_keys,
     own_overlay_key,
     requires_credential,
-    usable_lookup,
+    is_usable_credential_value,
+    key_argument,
     with_usable_key,
     withheld_env_vars,
 )
@@ -372,9 +373,15 @@ class JobManager:
             child_env = build_install_child_env(
                 server_config, project_root, secrets=secrets, captured=captured
             )
+            argv = spawn_argv(
+                install_cmd,
+                key_argument(server_config, install_cmd),
+                child_env,
+                project_root,
+            )
             process = await spawn_owned(
                 lambda: asyncio.create_subprocess_exec(
-                    *install_cmd,
+                    *argv,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -929,6 +936,29 @@ def get_job_manager() -> JobManager:
     return JobManager.get_instance()
 
 
+def spawn_argv(
+    argv: list[str],
+    variable: str | None,
+    env: Mapping[str, str],
+    project_root: Path | None = None,
+) -> list[str]:
+    """``argv`` as one spawn needs it: ``${NAME}`` of the server's own key
+    (``manifest.loader.key_argument``) is replaced by the value the child gets.
+
+    Only for the call that starts the process. What pmcp keeps, logs and answers
+    has the name; the value is registered, so that it is redacted where a server
+    repeats it. The system's own process list shows it.
+    """
+    if variable is None:
+        return argv
+    value = env.get(variable, "")
+    if not is_usable_credential_value(value):
+        path = resolve_scope_path("project", project_root)
+        raise MissingApiKeyError(variable, f"Set {variable} in {path}", path)
+    register_secret_value(value)
+    return [value if arg == f"${{{variable}}}" else arg for arg in argv]
+
+
 def build_install_child_env(
     server_config: ServerConfig,
     project_root: Path | None = None,
@@ -1029,9 +1059,7 @@ def _install_spawn_config(
         # lookup: the spawn is refused, never made without the credential or
         # with the legacy key's (Consiliency/pmcp#487).
         for key in credential_lookup_keys(server_config):
-            value = usable_lookup(
-                server_config, credential_value_sourced(key, root=project_root)
-            )
+            value = credential_value_sourced(key, root=project_root)
             if value:
                 own_env[env_var] = str(value)
                 sources[env_var] = consumer_source_kind(server_config, value.source)
@@ -1099,10 +1127,7 @@ async def check_api_key(
     # runtime env_var would wrongly raise for namespaced-only credentials.
     lookup_keys = credential_lookup_keys(server_config) or [env_var]
     env_var = credential_name(server_config) or env_var
-    if not any(
-        usable_lookup(server_config, credential_value(key, root=project_root))
-        for key in lookup_keys
-    ):
+    if not any(credential_value(key, root=project_root) for key in lookup_keys):
         env_path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(
             env_var=env_var,
@@ -1152,15 +1177,17 @@ async def install_server(
             f"{_render_install_argv(install_cmd)}"
         )
         secrets = await resolve_install_secrets(server_config, project_root)
+        env = build_install_child_env(server_config, project_root, secrets=secrets)
+        argv = spawn_argv(
+            install_cmd, key_argument(server_config, install_cmd), env, project_root
+        )
         process = await spawn_owned(
             lambda: asyncio.create_subprocess_exec(
-                *install_cmd,
+                *argv,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_install_child_env(
-                    server_config, project_root, secrets=secrets
-                ),
+                env=env,
                 **detached(),
             )
         )

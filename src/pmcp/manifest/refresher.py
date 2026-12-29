@@ -32,6 +32,7 @@ from pmcp.child_output import (
 from pmcp.env_store import child_process_env
 from pmcp.manifest.loader import (
     child_credential_names,
+    key_argument,
     load_manifest,
     Manifest,
     ServerConfig,
@@ -405,6 +406,11 @@ async def refresh_server(
                 f"Server {server_name} is up to date (v{existing_cache.version})"
             )
             return existing_cache
+
+    if key := key_argument(server_config, server_config.args):
+        # A refresh gives a server no key, and this one starts only with it.
+        logger.info(f"Not refreshing {server_name}: it is started with {key}")
+        return None
 
     logger.info(f"Refreshing descriptions for {server_name}...")
 

@@ -2083,7 +2083,7 @@ def test_an_exported_placeholder_hides_the_stored_key(box: Box) -> None:
         )
         assert "hides the stored one" in _text(called)
         assert "hides the stored one" in connected.message
-    # Not where there is no stored key, or nothing hides it.
+    # Not where there is no stored key.
     box.forget_store()
     [refused] = box.run(("connect_server", {"server_name": "square"}))
     assert refused.auth_state == "missing_auth"
@@ -2092,14 +2092,14 @@ def test_an_exported_placeholder_hides_the_stored_key(box: Box) -> None:
     box.store(BRIGHTDATA_API_TOKEN=STORED)
     [refused] = box.run(("connect_server", {"server_name": "brightdata"}))
     assert refused.auth_state == "missing_auth"
-    assert "hides" not in refused.message
+    assert "hides the stored one" in refused.message
     assert box.spawns() == []
 
 
-def test_a_looked_up_placeholder_of_other_servers_stays_as_it_was(box: Box) -> None:
+def test_a_looked_up_placeholder_of_other_servers_is_no_key_either(box: Box) -> None:
     box.monkeypatch.setenv("BRIGHTDATA_API_TOKEN", "${SOME_KEY}")
     config = manifest_server_to_config(load_manifest().servers["brightdata"])
-    assert (config.config.env or {})["API_TOKEN"] == "${SOME_KEY}"
+    assert "API_TOKEN" not in (config.config.env or {})
 
 
 def test_a_key_that_becomes_a_placeholder_is_gone_at_the_next_start(box: Box) -> None:

@@ -591,11 +591,13 @@ def test_the_grid_covers_every_consumer_in_the_inventory() -> None:
                     if called in (
                         "credential_value",
                         "credential_value_sourced",
+                        "credential_as_set",
                         "credential_lookup",
                     ):
                         consumers.add(f"{module}:{name}")
-    # The gate itself delegates to its provenance variant: not a consumer.
+    # The gate itself delegates to its provenance variants: not a consumer.
     consumers.discard("pmcp.env_store:credential_value")
+    consumers.discard("pmcp.env_store:credential_value_sourced")
     assert consumers == set(GRID_COVERAGE)
 
 

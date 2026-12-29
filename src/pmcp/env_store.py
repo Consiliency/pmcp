@@ -1212,6 +1212,8 @@ def credential_value(
     operator's exported ``BRAVE_API_KEY=""`` is never filled from a project file.
     A name absent from the user store (deleted, or never there) continues to
     the next layer, exactly as after a restart (plan section 9).
+    A blank value or an unfilled placeholder (``${NAME}``) is no credential
+    either, whichever source has it.
     A name a repository may not supply (:func:`repository_may_supply`: pmcp's
     own variables in any case, any ``*_proxy``, code-loading and package-manager
     families) is never answered from a repository source.
@@ -1270,7 +1272,30 @@ def credential_value_sourced(
     startup_files: bool = True,
     root: Path | None = None,
 ) -> SourcedValue | None:
-    """:func:`credential_value`, with the layer that answered (``value.source``).
+    """:func:`credential_value`, with the layer that answered (``value.source``)."""
+    from pmcp.manifest.loader import is_usable_credential_value
+
+    value = credential_as_set(
+        key,
+        environ=environ,
+        repository=repository,
+        startup_files=startup_files,
+        root=root,
+    )
+    return value if is_usable_credential_value(value) else None
+
+
+def credential_as_set(
+    key: str,
+    *,
+    environ: bool = True,
+    repository: Mapping[str, str] | None = None,
+    startup_files: bool = True,
+    root: Path | None = None,
+) -> SourcedValue | None:
+    """What the first source that has ``key`` holds, also when it is blank or an
+    unfilled placeholder. For :func:`credential_value_sourced`, and for a
+    diagnosis that says so.
 
     Source kinds: ``environment`` (the process environment, whoever set it),
     ``home_dotenv``, ``auth_connect_project``, ``user_store`` (the live user
