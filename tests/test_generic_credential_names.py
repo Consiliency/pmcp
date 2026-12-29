@@ -1963,7 +1963,7 @@ def test_a_key_in_the_projects_env_files_is_used_last(
 # --- a looked-up value that is no key ------------------------------------------
 
 
-NO_KEYS = [" ", "${SOME_KEY}", "$SOME_KEY"]
+NO_KEYS = [" ", "${SOME_KEY}", "$OWN_NAME"]
 PLACES_OF_A_LOOKUP = ["exported", "store", "project"]
 OWN_ENTRIES: list[dict[str, Any] | None] = [None, {"args": []}, {"env": {"LEVEL": "1"}}]
 
@@ -1977,7 +1977,7 @@ def test_a_looked_up_blank_or_placeholder_is_no_key(
     """The child does not get it, and no gate accepts it."""
     generic, stored, _package = SERVERS[name]
     turn = OWN_ENTRIES.index(own_entry) + PLACES_OF_A_LOOKUP.index(where)
-    value = NO_KEYS[(turn + NAMES.index(name)) % 3]
+    value = NO_KEYS[(turn + NAMES.index(name)) % 3].replace("OWN_NAME", stored)
     if own_entry is not None:
         box.config({name: own_entry})
     if where == "exported":

@@ -1508,7 +1508,8 @@ def _settle_own_key(
         and is_usable_credential_value(
             sanitized_subprocess_env(None, resolve_project_root(project_root)).get(
                 generic
-            )
+            ),
+            generic,
         )
     )
     # Another program may resolve a reference itself: that is its own value.
@@ -1624,7 +1625,7 @@ def _merge_manifest_defaults(
         # `_configured_credential_lookup`, or the child gets a value here that
         # they count as none.
         if fills is None:
-            fills = () if is_usable_credential_value(existing) else (env_var,)
+            fills = () if is_usable_credential_value(existing, env_var) else (env_var,)
         if fills:
             for lookup_key in credential_lookup_keys(manifest_server):
                 # ``env_lookup``: the credential lookup of the project this
@@ -1886,7 +1887,7 @@ def load_configs(
                 resolve_secret_refs=opted_in,
                 trust_tool_hints=trusted_hints,
                 withheld_env=withheld_env_vars(
-                    listed, local_merged.command, local_merged.args
+                    listed, local_merged.command, local_merged.args, local_merged.env
                 )
                 if listed is not None
                 else (),
@@ -2473,13 +2474,17 @@ def _manifest_server_to_config(
         lookup = CredentialLookup(
             tuple(credential_lookup_keys(server)),
             required=requires_credential(server)
-            and (bool(server.url) or not is_usable_credential_value(own)),
+            and (
+                bool(server.url) or not is_usable_credential_value(own, server.env_var)
+            ),
             auth_check=None if server.url else manifest_auth_check(server),
             env_vars=(server.env_var,) if generic_env_var(server) else (),
         )
         # Kept for when a stored key, which wins over it, is deleted.
         set_by = (getattr(server, "extra_env_sources", None) or {}).get(server.env_var)
-        if set_by in _OPERATOR_MANIFEST_ORIGINS and is_usable_credential_value(own):
+        if set_by in _OPERATOR_MANIFEST_ORIGINS and is_usable_credential_value(
+            own, server.env_var
+        ):
             fallback = CredentialFallback(SecretStr(str(own)), set_by)
     if server.url:
         remote_type = server.transport
@@ -2560,7 +2565,7 @@ def _manifest_server_to_config(
         credential_lookup=lookup,
         credential_fallback=fallback,
         resolve_secret_refs=opted_in,
-        withheld_env=withheld_env_vars(server, server.command, server.args),
+        withheld_env=withheld_env_vars(server, server.command, server.args, env),
         found=found_keys is not None,
         key_argument=_key_argument(server, server.args),
     )
@@ -2661,11 +2666,11 @@ def _configured_credential_lookup(
         if f"extra_env:{env_var}" in (merge_sources or {})
         else own_env.get(env_var)
     )
-    if is_usable_credential_value(value) if fills is None else not fills:
+    if is_usable_credential_value(value, env_var) if fills is None else not fills:
         return None
     required = (
         configured_requires_credential(manifest_server, entry, own_key_counts=False)
-        and not any(is_usable_credential_value(own_env.get(key)) for key in keys)
+        and not any(is_usable_credential_value(own_env.get(key), key) for key in keys)
         and _runs_the_manifests_server(manifest_server, entry)
     )
     if not isinstance(entry.config, LocalMcpServerConfig):
@@ -2753,7 +2758,7 @@ def _runs_the_manifests_server(
     # The manifest's own values are merged into the entry's env at load.
     known = credential_lookup_keys(manifest_server)
     return not any(
-        is_usable_credential_value(value)
+        is_usable_credential_value(value, key)
         for key, value in (entry.env or {}).items()
         if key not in known and manifest_server.extra_env.get(key) != value
     )
@@ -3035,7 +3040,7 @@ def configured_requires_credential(
         own_key_counts
         and generic
         and config.credential_lookup is None
-        and is_usable_credential_value((_local_env(config) or {}).get(generic))
+        and is_usable_credential_value((_local_env(config) or {}).get(generic), generic)
     ):
         return False
     if isinstance(config.config, RemoteMcpServerConfig):
@@ -3054,11 +3059,11 @@ def own_key(
     storage name only is none: the server never reads that one."""
     from pmcp.manifest.loader import is_usable_credential_value
 
-    env_var = manifest_server.env_var
-    value = (_local_env(config) or {}).get(env_var or "")
+    env_var = manifest_server.env_var or ""
+    value = (_local_env(config) or {}).get(env_var)
     # A value without a source, or with one of these, was not looked up.
-    source = config.credential_sources.get(env_var or "", "shipped_manifest")
-    if is_usable_credential_value(value) and source in _DEFINITION_KINDS:
+    source = config.credential_sources.get(env_var, "shipped_manifest")
+    if is_usable_credential_value(value, env_var) and source in _DEFINITION_KINDS:
         return value
     return None
 
@@ -3340,7 +3345,7 @@ def resolve_startup_configs(
             if source == "configured":
                 own_env = _local_env(config) or {}
                 auth_available = any(
-                    is_usable_credential_value(own_env.get(key))
+                    is_usable_credential_value(own_env.get(key), key)
                     for key in child_credential_names(manifest_server)
                 )
             own = config.credential_lookup

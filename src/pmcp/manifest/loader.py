@@ -526,7 +526,7 @@ def usable_key_env(
         return found
     for name in (generic, server.secret_key):
         value = found.get(name)
-        if not is_usable_credential_value(value) or (
+        if not is_usable_credential_value(value, name) or (
             is_reference_shaped(value) and not resolves
         ):
             found.pop(name, None)
@@ -616,41 +616,67 @@ def _runs_package_of(line: list[str], command: str, args: list[str]) -> bool:
 
 
 def withheld_env_vars(
-    server: Any, command: str, args: Iterable[Any]
+    server: Any,
+    command: str,
+    args: Iterable[Any],
+    env: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
     """The variables a child with this command line must not inherit.
 
     A generic variable in pmcp's own environment may be any service's key, and
     this server would send it to its vendor. The shipped entry's marking counts
     too, for an overlay entry that runs the same package under other names.
+    Any other name of the server's key is withheld if what pmcp's environment or
+    the child's own ``env`` has for it is no key.
     """
     line = [command, *(arg for arg in args if isinstance(arg, str))]
+    unfilled = [
+        name
+        for name in credential_lookup_keys(server)
+        for given in (os.environ, env or {})
+        if name in given and not is_usable_credential_value(given[name], name)
+    ]
     own = shipped_marking(server)
     if own is not None and server.entry_origin == "project_overlay":
         # What the project runs is its own command line only. Whether an entry in
         # the operator's config runs the catalog's program is for pmcp's to say.
         theirs = [server.command, *server.args]
-        if line[: len(theirs)] == theirs:
-            return (own.generic,)
-        return (own.generic,) if _runs_package_of(line, own.command, own.args) else ()
-    return tuple(
-        dict.fromkeys(
-            marking.generic
-            for marking in markings(server)
-            if _runs_package_of(line, marking.command, marking.args)
-        )
-    )
+        if line[: len(theirs)] == theirs or _runs_package_of(
+            line, own.command, own.args
+        ):
+            return (own.generic, *unfilled)
+        return tuple(unfilled)
+    generic = [
+        marking.generic
+        for marking in markings(server)
+        if _runs_package_of(line, marking.command, marking.args)
+    ]
+    return tuple(dict.fromkeys([*generic, *unfilled]))
 
 
 #: ``extra_env_sources`` kinds of the operator's own overlays.
 OPERATOR_OVERLAYS = frozenset({"operator_overlay", "env_overlay"})
 
-_PLACEHOLDER_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
+_PLACEHOLDER_RE = re.compile(r"^\$(\{?)([A-Za-z_][A-Za-z0-9_]*)\}?$")
 
 
-def is_usable_credential_value(value: Any) -> bool:
-    """True when *value* is a real, expanded value — not empty and not an
-    unexpanded ``${VAR}``/``$VAR`` placeholder token.
+def _names_of_the_key(name: str) -> set[str]:
+    """``name``, and what a shipped entry that has it also calls that key
+    (``API_TOKEN``, ``BRIGHTDATA_API_TOKEN``)."""
+    names = {name}
+    for entry in _shipped_manifest_entries().values():
+        own = [entry.get("env_var"), entry.get("secret_key")]
+        if name in own:
+            names.update(key for key in own if key)
+    return names
+
+
+def is_usable_credential_value(value: Any, name: str) -> bool:
+    """True when *value*, set for the variable *name*, is a real, expanded value:
+    not blank and not an unexpanded placeholder. THE rule, for every source.
+
+    ``${ANY_NAME}`` is one. ``$NAME`` is one only for *name* itself, or another
+    name of the same key: any other (``$ecretToken1``) may be a real key.
 
     Local stdio env is passed to child processes verbatim, with no shell
     expansion (see config/loader.py's env-merge comments), so a literal
@@ -666,9 +692,11 @@ def is_usable_credential_value(value: Any) -> bool:
     stripped = value.strip()
     if not stripped:
         return False
-    if _PLACEHOLDER_RE.match(stripped):
-        return False
-    return True
+    placeholder = _PLACEHOLDER_RE.match(stripped)
+    if placeholder is None:
+        return True
+    brace, inner = placeholder.groups()
+    return not brace and inner not in _names_of_the_key(name)
 
 
 @dataclass(frozen=True)
@@ -753,7 +781,7 @@ def credential_requirement(
             # that parse step.
             continue
         value = source.get(candidate) if hasattr(source, "get") else None
-        if is_usable_credential_value(value):
+        if is_usable_credential_value(value, candidate):
             return CredentialRequirement(
                 required=False, declared=True, relaxed_by=candidate
             )

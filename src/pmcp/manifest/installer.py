@@ -952,7 +952,7 @@ def spawn_argv(
     if variable is None:
         return argv
     value = env.get(variable, "")
-    if not is_usable_credential_value(value):
+    if not is_usable_credential_value(value, variable):
         path = resolve_scope_path("project", project_root)
         raise MissingApiKeyError(variable, f"Set {variable} in {path}", path)
     register_secret_value(value)
@@ -1074,7 +1074,7 @@ def _install_spawn_config(
         credential_sources=sources,
         resolve_secret_refs=opted_in,
         withheld_env=withheld_env_vars(
-            server_config, server_config.command, server_config.args
+            server_config, server_config.command, server_config.args, own_env
         ),
         found=found_keys is not None,
     )

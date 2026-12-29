@@ -244,7 +244,12 @@ class TestProvisionRoutingAllServers:
         assert result.server == server.name
         fake_jm.start_install.assert_not_awaited()
 
-    @pytest.mark.parametrize("server", _api_key_servers, ids=lambda s: s.name)
+    # One without an address of its own is refused for that first.
+    @pytest.mark.parametrize(
+        "server",
+        [s for s in _api_key_servers if "${" not in (s.url or "")],
+        ids=lambda s: s.name,
+    )
     async def test_provision_missing_api_key(self, server, monkeypatch):
         """API-key servers with no key set should return auth_required=True."""
         tools = _make_gateway_tools()

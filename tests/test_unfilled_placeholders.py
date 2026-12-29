@@ -6,6 +6,7 @@ a script that logs its arguments and the keys it was given.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
@@ -19,16 +20,25 @@ from typing import Any
 import pytest
 
 from pmcp import env_store
-from pmcp.cli_commands.doctor import collect_credential_sources
+from pmcp.cli_commands.doctor import (
+    collect_config_entry_diagnostics,
+    collect_credential_sources,
+)
+from pmcp.cli_commands.secrets import run_secrets_set
 from pmcp.client.manager import ClientManager
 from pmcp.client.probe import probe_server
 from pmcp.config.loader import (
     StartupSkipReason,
     load_configs,
     manifest_server_to_config,
+    provisioned_registry_path,
     resolve_startup_configs,
 )
-from pmcp.manifest.installer import MissingApiKeyError, spawn_argv
+from pmcp.manifest.installer import (
+    MissingApiKeyError,
+    install_server,
+    spawn_argv,
+)
 from pmcp.manifest.loader import _pin_npx_args, load_manifest
 from pmcp.manifest.refresher import refresh_server
 from pmcp.policy.policy import PolicyManager
@@ -38,10 +48,12 @@ from pmcp.tools.handlers import GatewayTools
 URL = "postgresql://user:SECRETzz@db.example/x"
 PACKAGE = "@modelcontextprotocol/server-postgres"
 
+NAMES = ("BRAVE_API_KEY", "POSTGRES_URL", "CONTEXT7_API_KEY", "API_TOKEN")
+
 FAKE_NPX = """#!{python} -I
 import json, os, sys
 with open({log!r}, "a") as out:
-    keys = [os.environ.get(name) for name in ("BRAVE_API_KEY", "POSTGRES_URL")]
+    keys = [os.environ.get(name) for name in {names}]
     out.write(json.dumps([sys.argv[1:], *keys]) + "\\n")
 print("Server running on stdio with", sys.argv[-1], file=sys.stderr, flush=True)
 for line in sys.stdin:
@@ -66,10 +78,10 @@ def started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], lis
     """What the ``npx`` runs so far were given: arguments and keys."""
     script, log = tmp_path / "bin" / "npx", tmp_path / "started"
     script.parent.mkdir()
-    script.write_text(FAKE_NPX.format(python=sys.executable, log=str(log)))
+    script.write_text(FAKE_NPX.format(python=sys.executable, log=str(log), names=NAMES))
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", str(script.parent), prepend=os.pathsep)
-    for name in ("BRAVE_API_KEY", "POSTGRES_URL", "DATABRICKS_TOKEN"):
+    for name in (*NAMES, "BRIGHTDATA_API_TOKEN", "DATABRICKS_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     return lambda: (
         [json.loads(line) for line in log.read_text().splitlines()]
@@ -176,15 +188,134 @@ def test_the_answer_says_that_the_placeholder_hides_a_stored_key(
     store.parent.mkdir(parents=True, exist_ok=True)
     store.write_text("BRAVE_API_KEY=stored-key\n")
     store.chmod(0o600)
-    message = _connect(tmp_path, "brave-search").message
-    assert "BRAVE_API_KEY is set in pmcp's own environment" in message
-    assert "hides the stored one" in message
+    connected = _connect(tmp_path, "brave-search")
+    provisioned = _run(tmp_path, lambda tools: _provision(tools, "brave-search"))
+    for answer in (connected, provisioned):
+        assert "BRAVE_API_KEY is set in pmcp's own environment" in answer.message
+        assert "hides the stored one" in answer.message
     assert started() == []
     [(_, level, line)] = [
         check for check in collect_credential_sources(tmp_path) if "brave" in check[2]
     ]
     assert level == "warn"
     assert "an unfilled placeholder, which is no key" in line
+
+
+def test_a_tenants_key_is_not_named_as_hidden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
+) -> None:
+    """A local server never gets it, so removing the exported text would not help."""
+    monkeypatch.setenv("BRAVE_API_KEY", "${BRAVE_API_KEY}")
+    store = tmp_path / ".pmcp" / "tenants" / "one" / "pmcp.env"
+    store.parent.mkdir(parents=True)
+    store.write_text("BRAVE_API_KEY=tenant-key\n")
+    answer = _connect(tmp_path, "brave-search")
+    assert answer.auth_state == "missing_auth"
+    assert "hides" not in answer.message
+
+
+def test_the_next_name_is_asked_and_doctor_says_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRIGHTDATA_API_TOKEN", "$API_TOKEN")  # the same key's name
+    monkeypatch.setenv("API_TOKEN", "real")
+    config = manifest_server_to_config(load_manifest().servers["brightdata"], tmp_path)
+    assert (config.config.env or {})["API_TOKEN"] == "real"
+    found = [
+        check[1:]
+        for check in collect_credential_sources(tmp_path)
+        if "brightdata" in check[2]
+    ]
+    assert [level for level, _ in found] == ["warn", "ok"]
+
+
+# --- any other text with a dollar sign may be a key ----------------------------
+
+DOLLAR_KEYS = ["$ecretToken1", "$Password1", "$API_TOKEN"]
+
+
+@pytest.mark.parametrize("value", DOLLAR_KEYS)
+@pytest.mark.parametrize(
+    "where", ["exported", "user store", "project", "own entry", "auth_connect"]
+)
+def test_a_key_that_starts_with_a_dollar_sign_works(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: Callable[[], list[Any]],
+    value: str,
+    where: str,
+) -> None:
+    line = f"BRAVE_API_KEY={value}\n"
+    if where == "exported":
+        monkeypatch.setenv("BRAVE_API_KEY", value)
+    elif where == "user store":
+        store = Path(os.environ["HOME"]) / ".config" / "pmcp" / "pmcp.env"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(line)
+        store.chmod(0o600)
+    elif where == "project":
+        (tmp_path / ".env").write_text(line)
+    elif where == "own entry":
+        own = {"env": {"BRAVE_API_KEY": value}}
+        _user_file(".mcp.json", {"mcpServers": {"brave-search": own}})
+
+    async def scenario(tools: GatewayTools) -> Any:
+        if where == "auth_connect":
+            given = {"server_name": "brave-search", "credential": value}
+            assert (await tools.auth_connect(given)).ok
+        return await tools.connect_server({"server_name": "brave-search"})
+
+    answer = _run(tmp_path, scenario)
+    assert answer.ok, answer
+    assert [run[1] for run in started()] == [value]
+
+
+def test_a_header_gets_a_token_that_starts_with_a_dollar_sign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REMOTE_TOKEN", "$ecretToken1")
+    resolution = resolve_remote_headers(
+        {"Authorization": "Bearer ${REMOTE_TOKEN}"},
+        build_remote_header_env_lookup(tmp_path),
+    )
+    assert resolution.missing_env_vars == []
+    assert resolution.resolved_headers == {"Authorization": "Bearer $ecretToken1"}
+
+
+@pytest.mark.parametrize("value", NO_KEY)
+def test_what_a_start_refuses_is_not_stored(tmp_path: Path, value: str) -> None:
+    given = {"server_name": "brave-search", "credential": value}
+    answer = _run(tmp_path, lambda tools: tools.auth_connect(given))
+    assert not answer.ok
+    assert "Refusing to store BRAVE_API_KEY" in answer.message
+    if "${" not in value:  # a store may have one: it is expanded
+        args = argparse.Namespace(scope="user", key="BRAVE_API_KEY", value=value)
+        assert not asyncio.run(run_secrets_set(args))["ok"]
+    assert not (Path(os.environ["HOME"]) / ".config" / "pmcp" / "pmcp.env").exists()
+
+
+@pytest.mark.parametrize("value", ["${CONTEXT7_API_KEY}", "$CONTEXT7_API_KEY", " "])
+@pytest.mark.parametrize("where", ["exported", "own entry", "overlay", "provision"])
+def test_a_server_with_an_optional_key_starts_without_the_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: Callable[[], list[Any]],
+    value: str,
+    where: str,
+) -> None:
+    monkeypatch.setenv("CONTEXT7_API_KEY", value)
+    if where == "own entry":
+        own = {"env": {"CONTEXT7_API_KEY": value}}
+        _user_file(".mcp.json", {"mcpServers": {"context7": own}})
+    elif where == "overlay":
+        patch = {"server_env": {"context7": {"CONTEXT7_API_KEY": value}}}
+        _user_file(".pmcp/manifest.yaml", patch)
+    if where == "provision":
+        answer = _run(tmp_path, lambda tools: _provision(tools, "context7"))
+    else:
+        answer = _connect(tmp_path, "context7")
+    assert getattr(answer, "ok", None) or answer.status == "complete", answer
+    assert {run[3] for run in started()} == {None}
 
 
 def test_a_header_gets_no_placeholder(
@@ -240,7 +371,7 @@ def test_postgres_gets_its_address_and_nobody_else_sees_it(
         assert kept.args == ["-y", PACKAGE, "${POSTGRES_URL}"]
 
     _run(tmp_path, scenario)
-    assert started() == [[["-y", PACKAGE, URL], None, URL]]
+    assert started() == [[["-y", PACKAGE, URL], None, URL, None, None]]
     assert "ran " in seen[1]
     assert "SECRETzz" not in "".join(seen) + caplog.text
 
@@ -283,6 +414,16 @@ def test_the_spawn_names_the_missing_variable(tmp_path: Path) -> None:
     assert spawn_argv(argv, None, {"MY_KEY": "x"}) == argv
 
 
+@pytest.mark.allow_servers("postgres")
+def test_an_install_gives_the_address_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
+) -> None:
+    monkeypatch.setenv("POSTGRES_URL", URL)
+    postgres = load_manifest().servers["postgres"]
+    asyncio.run(install_server(postgres, "linux", project_root=tmp_path))
+    assert [run[0][-1] for run in started()] == [URL]
+
+
 def test_a_probe_gives_the_address_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Callable[[], list[Any]]
 ) -> None:
@@ -298,14 +439,19 @@ def test_a_probe_gives_the_address_too(
 @pytest.mark.allow_servers("databricks")
 @pytest.mark.parametrize("listed", ["catalog", "own entry"])
 @pytest.mark.parametrize("how", ["connect", "provision", "config"])
+@pytest.mark.parametrize("token", ["dapi-SECRETzz", None])
 def test_databricks_says_what_to_set(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     listed: str,
     how: str,
+    token: str | None,
 ) -> None:
-    monkeypatch.setenv("DATABRICKS_TOKEN", "dapi-SECRETzz")
+    if token:
+        monkeypatch.setenv("DATABRICKS_TOKEN", token)
+    else:  # the address first: a token alone does not help
+        monkeypatch.delenv("DATABRICKS_TOKEN", raising=False)
     monkeypatch.setenv("DATABRICKS_MCP_URL", "https://databricks.invalid/mcp")
     if listed == "own entry":
         entry = load_manifest().servers["databricks"]
@@ -327,7 +473,7 @@ def test_databricks_says_what_to_set(
     if answer is not None:
         assert not answer.ok
         assert answer.credential_reason == "url_not_set"
-        assert 'the full "url"' in answer.message
+        assert 'Write the full "url"' in answer.message
     assert "attempt 1" not in caplog.text  # nothing was tried
 
 
@@ -343,6 +489,29 @@ def test_a_start_reports_an_address_only_where_it_is_wanted(
         enabled_auto_start=auto_start,
     )
     assert [skip.credential_reason for skip in resolution.skipped] == reasons
+
+
+@pytest.mark.parametrize("use", [None, "autoStart", "set up", "token"])
+def test_doctor_says_it_to_those_who_use_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use: str | None
+) -> None:
+    monkeypatch.delenv("DATABRICKS_TOKEN", raising=False)
+    if use == "autoStart":
+        _user_file(".mcp.json", {"mcpServers": {}, "autoStart": ["databricks"]})
+    elif use == "set up":
+        registry = {"databricks": "DATABRICKS_TOKEN"}
+        path = provisioned_registry_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(registry))
+    elif use == "token":
+        monkeypatch.setenv("DATABRICKS_TOKEN", "dapi")
+    said = [
+        text
+        for _, level, text in collect_config_entry_diagnostics(tmp_path)
+        if level == "fail" and "url_not_set" in text
+    ]
+    assert len(said) == (use is not None)
+    assert all("databricks'" in text and "Write the full" in text for text in said)
 
 
 # --- a pin for a package that `-p` names ---------------------------------------

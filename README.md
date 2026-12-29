@@ -2112,7 +2112,8 @@ cannot be read or parsed. `overlay_reference_unused` is for `square` and `line`:
 opts in to resolving an `op://` key, and the MCP config entry of that name does not.
 `url_not_set` is for a server whose `url` has a `${NAME}` in it, such as the catalog's
 `databricks`: pmcp fills in `headers` from a variable, but no address. Each answer
-says what to write; so does `pmcp doctor`. An empty
+says what to write; so does `pmcp doctor`, for a catalog server only if you use it (it is in
+`autoStart`, was set up before, or its key is set). An empty
 entry (`{}`) leaves the name to the catalog's server.
 
 **Where a local server starts.** A server without `cwd` starts in the gateway's

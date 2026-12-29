@@ -949,6 +949,11 @@ def spawn_plan(config: ResolvedServerConfig) -> SpawnPlan:
     return SpawnPlan(to_resolve)
 
 
+def url_failure(url: str | None) -> str | None:
+    """The typed reason if an address is not filled in, else ``None``."""
+    return URL_NOT_SET if "${" in (url or "") else None
+
+
 def static_failure(config: ResolvedServerConfig) -> str | None:
     """The reason ``config`` cannot be spawned, known WITHOUT calling ``op``.
 
@@ -956,8 +961,8 @@ def static_failure(config: ResolvedServerConfig) -> str | None:
     something is to be resolved -- the platform and the token file. ``None``
     when nothing static stands in the way.
     """
-    if "${" in getattr(config.config, "url", ""):
-        return URL_NOT_SET
+    if (reason := url_failure(getattr(config.config, "url", None))) is not None:
+        return reason
     try:
         plan = spawn_plan(config)
         if not plan.empty:

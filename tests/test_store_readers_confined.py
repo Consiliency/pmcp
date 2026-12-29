@@ -1731,9 +1731,7 @@ def test_a_repository_file_expands_its_own_earlier_keys(lay: dict[str, Path]) ->
     env_store.load_store("project", project=lay["project"])
     assert env_store.credential_value("URL372") == "https://api.example/v1"
     assert env_store.credential_value("DEF372") == "fallback"
-    # Kept as it is written, and so no key.
-    assert env_store.credential_as_set("LITERAL372") == "$BASE372"
-    assert env_store.credential_value("LITERAL372") is None
+    assert env_store.credential_value("LITERAL372") == "$BASE372"
     # Only EARLIER keys, as python-dotenv expands: a forward reference is
     # outside what the file has defined at that point.
     assert env_store.credential_value("LATER372") is None

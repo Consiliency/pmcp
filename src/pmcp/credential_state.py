@@ -145,9 +145,9 @@ _NEXT_STEPS = {
     ),
     URL_NOT_SET: (
         "This server's address is your own, and pmcp does not fill it in from a "
-        "variable. Give it an entry of this name in your MCP config with "
-        '"type": "http", the full "url" and the "headers" it needs. Then run '
-        "gateway.refresh."
+        'variable. Write the full "url" in the entry of this name in your MCP '
+        'config. If there is none, add one with "type": "http", the "url" and the '
+        '"headers" it needs. Then run gateway.refresh.'
     ),
     OVERLAY_REFERENCE_UNUSED: (
         "Your manifest overlay sets an op:// key for this server. pmcp does not "

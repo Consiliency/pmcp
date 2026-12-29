@@ -1212,8 +1212,8 @@ def credential_value(
     operator's exported ``BRAVE_API_KEY=""`` is never filled from a project file.
     A name absent from the user store (deleted, or never there) continues to
     the next layer, exactly as after a restart (plan section 9).
-    A blank value or an unfilled placeholder (``${NAME}``) is no credential
-    either, whichever source has it.
+    A blank value or an unfilled placeholder (``${NAME}``, or ``$KEY`` for the
+    ``key`` itself) is no credential either, whichever source has it.
     A name a repository may not supply (:func:`repository_may_supply`: pmcp's
     own variables in any case, any ``*_proxy``, code-loading and package-manager
     families) is never answered from a repository source.
@@ -1282,7 +1282,7 @@ def credential_value_sourced(
         startup_files=startup_files,
         root=root,
     )
-    return value if is_usable_credential_value(value) else None
+    return value if is_usable_credential_value(value, key) else None
 
 
 def credential_as_set(
@@ -1378,7 +1378,7 @@ def package_key_values(package: str, variables: Iterable[str]) -> dict[str, str]
     return {
         name: value
         for name, value in found.items()
-        if value is not None and is_usable_credential_value(value)
+        if value is not None and is_usable_credential_value(value, name)
     }
 
 
@@ -2694,7 +2694,8 @@ def sanitized_subprocess_env(
     deliberately, and out of scope here -- except the names in ``withheld``
     (``ResolvedServerConfig.withheld_env``): the generic variable this server
     reads its key from (``ACCESS_TOKEN``), where an exported value may be another
-    service's key and the server would send it to its own vendor.
+    service's key and the server would send it to its own vendor. One of them that
+    ``own_env`` has as a blank or an unfilled placeholder is left out too.
 
     No repository file decides what is stripped (Consiliency/pmcp#372 round
     11, board round 10 grok F001). The strip used to include every NAME the
@@ -2715,6 +2716,8 @@ def sanitized_subprocess_env(
     one, exported or not (``package_keys.withheld_from_found``). Its own keys
     are in ``own_env``: those stored for its package.
     """
+    from pmcp.manifest.loader import is_usable_credential_value
+
     env = child_process_env()
     strip = (
         operator_managed_secret_keys() | pmcp_introduced_keys() | dotenv_sourced_keys()
@@ -2726,6 +2729,9 @@ def sanitized_subprocess_env(
         env.pop(key, None)
     if own_env:
         env.update(own_env)
+        for key in withheld:
+            if key in own_env and not is_usable_credential_value(own_env[key], key):
+                del env[key]
     return env
 
 
