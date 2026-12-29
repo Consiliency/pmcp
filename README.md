@@ -48,7 +48,21 @@ pip install pmcp
 
 ```
 
+### Upgrading from 4.x
+
+5.0.0 refuses some things 4.0.1 accepted. 88 of the 124 servers in the
+catalog, `github`, `playwright` and `postgres` among them, stay off until you
+allow each one with `pmcp trust approve-server NAME`. A gateway over HTTP
+without a login serves only the computer it runs on, a policy file that cannot
+be read stops the start, and some catalog servers read a key with another name.
+[MIGRATING.md](MIGRATING.md) has a checklist for before and after the upgrade,
+a section for each change and how to roll back to 4.0.1. To stay on 4.x for
+now, pin `pmcp<5`.
+
 ### Upgrading from 3.x
+
+First read the archived guide below, then the section above: you can install
+5.0.0 in one step.
 
 4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
 in resource-server mode: an audience that is not a URL now needs
@@ -56,8 +70,8 @@ in resource-server mode: an audience that is not a URL now needs
 `--principal-claim`. Downstream servers must negotiate a supported protocol
 version, a resource URI two servers list must be read in qualified form, and
 `--request-timeout` no longer ends a started HTTP request.
-[MIGRATING.md](MIGRATING.md) has an upgrade checklist, a section for each
-breaking change and how to roll back to 3.1.0. To stay on 3.x for now, pin
+The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md) has an upgrade
+checklist, a section for each breaking change and how to roll back to 3.1.0. To stay on 3.x for now, pin
 `pmcp<4`.
 
 ### Upgrading from 2.x
@@ -706,7 +720,7 @@ The gateway then lists `gateway_invoke` instead of `gateway.invoke`, and so on
 for every tool below. Only one set is listed.
 
 - The default stays dotted, and pmcp does not detect the host. The dotted names
-  stay through 4.x; no removal is planned.
+  stay, and no removal is planned.
 - A call may use either spelling, whichever is listed.
 - Tool descriptions, startup instructions, error texts, next steps and the code
   execution guide use the listed names. This README, the command line, the

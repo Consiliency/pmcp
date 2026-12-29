@@ -1,16 +1,16 @@
-# Upgrading from 3.x to 4.0
+# Upgrading from 4.x to 5.0
 
-pmcp 4.0.0 is a major release because it refuses some things 3.1.0 accepted.
-Most of them affect only a gateway that serves HTTP in resource-server mode
-(`--auth-mode resource-server`). Such a gateway can refuse to start, or refuse
-tokens it used to accept, until you change one setting. The rest change what
-downstream servers, resource reads and long HTTP requests are allowed to do.
+pmcp 5.0.0 is a major release because it refuses some things 4.0.1 accepted, and
+because its server catalog changed. Two changes concern most people: 88 catalog
+servers, `github`, `playwright` and `postgres` among them, stay off until you
+allow each one, and a gateway over HTTP without a login serves only the computer
+it runs on. Some keys have a new name, and some settings that were ignored now
+stop the start.
 
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for
-4.0.0, in the same order, and one for the changes on `main` since 4.0.1. Each
-breaking change for 4.0.0 answers four questions: **Am I affected?**, **What
-changed**, **What to do**, and **How to verify**. The CHANGELOG has the full
-detail.
+5.0.0, in the same order. Each one answers four questions: **Am I affected?**,
+**What changed**, **What to do**, and **How to verify**. The
+[CHANGELOG](CHANGELOG.md) has the full detail.
 
 Examples use `~` for your home directory. A gateway started by a systemd user
 service writes its log to `~/.pmcp/logs/gateway.log`; one started from a
@@ -20,10 +20,10 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 
 | You run now | Read and do, in this order |
 |---|---|
-| 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.1.0 |
-| 3.0.x | [From 3.0.x: what 3.1.0 changed](#from-30x-what-310-changed), then the row for 3.1.0 |
-| 3.1.0 | [Breaking changes](#breaking-changes), and [Unreleased](#unreleased-after-401) if you install from `main`. Then the [Upgrade checklist](#upgrade-checklist) |
-| 4.0.0 or 4.0.1 | [Unreleased](#unreleased-after-401) if you install from `main`. Then steps 2 to 5 of the [Upgrade checklist](#upgrade-checklist). With first-party Skills, also print a [new pin](#first-party-skills-need-the-400-manifest-pin) for each version you install |
+| 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
+| 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x. You can install 5.0.0 in one step: first change the settings that both guides name |
+| 4.0.0 or 4.0.1 | [Find what concerns you](#find-what-concerns-you), then the [Upgrade checklist](#upgrade-checklist) |
+| a build from `main` after 4.0.1 | The same. You may have done some of the steps already |
 
 Read those sections **before** you install and restart: some settings that work
 now stop the gateway from starting, or deny every tool, after the upgrade.
@@ -31,532 +31,48 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
 ## Contents
 
 - [Which steps apply to you](#which-steps-apply-to-you)
+- [Find what concerns you](#find-what-concerns-you)
 - [Upgrade checklist](#upgrade-checklist)
-- [From 3.0.x: what 3.1.0 changed](#from-30x-what-310-changed)
+- [Where pmcp finds a key](#where-pmcp-finds-a-key)
 - Breaking changes, in the order of the Upgrade notes:
-  [authorization metadata](#resource-server-mode-publishes-authorization-metadata-and-checks-it-at-startup) ·
-  [principal claim](#resource-server-tokens-must-carry-the-principal-claim) ·
-  [protocol versions](#downstream-servers-must-use-a-supported-protocol-version-and-return-supported-results) ·
-  [resource reads](#resource-reads-are-routed-by-origin-and-bounded) ·
-  [request timeout](#http---request-timeout-no-longer-ends-a-started-request) ·
-  [`servers` policy and `pmcp:` URIs](#the-servers-policy-also-covers-prompts-and-resources-and-pmcp-uris-are-reserved) ·
-  [`pmcp doctor` flags](#pmcp-doctor-refuses---config-and---policy-without---probe) ·
-  [Skills pin](#first-party-skills-need-the-400-manifest-pin)
+  [servers off until allowed](#some-catalog-servers-are-off-until-you-allow-them) ·
+  [HTTP without a login](#an-http-gateway-without-a-login-serves-only-this-computer) ·
+  [policy file](#a-policy-file-pmcp-cannot-read-stops-the-start) ·
+  [empty login token](#an-empty-login-token-stops-the-start-over-http) ·
+  [transport and issuer list](#an-unknown-transport-or-an-empty-issuer-list-stops-the-start) ·
+  [required keys](#a-tool-call-does-not-start-a-server-without-its-required-key) ·
+  [`sentry`, `linear`, `todoist`, `excel`, `okta`](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) ·
+  [`wordpress`](#the-wordpress-catalog-entry-is-removed) ·
+  [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) ·
+  [`neon`, `storybook`, `paypal`, `azure`, `twilio`](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) ·
+  [ten more servers](#ten-catalog-servers-now-use-the-vendors-own-server) ·
+  [11 new servers](#agents-can-start-11-new-catalog-servers) ·
+  [eight new servers with a key](#eight-new-catalog-servers-start-once-their-key-is-there) ·
+  [`exa`](#exa-no-longer-offers-its-paid-agent) ·
+  [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) ·
+  [`stdio` entries](#entries-with-type-stdio-load) ·
+  [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) ·
+  [`square` and `line`](#the-square-and-line-catalog-servers-get-their-key) ·
+  [keys written as `$text`](#a-key-written-as-text-in-an-entry-is-not-passed-on) ·
+  [package lists](#package-lists-in-the-policy-apply-to-every-start) ·
+  [`uvx` packages](#the-packages-denylist-also-covers-uvx) ·
+  [npm only](#only-npm-packages-can-be-registered) ·
+  [keys of registered servers](#a-server-an-agent-registered-gets-only-keys-stored-for-its-package) ·
+  [registry search](#gatewaysearch_registry-sends-its-search-words-to-the-registry) ·
+  [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) ·
+  [`resources` deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) ·
+  [undeclared arguments](#gateway-tools-refuse-arguments-they-do-not-declare) ·
+  [`gateway_tools` entries](#gateway_tools-denylist-entries-that-start-with-gateway_-take-effect) ·
+  [output limit](#max_output_chars-cannot-raise-the-output-limit) ·
+  [example files](#copied-example-files-may-need-a-new-copy) ·
+  [commands](#commands-that-scripts-may-depend-on) ·
+  [answers](#answers-that-clients-may-depend-on) ·
+  [embedding](#code-that-embeds-pmcp) ·
+  [Skills pin](#first-party-skills-need-the-500-manifest-pin)
 - [Other things you may notice](#other-things-you-may-notice)
-- [Unreleased (after 4.0.1)](#unreleased-after-401)
-- [Rolling back to 3.1.0](#rolling-back-to-310)
+- [Rolling back to 4.0.1](#rolling-back-to-401)
 
-## Upgrade checklist
-
-1. **Find out whether you run resource-server mode.** Look at how the gateway
-   starts:
-
-   ```bash
-   systemctl --user cat pmcp | grep -E 'auth-mode|oauth-|PMCP_AUTH_MODE'
-   ```
-
-   If nothing prints and you don't pass `--auth-mode resource-server` (or
-   export `PMCP_AUTH_MODE=resource-server`) anywhere else, the first two
-   sections under [Breaking changes](#breaking-changes) don't apply to you.
-
-2. **Change your settings first.** Go through the sections that the
-   [table above](#which-steps-apply-to-you) names for your version, and change
-   what your present version accepts too: policy entries, stored keys, package
-   pins, scripts and clients. Add new keys and package names beside the old ones,
-   and remove the old ones only when you will not roll back.
-
-   The new resource-server flags are the exception, because 3.1.0 refuses to start
-   with them. Do one of these:
-
-   - set their environment forms in the gateway's service now:
-     `PMCP_PROTECTED_RESOURCE_METADATA_URL`, `PMCP_AUTHORIZATION_SERVER_ISSUERS`
-     and `PMCP_PRINCIPAL_CLAIM`. 3.1.0 ignores them; or
-   - install in step 3 without `--restart-service`, add the flags to the service,
-     and only then restart.
-
-3. **Install the new version.** Use whichever matches how you installed pmcp:
-
-   ```bash
-   pmcp upgrade --dry-run     # shows the command it would run (uv tool or pip)
-   pmcp upgrade
-   # or, by hand:
-   uv tool upgrade pmcp
-   pip install --upgrade pmcp
-   # with uv, if you installed with a limit, such as 'pmcp>=3,<4' from the 2.x guide:
-   uv tool install --force pmcp
-   ```
-
-   `uv` keeps such a limit, so `pmcp upgrade` and `uv tool upgrade pmcp` do not go
-   past it. The last command lifts it.
-
-   To stay on 3.x for now, use `uv tool install --force 'pmcp<4'` or
-   `pip install 'pmcp<4'`, and pin `pmcp<4` in any requirements file or
-   lockfile that installs pmcp.
-
-4. **Restart the gateway**, with `systemctl --user restart pmcp`, or with
-   `pmcp upgrade --restart-service` in step 3 if step 2 left nothing to add.
-   Check that `pmcp --version` prints `pmcp 4.0.0` or later. On Python 3.14 you need 4.0.1 or later: 4.0.0
-   does not start there.
-
-5. **Check the configuration and the servers:**
-
-   ```bash
-   pmcp config status
-   pmcp doctor
-   pmcp status --probe
-   ```
-
-   A resource-server gateway that refuses to start prints the reason and
-   exits; see the first section. A downstream server that no longer connects
-   is covered in the third section.
-
-6. If anything blocks you, [roll back to 3.1.0](#rolling-back-to-310). Read
-   that section first: 3.1.0 refuses to start with some of the flags this
-   guide asks you to add.
-
-## From 3.0.x: what 3.1.0 changed
-
-Skip this if you already run 3.1.0 or later. The linked sections of the
-archived guide have the full steps.
-
-- **From 3.0.0 only: what 3.0.1 changed.**
-  - `mcp` must be 2.2.0 or later and `aiohttp` 3.14.4 or later. Raise older pins.
-  - A remote server that redirects to another origin no longer connects. Put the
-    final URL in its config entry.
-  - A refused argument now reads `Input validation error: $.<path>: <reason>`.
-    Change a client that matches the old wording, such as `is not of type`.
-- **Servers no longer inherit 1Password variables.** pmcp removes
-  `OP_SERVICE_ACCOUNT_TOKEN`, the other `OP_*` control variables and
-  `CREDENTIALS_DIRECTORY` from its environment. Put the value a server needs in
-  that server's own `env`. An `op://` value that pmcp looks up as a credential
-  is no longer passed on as text: pmcp resolves it if it is in your user store
-  and refuses it otherwise. An HTTP gateway whose `PMCP_AUTH_TOKEN` is an
-  `op://` reference does not start.
-  [Steps](docs/migrating-2.x-to-3.0.md#1password-secret-references-optional).
-- **Writing the user store takes a lock**, `pmcp.env.lock`, beside
-  `~/.config/pmcp/pmcp.env`. `pmcp secrets set` and `gateway.auth_connect`
-  refuse if that name is a link, a directory or another user's file.
-  [Steps](docs/migrating-2.x-to-3.0.md#1password-secret-references-optional).
-- **A user store that cannot be read stops the servers that need it.** They
-  report `credential_unavailable` instead of starting without a key. Run
-  `chmod 600 ~/.config/pmcp/pmcp.env`, then `pmcp doctor`.
-- **A rotated or deleted key counts at the server's next restart**, without a
-  gateway restart, and `gateway.auth_connect` no longer replaces a value from
-  your shell or `~/.env`.
-  [Steps](docs/migrating-2.x-to-3.0.md#a-rotated-user-store-key-is-used-at-the-next-server-restart).
-- **`certifi` must be 2026.10.19 or later.** Raise an older pin. A client that
-  lists every `auth_state` value also needs the new `credential_rejected`.
-  [Steps](docs/migrating-2.x-to-3.0.md#bright-datas-key-is-checked-with-the-provider).
-
-## Breaking changes
-
-### Resource-server mode publishes authorization metadata and checks it at startup
-
-**Am I affected?** You are if the gateway serves HTTP with
-`--auth-mode resource-server` and either:
-
-- its `--oauth-audience` is not an absolute `http://` or `https://` URL (for
-  example `api://pmcp` or a bare client id); or
-- its `--oauth-issuer` is not an absolute `http://` or `https://` URL with a
-  host and no whitespace, user information, query or fragment, and its
-  audience is a public `https://` URL (so metadata is published).
-
-You are also affected if your own code calls `create_http_app` with
-`authorization_server_metadata_url` and relies on it to fill
-`authorization_servers` in the protected-resource metadata. So are you if it
-passes `protected_resource_metadata_url`: the URL's path and, in resource-server
-mode, the issuer are now checked at startup.
-
-**What changed.** 3.1.0's command line published no protected-resource
-metadata. 4.0.0 publishes it in resource-server mode. Unless you set the new
-`--protected-resource-metadata-url` (or `PMCP_PROTECTED_RESOURCE_METADATA_URL`),
-pmcp derives it from the audience:
-`scheme://authority/.well-known/oauth-protected-resource<audience path>`. The
-gateway serves the document at that URL's path, and a `401` now names it as
-`resource_metadata`. Its `authorization_servers` lists the issuer identity:
-`--authorization-server-issuer` (repeatable, or `PMCP_AUTHORIZATION_SERVER_ISSUERS`
-as a JSON array of strings), or by default the validating `--oauth-issuer`.
-These settings are read only from the gateway's own environment.
-
-Startup now refuses:
-
-- an audience that is not a URL, without an explicit metadata URL:
-  `resource-server auth mode with an audience that is not an absolute http(s) URL requires an explicit protected_resource_metadata_url (--protected-resource-metadata-url).`;
-- when metadata is published, a validating or advertised issuer that is not an
-  absolute http(s) URL:
-  `Each authorization server issuer must be an absolute http(s) URL with no whitespace, user information, query or fragment.`;
-- when metadata is published, an advertised issuer set that differs from the
-  validating issuer, even by a trailing slash:
-  `In resource-server auth mode the advertised authorization server issuers must equal the validating issuer exactly.`;
-- an explicit metadata URL that is not an accepted auth URL, or whose path is
-  empty, contains `%`, `//` or a dot segment, or is a gateway route such as
-  `/mcp`. This applies in every auth mode.
-
-A derived URL that the public auth URL rule refuses (a loopback or private
-host, for example) is not published, and startup goes on with one WARNING.
-Without published metadata the issuer checks are skipped.
-
-For embedders, `create_http_app(authorization_server_metadata_url=...)` now
-only logs a deprecation warning. It no longer fills `authorization_servers`,
-and pmcp does not fetch it or guess an issuer from it.
-
-**What to do.** With an opaque audience, publish the metadata at a URL you
-choose:
-
-```bash
-pmcp --transport http --auth-mode resource-server --oauth-issuer https://auth.example.com --oauth-audience api://pmcp --oauth-jwks-url https://auth.example.com/.well-known/jwks.json --protected-resource-metadata-url https://pmcp.example.com/.well-known/oauth-protected-resource/mcp
-```
-
-With an issuer that is not a URL, use the issuer URL your Authorization Server
-puts in the token's `iss` claim as `--oauth-issuer`. Tokens are validated
-against that exact string, so it must match `iss`. Keep any
-`--authorization-server-issuer` values identical to it.
-
-In your own code, replace `authorization_server_metadata_url=...` with
-`authorization_server_issuers=["https://auth.example.com"]` when you call
-`create_http_app` outside resource-server mode. In resource-server mode the
-validating issuer is advertised by default.
-
-**How to verify.** The gateway keeps running and `curl -s http://127.0.0.1:3344/health`
-answers. A request to `/mcp` without a token gets a `401` whose
-`WWW-Authenticate` header carries `resource_metadata="…"`, and that URL serves
-the metadata with your issuer in `authorization_servers`:
-
-```bash
-curl -si -X POST http://127.0.0.1:3344/mcp | grep -i '^www-authenticate'
-curl -s https://pmcp.example.com/.well-known/oauth-protected-resource/mcp
-```
-
-### Resource-server tokens must carry the principal claim
-
-**Am I affected?** You are if the gateway runs `--auth-mode resource-server`
-and your Authorization Server issues any token without a `sub` claim, or with
-an empty or blank one. Some client-credentials flows do. Check a token:
-
-```bash
-python3 -c 'import base64, json, sys; p = sys.argv[1].split(".")[1]; print(repr(json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))).get("sub")))' "$TOKEN"
-```
-
-`None`, `''` or only spaces means you are affected. You are also affected if
-your code reads
-`request.scope["pmcp.auth"]`, calls `create_http_app` with
-`resource_server_issuer`, or depends on two principals sharing one HTTP session.
-
-**What changed.** Each resource-server HTTP session now belongs to one
-principal: the verified issuer plus one token claim, chosen by the new
-`--principal-claim` (or `PMCP_PRINCIPAL_CLAIM`; default `sub`). The claim is
-read literally, top-level only, for every token. A token whose selected claim
-is absent, not a string, or empty or only whitespace gets a `401` with
-`error="invalid_token"`. 3.1.0 accepted a token whose `sub` was missing, empty or
-blank, and already refused one whose `sub` was not a string. A request carrying
-another principal's valid token for an open session gets the same
-`404 Session not found` an unknown session gets. A new token for the same issuer and principal
-keeps using the session.
-
-pmcp refuses to start if the claim name is blank, has surrounding whitespace
-or a non-printable character, or names a claim that is the same for every user
-(`iss`, `aud`, `azp`, `client_id`, `scope`, `scp`, `iat`, `nbf`, `exp`, `jti`,
-`typ`).
-
-For library callers, `request.scope["pmcp.auth"]` no longer has `subject`; it
-has `principal_claim`, the configured claim name, never the claim's value. Its
-`audience` is now the configured audience, one string, where 3.1.0 gave the
-list of the token's `aud` values. `ResourceServerTokenClaims.issuer` is the
-configured issuer the token was verified against. A non-string
-`resource_server_issuer` now refuses to create the app, and `create_http_app`
-takes a new `principal_claim` keyword.
-
-**What to do.** If your tokens have no `sub`, choose a claim that identifies
-each caller and that your Authorization Server always issues, such as `oid`:
-
-```bash
-pmcp --transport http --auth-mode resource-server --principal-claim oid --oauth-issuer https://auth.example.com --oauth-audience https://pmcp.example.com/mcp --oauth-jwks-url https://auth.example.com/.well-known/jwks.json
-```
-
-Do not choose a client or application identifier such as `appid`: it is the
-same for every user of one application, so they would share one principal and
-could drive each other's sessions. In code that reads `request.scope["pmcp.auth"]`,
-read `principal_claim` instead of `subject`, and treat `audience` as a string.
-
-**How to verify.** Send a request with a token. A token without the claim
-gets `401` with `error="invalid_token"`; a token that carries it passes
-authentication. A `403` (a required scope is missing) or `503` (the JWKS could not
-be fetched) does not tell you either way:
-
-```bash
-curl -si -X POST http://127.0.0.1:3344/mcp -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc": "2.0", "id": 1, "method": "ping"}' | head -n 1
-```
-
-### Downstream servers must use a supported protocol version and return supported results
-
-**Am I affected?** You are if a downstream server negotiates a protocol
-version other than `2025-11-25`, `2025-06-18`, `2025-03-26` or `2024-11-05`:
-an older draft such as `2024-10-07`, a malformed value, or a newer one such as
-`2026-07-28`. You are also affected if a server returns results that need a
-follow-up interaction (`input_required`, `upload_required`, `requestState`,
-`inputRequests`), an unknown `resultType`, a result tagged `resultType: "task"`, or
-a task answer from a server that does not declare task support.
-
-**What changed.** pmcp now sends its installed package identity at
-initialization and refuses every version outside those four. The server does
-not connect, and the error is `UnsupportedProtocolVersion: downstream protocol is unsupported`.
-pmcp does not retry it, even through `gateway.connect_server`. 3.1.0 accepted
-any string. In 4.0.x a server that omits the version falls back to the requested
-one; after 4.0.1 it [does not connect](#answers-that-clients-may-depend-on) either.
-
-A tool, resource or prompt result of an unsupported type now fails with
-`UnsupportedResult` and one of `interaction_required`, `unknown_result_type`,
-`unsupported_task` or `unsupported_protocol`, before pmcp converts it. The
-request is not sent again. Supported legacy task tools keep working.
-
-**What to do.** Upgrade the server to a release that speaks one of the four
-versions, or ask its maintainer to. To find which servers are affected, probe
-each one:
-
-```bash
-pmcp doctor --probe <server>
-```
-
-In the JSON report, `legacy_versions` holds the version the server chose, if pmcp
-accepts it. An empty list does not prove that the server is unusable: the probe
-has 3 seconds in all, and a server that sends no version shows an empty list too.
-Repeat it with `--timeout 30`, and look for `UnsupportedProtocolVersion` in
-`pmcp status --probe`.
-
-**How to verify.** `pmcp status --probe` shows the server connected, and
-`pmcp doctor --probe <server>` lists a version in `legacy_versions`. `reason` is
-usually `unsupported` even then: the probe also tries the newer `2026-07-28`
-protocol, and `reason` names the first attempt that failed.
-
-### Resource reads are routed by origin and bounded
-
-**Am I affected?** You are if a client reads downstream resources with
-`resources/read`, and:
-
-- two or more downstream servers list the same URI (for example two
-  filesystem servers that both list `file:///README.md`); or
-- a resource's text is larger than the policy's `limits.max_output_bytes`
-  (50000 bytes unless you set it); or
-- a response holds more than 64 content items, more than 8 MiB of base64 text
-  or more than 6 MiB of decoded bytes; or
-- your client or monitoring matches the text of a resource refusal.
-
-**What changed.**
-
-- A bare URI that more than one server lists is refused with
-  `Resource read refused: ambiguous_uri`. 3.1.0 answered with whichever
-  server came first. `resources/list` now gives such a URI in server-qualified
-  form, `pmcp://resource/<server>/<uri>`, where each segment is the unpadded
-  base64url encoding of the UTF-8 text. A URI only one server lists reads as
-  before, under the same URI.
-- A qualified URI can read any URI at any known online server, including one
-  the server does not list, if the `servers` and `resources` policies allow it.
-  Being absent from `resources/list` does not protect a resource. After 4.0.1,
-  a `resources` deny pattern closes such reads: see
-  [below](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources).
-- Resource text is capped at `limits.max_output_bytes`, like tool output, with
-  the same `[... OUTPUT TRUNCATED: …]` marker. The policy's
-  `redaction.patterns` now apply to resource text too. The built-in tool-output
-  redaction rules do not.
-- `resources/read` now forwards binary (`blob`) contents byte-identical, where
-  3.1.0 dropped them. A response over 64 items, 8 MiB of base64 or 6 MiB of
-  decoded bytes is refused with `blob_limit`. A blob that is not canonical
-  padded base64 is refused with `invalid_blob`. A blob holding a registered
-  secret value is refused with `secret_match`. One that pmcp cannot finish checking
-  for secrets is refused with `scan_limit` or `scan_incomplete`. These limits
-  are constants, not
-  settings.
-- The refusal texts changed. A policy refusal is now `Resource blocked by policy`,
-  without the URI that 3.1.0 appended. A read for a server that is not online is
-  `Resource read refused: not_connected`; 3.1.0 raised an error naming the
-  server. `Unknown resource: <uri>` still repeats the URI the caller sent.
-
-**What to do.** Read a colliding URI by the qualified URI that `resources/list`
-gives. To build one by hand:
-
-```bash
-python3 -c 'import base64, sys; e = lambda s: base64.urlsafe_b64encode(s.encode()).decode().rstrip("="); print("pmcp://resource/" + e(sys.argv[1]) + "/" + e(sys.argv[2]))' <server> file:///README.md
-```
-
-If you serve larger text resources, raise the limit in
-`~/.claude/gateway-policy.yaml`. The same limit applies to tool output:
-
-<!-- snippet: policy -->
-```yaml
-limits:
-  max_output_bytes: 200000
-```
-
-Match the new refusal texts, or better, the reason codes after
-`Resource read refused: `.
-
-**How to verify.** Reading the qualified URI returns the content of the server
-you named. Each returned item's `uri` is the one `resources/list` gives for that
-server. A large text resource ends in the truncation marker only above your
-limit.
-
-### HTTP `--request-timeout` no longer ends a started request
-
-**Am I affected?** You are if you serve HTTP and rely on `--request-timeout`
-(or `PMCP_REQUEST_TIMEOUT`, default 60 seconds) to end long requests, for
-example to bound how long a client or proxy connection stays open.
-
-**What changed.** On the HTTP transport `--request-timeout` is now a control
-timeout. It bounds reading the request body, then the wait for the request to
-start being served, and answers `504` when that wait runs out. It no longer
-ends a request that has started. A started request other than
-`subscriptions/listen` is capped instead at the larger of
-`PMCP_REQUEST_CEILING_MS` (milliseconds, default 600000) and
-`--request-timeout`. With the defaults a connection can be held for up to 60
-seconds of body read and then 615 seconds. When the cap fires, pmcp cancels the
-work, tells the downstream server to stop, and answers JSON-RPC `-32001`:
-`Request exceeded its HTTP time limit of … seconds`. A `gateway.invoke`
-over HTTP now lasts as long as the downstream stays within `options.timeout_ms`
-of inactivity and the ceiling, as it does over stdio. stdio is unchanged.
-
-**What to do.** Nothing, if longer requests are welcome: a `tools/call` that
-3.1.0 cut off at 60 seconds now completes. For a tighter bound, lower the
-ceiling in the gateway's environment. It is never lower than
-`--request-timeout`:
-
-```bash
-systemctl --user edit pmcp    # add: Environment=PMCP_REQUEST_CEILING_MS=120000
-systemctl --user restart pmcp
-```
-
-**How to verify.** `systemctl --user show pmcp -p Environment` lists the
-value. A `gateway.invoke` that runs past it usually fails with the tool timeout
-`E303`; any other request gets JSON-RPC `-32001` naming both settings.
-
-### The `servers` policy also covers prompts and resources, and `pmcp:` URIs are reserved
-
-**Am I affected?** You are if your policy's `servers.denylist` or
-`servers.allowlist` excludes a server whose prompts or resources a client
-uses, or a downstream server lists resources whose URIs use the `pmcp:`
-scheme.
-
-**What changed.**
-
-- `prompts/list` no longer lists the prompts of a server the `servers` lists
-  deny, and `prompts/get` answers `Prompt blocked by policy: <name>` for them.
-  An opted-in modern server answers `access_denied` instead.
-- `resources/list` omits, and `resources/read` refuses, the resources of a
-  denied server, even when the `resources` policy alone would allow them. The
-  gateway's own guidance resource is not affected by the `servers` lists.
-- A bare URI that only hidden servers list answers `Unknown resource: <uri>`,
-  like a URI nobody lists.
-- Any `resources/read` URI in the `pmcp:` scheme, in any letter case, is
-  refused with `invalid_uri`, except the gateway's own
-  `pmcp://guidance/code-execution` and a canonical `pmcp://resource/...` URI.
-  A downstream resource whose own URI uses that scheme is listed, and read,
-  only in qualified form.
-- `resources` allow and deny patterns match `server::uri` exactly as the read
-  spells it. Now that a qualified URI can name an unlisted resource, a deny
-  pattern for one spelling does not stop another spelling the server treats
-  as the same resource, and a `*` in an allow pattern also matches `..`. After
-  4.0.1, a deny pattern stops the unlisted spellings too: see
-  [below](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources).
-
-**What to do.** Remove a server from `servers.denylist` (or add it to
-`servers.allowlist`) if its prompts or resources should stay visible. Where a
-resource must stay unreadable, deny its server or allowlist exact IDs without
-a wildcard:
-
-<!-- snippet: policy -->
-```yaml
-servers:
-  denylist:
-    - legacy-files
-resources:
-  allowlist:
-    - "docs::file:///srv/docs/index.md"
-```
-
-Read a downstream `pmcp:` resource by the qualified URI `resources/list` gives.
-
-**How to verify.** `prompts/list` and `resources/list` show exactly the servers
-you allow. The gateway's log names each policy file it loaded:
-`grep 'Loaded policy from' ~/.pmcp/logs/gateway.log`.
-
-### `pmcp doctor` refuses `--config` and `--policy` without `--probe`
-
-**Am I affected?** You are if a script runs `pmcp -c FILE doctor` or
-`pmcp --policy FILE doctor`, with the flag before `doctor`. 3.1.0's plain
-doctor ignored it, and `pmcp -c FILE doctor --resolve` used the file;
-both now exit 2. (3.1.0 already rejected these flags after `doctor`.)
-
-**What changed.** These flags now apply only to `pmcp doctor --probe <server>`.
-Without `--probe`, pmcp exits 2 with
-`doctor --config and --policy require --probe`.
-
-**What to do.** Drop the flags from a plain `pmcp doctor`, or use them with a
-probe:
-
-```bash
-pmcp doctor
-pmcp doctor --probe <server> --config ~/.mcp.json
-```
-
-**How to verify.** The script's `pmcp doctor` exits 0, or with the status of
-the checks it reports.
-
-### First-party Skills need the 4.0.0 manifest pin
-
-**Am I affected?** Only if you set `PMCP_SKILLS_FIRST_PARTY=1`. First-party
-Skills are new since 3.1.0 and off by default, so a 3.1.0 setup is not
-affected unless you enabled them from a pre-release build.
-
-**What changed.** `PMCP_SKILLS_FIRST_PARTY_SHA256` must be the SHA-256 of the
-installed `pmcp/skills/builtin/manifest.json`. The manifest carries the package
-version, so every upgrade changes the pin. A pin that does not match lists no
-Skills, and `skills/get` and reads of `skill://pmcp/...` files answer
-`approval_changed`. For 4.0.0 the pin was
-`3b4d82380a7eb733c707c21921ce564d95c5bfa208e0f86d69baba0dd9d91093`; each later
-release
-has its own, so print it for the version you install.
-
-**What to do.** Review the packaged Skills, then print the pin with the Python
-environment pmcp is installed in and export it in the gateway's own environment:
-
-```bash
-"$(uv tool dir)/pmcp/bin/python" -m pmcp.skills.upstream    # a uv tool install
-python3 -m pmcp.skills.upstream                              # a pip install
-systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<printed value>
-systemctl --user restart pmcp
-```
-
-**How to verify.** On the modern streamable HTTP route, `skills/list` lists the
-packaged `gateway-health` skill. An empty list usually means that the pin does not
-match the installed version.
-
-## Other things you may notice
-
-- **`pmcp config status` honours the global `-c`/`--config`, and `pmcp status`
-  honours `-c`/`--config` and `--policy` on either side of the subcommand.**
-  3.1.0's `config status` ignored the global `-c` file, and `status` dropped flags
-  given before the subcommand.
-- **Remote servers and large SSE events.** The new
-  `PMCP_MAX_SSE_EVENT_SIZE_BYTES` (default 1048576) bounds one SSE event from an
-  `http` or `streamable-http` server. It is enforced only with MCP SDK 2.3.0 or
-  later; there, an oversized event fails every request waiting on that server and
-  closes the connection, and the next request opens a new one. Raise it to accept
-  events larger than 1 MiB from such a server (large tool results or blobs). It
-  does not change the limit for `sse` or `remote` servers. An empty value, `0` or
-  `unlimited` makes every remote server fail to connect.
-- **Tool discovery reports provenance.** `gateway.describe` returns
-  `risk_hint`, as search does. Export `PMCP_STRICT_TOOL_HINTS=1` to floor
-  unverified LOW hints to MEDIUM. The default is unchanged.
-- **`pmcp doctor --probe <server>`** is new: a JSON report of the protocol
-  versions one server offers, without touching the running gateway.
-- **The modern downstream adapter** (a `modern` block on one streamable HTTP
-  entry in your own config) is off by default. Nothing changes until you add
-  one.
-
-## Unreleased (after 4.0.1)
-
-These changes are on `main` and in no release yet. They apply from every
-earlier version, with one exception: the `resources` deny pattern can only
-break something for a 4.0.x user, because qualified reads are new in 4.0.
+## Find what concerns you
 
 | If you… | Read |
 |---|---|
@@ -585,16 +101,166 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | use a server that an agent registered, and it needs a key | [keys of registered servers](#a-server-an-agent-registered-gets-only-keys-stored-for-its-package) |
 | let agents search the MCP Registry with `gateway.search_registry` | [search words are sent](#gatewaysearch_registry-sends-its-search-words-to-the-registry) |
 | set a JWKS, metadata or other auth URL | [auth URLs](#auth-urls-with-port-0-or-a-loopback-name-are-refused) |
-| have a `resources` deny pattern (4.0.x only) | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
+| have a `resources` deny pattern | [deny patterns](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) |
 | use a host or script that adds arguments of its own | [undeclared arguments](#gateway-tools-refuse-arguments-they-do-not-declare) |
 | have a `gateway_tools` denylist | [`gateway_` entries](#gateway_tools-denylist-entries-that-start-with-gateway_-take-effect) |
 | set `max_output_chars` | [output limit](#max_output_chars-cannot-raise-the-output-limit) |
+| write a key that looks like `$text` into an MCP config entry or `server_env` | [keys written as `$text`](#a-key-written-as-text-in-an-entry-is-not-passed-on) |
 | copied a file from `examples/` or `config/`, or `.env.example` | [example files](#copied-example-files-may-need-a-new-copy) |
 | run `pmcp` commands from scripts | [commands](#commands-that-scripts-may-depend-on) |
 | use a server of your own that may not follow the MCP specification in its answer to `initialize` | [answers](#answers-that-clients-may-depend-on) |
 | read gateway answers, error codes, logs or audit records in code | [answers](#answers-that-clients-may-depend-on) |
 | embed pmcp in your own program | [embedding](#code-that-embeds-pmcp) |
+| set `PMCP_SKILLS_FIRST_PARTY` | [Skills pin](#first-party-skills-need-the-500-manifest-pin) |
 | use a host that refuses names with a dot | [names without dots](#optional-tool-names-without-dots) |
+
+## Upgrade checklist
+
+### Before you install
+
+Your present version accepts all of these steps, so its servers keep working while
+you do them.
+
+1. **Back up your configuration.** This prints one line for each file it saves:
+
+   ```bash
+   backup=~/pmcp-backup-4.0.1
+   for f in ~/.claude/gateway-policy.yaml ~/.claude/gateway-policy.json ~/.claude/gateway-guidance.yaml ~/.mcp.json ~/.claude/.mcp.json ~/.pmcp/manifest.yaml ~/.config/pmcp; do
+     if [ -e "$f" ]; then dest="$backup/${f#"$HOME"/}"; mkdir -p "$(dirname "$dest")" && cp -RLp "$f" "$dest" && echo "saved $f"; fi
+   done
+   ```
+
+   `~/.config/pmcp` holds your stored keys, so keep the copy private.
+
+2. **Allow the catalog servers you use.** Run the new version once, beside the old one,
+   in your project's folder. It lists the servers that you seem to use and that would be
+   off, with one finished command
+   ([details](#some-catalog-servers-are-off-until-you-allow-them)):
+
+   ```bash
+   uvx pmcp@5.0.0 trust list-servers
+   uvx pmcp@5.0.0 trust approve-server github playwright    # your own list
+   ```
+
+3. **If the gateway serves HTTP,** look at the address in each client's configuration.
+   Without a login, use `127.0.0.1` or `localhost` there, or set a login
+   ([details](#an-http-gateway-without-a-login-serves-only-this-computer)). Correct an
+   [empty token](#an-empty-login-token-stops-the-start-over-http) too.
+
+4. **Check your policy file,** if you have one. pmcp no longer starts with a file it cannot
+   read ([details](#a-policy-file-pmcp-cannot-read-stops-the-start)):
+
+   ```bash
+   pmcp status --policy ~/.claude/gateway-policy.yaml
+   ```
+
+5. **Store the keys that have a new name,** for the servers you use:
+
+   | Server | New name | Old name |
+   |---|---|---|
+   | `todoist` | `TODOIST_API_KEY` | `TODOIST_API_TOKEN` |
+   | `datadog`, only US1 | `DATADOG_US1_ACCESS_TOKEN`, another kind of key | `DATADOG_API_KEY` |
+   | `circleci`, only the cloud | `CIRCLECI_CLOUD_TOKEN` | `CIRCLECI_TOKEN` |
+   | `langfuse`, only the EU | `LANGFUSE_EU_SECRET_KEY`, the secret key | `LANGFUSE_PUBLIC_KEY` |
+   | `cloudinary`, only the US | `CLOUDINARY_US_URL` | `CLOUDINARY_URL` |
+   | `paypal` | `PAYPAL_ACCESS_TOKEN`, another kind of key | `PAYPAL_CLIENT_ID` |
+   | `zapier` | `ZAPIER_MCP_TOKEN`, another kind of key | `ZAPIER_MCP_URL` |
+   | `databricks` | `DATABRICKS_TOKEN`, with an entry of your own | `DATABRICKS_MCP_URL` |
+
+   For example `pmcp secrets set TODOIST_API_KEY --scope user`. Keep the old names until you
+   are sure that you will not go back.
+
+6. **Deny the servers you do not want,** in `servers.denylist` of
+   `~/.claude/gateway-policy.yaml`. Agents can start
+   [some new catalog servers](#agents-can-start-11-new-catalog-servers) without asking you.
+
+7. Go through the other sections that [the table](#find-what-concerns-you) names for you,
+   and do what they say to do before you install.
+
+### Install
+
+8. **Install the new version.** Use whichever matches how you installed pmcp:
+
+   ```bash
+   pmcp upgrade --dry-run     # shows the command it would run (uv tool or pip)
+   pmcp upgrade
+   # or, by hand:
+   uv tool upgrade pmcp
+   pip install --upgrade pmcp
+   # with uv, if you installed with a limit, such as 'pmcp>=4,<5':
+   uv tool install --force pmcp
+   ```
+
+   `uv` keeps such a limit, so `pmcp upgrade` and `uv tool upgrade pmcp` do not go
+   past it. The last command lifts it.
+
+   To stay on 4.x for now, use `uv tool install --force 'pmcp<5'` or
+   `pip install 'pmcp<5'`, and pin `pmcp<5` in any requirements file or
+   lockfile that installs pmcp.
+
+9. **Restart the gateway**, with `systemctl --user restart pmcp`, or with
+   `pmcp upgrade --restart-service` in step 8. Check that `pmcp --version` prints
+   `pmcp 5.0.0` or later. If the gateway does not start, the last lines of its log say
+   which setting to correct.
+
+### After the upgrade
+
+10. **Check the configuration and the servers:**
+
+    ```bash
+    pmcp config status
+    pmcp doctor
+    pmcp secrets check
+    pmcp trust list-servers
+    pmcp status --probe
+    ```
+
+    `pmcp status --probe` starts your configured servers to look at them.
+
+11. **Look through the packages you approved earlier.** An approval is for the npm package
+    of that name and version, and it stays valid. If the server you meant is published on
+    PyPI or somewhere else, the npm package of the same name is another program, so withdraw
+    that approval, and [add the server yourself](#only-npm-packages-can-be-registered):
+
+    ```bash
+    pmcp trust list-packages
+    pmcp trust revoke-package example-server
+    ```
+
+12. **Store the keys of servers that an agent registered** once more, for their package
+    ([details](#a-server-an-agent-registered-gets-only-keys-stored-for-its-package)).
+
+13. **With first-party Skills,** review them and export the
+    [new pin](#first-party-skills-need-the-500-manifest-pin).
+
+14. When everything works and you will not go back, remove what 5.0.0 no longer uses: the old
+    key names, and the old package names and version pins that the sections list.
+
+If anything blocks you, [roll back to 4.0.1](#rolling-back-to-401). Read that section
+first.
+
+## Where pmcp finds a key
+
+An agent can start a catalog server without asking you once pmcp finds the server's key, unless it is
+one that is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them). pmcp takes
+the key from the first of these that has the variable:
+
+1. the environment the gateway is started from, and `~/.env` if pmcp is installed in your home
+   directory;
+2. pmcp's own store, `~/.config/pmcp/pmcp.env`, which `pmcp secrets set NAME --scope user` writes;
+3. the `.env` and then the `.env.pmcp` file of the project the gateway serves.
+
+So a key counts even if you never gave it to pmcp. **A common case is a project that already uses
+the vendor's API,** such as a web app with `RESEND_API_KEY` or `STRIPE_SECRET_KEY` in its `.env`:
+in that project, `resend-email` and `stripe` use the app's key once you allow them. 4.0.1 looks in
+the same places. Where a section below speaks of a key that you have or stored, it means all of
+them. To keep a server from starting, deny its name in `~/.claude/gateway-policy.yaml`. To limit
+what it can do instead, give pmcp a key with fewer rights in its own store, which comes before the
+project's files, but not before the environment or `~/.env`. The server can still start with that key.
+
+## Breaking changes
+
+<a id="unreleased-after-401"></a>
 
 ### Some catalog servers are off until you allow them
 
@@ -639,8 +305,8 @@ pmcp trust approve-server github playwright
 ```
 
 - **Before the upgrade:** 4.0.1 does not have these commands, and ignores the file they write. So
-  you can run them from the new version while 4.0.1 still runs; put its number for `NEW`:
-  `uvx pmcp@NEW trust list-servers`, then `uvx pmcp@NEW trust approve-server github playwright`.
+  you can run them from 5.0.0 while 4.0.1 still runs:
+  `uvx pmcp@5.0.0 trust list-servers`, then `uvx pmcp@5.0.0 trust approve-server github playwright`.
   Your servers then keep working through the upgrade.
 - **After it:** an approval counts at once, for every version of the server and every client of a
   gateway that runs under your account. A server in `autoStart` that was skipped starts at its
@@ -660,7 +326,7 @@ command, because the key may be for the project's own app. The same holds for a 
 be for something else: `OPENAI_API_KEY`, `GITLAB_TOKEN`, which GitLab's own tool reads too, or
 `GITHUB_PERSONAL_ACCESS_TOKEN`, which both `github` and `github-remote` read. For a server that
 4.0.1 did not have, such as `resend-email`, only a key in pmcp's store puts it in the command. A
-server whose key has a new name in this version, such as `todoist` or `circleci`, is found only once
+server whose key has a new name in 5.0.0, such as `todoist` or `circleci`, is found only once
 you stored the key under it. `--all` lists every server that is off.
 
 **What you approved earlier still counts.** The list also shows the project files and the packages
@@ -676,9 +342,6 @@ server that you use above it. For one that is off, `gateway.connect_server` answ
 
 **To turn a server off again,** run `pmcp trust revoke-server NAME`, then call `gateway.refresh` or
 restart pmcp.
-
-**If you go back to 4.0.1,** every catalog server can start there again. Add those you do not want
-to `servers.denylist` before you restart. Your approvals stay for the next upgrade.
 
 ### An HTTP gateway without a login serves only this computer
 
@@ -859,25 +522,6 @@ If a service already starts again and again, end the restarts
 **How to verify.** The gateway starts, and since that start `gateway.log` has no new line that
 names one of the two variables. Lines of earlier starts stay in the log.
 
-### Where pmcp finds a key
-
-An agent can start a catalog server without asking you once pmcp finds the server's key, unless it is
-one that is [off until you allow it](#some-catalog-servers-are-off-until-you-allow-them). pmcp takes
-the key from the first of these that has the variable:
-
-1. the environment the gateway is started from, and `~/.env` if pmcp is installed in your home
-   directory;
-2. pmcp's own store, `~/.config/pmcp/pmcp.env`, which `pmcp secrets set NAME --scope user` writes;
-3. the `.env` and then the `.env.pmcp` file of the project the gateway serves.
-
-So a key counts even if you never gave it to pmcp. **A common case is a project that already uses
-the vendor's API,** such as a web app with `RESEND_API_KEY` or `STRIPE_SECRET_KEY` in its `.env`:
-in that project, `resend-email` and `stripe` use the app's key once you allow them. 4.0.1 looks in
-the same places. Where a section below speaks of a key that you have or stored, it means all of
-them. To keep a server from starting, deny its name in `~/.claude/gateway-policy.yaml`. To limit
-what it can do instead, give pmcp a key with fewer rights in its own store, which comes before the
-project's files, but not before the environment or `~/.env`. The server can still start with that key.
-
 ### A tool call does not start a server without its required key
 
 **Am I affected?** You are if a client uses a server that pmcp's manifest gives
@@ -931,7 +575,7 @@ keeps its command. A `linear` entry without a `command` or `url`
 
 **What changed.**
 
-| Server | Up to 4.0.1 | After 4.0.1 | Key |
+| Server | Up to 4.0.1 | 5.0.0 | Key |
 |---|---|---|---|
 | `sentry` | `@modelcontextprotocol/server-sentry` | `@sentry/mcp-server`, needs Node.js 22.15 or later | `SENTRY_AUTH_TOKEN`, as before |
 | `linear` | `@modelcontextprotocol/server-linear` | Linear's hosted server, `https://mcp.linear.app/mcp` | `LINEAR_API_KEY`, as before |
@@ -1066,7 +710,7 @@ server runs at the vendor, and pmcp starts no program for it.
 it sends the key to the vendor, in the header the vendor documents. Two entries send none:
 `vercel`, and the catalog's `databricks`, which connects only through an entry of your own.
 
-| Server | After 4.0.1 | Key |
+| Server | 5.0.0 | Key |
 |---|---|---|
 | `stripe` | Hosted, `https://mcp.stripe.com`. Was `npx -y @stripe/mcp`, which Stripe no longer maintains | `STRIPE_SECRET_KEY`, as before. Put an agent API key in it: from 2027-01-11 Stripe's server refuses full-access secret keys, and restricted keys that are not agent keys |
 | `zapier` | `https://mcp.zapier.com/api/v1/connect` | `ZAPIER_MCP_TOKEN`, a connection token. Was `ZAPIER_MCP_URL` |
@@ -1207,7 +851,7 @@ an MCP config file has an entry with one of these names.
 
 **What changed.** None of these entries could work as listed in 4.0.1.
 
-| Server | Up to 4.0.1 | After 4.0.1 | Key |
+| Server | Up to 4.0.1 | 5.0.0 | Key |
 |---|---|---|---|
 | `neon` | `neonctl mcp`, which only writes the configuration of other clients | Neon's hosted server, `https://mcp.neon.tech/mcp` | `NEON_API_KEY`, as before, but sent to Neon |
 | `storybook` | `@storybook/mcp`, which has no command | Your own running Storybook, `http://localhost:6006/mcp` | none |
@@ -1347,7 +991,7 @@ these names in an MCP config file.
 
 **What changed.** Up to 4.0.1 these entries ran a package on your computer.
 
-| Server | Up to 4.0.1 | After 4.0.1 | Key |
+| Server | Up to 4.0.1 | 5.0.0 | Key |
 |---|---|---|---|
 | `supabase` | `@supabase/mcp-server-supabase`, which could not work as listed | `https://mcp.supabase.com/mcp?read_only=true` | `SUPABASE_ACCESS_TOKEN`, as before |
 | `google-maps` | `@modelcontextprotocol/server-google-maps` | `https://mapstools.googleapis.com/mcp` | `GOOGLE_MAPS_API_KEY`, as before, but another Google API must be enabled for it |
@@ -2013,6 +1657,32 @@ send a message to every follower of your account.
 `gateway.connect_server` answers `missing_auth` and names the variable to store. With that one
 stored, it answers `ok: true`.
 
+### A key written as `$text` in an entry is not passed on
+
+**Am I affected?** You are if an MCP config entry with the name of a catalog server, or
+`server_env` in your manifest overlay, sets that server's key to a text that is only a `$` and
+a name, such as `"BRAVE_API_KEY": "$ecretToken1"`, and this text is the real key. Letters,
+digits and `_` count as a name.
+
+**What changed.** Such a text looks like a variable that nobody filled in. Up to 4.0.1 pmcp
+used the key from your store instead if it had one, and otherwise passed the text to the server
+as it was. Now it does not pass the text on: without another key, it reports the server as
+missing its key. The same holds for `${NAME}` and for a value of only spaces. An entry with a
+name that is not in the catalog, and any variable other than the server's key, are passed on as
+before.
+
+**What to do.** If the text is a variable's name, store the key itself. If it is the real key,
+store it, and take it out of the entry. The command asks for the value:
+
+```bash
+pmcp secrets set BRAVE_API_KEY --scope user
+```
+
+A stored or exported `$ecretToken1` works as a key. Only a value of the form `${NAME}`, or the
+variable's own name after a `$`, such as `$BRAVE_API_KEY`, does not.
+
+**How to verify.** `gateway.connect_server` for the server does not answer `missing_auth`.
+
 ### Package lists in the policy apply to every start
 
 **Am I affected?** You are if your policy, or an approved project policy, has a
@@ -2177,10 +1847,6 @@ Write the token itself into `~/.npmrc`, for example with `npm login`, or add the
 own `~/.mcp.json`. An exported `NPM_CONFIG_REGISTRY` with a login in its address is left out too:
 `npx` then uses the registry from `~/.npmrc`, or the public one, without a message.
 
-**Going back to 4.0.1.** It reads your approvals, but does not use keys that are stored for a
-package: store them under their plain name again. If 4.0.1 changes an approval, the file loses
-the key names, and those approvals then count for every name.
-
 **How to verify.** `pmcp secrets check` lists the stored keys under `package_keys`, without values, and
 `pmcp trust list-packages` shows which keys each approval covers.
 
@@ -2240,7 +1906,7 @@ answers.
 
 **What changed.** Up to 4.0.1 a deny pattern stopped only the spelling it
 matched. With `files::file:///secret.txt` denied, a qualified read of
-`file:///./secret.txt` still reached the server. After 4.0.1, such a pattern
+`file:///./secret.txt` still reached the server. Now such a pattern
 also refuses every read of a resource the server does not list, with the usual
 `Resource blocked by policy`, and nothing is sent to the server. It applies to
 each server the pattern could match. A pattern whose server part is not literal
@@ -2283,8 +1949,8 @@ not have now fails, `gateway.health` included. The model did not write that key,
 so it cannot correct the call.
 
 **What changed.** Up to 4.0.1 such an argument was dropped and the call went on
-without it, so a misspelled `redact_secrets` returned unredacted output. After
-4.0.1, the call is refused before anything runs, with `isError: true`:
+without it, so a misspelled `redact_secrets` returned unredacted output. Now
+the call is refused before anything runs, with `isError: true`:
 
 ```text
 Input validation error: $.options: has an argument that gateway.invoke does not accept; accepted here: timeout_ms, max_output_chars, redact_secrets
@@ -2315,7 +1981,7 @@ that turns the check off. If you cannot change a client or host yet, keep the ga
 or a tool name written with `_` for the dot.
 
 **What changed.** Up to 4.0.1 such an entry matched nothing, because the tools
-are named `gateway.provision` and so on. After 4.0.1, it denies the tools it
+are named `gateway.provision` and so on. Now it denies the tools it
 names in that spelling. **`gateway_*` denies every gateway tool**:
 clients see an empty tool list. Allowlist entries are unchanged and still need
 the dotted name.
@@ -2340,14 +2006,14 @@ truncated.
 
 **What to do.** Raise `limits.max_output_bytes` in
 `~/.claude/gateway-policy.yaml`, as shown under
-[resource reads](#resource-reads-are-routed-by-origin-and-bounded).
+[resource reads](docs/migrating-3.x-to-4.0.md#resource-reads-are-routed-by-origin-and-bounded).
 
 **How to verify.** The same call answers with `truncated: false`.
 
 ### Copied example files may need a new copy
 
 **Am I affected?** You are if you copied one of these files from the repository
-before this change, whatever version you run:
+of an earlier version, whatever version you run:
 
 - **`examples/gateway-policy.yaml`** did not parse. pmcp refused it with `--policy`,
   but ran **without a policy** when it was `~/.claude/gateway-policy.yaml`. Now it
@@ -2361,12 +2027,20 @@ before this change, whatever version you run:
 - **`config/.mcp.json.example`** passed the text `${GITHUB_PERSONAL_ACCESS_TOKEN}` as
   the key. Use the `github-remote` entry from the new file.
 
-You can do this before or after the upgrade.
+**What changed.** The files in the repository are correct now. Your copies are not changed.
+
+**What to do.** Correct each copy as above, for example with `cp`. You can do this before or
+after the upgrade.
 
 **How to verify.** `pmcp status --policy ~/.claude/gateway-policy.yaml` does not end
 in an error.
 
 ### Commands that scripts may depend on
+
+**Am I affected?** You are if a script or a service runs one of the `pmcp` commands below and
+reads its exit status or its output, or expects it to go on after an error.
+
+**What changed.** Each point says what the command does now, and what to do about it:
 
 - **`pmcp config set-startup-policy --apply` exits 1 when it refuses the
   change.** It used to print the refusal and exit 0. A script that ran on after a
@@ -2468,7 +2142,19 @@ in an error.
   gateway URL**, with a note when it leaves out another path. A script that needs
   the full URL must read its own setting.
 
+**What to do.** Change the script where a point above concerns it. Run the command by hand once
+with the arguments of your script, and look at its status with `echo $?`.
+
+**How to verify.** The script ends as you expect, also when you give `pmcp` something that it
+refuses.
+
 ### Answers that clients may depend on
+
+**Am I affected?** You are if a program of yours reads the answers of the gateway, its error
+codes, its log or its audit records, or if one of your own servers may not follow the MCP
+specification.
+
+**What changed.** Each point says what the gateway answers now, and what to do about it:
 
 - **`gateway.auth_connect` says when the server does not use the key it stored**: because
   your MCP config entry or manifest overlay sets one, or, for a server that runs, until
@@ -2547,7 +2233,18 @@ in an error.
   harmless value that is now withheld, have the downstream tool return it in
   another form.
 
+**What to do.** Accept the new forms beside the old ones, for example the task status
+`unconfirmed`. A program that does so works with both versions.
+
+**How to verify.** Your client handles the answers above, and `pmcp logs --level error` shows
+nothing new.
+
 ### Code that embeds pmcp
+
+**Am I affected?** You are if your own Python program imports pmcp: calls `create_http_app`, or
+overrides or fakes `ClientManager`.
+
+**What changed.**
 
 - If you override or fake `ClientManager`: `connect_all` and `connect_server`
   take a new `request` keyword; `disconnect_server` takes `task_counts`, `request`
@@ -2567,6 +2264,42 @@ in an error.
 - `create_http_app` raises `ValueError` for an empty or blank `auth_token` when `auth_mode` is
   unset or `shared-secret`. Pass a token, or `None` for no login.
 
+**What to do.** Add the keywords and the methods above, such as `set_start_check`, to your class or
+your fake, and accept keywords that you do not use.
+
+**How to verify.** Run the tests of your program against 5.0.0. An override that lacks something
+fails with a `TypeError` or an `AttributeError`.
+
+### First-party Skills need the 5.0.0 manifest pin
+
+**Am I affected?** Only if you set `PMCP_SKILLS_FIRST_PARTY=1`. First-party Skills are off by
+default.
+
+**What changed.** The texts of the packaged `gateway-health` skill are new: they describe the
+present answer of `gateway.health`, with servers that are off until you allow them. So the
+SHA-256 of `pmcp/skills/builtin/manifest.json` is another one, as with every release. With the
+pin of 4.0.1, `skills/list` is empty, and `skills/get` and reads of `skill://pmcp/...` files
+answer `approval_changed`.
+
+**What to do.** Review the files in `pmcp/skills/builtin` of the installed package. Then print
+the pin with the Python environment pmcp is installed in, and export it in the gateway's own
+environment:
+
+```bash
+"$(uv tool dir)/pmcp/bin/python" -m pmcp.skills.upstream    # a uv tool install
+python3 -m pmcp.skills.upstream                              # a pip install
+systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<printed value>
+systemctl --user restart pmcp
+```
+
+For 5.0.0 it prints `bd611d930a873364b6b3afe6a5327722dffd248f44f61f15a9de85e4f4e37720`.
+
+**How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
+`gateway-health` skill. An empty list usually means that the pin does not match the installed
+version.
+
+## Other things you may notice
+
 ### Optional: tool names without dots
 
 Nothing changes unless you export `PMCP_HOST_SAFE_TOOL_NAMES=1` for the gateway.
@@ -2579,21 +2312,94 @@ turn it on:
 
 Policy, audit records and logs keep the dotted names.
 
-### Going back to 4.0.1
+### `postgres` starts
 
-Install 4.0.1 by its exact version, as shown for 3.1.0 under
-[Rolling back](#rolling-back-to-310). The manifest entries and the higher output
-limit from this section work there too. These things do not:
+Up to 4.0.1 the catalog's `postgres` got the literal text `${POSTGRES_URL}` instead of your
+address. Now it gets the address, once you [allow the
+server](#some-catalog-servers-are-off-until-you-allow-them). Its package takes the address only as
+an argument, login included, so other users of the computer may see it in the process list. If
+that is a problem, use a database user with few rights, or deny the server.
 
-- 4.0.1 does not ask for an approval: an agent can start every catalog server there. Add
-  those you do not want to `servers.denylist` before you restart. Your approvals stay in
-  their file for the next upgrade.
-- 4.0.1 ignores `PMCP_HOST_SAFE_TOOL_NAMES` and lists the dotted names, so change
-  your host's permission rules back first.
-- Without a login, 4.0.1 does not limit the address a request is sent to unless you set
-  `--allowed-origin`. Keep the login, or the list.
-- If your policy file cannot be read or parsed, 4.0.1 runs without a policy. Correct the
-  file first.
+### Four gateway tools load at once in Claude Code
+
+Claude Code now loads `gateway.catalog_search`, `gateway.describe`, `gateway.invoke` and
+`gateway.request_capability` at the start of a session. That takes about 7 KB. To load none,
+set `"alwaysLoad": false` in your `pmcp` entry (Claude Code 2.1.287 or later).
+
+## Rolling back to 4.0.1
+
+Do these steps **before** you install 4.0.1:
+
+1. Go through the [table below](#undo-what-you-changed-for-50), and undo what it says for the
+   servers and settings you have.
+2. Deny the catalog servers you do not want: 4.0.1 asks for no approval.
+
+Then install 4.0.1 by its exact version, and restart the gateway:
+
+```bash
+uv tool install --force 'pmcp==4.0.1'
+# or
+pip install 'pmcp==4.0.1'
+systemctl --user restart pmcp
+pmcp --version
+```
+
+With `uv`, that version then stays pinned. To upgrade again, run
+`uv tool install --force pmcp`.
+
+**4.0.1 also gives up the 5.0 protections.** An agent can start every catalog server
+without asking you, a gateway over HTTP without a login does not look at the address a request
+is sent to, and a policy file that cannot be read leaves the gateway without a policy.
+
+### Undo what you changed for 5.0
+
+Downgrading does not undo what you changed while following this guide. Each row is one section
+of this guide. "Safe on 4.0.1" means 4.0.1 accepts the changed form and behaves as the row
+says. "Reverse:" means there is something to do before you restart on 4.0.1.
+
+<!-- rollback-table -->
+| Section | On 4.0.1 |
+|---|---|
+| [Some catalog servers are off until you allow them](#some-catalog-servers-are-off-until-you-allow-them) | Reverse: 4.0.1 asks for no approval, so an agent can start every catalog server there. Add those you do not want to `servers.denylist` first. Your approvals stay in their file for the next upgrade. |
+| [An HTTP gateway without a login serves only this computer](#an-http-gateway-without-a-login-serves-only-this-computer) | Safe on 4.0.1: a login and `--allowed-origin` work there. Keep what you set: without both, 4.0.1 does not limit the address a request is sent to. |
+| [A policy file pmcp cannot read stops the start](#a-policy-file-pmcp-cannot-read-stops-the-start) | Safe on 4.0.1: a corrected file loads there too. If it cannot be read or parsed, 4.0.1 runs without a policy, so correct it first. |
+| [An empty login token stops the start over HTTP](#an-empty-login-token-stops-the-start-over-http) | Safe on 4.0.1: it accepts a real token, and no token. |
+| [An unknown transport or an empty issuer list stops the start](#an-unknown-transport-or-an-empty-issuer-list-stops-the-start) | Safe on 4.0.1: it accepts `stdio` and `http`, and an issuer list that is not set. |
+| [A tool call does not start a server without its required key](#a-tool-call-does-not-start-a-server-without-its-required-key) | Safe on 4.0.1: a stored key and an entry with `requires_api_key: false` work there too. |
+| [The `sentry`, `linear`, `todoist`, `excel` and `okta` catalog entries changed](#the-sentry-linear-todoist-excel-and-okta-catalog-entries-changed) | Reverse: they run their old packages again, and `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in `packages.denylist`. If you do not want those packages to run, add the five servers to `servers.denylist` first. |
+| [The `wordpress` catalog entry is removed](#the-wordpress-catalog-entry-is-removed) | Reverse: `wordpress` is in the catalog again. Keep it in `servers.denylist`. |
+| [Hosted catalog servers use another address, header or key](#hosted-catalog-servers-use-another-address-header-or-key) | Reverse: `stripe` runs `npx -y @stripe/mcp` again, `zapier` asks for `ZAPIER_MCP_URL` and `databricks` for `DATABRICKS_MCP_URL`. Put back the `packages.denylist`, `server_env` and `server_version` lines that you removed. See [below](#catalog-servers-on-401). |
+| [The `neon`, `storybook`, `paypal`, `azure` and `twilio` catalog entries changed](#the-neon-storybook-paypal-azure-and-twilio-catalog-entries-changed) | Reverse: they run their old commands again, and none of these works as a server. Add the names you have no entry of your own for to `servers.denylist` first. See [below](#catalog-servers-on-401). |
+| [Ten catalog servers now use the vendor's own server](#ten-catalog-servers-now-use-the-vendors-own-server) | Reverse: they run their old packages again, on your computer, and four read their old key names. Keep a renamed server's old name, such as `circleci`, in `servers.denylist`. See [below](#catalog-servers-on-401). |
+| [Agents can start 11 new catalog servers](#agents-can-start-11-new-catalog-servers) | Safe on 4.0.1: the servers are gone, and their `servers.denylist` lines can stay. To keep one, see [below](#catalog-servers-on-401). |
+| [Eight new catalog servers start once their key is there](#eight-new-catalog-servers-start-once-their-key-is-there) | Safe on 4.0.1: the servers are gone, and their `servers.denylist` lines can stay. To keep one, see [below](#catalog-servers-on-401). |
+| [`exa` no longer offers its paid agent](#exa-no-longer-offers-its-paid-agent) | Safe on 4.0.1: an entry with its own `ENABLED_TOOLS` works there. Without one, `exa` offers `agent_run` again. |
+| [An entry pmcp cannot use keeps a hosted server from starting](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) | Safe on 4.0.1: entries with their full `command` and `args` work there. An entry it cannot use no longer keeps the catalog's server of that name from starting, and one value of the wrong type disables every server in its file. |
+| [Entries with `"type": "stdio"` load](#entries-with-type-stdio-load) | Reverse: 4.0.1 ignores these entries, and a catalog server of the same name starts instead. Take the `type` out: an entry with a `command` works without it in every version. |
+| [The key from your store is added to an entry with only the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) | Reverse: 4.0.1 sends no key for such an entry. Write its `headers` yourself. |
+| [The `square` and `line` catalog servers get their key](#the-square-and-line-catalog-servers-get-their-key) | Reverse: they get their key only under names that their servers do not read, and inherit an exported `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN`, whichever service it is for. `env_var_generic` in an overlay is ignored. For a key in your own entry's `env`, write it under both names, such as `SQUARE_ACCESS_TOKEN` and `ACCESS_TOKEN`. See [below](#catalog-servers-on-401). |
+| [A key written as `$text` in an entry is not passed on](#a-key-written-as-text-in-an-entry-is-not-passed-on) | Safe on 4.0.1: it uses the stored key too. |
+| [Package lists in the policy apply to every start](#package-lists-in-the-policy-apply-to-every-start) | Reverse: `packages.denylist` does not stop a server that pmcp starts by itself there: at launch, in `gateway.refresh`, at a first tool call or in an automatic reconnect. Deny such a server under `servers` first. Taking it out of `autoStart` is not enough. |
+| [The `packages` denylist also covers `uvx`](#the-packages-denylist-also-covers-uvx) | Reverse: `packages.denylist` does not stop the 16 catalog servers of that section, nor an overlay entry with `uvx`, and Python names must be written exactly. Deny such a server under `servers` too. |
+| [Only npm packages can be registered](#only-npm-packages-can-be-registered) | Safe on 4.0.1: a server in your own MCP config works there. |
+| [A server an agent registered gets only keys stored for its package](#a-server-an-agent-registered-gets-only-keys-stored-for-its-package) | Reverse: 4.0.1 reads your approvals, but not the keys that are stored for a package. Store them under their plain name again, with `pmcp secrets set NAME --scope user`. If 4.0.1 changes an approval, the file loses the key names, and the approvals then count for every name. |
+| [`gateway.search_registry` sends its search words to the registry](#gatewaysearch_registry-sends-its-search-words-to-the-registry) | Safe on 4.0.1: the policy entry works there. |
+| [Auth URLs with port 0 or a loopback name are refused](#auth-urls-with-port-0-or-a-loopback-name-are-refused) | Safe on 4.0.1: it accepts every URL that 5.0.0 accepts. |
+| [A `resources` deny pattern also refuses reads of unlisted resources](#a-resources-deny-pattern-also-refuses-reads-of-unlisted-resources) | Safe on 4.0.1: the same patterns load. Each stops only the spelling it matches. |
+| [Gateway tools refuse arguments they do not declare](#gateway-tools-refuse-arguments-they-do-not-declare) | Safe on 4.0.1: a call without the extra argument works there. |
+| [`gateway_tools` denylist entries that start with `gateway_` take effect](#gateway_tools-denylist-entries-that-start-with-gateway_-take-effect) | Reverse: an entry that starts with `gateway_` denies nothing there. Write it with the dot, such as `gateway.provision`. |
+| [`max_output_chars` cannot raise the output limit](#max_output_chars-cannot-raise-the-output-limit) | Safe on 4.0.1: a raised `limits.max_output_bytes` works there. |
+| [Copied example files may need a new copy](#copied-example-files-may-need-a-new-copy) | Safe on 4.0.1: the corrected files work there. |
+| [Commands that scripts may depend on](#commands-that-scripts-may-depend-on) | Reverse: `pmcp refresh` reads no policy there and starts every manifest server it can, so do not run it if you rely on a policy. Otherwise pass `--cache-dir .mcp-gateway`: it writes to `.pmcp/`, which the gateway does not read. |
+| [Answers that clients may depend on](#answers-that-clients-may-depend-on) | Safe on 4.0.1: a client that accepts both forms works there. |
+| [Code that embeds pmcp](#code-that-embeds-pmcp) | Safe on 4.0.1: it passes none of the new keywords and calls none of the new methods. |
+| [First-party Skills need the 5.0.0 manifest pin](#first-party-skills-need-the-500-manifest-pin) | Reverse: 4.0.1 has its own pin. Print it there with `python -m pmcp.skills.upstream`, and export that value. |
+
+4.0.1 also ignores `PMCP_HOST_SAFE_TOOL_NAMES` and lists the names with a dot, so change your
+host's permission rules back first.
+
+### Catalog servers on 4.0.1
+
 - `sentry`, `linear`, `todoist`, `excel` and `okta` run their old packages again, and
   `todoist` reads `TODOIST_API_TOKEN`. Keep the old package names in your denylist. If
   you do not want those packages to run, add the five servers to `servers.denylist`
@@ -2638,85 +2444,7 @@ limit from this section work there too. These things do not:
   same holds for `STRIPE_SECRET_KEY` and your own `stripe` entry with a `url`. Give your entry
   another name to avoid that.
 - An entry with only the catalog's URL sends no key there. Write its `headers` yourself.
-- Entries with `"type": "stdio"` are ignored again, and a catalog server of the same name
-  starts instead. Take the `type` out: an entry with a `command` works without it in every
-  version.
-- An entry pmcp cannot use, or a file it cannot read, no longer keeps the catalog's
-  server of that name from starting, and one value of the wrong type disables every
-  server in its file. Entries with their full `command` and `args` work in both versions.
-- `packages.denylist` does not stop a server that pmcp starts by itself: at launch,
-  in `gateway.refresh`, at a first tool call or in an automatic reconnect. Deny such
-  a server under `servers` before you restart. Taking it out of `autoStart` is not
-  enough.
-- `packages.denylist` does not stop the 16 catalog servers that run [`uvx`
-  packages](#the-packages-denylist-also-covers-uvx), or an overlay entry with `uvx`, and Python
-  names must be written exactly. Deny such a server under `servers` too.
-- A `gateway_tools` denylist entry that starts with `gateway_` denies nothing
-  there. Write it with the dot.
-- `square` and `line` get their key only as `SQUARE_ACCESS_TOKEN` and
-  `LINE_CHANNEL_ACCESS_TOKEN` again, which their servers do not read, and inherit an exported
-  `ACCESS_TOKEN` or `CHANNEL_ACCESS_TOKEN` again, whichever service it is for. 4.0.1 also
-  ignores `env_var_generic` in an overlay. For a key in your own entry's `env` that works in both
+- `square` and `line` get their key only as `SQUARE_ACCESS_TOKEN` and `LINE_CHANNEL_ACCESS_TOKEN`
+  again, which their servers do not read. For a key in your own entry's `env` that works in both
   versions, write it under both names: with only the one the server reads,
   `gateway.connect_server` answers `missing_auth` there and `autoStart` skips the server.
-- A `resources` deny pattern stops only the spelling it matches there.
-- `pmcp refresh` reads no policy there and starts every manifest server it can, so do
-  not run it if you rely on a policy. Otherwise pass `--cache-dir .mcp-gateway`: it
-  writes to `.pmcp/`, which the gateway does not read.
-
-## Rolling back to 3.1.0
-
-If you ran a build from `main`, first do what
-[Going back to 4.0.1](#going-back-to-401) says: it holds for 3.1.0 too.
-
-Do the first step **before** you reinstall 3.1.0, or it refuses to start:
-
-1. **Remove the flags 3.1.0 does not know** from the gateway's command line
-   and service unit: `--protected-resource-metadata-url`,
-   `--authorization-server-issuer` and `--principal-claim`. 3.1.0 exits 2:
-
-   <!-- quote: 3.1.0 -->
-   ```text
-   pmcp: error: unrecognized arguments: --principal-claim=oid
-   ```
-
-2. Reinstall 3.1.0 and restart the gateway:
-
-   ```bash
-   uv tool install --force 'pmcp==3.1.0'
-   # or
-   pip install 'pmcp==3.1.0'
-   systemctl --user restart pmcp
-   pmcp --version
-   ```
-
-   With `uv`, that version then stays pinned. To upgrade again, run
-   `uv tool install --force pmcp`.
-
-**3.1.0 also gives up the 4.0 protections.** A resource-server session is no
-longer bound to one principal, a bare URI two servers list is answered by
-whichever comes first, and a denied server's prompts are listed again.
-
-### Undo what you changed for 4.0
-
-Downgrading does not undo what you changed while following this guide. Go
-through this table **before** you restart on 3.1.0. Each row is one section of
-this guide. "Safe on 3.1.0" means 3.1.0 accepts the migrated form and behaves
-as you expect. "Reverse:" means you must undo that step.
-
-<!-- rollback-table -->
-| Section | On 3.1.0 |
-|---|---|
-| [Resource-server mode publishes authorization metadata and checks it at startup](#resource-server-mode-publishes-authorization-metadata-and-checks-it-at-startup) | Reverse: 3.1.0 exits 2 on `--protected-resource-metadata-url` and `--authorization-server-issuer`, so remove both flags (step 1 above). In your own code, `create_http_app` on 3.1.0 has no `authorization_server_issuers` keyword: go back to `authorization_server_metadata_url`. A corrected URL `--oauth-issuer` works on 3.1.0 too. |
-| [Resource-server tokens must carry the principal claim](#resource-server-tokens-must-carry-the-principal-claim) | Reverse: 3.1.0 exits 2 on `--principal-claim`, so remove the flag (step 1 above). 3.1.0 accepts tokens without `sub` again. Code that reads `principal_claim` from `request.scope["pmcp.auth"]` must read `subject` again and treat `audience` as a list, and an embedder must drop any `principal_claim=` keyword from `create_http_app`. |
-| [Downstream servers must use a supported protocol version and return supported results](#downstream-servers-must-use-a-supported-protocol-version-and-return-supported-results) | Safe on 3.1.0: it accepts every version a supported server negotiates. |
-| [Resource reads are routed by origin and bounded](#resource-reads-are-routed-by-origin-and-bounded) | Reverse: 3.1.0 has no qualified form, so a read of a `pmcp://resource/` URI answers `Unknown resource: <uri>` there. Read the bare URI again, as `resources/list` on 3.1.0 gives it. A raised `limits.max_output_bytes` loads on 3.1.0 and applies to tool output only. |
-| [HTTP `--request-timeout` no longer ends a started request](#http---request-timeout-no-longer-ends-a-started-request) | Safe on 3.1.0: both settings exist there. `--request-timeout` ends every HTTP request at its limit again, so a `tools/call` longer than 60 seconds is cut off again. |
-| [The `servers` policy also covers prompts and resources, and `pmcp:` URIs are reserved](#the-servers-policy-also-covers-prompts-and-resources-and-pmcp-uris-are-reserved) | Safe on 3.1.0: the same policy loads. A denied server's prompts and resources become visible again. |
-| [`pmcp doctor` refuses `--config` and `--policy` without `--probe`](#pmcp-doctor-refuses---config-and---policy-without---probe) | Safe on 3.1.0: a plain `pmcp doctor` works there. 3.1.0 has no `--probe` for doctor. |
-| [First-party Skills need the 4.0.0 manifest pin](#first-party-skills-need-the-400-manifest-pin) | Safe on 3.1.0: it has no first-party Skills and does not read `PMCP_SKILLS_FIRST_PARTY`. |
-
-If you added a `modern` block, remove that server's entry too: 3.1.0 ignores the
-block and connects to the server the ordinary way.
-
-Prefer holding at `pmcp<4` for a short time over running 3.1.0 for long.

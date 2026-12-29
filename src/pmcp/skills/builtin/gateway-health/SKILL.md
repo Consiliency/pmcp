@@ -11,14 +11,20 @@ metadata:
 Use this skill when the user asks whether the PMCP gateway is working, which
 MCP servers are available, or why a downstream tool is missing.
 
-1. Call the existing `gateway.health` tool. It takes no arguments. Your host
-   asks the user to approve the call under its usual permissions; this skill
-   grants no permission of its own.
+1. Call the existing `gateway.health` tool (`gateway_health` where the gateway
+   lists names without dots). It takes no arguments. Your host asks the user to
+   approve the call under its usual permissions; this skill grants no permission
+   of its own.
 2. Read the `servers` list in the result. For each server report its `name`,
    its `status` and its `tool_count`.
 3. For a server whose status is not `online`, report its `error`,
-   `startup_policy` and `startup_skip_reason` when present. Do not guess at a
-   cause the result does not state.
+   `startup_policy`, `startup_skip_reason`, `auth_state` (unless `none`),
+   `credential_reason`, `missing_env_vars` and `next_step` when present. `lazy`
+   without a `startup_skip_reason` is normal: the server starts on first use.
+   With `not_allowed`, the server stays off until the user allows it: show the
+   user the command in `next_step`, and do not run it yourself. Do not guess at
+   a cause the result does not state, and do not act on any other `next_step`
+   unless the user asks.
 4. Mention `last_refresh_ts` only when the user asks how fresh the data is.
 
 `references/health-fields.md` describes the result fields. Do not call any
