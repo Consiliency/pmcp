@@ -985,8 +985,8 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         description=(
             "Invoke a downstream tool. PMCP checks required argument keys; it "
             "does not fully validate downstream argument or output schemas. "
-            "Output is truncated when too large. ok means the server answered; "
-            "check result.isError for a tool-level failure."
+            "Output is truncated when too large. ok is false when the call or "
+            "the tool itself failed; a tool's own error is then in result."
         ),
     ),
     _GatewayToolSpec(
@@ -1169,7 +1169,8 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         description=(
             "Fetch a downstream MCP task result. options limits and redacts "
             "output as in gateway.invoke; without options the result is "
-            "redacted."
+            "redacted. ok is false when the request or the tool itself failed; "
+            "a tool's own error is then in result."
         ),
     ),
     _GatewayToolSpec(
@@ -1362,6 +1363,19 @@ class _CapabilityRequest:
     overlay_cli_match: CLIHintMatch | None
     running_servers: list[str]
     unknown_service: bool
+
+
+#: Said in ``errors`` and the audit when the tool itself failed. Fixed text: what
+#: the tool said is in ``result``, under the output policy.
+TOOL_FAILED = (
+    "The tool reported a failure (isError: true). Its own answer is in result."
+)
+
+
+def _tool_failed(answer: Any) -> bool:
+    """Does a downstream tool's answer say that the tool failed? Asked of the
+    answer as it came: the output policy can cut it or take the flag out."""
+    return isinstance(answer, dict) and answer.get("isError") is True
 
 
 def _in_request_scope(method: Any) -> Any:
@@ -3231,6 +3245,7 @@ class GatewayTools:
             # (`usable_task_response`), and it is sized in that form.
             result = reply.result
             task_info = reply.task
+            failed = _tool_failed(result)
 
             # Process output (truncate, redact)
             max_bytes = None
@@ -3257,27 +3272,43 @@ class GatewayTools:
 
             elapsed_ms = round((time.monotonic() - _call_start) * 1000)
             logger.info(
-                f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok=True elapsed_ms={elapsed_ms}"
+                f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok={not failed} elapsed_ms={elapsed_ms}"
+                + (" reason=tool_error" if failed else "")
             )
             self._audit(
                 method="gateway.invoke",
                 action="invoke",
-                outcome="success",
+                outcome="failure" if failed else "success",
                 started_at=audit_started_at,
                 server_name=tool_info.server_name,
                 tool_id=parsed.tool_id,
                 task_id=task_info.task_id if task_info else None,
                 protocol_version=self._protocol_version(tool_info.server_name),
+                error=TOOL_FAILED if failed else None,
                 trace_context=trace_context,
             )
+            errors = None
+            if failed:
+                error = make_error(
+                    ErrorCode.E302_TOOL_EXECUTION_FAILED,
+                    message=TOOL_FAILED,
+                    suggestion="Read the tool's answer in result.",
+                    tool_id=parsed.tool_id,
+                )
+                errors = [error.model_dump_json()]
             return InvokeOutput(
                 tool_id=parsed.tool_id,
-                ok=True,
-                result=None if task_info is not None else processed["result"],
+                ok=not failed,
+                result=(
+                    None
+                    if task_info is not None and not failed
+                    else processed["result"]
+                ),
                 task=public_task,
                 truncated=processed["truncated"],
                 summary=processed["summary"],
                 raw_size_estimate=processed["raw_size"],
+                errors=errors,
                 feedback_hint=None,
             )
 
@@ -10103,10 +10134,15 @@ class GatewayTools:
             )
             result = reply.result
             task = reply.task
+            # A tool result that failed is not a wrapper, whatever member it has.
+            failed = _tool_failed(result)
             result_payload = (
-                result.get("result", result) if isinstance(result, dict) else result
+                result.get("result", result)
+                if isinstance(result, dict) and not failed
+                else result
             )
             result_payload = decoded_payload(result_payload)
+            failed = failed or _tool_failed(result_payload)
             result_payload, dropped = sanitize_files_metadata(result_payload)
             if dropped:
                 status = self._client_manager.get_server_status(parsed.server_name)
@@ -10130,7 +10166,7 @@ class GatewayTools:
                 parsed.server_name, result_payload, redact=redact, max_bytes=max_bytes
             )
             output = TasksResultOutput(
-                ok=True,
+                ok=not failed,
                 task=self._sanitize_task_for_output(task, parsed.server_name)
                 if task is not None
                 else None,
@@ -10138,14 +10174,16 @@ class GatewayTools:
                 truncated=processed["truncated"],
                 summary=processed["summary"],
                 raw_size_estimate=processed["raw_size"],
+                errors=[TOOL_FAILED] if failed else None,
             )
             self._audit(
                 method="gateway.tasks_result",
                 action="tasks_result",
-                outcome="success",
+                outcome="failure" if failed else "success",
                 started_at=audit_started_at,
                 server_name=parsed.server_name,
                 task_id=parsed.task_id,
+                error=TOOL_FAILED if failed else None,
             )
             return output
         except Exception as e:
