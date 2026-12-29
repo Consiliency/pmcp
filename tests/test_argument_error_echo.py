@@ -2267,7 +2267,11 @@ def _copied_inputs() -> set[tuple[str, str]]:
 
     found: set[tuple[str, str]] = set()
     for fn in _gateway_tools_class().body:
-        if not isinstance(fn, ast.AsyncFunctionDef) or fn.name.startswith("_"):
+        if not isinstance(fn, ast.AsyncFunctionDef):
+            continue
+        # The body of `update_server`, which only cleans its answer.
+        tool = "update_server" if fn.name == "_update_server" else fn.name
+        if tool.startswith("_"):
             continue
         bound: dict[str, str] = {}
         for node in ast.walk(fn):
@@ -2303,7 +2307,7 @@ def _copied_inputs() -> set[tuple[str, str]]:
                 ):
                     continue
                 if reads(value, bound):
-                    found.add((fn.name, f"{label}.{keyword.arg}"))
+                    found.add((tool, f"{label}.{keyword.arg}"))
     return found
 
 

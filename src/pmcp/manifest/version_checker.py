@@ -1241,9 +1241,9 @@ def _npm_package_arg(
     if resolution.is_identity:
         return resolution.spec
     if resolution.is_refused:
-        logger.debug(
-            "npm identity refused for %s %s: %s", command, args, resolution.reason
-        )
+        # Neither the arguments nor what follows the colon, which may quote one.
+        reason = (resolution.reason or "").partition(":")[0]
+        logger.debug("npm identity refused for a %s command: %s", command, reason)
         return None
     logger.debug(
         "npm resolver unavailable (%s); using the flag tables", resolution.reason
@@ -1791,6 +1791,8 @@ async def get_package_version(
     """
     pkg_type, pkg_name = detect_package_type(command, args, env, cwd)
 
+    if pkg_name and "://" in pkg_name:
+        return (None, pkg_type)  # an address, which no registry can look up
     if pkg_type == "npm" and pkg_name:
         version = await get_npm_version(pkg_name, timeout)
         return (version, "npm")
