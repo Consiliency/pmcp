@@ -99,7 +99,8 @@ class Tools(Prompts):
                 "tools/call", {"name": f"gateway.{name}", "arguments": arguments}
             )
         answer = json.loads(reply["result"]["content"][0]["text"])
-        assert answer["ok"] is True, answer
+        failed = isinstance(result, dict) and result.get("isError") is True
+        assert answer["ok"] is not failed, answer
         return answer
 
     def invoke(self, *content: Any, era: str = LEGACY, **arguments: Any) -> Any:

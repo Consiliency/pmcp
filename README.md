@@ -794,6 +794,18 @@ Resources in the `content` of a tool result follow the rules of
 A server that answers with a `result` that is not a JSON object gives an error at
 once: `downstream sent a result that is not a JSON object`.
 
+A failed call says so in two places, and audit records call it `failure`:
+
+- The answer has `ok: false`. For `gateway.invoke` and `gateway.tasks_result` that
+  includes a tool that ran and answered `isError: true`. The tool's own answer is
+  then in `result`, under the same output limit and redaction as any other.
+- The MCP result of the gateway tool has `isError: true`, for every gateway tool
+  whose answer has `ok: false` or is only `{"error": true, "message": ...}`. Its
+  text is still the whole JSON answer, with `errors`, `auth_state` and `next_step`.
+
+A state that a call only reports is no failure: `gateway.tasks_get` for a failed
+task and `gateway.provision_status` for a failed job have no `isError: true`.
+
 `task: {"enabled": false}` in `gateway.invoke` means "no task", the same as
 leaving `task` out. A tool that requires tasks runs as one either way.
 

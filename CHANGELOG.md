@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **A failed call is reported as failed.** `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the tool itself answered `isError: true`; it was `ok: true`. Every gateway call that fails or is refused now has `isError: true` in its MCP result. If your client takes `ok: false` to mean that the tool did not run, or raises an exception on `isError` without reading the text, change it before the upgrade. [Steps](MIGRATING.md#a-failed-call-is-reported-as-failed)
+
+### Changed
+
+- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool reports a failure. `result` still holds the tool's own answer, and `errors` says that the tool failed (`E302` for `gateway.invoke`). Audit events, scoped-advisor audit records and the `tool_call` log line say failure too. If the provider has rejected the server's key, such an answer now also has `auth_state: credential_rejected` and the next step.
+- The MCP result of a gateway tool has `isError: true` when its answer has `ok: false` or is only `{"error": true, "message": ...}`, for example for a tool that your policy blocks. The JSON text is the same as before.
+- The code execution guide reads the answer of a failed call, too, instead of stopping at `isError`.
+
+### Fixed
+
+- `gateway.tasks_result` keeps a failed tool answer whole when it has a member named `result` of its own. Only that member was returned, without the failure. `gateway.invoke` also returns the tool's answer when a failed call came with a task.
+
 ## [5.0.0] - 2026-12-29
 
 ### Upgrade notes
