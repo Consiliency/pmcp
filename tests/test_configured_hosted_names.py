@@ -560,8 +560,18 @@ def test_server_env_for_a_hosted_server_warns(
     load_manifest(project_root=project)
     load_manifest(project_root=project)
     (warning,) = [m for m in caplog.messages if "'server_env' patch" in m]
-    assert "server 'stripe'" in warning and "has no effect" in warning
+    assert "server 'stripe'" in warning and "no effect" not in warning
+    assert "only a server of that name that has a command in your MCP config" in warning
     assert SECRET not in caplog.text and "SOME_KEY" not in caplog.text
+
+    # As it says: an entry of the user's own with a command gets the variable.
+    for entry, env in (
+        ({"command": "own-server"}, {"SOME_KEY": SECRET}),
+        ({"type": "http", "url": OWN_URL}, None),
+    ):
+        _user_config({"stripe": entry})
+        (config,) = load_configs(project_root=project)
+        assert getattr(config.config, "env", None) == env
 
     caplog.clear()
     local = {"description": "d", "keywords": ["k"], "command": "npx", "args": ["x"]}
@@ -1120,7 +1130,14 @@ OTHER_FIELDS: dict[str, tuple[dict[str, Any], str]] = {
 @pytest.mark.parametrize("auto_start", [False, True])
 @pytest.mark.parametrize(
     "field",
-    [*OTHER_FIELDS, "repeated-headers", "repeated-entry", "repeated-mcpServers"],
+    [
+        *OTHER_FIELDS,
+        "repeated-headers",
+        "repeated-empty-headers",
+        "repeated-entry",
+        "repeated-empty-entry",
+        "repeated-mcpServers",
+    ],
 )
 def test_no_key_of_the_store_is_added_to_an_entry_that_may_name_its_own(
     project: Path,
@@ -1134,13 +1151,16 @@ def test_no_key_of_the_store_is_added_to_an_entry_that_may_name_its_own(
     more, shown = OTHER_FIELDS.get(field, ({}, "a repeated entry or field"))
     entry = {"type": "http", "url": vendor.url, **more}
     _user_config({"stripe": entry}, autoStart=["stripe"] if auto_start else [])
-    if field == "repeated-headers":
+    if field in ("repeated-headers", "repeated-empty-headers"):
         path = Path(os.environ["HOME"]) / ".mcp.json"
-        own = '"headers": {"Authorization": "%s"}, "headers": {}, "url"' % SECRET
+        first = "{}" if "empty" in field else '{"Authorization": "%s"}' % SECRET
+        own = f'"headers": {first}, "headers": {{}}, "url"'
         path.write_text(path.read_text().replace('"url"', own))
     elif field.startswith("repeated-"):
         path = Path(os.environ["HOME"]) / ".mcp.json"
         first = json.dumps({**entry, "headers": {"Authorization": SECRET}})
+        if field == "repeated-empty-entry":
+            first = "null"
         own, at = f'"stripe": {first}, ', '"stripe"'
         if field == "repeated-mcpServers":
             own, at = f'"mcpServers": {{"stripe": {first}}}, ', '"mcpServers"'

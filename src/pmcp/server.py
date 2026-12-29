@@ -2055,6 +2055,7 @@ class GatewayServer:
             manifest_servers=manifest_servers,
             enabled_auto_start=enabled_auto_start,
             disabled_auto_start=disabled_auto_start,
+            provisioned_server_names=self._gateway_tools._provisioned_registry,
             is_server_allowed=self._policy_manager.is_server_allowed,
             # May raise a typed CredentialUnavailableError, which the resolver
             # contains to the entry that asked (Consiliency/pmcp#342, #487).

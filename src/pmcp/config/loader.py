@@ -391,7 +391,7 @@ def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
         found: dict[str, Any] = {}
         repeated: list[tuple[str, Any]] = []
         for key, value in items:
-            if found.get(key):
+            if key in found:
                 repeated.append((key, found[key]))
             found[key] = value
         if repeated:

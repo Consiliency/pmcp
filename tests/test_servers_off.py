@@ -442,6 +442,26 @@ async def test_the_start_leaves_out_what_needs_no_approval(
     assert "pmcp trust approve-server playwright (" in said
 
 
+async def test_the_start_names_an_installed_server_that_left_the_catalog(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    names = '{"okta": "K", "fetch": null, "an-overlays-own-name": null}'
+    _home(".config/pmcp/provisioned.json", names)
+    gateway, started = _launching(
+        tmp_path, monkeypatch, NO_LISTS, load_manifest(), auto_start=set()
+    )
+    with caplog.at_level(logging.INFO):
+        await gateway.initialize()
+    said = [m for m in caplog.messages if "from provisioned" in m]
+    assert len(said) == 2 and started == []  # `fetch` is still there
+    (gone,) = [m for m in said if "pmcp's catalog no longer has it" in m]
+    assert gone.startswith("Skipping startup entry server 'okta' from provisioned")
+    assert "an-overlays-own-name" not in caplog.text
+
+
 async def test_the_start_warns_once_about_a_broken_list_of_installed_servers(
     project: Path,
     tmp_path: Path,
