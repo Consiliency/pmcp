@@ -5780,6 +5780,46 @@ class TestUpdateServerVersionRepair:
         assert cache.servers["playwright"].version == "0.1.0"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("recorded", "latest", "said"),
+        [
+            ("0.1.0", "0.2.0", "is 0.2.0; it was 0.1.0 when pmcp last looked."),
+            ("0.2.0", "0.2.0", "is unchanged: 0.2.0."),
+            ("unknown", "0.2.0", "is 0.2.0. pmcp has no earlier one on record"),
+            (None, "0.2.0", "is 0.2.0. pmcp has no earlier one on record"),
+            ("other package", "0.2.0", "is 0.2.0. pmcp has no earlier one on record"),
+            ("0.1.0", None, "could not be looked up"),
+        ],
+    )
+    async def test_update_server_says_what_it_knows_about_the_version(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        recorded: str | None,
+        latest: str | None,
+        said: str,
+    ):
+        """It said "the new version is now active" after every restart."""
+        self._make_manifest_with_playwright(monkeypatch)
+        cache = None if recorded is None else self._make_cache(version=recorded)
+        if cache is not None and recorded == "other package":
+            cache.servers["playwright"].package = "@other/mcp"
+        gt = GatewayTools(
+            client_manager=MockClientManager(),  # type: ignore
+            policy_manager=PolicyManager(),
+            descriptions_cache=cache,
+        )
+        self._wire_success(gt, monkeypatch, latest_version=latest)
+
+        result = await gt.update_server({"server_name": "playwright"})
+
+        assert result.ok is True and result.restarted is True
+        assert f"The newest published version {said}" in result.message
+        assert "now active" not in result.message
+        not_known = latest is None or "no earlier one" in said
+        assert ("not known whether the version changed" in result.message) is not_known
+        assert "pmcp cannot see which version the server runs." in result.message
+
+    @pytest.mark.asyncio
     async def test_update_server_none_latest_version_leaves_old_value(
         self, monkeypatch: pytest.MonkeyPatch
     ):
