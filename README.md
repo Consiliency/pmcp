@@ -2048,7 +2048,8 @@ entries replace whole entries before `server_version` patches apply.
 `server_version: {name: null}` sets nothing; to remove a pin, delete its line.
 
 Only npx servers whose package slot is a plain registry name (`pkg`, `pkg@1.2.3`,
-`pkg@tag`) can be pinned this way, and only if the entry's own env cannot redirect npm:
+`pkg@tag`; the slot may be the value of a single `-p` or `--package`) can be pinned this
+way, and only if the entry's own env cannot redirect npm:
 locale and terminal keys, npm's logging/timing settings and the keys pmcp ships for that
 server are fine; anything else (such as `npm_config_registry` or `NODE_OPTIONS`) makes pmcp
 ignore the pin. Only a bare `npx` launcher is pinned (not a path such as `./npx` or
@@ -2108,8 +2109,11 @@ under the name: the server reports `credential_unavailable` with the reason
 `command_required`. The same happens, with `entry_unusable`, for an entry of a hosted
 server's name that pmcp cannot use, and with `config_unreadable`, for the hosted servers that send a key, while a config file
 cannot be read or parsed. `overlay_reference_unused` is for `square` and `line`: your overlay
-opts in to resolving an `op://` key, and the MCP config entry of that name does not. Each answer
-says what to write; so does `pmcp doctor`. An empty
+opts in to resolving an `op://` key, and the MCP config entry of that name does not.
+`url_not_set` is for a server whose `url` has a `${NAME}` in it, such as the catalog's
+`databricks`: pmcp fills in `headers` from a variable, but no address. Each answer
+says what to write; so does `pmcp doctor`, for a catalog server only if you use it (it is in
+`autoStart`, was set up before, or its key is set). An empty
 entry (`{}`) leaves the name to the catalog's server.
 
 **Where a local server starts.** A server without `cwd` starts in the gateway's

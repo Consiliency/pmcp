@@ -59,7 +59,8 @@ def test_credential_values_are_not_scanned_for_required_keys(
                 **extra_env,
                 "API_TOKEN": "synthetic$SECRET_FRAGMENT",
                 storage_key: "synthetic$SECRET_FRAGMENT",
-                "CONFIG_PATH": "$CONFIG_ROOT",
+                "CONFIG_PATH": "${CONFIG_ROOT}",
+                "PASSWORD": "$ecretToken1",  # a value, and no name in it
             },
         ),
         # Looked up, not set by the entry: the key is still a requirement.

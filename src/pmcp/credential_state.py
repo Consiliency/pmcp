@@ -66,10 +66,20 @@ CONFIG_UNREADABLE = "config_unreadable"
 #: stored key may be another account's (live, not test), so it does not stand in.
 OVERLAY_REFERENCE_UNUSED = "overlay_reference_unused"
 
+#: A remote server's address holds a ``${NAME}``: it is the user's own, and pmcp
+#: fills in headers from a variable, never an address, which decides who gets them.
+URL_NOT_SET = "url_not_set"
+
 #: The reasons for which a name is held and nothing of the manifest's stands in
 #: for it. No key helps: the config has to be edited.
 HELD_NAME_REASONS = frozenset(
-    {COMMAND_REQUIRED, ENTRY_UNUSABLE, CONFIG_UNREADABLE, OVERLAY_REFERENCE_UNUSED}
+    {
+        COMMAND_REQUIRED,
+        ENTRY_UNUSABLE,
+        CONFIG_UNREADABLE,
+        OVERLAY_REFERENCE_UNUSED,
+        URL_NOT_SET,
+    }
 )
 
 #: Every reason a credential lookup or a reference resolution can fail with.
@@ -132,6 +142,12 @@ _NEXT_STEPS = {
         "of this name, so pmcp does not start its catalog's hosted server with "
         "the key from your store. Fix the file, then run gateway.refresh. `pmcp "
         "doctor` and the gateway log name the file."
+    ),
+    URL_NOT_SET: (
+        "This server's address is your own, and pmcp does not fill it in from a "
+        'variable. Write the full "url" in the entry of this name in your MCP '
+        'config. If there is none, add one with "type": "http", the "url" and the '
+        '"headers" it needs. Then run gateway.refresh.'
     ),
     OVERLAY_REFERENCE_UNUSED: (
         "Your manifest overlay sets an op:// key for this server. pmcp does not "

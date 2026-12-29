@@ -40,8 +40,6 @@ from pmcp.manifest.loader import (
     credential_storage_key,
     is_usable_credential_value,
     load_manifest,
-    markings,
-    usable_lookup,
 )
 from pmcp.package_approvals import list_package_approvals
 from pmcp.package_keys import (
@@ -236,11 +234,12 @@ def _extract_required_keys(
             ):
                 continue
             # What the entry sets itself is there; no store has to hold it.
-            if not is_usable_credential_value(env_value) or is_unresolved_reference(
-                cfg, env_value
-            ):
+            usable = is_usable_credential_value(env_value, env_key)
+            if not usable or is_unresolved_reference(cfg, env_value):
                 server_keys.add(env_key)
                 all_keys.add(env_key)
+            if usable and ENV_REF_PATTERN.fullmatch(env_value.strip()):
+                continue  # `$ecretToken1` may be the key itself, and names nothing
 
             for pattern_match in ENV_REF_PATTERN.finditer(env_value):
                 var_name = pattern_match.group(1) or pattern_match.group(2)
@@ -532,7 +531,7 @@ async def _set_package_key(args: argparse.Namespace) -> dict[str, object]:
     elif (
         is_reference_shaped(args.value)
         or "${" in args.value
-        or not is_usable_credential_value(args.value)
+        or not is_usable_credential_value(args.value, args.key)
     ):
         refusal = (
             "a package that an agent found gets no secret reference (op://...), no "
@@ -614,6 +613,19 @@ async def run_secrets_set(args: argparse.Namespace) -> dict[str, object]:
                 **asked,
                 "error": f"refusing to write a secret reference: {refusal}",
             }
+    # The rule of `gateway.auth_connect`. (A `${NAME}` in a store is expanded,
+    # and an empty value is how a key is cleared.)
+    value = args.value or ""
+    if value and "${" not in value and not is_usable_credential_value(value, args.key):
+        return {
+            "ok": False,
+            "command": "secrets.set",
+            "scope": args.scope,
+            "error": (
+                f"{args.key} not written: the value is blank or an unfilled "
+                "placeholder, which is no key"
+            ),
+        }
     # The read sits inside the same boundary as the write, and for the project
     # store it goes through the write's confined walk: a link the write would
     # refuse is refused before anything is read (read_store_for_update).
@@ -838,31 +850,15 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         if config.credential_unavailable is not None
     }
 
-    # The keys for which a blank or an unfilled placeholder is none.
-    try:
-        listed = _manifest_for(project_root).servers
-    except Exception:
-        listed = {}
-    strict = {
-        credential_storage_key(listed.get(name)): listed.get(name)
-        for name in required_by_server
-        if markings(listed.get(name))
-    }
-
     def _satisfied(key: str) -> bool:
-        server = strict.get(key)
-        if _available(key) and usable_lookup(server, lookup(key)):
+        if _available(key):
             return True
         if key in unavailable:
             # The lookup stops at the first typed answer: the legacy key is
             # never consulted after it.
             return False
         fallback = credential_fallbacks.get(key)
-        return bool(
-            fallback
-            and _available(fallback)
-            and usable_lookup(server, lookup(fallback))
-        )
+        return bool(fallback and _available(fallback))
 
     missing_keys = sorted(
         key for key in required_keys if not _satisfied(key) and key not in unavailable

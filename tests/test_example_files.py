@@ -86,7 +86,7 @@ def test_mcp_config_example_loads(
             assert {config.name for config in loaded} >= {name}
             continue
         for variable, value in (server.env or {}).items():
-            assert is_usable_credential_value(value), (
+            assert is_usable_credential_value(value, variable), (
                 f"{name}: {variable} is passed as the literal text {value}"
             )
         arguments = _pmcp_arguments(server)

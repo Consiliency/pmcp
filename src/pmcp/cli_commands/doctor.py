@@ -100,7 +100,7 @@ async def probe_eligible_target(
             server is not None
             and requires_credential(server, child_env=effective.env)
             and not is_usable_credential_value(
-                (effective.env or {}).get(server.env_var or "")
+                (effective.env or {}).get(server.env_var or ""), server.env_var or ""
             )
         ):
             return ProbeReport(config.name, "stdio", reason="credential_unavailable")
@@ -453,7 +453,19 @@ def collect_config_entry_diagnostics(
         config_source_unusable,
         load_config_sources,
         load_configs,
+        load_disabled_auto_start,
+        load_enabled_auto_start,
+        load_provisioned_registry,
     )
+    from pmcp.env_store import CredentialUnavailableError, credential_value
+    from pmcp.manifest.loader import credential_lookup_keys
+    from pmcp.secret_refs import url_failure
+
+    def stored(key: str) -> bool:
+        try:
+            return bool(credential_value(key, root=project_root))
+        except CredentialUnavailableError:
+            return False
 
     checks: list[tuple[str, str, str]] = []
     for source in load_config_sources(
@@ -491,9 +503,22 @@ def collect_config_entry_diagnostics(
                 )
             )
     held: dict[str, list[str]] = {}
-    for config in load_configs(
+    configs = load_configs(
         project_root=project_root, custom_config_path=custom_config_path
-    ):
+    )
+    # A catalog server without an address: said only to somebody who uses it.
+    used = set(load_provisioned_registry()) | (
+        load_enabled_auto_start(project_root, custom_config_path=custom_config_path)
+        - load_disabled_auto_start(project_root, custom_config_path=custom_config_path)
+    )
+    own = {config.name for config in configs}
+    for name, server in _manifest_servers(project_root).items():
+        reason = url_failure(server.url)
+        if reason is None or name in own:
+            continue
+        if name in used or any(map(stored, credential_lookup_keys(server))):
+            held[name] = [reason, _manifest_name(name)]
+    for config in configs:
         reason = config.credential_unavailable
         if reason in HELD_NAME_REASONS:
             # One unreadable file holds many names, for one reason.
@@ -912,13 +937,13 @@ def collect_credential_sources(
     from pmcp.env_store import (
         CredentialUnavailableError,
         TenantStoreNames,
+        credential_as_set,
         credential_layers,
-        credential_value_sourced,
     )
     from pmcp.manifest.loader import (
         credential_lookup_keys,
+        is_usable_credential_value,
         own_overlay_key,
-        usable_lookup,
     )
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
@@ -934,7 +959,7 @@ def collect_credential_sources(
             continue
         for key in credential_lookup_keys(server):
             try:
-                value = credential_value_sourced(key, root=project_root)
+                value = credential_as_set(key, root=project_root)
             except CredentialUnavailableError as exc:
                 level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads
@@ -953,7 +978,7 @@ def collect_credential_sources(
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
                 level = "ok"
-                if usable_lookup(server, value) is None:
+                if not is_usable_credential_value(value, key):
                     level = "warn"
                     what = "blank or an unfilled placeholder, which is no key"
                 elif not _reference_shaped(value):
@@ -984,7 +1009,8 @@ def collect_credential_sources(
                     f"{_manifest_name(name)}: {plain_name(key)} from {where}: {what}.",
                 )
             )
-            break
+            if level != "warn":  # the lookup goes on after what is no key
+                break
     return checks
 
 

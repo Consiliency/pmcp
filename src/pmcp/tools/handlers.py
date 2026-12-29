@@ -99,7 +99,6 @@ from pmcp.config.loader import (
     load_disabled_auto_start,
     load_enabled_auto_start,
     load_provisioned_registry,
-    looked_up_key_is_usable,
     manifest_headers_in_use,
     manifest_server_to_config,
     own_key,
@@ -132,6 +131,7 @@ from pmcp.home_identity import (
 )
 from pmcp.env_store import (
     CredentialUnavailableError,
+    TenantStoreNames,
     bind_project_root,
     check_store_write,
     child_process_env,
@@ -337,6 +337,7 @@ from pmcp.manifest.loader import (
     credential_storage_key,
     found_server_keys,
     generic_env_var,
+    is_usable_config_value,
     is_usable_credential_value,
     markings,
     operator_key,
@@ -352,6 +353,7 @@ from pmcp.secret_refs import (
     resolve_spawn_env,
     spawn_plan,
     static_failure,
+    url_failure,
 )
 from pmcp.secret_registry import (
     redact_registered,
@@ -2514,8 +2516,8 @@ class GatewayTools:
                     candidate_type="server",
                     relevance_score=min(1.0, score),
                     requires_api_key=requires_api_key,
-                    api_key_available=self._server_key_available(
-                        name, self._auth_env_options(name, env_var)
+                    api_key_available=self._check_any_api_key_available(
+                        self._auth_env_options(name, env_var)
                     ),
                     env_var=env_var,
                     env_instructions=env_instructions,
@@ -5061,19 +5063,8 @@ class GatewayTools:
             )
         ]
         return isinstance(run, LocalMcpServerConfig) and any(
-            is_usable_credential_value((run.env or {}).get(name)) for name in own
+            is_usable_config_value((run.env or {}).get(name)) for name in own
         )
-
-    def _server_key_available(self, server_name: str, env_vars: list[str]) -> bool:
-        """:meth:`_check_any_api_key_available` for *server_name*, whose key is
-        no blank or placeholder if it has a generic variable. Never raises."""
-        if not self._check_any_api_key_available(env_vars):
-            return False
-        server = self._read_manifest().get_server(server_name)
-        try:
-            return looked_up_key_is_usable(server, self._project_root)
-        except CredentialUnavailableError:
-            return False
 
     @staticmethod
     def _package_key_gap(
@@ -5140,11 +5131,15 @@ class GatewayTools:
         )
 
     def _hidden_key_hint(self, server_name: str) -> str:
-        """Said where a server with a generic variable has no key, and a value in
-        pmcp's own environment, which is none, hides one that is set below it."""
+        """Said where a server has no key, and a value in pmcp's own environment,
+        which is none, hides one that is set below it."""
         server = self._read_manifest().get_server(server_name)
-        for key in credential_lookup_keys(server) if markings(server) else ():
-            first, *hidden = credential_layers(key, root=self._project_root) or [""]
+        for key in credential_lookup_keys(server):
+            # Only a remote server's header is ever answered from a tenant's store.
+            tenants = None if getattr(server, "url", None) else TenantStoreNames()
+            first, *hidden = credential_layers(
+                key, root=self._project_root, tenants=tenants
+            ) or [""]
             if hidden and first.startswith("environment"):
                 return (
                     f". {key} is set in pmcp's own environment (or ~/.env) to a "
@@ -5208,13 +5203,13 @@ class GatewayTools:
             and configured.config.env
         ):
             for key in child_names:
-                if is_usable_credential_value(configured.config.env.get(key)):
+                if is_usable_config_value(configured.config.env.get(key)):
                     return None
 
         unavailable = self._credential_unavailable_reason(auth_env_options)
         if unavailable is not None:
             return (manifest_server, auth_env_options, unavailable)
-        if self._server_key_available(server_name, auth_env_options):
+        if self._check_any_api_key_available(auth_env_options):
             return None
 
         return (manifest_server, auth_env_options, None)
@@ -5669,7 +5664,7 @@ class GatewayTools:
         for key in self._auth_env_options(entry.name, env_var):
             if key not in availability_keys:
                 availability_keys.append(key)
-        available = self._server_key_available(entry.name, availability_keys)
+        available = self._check_any_api_key_available(availability_keys)
         if catalog_entry is None and package_registry(package) == "npm" and package:
             # Registered, it gets only what is stored for its package.
             try:
@@ -6113,7 +6108,9 @@ class GatewayTools:
                 auth_env_options = self._auth_env_options(
                     server_name, server_config.env_var
                 )
-                unavailable = self._credential_unavailable_reason(auth_env_options)
+                unavailable = url_failure(
+                    server_config.url
+                ) or self._credential_unavailable_reason(auth_env_options)
                 if unavailable is not None:
                     if action != "disconnect":
                         return (
@@ -6126,8 +6123,8 @@ class GatewayTools:
                             ),
                             source,
                         )
-                elif action != "disconnect" and not self._server_key_available(
-                    server_name, auth_env_options
+                elif action != "disconnect" and not self._check_any_api_key_available(
+                    auth_env_options
                 ):
                     # Disconnect is exempt, as it is from the typed failure
                     # above (Consiliency/pmcp#489 round 1, GROK-B1).
@@ -6830,8 +6827,8 @@ class GatewayTools:
             requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
                 name_match, manifest, configured_servers
             )
-            api_key_available = self._server_key_available(
-                name_match, self._auth_env_options(name_match, env_var)
+            api_key_available = self._check_any_api_key_available(
+                self._auth_env_options(name_match, env_var)
             )
             candidate = CapabilityCandidate(
                 name=name_match,
@@ -6926,8 +6923,8 @@ class GatewayTools:
                         scfg.name, manifest, configured_servers
                     )
                 )
-                api_key_available = self._server_key_available(
-                    scfg.name, self._auth_env_options(scfg.name, env_var)
+                api_key_available = self._check_any_api_key_available(
+                    self._auth_env_options(scfg.name, env_var)
                 )
                 category_candidate = CapabilityCandidate(
                     name=scfg.name,
@@ -7069,8 +7066,8 @@ class GatewayTools:
         requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
             server_name, manifest, configured_servers
         )
-        api_key_available = self._server_key_available(
-            server_name, self._auth_env_options(server_name, env_var)
+        api_key_available = self._check_any_api_key_available(
+            self._auth_env_options(server_name, env_var)
         )
         return CapabilityResolution(
             status="candidates",
@@ -7234,6 +7231,7 @@ class GatewayTools:
                     message=(
                         f"Server '{server_name}' requires authentication. "
                         f"Set one of: {', '.join(auth_env_options)}"
+                        f"{self._hidden_key_hint(server_name)}"
                     ),
                     needs_api_key=True,
                     env_var=credential_name(manifest_server),
@@ -7405,12 +7403,14 @@ class GatewayTools:
             auth_env_options = self._auth_env_options(
                 server_name, server_config.env_var
             )
-            unavailable = self._credential_unavailable_reason(auth_env_options)
+            unavailable = url_failure(
+                server_config.url
+            ) or self._credential_unavailable_reason(auth_env_options)
             if unavailable is not None:
                 return self._credential_unavailable_provision_output(
                     server_name, unavailable
                 )
-            if not self._server_key_available(server_name, auth_env_options):
+            if not self._check_any_api_key_available(auth_env_options):
                 return ProvisionOutput(
                     ok=False,
                     server=server_name,
@@ -7418,6 +7418,7 @@ class GatewayTools:
                     message=(
                         f"Server '{server_name}' requires authentication. "
                         f"Set one of: {', '.join(auth_env_options)}"
+                        f"{self._hidden_key_hint(server_name)}"
                     ),
                     needs_api_key=True,
                     env_var=credential_name(server_config),
@@ -7439,7 +7440,10 @@ class GatewayTools:
                 resolved_config = manifest_server_to_config(
                     server_config, self._project_root
                 )
-                unavailable = self._unavailable_remote_header_reason(resolved_config)
+                unavailable = (
+                    resolved_config.credential_unavailable
+                    or self._unavailable_remote_header_reason(resolved_config)
+                )
                 if unavailable is not None:
                     return self._credential_unavailable_provision_output(
                         server_name, unavailable
@@ -7969,13 +7973,16 @@ class GatewayTools:
                 env_var=env_var,
             )
 
-        if "${" in parsed.credential:
+        expands = "${" in parsed.credential
+        if expands or not is_usable_credential_value(parsed.credential, env_var):
             # The store is loaded with python-dotenv's expansion, so a stored
             # `${GITHUB_TOKEN}` would become the operator's secret under this
             # server's name at the next start. Value-free refusal.
-            message = (
-                f"Refusing to store {env_var}: the value contains '${{', which "
-                "pmcp would expand from your environment when it loads the store."
+            message = f"Refusing to store {env_var}: " + (
+                "the value contains '${', which pmcp would expand from your "
+                "environment when it loads the store."
+                if expands
+                else "the value is blank or an unfilled placeholder, which is no key."
             )
             self._audit(
                 method="gateway.auth_connect",
@@ -8206,7 +8213,7 @@ class GatewayTools:
         if (
             is_reference_shaped(credential)
             or "${" in credential
-            or not is_usable_credential_value(credential)
+            or not is_usable_credential_value(credential, variable)
         ):
             return refuse(
                 f"Refusing to store {variable}: a server that was found and registered "

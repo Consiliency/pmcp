@@ -808,7 +808,9 @@ def test_the_command_refuses_another_package_scope_or_name(
     assert not box.store_path.exists()
 
 
-@pytest.mark.parametrize("value", ["op://vault/item/field", "a${HOME}", "", "$TOKEN"])
+@pytest.mark.parametrize(
+    "value", ["op://vault/item/field", "a${HOME}", "", "$ACME_TOKEN"]
+)
 def test_the_command_refuses_a_value_that_is_no_key(
     box: Box, capsys: pytest.CaptureFixture[str], value: str
 ) -> None:

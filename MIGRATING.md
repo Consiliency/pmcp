@@ -1966,7 +1966,7 @@ send a message to every follower of your account.
 - **An empty value or a placeholder that you export or store** as `SQUARE_ACCESS_TOKEN` or
   `LINE_CHANNEL_ACCESS_TOKEN` is no key either: pmcp asks for the key. Up to 4.0.1 a placeholder
   counted. An exported one hides a stored key, so remove it from the environment pmcp starts in.
-  `gateway.connect_server` says so.
+  `gateway.connect_server` says so. The same goes for the key of every other server.
 - **A project's overlay cannot give or choose the key.** pmcp ignores a key for these two servers
   in the `.pmcp/manifest.yaml` of a project, in whatever form, also after you approve the file and
   also if you have no key. It logs a warning. Up to 4.0.1 such a key was used. An approved overlay

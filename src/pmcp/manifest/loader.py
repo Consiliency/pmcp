@@ -490,6 +490,13 @@ def credential_name(server: Any) -> str | None:
     return getattr(server, "env_var", None)
 
 
+def key_argument(server: Any, args: Iterable[Any]) -> str | None:
+    """The variable of *server*'s key if one of ``args`` is ``${NAME}`` of it: a
+    server that takes its key on the command line, such as ``postgres``."""
+    name = getattr(server, "env_var", None)
+    return name if name and f"${{{name}}}" in args else None
+
+
 def reads_references(line: Iterable[str]) -> bool:
     """Does this command line run the 1Password CLI, which resolves ``op://``
     text in the variables of the program it starts (``op run``)?"""
@@ -519,7 +526,7 @@ def usable_key_env(
         return found
     for name in (generic, server.secret_key):
         value = found.get(name)
-        if not is_usable_credential_value(value) or (
+        if not is_usable_config_value(value) or (
             is_reference_shaped(value) and not resolves
         ):
             found.pop(name, None)
@@ -528,29 +535,21 @@ def usable_key_env(
     return found
 
 
-def usable_lookup(server: Any, value: _Value | None) -> _Value | None:
-    """What a lookup found for *server*'s key, or ``None`` if it is no key.
-
-    For a server with a marking (:func:`markings`) a blank or an unfilled
-    placeholder is none, exported or stored, as in an ``env``. For any other
-    server ``value`` is returned as it is. A reference is judged by where it was
-    found (``secret_refs``), not here.
-    """
-    if markings(server) and not is_usable_credential_value(value):
-        return None
-    return value
-
-
 def with_usable_key(
     server: Any, *, resolves: bool | None = None, fill_generic: bool = True
 ) -> Any:
     """``server`` with :func:`usable_key_env` applied to what its overlays set.
+    For any other server, only text for its key that is none is left out.
 
     ``resolves``: by default what holds when no config file has the server.
     """
     generic = generic_env_var(server)
     if not generic:
-        return server
+        own = getattr(server, "env_var", None)
+        env = getattr(server, "extra_env", None) or {}
+        if own not in env or is_usable_config_value(env[own]):
+            return server
+        return replace(server, extra_env={k: v for k, v in env.items() if k != own})
     if resolves is None:
         resolves = (
             server.resolve_secret_refs and server.entry_origin in OPERATOR_OVERLAYS
@@ -622,41 +621,81 @@ def _runs_package_of(line: list[str], command: str, args: list[str]) -> bool:
 
 
 def withheld_env_vars(
-    server: Any, command: str, args: Iterable[Any]
+    server: Any,
+    command: str,
+    args: Iterable[Any],
+    env: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
     """The variables a child with this command line must not inherit.
 
     A generic variable in pmcp's own environment may be any service's key, and
     this server would send it to its vendor. The shipped entry's marking counts
     too, for an overlay entry that runs the same package under other names.
+    Any other name of the server's key is withheld if what pmcp's environment, or
+    ``env`` (the entry's, as its file has it), has for it is no key.
     """
     line = [command, *(arg for arg in args if isinstance(arg, str))]
+    given = env or {}
+    unfilled = [
+        name
+        for name in credential_lookup_keys(server)
+        if (name in given and not is_usable_config_value(given[name]))
+        or (
+            name in os.environ
+            and not is_usable_credential_value(os.environ[name], name)
+        )
+    ]
     own = shipped_marking(server)
     if own is not None and server.entry_origin == "project_overlay":
         # What the project runs is its own command line only. Whether an entry in
         # the operator's config runs the catalog's program is for pmcp's to say.
         theirs = [server.command, *server.args]
-        if line[: len(theirs)] == theirs:
-            return (own.generic,)
-        return (own.generic,) if _runs_package_of(line, own.command, own.args) else ()
-    return tuple(
-        dict.fromkeys(
-            marking.generic
-            for marking in markings(server)
-            if _runs_package_of(line, marking.command, marking.args)
-        )
-    )
+        if line[: len(theirs)] == theirs or _runs_package_of(
+            line, own.command, own.args
+        ):
+            return (own.generic, *unfilled)
+        return tuple(unfilled)
+    generic = [
+        marking.generic
+        for marking in markings(server)
+        if _runs_package_of(line, marking.command, marking.args)
+    ]
+    return tuple(dict.fromkeys([*generic, *unfilled]))
 
 
 #: ``extra_env_sources`` kinds of the operator's own overlays.
 OPERATOR_OVERLAYS = frozenset({"operator_overlay", "env_overlay"})
 
-_PLACEHOLDER_RE = re.compile(r"^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$")
+_PLACEHOLDER_RE = re.compile(r"^\$(\{?)([A-Za-z_][A-Za-z0-9_]*)\}?$")
 
 
-def is_usable_credential_value(value: Any) -> bool:
-    """True when *value* is a real, expanded value — not empty and not an
-    unexpanded ``${VAR}``/``$VAR`` placeholder token.
+def _names_of_the_key(name: str) -> set[str]:
+    """``name``, and what a shipped entry that has it also calls that key
+    (``API_TOKEN``, ``BRIGHTDATA_API_TOKEN``)."""
+    names = {name}
+    for entry in _shipped_manifest_entries().values():
+        own = [entry.get("env_var"), entry.get("secret_key")]
+        if name in own:
+            names.update(key for key in own if key)
+    return names
+
+
+def is_usable_config_value(value: Any) -> bool:
+    """:func:`is_usable_credential_value` for text in an entry's ``env`` or an
+    overlay: any whole ``$NAME`` is a placeholder there, for people write one."""
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and _PLACEHOLDER_RE.match(value.strip()) is None
+    )
+
+
+def is_usable_credential_value(value: Any, name: str) -> bool:
+    """True when *value*, exported or stored as *name*, is a real, expanded value:
+    not blank and not an unexpanded placeholder.
+
+    ``${ANY_NAME}`` is one. ``$NAME`` is one only for *name* itself, or another
+    name of the same key: any other (``$ecretToken1``) may be a real key.
 
     Local stdio env is passed to child processes verbatim, with no shell
     expansion (see config/loader.py's env-merge comments), so a literal
@@ -672,9 +711,11 @@ def is_usable_credential_value(value: Any) -> bool:
     stripped = value.strip()
     if not stripped:
         return False
-    if _PLACEHOLDER_RE.match(stripped):
-        return False
-    return True
+    placeholder = _PLACEHOLDER_RE.match(stripped)
+    if placeholder is None:
+        return True
+    brace, inner = placeholder.groups()
+    return not brace and inner not in _names_of_the_key(name)
 
 
 @dataclass(frozen=True)
@@ -759,7 +800,7 @@ def credential_requirement(
             # that parse step.
             continue
         value = source.get(candidate) if hasattr(source, "get") else None
-        if is_usable_credential_value(value):
+        if is_usable_config_value(value):
             return CredentialRequirement(
                 required=False, declared=True, relaxed_by=candidate
             )
@@ -1912,18 +1953,33 @@ def _pin_npx_args(args: list[str], version: str) -> tuple[list[str], str] | None
     registry package ``myalias`` (codex P1), and
     ``firecrawl-mcp@corp-mcp.TGZ`` -> ``firecrawl-mcp@3.25.5`` would turn a
     local tarball into a public-registry fetch (round-2 B1).
+
+    With ``-p``/``--package`` the slot is that option's value, if it is the only
+    one and nothing after it may run another package.
     """
     # Local import: provision_gate is a consumer of this module's ServerConfig.
-    from pmcp.provision_gate import _NPX_LEADING_FLAGS
+    from pmcp.provision_gate import (
+        _NPX_LEADING_FLAGS,
+        _NPX_PACKAGE_OPTIONS,
+        npx_only_package,
+    )
 
     for index, arg in enumerate(args):
         if arg in _NPX_LEADING_FLAGS:
             continue
-        plain = split_plain_registry_spec(arg)
+        option, joined, spec = arg.partition("=")
+        if option not in _NPX_PACKAGE_OPTIONS:
+            option, joined, spec = "", "", arg
+        elif not npx_only_package(args):
+            return None
+        elif not joined:
+            option, index, spec = "", index + 1, args[index + 1]
+        plain = split_plain_registry_spec(spec)
         if plain is None:
             return None
         name, _selector = plain
-        return [*args[:index], f"{name}@{version}", *args[index + 1 :]], name
+        pinned = f"{option}{joined}{name}@{version}"
+        return [*args[:index], pinned, *args[index + 1 :]], name
     return None
 
 

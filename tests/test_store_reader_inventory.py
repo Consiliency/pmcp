@@ -833,6 +833,10 @@ NOT_A_CREDENTIAL_LOOKUP = {
         "credential_value is dropped at load (Consiliency/pmcp#342); the value "
         "is discarded"
     ),
+    ("pmcp.manifest.loader", "withheld_env_vars"): (
+        "finds the names a child would inherit with a blank or a placeholder in "
+        "them, to leave them out; the value is discarded"
+    ),
     ("pmcp.server", "_env_int"): (
         "reads a pmcp tuning variable by the name its caller passes; the "
         "classification inventory sees each call's literal"

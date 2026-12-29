@@ -33,6 +33,7 @@ from pmcp.credential_state import (
     ENTRY_UNUSABLE,
     HELD_NAME_REASONS,
     OVERLAY_REFERENCE_UNUSED,
+    URL_NOT_SET,
     CredentialUnavailableError,
     with_next_step,
 )
@@ -1510,7 +1511,8 @@ def _settle_own_key(
         and is_usable_credential_value(
             sanitized_subprocess_env(None, resolve_project_root(project_root)).get(
                 generic
-            )
+            ),
+            generic,
         )
     )
     # Another program may resolve a reference itself: that is its own value.
@@ -1611,8 +1613,7 @@ def _merge_manifest_defaults(
     if manifest_server and manifest_server.env_var:
         from pmcp.manifest.loader import (
             credential_lookup_keys,
-            is_usable_credential_value,
-            usable_lookup,
+            is_usable_config_value,
         )
 
         env_var = manifest_server.env_var
@@ -1627,13 +1628,18 @@ def _merge_manifest_defaults(
         # `_configured_credential_lookup`, or the child gets a value here that
         # they count as none.
         if fills is None:
-            fills = () if is_usable_credential_value(existing) else (env_var,)
+            fills = () if is_usable_config_value(existing) else (env_var,)
+            if fills and existing is not None:  # no key: the child gets none of it
+                merged = merged.model_copy()
+                merged.env = {
+                    k: v for k, v in (merged.env or {}).items() if k != env_var
+                }
         if fills:
             for lookup_key in credential_lookup_keys(manifest_server):
                 # ``env_lookup``: the credential lookup of the project this
                 # config is loaded for (Consiliency/pmcp#372 round 9), as
                 # _manifest_server_to_config takes one.
-                value = usable_lookup(manifest_server, env_lookup(lookup_key))
+                value = env_lookup(lookup_key)
                 if value:
                     if merged is config:
                         merged = config.model_copy(deep=True)
@@ -1889,10 +1895,11 @@ def load_configs(
                 resolve_secret_refs=opted_in,
                 trust_tool_hints=trusted_hints,
                 withheld_env=withheld_env_vars(
-                    listed, local_merged.command, local_merged.args
+                    listed, local_merged.command, local_merged.args, normalized.env
                 )
                 if listed is not None
                 else (),
+                key_argument=_key_argument(listed, local_merged.args),
             )
             if entry.credential_unavailable is None:
                 entry.credential_unavailable = _static_reference_failure(entry)
@@ -1914,6 +1921,7 @@ def load_configs(
             auth_check_refused=_refused_auth_check(name, config),
             trust_tool_hints=trusted_hints,
         )
+        entry.credential_unavailable = _static_reference_failure(entry)
         listed = manifest_servers.get(name) if manifest_servers else None
         if listed is not None:
             _add_manifest_headers(listed, entry)
@@ -2449,29 +2457,6 @@ def _credential_value_for(root: Path | None) -> Callable[[str], str | None]:
     return lookup
 
 
-def looked_up_key_is_usable(server: Any, project_root: Path | None) -> bool:
-    """``False`` if all that the lookup finds for *server*'s key is no key
-    (``manifest.loader.usable_lookup``): the first usable value is the key, as at
-    a start. For a gate that asked by name whether there is any value. Raises
-    :class:`CredentialUnavailableError`."""
-    from pmcp.manifest.loader import (
-        credential_lookup_keys,
-        markings,
-        usable_lookup,
-    )
-
-    if not markings(server):
-        return True
-    find = _credential_value_for(project_root)
-    found = False
-    for key in credential_lookup_keys(server):
-        if value := find(key):
-            if usable_lookup(server, value):
-                return True
-            found = True
-    return not found
-
-
 def _manifest_server_to_config(
     server: "ManifestServerConfig",
     env_lookup: Callable[[str], str | None],
@@ -2480,7 +2465,6 @@ def _manifest_server_to_config(
     from pmcp.manifest.loader import (
         found_server_keys,
         own_overlay_key,
-        usable_lookup,
         with_usable_key,
         withheld_env_vars,
     )
@@ -2501,8 +2485,7 @@ def _manifest_server_to_config(
         from pmcp.manifest.loader import (
             credential_lookup_keys,
             generic_env_var,
-            is_usable_credential_value,
-            markings,
+            is_usable_config_value,
             requires_credential,
         )
 
@@ -2511,20 +2494,19 @@ def _manifest_server_to_config(
         lookup = CredentialLookup(
             tuple(credential_lookup_keys(server)),
             required=requires_credential(server)
-            and (bool(server.url) or not is_usable_credential_value(own)),
+            and (bool(server.url) or not is_usable_config_value(own)),
             auth_check=None if server.url else manifest_auth_check(server),
             env_vars=(server.env_var,) if generic_env_var(server) else (),
-            only_usable=bool(markings(server)),
         )
         # Kept for when a stored key, which wins over it, is deleted.
         set_by = (getattr(server, "extra_env_sources", None) or {}).get(server.env_var)
-        if set_by in _OPERATOR_MANIFEST_ORIGINS and is_usable_credential_value(own):
+        if set_by in _OPERATOR_MANIFEST_ORIGINS and is_usable_config_value(own):
             fallback = CredentialFallback(SecretStr(str(own)), set_by)
     if server.url:
         remote_type = server.transport
         if remote_type == "local":
             remote_type = "streamable-http"
-        return ResolvedServerConfig(
+        remote = ResolvedServerConfig(
             name=server.name,
             source="manifest",
             risk=server.risk,
@@ -2545,6 +2527,8 @@ def _manifest_server_to_config(
                 supports_url_elicitation=server.supports_url_elicitation,
             ),
         )
+        remote.credential_unavailable = _static_reference_failure(remote)
+        return remote
 
     # Declared non-secret vars first (e.g. a self-hosted base URL from the
     # manifest or an overlay `server_env` patch), then the credential on top so
@@ -2574,7 +2558,7 @@ def _manifest_server_to_config(
         credential_sources.update(dict.fromkeys(values, "discovered"))
     elif server.env_var and lookup is not None:
         for lookup_key in lookup.keys:
-            env_value = usable_lookup(server, env_lookup(lookup_key))
+            env_value = env_lookup(lookup_key)
             if env_value:
                 env[server.env_var] = str(env_value)
                 credential_sources[server.env_var] = consumer_source_kind(
@@ -2599,6 +2583,7 @@ def _manifest_server_to_config(
         resolve_secret_refs=opted_in,
         withheld_env=withheld_env_vars(server, server.command, server.args),
         found=found_keys is not None,
+        key_argument=_key_argument(server, server.args),
     )
     if looked_up and lookup is not None:
         resolved.auth_check = lookup.auth_check
@@ -2684,8 +2669,7 @@ def _configured_credential_lookup(
         return None
     from pmcp.manifest.loader import (
         credential_lookup_keys,
-        is_usable_credential_value,
-        markings,
+        is_usable_config_value,
     )
 
     env_var = manifest_server.env_var
@@ -2698,11 +2682,11 @@ def _configured_credential_lookup(
         if f"extra_env:{env_var}" in (merge_sources or {})
         else own_env.get(env_var)
     )
-    if is_usable_credential_value(value) if fills is None else not fills:
+    if is_usable_config_value(value) if fills is None else not fills:
         return None
     required = (
         configured_requires_credential(manifest_server, entry, own_key_counts=False)
-        and not any(is_usable_credential_value(own_env.get(key)) for key in keys)
+        and not any(is_usable_config_value(own_env.get(key)) for key in keys)
         and _runs_the_manifests_server(manifest_server, entry)
     )
     if not isinstance(entry.config, LocalMcpServerConfig):
@@ -2715,7 +2699,6 @@ def _configured_credential_lookup(
             manifest_server, entry.config, {env_var: "unknown"}
         ),
         env_vars=fills or (),
-        only_usable=bool(markings(manifest_server)),
     )
 
 
@@ -2769,7 +2752,7 @@ def _runs_the_manifests_server(
     from pmcp.manifest.loader import (
         credential_lookup_keys,
         generic_env_var,
-        is_usable_credential_value,
+        is_usable_config_value,
     )
 
     entry = configured.config
@@ -2791,7 +2774,7 @@ def _runs_the_manifests_server(
     # The manifest's own values are merged into the entry's env at load.
     known = credential_lookup_keys(manifest_server)
     return not any(
-        is_usable_credential_value(value)
+        is_usable_config_value(value)
         for key, value in (entry.env or {}).items()
         if key not in known and manifest_server.extra_env.get(key) != value
     )
@@ -2863,8 +2846,6 @@ def with_current_credential(
     A server that an agent found has one only if every key it asks for is stored.
     Raises :class:`CredentialUnavailableError` when a store cannot be read.
     """
-    from pmcp.manifest.loader import is_usable_credential_value
-
     lookup = config.credential_lookup
     config = config.model_copy()  # shallow: only replace its attributes
     value: str | None = None
@@ -2885,11 +2866,10 @@ def with_current_credential(
         return config, len(values) == len(lookup.env_vars)
     if lookup is not None:
         find = _credential_value_for(project_root)
-        for key in lookup.keys:  # as ``manifest.loader.usable_lookup``
+        for key in lookup.keys:
             value = find(key) or None
-            if value and (not lookup.only_usable or is_usable_credential_value(value)):
+            if value:
                 break
-            value = None
         if isinstance(config.config, LocalMcpServerConfig):
             env_var = lookup.fills[0]
             env = {**(config.config.env or {})}
@@ -2991,6 +2971,14 @@ def _configured_credential_sources(
     return sources
 
 
+def _key_argument(
+    server: "ManifestServerConfig | None", args: Sequence[str]
+) -> str | None:
+    from pmcp.manifest.loader import key_argument
+
+    return key_argument(server, args)
+
+
 def _static_reference_failure(config: ResolvedServerConfig) -> str | None:
     from pmcp.secret_refs import static_failure
 
@@ -3059,7 +3047,7 @@ def configured_requires_credential(
     """
     from pmcp.manifest.loader import (
         generic_env_var,
-        is_usable_credential_value,
+        is_usable_config_value,
         requires_credential,
     )
 
@@ -3068,7 +3056,7 @@ def configured_requires_credential(
         own_key_counts
         and generic
         and config.credential_lookup is None
-        and is_usable_credential_value((_local_env(config) or {}).get(generic))
+        and is_usable_config_value((_local_env(config) or {}).get(generic))
     ):
         return False
     if isinstance(config.config, RemoteMcpServerConfig):
@@ -3085,13 +3073,13 @@ def own_key(
     """What a local entry, or the operator's overlay, itself sets for the variable
     the server reads at run time. It wins over every store. A value under the
     storage name only is none: the server never reads that one."""
-    from pmcp.manifest.loader import is_usable_credential_value
+    from pmcp.manifest.loader import is_usable_config_value
 
-    env_var = manifest_server.env_var
-    value = (_local_env(config) or {}).get(env_var or "")
+    env_var = manifest_server.env_var or ""
+    value = (_local_env(config) or {}).get(env_var)
     # A value without a source, or with one of these, was not looked up.
-    source = config.credential_sources.get(env_var or "", "shipped_manifest")
-    if is_usable_credential_value(value) and source in _DEFINITION_KINDS:
+    source = config.credential_sources.get(env_var, "shipped_manifest")
+    if is_usable_config_value(value) and source in _DEFINITION_KINDS:
         return value
     return None
 
@@ -3141,6 +3129,7 @@ def _is_plain_mcp_remote(
         for name in run.env or {}
         if config.credential_sources.get(name, "shipped_manifest") in _DEFINITION_KINDS
     ]
+    own_env += config.withheld_env  # named there, but with text that is no key
     package = _run_package(run.args) if run.command == "npx" else run.command
     return package == "mcp-remote" and not any(
         name in text
@@ -3321,7 +3310,11 @@ def resolve_startup_configs(
             )
             classified_names.add(config.name)
 
-        if config.credential_unavailable is not None:
+        if config.credential_unavailable is not None and (
+            eager
+            or source == "configured"
+            or config.credential_unavailable != URL_NOT_SET
+        ):  # a catalog server without an address that nobody asked for stays lazy
             skip_unavailable(
                 config.credential_unavailable,
                 # No key helps an entry that has to be edited.
@@ -3340,7 +3333,7 @@ def resolve_startup_configs(
             from pmcp.manifest.loader import (
                 child_credential_names,
                 credential_lookup_keys,
-                is_usable_credential_value,
+                is_usable_config_value,
             )
 
             env_var = credential_name(manifest_server)
@@ -3369,7 +3362,7 @@ def resolve_startup_configs(
             if source == "configured":
                 own_env = _local_env(config) or {}
                 auth_available = any(
-                    is_usable_credential_value(own_env.get(key))
+                    is_usable_config_value(own_env.get(key))
                     for key in child_credential_names(manifest_server)
                 )
             own = config.credential_lookup
@@ -3385,9 +3378,7 @@ def resolve_startup_configs(
             if not auth_available:
                 for key in lookup_keys:
                     try:
-                        if is_auth_available(key) and looked_up_key_is_usable(
-                            manifest_server, project_root
-                        ):
+                        if is_auth_available(key):
                             auth_available = True
                             break
                     except CredentialUnavailableError as exc:

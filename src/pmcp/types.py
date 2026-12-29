@@ -124,7 +124,7 @@ DEFAULT_AUTH_STATE_SEMANTICS: dict[AuthState, AuthStateSemanticsInfo] = {
             "read), and starts nothing without the credential or with a fallback "
             "value; or the server's MCP config entry cannot be used "
             "(command_required, entry_unusable, config_unreadable, "
-            "overlay_reference_unused), and nothing "
+            "overlay_reference_unused, url_not_set), and nothing "
             "else is started under its name."
         ),
         primary_next_action=(
@@ -631,9 +631,6 @@ class CredentialLookup:
     #: The child's variables that get the value, first the one the server
     #: reads. Empty: that variable is the last of ``keys``.
     env_vars: tuple[str, ...] = ()
-    #: A blank or an unfilled placeholder that is found is no key
-    #: (``manifest.loader.usable_lookup``).
-    only_usable: bool = False
     #: The npm package of a server that an agent found. Then each of
     #: ``env_vars`` gets the value stored for this package, and is needed.
     package: str | None = None
@@ -723,6 +720,10 @@ class ResolvedServerConfig(BaseModel):
     #: An agent found and registered this server: its process inherits no key
     #: (``env_store.sanitized_subprocess_env``). Not serialized.
     found: bool = Field(default=False, exclude=True)
+    #: The variable of the server's own key when an argument is ``${NAME}`` of it:
+    #: the spawn puts the value there (``manifest.installer.spawn_argv``), and
+    #: ``config.args`` keeps the name. Not serialized.
+    key_argument: str | None = Field(default=None, exclude=True)
     # Loader-derived authority bound to this effective operator definition.
     trust_tool_hints: bool = Field(default=False, exclude=True, strict=True)
     #: This entry's modern-peer opt-in, parsed by the loader from an operator

@@ -405,6 +405,16 @@ def _consumers(
             for _check, _status, message in collect_credential_sources(p)
         )
 
+    def doctor_entries(p: Path | None) -> object:
+        from pmcp.cli_commands.doctor import collect_config_entry_diagnostics
+
+        monkeypatch.delenv("DATABRICKS_TOKEN", raising=False)
+        (roots["b"] / ".env.pmcp").write_text("DATABRICKS_TOKEN=x\n")
+        return any(
+            "databricks" in message and "url_not_set" in message
+            for _check, _status, message in collect_config_entry_diagnostics(p)
+        )
+
     def modern_credential(p: Path | None) -> object:
         # The modern peer's credential (v14 MODERN M1) comes from operator
         # sources only -- the environment and the user store, never a
@@ -484,6 +494,7 @@ def _consumers(
         "credential_lookup": lookup,
         "doctor credentials": doctor_credentials,
         "doctor sources": doctor_sources,
+        "doctor entries": doctor_entries,
     }
 
 
@@ -508,6 +519,7 @@ B_ANSWERS: dict[str, object] = {
     "credential_lookup": "from-b",
     "doctor credentials": True,
     "doctor sources": True,
+    "doctor entries": True,
 }
 
 #: Consumers whose project is the one their caller names, never an implicit
@@ -591,11 +603,13 @@ def test_the_grid_covers_every_consumer_in_the_inventory() -> None:
                     if called in (
                         "credential_value",
                         "credential_value_sourced",
+                        "credential_as_set",
                         "credential_lookup",
                     ):
                         consumers.add(f"{module}:{name}")
-    # The gate itself delegates to its provenance variant: not a consumer.
+    # The gate itself delegates to its provenance variants: not a consumer.
     consumers.discard("pmcp.env_store:credential_value")
+    consumers.discard("pmcp.env_store:credential_value_sourced")
     assert consumers == set(GRID_COVERAGE)
 
 
@@ -616,6 +630,7 @@ GRID_COVERAGE = {
     "pmcp.env_store:credential_unavailable_reason": "lifecycle connect",
     "pmcp.cli_commands.doctor:collect_credential_diagnostics": "doctor credentials",
     "pmcp.cli_commands.doctor:collect_credential_sources": "doctor sources",
+    "pmcp.cli_commands.doctor:collect_config_entry_diagnostics": "doctor entries",
     "pmcp.server:GatewayServer.initialize": "gateway availability",
     "pmcp.cli:run_init": "init",
     "pmcp.cli_commands.secrets:run_secrets_check": "secrets check",
