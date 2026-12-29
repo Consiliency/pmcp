@@ -1748,18 +1748,24 @@ is.
 ### `browser-use` needs no key
 
 **Am I affected?** You are if you use `browser-use` from pmcp's catalog, or have an entry of that
-name in an MCP config.
+name in an MCP config or manifest overlay.
 
-**What changed.** 4.0.1 required `OPENAI_API_KEY` and passed it to the server. The current
-package does not use it with `--mcp`: your agent writes Python code, and the server runs it on
-your computer and can use your own Chrome. pmcp no longer asks for the key, and no longer passes
-it from its store or a `.env` file. A key exported where the gateway starts still reaches the
-server, as it reaches every local server.
+**What changed.** 4.0.1 required `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Since 1.0 the package
+uses neither with `--mcp`: your agent writes Python code, and the server runs it on your computer
+and can use your own Chrome. pmcp no longer asks for a key, or passes one from its store or a
+`.env` file. A key exported where the gateway starts can still reach the server.
 
-**What to do.** [Allow the server](#some-catalog-servers-are-off-until-you-allow-them) if you want
-that. If you stored the key only for it, you can remove it once you are sure you will not go back
-to 4.0.1. If your own `browser-use` entry runs a version before 1.0, which uses the key, write its
-value in the entry's `env` in `~/.mcp.json`; a `${NAME}` there is not filled in from the store.
+**What to do.**
+
+- **The catalog's server:** [allow it](#some-catalog-servers-are-off-until-you-allow-them) if you
+  want that.
+- **An entry of your own** is on without an approval, and now also starts without a key, from
+  `autoStart` too, where 4.0.1 skipped it. Remove the entry if you do not want that. If it runs a
+  version before 1.0, write the key's value in its `env` in `~/.mcp.json`; a `${NAME}` there is
+  not filled in from the store.
+- **A whole entry in your overlay** that requires `OPENAI_API_KEY` no longer starts with only
+  `ANTHROPIC_API_KEY`: set `requires_api_key: false`, or name that variable in `env_var`.
+- **The stored key:** keep it if you may go back to 4.0.1.
 
 ### An entry pmcp cannot use keeps a hosted server from starting
 
