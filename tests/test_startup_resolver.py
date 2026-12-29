@@ -169,7 +169,21 @@ def test_the_skip_message_names_an_entry_pmcp_has_removed(removed: str) -> None:
 
     assert f"server '{removed}'" in gone and "no longer has it" in gone
     assert "an-overlays-own-name" not in overlay
-    assert overlay.endswith("unknown_provisioned")
+    # It may also be a server that an agent registered.
+    assert "overlay" not in overlay and "is not in pmcp's catalog" in overlay
+    assert "no longer has it" not in overlay
+    assert "add an entry of your own" in overlay and "\n" not in overlay
+    # The guide says what to do about each; an own entry may not be the answer.
+    assert gone.endswith("no longer has it. See MIGRATING.md for what to do")
+    assert "entry of your own" not in gone
+
+    # pmcp ships it, so only the manifest could not be loaded: no such advice.
+    (shipped,) = resolve_startup_configs(
+        [], manifest_servers={}, provisioned_server_names={"fetch"}
+    ).skipped
+    assert startup_skip_message("startup", shipped).endswith(
+        "server 'fetch' from provisioned: unknown_provisioned"
+    )
 
     own = resolve_startup_configs(
         [local_config(removed)],
