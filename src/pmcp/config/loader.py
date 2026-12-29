@@ -382,6 +382,7 @@ def _read_server_entry(config: object, repeated: bool = False) -> McpServerConfi
 def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
     """A config file's JSON, the names that a repeated key hides in it, and
     those of the entries that the file has more than once, whole or in a field.
+    An empty entry says nothing, so nothing is hidden with it.
 
     JSON keeps the last of two equal keys, so an entry before it is gone
     without a trace: one under its own name, or in a repeated ``mcpServers``.
@@ -392,7 +393,7 @@ def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
         found: dict[str, Any] = {}
         repeated: list[tuple[str, Any]] = []
         for key, value in items:
-            if found.get(key):
+            if key in found:
                 repeated.append((key, found[key]))
             found[key] = value
         if repeated:
@@ -411,9 +412,11 @@ def _load_config_document(content: bytes) -> tuple[Any, set[str], set[str]]:
                 sections.append(value)
                 hidden.update(value if isinstance(value, dict) else ())
         for section in sections:
-            hidden.update(name for name, _ in earlier.get(id(section), ()))
+            again = earlier.get(id(section), ())
+            repeats.update(name for name, _ in again)
+            hidden.update(name for name, value in again if value)
         if isinstance(sections[0], dict):
-            repeats = {n for n, entry in sections[0].items() if id(entry) in earlier}
+            repeats |= {n for n, entry in sections[0].items() if id(entry) in earlier}
     return data, hidden, repeats | hidden
 
 
@@ -2350,6 +2353,7 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
     """
     from pmcp.manifest.loader import (
         REMOVED_ENTRY_NAMES,
+        _shipped_manifest_entries,
         entry_log_name,
         shipped_env_var,
     )
@@ -2386,9 +2390,20 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
         return f"{head}{skipped.reason.value}; {shown}"
     if (
         skipped.reason == StartupSkipReason.UNKNOWN_PROVISIONED
-        and skipped.name in REMOVED_ENTRY_NAMES
+        and skipped.name not in _shipped_manifest_entries()
     ):
-        return f"{head}{skipped.reason.value}; pmcp's catalog no longer has it"
+        if skipped.name in REMOVED_ENTRY_NAMES:
+            return (
+                f"{head}{skipped.reason.value}; pmcp's catalog no longer has it. "
+                "See MIGRATING.md for what to do"
+            )
+        # From an overlay, or registered by an agent: the list does not say.
+        return (
+            f"Skipping {phase} entry (name not shown) from {skipped.source}: "
+            f"{skipped.reason.value}; ~/.config/pmcp/provisioned.json has a server "
+            "that is not in pmcp's catalog. To use it, add an entry of your own to "
+            "your MCP config; if not, ignore this line"
+        )
     return f"{head}{skipped.reason.value}"
 
 

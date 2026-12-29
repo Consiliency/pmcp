@@ -2760,8 +2760,9 @@ def _warn_patch_without_effect(overlay: _OverlaySource, name: str) -> None:
     logger.warning(
         f"Manifest overlay ({overlay.label}) from {overlay.path} has a 'server_env' "
         f"patch for {_server_label(name)}, which is a hosted server: pmcp runs no "
-        "program for it, so the patch has no effect. For a local server, define it "
-        "under 'servers' with its full command and args"
+        "program for it, so the patch reaches only a server of that name that has a "
+        "command in your MCP config. For a local server, you can also define it under "
+        "'servers' with its full command and args"
     )
 
 

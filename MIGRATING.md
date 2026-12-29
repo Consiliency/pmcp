@@ -991,8 +991,7 @@ keeps its command. A `linear` entry without a `command` or `url`
 out of `autoStart`. To use Okta's own server, add it to your MCP config after the
 upgrade: `command` is `uvx`, `args` is `["okta-mcp-server"]`, and the `env` values are in
 [Okta's instructions](https://github.com/okta/okta-mcp-server). If `gateway.provision`
-had set the old one up, the log says at the next `gateway.refresh` that the catalog no longer
-has it.
+had set the old one up, the log says at each start that the catalog no longer has it.
 
 **How to verify.** `gateway.connect_server` for the server answers `ok: true`.
 
@@ -1054,8 +1053,7 @@ or later:
 ```
 
 **How to verify.** `gateway.connect_server` for `wordpress` starts nothing. After the upgrade, if
-`gateway.provision` had set it up, the log says at the next `gateway.refresh` that the catalog no
-longer has it.
+`gateway.provision` had set it up, the log says at each start that the catalog no longer has it.
 
 ### Hosted catalog servers use another address, header or key
 
@@ -1896,7 +1894,7 @@ Such an entry needs the key: without it, nothing starts and the answer is `missi
 
 Otherwise pmcp adds nothing and does not ask for the catalog's key. That is so for another URL,
 a header of its own, any other field, such as `env` or `oauth`, or an entry that the file has
-more than once. If the entry has the catalog's URL and no header, and one of the last two is
+more than once, whole or in a field. If the entry has the catalog's URL and no header, and one of the last two is
 the reason, the log says so.
 
 **What to do before you install.** To send another key than the one in your store, write the
