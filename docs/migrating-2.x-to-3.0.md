@@ -2,7 +2,8 @@
 
 > **Archived guide.** This is the 2.x → 3.0 upgrade guide, last extended for
 > 3.1.0, with short notes where a later release changed something. To upgrade
-> from 3.x to 4.0, read [MIGRATING.md](../MIGRATING.md).
+> from 3.x to 4.0, read the [3.x → 4.0 guide](migrating-3.x-to-4.0.md), and
+> after it [MIGRATING.md](../MIGRATING.md) for 5.0.
 
 pmcp 3.0.0 is a major release because it refuses things 2.7.3 accepted. Most
 of the changes come from the v13 trust boundary described in
@@ -95,8 +96,8 @@ log is `~/.pmcp/logs/gateway.log`.
    ```
 
    Don't use `pmcp upgrade`, `uv tool upgrade pmcp` or
-   `pip install --upgrade pmcp` for this step: they can install 4.x. Once 3.x
-   runs well, go on to 4.x with [MIGRATING.md](../MIGRATING.md).
+   `pip install --upgrade pmcp` for this step: they can install 4.x or later. Once 3.x
+   runs well, go on with the [3.x → 4.0 guide](migrating-3.x-to-4.0.md).
 
    If you need more time, hold 2.x for now with `uv tool install --force 'pmcp<3'`
    or `pip install 'pmcp<3'`, and pin `pmcp<3` in any requirements file or
@@ -134,7 +135,7 @@ log is `~/.pmcp/logs/gateway.log`.
    and update probe. Through 4.0.1, the gateway's "Ignoring PMCP_…" lines for
    `PMCP_POLICY`, and for anything set in a checkout's `.env` or `.env.pmcp`, go
    only to its stderr, not to `gateway.log`; the `journalctl` line catches them for a service, or watch
-   the terminal for a gateway you started by hand. After 4.0.1, the ones printed
+   the terminal for a gateway you started by hand. From 5.0.0 on, the ones printed
    at startup are in `gateway.log` too, but an ignored `PMCP_CONFIG` or
    `PMCP_POLICY` can be an `[ERROR]` line, which the first command does not
    match: also run `grep 'ERROR\] Ignoring ' ~/.pmcp/logs/gateway.log`.
@@ -142,13 +143,13 @@ log is `~/.pmcp/logs/gateway.log`.
    The first command reads a service's log. For a gateway started from a
    checkout, read `<checkout>/.pmcp/logs/gateway.log` instead. `pmcp logs`
    prints the same file, but through 4.0.1 its `--level` filter matches nothing
-   at `warn` (log lines say `[WARNING]`), so use `grep`. After 4.0.1,
+   at `warn` (log lines say `[WARNING]`), so use `grep`. From 5.0.0 on,
    `pmcp logs --level warn` works, and rotated files are read too.
 
 8. If anything blocks you, [roll back to 2.7.3](#rolling-back-to-273). Read
    that section first: one 3.0 setting stops 2.7.3 from starting.
 
-9. When 3.x works, read [MIGRATING.md](../MIGRATING.md) to go on to 4.x. With
+9. When 3.x works, read the [3.x → 4.0 guide](migrating-3.x-to-4.0.md) to go on. With
    `uv`, `pmcp upgrade` stays on 3.x until you lift the limit from step 3; that
    guide says how.
 
@@ -176,7 +177,7 @@ overlay`. If you edit a file after approving it, the reason reads `it changed
 since it was approved`. `pmcp config status` reports a project
 `.mcp.json` that is not approved as
 `WARN invalid_source: project_source_not_approved`, and that project's servers
-don't appear. After 4.0.1, `pmcp doctor` lists all three kinds, each with the
+don't appear. From 5.0.0 on, `pmcp doctor` lists all three kinds, each with the
 command that approves it.
 
 You are also affected if you keep both `~/.claude/gateway-policy.yaml` and a
@@ -268,7 +269,7 @@ grep -nE '^(export )?PMCP_(MANIFEST_PATH|CONFIG|POLICY)=' .env .env.pmcp ~/.env 
 
 After upgrading, pmcp behaves as if the variable were unset. For one set in
 `~/.env` or `~/.config/pmcp/pmcp.env`, it logs this line, which says "project
-file" all the same (after 4.0.1 it names the file that set the variable):
+file" all the same (from 5.0.0 on it names the file that set the variable):
 
 ```text
 Ignoring PMCP_CONFIG=/path/to/config.json: it was set by a project file (.env or .env.pmcp) rather than exported in the operator's environment, so pmcp will not let a checkout redirect itself through it.
@@ -281,7 +282,7 @@ instead.
 The gateway checks these at startup and prints the result on stderr, so for a
 service look in `journalctl --user -u pmcp`. From your home files,
 `PMCP_MANIFEST_PATH` and `PMCP_CONFIG` are logged at WARNING in `gateway.log`
-too. After 4.0.1, `PMCP_POLICY` is there as well, and the gateway logs
+too. From 5.0.0 on, `PMCP_POLICY` is there as well, and the gateway logs
 `PMCP_CONFIG` and `PMCP_POLICY` as errors.
 
 **What changed.** These three variables choose which manifest, config and
@@ -741,8 +742,8 @@ run, or if you share one policy file between 2.7.3 and 3.0 gateways. 2.7.3
   `connect_server`, `restart_server` and `update_server`, with
   `auth_state: "policy_denied"`. Through 4.0.1, it does not stop a manifest server
   that pmcp starts by itself: at launch, in `gateway.refresh`, at a first tool call
-  or in an automatic reconnect. Deny such a server under `servers` too. After
-  4.0.1, every start is checked, and `gateway.refresh` stops a running server that
+  or in an automatic reconnect. Deny such a server under `servers` too. From
+  5.0.0 on, every start is checked, and `gateway.refresh` stops a running server that
   is refused.
 - While any denylist is in force, a manifest entry whose npx packages pmcp
   cannot determine is refused the same way. Such an entry has an npx option
@@ -908,7 +909,7 @@ such as `:8443` is still fine. pmcp 3.0.0 refused only C0 controls and DEL,
 saying the URL contained a "control character"; 3.0.1 and later refuse every
 character that is not printable (C1 controls, bidi, zero-width and tag
 characters, line separators and non-ASCII spaces too) with the message shown.
-After 4.0.1, port 0 and names under `localhost` (such as `app.localhost`) are
+From 5.0.0 on, port 0 and names under `localhost` (such as `app.localhost`) are
 refused too.
 
 **How to verify.** Start the gateway with the corrected URL:
@@ -959,7 +960,7 @@ grep -rnE 'Missing bearer token|Unsupported token algorithm|shared-secret auth m
   gets `Not Found`); only code that passes `protected_resource_metadata_url` to
   `create_http_app` serves that route and sees this change. Since 4.0.0 the CLI
   gateway can serve it too; see
-  [MIGRATING.md](../MIGRATING.md#resource-server-mode-publishes-authorization-metadata-and-checks-it-at-startup).
+  [the 3.x → 4.0 guide](migrating-3.x-to-4.0.md#resource-server-mode-publishes-authorization-metadata-and-checks-it-at-startup).
 
 **What to do.** Match the new strings, or better, match the status code and
 the `error` parameter of `WWW-Authenticate`. Stop alerting on the `500`s a
@@ -1015,7 +1016,7 @@ value.
 An explicit `null` for any optional argument is now accepted; 28 arguments
 used to reject it. Policy is judged before the schema, so a blocked tool gets
 `Gateway tool blocked by policy` whatever its arguments. Through 4.0.1, unknown
-keys are still accepted and ignored; after it they are refused, see
+keys are still accepted and ignored; from 5.0.0 on they are refused, see
 [MIGRATING.md](../MIGRATING.md#gateway-tools-refuse-arguments-they-do-not-declare).
 A gate rejection is written to the scoped-advisor
 audit as an `audit.rejection` event with `terminal_status:
@@ -1036,7 +1037,7 @@ In 2.7.3 these calls were recorded as `audit.invocation` with `failure`.
 - Every other record reads only the top-level arguments that tool's schema
   declares. For example, a `run_correlation_id` passed to `gateway.describe`
   is no longer recorded. `gateway.invoke` declares every field the record
-  reads, so its records are unchanged. After 4.0.1, these five fields come only
+  reads, so its records are unchanged. From 5.0.0 on, these five fields come only
   from `gateway.invoke`; for every other gateway tool they are `null`, the
   `downstream_tool_id` of `gateway.describe` included.
 
@@ -1045,7 +1046,7 @@ numeric strings, and non-empty identifiers. Check `result.isError` before
 parsing the text. If you read the audit, handle `"event": "audit.rejection"`,
 or dispatch on `event` and skip it. If you correlate audit records by
 `run_correlation_id`, pass it to `gateway.invoke` (which declares it); on other
-tools and on denied calls it is now `null` (after 4.0.1, a tool that does not
+tools and on denied calls it is now `null` (from 5.0.0 on, a tool that does not
 declare it refuses the call). Here is a call the gate
 accepts:
 
@@ -1405,7 +1406,7 @@ in a preview, and reports
 `invalid_source: symlinked_config: refusing to edit a symlinked .mcp.json at …`.
 2.7.3 replaced your symlink with a regular file. Through 4.0.1 the command still
 exits 0, so scripts have to check its output, or `"ok": false` in `--json`
-output. After 4.0.1 a refused `--apply` exits 1; a refused preview still exits
+output. From 5.0.0 on a refused `--apply` exits 1; a refused preview still exits
 0.
 
 **What to do.** Edit the link's target directly, with `--path`:
@@ -1424,15 +1425,15 @@ can put `NaN`, `Infinity` or `1e400` in its replies.
 
 **What changed.** pmcp now reads HTTP and SSE replies exactly as sent, as it
 already did for stdio. Up to 4.0.1, a `NaN` inside a tool result reaches the
-caller as a bare `NaN` token instead of `null`, which is not valid JSON. After
-4.0.1 it is the string `"NaN"`, `"Infinity"` or `"-Infinity"`
+caller as a bare `NaN` token instead of `null`, which is not valid JSON. From
+5.0.0 on it is the string `"NaN"`, `"Infinity"` or `"-Infinity"`
 ([Consiliency/pmcp#335](https://github.com/Consiliency/pmcp/issues/335)). A
 `nextCursor` of `NaN` makes that listing unreadable, and pmcp keeps the
 previous tools/resources/prompts instead of treating page one as complete.
 
 **What to do.** Up to 4.0.1, if your client's JSON parser rejects `NaN`, parse
-leniently, or fix the downstream server to send `null` or a string. After
-4.0.1 any JSON parser works; handle those three strings where you expect a
+leniently, or fix the downstream server to send `null` or a string. From
+5.0.0 on any JSON parser works; handle those three strings where you expect a
 number.
 
 **How to verify.** A listing from that server stays stable across refreshes,
@@ -1452,7 +1453,7 @@ prints the old string: the batch-connect line
 `Failed to connect to <server>: unhandled errors in a TaskGroup (1 sub-exception)`,
 which also appears in the CLI's `Error: cannot reach PMCP gateway: …` when
 the gateway is down. The WARNING lines just before it name the cause. (That
-was so through 4.0.1; the release after it names the cause in that line too,
+was so through 4.0.1; 5.0.0 names the cause in that line too,
 see [Consiliency/pmcp#365](https://github.com/Consiliency/pmcp/issues/365).) A
 `gateway.update_server` probe that hangs on Python 3.10 now reports
 `Update probe timed out after 60 seconds.` instead of an empty
