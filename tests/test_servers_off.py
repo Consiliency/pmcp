@@ -148,11 +148,11 @@ def test_a_key_that_could_be_for_something_else_is_not_in_the_command(
     monkeypatch: pytest.MonkeyPatch,
     allow_servers: Callable[..., None],
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+    monkeypatch.setenv("POSTGRES_URL", SECRET)
     _home(".config/pmcp/pmcp.env", f"GITHUB_PERSONAL_ACCESS_TOKEN={SECRET}\n")
     out = listed()
     assert _command(out) == [] and "seem to use" not in out
-    assert "OPENAI_API_KEY could also belong to: browser-use\n" in out
+    assert "POSTGRES_URL could also belong to: postgres\n" in out
     token = "GITHUB_PERSONAL_ACCESS_TOKEN could also belong to:"
     assert f"{token} github, github-remote\n" in out
     # What shows that one of the two is used says nothing about the other.
@@ -184,6 +184,16 @@ def test_a_key_that_the_users_own_entry_explains(
     assert "SLACK_BOT_TOKEN could also belong to: slack" in out
 
 
+def test_a_models_key_says_nothing_about_a_browser_server(
+    listed: Callable[..., str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``browser-use`` needed it up to 4.0.1, and has no key now."""
+    monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+    _home(".config/pmcp/pmcp.env", f"OPENAI_API_KEY={SECRET}\n")
+    out = listed()
+    assert _command(out) == [] and "browser-use" not in out
+
+
 TO_ALLOW = "\nTo allow one: pmcp trust approve-server NAME\n"
 
 
@@ -193,7 +203,7 @@ def test_servers_listed_only_apart_come_with_the_command_once(
     assert TO_ALLOW not in listed()
     (project / ".env").write_text(f"SLACK_BOT_TOKEN={SECRET}\n")
     assert listed().count(TO_ALLOW) == 1
-    monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+    monkeypatch.setenv("POSTGRES_URL", SECRET)
     assert listed().count(TO_ALLOW) == 1
     _auto_start("git")  # the finished command shows how
     assert TO_ALLOW not in listed()
@@ -534,16 +544,16 @@ def test_doctor_shows_the_command(
         return said
 
     assert line() == "[OK] servers: No server that you seem to use is off."
-    _home(".env", f"OPENAI_API_KEY={SECRET}\n")  # not sure, so no warning
+    _home(".env", f"POSTGRES_URL={SECRET}\n")  # not sure, so no warning
     said = line()
     assert said.startswith("[OK] servers: Off, with a key that may be for something")
-    assert said.endswith(": browser-use (see pmcp trust list-servers)")
+    assert said.endswith(": postgres (see pmcp trust list-servers)")
     _auto_start("git")
     assert line().startswith("[WARN]")
     assert "run: pmcp trust approve-server git (" in line()
     _auto_start()
     _home(".env", "")
-    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.delenv("POSTGRES_URL")
     _home(".config/pmcp/provisioned.json", "[broken")
     assert line().startswith("[WARN] servers: Could not read ~/.config/pmcp/prov")
 

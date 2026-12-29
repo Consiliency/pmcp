@@ -576,6 +576,7 @@ break something for a 4.0.x user, because qualified reads are new in 4.0.
 | have a server of your own named `aws-mcp`, `firebase`, `netlify`, `serena` or like another new catalog server | [new servers](#agents-can-start-11-new-catalog-servers) |
 | have one of these keys in pmcp's store, in the environment, in `~/.env` or in a project's `.env` or `.env.pmcp`, also for your own app: `BUILDKITE_API_TOKEN`, `DIGITALOCEAN_API_TOKEN`, `MONDAY_TOKEN`, `MOTHERDUCK_TOKEN` or `RESEND_API_KEY`, or have a server of your own named `buildkite`, `digitalocean`, `intercom`, `monday-com`, `motherduck`, `posthog`, `resend-email` or `semgrep` | [new servers with a key](#eight-new-catalog-servers-start-once-their-key-is-there) |
 | use `exa` from the catalog, or have a server of that name in an MCP config | [`exa`](#exa-no-longer-offers-its-paid-agent) |
+| use `browser-use` from the catalog, or have a server of that name in an MCP config | [`browser-use`](#browser-use-needs-no-key) |
 | have a self-hosted GitHub, Sentry or GitLab | [hosted servers](#hosted-catalog-servers-use-another-address-header-or-key) |
 | have an entry with a hosted server's name in an MCP config | [entries pmcp cannot use](#an-entry-pmcp-cannot-use-keeps-a-hosted-server-from-starting) and [the catalog's URL](#the-key-from-your-store-is-added-to-an-entry-with-only-the-catalogs-url) |
 | have entries with `"type": "stdio"` in an MCP config | [`stdio` entries](#entries-with-type-stdio-load) |
@@ -657,7 +658,7 @@ pmcp trust approve-server github playwright
 key and that only tool calls started, such as `git`, is not in it: its next use answers with the
 command. A server whose key is only in the project's `.env` or `.env.pmcp` is shown, but not in the
 command, because the key may be for the project's own app. The same holds for a key that could also
-be for something else: `OPENAI_API_KEY`, `GITLAB_TOKEN`, which GitLab's own tool reads too, or
+be for something else: `POSTGRES_URL`, `GITLAB_TOKEN`, which GitLab's own tool reads too, or
 `GITHUB_PERSONAL_ACCESS_TOKEN`, which both `github` and `github-remote` read. For a server that
 4.0.1 did not have, such as `resend-email`, only a key in pmcp's store puts it in the command. A
 server whose key has a new name in this version, such as `todoist` or `circleci`, is found only once
@@ -1743,6 +1744,22 @@ is.
 
 **How to verify.** Restart the gateway and connect the server with `gateway.connect_server`.
 `gateway.catalog_search` for `agent_run` then finds the tool only if you listed it.
+
+### `browser-use` needs no key
+
+**Am I affected?** You are if you use `browser-use` from pmcp's catalog, or have an entry of that
+name in an MCP config.
+
+**What changed.** 4.0.1 required `OPENAI_API_KEY` and passed it to the server. The current
+package does not use it with `--mcp`: your agent writes Python code, and the server runs it on
+your computer and can use your own Chrome. pmcp no longer asks for the key, and no longer passes
+it from its store or a `.env` file. A key exported where the gateway starts still reaches the
+server, as it reaches every local server.
+
+**What to do.** [Allow the server](#some-catalog-servers-are-off-until-you-allow-them) if you want
+that. If you stored the key only for it, you can remove it once you are sure you will not go back
+to 4.0.1. If your own `browser-use` entry runs a version before 1.0, which uses the key, write its
+value in the entry's `env` in `~/.mcp.json`; a `${NAME}` there is not filled in from the store.
 
 ### An entry pmcp cannot use keeps a hosted server from starting
 
