@@ -911,6 +911,7 @@ URL-mode gateway calls.
 - `gateway.update_server` is the phase-1 update path for subordinate MCPs.
 - `pmcp update <server>` and `pmcp update --all` call the same gateway update workflow.
 - Update information is reported on request by `gateway.update_server`; the gateway does not volunteer unprompted "update available" notices. It cannot observe which package version a running server is actually executing, so a volunteered notice could be wrong in either direction (Consiliency/pmcp#150).
+- After an update, the message names the newest published version and the one pmcp had on record before, or says that it is unchanged or not known.
 - **npm package identity comes from npm's own parser, or not at all.** For an `npx`/`npm` server the gateway asks the host npm's own `nopt`, config definitions and `npm-package-arg` which package that command line would run, and **refuses** rather than guess when anything could redirect resolution — a `cwd` inside a node project, `NODE_OPTIONS` or an `npm_config_*` variable in the server's env or the gateway's own, `PATH`, `HOME`, `NODE_PATH`, `PREFIX` or an `nvm_*` variable in the server's env, or any flag beyond `--yes`/`--package`. A refused server keeps working; it just loses auto-update and version reporting, and refreshes its cached descriptions every cycle. Where node is not installed the gateway falls back to its own flag tables, which is the pre-2.5.2 behaviour (Consiliency/pmcp#195).
 
 **The environment across the update's probe window.** `gateway.update_server`
@@ -942,6 +943,7 @@ Freezing the ambient environment across an update is deliberately not done
 ### Feedback Telemetry
 
 - PMCP can emit failure feedback hints and generate GitHub issue payload previews for agents.
+- The hint comes only with technical failures. A refusal carries none: a server that is off, a policy, a missing key or sign-in, or an unknown tool or server.
 - Telemetry is technical-only and warns before submission; payloads include PMCP/tool context.
 - Disable permanently with `pmcp guidance --telemetry off`.
 
