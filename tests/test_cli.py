@@ -117,6 +117,24 @@ class TestParseArgs:
             args = parse_args()
         assert args.command == "status"
 
+    @pytest.mark.parametrize(
+        ("argv", "given"),
+        [
+            pytest.param(["--json"], {"json": True}, id="json"),
+            pytest.param(["--server", "github"], {"server": "github"}, id="server"),
+            pytest.param(["--pending"], {"pending": True}, id="pending"),
+            pytest.param(["-v"], {"verbose": True}, id="verbose"),
+        ],
+    )
+    def test_status_single_option(
+        self, argv: list[str], given: dict[str, object]
+    ) -> None:
+        """Each option works without the others, and sets only itself."""
+        with patch("sys.argv", ["mcp-gateway", "status", *argv]):
+            args = parse_args()
+        unset = {"json": False, "server": None, "pending": False, "verbose": False}
+        assert {name: getattr(args, name) for name in unset} == unset | given
+
     def test_status_all_options(self) -> None:
         """Test status with all options combined."""
         with patch(
