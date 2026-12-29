@@ -5208,7 +5208,7 @@ class TestUpdateServerVersionRepair:
         # whenever update_server refuses for any unrelated earlier reason, so
         # on its own it does not pin what it claims (ah board review).
         assert result.package_type == "unknown"
-        assert "uvx --not-a-real-uv-flag some-package" in result.message
+        assert "cannot read its option `--not-a-real-uv-flag`" in result.message
         assert probes == [], (
             "update_server built a probe from a command line whose package is "
             f"unidentifiable -- an unlisted flag's value could be anything: {probes}"
@@ -5264,7 +5264,7 @@ class TestUpdateServerVersionRepair:
         # "could not determine package manager ... Supported managers: npm" --
         # a contradiction from the user's side, since npm IS supported. The
         # real reason is that this command line names no registry package.
-        assert "npm run mcp" in result.message
+        assert "npm run ..." in result.message
         assert probes == [], (
             "update_server executed a probe built from a package.json SCRIPT "
             f"name -- `npx -y mcp@latest` would install from the registry: {probes}"
@@ -6223,6 +6223,11 @@ class TestUpdateServerVersionRepair:
         # pypi/uvx inline == pin.
         assert detect("pypi", "uvx", ["srv==1.2.3"], None, None) == "1.2.3"
         assert detect("pypi", "uvx", ["srv"], None, None) is None
+        assert detect("pypi", "uvx", ["srv@1.2.3"], None, None) == "1.2.3"
+        assert detect("pypi", "uvx", ["--from", "srv@1.2", "x"], None, None) == "1.2"
+        assert detect("pypi", "uvx", ["srv@latest"], None, None) is None
+        assert detect("pypi", "uvx", ["python@3.12", "-m", "x"], None, None) is None
+        assert detect("pypi", "uvx", ["--with", "a@1.2", "srv"], None, None) is None
 
         # Consiliency/pmcp#182: identity and pin must read the SAME uvx token.
         #
