@@ -610,11 +610,13 @@ def child_credential_names(server: Any) -> list[str]:
 
 
 def named_variables(server: Any) -> set[str]:
-    """Every variable that *server*'s entry names as its own: its key, and those
-    in the instructions for the user."""
+    """Every variable that *server*'s entry names as its own: its key, its
+    ``further_vars``, and those that only the instructions for the user name, such
+    as ``AZURE_CLIENT_SECRET``: pmcp does not look these up, but they may be
+    exported."""
     text = server.env_instructions or ""
     named = re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", text)
-    return {*child_credential_names(server), *named}
+    return {*child_credential_names(server), *server.further_vars, *named}
 
 
 def _runs_package_of(line: list[str], command: str, args: list[str]) -> bool:

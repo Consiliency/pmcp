@@ -8903,6 +8903,7 @@ class GatewayTools:
         own_env = getattr(resolved_config.config, "env", None)
         listed = self._read_manifest().get_server(server_name)
         named = named_variables(listed) if listed is not None else set()
+        named.update(resolved_config.further_vars)
         env_file = is_uvx and (
             "UV_ENV_FILE" in os.environ
             or any(arg.split("=")[0] == "--env-file" for arg in uvx_args)

@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from pmcp import cli
+from pmcp import cli, secret_refs
 from pmcp.config.loader import manifest_server_to_config
+from pmcp.credential_state import CredentialUnavailableError
 from pmcp.env_store import download_env
 from pmcp.manifest.loader import load_manifest, named_variables
 from pmcp.policy.policy import PolicyManager
@@ -91,6 +93,61 @@ def test_only_the_restart_gets_the_key(box: Box, where: str) -> None:
     assert download == DOWNLOAD
     assert READ not in given and REAL not in given.values()
     assert started[READ] == REAL
+
+
+def test_only_the_restart_gets_the_further_variables(
+    box: Box, allow_servers: Any
+) -> None:
+    allow_servers("aws-kb-retrieval")
+    stored = {"AWS_ACCESS_KEY_ID": "fake-id", "AWS_SECRET_ACCESS_KEY": REAL}
+    box.store(**stored)
+    box.monkeypatch.setenv("AWS_REGION", "eu-central-1")
+    box.monkeypatch.setenv("COPY_OF_IT", REAL)
+    answer, [(download, given), (_start, started)] = _update(box, "aws-kb-retrieval")
+    assert answer.ok and answer.restarted, answer.message
+    assert download == DOWNLOAD
+    further = {**stored, "AWS_REGION": "eu-central-1"}
+    assert not {*further, "COPY_OF_IT"} & set(given)
+    assert further == {name: started[name] for name in further}
+
+
+@pytest.mark.parametrize("token", [False, True])
+def test_a_further_reference_that_cannot_be_read_is_named(
+    box: Box, allow_servers: Any, token: bool
+) -> None:
+    """Without a 1Password token, or if 1Password does not answer."""
+    allow_servers("sentry")
+    if token:
+
+        async def answer_of_op(*_args: Any) -> str:
+            raise CredentialUnavailableError("not_found")
+
+        box.monkeypatch.setattr(secret_refs, "read_service_account_token", str)
+        box.monkeypatch.setattr(secret_refs, "resolve_reference", answer_of_op)
+    box.store(SENTRY_AUTH_TOKEN=REAL, SENTRY_HOST="op://vault/item/host")
+    answer, spawns = _update(box, "sentry")
+    assert not answer.ok and spawns == []
+    assert ("Update probe not started" in answer.message) is token
+    assert "credential_unavailable" in answer.message
+    assert "SENTRY_HOST" in answer.message
+
+
+def test_the_list_of_further_variables_is_enough() -> None:
+    """The instructions need not name them."""
+    for server in load_manifest().servers.values():
+        silent = replace(server, env_instructions=None)
+        assert set(server.further_vars) <= named_variables(silent)
+
+
+async def test_the_further_variables_of_the_entry_that_runs_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OWN_REGION", "eu-central-1")
+    [(command, given)] = await _ran(
+        monkeypatch, PolicyManager(), ["name"], None, further_vars={"OWN_REGION": False}
+    )
+    assert command[-2:] == ["python", "--version"]
+    assert "OWN_REGION" not in given
 
 
 def test_a_download_that_fails_ends_the_update(box: Box) -> None:
@@ -193,7 +250,7 @@ def test_a_short_key_leaves_paths_and_proxies_alone(
         ("mysql", "MYSQL_PASS"),
         ("aws-kb-retrieval", "AWS_SECRET_ACCESS_KEY"),
         ("chroma", "CHROMA_API_KEY"),
-        ("elasticsearch", "ES_PASSWORD"),
+        ("azure", "AZURE_CLIENT_SECRET"),  # only the instructions name it
     ],
 )
 def test_the_other_exported_keys_of_a_catalog_server_stay_behind(
@@ -277,10 +334,11 @@ async def _ran(
     args: list[str],
     env: dict[str, str] | None,
     says: str = "Update command failed",
+    **listed: Any,
 ) -> list[tuple[list[str], dict[str, str]]]:
     """What an update runs, and with which variables, if that fails."""
     entry = LocalMcpServerConfig(command="uvx", args=args, env=env)
-    own = ResolvedServerConfig(name="own", source="user", config=entry)
+    own = ResolvedServerConfig(name="own", source="user", config=entry, **listed)
     gateway = GatewayTools(
         client_manager=MockClientManager(),  # type: ignore[arg-type]
         policy_manager=policy,
