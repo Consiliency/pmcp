@@ -296,7 +296,7 @@ def test_each_of_two_calls_at_once_has_its_own_status(server: StandIn) -> None:
                 )
             )
         # Nothing of them is kept.
-        assert manager._clients["own"].login_refused == set()
+        assert manager._clients["own"].login_refused == {}
         return answers
 
     hints = [a.feedback_hint is not None for a in _run(Path.cwd(), scenario)]

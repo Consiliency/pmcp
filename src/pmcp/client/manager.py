@@ -549,8 +549,8 @@ class DownstreamError(Exception):
         self.message = message
         self.code = code
         self.data = data
-        #: The HTTP status of the answer was 401 or 403.
-        self.login_refused = False
+        #: The HTTP status of the answer, if it was 401 or 403.
+        self.status_code: int | None = None
 
 
 class ConnectionRefused(Exception):
@@ -2064,7 +2064,7 @@ class ManagedClient:
     #: By the id on the wire, which stays in here (see `PendingRequest`).
     pending_requests: dict[int, PendingRequest] = field(default_factory=dict)
     #: Of these, the ones that streamable HTTP answered with 401 or 403.
-    login_refused: set[int] = field(default_factory=set)
+    login_refused: dict[int, int] = field(default_factory=dict)
     # For an adopted process that was sent `initialize` already: that request's
     # id and the line that answers it. The first request here takes both.
     answered: tuple[int, bytes] | None = field(default=None, repr=False)
@@ -5728,7 +5728,7 @@ class ClientManager:
         # itself rather than allowing this client to follow arbitrary targets.
         remote_timeout = httpx2.Timeout(30.0, read=300.0)
         answered: list[int] = []
-        login_refused: set[int] = set()
+        login_refused: dict[int, int] = {}
 
         async def note_status(response: httpx2.Response) -> None:
             answered[:] = [response.status_code]
@@ -5736,9 +5736,9 @@ class ClientManager:
                 # Which request it answers: several can be under way. A GET or
                 # DELETE has no body, and a notification no id.
                 with suppress(ValueError, httpx2.RequestNotRead):
-                    sent = json.loads(response.request.content)
+                    sent = load_json(response.request.content, source="own request")
                     if isinstance(sent, dict) and isinstance(sent.get("id"), int):
-                        login_refused.add(sent["id"])
+                        login_refused[sent["id"]] = response.status_code
 
         if headers is not None:
             http_client = httpx2.AsyncClient(
@@ -5911,7 +5911,7 @@ class ClientManager:
         remote_http_client: httpx2.AsyncClient | None = None,
         sse_event_limit: int | None = None,
         answered: list[int] | None = None,
-        login_refused: set[int] | None = None,
+        login_refused: dict[int, int] | None = None,
     ) -> None:
         """Connect to a remote MCP server using a read/write stream transport.
         ``answered`` holds the HTTP status of its last answer, if any, and
@@ -5968,7 +5968,7 @@ class ClientManager:
                 transport_owner_task=owner_task,
                 transport_shutdown=shutdown,
                 sse_event_limit=sse_event_limit,
-                login_refused=set() if login_refused is None else login_refused,
+                login_refused={} if login_refused is None else login_refused,
             )
             # `ready` awaited: a refusal here unwinds the owner below.
             self._register_or_kill(name, managed)
@@ -6968,7 +6968,7 @@ class ClientManager:
             )
             return result
         except DownstreamError as error:
-            error.login_refused = request_id in managed.login_refused
+            error.status_code = managed.login_refused.get(request_id)
             raise
         except asyncio.TimeoutError:
             # Idle or absolute-ceiling timeout: tell the downstream to stop work
@@ -6993,7 +6993,7 @@ class ClientManager:
             # a mid-write error. Nothing above is awaited after this, so no
             # cancellation can skip it.
             managed.pending_requests.pop(request_id, None)
-            managed.login_refused.discard(request_id)
+            managed.login_refused.pop(request_id, None)
             managed.status.pending_request_count = len(managed.pending_requests)
 
     async def _await_with_idle_timeout(

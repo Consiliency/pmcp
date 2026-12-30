@@ -3505,7 +3505,7 @@ class GatewayTools:
                 f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok=False elapsed_ms={elapsed_ms} reason=exception"
             )
             needs_login = auth_challenge is not None or (
-                isinstance(e, DownstreamError) and e.login_refused
+                isinstance(e, DownstreamError) and e.status_code is not None
             )
             suggestion = None
             if isinstance(e, StdioLineLimitExceeded):
