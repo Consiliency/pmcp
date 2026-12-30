@@ -1321,8 +1321,9 @@ _REVERSE_STEPS_5: dict[str, tuple[str, ...]] = {
     ),
 }
 
-#: The same, for the 5.x -> 6.0 guide's rollback to 5.0.0. Each was run on 5.0.0
-#: from PyPI with stand-in servers.
+#: The same, for the 5.x -> 6.0 guide's rollback to 5.0.0. What 5.0.0 does
+#: with a failed call, a stored variable and `null` was run on 5.0.0 from PyPI with
+#: stand-in servers; the redaction of a task's result was read from its source.
 _REVERSE_STEPS_6: dict[str, tuple[str, ...]] = {
     "A failed call is reported as failed": (
         "a call whose tool failed has `ok: true` again, and no `isError` around it",
