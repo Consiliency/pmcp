@@ -55,10 +55,11 @@ async def _gateway(tmp_path, *, collection=True):
     async def call(name, **arguments):
         params = CallToolRequestParams(name=f"gateway.{name}", arguments=arguments)
         response = await entry.handler(ctx, params)
-        assert response.is_error is False
         (block,) = response.content
         assert block.type == "text"
-        return json.loads(block.text)
+        answer = json.loads(block.text)
+        assert response.is_error is (answer.get("ok") is False)
+        return answer
 
     return manager, send, call
 
@@ -120,7 +121,8 @@ async def test_collection_envelope_and_request_budget(tmp_path, initial, peer_er
         else:
             assert params["taskId"] == task["task_id"]
 
-    assert collected["ok"] is True and not collected["errors"]
+    assert collected["ok"] is not peer_error
+    assert bool(collected["errors"]) is peer_error
     assert collected["truncated"] is False
     assert collected["task"]["task_id"] == task["task_id"]
     assert collected["task"]["status"] == "completed"
@@ -187,13 +189,12 @@ async def test_fallback_cannot_reuse_completion_from_creation(tmp_path, fallback
         pytest.param(0, 0, id="zero"),
         pytest.param("0", 0, id="text-zero"),
         pytest.param(json.dumps(json.dumps(PEER)), PEER, id="double-json"),
-        pytest.param(
-            {"result": PEER, "isError": True, "content": []}, PEER, id="business-result"
-        ),
+        pytest.param({"result": PEER, "content": []}, PEER, id="business-result"),
     ],
 )
 async def test_ambiguous_collection_values(tmp_path, original, projection):
-    # A bare business reply can lose the error beside its own "result" key.
+    # A bare business reply can lose what is beside its own "result" key, unless
+    # it is a failure (tests/test_failed_calls.py).
     wire = original if isinstance(original, dict) else {"result": original}
     collected = await _collect_with_fallback(tmp_path, wire, DONE)
     assert collected["ok"] is True and not collected["errors"]

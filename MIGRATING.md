@@ -24,6 +24,7 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 | 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x. You can install 5.0.0 in one step: first change the settings that both guides name |
 | 4.0.0 or 4.0.1 | [Find what concerns you](#find-what-concerns-you), then the [Upgrade checklist](#upgrade-checklist) |
 | a build from `main` after 4.0.1 | The same. You may have done some of the steps already |
+| 5.0.0 | [Unreleased](#unreleased-after-500), if you install from `main` |
 
 Read those sections **before** you install and restart: some settings that work
 now stop the gateway from starting, or deny every tool, after the upgrade.
@@ -72,6 +73,7 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
   [embedding](#code-that-embeds-pmcp) ·
   [Skills pin](#first-party-skills-need-the-500-manifest-pin)
 - [Other things you may notice](#other-things-you-may-notice)
+- [Unreleased (after 5.0.0)](#unreleased-after-500)
 - [Rolling back to 4.0.1](#rolling-back-to-401)
 
 ## Find what concerns you
@@ -2397,6 +2399,40 @@ that is a problem, use a database user with few rights, or deny the server.
 Claude Code now loads `gateway.catalog_search`, `gateway.describe`, `gateway.invoke` and
 `gateway.request_capability` at the start of a session. That takes about 7 KB. To load none,
 set `"alwaysLoad": false` in your `pmcp` entry (Claude Code 2.1.287 or later).
+
+## Unreleased (after 5.0.0)
+
+These changes are on `main` and in no release yet.
+
+### A failed call is reported as failed
+
+**Am I affected?** You are if a program of yours reads the answers of gateway tools or pmcp's
+audit records, or if your MCP client treats `isError: true` in a way of its own. An agent in a
+chat needs no change.
+
+**What changed.**
+
+- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool itself
+  answered `isError: true`. In 5.0.0 they answered `ok: true`, and only `result.isError` told you.
+  The tool's own answer is still in `result`, and `errors` now has an entry. Audit records and
+  the log say failure, where they said success.
+- The MCP result of every gateway tool has `isError: true` when the answer has `ok: false`, or is
+  only `{"error": true, "message": ...}`. In 5.0.0 only arguments that the gateway tool's schema
+  refuses had it. The text is the same JSON as before.
+
+**What to do.** Look in your program for these:
+
+- `ok: false` taken to mean that the tool did not run. It may have run, so do not repeat such a
+  call without a check. If `result` is not null, the tool answered.
+- an exception on `isError: true`, which some MCP libraries raise for you. Read the JSON text
+  first: `auth_state`, `approve_command` and `next_step` are in it. Your library may have a switch,
+  such as `raise_on_error=False`.
+- alerts that count `failure` in audit records. They now count failed tools as well.
+
+A program that checks both `ok` and `result.isError` works with both versions.
+
+**How to verify.** Call a tool in a way that makes it fail, for example to read a file that does
+not exist. The answer has `ok: false`, the tool's message in `result`, and `isError: true` around it.
 
 ## Rolling back to 4.0.1
 

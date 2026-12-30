@@ -107,7 +107,8 @@ async def _round_trip(gw, peer, modern, original, redact):
         async with duplex(gw.server) as request:
             frame = await request("tools/call", params, 2)
     assert peer.calls.count("tools/call:read") == 2  # one per path
-    assert "error" not in frame and frame["result"].get("isError", False) is False
+    assert "error" not in frame
+    assert frame["result"].get("isError", False) is original["isError"]
     (block,) = frame["result"]["content"]
     assert block["type"] == "text"
     return direct, json.loads(block["text"])
@@ -168,10 +169,13 @@ async def test_result_delivery(tmp_path, monkeypatch, mocker, modern, case, size
         assert json.dumps(result) == json.dumps(direct)
 
     audit.assert_called_once()
-    # The gateway delivered a reply even when the peer reports a tool error.
-    assert audit.call_args.kwargs["terminal_status"] == "success"
+    # The gateway delivered the reply; a tool error in it is still a failure.
+    failed = original["isError"]
+    status = "failure" if failed else "success"
+    assert audit.call_args.kwargs["terminal_status"] == status
     assert audit.call_args.kwargs["result"] == out
-    assert out["ok"] is True and not out["errors"] and out["task"] is None
+    assert out["ok"] is not failed and bool(out["errors"]) is failed
+    assert out["task"] is None
     assert out["tool_id"] == "peer::read"
     assert out["raw_size_estimate"] == approved["raw_size"]
     assert out["truncated"] is approved["truncated"]

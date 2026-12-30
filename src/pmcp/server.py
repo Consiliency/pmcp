@@ -893,6 +893,7 @@ class GatewayServer:
                 except ScopedAdvisorAuditError:
                     logger.error("Scoped advisor audit channel failed")
                     return CallToolResult(
+                        is_error=True,
                         content=[
                             TextContent(
                                 type="text",
@@ -903,7 +904,7 @@ class GatewayServer:
                                     }
                                 ),
                             )
-                        ]
+                        ],
                     )
                 # Never `e.message`: for `type`, `pattern`, `enum` and length
                 # errors it quotes the rejected value (Consiliency/pmcp#297).
@@ -927,7 +928,12 @@ class GatewayServer:
                 key: value for key, value in arguments.items() if key in declared
             }
 
+        # An MCP error unless the call succeeded: a refusal and a failure are
+        # both one to the host, which still gets the whole answer as text.
+        is_error = True
+
         async def call_tool(name: str, arguments: dict[str, Any]) -> list[ContentBlock]:
+            nonlocal is_error
             try:
                 result: Any
                 self._require_scoped_audit()
@@ -1133,12 +1139,9 @@ class GatewayServer:
                     result=result,
                 )
 
-                return [
-                    TextContent(
-                        type="text",
-                        text=json.dumps(result, indent=2, allow_nan=False),
-                    )
-                ]
+                text = json.dumps(result, indent=2, allow_nan=False)
+                is_error = terminal_status != "success"
+                return [TextContent(type="text", text=text)]
 
             except ScopedAdvisorAuditError:
                 logger.error("Scoped advisor audit channel failed")
@@ -1255,7 +1258,7 @@ class GatewayServer:
                 ]
 
         content = await call_tool(name, arguments)
-        return CallToolResult(content=content)
+        return CallToolResult(content=content, is_error=is_error)
 
     @asynccontextmanager
     async def _modern_http_scope(

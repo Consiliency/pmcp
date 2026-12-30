@@ -794,6 +794,20 @@ Resources in the `content` of a tool result follow the rules of
 A server that answers with a `result` that is not a JSON object gives an error at
 once: `downstream sent a result that is not a JSON object`.
 
+A failed call says so in two places. Audit records call it `failure`, or `refused` or
+`denied` if pmcp did not let it run:
+
+- The answer has `ok: false`. For `gateway.invoke` and `gateway.tasks_result` that
+  includes a tool that ran and answered `isError: true`. The tool's own answer is
+  then in `result`, under the same output limit and redaction as any other.
+- The MCP result of the gateway tool has `isError: true`, for every gateway tool
+  whose answer has `ok: false` or is only `{"error": true, "message": ...}`. Its
+  text is still the whole JSON answer, with `errors`, `auth_state` and `next_step`.
+
+Some answers report a state and have no `isError: true`, so read their `status`:
+`gateway.tasks_get` for a failed task, `gateway.provision_status` for a failed job,
+and `gateway.cancel`, also when it answers `refused` or `not_found`.
+
 `task: {"enabled": false}` in `gateway.invoke` means "no task", the same as
 leaving `task` out. A tool that requires tasks runs as one either way.
 
@@ -943,7 +957,7 @@ Freezing the ambient environment across an update is deliberately not done
 ### Feedback Telemetry
 
 - PMCP can emit failure feedback hints and generate GitHub issue payload previews for agents.
-- The hint comes only with technical failures. A refusal carries none: a server that is off, a policy, a missing key or sign-in, or an unknown tool or server.
+- The hint comes only with technical failures. A refusal carries none: a server that is off, a policy, a missing key or sign-in, or an unknown tool or server. Nor does a tool's own error.
 - Telemetry is technical-only and warns before submission; payloads include PMCP/tool context.
 - Disable permanently with `pmcp guidance --telemetry off`.
 
@@ -2812,8 +2826,9 @@ resolved from `op://` -- in a header.
   TLS failure, 403, 429, 5xx or any other answer changes nothing. Text a server
   prints never sets it.
 - `gateway.health`, `gateway.config_status`, `gateway.connect_server`,
-  `gateway.restart_server`, `gateway.provision` and a failed `gateway.invoke`
-  report it. The server is not stopped for it. Replace the key where it is kept, then
+  `gateway.restart_server`, `gateway.provision` and a `gateway.invoke` that failed
+  without an answer from the tool report it. A tool's own error does not: it may
+  have another cause. The server is not stopped for it. Replace the key where it is kept, then
   `gateway.restart_server`: a new value clears the state, and the same value
   keeps it until the provider accepts it, also when the server's command or
   package changed: the evidence is about the value. A key re-enabled at the

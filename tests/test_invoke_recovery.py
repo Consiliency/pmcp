@@ -117,7 +117,7 @@ async def _assert_withheld(server, route, query):
         )
     else:
         reply = await _invoke(server, query)
-        assert reply.is_error is False
+        assert reply.is_error is True
         assert len(reply.content) == 1
         assert json.loads(reply.content[0].text) == {
             "error": True,

@@ -65,9 +65,11 @@ def _page(url: str = _TERN, *, failed: bool = False) -> dict:
 
 def _envelope(result: Any, **changes: Any) -> dict:
     # Corrupt individual fields only after constructing a normal gateway output.
+    failed = isinstance(result, dict) and result.get("isError") is True
     out = InvokeOutput(
         tool_id=_TOOL,
-        ok=True,
+        ok=not failed,
+        errors=["The tool failed"] if failed else None,
         result=result,
         truncated=False,
         raw_size_estimate=len(json.dumps(result, indent=2).encode()),
@@ -78,7 +80,7 @@ def _envelope(result: Any, **changes: Any) -> dict:
 def _outer(out: Any) -> dict:
     return {
         "content": [{"type": "text", "text": json.dumps(out, indent=2)}],
-        "isError": False,
+        "isError": isinstance(out, dict) and out.get("ok") is False,
     }
 
 
@@ -213,6 +215,10 @@ def test_guide_preserves_field_presence(value: Any) -> None:
         _outer(_envelope({"content": _page()["content"]})),
         _outer({k: v for k, v in _envelope(_page()).items() if k != "truncated"}),
         _outer(_envelope(_page())) | {"isError": True},
+        _outer(_envelope(_page())) | {"isError": "false"},
+        _outer(["private"]) | {"isError": True},
+        _outer({"error": True, "message": "private"}) | {"isError": True},
+        _outer(_envelope(_page(failed=True), task={"task_id": "ambiguous"})),
         _outer(_envelope(_page())) | {"error": {"code": -31004}},
         _outer(json.dumps(_envelope(_page()))),
         {"content": _outer(_envelope(_page()))["content"] * 2},
@@ -417,6 +423,7 @@ def test_guide_unknown_status_is_not_success(tmp_path: Path, case: str) -> None:
         truncated=cut,
         summary=delivered["summary"],
         raw_size_estimate=delivered["raw_size"],
+        ok=original.get("isError") is not True,
     )
     host = _host(_outer(out))
     with pytest.raises(host.Unavailable) as stop:

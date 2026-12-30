@@ -27,8 +27,8 @@ data shapes are illustrative. Check permission and the tool's contract first.
 }
 ```
 
-- **Check both outcomes.** Gateway errors can arrive as `ok: false` with error strings (JSON or plain text). `auth_state`, `missing_env_vars` and `next_step` can then say what is needed. Even gateway and audit success can accompany a downstream tool failure (`result.isError: true`).
-- **Expect replies without an envelope.** Any gateway tool can answer `{"error": true, "message": "..."}` with no `ok`, for example when policy blocks it. Arguments its schema does not allow are refused with an outer `isError: true`.
+- **Check `ok`.** It is false when the call failed, and also when the downstream tool itself reports a failure. In the second case `result` holds the tool's own answer, with `isError: true` unless your policy cut or redacted it. Otherwise `result` is null, and `auth_state`, `missing_env_vars` and `next_step` can say what is needed. `errors` holds strings (JSON or plain text).
+- **Expect the outer `isError: true`.** Every failed gateway call has it, beside the same JSON text. The JSON can be `{"error": true, "message": "..."}` with no `ok`, for example when policy blocks the tool. For arguments that the tool's schema does not allow, the text is not JSON.
 - **Check coverage.** For `gateway.invoke` and `gateway.tasks_result`, the effective
   policy caps the result at `max_output_bytes` (50,000 bytes by default).
   `options.max_output_chars` can lower this ceiling to four bytes per
@@ -64,16 +64,19 @@ class TaskCreated(Unavailable):
 
 def decode_gateway(reply):
     if (not isinstance(reply, dict) or "error" in reply
-            or reply.get("isError", False) is not False):
+            or not isinstance(reply.get("isError", False), bool)):
         raise Unavailable("MCP error")
     match reply.get("content"):
         case [{"type": "text", "text": str(text)}]:
             try:
-                return json.loads(text)
+                out = json.loads(text)
             except ValueError:
                 raise Unavailable("Invalid gateway JSON") from None
         case _:
             raise Unavailable("Expected one gateway text block")
+    if reply.get("isError") and (not isinstance(out, dict) or out.get("ok") is True):
+        raise Unavailable("MCP error")
+    return out  # a failed call too: its ok, errors and next_step say why
 
 def invoke_peer(tool_id, arguments=None, options=None, *, task_required=False):
     if task_required:
@@ -83,19 +86,21 @@ def invoke_peer(tool_id, arguments=None, options=None, *, task_required=False):
         request["options"] = options
     out = mcp.call_tool("gateway.invoke", request)
     if (not isinstance(out, dict) or out.get("tool_id") != tool_id
-            or out.get("ok") is not True or "error" in out
-            or out.get("errors") not in (None, [])):
+            or "error" in out):
+        raise Unavailable("Gateway result unavailable")
+    peer = out.get("result")
+    if (out.get("ok") is False and out.get("task") is None
+            and isinstance(peer, dict) and peer.get("isError") is True):
+        raise ToolError("Downstream tool reported failure")
+    if out.get("ok") is not True or out.get("errors") not in (None, []):
         raise Unavailable("Gateway result unavailable")
     if out.get("task") is not None:
         match out:
             case {"task": {"task_id": str(key)}, "result": None} if key:
                 raise TaskCreated(request, out["task"])
         raise Unavailable("Ambiguous task")
-    peer = out.get("result")
     if out.get("truncated") is not False or not isinstance(peer, dict):
         raise Unavailable("Incomplete or opaque result")
-    if peer.get("isError") is True:
-        raise ToolError("Downstream tool reported failure")
     blocks = peer.get("content")
     if peer.get("isError") is not False or not isinstance(blocks, list):
         raise Unavailable("Unknown peer status or shape")
