@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from mcp.types import CallToolRequestParams, CallToolResult
 
+from pmcp.client.manager import DownstreamError
 from pmcp.server import GatewayServer
 from pmcp.tools.handlers import GatewayTools, get_gateway_tool_definitions
 from tests.test_server import _make_ctx
@@ -107,6 +108,44 @@ async def test_a_tool_that_worked_is_not(tmp_path, peer) -> None:
     assert reply.is_error is False and out["ok"] is True
     assert out["result"] == peer and out["errors"] is None
     assert gateway.audited().outcome == "success" and gateway.scoped == ["success"]
+
+
+def _login_wanted() -> DownstreamError:
+    """What the client raises when a hosted server answers a call with 401."""
+    error = DownstreamError("Unauthorized", code=-32603)
+    error.status_code = 401
+    return error
+
+
+@pytest.mark.parametrize(
+    ("tool_id", "peer", "code", "hint"),
+    [
+        ("slack::post", None, "E201", False),
+        (f"{SERVER}::denied", None, "E402", False),
+        (f"{SERVER}::nothing", None, "E301", False),
+        (TOOL_ID, _login_wanted(), "E302", False),
+        (TOOL_ID, RuntimeError("broken"), "E302", True),
+        (TOOL_ID, TimeoutError(), "E303", True),
+    ],
+    ids=["off", "denied", "unknown", "login", "broken", "timeout"],
+)
+async def test_a_call_without_an_answer_from_the_tool(
+    tmp_path, tool_id, peer, code, hint
+) -> None:
+    """All are MCP errors with an entry in ``errors``. Only a technical failure
+    offers a report, and a null ``result`` says that no tool answered."""
+    gateway = _Gateway(tmp_path, {"tools": {"denylist": ["*::denied"]}})
+    if tool_id.startswith("slack"):  # a catalog server is known after a refresh
+        await gateway.server._gateway_tools.refresh({})
+    gateway.send.side_effect = peer
+    reply = await gateway.call("gateway.invoke", {"tool_id": tool_id, "arguments": {}})
+    out = _payload(reply)
+    assert reply.is_error is True and out["ok"] is False
+    assert out["result"] is None
+    (error,) = map(json.loads, out["errors"])
+    assert error["code"] == code
+    assert (out["feedback_hint"] is not None) is hint
+    assert gateway.audited().outcome in {"failure", "refused"}
 
 
 @pytest.mark.parametrize("why", ["cut", "pattern"])

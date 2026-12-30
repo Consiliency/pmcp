@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `gateway.tasks_result` keeps a failed tool answer whole when it has a member named `result` of its own. Only that member was returned, without the failure. `gateway.invoke` also returns the tool's answer when a failed call came with a task.
+- **A refusal no longer claims a technical failure.** `gateway.invoke` and `gateway.provision` added "Technical failure detected" and the offer to send a report to GitHub also when a server is off, a policy denies the call, a key or a sign-in is missing, an argument is missing, a hosted server answers 401 or 403, or the tool or server is unknown. The hint now comes only with real failures, such as a timeout or a server that could not be started.
+- **`gateway.update_server` and `pmcp update` no longer claim a new version.** They said "the new version is now active" after every restart. They now name the newest published version and the one pmcp had on record before, or say that it is unchanged or not known. When the restart fails, they say whether the server still runs; before, they always said that the previous version was still served.
+- **Catalog instructions say which variables reach the server.** The entries `qdrant`, `xero`, `clickhouse`, `neo4j`, `argocd`, `plane`, `mux`, `grafana`, `dbt`, `tailscale`, `home-assistant`, `mongodb`, `telnyx`, `brightdata` and `chroma` asked for several variables, but pmcp passes at most one of them from its store. They now say where to set the others. `dbt` names `DBT_PROD_ENV_ID`, which the server reads, instead of `DBT_ENVIRONMENT_ID`; `chroma` says that it keeps data in memory unless you change that; and `azure-devops` says that it cannot start as listed, and which entry to add instead.
 
 ## [5.0.0] - 2026-12-29
 

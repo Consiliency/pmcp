@@ -4,7 +4,7 @@ FROM python:3.12-slim@sha256:2b4f19dae3a777dfc3b76730bda1e82e1f66ab2a2686fa93ca7
 WORKDIR /app
 
 # Install the pinned uv release used across CI
-RUN pip install --no-cache-dir uv==0.13.1
+RUN pip install --no-cache-dir uv==0.13.12
 
 # Copy dependency files
 COPY pyproject.toml uv.lock README.md ./

@@ -35,6 +35,10 @@ on purpose since, each derived from its cause rather than recorded again:
   tools their full names (Consiliency/pmcp#635);
 * the instructions of ``brightdata`` name only variables its package still reads
   (Consiliency/pmcp#648);
+* a refusal carries no ``feedback_hint``: a missing or unavailable credential, a
+  policy denial, an unknown tool. It stays where a server could not be started,
+  also on the answer that its tool is not found. The instructions of
+  ``brightdata`` say which variables pmcp passes from its store;
 * ``browser-use`` has no second key and no second way to sign in any more: the
   code no longer treats a server of that name differently.
 
