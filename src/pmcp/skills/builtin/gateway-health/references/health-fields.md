@@ -6,7 +6,8 @@
   - `name`: the server's configured name.
   - `status`: `online`, `connecting`, `lazy`, `offline` or `error`. `lazy` means
     not started: the server starts on first use, unless it is a catalog server
-    that the user has not allowed.
+    that the user has not allowed, or a key or another variable that it needs
+    is missing. The row may not say so.
   - `tool_count`: the number of tools the gateway has indexed from the server,
     including any that policy hides. It is 0 until the server has connected.
   - `error`: the last failure's text, only when `status` is `error`. Known
@@ -28,11 +29,12 @@
     off and that nobody tried to start shows only `lazy`. `policy_denied` means
     that the user's policy keeps the server off; its `status` is `offline`. With
     an allowlist, most of the catalog can be so.
-  - `missing_env_vars`: names (never values) of credentials the server needs.
+  - `missing_env_vars`: names (never values) of the keys and other variables
+    that the server needs and pmcp did not find.
   - `auth_state`: `none`, `missing_auth`, `credential_unavailable`,
     `credential_rejected`, `insufficient_scope`, `policy_denied` or `unknown`.
-  - `credential_reason`: why the server's credential or its config entry cannot
-    be used, when known.
+  - `credential_reason`: why the server's credential, another of its variables or
+    its config entry cannot be used, when known.
   - `next_step`: the gateway's suggested fix, when it has one. A command that
     allows a server is for the user to run.
 - `last_refresh_ts`: when the gateway started, or last connected or disconnected

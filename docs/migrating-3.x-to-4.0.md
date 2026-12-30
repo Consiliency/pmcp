@@ -1,8 +1,8 @@
 # Upgrading from 3.x to 4.0
 
 > **Archived guide.** This is the 3.x → 4.0 upgrade guide, with short notes where
-> 5.0.0 changed something. To upgrade from 4.x to 5.0, read
-> [MIGRATING.md](../MIGRATING.md).
+> 5.0.0 changed something. To upgrade from 4.x, read
+> [MIGRATING.md](../MIGRATING.md): it has the guides for 5.0 and 6.0.
 
 pmcp 4.0.0 is a major release because it refuses some things 3.1.0 accepted.
 Most of them affect only a gateway that serves HTTP in resource-server mode
@@ -28,9 +28,9 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 | 3.1.0 | [Breaking changes](#breaking-changes), then the [Upgrade checklist](#upgrade-checklist) |
 | 4.0.0 or 4.0.1 | Not this guide: go on with [MIGRATING.md](../MIGRATING.md) |
 
-You can also go from 3.1.0 to 5.0.0 in one step. Then change the settings that this
-guide and [MIGRATING.md](../MIGRATING.md) name before you install, and follow the
-checklist there.
+You can also go from 3.1.0 to the newest version in one step. Then change the settings
+that this guide and the two guides in [MIGRATING.md](../MIGRATING.md) name before you
+install, and follow the checklists there.
 
 Read those sections **before** you install and restart: some settings that work
 now stop the gateway from starting, or deny every tool, after the upgrade.
@@ -88,7 +88,7 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
    ```
 
    Don't use `pmcp upgrade`, `uv tool upgrade pmcp` or
-   `pip install --upgrade pmcp` for this step: they can install 5.x, or stay below
+   `pip install --upgrade pmcp` for this step: they can install a later version, or stay below
    4.0 if you installed with a limit such as `'pmcp>=3,<4'`.
 
    To stay on 3.x for now, use `uv tool install --force 'pmcp<4'` or
@@ -115,7 +115,7 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
    that section first: 3.1.0 refuses to start with some of the flags this
    guide asks you to add.
 
-7. When 4.x works, read [MIGRATING.md](../MIGRATING.md) to go on to 5.0. With `uv`,
+7. When 4.x works, read [MIGRATING.md](../MIGRATING.md) to go on. With `uv`,
    `pmcp upgrade` stays on 4.x until you lift the limit from step 3; that guide says
    how.
 
@@ -560,6 +560,8 @@ match the installed version.
 
 If you run 5.0.0 or later, first do what
 [Rolling back to 4.0.1](../MIGRATING.md#rolling-back-to-401) says: it holds for 3.1.0 too.
+If you run 6.0.0 or later, also do what the
+[table for 5.0.0](../MIGRATING.md#undo-what-you-changed-for-60) says.
 
 Do the first step **before** you reinstall 3.1.0, or it refuses to start:
 
