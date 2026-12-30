@@ -666,7 +666,7 @@ def _root_entry(root: Path | None) -> _RootEntry | None:
 PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
     {
         # Where files are: Path.home()/expanduser, tempfile, XDG and Windows
-        # profile directories, the uv tool directory, PMCP's own paths.
+        # profile directories, uv's tool directory and env file, PMCP's own paths.
         "HOME",
         "USERPROFILE",
         "HOMEDRIVE",
@@ -682,6 +682,7 @@ PATH_AND_TRUST_ENV_VARS: frozenset[str] = frozenset(
         "TEMP",
         "TMP",
         "UV_TOOL_DIR",
+        "UV_ENV_FILE",
         # systemd's credential directory: where the 1Password service-account
         # token is read from (Consiliency/pmcp#487 plan 3.1). Captured once at
         # startup, then removed from the environment.
