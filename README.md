@@ -2630,12 +2630,14 @@ pmcp secrets set SLACK_TEAM_ID --scope user
 - If a project's `.mcp.json` or overlay says more about the server than its name, such as another
   variable, argument, `cwd` or a version that is not exact, PMCP holds your stored value back.
   The server then does not start until you export the value or the project's entry sets it, and the
-  answer, the log and `pmcp doctor` say "stored, not used: a project configures this server".
+  answer, the log, `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project
+  configures this server".
 - Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
   `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
   does not start, and the answer, `pmcp secrets check` and `pmcp doctor` name it. A missing
   optional one never stops a server, but one you stored as an `op://` reference that cannot be
-  resolved does.
+  resolved does, and the answer names it. PMCP does not resolve one that is exported or in
+  `~/.env`: if the variable is optional, the server starts and the log has a warning.
 - An entry of your own with the name of a catalog server gets the stored values if it runs the
   same package. If it runs another program, it gets only what you export.
 - `gateway.auth_connect` stores a further variable only if it is a key, such as

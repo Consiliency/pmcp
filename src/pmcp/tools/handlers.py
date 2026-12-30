@@ -117,6 +117,7 @@ from pmcp.credential_state import (
     CONFIG_UNREADABLE,
     HELD_NAME_REASONS,
     REASONS,
+    VariableReason,
     next_step_for,
     with_next_step,
 )
@@ -5102,6 +5103,8 @@ class GatewayTools:
                 "the user credential store (~/.config/pmcp/pmcp.env) exists but "
                 "cannot be read"
             )
+        elif isinstance(reason, VariableReason):
+            detail = f"pmcp cannot resolve the op:// reference in {reason.variable}"
         else:
             detail = "its credential cannot be determined"
         return (

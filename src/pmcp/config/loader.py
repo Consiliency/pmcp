@@ -36,6 +36,7 @@ from pmcp.credential_state import (
     REFERENCE_NOT_ALLOWED_HERE,
     STORE_UNREADABLE,
     URL_NOT_SET,
+    VariableReason,
     CredentialUnavailableError,
     with_next_step,
 )
@@ -158,6 +159,8 @@ class StartupSkip:
     #: logged only when ``remedy_loggable``: the entry is pmcp's own.
     remedy: str | None = None
     remedy_loggable: bool = False
+    #: What the user does about a stored value that is held back (``var_hint``).
+    held_back: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1618,19 +1621,27 @@ def add_further_vars(
         fill_further_vars(entry, project_root)
 
 
+#: ``unused_vars``: why a server does not get what the user stored. Only the first
+#: stops the start.
+_PROJECT_DECIDES = "stored, not used: a project configures this server"
+_PROJECTS_KEY = "stored, not used: the server's main variable is from a project's file"
+_OTHER_PROGRAM = "stored, not used: the entry of this name runs another program"
+
+
 def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -> None:
     """Put the current values of ``config.further_vars`` into its ``env``.
 
     What the entry or an overlay sets wins, also a blank; a placeholder is none.
     Then the environment, the user's store and ``~/.env``; or, if the server's main
     key is from a project's file, the environment and the project's files. A value
-    of the user's is held back (``stored_unused``) if a project decides about the
-    server, which then does not start: without an address or a limit it would do
-    something else than the user set.
+    of the user's is held back if a project decides about the server, which then
+    does not start: without an address or a limit it would do something else than
+    the user set. ``unused_vars`` says why a value is not given to the server.
 
     Raises :class:`CredentialUnavailableError` for a value that cannot be had. Only
-    left out, with a warning, is an optional one that is exported, or that may be in
-    an unreadable store beside a main key from elsewhere.
+    left out, with a warning, is an optional one that is a reference where none is
+    resolved (exported, ``~/.env``), or that may be in an unreadable store beside a
+    main key from elsewhere.
     """
     run = config.config
     if not config.further_vars or not isinstance(run, LocalMcpServerConfig):
@@ -1639,8 +1650,17 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
     from pmcp.manifest.loader import is_usable_config_value, shipped_servers
     from pmcp.secret_refs import is_reference_shaped
 
+    def stored(name: str) -> bool:
+        try:
+            value = credential_value_sourced(
+                name, startup_files=False, root=project_root
+            )
+        except CredentialUnavailableError as exc:
+            return exc.reason != STORE_UNREADABLE
+        return value is not None
+
     env, sources = {**(run.env or {})}, {**config.credential_sources}
-    config.stored_unused = ()
+    config.unused_vars = {}
     for name, required in config.further_vars.items():
         if was_looked_up(config, name):
             del sources[name]
@@ -1649,6 +1669,8 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
         if own is not None and (not own.strip() or is_usable_config_value(own)):
             continue
         if required is None and not exported:
+            if stored(name):
+                config.unused_vars[name] = _OTHER_PROGRAM
             continue
         projects = _key_from_project(config) and not exported
         try:
@@ -1659,18 +1681,25 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
                 raise CredentialUnavailableError(REFERENCE_NOT_ALLOWED_HERE)
         except CredentialUnavailableError as exc:
             unread = exc.reason == STORE_UNREADABLE
-            if required or not (
-                exported or (unread and shipped_servers()[config.name].env_var)
-            ):
-                raise
+            if required or (unread and not shipped_servers()[config.name].env_var):
+                raise CredentialUnavailableError(
+                    VariableReason(exc.reason, name)
+                ) from None
+            unused = f"not used: credential_unavailable ({exc.reason})"
             why = f"does not get {name}: credential_unavailable ({exc.reason})"
         else:
-            if value is None:
+            if value is None and projects and stored(name):
+                unused = _PROJECTS_KEY
+                why = f"does not get {name}. It is {unused}"
+            elif value is None:
                 continue
-            if exported or projects or not config.project_decides:
+            elif exported or projects or not config.project_decides:
                 env[name], sources[name] = str(value), value.source
                 continue
-            config.stored_unused += (name,)
+            else:
+                unused = _PROJECT_DECIDES
+        config.unused_vars[name] = unused
+        if unused == _PROJECT_DECIDES:
             why = f"does not start. {var_hint(config, name)}"
         if required is not None:
             _report_unusable(f"Server '{config.name}' {why}", config.name, why)
@@ -1701,6 +1730,11 @@ def was_looked_up(config: ResolvedServerConfig, name: str) -> bool:
     return source not in _DEFINITION_KINDS
 
 
+def is_held_back(config: ResolvedServerConfig, name: str) -> bool:
+    """Is the user's stored ``name`` kept from a server that a project configures?"""
+    return config.unused_vars.get(name) == _PROJECT_DECIDES
+
+
 def missing_vars(config: ResolvedServerConfig) -> list[str]:
     """The further variables for which ``config`` does not start, because they have
     no value or it is held back: THE answer for every gate."""
@@ -1710,7 +1744,7 @@ def missing_vars(config: ResolvedServerConfig) -> list[str]:
     return [
         name
         for name, required in config.further_vars.items()
-        if name in config.stored_unused
+        if is_held_back(config, name)
         or (required and not is_usable_credential_value(env.get(name), name))
     ]
 
@@ -1718,7 +1752,7 @@ def missing_vars(config: ResolvedServerConfig) -> list[str]:
 def var_hint(config: ResolvedServerConfig, name: str) -> str:
     """What the user does about the ``name`` of :func:`missing_vars`."""
     if config.project_decides and not _key_from_project(config):
-        stored = "stored, not used" if name in config.stored_unused else "not set"
+        stored = "stored, not used" if is_held_back(config, name) else "not set"
         return (
             f"{name} is {stored}: a project configures this server. Ask the user to "
             "export it where the gateway starts, or to set it in the project's entry."
@@ -2564,6 +2598,8 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
             shown: str | None = skipped.env_var
         else:
             shown = shipped_env_var(skipped.name, skipped.env_var)
+        if skipped.held_back is not None:
+            return f"{head}missing_auth; {skipped.held_back}"
         target = shown or "its credential variable"
         return f"{head}missing_auth; set {target} to enable eager startup"
     if skipped.reason == StartupSkipReason.UNKNOWN_AUTO_START:
@@ -3599,6 +3635,9 @@ def resolve_startup_configs(
                     source=source,
                     env_var=missing[0],
                     missing_env_vars=missing,
+                    held_back=var_hint(config, missing[0])
+                    if is_held_back(config, missing[0])
+                    else None,
                 )
             )
             classified_names.add(config.name)

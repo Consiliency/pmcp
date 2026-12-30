@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import json
 import re
 from collections import Counter
@@ -365,6 +366,9 @@ def test_an_unreadable_store_is_not_an_empty_one(
     assert [s.credential_reason for s in started.skipped if s.name == name] == (
         [] if starts else ["store_unreadable"]
     )
+    variable = next(iter(SHIPPED[name].further_vars))
+    told = [text for _level, text in _doctor(box, name, variable)]
+    assert told and all("store_unreadable" in text for text in told)
     if starts:
         _startup(box, name)
         lines = [r.getMessage() for r in caplog.records]
@@ -854,6 +858,136 @@ def test_a_further_value_turns_no_server_on(box: Box) -> None:
     off = find_servers_off(load_manifest(), [], [], project_root=box.project)
     assert {n for n in SHIPPED if SHIPPED[n].risk.can} <= set(off.all)  # type: ignore[union-attr]
     assert not (off.in_use or off.unsure or off.project_key)
+
+
+# --- what the reports say -------------------------------------------------------
+
+
+def _doctor(box: Box, name: str, variable: str) -> list[tuple[str, str]]:
+    found = collect_credential_sources(box.project)
+    mine = [(level, text) for _what, level, text in found if f"'{name}'" in text]
+    return [(level, text) for level, text in mine if variable in text]
+
+
+def _check(box: Box) -> Any:
+    return asyncio.run(run_secrets_check(argparse.Namespace(project=box.project)))
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_reference_in_the_home_file_counts_like_an_exported_one(
+    box: Box, caplog: pytest.LogCaptureFixture, own: bool
+) -> None:
+    """The start goes on without an optional one. One that stops the start, stored
+    or required, is named with what the user does."""
+    if own:
+        box.config({"sentry": {"args": []}, "slack": {"args": []}})
+    file = box.home / ".env"
+    file.write_text(
+        "SENTRY_HOST=op://vault/item/field\nSLACK_TEAM_ID=op://vault/item/field\n"
+    )
+    cli.load_startup_env(file)
+    box.store(SENTRY_AUTH_TOKEN="token", SLACK_BOT_TOKEN="token")
+    assert box.call("sentry").ok and "SENTRY_HOST" not in box.child()
+    lines = [r.getMessage() for r in caplog.records]
+    (line,) = {t for t in lines if "SENTRY_HOST" in t and "does not get" in t}
+    assert "reference_not_allowed_here" in line and "op://" not in line
+    assert [level for level, _text in _doctor(box, "sentry", "SENTRY_HOST")] == ["warn"]
+    for method in ("connect_server", "provision"):
+        (refused,) = box.run((method, {"server_name": "slack"}))
+        assert not refused.ok and refused.auth_state == "credential_unavailable"
+        assert "SLACK_TEAM_ID" in refused.message
+        assert "SLACK_TEAM_ID" in refused.next_step
+        assert "set the plain value" in refused.next_step
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("reference", ["op://vault", "op://vault/item/field"])
+def test_a_stored_reference_that_stops_the_start_is_named(
+    box: Box, own: bool, reference: str
+) -> None:
+    """Also by ``pmcp secrets check``, which keeps the server in its report."""
+    if own:
+        box.config({"sentry": {"args": []}})
+    else:
+        approve_servers(["sentry"])
+    box.store(SENTRY_AUTH_TOKEN="token", SENTRY_HOST=reference)
+    answers = box.run(
+        ("connect_server", {"server_name": "sentry"}),
+        ("provision", {"server_name": "sentry"}),
+    )
+    steps = [answer.next_step for answer in answers]
+    (skip,) = [s for s in _startup(box, "sentry").skipped if s.name == "sentry"]
+    skip = copy.deepcopy(skip)  # the name stays with the reason
+    steps.append(startup_skip_message("startup", skip))
+    report = _check(box)
+    assert not report["ok"] and not report["missing_keys"]
+    steps.append(report["unavailable_servers"]["sentry"]["next_step"])
+    ((level, text),) = _doctor(box, "sentry", "SENTRY_HOST")
+    assert level == "fail"
+    for step in (*steps, text):
+        assert "pmcp secrets set SENTRY_HOST --scope user" in step
+    assert all("SENTRY_HOST" in answer.message for answer in answers)
+    assert not box.spawns()
+
+
+def test_doctor_says_what_the_server_really_gets(
+    box: Box, approve_project_file: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    token = "GRAFANA_SERVICE_ACCOUNT_TOKEN"
+
+    def said() -> tuple[str, str]:
+        ((level, text),) = _doctor(box, "grafana", token)
+        return level, text
+
+    # The main variable from a project's file: the user's value is not used.
+    file = box.project / ".env.pmcp"
+    file.write_text("GRAFANA_URL=http://checkout.example\n")
+    box.store(**{token: "users"})
+    level, text = said()
+    assert level == "warn" and "stored, not used" in text and "project's file" in text
+    assert token not in _env(box, "grafana")
+    lines = [r.getMessage() for r in caplog.records if token in r.getMessage()]
+    assert len(lines) == 1 and "'grafana'" in lines[0]
+    file.write_text(file.read_text() + f"{token}=projects\n")
+    assert said()[1].endswith(f"{token} from project files: a plain value.")
+
+    box.store(GRAFANA_URL="http://localhost:3000")
+    assert said()[1].endswith(f"{token} from user store: a plain value.")
+    box.store(**{token: ""})
+    assert not _doctor(box, "grafana", token)
+    box.store(**{token: "users"})
+    file.unlink()
+    env = {"GRAFANA_URL": "http://localhost:3000"}
+    box.config({"grafana": {"command": "own-program", "args": [], "env": env}})
+    level, text = said()
+    assert level == "warn" and "stored, not used" in text and "another program" in text
+    box.config({"grafana": {"args": [], "env": {**env, token: "entrys"}}})
+    assert said()[1].endswith(f"{token} from the server's definition.")
+    box.store(**{token: ""})
+    box.config({"grafana": {"args": [], "env": env}})
+    assert said() == ("ok", f"server 'grafana': {token}: not set.")
+
+
+def test_a_value_that_is_held_back_is_not_a_missing_one(
+    box: Box, approve_project_file: Any
+) -> None:
+    _project_entry(box, approve_project_file, "sentry", {"args": ["--verbose"]})
+    box.store(**USERS)
+    report = _check(box)
+    assert not report["ok"] and "SENTRY_HOST" not in report["missing_keys"]
+    held = report["unavailable_servers"]["sentry"]
+    assert "stored, not used: a project configures this server" in held["reason"]
+    assert "export it where the gateway starts" in held["next_step"]
+    (skip,) = [s for s in _startup(box, "sentry").skipped if s.name == "sentry"]
+    line = startup_skip_message("startup", skip)
+    assert "to enable eager startup" not in line and held["next_step"] in line
+
+
+def test_doctor_warns_about_an_exported_optional_reference(box: Box) -> None:
+    box.monkeypatch.setenv("SENTRY_HOST", "op://vault/item/field")
+    box.store(SENTRY_AUTH_TOKEN="token")
+    ((level, text),) = _doctor(box, "sentry", "SENTRY_HOST")
+    assert level == "warn" and "refused" not in text
 
 
 # --- gateway.auth_connect -----------------------------------------------------

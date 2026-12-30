@@ -725,8 +725,9 @@ class ResolvedServerConfig(BaseModel):
     #: A project's file says more about this server than its name, so the user's
     #: stored values of ``further_vars`` are not for it. Not serialized.
     project_decides: bool = Field(default=False, exclude=True)
-    #: The ``further_vars`` held back for that reason. Not serialized.
-    stored_unused: tuple[str, ...] = Field(default=(), exclude=True)
+    #: The ``further_vars`` that have a value which this server does not get, and
+    #: why (never the value). Not serialized.
+    unused_vars: dict[str, str] = Field(default_factory=dict, exclude=True)
     #: An agent found and registered this server: its process inherits no key
     #: (``env_store.sanitized_subprocess_env``). Not serialized.
     found: bool = Field(default=False, exclude=True)

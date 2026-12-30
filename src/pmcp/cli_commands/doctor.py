@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
@@ -16,7 +15,13 @@ from pmcp.auth import (
     sanitize_public_auth_url,
 )
 from pmcp.argument_errors import plain_name
-from pmcp.credential_state import CONFIG_UNREADABLE, HELD_NAME_REASONS, next_step_for
+from pmcp.credential_state import (
+    CONFIG_UNREADABLE,
+    HELD_NAME_REASONS,
+    VariableReason,
+    next_step_for,
+    with_next_step,
+)
 from pmcp.provision_gate import operator_safe
 from pmcp.remote_auth import build_remote_header_env_lookup, resolve_remote_headers
 
@@ -941,9 +946,11 @@ def collect_credential_sources(
         manifest_server_to_config,
         missing_vars,
         var_hint,
+        was_looked_up,
     )
     from pmcp.env_store import (
         CredentialUnavailableError,
+        SourcedValue,
         TenantStoreNames,
         credential_as_set,
         credential_layers,
@@ -956,6 +963,30 @@ def collect_credential_sources(
     from pmcp.secret_refs import parse_reference, source_is_trusted
 
     checks: list[tuple[str, str, str]] = []
+
+    def described(value: SourcedValue, key: str) -> tuple[str, str]:
+        """The level and the class of what a lookup found."""
+        if not is_usable_credential_value(value, key):
+            return "warn", "blank or an unfilled placeholder, which is no key"
+        if not _reference_shaped(value):
+            return "ok", "a plain value"
+        if not source_is_trusted(value.source):
+            return "fail", (
+                "an op:// reference, refused there "
+                "(credential_unavailable: reference_not_allowed_here)"
+            )
+        if parse_reference(str(value)) is None:
+            return "fail", (
+                "an op:// reference, refused "
+                "(credential_unavailable: reference_unsupported)"
+            )
+        if reference_is_id_based(str(value)):
+            return "ok", "an op:// reference (id-based)"
+        return "ok", (
+            "an op:// reference (name-based: about three 1Password "
+            "reads per lookup; prefer vault and item ids)"
+        )
+
     # Nothing starts under these, whatever the credential is.
     configured = {c.name: c for c in load_configs(project_root=project_root)}
     held = {
@@ -967,19 +998,18 @@ def collect_credential_sources(
         if name in held or own_overlay_key(server) is not None:
             continue
         config = configured.get(name)
-        if config is None and has_further_vars(name):
-            with contextlib.suppress(CredentialUnavailableError):  # reported below
+        try:
+            if config is None and has_further_vars(name):
                 config = manifest_server_to_config(server, project_root)
-        further = config.further_vars if config else server.further_vars
+            failed = config and config.credential_unavailable
+        except CredentialUnavailableError as exc:
+            failed = exc.reason
         answered = False
-        main_keys = credential_lookup_keys(server)
-        for key in (*main_keys, *further):
-            if answered and key in main_keys:
-                continue
+        for key in credential_lookup_keys(server):
+            if answered:
+                break
             try:
-                value = credential_as_set(
-                    key, root=project_root, startup_files=key in main_keys
-                )
+                value = credential_as_set(key, root=project_root)
             except CredentialUnavailableError as exc:
                 level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads
@@ -997,34 +1027,7 @@ def collect_credential_sources(
                 if value is None:
                     continue
                 where = _SOURCE_LABELS.get(value.source, "unknown")
-                level = "ok"
-                if not is_usable_credential_value(value, key):
-                    level = "warn"
-                    what = "blank or an unfilled placeholder, which is no key"
-                elif not _reference_shaped(value):
-                    what = "a plain value"
-                elif not source_is_trusted(value.source):
-                    level = "fail"
-                    what = (
-                        "an op:// reference, refused there "
-                        "(credential_unavailable: reference_not_allowed_here)"
-                    )
-                elif parse_reference(str(value)) is None:
-                    level = "fail"
-                    what = (
-                        "an op:// reference, refused "
-                        "(credential_unavailable: reference_unsupported)"
-                    )
-                elif reference_is_id_based(str(value)):
-                    what = "an op:// reference (id-based)"
-                else:
-                    what = (
-                        "an op:// reference (name-based: about three 1Password "
-                        "reads per lookup; prefer vault and item ids)"
-                    )
-            if config and key in config.stored_unused:
-                level = "warn"
-                what = "stored, not used: a project configures this server"
+                level, what = described(value, key)
             checks.append(
                 (
                     "credential-source",
@@ -1032,13 +1035,39 @@ def collect_credential_sources(
                     f"{_manifest_name(name)}: {plain_name(key)} from {where}: {what}.",
                 )
             )
-            if level != "warn" and key in main_keys:
+            if level != "warn":
                 answered = True  # the lookup goes on after what is no key
-        if config and answered:
-            for key in missing_vars(config):
-                needs = f"{_manifest_name(name)} does not start without {key}"
-                text = f"{needs}. {var_hint(config, key)}"
-                checks.append(("credential-source", "warn", text))
+        # What the server really gets of its further variables, as the loader says.
+        if isinstance(failed, VariableReason):
+            text = f"{_manifest_name(name)}: {failed.variable}"
+            why = with_next_step(f"credential_unavailable ({failed})", failed)
+            checks.append(("credential-source", "fail", f"{text}: {why}"))
+        if config is None:
+            continue
+        missing = missing_vars(config) if answered and not failed else []
+        for key in config.further_vars:
+            level, text = "ok", f"{_manifest_name(name)}: {key}"
+            found = (getattr(config.config, "env", None) or {}).get(key)
+            if (unused := config.unused_vars.get(key)) is not None:
+                level, text = "warn", f"{text}: {unused}."
+            elif failed and (found is None or key == getattr(failed, "variable", "")):
+                continue  # not known, or reported above
+            elif found is None:
+                if key in missing or name not in configured:
+                    continue
+                text = f"{text}: not set."
+            elif not was_looked_up(config, key):
+                text = f"{text} from the server's definition."
+            else:
+                source = config.credential_sources[key]
+                level, what = described(SourcedValue(found, source), key)
+                where = _SOURCE_LABELS.get(source, "unknown")
+                text = f"{text} from {where}: {what}."
+            checks.append(("credential-source", level, text))
+        for key in missing:
+            needs = f"{_manifest_name(name)} does not start without {key}"
+            text = f"{needs}. {var_hint(config, key)}"
+            checks.append(("credential-source", "warn", text))
     return checks
 
 

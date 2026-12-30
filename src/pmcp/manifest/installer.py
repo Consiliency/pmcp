@@ -40,7 +40,7 @@ from pmcp.config.loader import (
     missing_vars,
     var_hint,
 )
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.credential_state import CredentialUnavailableError, VariableReason
 from pmcp.manifest.environment import Platform
 from pmcp.secret_refs import (
     SpawnSecrets,
@@ -1131,7 +1131,9 @@ async def check_api_key(
         return
     try:
         spawn = _install_spawn_config(server_config, project_root)
-    except CredentialUnavailableError:
+    except CredentialUnavailableError as exc:
+        if isinstance(exc.reason, VariableReason):
+            raise
         return  # the spawn itself is refused with it
     if missing := missing_vars(spawn):
         raise MissingApiKeyError(
