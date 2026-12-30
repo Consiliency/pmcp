@@ -4285,6 +4285,8 @@ class TestCapabilityAndProvision:
 
         assert result.ok is False
         assert result.auth_state == "elicitation_required"
+        # The user has to open a page: no technical failure.
+        assert result.feedback_hint is None
         assert result.url_elicitations
         assert "secret" not in result.url_elicitations[0].url
         events = (await gateway_tools.health()).audit_events or []
@@ -4367,6 +4369,7 @@ class TestCapabilityAndProvision:
         assert result.ok is False
         assert result.auth_state == "elicitation_required"
         assert result.auth_mode == "url_elicitation"
+        assert result.feedback_hint is None
         assert result.url_elicitations
         assert "secret" not in result.url_elicitations[0].url
         assert result.next_step
@@ -5815,6 +5818,7 @@ class TestUpdateServerVersionRepair:
         assert result.ok is True and result.restarted is True
         assert f"The newest published version {said}" in result.message
         assert "now active" not in result.message
+        assert "fetch" not in result.message
         not_known = latest is None or "no earlier one" in said
         assert ("not known whether the version changed" in result.message) is not_known
         assert "pmcp cannot see which version the server runs." in result.message
@@ -5875,7 +5879,45 @@ class TestUpdateServerVersionRepair:
         assert result.ok is False
         assert result.restarted is False
         assert "could not restart" in result.message.lower()
+        assert "is still running as before the update" in result.message
+        assert "not running" not in result.message
         assert cache.servers["playwright"].version == "0.1.0"
+
+    @pytest.mark.asyncio
+    async def test_update_server_says_when_a_failed_restart_left_it_down(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The old process is stopped before the new one starts."""
+        self._make_manifest_with_playwright(monkeypatch)
+        client_manager = MockClientManager()
+        client_manager.set_server_online("playwright")
+
+        async def restart_server(config, *, force=False, task_counts=None):
+            await client_manager.disconnect_server("playwright", force=force)
+            return False, 0, ["the new process ended at once."]
+
+        client_manager.restart_server = restart_server  # type: ignore[method-assign]
+        gt = GatewayTools(
+            client_manager=client_manager,  # type: ignore
+            policy_manager=PolicyManager(),
+        )
+        self._wire_success(gt, monkeypatch, latest_version="0.2.0")
+
+        result = await gt.update_server({"server_name": "playwright"})
+
+        assert result.ok is False and result.restarted is False
+        assert "still" not in result.message
+        assert "ended at once. The server is not running now." in result.message
+        assert "gateway.connect_server(server_name='playwright')" in result.message
+
+    def test_update_server_is_described_without_a_promise(self) -> None:
+        [description] = [
+            tool.description
+            for tool in get_gateway_tool_definitions()
+            if tool.name == "gateway.update_server"
+        ]
+        assert "actually running" not in (description or "")
+        assert "cannot see which version the server runs" in (description or "")
 
     @pytest.mark.asyncio
     async def test_update_server_force_cancels_pending_and_activates(

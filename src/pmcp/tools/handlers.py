@@ -1125,7 +1125,7 @@ _GATEWAY_TOOL_SPECS: tuple[_GatewayToolSpec, ...] = (
         name="gateway.update_server",
         input_model=UpdateServerInput,
         description=(
-            "Update a subordinate MCP server package to latest version and restart it so the new version is actually running. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests or active MCP tasks; set force=true to cancel them."
+            "Look for the latest version of a subordinate MCP server's package and restart the server, so that it can start with it; pmcp cannot see which version the server runs. Call this to check for and apply an update -- the gateway does not volunteer update notices, so nothing will prompt you. Refuses a server whose config pins a version, and a server registered with gateway.register_discovered_server. Refuses to restart by default when the server has pending requests or active MCP tasks; set force=true to cancel them."
         ),
     ),
     _GatewayToolSpec(
@@ -1733,6 +1733,19 @@ class GatewayTools:
                 f"`pmcp logs --server {server_name}`."
             )
         return self._sanitize_error(Exception(status.last_error or "")), next_step
+
+    def _start_needs_login(self, server_name: str) -> bool:
+        """Did the last start fail because the server wants a login, or another
+        one? Then the user has to act: it is no technical failure."""
+        status = self._client_manager.get_server_status(server_name)
+        if status is None:
+            return False
+        said = status.last_error or ""
+        return bool(
+            status.login_refused
+            or self._auth_challenge_from_message(said)
+            or parse_url_elicitation_error(said)
+        )
 
     def _rejection_outranks(self, server_name: str, *states: str) -> bool:
         """Is ``credential_rejected`` what to report for the server, when the
@@ -3168,17 +3181,16 @@ class GatewayTools:
                 )
                 # An unknown name is the caller's to correct; a server that
                 # failed is why its tools are not there.
-                server_failed = (
-                    self._status_value(parsed.tool_id.split("::")[0])
-                    == ServerStatusEnum.ERROR.value
-                )
+                wanted = parsed.tool_id.split("::")[0]
+                failed = self._status_value(wanted) == ServerStatusEnum.ERROR.value
+                technical = failed and not self._start_needs_login(wanted)
                 return InvokeOutput(
                     tool_id=parsed.tool_id,
                     ok=False,
                     truncated=False,
                     raw_size_estimate=0,
                     errors=[error.model_dump_json()],
-                    feedback_hint=self._feedback_hint() if server_failed else None,
+                    feedback_hint=self._feedback_hint() if technical else None,
                 )
 
         # Pre-dispatch: validate required arguments
@@ -3492,6 +3504,9 @@ class GatewayTools:
             logger.info(
                 f"tool_call tool={parsed.tool_id} server={tool_info.server_name} ok=False elapsed_ms={elapsed_ms} reason=exception"
             )
+            needs_login = auth_challenge is not None or (
+                isinstance(e, DownstreamError) and e.login_refused
+            )
             suggestion = None
             if isinstance(e, StdioLineLimitExceeded):
                 suggestion = STDIO_LINE_LIMIT_SUGGESTION
@@ -3527,7 +3542,7 @@ class GatewayTools:
                 next_step="Resolve remote authorization out of band, then retry gateway.invoke."
                 if auth_challenge
                 else None,
-                feedback_hint=None if auth_challenge else self._feedback_hint(),
+                feedback_hint=None if needs_login else self._feedback_hint(),
             )
 
     def _manifest_refusal(self, server: ServerConfig) -> str | None:
@@ -7327,7 +7342,9 @@ class GatewayTools:
                 ),
                 auth_state="unknown",
                 next_step=None if failed is None else failed[1],
-                feedback_hint=self._feedback_hint(),
+                feedback_hint=None
+                if self._start_needs_login(server_name)
+                else self._feedback_hint(),
             )
 
         # Load manifest
@@ -7523,7 +7540,9 @@ class GatewayTools:
                             if failed is not None
                             else "Check the error and the server's URL, then retry gateway.provision."
                         ),
-                        feedback_hint=None if auth_challenge else self._feedback_hint(),
+                        feedback_hint=None
+                        if auth_challenge or self._start_needs_login(server_name)
+                        else self._feedback_hint(),
                     )
 
                 self._register_provisioned_server(
@@ -8998,7 +9017,7 @@ class GatewayTools:
                     refusal.skipped_task_count if refusal is not None else 0
                 ),
                 message=(
-                    f"Fetched the update for '{server_name}' "
+                    f"Looked for an update for '{server_name}' "
                     f"({package_type}:{package_name}), but did not restart the "
                     f"server: {not_restarted}"
                 ),
@@ -9108,7 +9127,7 @@ class GatewayTools:
 
             message = (
                 f"Restarted '{server_name}' ({package_type}:{package_name}) after "
-                f"fetching the update. {_version_news(recorded_version, latest_version)}"
+                f"looking for an update. {_version_news(recorded_version, latest_version)}"
             )
             if not refresh_result.ok:
                 message += (
@@ -9122,12 +9141,22 @@ class GatewayTools:
                 else restart_result.message
             )
             message = (
-                f"Fetched the update for '{server_name}' ({package_type}:{package_name}), "
-                f"but could not restart the server to activate it: {restart_errors}. "
-                "The gateway is still serving the previous version. Retry "
-                f"gateway.update_server(server_name='{server_name}') or "
-                f"gateway.restart_server(server_name='{server_name}', force=true)."
+                f"Looked for an update for '{server_name}' "
+                f"({package_type}:{package_name}), but could not restart the server: "
+                f"{restart_errors.rstrip('.')}. "
             )
+            if self._client_manager.is_server_online(server_name):
+                message += (
+                    "The server is still running as before the update. Retry "
+                    f"gateway.update_server(server_name='{server_name}') or "
+                    f"gateway.restart_server(server_name='{server_name}', force=true)."
+                )
+            else:
+                next_step = restart_result.next_step or (
+                    "Correct the cause, then start it with "
+                    f"gateway.connect_server(server_name='{server_name}')."
+                )
+                message += f"The server is not running now. {next_step}"
 
         return UpdateServerOutput(
             ok=restart_result.ok,

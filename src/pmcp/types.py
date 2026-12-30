@@ -864,6 +864,8 @@ class ServerStatus(BaseModel):
     #: What to do when a remote server refused the connection. pmcp's own words,
     #: set only where it raises `ConnectionRefused`.
     refusal_advice: str | None = None
+    #: That refusal was HTTP 401 or 403: it asks for another login.
+    login_refused: bool = False
     last_connected_at: float | None = None
     # Health monitoring fields
     pending_request_count: int = 0  # Number of in-flight requests

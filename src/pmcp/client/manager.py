@@ -549,6 +549,8 @@ class DownstreamError(Exception):
         self.message = message
         self.code = code
         self.data = data
+        #: The HTTP status of the answer was 401 or 403.
+        self.login_refused = False
 
 
 class ConnectionRefused(Exception):
@@ -559,7 +561,8 @@ class ConnectionRefused(Exception):
     nothing of what the server sent. ``advice`` is its part on what to do.
     """
 
-    STATUSES = frozenset({400, 401, 403})
+    LOGIN = frozenset({401, 403})
+    STATUSES = LOGIN | {400}
     NO_VERSION = "The server's answer to initialize has no protocolVersion."
 
     def __init__(self, config: RemoteMcpServerConfig, status: int | None) -> None:
@@ -587,6 +590,7 @@ class ConnectionRefused(Exception):
         if status is not None:
             found = f"The server refused the connection (HTTP {status})."
         self.advice = advice
+        self.login_refused = status in self.LOGIN
         super().__init__(f"{found} {advice}")
 
 
@@ -2059,6 +2063,8 @@ class ManagedClient:
     )
     #: By the id on the wire, which stays in here (see `PendingRequest`).
     pending_requests: dict[int, PendingRequest] = field(default_factory=dict)
+    #: Of these, the ones that streamable HTTP answered with 401 or 403.
+    login_refused: set[int] = field(default_factory=set)
     # For an adopted process that was sent `initialize` already: that request's
     # id and the line that answers it. The first request here takes both.
     answered: tuple[int, bytes] | None = field(default=None, repr=False)
@@ -2573,6 +2579,7 @@ class ClientManager:
             status.status = ServerStatusEnum.ERROR
             status.last_error = state
             status.startup_phase = status.refusal_advice = None
+            status.login_refused = False
         logger.warning(message)
         return message
 
@@ -4220,6 +4227,7 @@ class ClientManager:
         if previous is not None:
             # This attempt may be refused before it makes a status of its own.
             previous.startup_phase = previous.refusal_advice = None
+            previous.login_refused = False
         if isinstance(config.config, RemoteMcpServerConfig):
             if config.config.type in ("http", "streamable-http"):
                 await self._connect_streamable_http(config)
@@ -5720,9 +5728,17 @@ class ClientManager:
         # itself rather than allowing this client to follow arbitrary targets.
         remote_timeout = httpx2.Timeout(30.0, read=300.0)
         answered: list[int] = []
+        login_refused: set[int] = set()
 
         async def note_status(response: httpx2.Response) -> None:
             answered[:] = [response.status_code]
+            if response.status_code in ConnectionRefused.LOGIN:
+                # Which request it answers: several can be under way. A GET or
+                # DELETE has no body, and a notification no id.
+                with suppress(ValueError, httpx2.RequestNotRead):
+                    sent = json.loads(response.request.content)
+                    if isinstance(sent, dict) and isinstance(sent.get("id"), int):
+                        login_refused.add(sent["id"])
 
         if headers is not None:
             http_client = httpx2.AsyncClient(
@@ -5746,6 +5762,7 @@ class ClientManager:
             remote_http_client=http_client,
             sse_event_limit=limit if supported else None,
             answered=answered,
+            login_refused=login_refused,
         )
 
     async def _own_remote_transport(
@@ -5894,9 +5911,11 @@ class ClientManager:
         remote_http_client: httpx2.AsyncClient | None = None,
         sse_event_limit: int | None = None,
         answered: list[int] | None = None,
+        login_refused: set[int] | None = None,
     ) -> None:
         """Connect to a remote MCP server using a read/write stream transport.
-        ``answered`` holds the HTTP status of its last answer, if any."""
+        ``answered`` holds the HTTP status of its last answer, if any, and
+        ``login_refused`` the requests it answered with 401 or 403."""
         name = config.name
 
         if name in self._clients:
@@ -5949,6 +5968,7 @@ class ClientManager:
                 transport_owner_task=owner_task,
                 transport_shutdown=shutdown,
                 sse_event_limit=sse_event_limit,
+                login_refused=set() if login_refused is None else login_refused,
             )
             # `ready` awaited: a refusal here unwinds the owner below.
             self._register_or_kill(name, managed)
@@ -5967,6 +5987,7 @@ class ClientManager:
                 raise
         if refused is not None:
             status.refusal_advice = refused.advice
+            status.login_refused = refused.login_refused
             raise refused
 
         try:
@@ -5984,6 +6005,7 @@ class ClientManager:
                     raise
             if refused is not None:
                 status.refusal_advice = refused.advice
+                status.login_refused = refused.login_refused
                 raise refused
 
             # Fails with `SseEventLimitExceeded`, before it indexes anything,
@@ -6945,6 +6967,9 @@ class ClientManager:
                 ceiling_s=ceiling_s,
             )
             return result
+        except DownstreamError as error:
+            error.login_refused = request_id in managed.login_refused
+            raise
         except asyncio.TimeoutError:
             # Idle or absolute-ceiling timeout: tell the downstream to stop work
             # on this id (C-04). The arm covers both, so the reason is neutral.
@@ -6968,6 +6993,7 @@ class ClientManager:
             # a mid-write error. Nothing above is awaited after this, so no
             # cancellation can skip it.
             managed.pending_requests.pop(request_id, None)
+            managed.login_refused.discard(request_id)
             managed.status.pending_request_count = len(managed.pending_requests)
 
     async def _await_with_idle_timeout(

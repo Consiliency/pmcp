@@ -6,6 +6,7 @@ Every server here is a stand-in: a loopback HTTP server or a small script.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -60,6 +61,9 @@ class StandIn:
             message, _started(message)
         )
         self.tools: list[str] = []
+        self.call: Callable[[dict[str, Any]], Answer] = lambda message: _reply(
+            message, {"content": []}
+        )
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -70,6 +74,8 @@ class StandIn:
                     self._answer(*outer.initialize(message))
                 elif "id" not in message:
                     self._answer(202, {}, None)
+                elif message["method"] == "tools/call":
+                    self._answer(*outer.call(message))
                 else:
                     tools = [
                         {"name": name, "inputSchema": {"type": "object"}}
@@ -175,7 +181,126 @@ def _refuse_in_json_rpc(status: int) -> Callable[[dict[str, Any]], Answer]:
     return answer
 
 
+def _sign_in(_: int) -> Callable[[dict[str, Any]], Answer]:
+    """A JSON-RPC error with the server's sign-in data, which pmcp reads."""
+
+    def answer(message: dict[str, Any]) -> Answer:
+        error = {"code": -32000, "message": 'WWW-Authenticate: Bearer scope="a"'}
+        return 200, {}, {"jsonrpc": "2.0", "id": message["id"], "error": error}
+
+    return answer
+
+
 # --- a server that refuses the connection ------------------------------------
+
+
+@pytest.mark.parametrize("name", [NAME, "own"])
+@pytest.mark.parametrize(
+    ("answer", "status", "hint"),
+    [
+        (_refuse, 401, False),
+        (_refuse, 403, False),
+        (_refuse_in_json_rpc, 401, False),
+        (_sign_in, 0, False),
+        (_refuse, 400, True),
+        (_refuse, 500, True),
+    ],
+)
+def test_a_start_that_needs_a_login_is_no_technical_failure(
+    server: StandIn,
+    name: str,
+    answer: Callable[[int], Any],
+    status: int,
+    hint: bool,
+) -> None:
+    server.initialize = answer(status)
+    _own({"type": "http", "url": server.url})
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> tuple[Any, Any]:
+        await tools.refresh({})
+        call = {"tool_id": f"{name}::search", "arguments": {}}
+        return await tools.invoke(call), await tools.provision({"server_name": name})
+
+    called, provisioned = _run(Path.cwd(), scenario)
+    assert not called.ok and not provisioned.ok
+    assert (provisioned.feedback_hint is not None) is hint
+    # Without a start before it, the tool's name is only unknown.
+    assert called.feedback_hint is None or hint
+    if name == "own":
+        assert (called.feedback_hint is not None) is hint
+
+
+def test_a_refused_sse_start_is_no_technical_failure(server: StandIn) -> None:
+    server.initialize = _refuse(401)
+    _own({"type": "sse", "url": server.url})
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> tuple[Any, Any]:
+        await tools.refresh({})
+        call = {"tool_id": "own::search", "arguments": {}}
+        return await tools.invoke(call), await tools.provision({"server_name": "own"})
+
+    for answer in _run(Path.cwd(), scenario):
+        assert not answer.ok and answer.feedback_hint is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "hint"),
+    [
+        (_refuse, 401, False),
+        (_refuse, 403, False),
+        (_refuse_in_json_rpc, 401, False),
+        (_sign_in, 0, False),
+        (_refuse, 400, True),
+        (_refuse, 500, True),
+        (_refuse_in_json_rpc, 200, True),
+    ],
+)
+def test_a_call_that_needs_a_login_is_no_technical_failure(
+    server: StandIn, answer: Callable[[int], Any], status: int, hint: bool
+) -> None:
+    server.tools = ["search"]
+    server.call = answer(status)
+    _own({"type": "http", "url": server.url})
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+        await tools.refresh({})
+        assert (await tools.provision({"server_name": "own"})).ok
+        return await tools.invoke({"tool_id": "own::search", "arguments": {}})
+
+    called = _run(Path.cwd(), scenario)
+    assert not called.ok
+    assert (called.feedback_hint is not None) is hint
+
+
+def test_each_of_two_calls_at_once_has_its_own_status(server: StandIn) -> None:
+    server.tools = ["login", "broken"]
+    both = threading.Barrier(2, timeout=10)
+
+    def call(message: dict[str, Any]) -> Answer:
+        both.wait()
+        status = 401 if message["params"]["name"] == "login" else 500
+        return _refuse(status)(message)
+
+    server.call = call
+    _own({"type": "http", "url": server.url})
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> Any:
+        await tools.refresh({})
+        assert (await tools.provision({"server_name": "own"})).ok
+        answers = []
+        for _ in range(5):
+            answers += await asyncio.gather(
+                *(
+                    tools.invoke({"tool_id": f"own::{name}", "arguments": {}})
+                    for name in server.tools
+                )
+            )
+        # Nothing of them is kept.
+        assert manager._clients["own"].login_refused == set()
+        return answers
+
+    hints = [a.feedback_hint is not None for a in _run(Path.cwd(), scenario)]
+    assert hints == [False, True] * 5
 
 
 @pytest.mark.parametrize("status", [400, 401, 403])
