@@ -172,7 +172,9 @@ def test_env_example_names_variables_pmcp_uses() -> None:
     names = list(_described_variables())
     assert len(names) > 10
     assert len(names) == len(set(names))
-    known = {server.env_var for server in load_manifest().servers.values()}
+    servers = load_manifest().servers.values()
+    known = {server.env_var for server in servers}
+    known |= {name for server in servers for name in server.further_vars}
     assert set(names) <= known, f"unused by pmcp: {sorted(set(names) - known)}"
 
 

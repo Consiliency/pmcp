@@ -1,3 +1,309 @@
+# Upgrading from 5.x to 6.0
+
+pmcp 6.0.0 is a major release because programs that read its answers may have to change, and
+because four catalog servers no longer start without a second variable. If you use pmcp only
+through a chat client, and use none of the servers in
+[this table](#catalog-servers-get-more-of-your-stored-values) and no first-party Skills, you can
+upgrade without any other step.
+
+This file has two guides: this one, and below it the complete
+[4.x to 5.0 guide](#upgrading-from-4x-to-50). This one has a section for every item in the
+CHANGELOG's *Upgrade notes* for 6.0.0, in the same order. Each one answers four questions:
+**Am I affected?**, **What changed**, **What to do**, and **How to verify**. The
+[CHANGELOG](CHANGELOG.md) has the full detail.
+
+## Which guide you need
+
+| You run now | Read and do, in this order |
+|---|---|
+| 5.0.0 | The [checklist for 6.0](#upgrade-checklist-for-60) |
+| a build from `main` after 5.0.0 | The same. You may have done some of the steps already |
+| 4.0.0 or 4.0.1 | Both guides, see [From 4.x to 6.0](#from-4x-to-60) |
+| 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x |
+| 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
+
+### From 4.x to 6.0
+
+You can install 6.0.0 in one step, but both guides apply:
+
+1. Do the steps that the [4.x to 5.0 guide](#before-you-install) lists before you install. Its
+   `uvx pmcp@5.0.0` commands work as they stand, and 6.0.0 keeps what they save.
+2. Do the steps under [Before you upgrade to 6.0](#before-you-upgrade-to-60).
+3. Install and restart once, as [Install 6.0.0](#install-600) says.
+4. Do the [last steps of the 4.x to 5.0 guide](#after-the-upgrade), but take the Skills pin from
+   [this guide](#first-party-skills-need-the-600-manifest-pin).
+
+To go back to 4.0.1 later, use the [rollback section of that guide](#rolling-back-to-401). It
+names 5.0.0, and holds for 6.0.0 too. First do what the
+[table for 5.0.0](#undo-what-you-changed-for-60) says, because 4.0.1 behaves in the same way. Only
+the Skills pin of 4.0.1 is another one: that section gives it.
+
+## Upgrade checklist for 6.0
+
+### Before you upgrade to 6.0
+
+1. **Back up your configuration.** This prints one line for each file it saves:
+
+   ```bash
+   backup=~/pmcp-backup-5.0.0
+   for f in ~/.claude/gateway-policy.yaml ~/.claude/gateway-policy.json ~/.claude/gateway-guidance.yaml ~/.mcp.json ~/.claude/.mcp.json ~/.pmcp/manifest.yaml ~/.config/pmcp; do
+     if [ -e "$f" ]; then dest="$backup/${f#"$HOME"/}"; mkdir -p "$(dirname "$dest")" && cp -RLp "$f" "$dest" && echo "saved $f"; fi
+   done
+   ```
+
+   `~/.config/pmcp` holds your stored keys, so keep the copy private.
+
+2. **Change the programs that read gateway answers,** if you have any
+   ([details](#a-failed-call-is-reported-as-failed)). A program that checks both `ok` and
+   `result.isError` works with 5.0.0 and 6.0.0.
+
+3. **Look through the values you have stored.** If you use one of the servers in
+   [the table](#catalog-servers-get-more-of-your-stored-values), compare its variables with the
+   names in `~/.config/pmcp/pmcp.env` and `~/.env`. Take out a value that is not meant for the
+   server. If you need it there for something else, set the variable to an empty value in the
+   `env` of your own entry for the server.
+
+### Install 6.0.0
+
+4. **Install the new version,** in the way you installed pmcp:
+
+   | You installed with | Command |
+   |---|---|
+   | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
+   | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
+   | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@6.0.0` there, and for `pmcp` in the commands of this guide |
+
+   To stay on 5.x for now, use `uv tool install --force 'pmcp<6'`, `pip install 'pmcp<6'`,
+   `uv pip install 'pmcp<6'` or `uvx pmcp@5.0.0`, and pin `pmcp<6` in any requirements file or
+   lockfile that installs pmcp.
+
+5. **Store the second variable of `slack`, `aws-kb-retrieval`, `plane` and `elasticsearch`,** for
+   those you use:
+
+   ```bash
+   pmcp secrets set SLACK_TEAM_ID --scope user            # slack
+   pmcp secrets set AWS_SECRET_ACCESS_KEY --scope user    # aws-kb-retrieval
+   pmcp secrets set PLANE_WORKSPACE_SLUG --scope user     # plane
+   pmcp secrets set ES_URL --scope user                   # elasticsearch
+   ```
+
+   Do it after the install: 5.0.0 does not pass such a value on once it is stored, even if you
+   export it as well. If you export the variable where the gateway starts, or set it in the `env`
+   of your own entry, leave it there: that works in both versions.
+
+6. **Restart the gateway,** with `systemctl --user restart pmcp`. If a client starts pmcp
+   itself, restart the client. Check that `pmcp --version` prints `pmcp 6.0.0` or later.
+
+### After the upgrade to 6.0
+
+7. **Check the servers and their variables:**
+
+   ```bash
+   pmcp doctor
+   pmcp secrets check
+   ```
+
+   `pmcp doctor` lists where each variable of a server comes from. It warns when a server that
+   you have the key for still needs another variable.
+
+8. **With first-party Skills,** review them and export the
+   [new pin](#first-party-skills-need-the-600-manifest-pin).
+
+If anything blocks you, [roll back to 5.0.0](#rolling-back-to-500).
+
+<a id="unreleased-after-500"></a>
+
+## Breaking changes in 6.0
+
+### A failed call is reported as failed
+
+**Am I affected?** You are if a program of yours reads the answers of gateway tools or pmcp's
+audit records, or if your MCP client treats `isError: true` in a way of its own. An agent in a
+chat needs no change.
+
+**What changed.**
+
+- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool itself
+  answered `isError: true`. In 5.0.0 they answered `ok: true`, and only `result.isError` told you.
+  The tool's own answer is still in `result`, and `errors` now has an entry. Audit records say
+  failure, where they said success, and for `gateway.invoke` the log does too.
+- The MCP result of every gateway tool has `isError: true` when the answer has `ok: false`, or is
+  only `{"error": true, "message": ...}`. In 5.0.0 only arguments that the gateway tool's schema
+  refuses had it. The text is JSON as before.
+
+**What to do.** Look in your program for these:
+
+- `ok: false` taken to mean that the tool did not run. It may have run, so do not repeat such a
+  call without a check. If `result` is not null, the tool answered.
+- an exception on `isError: true`, which some MCP libraries raise for you. Read the JSON text
+  first: `auth_state`, `approve_command` and `next_step` are in it. Your library may have a switch,
+  such as `raise_on_error=False`.
+- alerts that count `failure` in audit records. They now count failed tools as well.
+
+A program that checks both `ok` and `result.isError` works with both versions.
+
+**How to verify.** Call a tool in a way that makes it fail, for example to read a file that does
+not exist. The answer has `ok: false`, the tool's message in `result`, and `isError: true` around it.
+
+### Catalog servers get more of your stored values
+
+**Am I affected?** You are if you use one of the servers in the table, or have an entry of your own
+with its name in an MCP config, and one of the variables is in pmcp's user store, or in `~/.env`
+if pmcp is installed in your home directory. You are also if a project's `.env` or `.env.pmcp` has
+both the server's main variable and one of these. For `slack`, `aws-kb-retrieval`, `plane` and
+`elasticsearch`, you are also if you never set the second variable.
+
+**What changed.** 5.0.0 passed one variable to each server and held back the others that were in the
+store, even when you had exported them too. Now the server gets each variable that its entry lists,
+from pmcp's environment, its user store or that `~/.env`. If the server's main variable comes from
+a project's `.env` files, the others come from pmcp's environment or those files.
+
+| Server | Variables it now gets as well |
+|---|---|
+| `argocd` | `ARGOCD_API_TOKEN` |
+| `aws-kb-retrieval` | `AWS_SECRET_ACCESS_KEY` (required), `AWS_REGION` |
+| `brightdata` | `BROWSER_ZONE`, `SERP_ZONE`, `RATE_LIMIT` |
+| `browserbase` | `BROWSERBASE_PROJECT_ID`, `GEMINI_API_KEY` |
+| `chroma` | `CHROMA_CLIENT_TYPE`, `CHROMA_DATA_DIR`, `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE` |
+| `clickhouse` | `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_PORT` |
+| `clickup` | `CLICKUP_TEAM_ID`, `CLICKUP_MCP_LICENSE_KEY` |
+| `confluence` | `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL` |
+| `dbt` | `DBT_TOKEN`, `DBT_PROD_ENV_ID` |
+| `elasticsearch` | `ES_URL` (required) |
+| `excel` | `EXCEL_FILES_PATH` |
+| `grafana` | `GRAFANA_SERVICE_ACCOUNT_TOKEN` |
+| `home-assistant` | `HA_URL` |
+| `jira` | `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL` |
+| `meilisearch` | `MEILI_MASTER_KEY` |
+| `mongodb` | `MDB_MCP_API_CLIENT_ID`, `MDB_MCP_API_CLIENT_SECRET` |
+| `mux` | `MUX_TOKEN_SECRET` |
+| `mysql` | `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASS`, `MYSQL_DB` |
+| `neo4j` | `NEO4J_USERNAME`, `NEO4J_PASSWORD` |
+| `plane` | `PLANE_WORKSPACE_SLUG` (required) |
+| `qdrant` | `QDRANT_API_KEY`, `COLLECTION_NAME` |
+| `sentry` | `SENTRY_HOST` |
+| `slack` | `SLACK_TEAM_ID` (required) |
+| `snowflake` | `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PASSWORD`, `SERVICE_CONFIG_FILE` |
+| `tailscale` | `TAILSCALE_TAILNET` |
+| `telnyx` | `TELNYX_PUBLIC_KEY`, `TELNYX_CLIENT_ID`, `TELNYX_CLIENT_SECRET` |
+| `xero` | `XERO_CLIENT_SECRET` |
+
+The ones marked "required" stop the start when they are missing. An optional one stops it too if
+you stored it as an `op://` reference that pmcp cannot resolve. A server that is off until you
+allow it stays off. These need no approval, so an agent can start them with the new values without
+asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant` and `tailscale`.
+
+**What to do.**
+
+- Look which of these names you have, with the `pmcp doctor` of 6.0.0, and remove a value that is
+  not meant for the server. A value in the `env` of your own entry wins over the stored one, also
+  an empty one.
+- For the four servers with a required variable, store it after the install, such as with
+  `pmcp secrets set SLACK_TEAM_ID --scope user`. A value in a project's `.env` or `.env.pmcp`
+  counts only if the server's main variable is in there too, and then your stored one does not.
+  While it is missing, `pmcp auth connect slack` names it and ends with exit status 1.
+- If a project's `.mcp.json` or overlay sets a variable, argument, `cwd` or inexact version for one
+  of these servers, pmcp does not give it your stored value, and does not start it without, unless
+  the server's main variable comes from the project's `.env` files. Export the value, or set it in
+  the project's entry.
+- If you exported a variable because the store did not work, you can now store it instead.
+- If an agent of yours sets addresses such as `GRAFANA_URL` or `MYSQL_HOST` with
+  `gateway.auth_connect`, set them yourself: it refuses them once the server's token or password is
+  set. `pmcp auth connect mysql --credential <address>` then fails too, with exit status 1. Use
+  `pmcp secrets set MYSQL_HOST --scope user` instead.
+
+**How to verify.** `pmcp doctor` lists where each of these values comes from, and warns about a
+required one that is missing.
+
+### Other options leave the redaction of a task's result on
+
+**Am I affected?** You are if you call `gateway.tasks_result`, or `gateway.invoke` with `task`, and
+pass `options` without `redact_secrets`.
+
+**What changed.** In 5.0.0 the patterns that find secrets were applied to a task's result only
+without `options`, or with `redact_secrets: true`. Now they are applied unless you pass
+`redact_secrets: false`. For a plain `gateway.invoke` nothing changes: it still needs
+`redact_secrets: true`.
+
+**What to do.** Nothing, if you want secrets removed. If you need such a result as the server sent
+it, add `"redact_secrets": false` to `options`. Values that pmcp read from 1Password are removed all
+the same. 5.0.0 accepts this value, too.
+
+**How to verify.** Collect a task's result with `"options": {"max_output_chars": 5000}`. Text that
+looks like a secret, such as `api_key=...`, arrives as `[REDACTED]`.
+
+### First-party Skills need the 6.0.0 manifest pin
+
+**Am I affected?** Only if you set `PMCP_SKILLS_FIRST_PARTY=1`. First-party Skills are off by
+default.
+
+**What changed.** The packaged `gateway-health` skill now says that a server also does not start
+while a key or another variable it needs is missing. So the SHA-256 of
+`pmcp/skills/builtin/manifest.json` is another one, as with every release. With the pin of 5.0.0,
+`skills/list` is empty, and `skills/get` and reads of `skill://pmcp/...` files answer
+`approval_changed`.
+
+**What to do.** Review the files in `pmcp/skills/builtin` of the installed package. Then print
+the pin with the Python environment pmcp is installed in, and export it in the gateway's own
+environment:
+
+```bash
+"$(uv tool dir)/pmcp/bin/python" -m pmcp.skills.upstream    # a uv tool install
+python3 -m pmcp.skills.upstream                              # a pip install
+systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<printed value>
+systemctl --user restart pmcp
+```
+
+For 6.0.0 it prints `1b1d6bf2441e00d647b1c19a45769cbe0249b3772b520fd8f64c97f56804c136`.
+
+**How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
+`gateway-health` skill. An empty list usually means that the pin does not match the installed
+version.
+
+## Other things you may notice in 6.0
+
+- `gateway.update_server` and `pmcp update` no longer run the new version of a server that has
+  variables of its own, such as a key: they only download it. A version that does not start is
+  noticed when the server restarts. The message names the newest published version, and no longer
+  says that a new version is active. If a script reads that text, look at it again.
+- A refused call, for example to a server that is off or has no key, no longer comes with
+  "Technical failure detected" and the offer to send a report.
+
+## Rolling back to 5.0.0
+
+First go through the [table below](#undo-what-you-changed-for-60). Then install 5.0.0 by its
+exact version, in the way you installed pmcp, and restart the gateway:
+
+```bash
+uv tool install --force 'pmcp==5.0.0'
+# or, in the environment that has pmcp:
+pip install 'pmcp==5.0.0'
+uv pip install 'pmcp==5.0.0'
+# then
+systemctl --user restart pmcp
+pmcp --version
+```
+
+Where a client or service runs `uvx pmcp@6.0.0`, write `uvx pmcp@5.0.0` and restart it. With
+`uv tool`, that version then stays pinned. To upgrade again, run `uv tool install --force pmcp`.
+
+Everything else that you configured, approved or stored works in 5.0.0 as it is.
+
+### Undo what you changed for 6.0
+
+Each row is one section of this guide. "Reverse:" means there is something to do before you
+restart on 5.0.0.
+
+<!-- rollback-table -->
+| Section | On 5.0.0 |
+|---|---|
+| [A failed call is reported as failed](#a-failed-call-is-reported-as-failed) | Reverse: a call whose tool failed has `ok: true` again, and no `isError` around it. A program that looks only at `ok` takes it for a success, so let it check `result.isError` as well. |
+| [Catalog servers get more of your stored values](#catalog-servers-get-more-of-your-stored-values) | Reverse: 5.0.0 passes a server only its main variable from the store. It holds back a further one that is stored, even if you export it too, and the server starts without it. Take these lines out of `~/.config/pmcp/pmcp.env`, and export the variables where the gateway starts, or set them in the `env` of your own entry. |
+| [Other options leave the redaction of a task's result on](#other-options-leave-the-redaction-of-a-tasks-result-on) | Reverse: with other `options`, 5.0.0 redacts a task's result only if you ask for it, so write `"redact_secrets": true`. It refuses `null` there. `false` works as in 6.0.0. |
+| [First-party Skills need the 6.0.0 manifest pin](#first-party-skills-need-the-600-manifest-pin) | Reverse: 5.0.0 has its own pin, `8487d2a91a819be5fe3bae4a8065a5ee8972e0774dd1b55f478ae53427d0af74`. Export that value. `python -m pmcp.skills.upstream` prints it there. |
+
+
 # Upgrading from 4.x to 5.0
 
 pmcp 5.0.0 is a major release because it refuses some things 4.0.1 accepted, and
@@ -6,6 +312,10 @@ servers, `github`, `playwright` and `postgres` among them, stay off until you
 allow each one, and a gateway over HTTP without a login serves only the computer
 it runs on. Some keys have a new name, and some settings that were ignored now
 stop the start.
+
+**The install commands in this guide now install 6.0.0 or later.** So read the
+[guide for 6.0](#upgrading-from-5x-to-60) too. It says how to
+[do both in one step](#from-4x-to-60).
 
 This guide has a section for every item in the CHANGELOG's *Upgrade notes* for
 5.0.0, in the same order. Each one answers four questions: **Am I affected?**,
@@ -21,10 +331,10 @@ checkout writes it to `.pmcp/logs/gateway.log` there.
 | You run now | Read and do, in this order |
 |---|---|
 | 2.x | The archived [2.x → 3.0 guide](docs/migrating-2.x-to-3.0.md), then the row for 3.x |
-| 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x. You can install 5.0.0 in one step: first change the settings that both guides name |
+| 3.0.x or 3.1.0 | The archived [3.x → 4.0 guide](docs/migrating-3.x-to-4.0.md), then the row for 4.x. You can install in one step: first change the settings that the guides name |
 | 4.0.0 or 4.0.1 | [Find what concerns you](#find-what-concerns-you), then the [Upgrade checklist](#upgrade-checklist) |
 | a build from `main` after 4.0.1 | The same. You may have done some of the steps already |
-| 5.0.0 | [Unreleased](#unreleased-after-500), if you install from `main` |
+| 5.0.0 | Not this guide: read [the one for 6.0](#upgrading-from-5x-to-60) |
 
 Read those sections **before** you install and restart: some settings that work
 now stop the gateway from starting, or deny every tool, after the upgrade.
@@ -73,7 +383,6 @@ now stop the gateway from starting, or deny every tool, after the upgrade.
   [embedding](#code-that-embeds-pmcp) ·
   [Skills pin](#first-party-skills-need-the-500-manifest-pin)
 - [Other things you may notice](#other-things-you-may-notice)
-- [Unreleased (after 5.0.0)](#unreleased-after-500)
 - [Rolling back to 4.0.1](#rolling-back-to-401)
 
 ## Find what concerns you
@@ -199,7 +508,7 @@ you do them.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp` | write `uvx pmcp@5.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@6.0.0` there, and for `pmcp` in the commands of this guide |
 
    `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
    `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not
@@ -349,7 +658,7 @@ pmcp trust approve-server github playwright
   you can run them from 5.0.0 while 4.0.1 still runs, after you
   [stored the keys with a new name](#upgrade-checklist):
   `uvx pmcp@5.0.0 trust list-servers`, then `uvx pmcp@5.0.0 trust approve-server github playwright`.
-  Your servers then keep working through the upgrade. Without `uvx`, install 5.0.0 and run
+  Your servers then keep working through the upgrade. Without `uvx`, install the new version and run
   `pmcp trust list-servers` before you restart the gateway.
 - **After it:** an approval counts at once, for every version of the server and every client of a
   gateway that runs under your account. A server in `autoStart` that was skipped starts at its
@@ -484,8 +793,8 @@ uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.yaml    # if you have th
 uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.json    # if you have the .json file
 ```
 
-Without `uvx`, run `pmcp status --policy <file>` after you installed 5.0.0 and before you restart the
-gateway. The command stops at a mistake with exit status 1 and says where it is. Correct it, and
+Without `uvx`, run `pmcp status --policy <file>` after you installed the new version and before you
+restart the gateway. The command stops at a mistake with exit status 1 and says where it is. Correct it, and
 run the command again until it no longer names the policy. Read the rules too: they take effect
 with the next start, also in 4.0.1. If you want no
 policy, move the file away. If your user cannot read it, correct its owner or mode, for
@@ -654,8 +963,9 @@ keeps its command. A `linear` entry without a `command` or `url`
   You can also export them in the environment pmcp starts from, or set them in the
   `env` of the server's entry in your MCP config. In 5.0.0 they do not reach the server
   from pmcp's secret store, `~/.env` or a project's `.env` files. Do not put them in the
-  secret store: 5.0.0 holds a name in there back even when it is also exported. (A
-  [later version](#catalog-servers-get-more-of-your-stored-values) passes them on.)
+  secret store: 5.0.0 holds a name in there back even when it is also exported. From
+  6.0.0 on, [pmcp passes them on](#catalog-servers-get-more-of-your-stored-values) from the store
+  and `~/.env`.
 - **Policy:** if your policy denies one of the old packages, add its new name from
   the table to `packages.denylist` in your [policy file](#which-policy-file-pmcp-uses). A pattern such as `@modelcontextprotocol/*` no
   longer covers `sentry` or `linear`. `linear` runs no package now, so deny it by
@@ -2401,121 +2711,6 @@ Claude Code now loads `gateway.catalog_search`, `gateway.describe`, `gateway.inv
 `gateway.request_capability` at the start of a session. That takes about 7 KB. To load none,
 set `"alwaysLoad": false` in your `pmcp` entry (Claude Code 2.1.287 or later).
 
-## Unreleased (after 5.0.0)
-
-These changes are on `main` and in no release yet.
-
-### A failed call is reported as failed
-
-**Am I affected?** You are if a program of yours reads the answers of gateway tools or pmcp's
-audit records, or if your MCP client treats `isError: true` in a way of its own. An agent in a
-chat needs no change.
-
-**What changed.**
-
-- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool itself
-  answered `isError: true`. In 5.0.0 they answered `ok: true`, and only `result.isError` told you.
-  The tool's own answer is still in `result`, and `errors` now has an entry. Audit records say
-  failure, where they said success, and for `gateway.invoke` the log does too.
-- The MCP result of every gateway tool has `isError: true` when the answer has `ok: false`, or is
-  only `{"error": true, "message": ...}`. In 5.0.0 only arguments that the gateway tool's schema
-  refuses had it. The text is the same JSON as before.
-
-**What to do.** Look in your program for these:
-
-- `ok: false` taken to mean that the tool did not run. It may have run, so do not repeat such a
-  call without a check. If `result` is not null, the tool answered.
-- an exception on `isError: true`, which some MCP libraries raise for you. Read the JSON text
-  first: `auth_state`, `approve_command` and `next_step` are in it. Your library may have a switch,
-  such as `raise_on_error=False`.
-- alerts that count `failure` in audit records. They now count failed tools as well.
-
-A program that checks both `ok` and `result.isError` works with both versions.
-
-**How to verify.** Call a tool in a way that makes it fail, for example to read a file that does
-not exist. The answer has `ok: false`, the tool's message in `result`, and `isError: true` around it.
-
-### Other options leave the redaction of a task's result on
-
-**Am I affected?** You are if you call `gateway.tasks_result`, or `gateway.invoke` with `task`, and
-pass `options` without `redact_secrets`.
-
-**What changed.** In 5.0.0 the patterns that find secrets were applied to a task's result only
-without `options`, or with `redact_secrets: true`. Now they are applied unless you pass
-`redact_secrets: false`. For a plain `gateway.invoke` nothing changes: it still needs
-`redact_secrets: true`.
-
-**What to do.** Nothing, if you want secrets removed. If you need such a result as the server sent
-it, add `"redact_secrets": false` to `options`. Values that pmcp read from 1Password are removed all
-the same. 5.0.0 accepts this value, too.
-
-**How to verify.** Collect a task's result with `"options": {"max_output_chars": 5000}`. Text that
-looks like a secret, such as `api_key=...`, arrives as `[REDACTED]`.
-
-### Catalog servers get more of your stored values
-
-**Am I affected?** You are if you use one of the servers in the table, or have an entry of your own
-with its name in an MCP config, and one of the variables is in pmcp's user store or in `~/.env`. For
-`slack`, `aws-kb-retrieval`, `plane` and `elasticsearch`, you are also if you never set the second
-variable.
-
-**What changed.** 5.0.0 passed one variable to each server and held back the others that were in the
-store, even when you had exported them too. Now the server gets each variable that its entry lists,
-from pmcp's environment, its user store or `~/.env`.
-
-| Server | Variables it now gets as well |
-|---|---|
-| `argocd` | `ARGOCD_API_TOKEN` |
-| `aws-kb-retrieval` | `AWS_SECRET_ACCESS_KEY` (required), `AWS_REGION` |
-| `brightdata` | `BROWSER_ZONE`, `SERP_ZONE`, `RATE_LIMIT` |
-| `browserbase` | `BROWSERBASE_PROJECT_ID`, `GEMINI_API_KEY` |
-| `chroma` | `CHROMA_CLIENT_TYPE`, `CHROMA_DATA_DIR`, `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE` |
-| `clickhouse` | `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_PORT` |
-| `clickup` | `CLICKUP_TEAM_ID`, `CLICKUP_MCP_LICENSE_KEY` |
-| `confluence` | `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL` |
-| `dbt` | `DBT_TOKEN`, `DBT_PROD_ENV_ID` |
-| `elasticsearch` | `ES_URL` (required) |
-| `excel` | `EXCEL_FILES_PATH` |
-| `grafana` | `GRAFANA_SERVICE_ACCOUNT_TOKEN` |
-| `home-assistant` | `HA_URL` |
-| `jira` | `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL` |
-| `meilisearch` | `MEILI_MASTER_KEY` |
-| `mongodb` | `MDB_MCP_API_CLIENT_ID`, `MDB_MCP_API_CLIENT_SECRET` |
-| `mux` | `MUX_TOKEN_SECRET` |
-| `mysql` | `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASS`, `MYSQL_DB` |
-| `neo4j` | `NEO4J_USERNAME`, `NEO4J_PASSWORD` |
-| `plane` | `PLANE_WORKSPACE_SLUG` (required) |
-| `qdrant` | `QDRANT_API_KEY`, `COLLECTION_NAME` |
-| `sentry` | `SENTRY_HOST` |
-| `slack` | `SLACK_TEAM_ID` (required) |
-| `snowflake` | `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PASSWORD`, `SERVICE_CONFIG_FILE` |
-| `tailscale` | `TAILSCALE_TAILNET` |
-| `telnyx` | `TELNYX_PUBLIC_KEY`, `TELNYX_CLIENT_ID`, `TELNYX_CLIENT_SECRET` |
-| `xero` | `XERO_CLIENT_SECRET` |
-
-The ones marked "required" stop the start when they are missing. A server that is off until you
-allow it stays off. These need no approval, so an agent can start them with the new values without
-asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant` and `tailscale`.
-
-**What to do.**
-
-- Look which of these names you have, with `pmcp doctor`, and remove a value that is not meant for
-  the server. A value in the `env` of your own entry wins over the stored one, also an empty one.
-- For the four servers with a required variable, store it, such as with
-  `pmcp secrets set SLACK_TEAM_ID --scope user`. A value in a project's `.env` or `.env.pmcp`
-  counts only if the server's main variable is in there too, and then your stored one does not.
-- If a project's `.mcp.json` or overlay sets a variable, argument, `cwd` or inexact version for one
-  of these servers, pmcp does not give it your stored value, and does not start it without, unless
-  the server's main variable comes from the project's `.env` files. Export the value, or set it in
-  the project's entry.
-- If you exported a variable because the store did not work, you can now store it instead.
-- If an agent of yours sets addresses such as `GRAFANA_URL` or `MYSQL_HOST` with
-  `gateway.auth_connect`, set them yourself: it refuses them once the server's token or password is
-  set.
-
-**How to verify.** `pmcp doctor` lists where each of these values comes from, and warns about a
-required one that is missing.
-
 ## Rolling back to 4.0.1
 
 Do these steps **before** you install 4.0.1:
@@ -2541,7 +2736,8 @@ systemctl --user restart pmcp
 pmcp --version
 ```
 
-Where a client or service runs `uvx pmcp@5.0.0`, write `uvx pmcp@4.0.1` and restart it.
+Where a client or service runs `uvx pmcp` with a later version, write `uvx pmcp@4.0.1` and
+restart it.
 
 With `uv tool`, that version then stays pinned. To upgrade again, run
 `uv tool install --force pmcp`.

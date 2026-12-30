@@ -460,7 +460,11 @@ def test_vercel_asks_for_no_key_and_says_that_it_cannot_connect() -> None:
         ("azure", "env_instructions", "pre-release"),
         ("mysql", "env_instructions", "MYSQL_PASS, MYSQL_DB."),
         ("excel", "env_instructions", "in every folder that the user who runs pmcp"),
-        ("sentry", "env_instructions", "does not take it from a project's .env"),
+        (
+            "sentry",
+            "env_instructions",
+            "from a project's .env only if the token is there too",
+        ),
         ("mysql", "env_instructions", "`pmcp secrets set NAME --scope user`, or"),
         ("storybook", "env_instructions", "TensorBoard uses port 6006 too"),
         ("browserbase", "description", "no longer maintained"),

@@ -7,16 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.0.0] - 2026-12-30
+
 ### Upgrade notes
 
-- **`options` without `redact_secrets` no longer turns off the redaction of a task's result.** If you pass `options` for another reason, such as `max_output_chars`, and need the result of a task unredacted, add `"redact_secrets": false`. [Steps](MIGRATING.md#other-options-leave-the-redaction-of-a-tasks-result-on)
+Programs that read gateway answers may have to change, and four catalog servers need a second
+variable. [MIGRATING.md](MIGRATING.md) has the steps for each note, a checklist, and the way back to
+5.0.0. If you come from 4.x, its [guide for 5.0](MIGRATING.md#upgrading-from-4x-to-50) applies too.
+
 - **A failed call is reported as failed.** `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the tool itself answered `isError: true`; it was `ok: true`. The MCP result of every gateway call whose answer has `ok: false` or is only an error now has `isError: true`. If your client takes `ok: false` to mean that the tool did not run, or raises an exception on `isError` without reading the text, change it before the upgrade. [Steps](MIGRATING.md#a-failed-call-is-reported-as-failed)
-- **Catalog servers get more of your stored values.** 27 catalog entries now list further variables that their server reads, such as `SENTRY_HOST` or `GRAFANA_SERVICE_ACCOUNT_TOKEN`. pmcp passes them from your user store or `~/.env`, where 5.0.0 held them back. A value you stored for something else now reaches the server too: `browserbase` gets a stored `GEMINI_API_KEY`, `aws-kb-retrieval` a stored `AWS_SECRET_ACCESS_KEY`. `slack`, `aws-kb-retrieval`, `plane` and `elasticsearch` no longer start without the second variable they need. [Steps](MIGRATING.md#catalog-servers-get-more-of-your-stored-values)
+- **Catalog servers get more of your stored values.** 27 catalog entries now list further variables that their server reads, such as `SENTRY_HOST` or `GRAFANA_SERVICE_ACCOUNT_TOKEN`. pmcp passes them from your user store, where 5.0.0 held them back, or from `~/.env` if pmcp is installed in your home directory. A value you stored for something else now reaches the server too: `browserbase` gets a stored `GEMINI_API_KEY`, `aws-kb-retrieval` a stored `AWS_SECRET_ACCESS_KEY`. `slack`, `aws-kb-retrieval`, `plane` and `elasticsearch` no longer start without the second variable they need: `SLACK_TEAM_ID`, `AWS_SECRET_ACCESS_KEY`, `PLANE_WORKSPACE_SLUG` and `ES_URL`. [Steps](MIGRATING.md#catalog-servers-get-more-of-your-stored-values)
+- **Other options leave the redaction of a task's result on.** If you pass `options` for another reason, such as `max_output_chars`, and need the result of a task unredacted, add `"redact_secrets": false`. [Steps](MIGRATING.md#other-options-leave-the-redaction-of-a-tasks-result-on)
+- **First-party Skills need the 6.0.0 manifest pin.** The packaged `gateway-health` skill has new texts, so the pin changes, as with every release. If you set `PMCP_SKILLS_FIRST_PARTY=1`, review the packaged files and set `PMCP_SKILLS_FIRST_PARTY_SHA256` to `1b1d6bf2441e00d647b1c19a45769cbe0249b3772b520fd8f64c97f56804c136`. With the old pin, `skills/list` is empty. [Steps](MIGRATING.md#first-party-skills-need-the-600-manifest-pin)
 
 ### Added
 
-- A catalog entry can list `further_vars`: variables besides `env_var` that pmcp looks up and passes to that server only, each `required` or `optional`. pmcp takes them from its environment, the user store or `~/.env`. A project's `.env` files count instead if the server's main variable comes from there. If a project's `.mcp.json` or overlay sets something for the server, a stored value is held back and the server does not start, unless the server's main variable comes from the project's `.env` files: the answer, the log and `pmcp doctor` name the variable. Only pmcp's own catalog can list them; in a manifest overlay the field is ignored with a warning.
-- A missing required one is named by `gateway.connect_server`, `gateway.restart_server`, `gateway.provision`, a tool call, the log at start, `gateway.health`, `gateway.request_capability`, `gateway.catalog_search`, `gateway.auth_connect`, `pmcp secrets check`, `pmcp doctor` and `pmcp auth connect`, which then asks for no key. `api_key_available` is `false` while one is missing. A missing optional one never stops a server, but one stored as an `op://` reference that cannot be resolved does, and the answer names it. One that is exported or in `~/.env` is not resolved, and an optional one there only logs a warning. If the store cannot be read, a server with its key from elsewhere starts without its optional ones, and pmcp logs a warning. None of them says that you use a server.
+- A catalog entry can list `further_vars`: variables besides `env_var` that pmcp looks up and passes to that server only, each `required` or `optional`. pmcp takes them from its environment, the user store or `~/.env` (if pmcp is installed in your home directory). A project's `.env` files count instead if the server's main variable comes from there. If a project's `.mcp.json` or overlay sets something for the server, a stored value is held back and the server does not start, unless the server's main variable comes from the project's `.env` files: the answer, the log and `pmcp doctor` name the variable. Only pmcp's own catalog can list them; in a manifest overlay the field is ignored with a warning.
+- A missing required further variable is named by `gateway.connect_server`, `gateway.restart_server`, `gateway.provision`, a tool call, the log at start, `gateway.health`, `gateway.request_capability`, `gateway.catalog_search`, `gateway.auth_connect`, `pmcp secrets check`, `pmcp doctor` and `pmcp auth connect`, which then asks for no key. `api_key_available` is `false` while one is missing. A missing optional one never stops a server, but one stored as an `op://` reference that cannot be resolved does, and the answer names it. One that is exported or in `~/.env` is not resolved, and an optional one there only logs a warning. If the store cannot be read, a server with its key from elsewhere starts without its optional ones, and pmcp logs a warning. Having one of these variables does not make `pmcp trust list-servers` list its server as one you seem to use.
 - `gateway.auth_connect` stores a further variable that is a key, in the user scope. It refuses one that is an address, a name or an ID, and does not change a server's main address while a further key or password is set: the user sets these with `pmcp secrets set`.
 
 ### Changed
@@ -3889,7 +3896,8 @@ maintenance trigger are in 1.9.2. PyPI has 1.9.0 since 2026-04-05, the day of th
 - Supports both npm (npx) and Python (uvx) MCP servers
 - Environment variable support for API keys via `.env` files
 
-[Unreleased]: https://github.com/Consiliency/pmcp/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/Consiliency/pmcp/compare/v6.0.0...HEAD
+[6.0.0]: https://github.com/Consiliency/pmcp/compare/v5.0.0...v6.0.0
 [5.0.0]: https://github.com/Consiliency/pmcp/compare/v4.0.1...v5.0.0
 [4.0.1]: https://github.com/Consiliency/pmcp/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/Consiliency/pmcp/compare/v3.1.0...v4.0.0

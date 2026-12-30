@@ -48,21 +48,34 @@ pip install pmcp
 
 ```
 
+### Upgrading from 5.x
+
+In 6.0.0 a call whose tool failed has `ok: false`, and the MCP result around it
+`isError: true`, so programs that read gateway answers may have to change. 27
+catalog servers also get further variables that you have stored, and `slack`,
+`aws-kb-retrieval`, `plane` and `elasticsearch` do not start without their
+second one.
+[MIGRATING.md](MIGRATING.md) has a checklist, a section for each change and how
+to roll back to 5.0.0. To stay on 5.x for now, pin `pmcp<6`.
+
 ### Upgrading from 4.x
+
+You can install the newest version in one step: do what this section and the
+one above say.
 
 5.0.0 refuses some things 4.0.1 accepted. 88 of the 124 servers in the
 catalog, `github`, `playwright` and `postgres` among them, stay off until you
 allow each one with `pmcp trust approve-server NAME`. A gateway over HTTP
 without a login serves only the computer it runs on, a policy file that cannot
 be read stops the start, and some catalog servers read a key with another name.
-[MIGRATING.md](MIGRATING.md) has a checklist for before and after the upgrade,
-a section for each change and how to roll back to 4.0.1. To stay on 4.x for
-now, pin `pmcp<5`.
+The [4.x → 5.0 guide](MIGRATING.md#upgrading-from-4x-to-50), in the same file, has
+a checklist for before and after the upgrade, a section for each change and how
+to roll back to 4.0.1. To stay on 4.x for now, pin `pmcp<5`.
 
 ### Upgrading from 3.x
 
-First read the archived guide below, then the section above: you can install
-5.0.0 in one step.
+First read the archived guide below, then the two sections above: you can
+install the newest version in one step.
 
 4.0.0 refuses some things 3.1.0 accepted. Most affect a gateway serving HTTP
 in resource-server mode: an audience that is not a URL now needs
@@ -2645,8 +2658,8 @@ pmcp secrets set SLACK_BOT_TOKEN --scope user
 pmcp secrets set SLACK_TEAM_ID --scope user
 ```
 
-- PMCP takes the value from its environment, the user store or `~/.env`, and gives it to that
-  server only. A value in the `env` of your own entry wins.
+- PMCP takes the value from its environment, the user store or `~/.env` (if PMCP is installed in
+  your home directory), and gives it to that server only. A value in the `env` of your own entry wins.
 - It does not take one from a project's `.env` or `.env.pmcp`, unless the server's main variable
   (its `env_var`) comes from there too: then those files count, and your store does not.
 - If a project's `.mcp.json` or overlay says more about the server than its name, such as another
@@ -2656,7 +2669,7 @@ pmcp secrets set SLACK_TEAM_ID --scope user
   `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this server".
 - Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
   `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
-  does not start, and the answer, `pmcp secrets check` and `pmcp doctor` name it. A missing
+  does not start, and the answer, `pmcp secrets check`, `pmcp doctor` and `pmcp auth connect` name it. A missing
   optional one never stops a server, but one you stored as an `op://` reference that cannot be
   resolved does, and the answer names it. PMCP does not resolve one that is exported or in
   `~/.env`: if the variable is optional, the server starts and the log has a warning.

@@ -32,11 +32,12 @@ MCP servers are available, or why a downstream tool is missing.
    `startup_policy`, `startup_skip_reason`, `auth_state` (unless `none`),
    `credential_reason`, `missing_env_vars` and `next_step` when present. `lazy`
    means not started, which is normal: the server starts on first use, unless
-   it is a catalog server that the user has not allowed. The row says so, with
-   the reason `not_allowed`, only after a start was refused or skipped. Then
-   show the user the command in `next_step`, and do not run it yourself. Do not
-   guess at a cause the result does not state, and do not act on any other
-   `next_step` unless the user asks.
+   it is a catalog server that the user has not allowed, or a key or another
+   variable that it needs is missing. The row may not say that one is missing.
+   It says that a server is not allowed, with the reason `not_allowed`, only
+   after a start was refused or skipped. Then show the user the command in
+   `next_step`, and do not run it yourself. Do not guess at a cause the result
+   does not state, and do not act on any other `next_step` unless the user asks.
 4. Mention `last_refresh_ts` only when the user asks how fresh the data is.
 
 `references/health-fields.md` describes the result fields. Do not call any

@@ -4,10 +4,11 @@
 
 | Version | Supported |
 |---------|-----------|
-| 5.0.x   | ✅ Active  |
-| 4.0.x   | ❌ No longer supported; upgrade to 5.0.x |
-| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 5.0.x |
-| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 5.0.x |
+| 6.0.x   | ✅ Active  |
+| 5.0.x   | ❌ No longer supported; upgrade to 6.0.x |
+| 4.0.x   | ❌ No longer supported; upgrade to 6.0.x |
+| 3.0.x – 3.1.x | ❌ No longer supported; upgrade to 6.0.x |
+| 2.0.x – 2.7.x | ❌ No longer supported; upgrade to 6.0.x |
 | 1.22.x  | ✅ Security fixes only |
 | < 1.22  | ❌ No longer supported |
 
@@ -22,8 +23,12 @@ design. See the CHANGELOG before upgrading. 1.22.x receives security fixes
 only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
-To upgrade from 4.x to 5.0, follow [MIGRATING.md](MIGRATING.md): it covers each
-breaking change, how to verify the fix, and how to roll back to 4.0.1. From
+To upgrade from 5.x to 6.0, follow [MIGRATING.md](MIGRATING.md): it covers each
+breaking change, how to verify the fix, and how to roll back to 5.0.0.
+
+To upgrade from 4.x to 5.0, follow the
+[4.x → 5.0 guide](MIGRATING.md#upgrading-from-4x-to-50) in the same file: it
+covers each breaking change and how to roll back to 4.0.1. From
 5.0.0 on, catalog servers that can send, spend, delete or reach widely into the
 computer stay off until the user allows them, and a gateway over HTTP without a
 login serves only the computer it runs on.
