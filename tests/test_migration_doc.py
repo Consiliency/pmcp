@@ -765,8 +765,10 @@ def _check_versions(text: str) -> list[str]:
             problems.append(
                 f"pin pmcp=={pinned} is not the previous release {previous}"
             )
+    # Installing by the 5.0 guide now gives the current major: its table names that.
+    newest = {f"{_target_major(_current_guide())}.0.0"} if target == "5" else set()
     for run in re.findall(r"pmcp@(\d+\.\d+\.\d+)", text):
-        if run not in (previous, f"{target}.0.0"):
+        if run not in {previous, f"{target}.0.0", *newest}:
             problems.append(f"uvx pmcp@{run} is neither {previous} nor {target}.0.0")
     for bound in re.findall(r"pmcp<([0-9]+)", text):
         if bound != target:
@@ -1677,6 +1679,12 @@ def test_the_guide_follows_the_order_of_the_upgrade_notes(
     titles = _upgrade_note_titles(f"{_target_major(text)}.0.0")
     assert _breaking_sections(text) == titles
     assert [title for title, _link, _status in _rollback_rows(text)] == titles
+
+
+def test_both_install_tables_lead_to_the_current_major() -> None:
+    for guide, title in ((_guide_5, "Install"), (_current_guide, "Install 6.0.0")):
+        rows = [r for r in _section(guide(), title).splitlines() if "| nothing:" in r]
+        assert len(rows) == 1 and "write `uvx pmcp@6.0.0` there" in rows[0], title
 
 
 def test_the_checklist_stores_renamed_keys_before_it_lists_the_servers() -> None:

@@ -72,7 +72,7 @@ the Skills pin of 4.0.1 is another one: that section gives it.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a version or a limit, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp@5.0.0` | write `uvx pmcp@6.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@6.0.0` there, and for `pmcp` in the commands of this guide |
 
    To stay on 5.x for now, use `uv tool install --force 'pmcp<6'`, `pip install 'pmcp<6'`,
    `uv pip install 'pmcp<6'` or `uvx pmcp@5.0.0`, and pin `pmcp<6` in any requirements file or
@@ -150,12 +150,14 @@ not exist. The answer has `ok: false`, the tool's message in `result`, and `isEr
 
 **Am I affected?** You are if you use one of the servers in the table, or have an entry of your own
 with its name in an MCP config, and one of the variables is in pmcp's user store, or in `~/.env`
-if pmcp is installed in your home directory. For `slack`, `aws-kb-retrieval`, `plane` and
+if pmcp is installed in your home directory. You are also if a project's `.env` or `.env.pmcp` has
+both the server's main variable and one of these. For `slack`, `aws-kb-retrieval`, `plane` and
 `elasticsearch`, you are also if you never set the second variable.
 
 **What changed.** 5.0.0 passed one variable to each server and held back the others that were in the
 store, even when you had exported them too. Now the server gets each variable that its entry lists,
-from pmcp's environment, its user store or that `~/.env`.
+from pmcp's environment, its user store or that `~/.env`. If the server's main variable comes from
+a project's `.env` files, the others come from pmcp's environment or those files.
 
 | Server | Variables it now gets as well |
 |---|---|
@@ -187,7 +189,8 @@ from pmcp's environment, its user store or that `~/.env`.
 | `telnyx` | `TELNYX_PUBLIC_KEY`, `TELNYX_CLIENT_ID`, `TELNYX_CLIENT_SECRET` |
 | `xero` | `XERO_CLIENT_SECRET` |
 
-The ones marked "required" stop the start when they are missing. A server that is off until you
+The ones marked "required" stop the start when they are missing. An optional one stops it too if
+you stored it as an `op://` reference that pmcp cannot resolve. A server that is off until you
 allow it stays off. These need no approval, so an agent can start them with the new values without
 asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant` and `tailscale`.
 
@@ -206,7 +209,8 @@ asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant`
 - If you exported a variable because the store did not work, you can now store it instead.
 - If an agent of yours sets addresses such as `GRAFANA_URL` or `MYSQL_HOST` with
   `gateway.auth_connect`, set them yourself: it refuses them once the server's token or password is
-  set.
+  set. `pmcp auth connect mysql --credential <address>` then fails too, with exit status 1. Use
+  `pmcp secrets set MYSQL_HOST --scope user` instead.
 
 **How to verify.** `pmcp doctor` lists where each of these values comes from, and warns about a
 required one that is missing.
@@ -503,7 +507,7 @@ you do them.
    | `uv tool install pmcp` | `uv tool upgrade pmcp`; or `uv tool install --force pmcp` if you gave a limit, such as `'pmcp>=4,<5'`, which `uv` keeps |
    | `pip install pmcp` | `pip install --upgrade pmcp`, in the same environment |
    | `uv pip install pmcp` | `uv pip install --upgrade pmcp`, in the same environment |
-   | nothing: a client or service runs `uvx pmcp` | write `uvx pmcp@5.0.0` there, and for `pmcp` in the commands of this guide |
+   | nothing: a client or service runs `uvx pmcp`, with or without a version | write `uvx pmcp@6.0.0` there, and for `pmcp` in the commands of this guide |
 
    `pmcp upgrade` runs the command for `uv tool` and for `pip install --user`;
    `pmcp upgrade --dry-run` shows it first. In another environment it ends with `could not
@@ -653,7 +657,7 @@ pmcp trust approve-server github playwright
   you can run them from 5.0.0 while 4.0.1 still runs, after you
   [stored the keys with a new name](#upgrade-checklist):
   `uvx pmcp@5.0.0 trust list-servers`, then `uvx pmcp@5.0.0 trust approve-server github playwright`.
-  Your servers then keep working through the upgrade. Without `uvx`, install 5.0.0 and run
+  Your servers then keep working through the upgrade. Without `uvx`, install the new version and run
   `pmcp trust list-servers` before you restart the gateway.
 - **After it:** an approval counts at once, for every version of the server and every client of a
   gateway that runs under your account. A server in `autoStart` that was skipped starts at its
@@ -788,8 +792,8 @@ uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.yaml    # if you have th
 uvx pmcp@5.0.0 status --policy ~/.claude/gateway-policy.json    # if you have the .json file
 ```
 
-Without `uvx`, run `pmcp status --policy <file>` after you installed 5.0.0 and before you restart the
-gateway. The command stops at a mistake with exit status 1 and says where it is. Correct it, and
+Without `uvx`, run `pmcp status --policy <file>` after you installed the new version and before you
+restart the gateway. The command stops at a mistake with exit status 1 and says where it is. Correct it, and
 run the command again until it no longer names the policy. Read the rules too: they take effect
 with the next start, also in 4.0.1. If you want no
 policy, move the file away. If your user cannot read it, correct its owner or mode, for
@@ -959,7 +963,8 @@ keeps its command. A `linear` entry without a `command` or `url`
   `env` of the server's entry in your MCP config. In 5.0.0 they do not reach the server
   from pmcp's secret store, `~/.env` or a project's `.env` files. Do not put them in the
   secret store: 5.0.0 holds a name in there back even when it is also exported. From
-  6.0.0 on, [pmcp passes them on](#catalog-servers-get-more-of-your-stored-values).
+  6.0.0 on, [pmcp passes them on](#catalog-servers-get-more-of-your-stored-values) from the store
+  and `~/.env`.
 - **Policy:** if your policy denies one of the old packages, add its new name from
   the table to `packages.denylist` in your [policy file](#which-policy-file-pmcp-uses). A pattern such as `@modelcontextprotocol/*` no
   longer covers `sentry` or `linear`. `linear` runs no package now, so deny it by
@@ -2730,7 +2735,8 @@ systemctl --user restart pmcp
 pmcp --version
 ```
 
-Where a client or service runs `uvx pmcp@5.0.0`, write `uvx pmcp@4.0.1` and restart it.
+Where a client or service runs `uvx pmcp` with a later version, write `uvx pmcp@4.0.1` and
+restart it.
 
 With `uv tool`, that version then stays pinned. To upgrade again, run
 `uv tool install --force pmcp`.

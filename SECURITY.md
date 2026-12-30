@@ -24,10 +24,7 @@ only; it is the last 1.x line and is pinned to `mcp` 1.x, which no longer
 receives upstream releases.
 
 To upgrade from 5.x to 6.0, follow [MIGRATING.md](MIGRATING.md): it covers each
-breaking change, how to verify the fix, and how to roll back to 5.0.0. From
-6.0.0 on, `options` for another purpose no longer turn off the redaction of a
-task's result, and an update does not give a server's keys to the new version
-while it is downloaded.
+breaking change, how to verify the fix, and how to roll back to 5.0.0.
 
 To upgrade from 4.x to 5.0, follow the
 [4.x → 5.0 guide](MIGRATING.md#upgrading-from-4x-to-50) in the same file: it
