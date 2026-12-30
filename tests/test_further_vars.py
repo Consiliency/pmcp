@@ -1117,6 +1117,38 @@ def test_health_says_what_is_missing_now(box: Box, name: str, seen: str) -> None
     assert steps[3] == ask
 
 
+def _next_steps(box: Box, name: str, **stored: str) -> list[Any]:
+    """health's answers at the start, and after these values are stored."""
+    healths = box.run(("health", None), lambda: box.store(**stored), ("health", None))
+    found = [s for health in healths for s in health.servers if s.name == name]
+    assert [server.auth_state for server in found] == ["missing_auth"] * 2
+    return [server.next_step for server in found]
+
+
+@ONLY_A_FURTHER_ONE
+def test_health_does_not_call_a_remote_entry_complete(box: Box, name: str) -> None:
+    """Its header's variable is missing. The catalog's variables are not its own."""
+    headers = {"Authorization": "Bearer ${MY_X}"}
+    entry = {"type": "http", "url": "http://127.0.0.1:9/mcp", "headers": headers}
+    box.config({name: entry}, autoStart=[name])
+    box.monkeypatch.delenv("MY_X", raising=False)
+    values = {str(SHIPPED[name].env_var): "token", REQUIRED[name]: "value"}
+    ask = f"gateway.auth_connect(server_name='{name}')"
+    assert _next_steps(box, name, **values) == [ask, ask]
+
+
+@ONLY_A_FURTHER_ONE
+@pytest.mark.parametrize("own", [False, True])
+def test_health_does_not_call_an_unresolvable_main_key_there(
+    box: Box, name: str, own: bool
+) -> None:
+    main = str(SHIPPED[name].env_var)
+    box.config({name: {"args": []}} if own else {}, autoStart=[name])
+    values = {main: "op://vault", REQUIRED[name]: "value"}
+    ask = f"gateway.auth_connect(server_name='{name}')"
+    assert _next_steps(box, name, **values) == [ask, ask]
+
+
 @ONLY_A_FURTHER_ONE
 def test_a_refresh_starts_the_server_when_nothing_is_missing(
     box: Box, name: str

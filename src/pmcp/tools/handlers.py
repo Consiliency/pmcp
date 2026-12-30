@@ -5120,9 +5120,18 @@ class GatewayTools:
         lacks = self._lacking_var(server_name, configured)
         if lacks is not None:
             return lacks[1]
+        try:
+            config = configured.get(server_name) or manifest_server_to_config(
+                server, self._project_root
+            )
+        except CredentialUnavailableError:
+            return ask
         # Such a server is not asked for a main key that is there.
-        if any(server.further_vars.values()) and self._main_key_there(
-            server, configured.get(server_name)
+        if (
+            any(server.further_vars.values())
+            and isinstance(config.config, LocalMcpServerConfig)
+            and config.credential_unavailable is None
+            and self._main_key_there(server, config)
         ):
             return "Nothing is missing now. Run gateway.refresh."
         return ask
