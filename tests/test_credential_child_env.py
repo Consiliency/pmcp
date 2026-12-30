@@ -64,7 +64,7 @@ class TestRealSymbolsRealArity:
 
     def test_manifest_server_to_config_requires_two_args(self) -> None:
         sig = inspect.signature(_manifest_server_to_config)
-        assert list(sig.parameters) == ["server", "env_lookup"]
+        assert list(sig.parameters) == ["server", "env_lookup", "project_root"]
         server = _relaxed_server()
         with pytest.raises(TypeError):
             _manifest_server_to_config(server)  # type: ignore[call-arg]

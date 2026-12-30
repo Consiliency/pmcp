@@ -3033,6 +3033,10 @@ _PARSE_SOURCE = (
     "`source` is the label pmcp chose for the parsed text (a path or a fixed "
     "description), not a config's `source` field (Consiliency/pmcp#297)"
 )
+_LISTED_NAME = (
+    "raises CredentialUnavailableError with a credential_state reason constant; "
+    "it names a variable only if pmcp's own catalog lists it (`further_vars`)"
+)
 DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("auth.py", "redirect_request"): _NOT_A_FIELD,
     ("feedback_egress.py", "redirect_request"): _NOT_A_FIELD,
@@ -3084,6 +3088,8 @@ DIAGNOSTIC_SITES_OUTSIDE_D9 = {
     ("config/loader.py", "_manifest_server_to_config"): (
         "raises CredentialUnavailableError with a credential_state reason constant"
     ),
+    ("config/loader.py", "fill_further_vars"): _LISTED_NAME,
+    ("secret_refs.py", "spawn_plan"): _LISTED_NAME,
     ("manifest/installer.py", "_install_spawn_config"): _PROVISION,
 }
 

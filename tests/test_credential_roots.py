@@ -619,7 +619,9 @@ def test_the_grid_covers_every_consumer_in_the_inventory() -> None:
 GRID_COVERAGE = {
     # build_install_child_env's lookup, with provenance (Consiliency/pmcp#487).
     "pmcp.manifest.installer:_install_spawn_config": "install child",
-    "pmcp.manifest.installer:check_api_key": "provision gate",
+    "pmcp.manifest.installer:_check_main_key": "provision gate",
+    # Which project's files count for a further variable: tests/test_further_vars.py.
+    "pmcp.config.loader:fill_further_vars": "startup config",
     "pmcp.config.loader:_credential_value_for": "startup config",
     "pmcp.tools.handlers:GatewayTools._check_api_key_available": "credential check",
     # config_status hands resolve_startup_configs this predicate, which may

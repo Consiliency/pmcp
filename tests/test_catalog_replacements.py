@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -23,7 +22,6 @@ import yaml
 from pmcp import cli, server_approvals
 from pmcp.client.manager import ClientManager, _remote_headers
 from pmcp.config.loader import load_configs, resolve_startup_configs
-from pmcp.env_store import sanitized_subprocess_env, set_env_value
 from pmcp.manifest import loader
 from pmcp.manifest.loader import ServerConfig, load_manifest
 from pmcp.manifest.version_checker import detect_package_type
@@ -686,73 +684,3 @@ def test_an_entry_says_what_a_user_has_to_know(
     name: str, field: str, text: str
 ) -> None:
     assert text in getattr(load_manifest().servers[name], field)
-
-
-#: The variable pmcp passes from its store, and the others the package reads.
-MORE_THAN_ONE = {
-    "qdrant": ("QDRANT_URL", ["COLLECTION_NAME", "QDRANT_API_KEY"]),
-    "xero": ("XERO_CLIENT_ID", ["XERO_CLIENT_SECRET"]),
-    "clickhouse": (
-        "CLICKHOUSE_HOST",
-        ["CLICKHOUSE_PORT", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"],
-    ),
-    "neo4j": ("NEO4J_URL", ["NEO4J_USERNAME", "NEO4J_PASSWORD"]),
-    "argocd": ("ARGOCD_BASE_URL", ["ARGOCD_API_TOKEN"]),
-    "plane": ("PLANE_API_KEY", ["PLANE_WORKSPACE_SLUG"]),
-    "mux": ("MUX_TOKEN_ID", ["MUX_TOKEN_SECRET"]),
-    "grafana": ("GRAFANA_URL", ["GRAFANA_SERVICE_ACCOUNT_TOKEN"]),
-    "dbt": ("DBT_HOST", ["DBT_TOKEN", "DBT_PROD_ENV_ID"]),
-    "tailscale": ("TAILSCALE_API_KEY", ["TAILSCALE_TAILNET"]),
-    "home-assistant": ("HA_TOKEN", ["HA_URL"]),
-    "mongodb": (
-        "MDB_MCP_CONNECTION_STRING",
-        ["MDB_MCP_API_CLIENT_ID", "MDB_MCP_API_CLIENT_SECRET"],
-    ),
-    "telnyx": (
-        "TELNYX_API_KEY",
-        ["TELNYX_PUBLIC_KEY", "TELNYX_CLIENT_ID", "TELNYX_CLIENT_SECRET"],
-    ),
-    "brightdata": ("API_TOKEN", ["BROWSER_ZONE", "SERP_ZONE", "RATE_LIMIT"]),
-    "chroma": (
-        None,
-        ["CHROMA_CLIENT_TYPE", "CHROMA_API_KEY", "CHROMA_TENANT", "CHROMA_DATABASE"],
-    ),
-}
-
-
-@pytest.mark.parametrize("name", MORE_THAN_ONE)
-def test_the_instructions_say_which_variables_reach_the_server(
-    project: Path, monkeypatch: pytest.MonkeyPatch, name: str
-) -> None:
-    passed, others = MORE_THAN_ONE[name]
-    server = load_manifest().servers[name]
-    text = server.env_instructions or ""
-    assert server.env_var == passed
-    assert all(variable in text for variable in others)
-    shown = {None: "none of these", "API_TOKEN": "only the API key"}.get(
-        passed, f"only {passed}"
-    )
-    assert f"pmcp passes {shown} from its store: export " in text
-    assert "where the gateway starts, and do not store " in text
-    assert re.search(rf"in the env of an? {name} entry in your ~/\.mcp\.json", text)
-
-    # As the text says: the store gives the server one of them, ...
-    stored = {variable: "stored" for variable in [passed, *others] if variable}
-    for variable in stored:
-        monkeypatch.delenv(variable, raising=False)
-        set_env_value("user", variable, "stored")
-    (started,) = _resolved(project, name, *stored).eager_configs
-    assert isinstance(started.config, LocalMcpServerConfig)
-    env = sanitized_subprocess_env(started.config.env, project)
-    assert {v for v in stored if v in env} == ({passed} if passed else set())
-    # ... and an entry with only `env` gives it the rest, with the same command.
-    _own({name: {"env": dict.fromkeys(others, "own")}})
-    (started,) = _resolved(project, name, *stored).eager_configs
-    assert isinstance(started.config, LocalMcpServerConfig)
-    assert [started.config.command, *started.config.args] == [
-        server.command,
-        *server.args,
-    ]
-    env = sanitized_subprocess_env(started.config.env, project)
-    assert {v: env.get(v) for v in others} == dict.fromkeys(others, "own")
-    assert passed is None or env[passed] == "stored"

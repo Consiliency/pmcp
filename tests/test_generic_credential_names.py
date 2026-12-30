@@ -107,7 +107,7 @@ class Box:
         self.monkeypatch = monkeypatch
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for program in ("npx", "own-program"):
+        for program in ("npx", "uvx", "uv", "own-program"):
             fake = bin_dir / program
             fake.write_text(FAKE_NPX.format(python=sys.executable, log=str(self.log)))
             fake.chmod(fake.stat().st_mode | stat.S_IXUSR)

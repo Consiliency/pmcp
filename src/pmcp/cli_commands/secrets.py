@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 from collections.abc import Iterable
@@ -12,8 +13,15 @@ from urllib.parse import SplitResult, urlsplit
 
 from pmcp.config.loader import (
     configured_requires_credential,
+    is_held_back,
     load_configs,
+    load_disabled_auto_start,
+    load_enabled_auto_start,
+    load_provisioned_registry,
+    manifest_server_to_config,
     manifest_servers_in_use,
+    missing_vars,
+    var_hint,
 )
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
@@ -49,6 +57,7 @@ from pmcp.package_keys import (
 )
 from pmcp.remote_auth import collect_remote_header_env_vars
 from pmcp.secret_refs import is_reference_shaped
+from pmcp.server_approvals import server_approvals
 from pmcp.trust_store import TrustStoreError
 from pmcp.types import (
     LocalMcpServerConfig,
@@ -108,6 +117,36 @@ def _manifest_for(project_root: Path | None) -> Any:
     return load_manifest(project_root=project_root)
 
 
+def _servers_in_use(
+    configs: list[ResolvedServerConfig], root: Path, custom: Path | None
+) -> tuple[list[ResolvedServerConfig], dict[str, str]]:
+    """``configs``, and the catalog's servers without an entry there that the user
+    turned on (in ``autoStart``, provisioned or allowed) and that have their key.
+    Then why the others of these start nothing: held, or a value cannot be read."""
+    used = load_enabled_auto_start(project_root=root, custom_config_path=custom)
+    used = used - load_disabled_auto_start(project_root=root, custom_config_path=custom)
+    used |= set(load_provisioned_registry())
+    with contextlib.suppress(Exception):  # an unreadable list allows nothing
+        used |= set(server_approvals(project_root=root))
+    found = list(configs)
+    failed: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        servers = _manifest_for(root).servers
+        for name in sorted(used & servers.keys() - {c.name for c in configs}):
+            try:
+                config = manifest_server_to_config(servers[name], root)
+            except CredentialUnavailableError as exc:
+                failed[name] = exc.reason
+                continue
+            key = servers[name].env_var
+            if key is None or key in (getattr(config.config, "env", None) or {}):
+                found.append(config)
+    failed |= {
+        c.name: c.credential_unavailable for c in found if c.credential_unavailable
+    }
+    return [config for config in found if config.name not in failed], failed
+
+
 def _extract_required_keys(
     project_root: Path,
     configs: list[ResolvedServerConfig] | None = None,
@@ -131,9 +170,8 @@ def _extract_required_keys(
     """
     from pmcp.config.loader import (
         is_unresolved_reference,
-        load_disabled_auto_start,
-        load_enabled_auto_start,
         may_need_stored_key,
+        was_looked_up,
     )
 
     if configs is None:
@@ -188,7 +226,7 @@ def _extract_required_keys(
         server_keys: set[str] = set()
         credential_names = (
             set(child_credential_names(manifest_server)) if manifest_server else set()
-        )
+        ).union(name for name in cfg.further_vars if was_looked_up(cfg, name))
 
         # The credential requirement is INTRINSIC to a configured server that
         # matches a manifest api-key server — it holds whether or not a credential
@@ -843,12 +881,8 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         auth_metadata_by_server,
         credential_fallbacks,
     ) = _extract_required_keys(project_root, configs, custom_config_path)
-    # Entries that start nothing: they are held, or their key cannot be read.
-    held = {
-        config.name: config.credential_unavailable
-        for config in configs
-        if config.credential_unavailable is not None
-    }
+    used, failed = _servers_in_use(configs, project_root, custom_config_path)
+    held = {name: (reason, next_step_for(reason)) for name, reason in failed.items()}
 
     def _satisfied(key: str) -> bool:
         if _available(key):
@@ -860,8 +894,22 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         fallback = credential_fallbacks.get(key)
         return bool(fallback and _available(fallback))
 
+    # Not judged by the lookup above: a server gets these from fewer places.
+    further: set[str] = set()
+    for config in used:
+        missing = missing_vars(config)
+        if kept := [name for name in missing if is_held_back(config, name)]:
+            why = f"{', '.join(kept)}: {config.unused_vars[kept[0]]}"
+            held[config.name] = (why, var_hint(config, kept[0]))
+        if missing := [name for name in missing if name not in kept]:
+            further.update(missing)
+            keys = {*required_by_server.get(config.name, ()), *missing}
+            required_by_server[config.name] = sorted(keys)
+    required_keys = sorted({*required_keys, *further})
     missing_keys = sorted(
-        key for key in required_keys if not _satisfied(key) and key not in unavailable
+        key
+        for key in required_keys
+        if key in further or (not _satisfied(key) and key not in unavailable)
     )
     unavailable_required = {
         key: unavailable[key] for key in required_keys if key in unavailable
@@ -899,7 +947,7 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         "unavailable_keys": dict(sorted(unavailable_required.items())),
         # Why, and what to write.
         "unavailable_servers": {
-            name: {"reason": reason, "next_step": next_step_for(reason or "")}
-            for name, reason in sorted(held.items())
+            name: {"reason": reason, "next_step": next_step}
+            for name, (reason, next_step) in sorted(held.items())
         },
     }

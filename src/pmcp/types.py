@@ -717,6 +717,17 @@ class ResolvedServerConfig(BaseModel):
     #: (``manifest.loader.withheld_env_vars``). A value in ``config.env`` is
     #: passed all the same. Not serialized.
     withheld_env: tuple[str, ...] = Field(default=(), exclude=True)
+    #: The further variables that the catalog's entry lists for this server, which
+    #: get their values in ``config.env`` (``config.loader.fill_further_vars``).
+    #: ``True``: the server does not start without it. ``None``: the entry runs
+    #: another program, which gets only what is exported. Not serialized.
+    further_vars: dict[str, bool | None] = Field(default_factory=dict, exclude=True)
+    #: A project's file says more about this server than its name, so the user's
+    #: stored values of ``further_vars`` are not for it. Not serialized.
+    project_decides: bool = Field(default=False, exclude=True)
+    #: The ``further_vars`` that have a value which this server does not get, and
+    #: why (never the value). Not serialized.
+    unused_vars: dict[str, str] = Field(default_factory=dict, exclude=True)
     #: An agent found and registered this server: its process inherits no key
     #: (``env_store.sanitized_subprocess_env``). Not serialized.
     found: bool = Field(default=False, exclude=True)

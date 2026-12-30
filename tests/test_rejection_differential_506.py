@@ -38,7 +38,8 @@ on purpose since, each derived from its cause rather than recorded again:
 * a refusal carries no ``feedback_hint``: a missing or unavailable credential, a
   policy denial, an unknown tool. It stays where a server could not be started,
   also on the answer that its tool is not found. The instructions of
-  ``brightdata`` say which variables pmcp passes from its store;
+  ``brightdata`` say how to store its variables. The answer of
+  ``gateway.provision`` to a missing key names the variable in its message;
 * ``browser-use`` has no second key and no second way to sign in any more: the
   code no longer treats a server of that name differently.
 
