@@ -1543,6 +1543,95 @@ def _settle_own_key(
     return _OwnKey(config, server, fills)
 
 
+def _further_vars_of(
+    listed: "ManifestServerConfig | None", run: McpServerConfig
+) -> dict[str, bool | None]:
+    """The further variables of the catalog's ``listed`` that a configured entry of
+    its name gets (``ResolvedServerConfig.further_vars``).
+
+    All of them if it runs the same package. One is required only if it also runs
+    it the same way: an argument may stand for it.
+    """
+    if listed is None or not isinstance(run, LocalMcpServerConfig):
+        return {}
+    ours = _args_without_pin(listed.command, listed.args)
+    theirs = _args_without_pin(run.command, run.args)
+    same = run.command == listed.command
+    if same and run.command == "npx":
+        package = _run_package(listed.args)
+        same = package is not None and _run_package(run.args) == package
+    elif same:
+        same = theirs[:1] == ours[:1]
+    if not same:
+        return dict.fromkeys(listed.further_vars)
+    return {
+        name: required and theirs == ours
+        for name, required in listed.further_vars.items()
+    }
+
+
+def fill_further_vars(
+    config: ResolvedServerConfig, project_root: Path | None, key: str | None = None
+) -> None:
+    """Put the current values of ``config.further_vars`` into its ``env``.
+
+    What the entry or an overlay sets wins, also a blank; a placeholder is none.
+    Then the environment, the user's store and ``~/.env``. Never a project's
+    file: one could name the host that gets the user's key. If the server's main
+    key itself (``key``, by default the one its lookup fills) is from a project's
+    file, it is the other way round: the user's stored values are not for that
+    server, and only that project's files are asked. What the user exported counts
+    in any case, since the child inherits it.
+    Raises :class:`CredentialUnavailableError` when a store cannot be read.
+    """
+    run = config.config
+    if not config.further_vars or not isinstance(run, LocalMcpServerConfig):
+        return
+    from pmcp.env_store import credential_value_sourced, resolve_project_root
+    from pmcp.manifest.loader import is_usable_config_value
+
+    env, sources = {**(run.env or {})}, {**config.credential_sources}
+    if key is None and config.credential_lookup is not None:
+        key = config.credential_lookup.fills[0]
+    projects = sources.get(key or "") in ("project_files", "auth_connect_project")
+    for name, required in config.further_vars.items():
+        if was_looked_up(config, name):
+            del sources[name]
+            env.pop(name, None)
+        own = env.get(name)
+        if own is not None and (not own.strip() or is_usable_config_value(own)):
+            continue
+        value = credential_value_sourced(name, startup_files=False)
+        exported = value is not None and value.source == "environment"
+        if projects and not exported:
+            root = resolve_project_root(project_root)
+            value = credential_value_sourced(name, environ=False, root=root)
+        if value is not None and (exported or required is not None):
+            env[name], sources[name] = str(value), value.source
+    config.config = run.model_copy()
+    config.config.env = env or None
+    config.credential_sources = sources
+
+
+def was_looked_up(config: ResolvedServerConfig, name: str) -> bool:
+    """Is the value of ``name`` one pmcp found, not one its definition sets?"""
+    source = config.credential_sources.get(name, "shipped_manifest")
+    return source not in _DEFINITION_KINDS
+
+
+def missing_vars(config: ResolvedServerConfig) -> list[str]:
+    """The further variables without which ``config`` does not start and that have
+    no value: THE answer for every gate."""
+    from pmcp.manifest.loader import is_usable_credential_value
+
+    env = _local_env(config) or {}
+    return [
+        name
+        for name, required in config.further_vars.items()
+        if required and not is_usable_credential_value(env.get(name), name)
+    ]
+
+
 def _merge_manifest_defaults(
     name: str,
     config: LocalMcpServerConfig,
@@ -1913,6 +2002,14 @@ def load_configs(
                 entry.credential_lookup = _configured_credential_lookup(
                     listed, normalized, entry, merge_sources, fills
                 )
+                entry.further_vars = _further_vars_of(listed, local_merged)
+                if entry.credential_unavailable is None:
+                    try:
+                        fill_further_vars(entry, project_root)
+                        reason = _static_reference_failure(entry)
+                    except CredentialUnavailableError as exc:
+                        reason = exc.reason
+                    entry.credential_unavailable = reason
             return entry
         entry = ResolvedServerConfig(
             name=name,
@@ -2460,6 +2557,7 @@ def _credential_value_for(root: Path | None) -> Callable[[str], str | None]:
 def _manifest_server_to_config(
     server: "ManifestServerConfig",
     env_lookup: Callable[[str], str | None],
+    project_root: Path | None = None,
 ) -> ResolvedServerConfig:
     from pmcp.env_store import package_key_values
     from pmcp.manifest.loader import (
@@ -2583,8 +2681,10 @@ def _manifest_server_to_config(
         resolve_secret_refs=opted_in,
         withheld_env=withheld_env_vars(server, server.command, server.args),
         found=found_keys is not None,
+        further_vars={**server.further_vars},
         key_argument=_key_argument(server, server.args),
     )
+    fill_further_vars(resolved, project_root)
     if looked_up and lookup is not None:
         resolved.auth_check = lookup.auth_check
     # Static reference failures (grammar, source, token file) are known
@@ -2895,6 +2995,7 @@ def with_current_credential(
             config.config = run
             config.credential_sources = sources
             config.auth_check = lookup.auth_check if value else None
+    fill_further_vars(config, project_root)
     config.credential_unavailable = _static_reference_failure(config)
     return config, bool(value)
 
@@ -2999,7 +3100,9 @@ def manifest_server_to_config(
     Returns:
         ResolvedServerConfig compatible with ClientManager
     """
-    return _manifest_server_to_config(server, _credential_value_for(project_root))
+    return _manifest_server_to_config(
+        server, _credential_value_for(project_root), project_root
+    )
 
 
 def _local_env(config: ResolvedServerConfig) -> dict[str, str] | None:
@@ -3396,6 +3499,19 @@ def resolve_startup_configs(
                 classified_names.add(config.name)
                 return
 
+        if eager and (missing := missing_vars(config)):
+            skipped.append(
+                StartupSkip(
+                    name=config.name,
+                    reason=StartupSkipReason.MISSING_AUTH,
+                    source=source,
+                    env_var=missing[0],
+                    missing_env_vars=missing,
+                )
+            )
+            classified_names.add(config.name)
+            return
+
         if eager and isinstance(config.config, RemoteMcpServerConfig):
             resolution = resolve_remote_headers(
                 config.config.headers,
@@ -3497,7 +3613,7 @@ def resolve_startup_configs(
         # overlay entry this conversion would reject; this is the second line.
         try:
             config = _manifest_server_to_config(
-                server, _credential_value_for(project_root)
+                server, _credential_value_for(project_root), project_root
             )
             add_config(config, eager=eager, source=source, manifest_server=server)
         except CredentialUnavailableError as exc:

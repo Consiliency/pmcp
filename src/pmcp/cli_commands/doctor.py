@@ -33,6 +33,7 @@ async def probe_eligible_target(
 ) -> ProbeReport:
     """Resolve only the approved target, then probe a disposable effective copy."""
     from pmcp.client.probe import ProbeReport, probe_modern_server, probe_server
+    from pmcp.config.loader import missing_vars
     from pmcp.manifest.loader import (
         is_usable_credential_value,
         load_manifest,
@@ -102,7 +103,7 @@ async def probe_eligible_target(
             and not is_usable_credential_value(
                 (effective.env or {}).get(server.env_var or ""), server.env_var or ""
             )
-        ):
+        ) or missing_vars(config):
             return ProbeReport(config.name, "stdio", reason="credential_unavailable")
         # dict(model) retains loader-only excluded fields; validation preserves
         # those provenance fields while checking the new effective config.
@@ -933,7 +934,11 @@ def collect_credential_sources(
     reference's text. Servers whose credential is nowhere are not listed.
     """
     from pmcp.cli_commands.migrate_op import reference_is_id_based
-    from pmcp.config.loader import load_configs
+    from pmcp.config.loader import (
+        load_configs,
+        manifest_server_to_config,
+        missing_vars,
+    )
     from pmcp.env_store import (
         CredentialUnavailableError,
         TenantStoreNames,
@@ -949,17 +954,24 @@ def collect_credential_sources(
 
     checks: list[tuple[str, str, str]] = []
     # Nothing starts under these, whatever the credential is.
+    configured = {c.name: c for c in load_configs(project_root=project_root)}
     held = {
         config.name
-        for config in load_configs(project_root=project_root)
+        for config in configured.values()
         if config.credential_unavailable in HELD_NAME_REASONS
     }
     for name, server in sorted(_manifest_servers(project_root).items()):
         if name in held or own_overlay_key(server) is not None:
             continue
-        for key in credential_lookup_keys(server):
+        answered = False
+        main_keys = credential_lookup_keys(server)
+        for key in (*main_keys, *server.further_vars):
+            if answered and key in main_keys:
+                continue
             try:
-                value = credential_as_set(key, root=project_root)
+                value = credential_as_set(
+                    key, root=project_root, startup_files=key in main_keys
+                )
             except CredentialUnavailableError as exc:
                 level, what = "fail", f"credential_unavailable ({exc.reason})"
                 # Nothing answered: the first layer a server's lookup reads
@@ -1009,8 +1021,26 @@ def collect_credential_sources(
                     f"{_manifest_name(name)}: {plain_name(key)} from {where}: {what}.",
                 )
             )
-            if level != "warn":  # the lookup goes on after what is no key
-                break
+            if level != "warn" and key in main_keys:
+                answered = True  # the lookup goes on after what is no key
+        if not answered or not any(server.further_vars.values()):
+            continue
+        try:
+            config = configured.get(name) or manifest_server_to_config(
+                server, project_root
+            )
+        except CredentialUnavailableError:
+            continue  # reported above
+        for key in missing_vars(config):
+            checks.append(
+                (
+                    "credential-source",
+                    "warn",
+                    f"{_manifest_name(name)}: {plain_name(key)} is not set, and the "
+                    f"server does not start without it. Run `pmcp secrets set {key}`; "
+                    "a project's file does not count.",
+                )
+            )
     return checks
 
 

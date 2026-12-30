@@ -14,6 +14,7 @@ from pmcp.config.loader import (
     configured_requires_credential,
     load_configs,
     manifest_servers_in_use,
+    missing_vars,
 )
 from pmcp.credential_state import HELD_NAME_REASONS, next_step_for
 from pmcp.env_store import (
@@ -134,6 +135,7 @@ def _extract_required_keys(
         load_disabled_auto_start,
         load_enabled_auto_start,
         may_need_stored_key,
+        was_looked_up,
     )
 
     if configs is None:
@@ -188,7 +190,9 @@ def _extract_required_keys(
         server_keys: set[str] = set()
         credential_names = (
             set(child_credential_names(manifest_server)) if manifest_server else set()
-        )
+        ).union(name for name in cfg.further_vars if was_looked_up(cfg, name))
+        server_keys.update(missing_vars(cfg))
+        all_keys.update(server_keys)
 
         # The credential requirement is INTRINSIC to a configured server that
         # matches a manifest api-key server — it holds whether or not a credential
@@ -860,8 +864,12 @@ async def run_secrets_check(args: argparse.Namespace) -> dict[str, object]:
         fallback = credential_fallbacks.get(key)
         return bool(fallback and _available(fallback))
 
+    # Judged where the server gets them: no project file counts for these.
+    further = {key for config in configs for key in missing_vars(config)}
     missing_keys = sorted(
-        key for key in required_keys if not _satisfied(key) and key not in unavailable
+        key
+        for key in required_keys
+        if key in further or (not _satisfied(key) and key not in unavailable)
     )
     unavailable_required = {
         key: unavailable[key] for key in required_keys if key in unavailable

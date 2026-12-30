@@ -32,7 +32,12 @@ from pmcp.env_store import (
 )
 from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.auth_check import SpawnEvidence, spawn_credential
-from pmcp.config.loader import consumer_source_kind, manifest_auth_check
+from pmcp.config.loader import (
+    consumer_source_kind,
+    fill_further_vars,
+    manifest_auth_check,
+    missing_vars,
+)
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.manifest.environment import Platform
 from pmcp.secret_refs import (
@@ -1077,7 +1082,9 @@ def _install_spawn_config(
             server_config, server_config.command, server_config.args
         ),
         found=found_keys is not None,
+        further_vars={**server_config.further_vars},
     )
+    fill_further_vars(spawn, project_root, env_var)
     if looked_up:
         spawn.auth_check = manifest_auth_check(server_config)
     reason = static_failure(spawn)
@@ -1111,6 +1118,19 @@ async def check_api_key(
             unreadable user store); the walk stops there and never tries
             the legacy key (Consiliency/pmcp#487)
     """
+    _check_main_key(server_config, project_root)
+    if not any(server_config.further_vars.values()):
+        return
+    if missing := missing_vars(_install_spawn_config(server_config, project_root)):
+        raise MissingApiKeyError(
+            env_var=missing[0],
+            env_instructions=server_config.env_instructions or f"Set {missing[0]}",
+            env_path=resolve_scope_path("user"),
+        )
+
+
+def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> None:
+    """:func:`check_api_key` for the server's own ``env_var``."""
     if not requires_credential(server_config):
         return
 

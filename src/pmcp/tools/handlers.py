@@ -106,6 +106,8 @@ from pmcp.config.loader import (
     resolve_startup_configs,
     set_startup_policy,
     summarize_startup_resolution,
+    missing_vars,
+    was_looked_up,
     with_current_credential,
 )
 from pmcp.credential_state import (
@@ -162,6 +164,7 @@ from pmcp.validation import (
     discovered_env_var_allowed,
     discovered_env_var_refusal_reason,
     env_var_allowed,
+    is_credential_shaped,
     is_valid_package_name,
     is_valid_package_version,
 )
@@ -592,6 +595,9 @@ def _defines(entry: ServerConfig, config: ResolvedServerConfig) -> bool:
         if name:
             env.pop(name, None)
             declared.pop(name, None)
+    for name in config.further_vars:
+        if was_looked_up(config, name):
+            env.pop(name, None)
     lookup = config.credential_lookup
     keys = lookup.keys if lookup else ()
     looked_up = entry.env_var and own_overlay_key(entry) is None
@@ -2315,7 +2321,40 @@ class GatewayTools:
                 prior_status=status,
                 missing_env_vars=missing,
             )
-        return current, None
+        gap = self._missing_vars_output(current, action="connect", prior_status=status)
+        return (config, gap) if gap is not None else (current, None)
+
+    def _missing_vars_output(
+        self,
+        config: ResolvedServerConfig,
+        *,
+        action: Literal["connect", "disconnect", "restart"],
+        prior_status: str,
+    ) -> LifecycleServerOutput | None:
+        """The refusal of a server that has its main key and lacks a further variable
+        it cannot start without, else ``None``."""
+        missing = missing_vars(config)
+        if not missing or action == "disconnect":
+            return None
+        names = ", ".join(missing)
+        message = (
+            f"Server '{config.name}' also needs {names}. Ask the user to run "
+            f"`pmcp secrets set {missing[0]}` in their own terminal, or to export it "
+            "where the gateway starts. pmcp does not take it from a project's file."
+        )
+        return self._lifecycle_output(
+            ok=False,
+            server=config.name,
+            action=action,
+            prior_status=prior_status,
+            message=message,
+            errors=[f"Missing environment variable for '{config.name}': {names}"],
+            missing_env_vars=missing,
+            auth_state="missing_auth",
+            auth_event="missing_credential",
+            auth_methods=self._auth_methods_for_server(config.name),
+            next_step=f"Ask the user to run: pmcp secrets set {missing[0]}",
+        )
 
     async def _recheck_lazy_start(self, server_name: str) -> None:
         """Stop what was just started if its key was deleted meanwhile.
@@ -2566,9 +2605,7 @@ class GatewayTools:
                     candidate_type="server",
                     relevance_score=min(1.0, score),
                     requires_api_key=requires_api_key,
-                    api_key_available=self._check_any_api_key_available(
-                        self._auth_env_options(name, env_var)
-                    ),
+                    api_key_available=self._has_keys(name, env_var, configured_servers),
                     env_var=env_var,
                     env_instructions=env_instructions,
                     is_running=name in running_servers,
@@ -5003,6 +5040,28 @@ class GatewayTools:
                 return False
         return False
 
+    def _has_keys(
+        self,
+        server_name: str,
+        env_var: str | None,
+        configured: Mapping[str, ResolvedServerConfig],
+    ) -> bool:
+        """Is a key there, and every further variable the server cannot do without?"""
+        if not self._check_any_api_key_available(
+            self._auth_env_options(server_name, env_var)
+        ):
+            return False
+        server = self._read_manifest().get_server(server_name)
+        if server is None or not any(server.further_vars.values()):
+            return True
+        try:
+            return not missing_vars(
+                configured.get(server_name)
+                or manifest_server_to_config(server, self._project_root)
+            )
+        except CredentialUnavailableError:
+            return False
+
     def _credential_unavailable_reason(self, env_vars: list[str]) -> str | None:
         """The typed reason ``env_vars``' lookup fails with, or ``None``."""
         return credential_unavailable_reason(env_vars, root=self._project_root)
@@ -6070,7 +6129,10 @@ class GatewayTools:
                     ),
                     "configured",
                 )
-            return (configured, None, "configured")
+            further = self._missing_vars_output(
+                configured, action=action, prior_status=prior_status
+            )
+            return (None if further else configured, further, "configured")
 
         manifest = self._read_manifest()
         server_config = manifest.get_server(server_name)
@@ -6273,7 +6335,10 @@ class GatewayTools:
                     source,
                 )
 
-            return (resolved, None, source)
+            further = self._missing_vars_output(
+                resolved, action=action, prior_status=prior_status
+            )
+            return (None if further else resolved, further, source)
 
         if action == "disconnect" and self._client_manager.get_server_status(
             server_name
@@ -6889,9 +6954,7 @@ class GatewayTools:
             requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
                 name_match, manifest, configured_servers
             )
-            api_key_available = self._check_any_api_key_available(
-                self._auth_env_options(name_match, env_var)
-            )
+            api_key_available = self._has_keys(name_match, env_var, configured_servers)
             candidate = CapabilityCandidate(
                 name=name_match,
                 candidate_type="server",
@@ -6985,8 +7048,8 @@ class GatewayTools:
                         scfg.name, manifest, configured_servers
                     )
                 )
-                api_key_available = self._check_any_api_key_available(
-                    self._auth_env_options(scfg.name, env_var)
+                api_key_available = self._has_keys(
+                    scfg.name, env_var, configured_servers
                 )
                 category_candidate = CapabilityCandidate(
                     name=scfg.name,
@@ -7128,9 +7191,7 @@ class GatewayTools:
         requires_api_key, env_var, env_instructions = self._get_server_env_metadata(
             server_name, manifest, configured_servers
         )
-        api_key_available = self._check_any_api_key_available(
-            self._auth_env_options(server_name, env_var)
-        )
+        api_key_available = self._has_keys(server_name, env_var, configured_servers)
         return CapabilityResolution(
             status="candidates",
             message=(
@@ -7685,7 +7746,7 @@ class GatewayTools:
                 ok=False,
                 server=server_name,
                 status="failed",
-                message=f"Server '{server_name}' requires API key.",
+                message=f"Server '{server_name}' requires API key. Set {e.env_var}.",
                 needs_api_key=True,
                 env_var=e.env_var,
                 missing_env_vars=[e.env_var],
@@ -7971,9 +8032,17 @@ class GatewayTools:
         # loads into its own environment, so pmcp's own variables, `*_proxy` in
         # any case and the package-manager families are refused here too
         # (Consiliency/pmcp#372 round 5).
-        if not env_var_allowed(
-            env_var, declared_storage_key
-        ) or not repository_may_supply(env_var):
+        further = server_config.further_vars if server_config else {}
+        refused = self._further_var_refusal(
+            server_config, env_var, parsed.scope, declared_storage_key
+        )
+        if (
+            refused is not None
+            or not env_var_allowed(
+                env_var, env_var if env_var in further else declared_storage_key
+            )
+            or not repository_may_supply(env_var)
+        ):
             self._audit(
                 method="gateway.auth_connect",
                 action="auth_connect",
@@ -7982,7 +8051,8 @@ class GatewayTools:
                 server_name=server_name,
                 auth_state="missing_auth",
                 auth_event="policy_denied",
-                error=(
+                error=refused
+                or (
                     f"Env var ({describe_value(env_var)}) is not permitted for "
                     "this server."
                 ),
@@ -7993,7 +8063,8 @@ class GatewayTools:
             return AuthConnectOutput(
                 ok=False,
                 server=server_name,
-                message=(
+                message=refused
+                or (
                     f"Env var ({describe_value(env_var)}) is not permitted for "
                     f"server '{server_name}'.{expected} Refusing to store it."
                 ),
@@ -8062,6 +8133,11 @@ class GatewayTools:
             # Judged first, so a refused write creates no lock file.
             validate_env_entry(env_var, parsed.credential)
             unused = self._has_own_key(server_name)
+            if env_var in further:
+                own = getattr(entry.config, "env", None) if entry else None
+                unused = bool(entry and env_var in (own or {})) and not was_looked_up(
+                    cast(ResolvedServerConfig, entry), env_var
+                )
             check_store_write(
                 parsed.scope,
                 resolve_scope_path(parsed.scope, self._project_root),
@@ -8178,7 +8254,7 @@ class GatewayTools:
         elif env_var in (
             header_vars
             if entry and isinstance(entry.config, RemoteMcpServerConfig)
-            else (declared_storage_key, *header_vars)
+            else (declared_storage_key, *header_vars, *further)
         ) and self._client_manager.is_server_online(server_name):
             message += (
                 ". The server still runs with the key it was started with. Call "
@@ -8200,6 +8276,44 @@ class GatewayTools:
             env_path=str(path),
             next_step=next_step,
         )
+
+    def _further_var_refusal(
+        self,
+        server: ServerConfig | None,
+        env_var: str,
+        scope: str,
+        storage_key: str | None,
+    ) -> str | None:
+        """Why ``gateway.auth_connect`` does not store ``env_var`` for a server with
+        further variables, else ``None``.
+
+        The value comes from an agent. One that is no key, such as an address, can
+        decide who gets the user's keys, so only the user sets it.
+        """
+        further = server.further_vars if server is not None else {}
+        by_hand = (
+            f"Ask the user to run `pmcp secrets set {env_var}` in their own terminal."
+        )
+        if env_var in further:
+            if not is_credential_shaped(env_var):
+                return (
+                    f"{env_var} is not a key, so pmcp does not take it here. {by_hand}"
+                )
+            if scope != "user":
+                return (
+                    f"{env_var} is read from the user's own store only: call "
+                    "gateway.auth_connect again with scope='user'."
+                )
+        elif env_var == storage_key and not (
+            is_credential_shaped(env_var) or env_var.endswith("_ID")
+        ):
+            for name in further:
+                if self._check_api_key_available(name):
+                    return (
+                        f"{env_var} decides where {name} is sent, which is already "
+                        f"set, so pmcp does not take it here. {by_hand}"
+                    )
+        return None
 
     async def _store_package_key(
         self,

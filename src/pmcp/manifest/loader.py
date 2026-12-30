@@ -141,7 +141,8 @@ def shipped_env_var(name: object, env_var: object) -> str | None:
         return None
     entry = _shipped_manifest_entries().get(name) or {}
     declared = entry.get("secret_key" if _is_generic(entry) else "env_var")
-    return env_var if declared == env_var else None
+    known = {declared, *(entry.get("further_vars") or {})}
+    return env_var if env_var in known else None
 
 
 def _is_generic(entry: Mapping[str, Any]) -> bool:
@@ -171,10 +172,10 @@ def _server_label(name: object) -> str:
 def _shipped_declared_keys(name: str) -> frozenset[str]:
     """The env keys pmcp's SHIPPED manifest declares for *name*: its
     ``env_var``, the ``secret_key`` an entry may set instead of a generic one,
-    and its ``api_key_optional_when`` relaxers. An overlay's declarations
-    exempt nothing."""
+    its ``further_vars`` and its ``api_key_optional_when`` relaxers. An
+    overlay's declarations exempt nothing."""
     entry = _shipped_manifest_entries().get(name) or {}
-    keys: set[str] = set()
+    keys: set[str] = set(entry.get("further_vars") or {})
     if isinstance(entry.get("env_var"), str):
         keys.add(entry["env_var"])
     if _is_generic(entry) and isinstance(entry.get("secret_key"), str):
@@ -341,6 +342,10 @@ class ServerConfig:
     # manifest build from pmcp's SHIPPED file only; a ``risk`` in an overlay is
     # ignored. ``None``: no shipped entry, so nobody decided.
     risk: ServerRisk | None = None
+    # Further variables that pmcp looks up and passes to this server only, and
+    # whether it cannot start without them. Set by the manifest build from
+    # pmcp's SHIPPED file only, as ``risk`` is.
+    further_vars: dict[str, bool] = field(default_factory=dict)
     # The exact client version this entry runs (Consiliency/pmcp#294). Set by
     # `version:` on an entry or by an overlay's `server_version:` patch, and
     # materialised by `load_manifest` into the npx package slot of `args` and
@@ -2363,8 +2368,9 @@ def _parse_overlay_document(
                     f"{AUTH_CHECK_NOT_ALLOWED_HERE}"
                 )
                 server = replace(server, auth_check_refused=AUTH_CHECK_NOT_ALLOWED_HERE)
-            if "risk" in server_data:
-                _warn_risk_ignored(name, f"an overlay entry in {path}")
+            for only_shipped in ("risk", "further_vars"):
+                if only_shipped in server_data:
+                    _warn_ignored(only_shipped, name, f"an overlay entry in {path}")
             servers[name] = server
     elif raw_servers:
         logger.warning(f"Skipping 'servers' in overlay {path}: not a mapping")
@@ -2729,11 +2735,17 @@ def _with_auth_check(entry: ServerConfig, data: Any) -> ServerConfig:
     return replace(entry, auth_check=check)
 
 
-def _warn_risk_ignored(name: object, where: str) -> None:
+def _warn_ignored(
+    field_name: Literal["risk", "further_vars"], name: object, where: str
+) -> None:
     """The declaration is not shown: an overlay's values are free text."""
+    says = {
+        "risk": "what a server can do",
+        "further_vars": "which further variables a server gets",
+    }
     logger.warning(
-        f"Ignored the 'risk' of {_server_label(name)} in {where}: only pmcp's own "
-        "catalog says what a server can do"
+        f"Ignored the '{field_name}' of {_server_label(name)} in {where}: only "
+        f"pmcp's own catalog says {says[field_name]}"
     )
 
 
@@ -2765,9 +2777,34 @@ def _with_risk(entry: ServerConfig, data: dict[str, Any]) -> ServerConfig:
     if "risk" not in data:
         return entry
     if entry.entry_origin != "shipped_manifest":
-        _warn_risk_ignored(entry.name, "a manifest that is not pmcp's own")
+        _warn_ignored("risk", entry.name, "a manifest that is not pmcp's own")
         return entry
     return replace(entry, risk=_parse_risk(entry.name, data["risk"]))
+
+
+def _with_further_vars(entry: ServerConfig, data: dict[str, Any]) -> ServerConfig:
+    """``entry`` with the ``further_vars`` its base-manifest ``data`` declares.
+
+    Honoured for pmcp's own shipped file only, where a mistake is an error.
+    """
+    if "further_vars" not in data:
+        return entry
+    if entry.entry_origin != "shipped_manifest":
+        _warn_ignored("further_vars", entry.name, "a manifest that is not pmcp's own")
+        return entry
+    raw = data["further_vars"]
+    if (
+        entry.url
+        or not isinstance(raw, dict)
+        or not all(isinstance(name, str) for name in raw)
+        or any(need not in ("required", "optional") for need in raw.values())
+    ):
+        raise ValueError(
+            f"The 'further_vars' of {_server_label(entry.name)} in pmcp's own catalog "
+            "must map variable names of a local server to 'required' or 'optional'"
+        )
+    needs = {name: need == "required" for name, need in raw.items()}
+    return replace(entry, further_vars=needs)
 
 
 def _warn_patch_without_effect(overlay: _OverlaySource, name: str) -> None:
@@ -2807,7 +2844,8 @@ def _build_manifest(
     base_origin = "shipped_manifest" if trusted else "unknown"
     for name, server_data in data.get("servers", {}).items():
         entry = _with_origin(_parse_server_config(name, server_data), base_origin)
-        servers[name] = _with_risk(_with_auth_check(entry, server_data), server_data)
+        entry = _with_risk(_with_auth_check(entry, server_data), server_data)
+        servers[name] = _with_further_vars(entry, server_data)
 
     # Weights come from the base alone, before any overlay
     # (Consiliency/pmcp#342): an overlay may add or replace servers, but it
