@@ -334,6 +334,27 @@ def test_a_restart_without_a_required_one_is_refused(box: Box, gone: str) -> Non
     assert len(box.spawns()) == 1
 
 
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize(
+    ("name", "starts"), [("sentry", True), ("slack", False), ("excel", False)]
+)
+def test_an_unreadable_store_is_not_an_empty_one(
+    box: Box, name: str, starts: bool, own: bool
+) -> None:
+    """An optional variable that cannot be looked up blocks nothing beside a main
+    key from elsewhere. ``excel`` has none, and its folder limit may be in there."""
+    if own:
+        box.config({name: {"args": []}})
+    if SHIPPED[name].env_var:
+        box.monkeypatch.setenv(str(SHIPPED[name].env_var), "exported")
+    (box.home / ".config" / "pmcp" / "pmcp.env").mkdir(parents=True)
+    started = _startup(box, name)
+    assert [c.name for c in started.eager_configs] == [name] * starts
+    assert [s.credential_reason for s in started.skipped if s.name == name] == (
+        [] if starts else ["store_unreadable"]
+    )
+
+
 def test_the_hint_names_the_scope_that_helps(box: Box) -> None:
     """With the main key in the project's file, only the project's value counts."""
     file = box.project / ".env.pmcp"

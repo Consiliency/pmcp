@@ -1582,16 +1582,18 @@ def fill_further_vars(
     file, it is the other way round: the user's stored values are not for that
     server, and only that project's files are asked. What the user exported counts
     in any case, since the child inherits it.
-    Raises :class:`CredentialUnavailableError` when a store cannot be read.
+    Raises :class:`CredentialUnavailableError` when a store cannot be read and the
+    variable is required, or the server has no main key whose lookup would say so.
     """
     run = config.config
     if not config.further_vars or not isinstance(run, LocalMcpServerConfig):
         return
     from pmcp.env_store import credential_value_sourced, resolve_project_root
-    from pmcp.manifest.loader import is_usable_config_value
+    from pmcp.manifest.loader import _shipped_manifest_entries, is_usable_config_value
 
     env, sources = {**(run.env or {})}, {**config.credential_sources}
     projects = _key_from_project(config, key)
+    has_key = "env_var" in _shipped_manifest_entries().get(config.name, {})
     for name, required in config.further_vars.items():
         if was_looked_up(config, name):
             del sources[name]
@@ -1599,11 +1601,16 @@ def fill_further_vars(
         own = env.get(name)
         if own is not None and (not own.strip() or is_usable_config_value(own)):
             continue
-        value = credential_value_sourced(name, startup_files=False)
-        exported = value is not None and value.source == "environment"
-        if projects and not exported:
-            root = resolve_project_root(project_root)
-            value = credential_value_sourced(name, environ=False, root=root)
+        try:
+            value = credential_value_sourced(name, startup_files=False)
+            exported = value is not None and value.source == "environment"
+            if projects and not exported:
+                root = resolve_project_root(project_root)
+                value = credential_value_sourced(name, environ=False, root=root)
+        except CredentialUnavailableError:
+            if required or not has_key:
+                raise
+            continue
         if value is not None and (exported or required is not None):
             env[name], sources[name] = str(value), value.source
     config.config = run.model_copy()
