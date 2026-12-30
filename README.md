@@ -938,17 +938,18 @@ version first, and asks the policy again right before that.
   key, or if `uvx` starts it with an env file. For an npm or Python package pmcp
   runs `node --version` or `python --version` with the new package installed, not
   the server. A new version that does not start is noticed at the restart.
-- **Any other npm or Python server** is run once with `--help`. If that fails, the update ends
-  and the server keeps running as before.
+- **Any other npm or Python server** is run once with `--help`. If that fails, the
+  update ends and the server keeps running as before.
 
 The download gets none of these: what the entry or overlay sets, the key pmcp
 looked up, what an `op://` reference stands for, the variables that the server's
 catalog entry names, and an exported variable with the same value as one of
-them. What the download may need stays, also from the entry: `PATH`, `HOME`,
-proxies, certificates, and the settings of the package managers (`UV_*`, `PIP_*`,
-`NPM_*`, `CARGO_*`, `DOCKER_*`, `NODE_AUTH_TOKEN`). Install scripts of the package
-and its dependencies can read those, and any other variable that you exported for
-the gateway.
+them, if that has 8 characters or more. What the download may need stays, also
+from the entry: `PATH`, `HOME`, proxies, certificates, and the settings of the
+package managers (`UV_*` except `UV_ENV_FILE`, `PIP_*`, `NPM_*`, `CARGO_*`,
+`DOCKER_*`, `NODE_AUTH_TOKEN`). Install scripts of the package and its
+dependencies can read those, and any other variable that you exported for the
+gateway.
 
 **The environment across the update's probe window.** `gateway.update_server`
 probes for a new package version and then re-resolves the server config before

@@ -2734,7 +2734,8 @@ def sanitized_subprocess_env(
 #: Read by the programs that download a package, besides the paths, proxies and
 #: certificates of :data:`PATH_AND_TRUST_ENV_VARS`.
 _FOR_THE_DOWNLOAD = re.compile(
-    r"(?:UV|PIP|NPM|CARGO|DOCKER)_\w+|NODE_(?:AUTH_TOKEN|EXTRA_CA_CERTS)|SYSTEMROOT",
+    r"(?:UV|PIP|NPM|CARGO|DOCKER)_\w+|SYSTEMROOT"
+    r"|NODE_(?:AUTH_TOKEN|EXTRA_CA_CERTS|USE_SYSTEM_CA)",
     re.IGNORECASE,
 )
 
@@ -2758,7 +2759,8 @@ def download_env(
 
     What the download may need stays, by its name: the settings of the package
     managers, paths, proxies and certificates. Another exported variable stays
-    unless its value is one of those left out.
+    unless its value is one of those left out, of 8 characters or more: other
+    settings have a short one, such as ``true``, too.
     """
     own = {**(getattr(config.config, "env", None) or {}), **secrets}
     lookup = config.credential_lookup
@@ -2766,8 +2768,9 @@ def download_env(
     keys.update(name for name in named if not _for_the_download(name))
     needed = {k: v for k, v in own.items() if k not in keys and _for_the_download(k)}
     names = keys.union(own).difference(needed)
-    values = {own.get(name) or os.environ.get(name) for name in names}
-    withheld = {*config.withheld_env, *names, "UV_ENV_FILE"}
+    values = {own.get(name) or os.environ.get(name) or "" for name in names}
+    values = {value for value in values if len(value) >= 8}
+    withheld = {*config.withheld_env, *names}
     env = sanitized_subprocess_env(needed, project, withheld=withheld)
     env.pop("UV_ENV_FILE", None)  # names a file with more variables
     return {k: v for k, v in env.items() if v not in values or _for_the_download(k)}

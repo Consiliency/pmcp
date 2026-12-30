@@ -130,7 +130,6 @@ def test_nothing_of_the_entry_goes_along_but_what_the_download_needs(
 ) -> None:
     monkeypatch.setenv("COPY_OF_IT", REAL)
     monkeypatch.setenv("HEADERS", "another value than the entry has")
-    monkeypatch.setenv("UV_ENV_FILE", "/some/.env")
     monkeypatch.setenv("REGISTRY_LOGIN_TOKEN", "for-a-private-registry")
     left_out = {
         "PLAIN": REAL,
@@ -145,11 +144,32 @@ def test_nothing_of_the_entry_goes_along_but_what_the_download_needs(
         "NODE_AUTH_TOKEN": REAL,
         "HTTPS_PROXY": "http://proxy.example",
         "SSL_CERT_FILE": "/own/ca.pem",
+        "NODE_EXTRA_CA_CERTS": "/own/extra.pem",
+        "NODE_USE_SYSTEM_CA": "1",
+        "SYSTEMROOT": "/own/windows",
     }
     env = _env({**left_out, **needed}, UV_INDEX_OWN_PASSWORD="resolved")
-    assert not {*left_out, "COPY_OF_IT", "UV_ENV_FILE"} & set(env)
+    assert not {*left_out, "COPY_OF_IT"} & set(env)
     assert needed | {"UV_INDEX_OWN_PASSWORD": "resolved"} == {k: env[k] for k in needed}
     assert env["REGISTRY_LOGIN_TOKEN"] == "for-a-private-registry"
+
+
+@pytest.mark.parametrize("exported", [True, False])
+def test_an_env_file_of_uv_is_never_read(
+    monkeypatch: pytest.MonkeyPatch, exported: bool
+) -> None:
+    if exported:
+        monkeypatch.setenv("UV_ENV_FILE", "/some/.env")
+    assert "UV_ENV_FILE" not in _env({} if exported else {"UV_ENV_FILE": "/own/.env"})
+
+
+@pytest.mark.parametrize(("value", "stays"), [("1234567", True), ("12345678", False)])
+def test_only_a_longer_value_counts_as_a_copy(
+    monkeypatch: pytest.MonkeyPatch, value: str, stays: bool
+) -> None:
+    monkeypatch.setenv("ANOTHER_SETTING", value)
+    env = _env({"OWN": value})
+    assert "OWN" not in env and ("ANOTHER_SETTING" in env) is stays
 
 
 def test_a_short_key_leaves_paths_and_proxies_alone(
