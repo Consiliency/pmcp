@@ -7331,6 +7331,7 @@ class GatewayTools:
                 )
 
             failed = self._failed_start(server_name)
+            needs_login = self._start_needs_login(server_name)
             return ProvisionOutput(
                 ok=False,
                 server=server_name,
@@ -7342,9 +7343,7 @@ class GatewayTools:
                 ),
                 auth_state="unknown",
                 next_step=None if failed is None else failed[1],
-                feedback_hint=None
-                if self._start_needs_login(server_name)
-                else self._feedback_hint(),
+                feedback_hint=None if needs_login else self._feedback_hint(),
             )
 
         # Load manifest
@@ -7514,6 +7513,7 @@ class GatewayTools:
                         )
                     auth_challenge = self._auth_challenge_from_message(message)
                     failed = self._failed_start(server_name)
+                    needs_login = self._start_needs_login(server_name)
                     auth_state = "missing_auth" if auth_challenge else "unknown"
                     if auth_challenge and auth_challenge.missing_scopes:
                         auth_state = "insufficient_scope"
@@ -7541,7 +7541,7 @@ class GatewayTools:
                             else "Check the error and the server's URL, then retry gateway.provision."
                         ),
                         feedback_hint=None
-                        if auth_challenge or self._start_needs_login(server_name)
+                        if auth_challenge or needs_login
                         else self._feedback_hint(),
                     )
 
