@@ -3299,8 +3299,8 @@ class GatewayTools:
                 max_bytes = parsed.options.max_output_chars * 4  # Rough bytes estimate
 
             # Redacted by default when this call produced a task record: a task
-            # was requested and the reply carries one. The
-            # record is now this reply's, stored or not (rev 6).
+            # was requested and the reply carries one. The record is this
+            # reply's, stored or not (rev 6).
             redact = _redacts_patterns(parsed.options, task=task_info is not None)
 
             processed = self._process_tool_result(
@@ -8590,9 +8590,10 @@ class GatewayTools:
         1. A CONFIG-DRIVEN environment change is REFUSED. This includes every
            manifest credential -- ``_manifest_server_to_config`` resolves it
            into ``LocalMcpServerConfig.env`` at load time, so rotating it during
-           the probe makes the recheck's child environment differ from the
-           one resolved before it and this tool returns ``ok=False`` without restarting: the
-           package is fetched but NOT activated and no version is recorded. The
+           the probe makes the recheck's child environment differ from the one
+           resolved before it, and this tool returns ``ok=False`` without
+           restarting: the package is fetched but NOT activated and no version
+           is recorded. The
            guarantee is "the config restarted onto is the config that was
            probed" (Consiliency/pmcp#151), so the operator's rotation applies on
            the next update.
@@ -8823,9 +8824,8 @@ class GatewayTools:
         try:
             # The probe runs the newest version, which nobody has seen, so it gets
             # made-up values in place of this server's keys
-            # (`env_store.update_check_env`), and never another server's keys
-            # either. Made up, not left out: ``@brightdata/mcp`` throws at load
-            # without its key.
+            # (`env_store.update_check_env`). Made up, not left out:
+            # ``@brightdata/mcp`` throws at load without its key.
             #
             # References are resolved all the same (Consiliency/pmcp#487 plan
             # 3.5), to be replaced: one that cannot be would stop the restart

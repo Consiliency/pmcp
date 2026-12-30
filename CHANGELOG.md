@@ -9,11 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **`options` without `redact_secrets` no longer turns off the redaction of a task's result.** If you pass `options` for another reason, such as `max_output_chars`, and need the result of a task unredacted, add `"redact_secrets": false`. [Steps](MIGRATING.md#other-options-leave-the-redaction-of-a-tasks-result-on)
+
 - **A failed call is reported as failed.** `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the tool itself answered `isError: true`; it was `ok: true`. The MCP result of every gateway call whose answer has `ok: false` or is only an error now has `isError: true`. If your client takes `ok: false` to mean that the tool did not run, or raises an exception on `isError` without reading the text, change it before the upgrade. [Steps](MIGRATING.md#a-failed-call-is-reported-as-failed)
 
 ### Changed
 
-- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool reports a failure. `result` still holds the tool's own answer, and `errors` says that the tool failed (`E302` for `gateway.invoke`). Audit events, scoped-advisor audit records and the `tool_call` log line say failure too.
+- `gateway.invoke` and `gateway.tasks_result` answer `ok: false` when the downstream tool reports a failure. `result` still holds the tool's own answer, and `errors` says that the tool failed (`E302` for `gateway.invoke`). Audit events and scoped-advisor audit records say failure too, and for `gateway.invoke` also the `tool_call` log line.
+- `options.redact_secrets` of `gateway.invoke` and `gateway.tasks_result` has no default value any more. Left out, or `null`, the result of a task is redacted and a plain result is not, with or without other `options`. Only `false` turns it off for a task's result.
+- **`gateway.update_server` and `pmcp update` try out a new version with made-up keys.** The server's own keys, also those from a `.env` file or an `op://` reference, are used only for the restart afterwards. If the new version stops in this check, pmcp checks whether the download itself worked, and then goes on to the restart. The policy is asked once more right before the download. [What the check can tell](README.md#subordinate-mcp-updates)
 - The MCP result of a gateway tool has `isError: true` when its answer has `ok: false` or is only `{"error": true, "message": ...}`, for example for a tool that your policy blocks. The JSON text is the same as before.
 - The code execution guide reads the answer of a failed call, too, instead of stopping at `isError`.
 

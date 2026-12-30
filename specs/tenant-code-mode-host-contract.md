@@ -189,10 +189,10 @@ bounded, redacted when possible, and represented as artifact/resource
 references when they exceed a small response envelope.
 
 PMCP applies gateway output truncation (`options.max_output_chars`) and secret
-redaction to `gateway.invoke` and `gateway.tasks_result` responses. Redaction is
-on by default for task results when the caller passes no `options` at all; when
-`options` is passed, `options.redact_secrets` (default `false`) decides it. A
-plain non-task `gateway.invoke` with no `options` gets no pattern-based redaction.
+redaction to `gateway.invoke` and `gateway.tasks_result` responses.
+`options.redact_secrets` decides it. When it is left out, with or without other
+`options`, task results are redacted, and a plain non-task `gateway.invoke` gets
+no pattern-based redaction.
 Whatever `options` says, exact values (8 characters or longer) that PMCP resolved
 from 1Password references are always redacted, and so are the 1Password
 service-account token and a modern peer's `credential_ref`. Other keys are not,

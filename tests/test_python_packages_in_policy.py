@@ -318,7 +318,9 @@ async def test_an_update_runs_a_catalog_server_as_its_entry_does(
     allow_servers(name)
     answer, ran = await _updated(monkeypatch, policy, server)
     run = server.args[: _RUN_ARGS.get(name, 1)]
-    assert ran == [["uvx", "--refresh", *run, "--help"]]
+    assert ran[0] == ["uvx", "--refresh", *run, "--help"]
+    # A second one only where the first had a made-up key.
+    assert len(ran) == (2 if server.env_var else 1), ran
     assert "Update command failed" in answer.message
     assert "sentinel-login" not in answer.message
     # Every package it would fetch counts for the policy.

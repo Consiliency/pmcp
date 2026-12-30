@@ -207,6 +207,34 @@ async def test_a_task_whose_tool_worked_is_not(tmp_path) -> None:
     assert out["result"] == WORKED and gateway.audited().outcome == "success"
 
 
+@pytest.mark.parametrize(
+    ("options", "task", "plain"),
+    [
+        (None, True, False),
+        ({}, True, False),
+        ({"max_output_chars": 5000}, True, False),
+        ({"redact_secrets": None}, True, False),
+        ({"redact_secrets": False}, False, False),
+        ({"redact_secrets": True}, True, True),
+    ],
+)
+async def test_other_options_do_not_decide_the_redaction(
+    tmp_path, options, task, plain
+) -> None:
+    """Whether the policy's patterns are applied to a task's result, collected or
+    (for a failed call) sent back at once, and to a plain one."""
+    gateway = _Gateway(tmp_path, {"redaction": {"patterns": ["try another card"]}})
+    more = {} if options is None else {"options": options}
+    gateway.send.return_value = {"task": DONE, "result": WORKED}
+    collected = await gateway.call("gateway.tasks_result", {**LOOKUP, **more})
+    direct = await _invoke(gateway, {**FAILED, "task": DONE}, task={}, **more)
+    ordinary = await _invoke(gateway, WORKED, **more)
+    for reply, redacted in ((collected, task), (direct, task), (ordinary, plain)):
+        text = json.dumps(_payload(reply)["result"])
+        assert "payment refused" in text
+        assert ("try another card" not in text) is redacted
+
+
 #: Every gateway tool whose answer has ``ok``, with arguments it accepts.
 WITH_OK: dict[str, dict[str, Any]] = {
     "auth_connect": {"server_name": "s"},

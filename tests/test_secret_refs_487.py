@@ -2912,14 +2912,15 @@ def _update_brightdata(
     return out, probe_envs, gate_envs
 
 
-def test_the_update_probe_gets_the_resolved_value(
+def test_the_update_probe_gets_neither_the_resolved_value_nor_the_reference(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host.write_token()
     out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
-    (env,) = probe_envs
-    assert env[LEGACY] == VALUE
-    assert REF not in env.values() and TOKEN not in env.values()
+    assert len(probe_envs) == 2  # also the one that only downloads
+    for env in probe_envs:
+        assert env[LEGACY] == env_store.MADE_UP_KEY
+        assert not {VALUE, REF, TOKEN} & set(env.values())
     assert not out.ok
     assert VALUE not in out.message and "op://" not in out.message
 
