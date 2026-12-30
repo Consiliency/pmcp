@@ -8,6 +8,8 @@ an import cycle. ``env_store`` re-exports both names.
 
 from __future__ import annotations
 
+from typing import Any
+
 #: The user store exists but cannot be read. A typed answer stops the lookup
 #: (and every remaining lookup key) for the server that asked; it never falls
 #: back to a stale value, an empty one, a lower layer or a legacy key.
@@ -160,9 +162,40 @@ _NEXT_STEPS = {
 }
 
 
+class VariableReason(str):
+    """A reason that is about one further variable of a server (``further_vars``).
+
+    A type, so that the variable's name stays with the reason in every answer.
+    """
+
+    variable: str
+
+    def __new__(cls, reason: str, variable: str) -> VariableReason:
+        made = super().__new__(cls, reason)
+        made.variable = variable
+        return made
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return VariableReason, (str(self), self.variable)
+
+
 def next_step_for(reason: str) -> str | None:
     """The operator's next step for ``reason``, value-free, or ``None``."""
-    return _NEXT_STEPS.get(reason)
+    step = _NEXT_STEPS.get(reason)
+    if not isinstance(reason, VariableReason) or reason == STORE_UNREADABLE:
+        return step
+    name = reason.variable
+    if reason == REFERENCE_NOT_ALLOWED_HERE:
+        return (
+            f"{name} is an op:// reference, and pmcp resolves one only from the "
+            "user's store. Ask the user to set the plain value where it is now."
+        )
+    own = (
+        f"{name} is stored as an op:// reference that pmcp cannot resolve. Ask the "
+        "user to check it and the 1Password token with pmcp doctor, or to store "
+        f"another value: pmcp secrets set {name} --scope user"
+    )
+    return f"{step} {own}" if step else own
 
 
 def with_next_step(text: str, reason: str) -> str:

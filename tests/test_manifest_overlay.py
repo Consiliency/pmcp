@@ -608,8 +608,7 @@ server_env:
 def test_the_ways_a_second_variable_reaches_a_shipped_server(
     monkeypatch: pytest.MonkeyPatch, server: str, variable: str, channel: str
 ) -> None:
-    """The changelog and the entries name the two that work. The user store is
-    loaded into pmcp's own environment, but no server is given what is in it."""
+    """The changelog and the entries name them."""
     monkeypatch.delenv(variable, raising=False)
     if channel == "server_env":
         _write(
@@ -623,4 +622,4 @@ def test_the_ways_a_second_variable_reaches_a_shipped_server(
 
     env = build_install_child_env(load_manifest().servers[server])
 
-    assert env.get(variable) == (None if channel == "user_store" else "a-value")
+    assert env.get(variable) == "a-value"

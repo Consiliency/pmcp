@@ -1831,8 +1831,8 @@ These examples illustrate the servers available through the manifest.
 | `hubspot` | CRM and marketing | `HUBSPOT_ACCESS_TOKEN` |
 
 `.env.example` shows common keys; each server's own variable is its `env_var` in
-`src/pmcp/manifest/manifest.yaml`. Export any extra variables in the shell that
-starts PMCP. The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
+`src/pmcp/manifest/manifest.yaml`. Some servers read more variables, which the entry
+lists under `further_vars`: see [below](#servers-that-need-more-than-one-variable). The `github`, `gitlab`, `slack`, `postgres`, `google-drive` and
 `puppeteer` packages are deprecated by their publishers.
 `linear`, `stripe`, `cloudflare`, `datadog` and `airtable` are hosted by their
 vendors: pmcp runs no package for them and sends the key to the vendor. A key in
@@ -2611,6 +2611,39 @@ Servers that cannot start because of a config entry or file are listed under
 `unavailable_servers`, with what to write, and `ok` is then `false`.
 
 PMCP reads these files itself; a downstream server is given only the credentials its own entry needs.
+
+#### Servers that need more than one variable
+
+27 catalog entries list further variables that their server reads, such as `SLACK_TEAM_ID` for
+`slack` or `SENTRY_HOST` for `sentry`. Store each one in the user scope, or export it where the
+gateway starts:
+
+```bash
+pmcp secrets set SLACK_BOT_TOKEN --scope user
+pmcp secrets set SLACK_TEAM_ID --scope user
+```
+
+- PMCP takes the value from its environment, the user store or `~/.env`, and gives it to that
+  server only. A value in the `env` of your own entry wins.
+- It does not take one from a project's `.env` or `.env.pmcp`, unless the server's main variable
+  (its `env_var`) comes from there too: then those files count, and your store does not.
+- If a project's `.mcp.json` or overlay says more about the server than its name, such as another
+  variable, argument, `cwd` or a version that is not exact, PMCP holds your stored value back.
+  The server then does not start until you export the value or the project's entry sets it, unless
+  the server's main variable comes from the project's `.env` files. The answer, the log,
+  `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this server".
+- Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
+  `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
+  does not start, and the answer, `pmcp secrets check` and `pmcp doctor` name it. A missing
+  optional one never stops a server, but one you stored as an `op://` reference that cannot be
+  resolved does, and the answer names it. PMCP does not resolve one that is exported or in
+  `~/.env`: if the variable is optional, the server starts and the log has a warning.
+- An entry of your own with the name of a catalog server gets the stored values if it runs the
+  same package. If it runs another program, it gets only what you export.
+- `gateway.auth_connect` stores a further variable only if it is a key, such as
+  `GRAFANA_SERVICE_ACCOUNT_TOKEN`, and only in the user scope. Set an address, a name or an ID with
+  the command above. While a further key or password is set, `gateway.auth_connect` does not change
+  the address in the server's main variable either.
 
 For service users, `~/.config/pmcp/pmcp.env` is ideal for shared tokens used by all sessions.
 

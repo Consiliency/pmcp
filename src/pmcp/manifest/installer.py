@@ -32,8 +32,15 @@ from pmcp.env_store import (
 )
 from pmcp.auth import sanitize_auth_diagnostic
 from pmcp.auth_check import SpawnEvidence, spawn_credential
-from pmcp.config.loader import consumer_source_kind, manifest_auth_check
-from pmcp.credential_state import CredentialUnavailableError
+from pmcp.config.loader import (
+    add_further_vars,
+    consumer_source_kind,
+    has_further_vars,
+    manifest_auth_check,
+    missing_vars,
+    var_hint,
+)
+from pmcp.credential_state import CredentialUnavailableError, VariableReason
 from pmcp.manifest.environment import Platform
 from pmcp.secret_refs import (
     SpawnSecrets,
@@ -248,8 +255,15 @@ class InstallError(Exception):
 class MissingApiKeyError(Exception):
     """API key required but not set."""
 
-    def __init__(self, env_var: str, env_instructions: str, env_path: Path):
+    def __init__(
+        self,
+        env_var: str,
+        env_instructions: str,
+        env_path: Path,
+        next_step: str | None = None,
+    ):
         self.env_var = env_var
+        self.next_step = next_step
         self.env_instructions = env_instructions
         self.env_path = env_path
         super().__init__(
@@ -1078,6 +1092,7 @@ def _install_spawn_config(
         ),
         found=found_keys is not None,
     )
+    add_further_vars(spawn, server_config, project_root)
     if looked_up:
         spawn.auth_check = manifest_auth_check(server_config)
     reason = static_failure(spawn)
@@ -1111,6 +1126,26 @@ async def check_api_key(
             unreadable user store); the walk stops there and never tries
             the legacy key (Consiliency/pmcp#487)
     """
+    _check_main_key(server_config, project_root)
+    if not has_further_vars(server_config.name):
+        return
+    try:
+        spawn = _install_spawn_config(server_config, project_root)
+    except CredentialUnavailableError as exc:
+        if isinstance(exc.reason, VariableReason):
+            raise
+        return  # the spawn itself is refused with it
+    if missing := missing_vars(spawn):
+        raise MissingApiKeyError(
+            env_var=missing[0],
+            env_instructions=server_config.env_instructions or f"Set {missing[0]}",
+            env_path=resolve_scope_path("user"),
+            next_step=var_hint(spawn, missing[0]),
+        )
+
+
+def _check_main_key(server_config: ServerConfig, project_root: Path | None) -> None:
+    """:func:`check_api_key` for the server's own ``env_var``."""
     if not requires_credential(server_config):
         return
 

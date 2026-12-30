@@ -282,7 +282,7 @@ async def _updated(
     monkeypatch: pytest.MonkeyPatch, policy: PolicyManager, server: ServerConfig
 ) -> tuple[Any, list[list[str]]]:
     """The answer of ``gateway.update_server`` and the commands it ran."""
-    for key in filter(None, (server.env_var, server.secret_key)):
+    for key in filter(None, (server.env_var, server.secret_key, *server.further_vars)):
         monkeypatch.setenv(key, "stand-in")
     gateway, _, _ = _gateway(
         monkeypatch, policy, manifest_servers={server.name: server}
