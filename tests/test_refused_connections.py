@@ -7,6 +7,7 @@ Every server here is a stand-in: a loopback HTTP server or a small script.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -284,7 +285,7 @@ def test_each_of_two_calls_at_once_has_its_own_status(server: StandIn) -> None:
     server.call = call
     _own({"type": "http", "url": server.url})
 
-    async def scenario(tools: GatewayTools, manager: ClientManager) -> Any:
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
         await tools.refresh({})
         assert (await tools.provision({"server_name": "own"})).ok
         answers = []
@@ -295,12 +296,71 @@ def test_each_of_two_calls_at_once_has_its_own_status(server: StandIn) -> None:
                     for name in server.tools
                 )
             )
-        # Nothing of them is kept.
-        assert manager._clients["own"].login_refused == {}
         return answers
 
     hints = [a.feedback_hint is not None for a in _run(Path.cwd(), scenario)]
     assert hints == [False, True] * 5
+
+
+def test_a_call_refused_after_a_redirect_is_no_technical_failure(
+    server: StandIn,
+) -> None:
+    server.tools = ["search"]
+    answers = [_refuse(307, location="/moved"), _refuse(401)]
+    server.call = lambda message: answers.pop(0)(message)
+    _own({"type": "http", "url": server.url})
+
+    async def scenario(tools: GatewayTools, _: ClientManager) -> Any:
+        await tools.refresh({})
+        assert (await tools.provision({"server_name": "own"})).ok
+        return await tools.invoke({"tool_id": "own::search", "arguments": {}})
+
+    called = _run(Path.cwd(), scenario)
+    assert answers == []
+    assert not called.ok and called.feedback_hint is None
+
+
+def test_a_refusal_after_the_timeout_leaves_nothing_behind(server: StandIn) -> None:
+    server.tools = ["search"]
+    timed_out = threading.Event()
+    sent: list[int] = []
+
+    def call(message: dict[str, Any]) -> Answer:
+        sent.append(message["id"])
+        timed_out.wait(10)
+        return _refuse(401)(message)
+
+    server.call = call
+    _own({"type": "http", "url": server.url})
+
+    async def scenario(tools: GatewayTools, manager: ClientManager) -> list[str]:
+        await tools.refresh({})
+        assert (await tools.provision({"server_name": "own"})).ok
+        managed = manager._clients["own"]
+        client, seen = managed.remote_http_client, asyncio.Event()
+        assert client is not None
+
+        async def after_pmcp(response: Any) -> None:
+            if response.status_code == 401:
+                seen.set()
+
+        client.event_hooks = {"response": [*client.event_hooks["response"], after_pmcp]}
+        call = {"tool_id": "own::search", "arguments": {}}
+        called = await tools.invoke({**call, "options": {"timeout_ms": 1000}})
+        assert not called.ok
+        timed_out.set()
+        await asyncio.wait_for(seen.wait(), 10)
+        values = {f.name: getattr(managed, f.name) for f in dataclasses.fields(managed)}
+        return [
+            name
+            for name, value in values.items()
+            if isinstance(value, (dict, set, list)) and sent[0] in value
+        ]
+
+    try:
+        assert _run(Path.cwd(), scenario) == []
+    finally:
+        timed_out.set()
 
 
 @pytest.mark.parametrize("status", [400, 401, 403])
