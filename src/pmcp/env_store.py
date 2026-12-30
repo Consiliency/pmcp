@@ -42,6 +42,7 @@ from pmcp.store_lock import StoreLock, StoreLockError, store_write_lock
 
 if TYPE_CHECKING:
     from pmcp.home_identity import HomePin
+    from pmcp.types import ResolvedServerConfig
 
 ENV_VAR_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -2727,6 +2728,62 @@ def sanitized_subprocess_env(
     if own_env:
         env.update(own_env)
     return env
+
+
+#: What stands in for a key in :func:`update_check_env`: long, and of letters and
+#: digits only, so that a program which looks at the form of its key may take it.
+MADE_UP_KEY = "pmcpupdatecheck" + "0" * 25
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+#: Read by the program that downloads the package, for its index or registry.
+_FOR_THE_DOWNLOAD = re.compile(
+    r"(?:UV|PIP|NPM|CARGO|DOCKER)_\w+|NODE_AUTH_TOKEN", re.IGNORECASE
+)
+
+
+def update_check_env(
+    config: ResolvedServerConfig,
+    secrets: Mapping[str, str],
+    project: Path | None = None,
+) -> tuple[dict[str, str], bool]:
+    """The environment in which ``gateway.update_server`` tries out a new version
+    of a local server, and whether something in it is made up.
+
+    It is that of a start (:func:`sanitized_subprocess_env`), with a made-up value
+    for each of the server's own keys: what pmcp looked up for it, wherever that
+    was stored or exported; what a reference resolved to (``secrets``); and what
+    its entry or an overlay sets under the name of a key, or as a URL with a login.
+    A variable that repeats one of the first two is made up as well.
+
+    Any other exported variable stays, as at every start: pmcp does not know what
+    it is for, and the login of a private registry may be in one of any name. For
+    the same reason the settings of the package managers stay.
+    """
+    from pmcp.config.loader import looked_up_variables
+    from pmcp.secret_refs import apply_overlay
+
+    own = apply_overlay(getattr(config.config, "env", None), secrets)
+    looked_up = looked_up_variables(config)
+    named = withheld_from_found(own, _catalog_key_names(project), ())
+    keys = looked_up.union(
+        name for name in (*secrets, *named) if not _FOR_THE_DOWNLOAD.fullmatch(name)
+    )
+    # Not a short one, such as `true`: other settings have it too.
+    copied = {v for k, v in own.items() if k in looked_up or k in secrets}
+    copied = {value for value in copied if len(value) >= 8}
+    env = sanitized_subprocess_env(own, project, withheld=config.withheld_env)
+    made_up = False
+    for name, value in env.items():
+        if value and (
+            (name in own and name in keys)
+            or (
+                not _FOR_THE_DOWNLOAD.fullmatch(name)
+                and any(key in value for key in copied)
+            )
+        ):
+            scheme = _URL_SCHEME.match(value)
+            env[name] = f"{scheme[0]}{MADE_UP_KEY}.invalid" if scheme else MADE_UP_KEY
+            made_up = True
+    return env, made_up
 
 
 def set_env_value(

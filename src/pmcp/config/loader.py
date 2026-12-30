@@ -2834,6 +2834,17 @@ _DEFINITION_KINDS = frozenset(
 )
 
 
+def looked_up_variables(config: ResolvedServerConfig) -> set[str]:
+    """The variables of ``config`` that have a value pmcp's own lookup found."""
+    lookup = config.credential_lookup
+    sources = config.credential_sources
+    return {
+        name
+        for name in {*sources, *(lookup.fills if lookup is not None else ())}
+        if sources.get(name, "shipped_manifest") not in _DEFINITION_KINDS
+    }
+
+
 def with_current_credential(
     config: ResolvedServerConfig, project_root: Path | None = None
 ) -> tuple[ResolvedServerConfig, bool]:

@@ -148,6 +148,7 @@ from pmcp.env_store import (
     scope_store_name,
     set_env_value,
     store_refusal,
+    update_check_env,
     validate_env_entry,
 )
 from pmcp.feedback_egress import (
@@ -274,6 +275,7 @@ from pmcp.types import (
     GatewayDiagnosticsInfo,
     HealthOutput,
     InvokeInput,
+    InvokeOptions,
     InvokeOutput,
     InvokeTemplate,
     ConnectServerInput,
@@ -347,7 +349,6 @@ from pmcp.manifest.loader import (
 from pmcp.auth_check import SpawnEvidence
 from pmcp.secret_refs import (
     apply_health_capability,
-    apply_overlay,
     is_op_control_name,
     is_reference_shaped,
     resolve_spawn_env,
@@ -1393,6 +1394,13 @@ class _CapabilityRequest:
 TOOL_FAILED = (
     "The tool reported a failure (isError: true). Its own answer is in result."
 )
+
+
+def _redacts_patterns(options: InvokeOptions | None, *, task: bool) -> bool:
+    """Whether the policy's patterns are applied to a tool's result: as the caller
+    says, and else only to the result of a task."""
+    asked = options.redact_secrets if options is not None else None
+    return task if asked is None else asked
 
 
 def _tool_failed(answer: Any) -> bool:
@@ -3291,13 +3299,9 @@ class GatewayTools:
                 max_bytes = parsed.options.max_output_chars * 4  # Rough bytes estimate
 
             # Redacted by default when this call produced a task record: a task
-            # was requested and the reply carries one. That is main's rule; the
+            # was requested and the reply carries one. The
             # record is now this reply's, stored or not (rev 6).
-            redact = (
-                parsed.options.redact_secrets
-                if parsed.options
-                else task_info is not None
-            )
+            redact = _redacts_patterns(parsed.options, task=task_info is not None)
 
             processed = self._process_tool_result(
                 tool_info.server_name, result, redact=redact, max_bytes=max_bytes
@@ -8571,6 +8575,13 @@ class GatewayTools:
     async def update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
         """gateway.update_server - Update a subordinate MCP package and restart it.
 
+        The probe tries out the newest version with made-up values in place of
+        the server's own keys (``env_store.update_check_env``); only the restart
+        gives it the real ones. The probe can tell that the package was fetched
+        and that its program loads. A program that stops may do so only because
+        its key is made up: then a second command, which runs nothing of the
+        package, tells whether the download worked, and the restart decides.
+
         The probe below is a 60-second await, and the config is re-resolved
         after it before anything restarts. Two DIFFERENT things happen to the
         child environment across that window, and they must not be described as
@@ -8580,12 +8591,11 @@ class GatewayTools:
            manifest credential -- ``_manifest_server_to_config`` resolves it
            into ``LocalMcpServerConfig.env`` at load time, so rotating it during
            the probe makes the recheck's child environment differ from the
-           probe's and this tool returns ``ok=False`` without restarting: the
+           one resolved before it and this tool returns ``ok=False`` without restarting: the
            package is fetched but NOT activated and no version is recorded. The
            guarantee is "the config restarted onto is the config that was
            probed" (Consiliency/pmcp#151), so the operator's rotation applies on
-           the next update rather than to a process that was probed with the old
-           value.
+           the next update.
 
         2. A GENUINELY AMBIENT variable is LIVE at spawn. Both sides of the
            guard below derive from ONE ``stripped_base``, so an ambient change
@@ -8777,8 +8787,13 @@ class GatewayTools:
                 ),
             )
 
+        #: Fetches what `update_cmd` does, and runs only `node` or `python`.
+        fetch_cmd: list[str] | None = None
+        #: The new version was fetched, and whether it works could not be told.
+        unclear = False
         if package_type == "npm":
             latest = f"{package_name}@latest"
+            fetch_cmd = ["npx", "-y", "-p", latest, "node", "--version"]
             # `npx -p <package> <command>`: keep both. npx cannot choose for
             # itself when the package has several executables, or one that is
             # not named after it.
@@ -8796,55 +8811,78 @@ class GatewayTools:
             # whether it runs at all. uvx refuses a second `--refresh`.
             refresh = ["--refresh"] if "--refresh" not in uvx_args else []
             update_cmd = ["uvx", *refresh, *uvx_args, "--help"]
+            options = [arg for arg in uvx_args[:-1] if arg != "--"]
+            if not any(arg.split("=")[0] == "--from" for arg in options):
+                options += ["--from", uvx_args[-1]]
+            fetch_cmd = ["uvx", *refresh, *options, "python", "--version"]
         else:
             update_cmd = ["uvx", "--refresh", package_name, "--help"]
+            fetch_cmd = ["uvx", "--refresh", "--from", package_name]
+            fetch_cmd += ["python", "--version"]
 
         try:
-            # Sanitized env: the probe executes the server's own package code, so
-            # it gets only this server's resolved credential, never other
-            # servers'. resolved_config.config.env already carries this
-            # server's fully-resolved credential -- for a manifest server,
-            # _manifest_server_to_config injects it the same way
-            # build_install_child_env used to (same credential_lookup_keys
-            # scan); for a .mcp.json server it's whatever that entry declares.
-            # Using it here means the probe's env can never diverge from the
-            # restart's env either, for the same reason command/args can't.
+            # The probe runs the newest version, which nobody has seen, so it gets
+            # made-up values in place of this server's keys
+            # (`env_store.update_check_env`), and never another server's keys
+            # either. Made up, not left out: ``@brightdata/mcp`` throws at load
+            # without its key.
             #
-            # The probe loads the server's package (``@brightdata/mcp`` throws
-            # at load without API_TOKEN), so it is a credential-injecting spawn
-            # like the others (Consiliency/pmcp#487 plan 3.5): its references
-            # are resolved into a FRESH env, failing closed before the spawn;
-            # resolved_config.config.env is never mutated, so the post-probe
-            # check below still compares reference strings.
-            probe_overlay: dict[str, str] = {}
-            if isinstance(resolved_config.config, LocalMcpServerConfig):
-                try:
-                    probe_overlay = await resolve_spawn_env(resolved_config)
-                except CredentialUnavailableError as exc:
-                    return UpdateServerOutput(
-                        ok=False,
-                        server=server_name,
-                        package_type=package_type,
-                        package_name=package_name,
-                        message=with_next_step(
-                            "Update probe not started: "
-                            f"credential_unavailable ({exc.reason})",
-                            exc.reason,
-                        ),
-                    )
-            probe_env = sanitized_subprocess_env(
-                apply_overlay(resolved_config.config.env, probe_overlay)
-                if isinstance(resolved_config.config, LocalMcpServerConfig)
-                else None,
-                self._project_root,
-                withheld=resolved_config.withheld_env,
+            # References are resolved all the same (Consiliency/pmcp#487 plan
+            # 3.5), to be replaced: one that cannot be would stop the restart
+            # below, so nothing is fetched for it. resolved_config.config.env is
+            # never mutated, so the post-probe check below still compares
+            # reference strings.
+            try:
+                resolved_secrets = await resolve_spawn_env(resolved_config)
+            except CredentialUnavailableError as exc:
+                return UpdateServerOutput(
+                    ok=False,
+                    server=server_name,
+                    package_type=package_type,
+                    package_name=package_name,
+                    message=with_next_step(
+                        "Update probe not started: "
+                        f"credential_unavailable ({exc.reason})",
+                        exc.reason,
+                    ),
+                )
+            # The policy, and whether the user allows the server, once more: the
+            # steps above took time, and what follows downloads and runs code.
+            _config, refusal, _lookup = self._resolve_lifecycle_target(
+                server_name,
+                action="restart",
+                prior_status=self._status_value(server_name),
             )
-            del probe_overlay
+            if refusal is not None:
+                return UpdateServerOutput(
+                    ok=False,
+                    server=server_name,
+                    package_type=package_type,
+                    package_name=package_name,
+                    message=refusal.message,
+                    refusal_reason=refusal.refusal_reason,
+                    approve_command=refusal.approve_command,
+                )
+            probe_env, made_up = update_check_env(
+                resolved_config, resolved_secrets, self._project_root
+            )
+            del resolved_secrets
             run_probe = self._run_update_probe_command
             if server_cwd is not None:
                 # As a start does: an option may name a file or folder there.
                 run_probe = functools.partial(run_probe, cwd=server_cwd)
             ok, output = await run_probe(update_cmd, env=probe_env)
+            if not ok and made_up and fetch_cmd is not None:
+                # Did the download fail, or did the program stop, perhaps because
+                # its key is made up? This fetches the same and runs none of it.
+                ok, _version = await run_probe(fetch_cmd, env=probe_env)
+                unclear = ok
+                if unclear:
+                    logger.warning(
+                        f"The new version of '{operator_safe(server_name)}' stopped "
+                        "when it was tried out with made-up keys. It was fetched, so "
+                        "the update goes on to the restart with the real ones"
+                    )
         except (asyncio.TimeoutError, TimeoutError):
             # Both classes, though the helper normalises to the builtin: on the
             # 3.10 floor they are unrelated types, and this `except` must not
@@ -9177,6 +9215,12 @@ class GatewayTools:
                 f"({package_type}:{package_name}), but could not restart the server: "
                 f"{restart_errors.rstrip('.')}. "
             )
+            if unclear:
+                message += (
+                    "The new version had already stopped when pmcp tried it out, "
+                    "which is done without the server's real key. So pmcp could not "
+                    "tell whether the key or the version was the reason. "
+                )
             if self._client_manager.is_server_online(server_name):
                 message += (
                     "The server is still running as before the update. Retry "
@@ -10215,7 +10259,7 @@ class GatewayTools:
             max_bytes = None
             if parsed.options and parsed.options.max_output_chars:
                 max_bytes = parsed.options.max_output_chars * 4
-            redact = parsed.options.redact_secrets if parsed.options else True
+            redact = _redacts_patterns(parsed.options, task=True)
             processed = self._process_tool_result(
                 parsed.server_name, result_payload, redact=redact, max_bytes=max_bytes
             )
