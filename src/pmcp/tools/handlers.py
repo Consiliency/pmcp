@@ -2337,9 +2337,10 @@ class GatewayTools:
         if not missing or action == "disconnect":
             return None
         names = ", ".join(missing)
+        command = f"pmcp secrets set {missing[0]} --scope user"
         message = (
-            f"Server '{config.name}' also needs {names}. Ask the user to run "
-            f"`pmcp secrets set {missing[0]}` in their own terminal, or to export it "
+            f"Server '{config.name}' also needs {names}. Ask the user to run `{command}` "
+            "in their own terminal, or to export it "
             "where the gateway starts. pmcp does not take it from a project's file."
         )
         return self._lifecycle_output(
@@ -2353,7 +2354,7 @@ class GatewayTools:
             auth_state="missing_auth",
             auth_event="missing_credential",
             auth_methods=self._auth_methods_for_server(config.name),
-            next_step=f"Ask the user to run: pmcp secrets set {missing[0]}",
+            next_step=f"Ask the user to run: {command}",
         )
 
     async def _recheck_lazy_start(self, server_name: str) -> None:
@@ -8292,7 +8293,8 @@ class GatewayTools:
         """
         further = server.further_vars if server is not None else {}
         by_hand = (
-            f"Ask the user to run `pmcp secrets set {env_var}` in their own terminal."
+            f"Ask the user to run `pmcp secrets set {env_var} --scope user` in their "
+            "own terminal."
         )
         if env_var in further:
             if not is_credential_shaped(env_var):

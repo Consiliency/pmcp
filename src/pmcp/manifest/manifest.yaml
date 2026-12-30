@@ -317,7 +317,7 @@ servers:
     further_vars:
       QDRANT_API_KEY: optional
       COLLECTION_NAME: optional
-    env_instructions: "Set QDRANT_URL (e.g. http://localhost:6333) and, if you need them, COLLECTION_NAME, the default collection, and QDRANT_API_KEY. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set QDRANT_URL (e.g. http://localhost:6333) and, if you need them, COLLECTION_NAME, the default collection, and QDRANT_API_KEY. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   supabase:
     status: "active_vendor_remote"
@@ -370,7 +370,7 @@ servers:
     further_vars:
       BROWSERBASE_PROJECT_ID: optional
       GEMINI_API_KEY: optional
-    env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. Browserbase no longer maintains this local server. Its package is now called @browserbasehq/mcp, and npm marks that one as no longer maintained too. Browserbase recommends its hosted server, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
+    env_instructions: "Set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID from https://browserbase.com, and GEMINI_API_KEY for the model the server uses. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Browserbase no longer maintains this local server. Its package is now called @browserbasehq/mcp, and npm marks that one as no longer maintained too. Browserbase recommends its hosted server, https://mcp.browserbase.com/mcp, which takes the key only as part of the URL; this entry cannot do that"
 
   browser-use:
     description: "Browser Use local MCP - your agent controls a browser, also your own Chrome, with Python code it writes"
@@ -451,7 +451,7 @@ servers:
     env_var: "SENTRY_AUTH_TOKEN"
     further_vars:
       SENTRY_HOST: optional
-    env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ and set SENTRY_AUTH_TOKEN. Needs Node.js 22.15 or later. For self-hosted Sentry you must also set SENTRY_HOST, or the package uses sentry.io: store it with `pmcp secrets set SENTRY_HOST`, put it under server_env: sentry: in ~/.pmcp/manifest.yaml, or export it where the gateway starts. pmcp does not take it from a project's .env"
+    env_instructions: "Create a personal (user) auth token at https://sentry.io/settings/account/api/auth-tokens/ and set SENTRY_AUTH_TOKEN. Needs Node.js 22.15 or later. For self-hosted Sentry you must also set SENTRY_HOST, or the package uses sentry.io: store it with `pmcp secrets set SENTRY_HOST --scope user`, put it under server_env: sentry: in ~/.pmcp/manifest.yaml, or export it where the gateway starts. pmcp does not take it from a project's .env"
     package: "@sentry/mcp-server"
 
   github-remote:
@@ -511,7 +511,7 @@ servers:
     env_var: "SLACK_BOT_TOKEN"
     further_vars:
       SLACK_TEAM_ID: required
-    env_instructions: "Create Slack app at https://api.slack.com/apps and get Bot Token (xoxb-...). The server also needs SLACK_TEAM_ID; store it with `pmcp secrets set SLACK_TEAM_ID`, or export it where the gateway starts. This local server is archived and no longer maintained. Slack's own hosted server, https://mcp.slack.com/mcp, needs an OAuth sign-in with the client ID and secret of a Slack app, which pmcp does not support"
+    env_instructions: "Create Slack app at https://api.slack.com/apps and get Bot Token (xoxb-...). The server also needs SLACK_TEAM_ID; store it with `pmcp secrets set SLACK_TEAM_ID --scope user`, or export it where the gateway starts. This local server is archived and no longer maintained. Slack's own hosted server, https://mcp.slack.com/mcp, needs an OAuth sign-in with the client ID and secret of a Slack app, which pmcp does not support"
 
   # === Project Management ===
 
@@ -680,7 +680,7 @@ servers:
     # collide with any other server using API_TOKEN in the flat secret store, so
     # PMCP persists/looks up the credential under a namespaced storage key.
     secret_key: "BRIGHTDATA_API_TOKEN"
-    env_instructions: "Set BRIGHTDATA_API_TOKEN to your Bright Data API key, which the server gets as API_TOKEN (optional: BROWSER_ZONE, SERP_ZONE, RATE_LIMIT). Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set BRIGHTDATA_API_TOKEN to your Bright Data API key, which the server gets as API_TOKEN (optional: BROWSER_ZONE, SERP_ZONE, RATE_LIMIT). Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     # One GET with the key in a header; 401 is Bright Data's documented answer
     # for a key that is not valid (observed 2026-11-08, Consiliency/pmcp#487).
     auth_check:
@@ -766,7 +766,7 @@ servers:
     further_vars:
       AWS_SECRET_ACCESS_KEY: required
       AWS_REGION: optional
-    env_instructions: "Set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. This local server is archived. Its successor from AWS is awslabs.bedrock-kb-retrieval-mcp-server, which signs in with an AWS profile instead of one stored key and by default finds only knowledge bases with the tag mcp-multirag-kb=true: add an entry with another name, such as bedrock-kb, to your ~/.mcp.json with \"command\": \"uvx\", \"args\": [\"awslabs.bedrock-kb-retrieval-mcp-server\"] and \"env\": {\"AWS_PROFILE\": \"your-profile\", \"AWS_REGION\": \"us-east-1\"}"
+    env_instructions: "Set AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. This local server is archived. Its successor from AWS is awslabs.bedrock-kb-retrieval-mcp-server, which signs in with an AWS profile instead of one stored key and by default finds only knowledge bases with the tag mcp-multirag-kb=true: add an entry with another name, such as bedrock-kb, to your ~/.mcp.json with \"command\": \"uvx\", \"args\": [\"awslabs.bedrock-kb-retrieval-mcp-server\"] and \"env\": {\"AWS_PROFILE\": \"your-profile\", \"AWS_REGION\": \"us-east-1\"}"
 
   # === CRM & Sales ===
 
@@ -968,7 +968,7 @@ servers:
     env_var: "XERO_CLIENT_ID"
     further_vars:
       XERO_CLIENT_SECRET: optional
-    env_instructions: "Set XERO_CLIENT_ID and XERO_CLIENT_SECRET from https://developer.xero.com/myapps. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. Without the secret the server starts only if you export XERO_CLIENT_BEARER_TOKEN"
+    env_instructions: "Set XERO_CLIENT_ID and XERO_CLIENT_SECRET from https://developer.xero.com/myapps. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Without the secret the server starts only if you export XERO_CLIENT_BEARER_TOKEN"
 
   # @paypal/agent-toolkit, which this entry ran, is a library without a command.
   paypal:
@@ -1021,7 +1021,7 @@ servers:
       TELNYX_PUBLIC_KEY: optional
       TELNYX_CLIENT_ID: optional
       TELNYX_CLIENT_SECRET: optional
-    env_instructions: "Set TELNYX_API_KEY from https://portal.telnyx.com/#/app/api-keys. TELNYX_PUBLIC_KEY, TELNYX_CLIENT_ID and TELNYX_CLIENT_SECRET are also supported for webhook verification and OAuth. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set TELNYX_API_KEY from https://portal.telnyx.com/#/app/api-keys. TELNYX_PUBLIC_KEY, TELNYX_CLIENT_ID and TELNYX_CLIENT_SECRET are also supported for webhook verification and OAuth. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   mailgun:
     description: "Mailgun email API - send emails, manage domains, mailing lists, templates"
@@ -1077,7 +1077,7 @@ servers:
       MYSQL_USER: optional
       MYSQL_PASS: optional
       MYSQL_DB: optional
-    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. The server only reads unless you turn on writing"
+    env_instructions: "Set MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASS, MYSQL_DB. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. The server only reads unless you turn on writing"
 
   mongodb:
     description: "MongoDB (official) - query collections, run aggregations, and manage Atlas clusters"
@@ -1095,7 +1095,7 @@ servers:
     further_vars:
       MDB_MCP_API_CLIENT_ID: optional
       MDB_MCP_API_CLIENT_SECRET: optional
-    env_instructions: "Set MDB_MCP_CONNECTION_STRING (mongodb+srv://...) and, for the Atlas admin tools, MDB_MCP_API_CLIENT_ID and MDB_MCP_API_CLIENT_SECRET. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set MDB_MCP_CONNECTION_STRING (mongodb+srv://...) and, for the Atlas admin tools, MDB_MCP_API_CLIENT_ID and MDB_MCP_API_CLIENT_SECRET. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     package: "mongodb-mcp-server"
 
   clickhouse:
@@ -1115,7 +1115,7 @@ servers:
       CLICKHOUSE_USER: optional
       CLICKHOUSE_PASSWORD: optional
       CLICKHOUSE_PORT: optional
-    env_instructions: "Set CLICKHOUSE_HOST, CLICKHOUSE_USER, CLICKHOUSE_PASSWORD and, if it is not 8443, CLICKHOUSE_PORT. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set CLICKHOUSE_HOST, CLICKHOUSE_USER, CLICKHOUSE_PASSWORD and, if it is not 8443, CLICKHOUSE_PORT. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   neo4j:
     description: "Neo4j graph database - Cypher queries, node/relationship traversal, graph schemas"
@@ -1133,7 +1133,7 @@ servers:
     further_vars:
       NEO4J_USERNAME: optional
       NEO4J_PASSWORD: optional
-    env_instructions: "Set NEO4J_URL (bolt://localhost:7687), NEO4J_USERNAME, NEO4J_PASSWORD. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set NEO4J_URL (bolt://localhost:7687), NEO4J_USERNAME, NEO4J_PASSWORD. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   meilisearch:
     description: "Meilisearch (local server, no longer maintained by Meilisearch) - full-text and semantic search, index management, document storage"
@@ -1150,7 +1150,7 @@ servers:
     env_var: "MEILI_HTTP_ADDR"
     further_vars:
       MEILI_MASTER_KEY: optional
-    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. Meilisearch no longer maintains this local server. Its replacement is built into Meilisearch 1.54 and later, at /mcp of your instance, and is an experimental feature you have to enable there. It only searches, and it speaks only MCP 2026-07-28, which pmcp uses only for the one server you opt in: see 'Modern downstream peer' in pmcp's README"
+    env_instructions: "Set MEILI_HTTP_ADDR (e.g. http://localhost:7700) and MEILI_MASTER_KEY. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Meilisearch no longer maintains this local server. Its replacement is built into Meilisearch 1.54 and later, at /mcp of your instance, and is an experimental feature you have to enable there. It only searches, and it speaks only MCP 2026-07-28, which pmcp uses only for the one server you opt in: see 'Modern downstream peer' in pmcp's README"
 
   # === DevOps & CI/CD ===
 
@@ -1186,7 +1186,7 @@ servers:
     env_var: "ARGOCD_BASE_URL"
     further_vars:
       ARGOCD_API_TOKEN: optional
-    env_instructions: "Set ARGOCD_BASE_URL (e.g. https://argocd.example.com) and ARGOCD_API_TOKEN. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set ARGOCD_BASE_URL (e.g. https://argocd.example.com) and ARGOCD_API_TOKEN. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   kubernetes:
     description: "Kubernetes cluster management - pods, deployments, services, namespaces via MCP"
@@ -1261,7 +1261,7 @@ servers:
     further_vars:
       ATLASSIAN_SITE_NAME: optional
       ATLASSIAN_USER_EMAIL: optional
-    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
+    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
 
   confluence:
     description: "Confluence wiki - search spaces, read and create pages, manage content"
@@ -1279,7 +1279,7 @@ servers:
     further_vars:
       ATLASSIAN_SITE_NAME: optional
       ATLASSIAN_USER_EMAIL: optional
-    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
+    env_instructions: "Set ATLASSIAN_SITE_NAME, ATLASSIAN_USER_EMAIL, ATLASSIAN_API_TOKEN from https://id.atlassian.com/manage-profile/security/api-tokens. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. This is a community server. Atlassian's own is the atlassian-rovo entry, which takes a service account API key from the same variable, not this personal token"
 
   asana:
     description: "Asana project management - tasks, projects, teams, workspaces, assignments"
@@ -1312,7 +1312,7 @@ servers:
     further_vars:
       CLICKUP_TEAM_ID: optional
       CLICKUP_MCP_LICENSE_KEY: optional
-    env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps, and CLICKUP_MCP_LICENSE_KEY, a license you buy from the server's author. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. Needs Node.js 18 to 22. ClickUp's own hosted server, https://mcp.clickup.com/mcp, needs an OAuth sign-in, which pmcp does not support"
+    env_instructions: "Set CLICKUP_API_KEY and CLICKUP_TEAM_ID from https://app.clickup.com/settings/apps, and CLICKUP_MCP_LICENSE_KEY, a license you buy from the server's author. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Needs Node.js 18 to 22. ClickUp's own hosted server, https://mcp.clickup.com/mcp, needs an OAuth sign-in, which pmcp does not support"
 
   # Todoist's own package; https://github.com/todoist/todoist-mcp
   # It has two executables, neither named after the package, so npx needs `-p`.
@@ -1347,7 +1347,7 @@ servers:
     env_var: "PLANE_API_KEY"
     further_vars:
       PLANE_WORKSPACE_SLUG: required
-    env_instructions: "Set PLANE_API_KEY and PLANE_WORKSPACE_SLUG from your Plane workspace settings. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set PLANE_API_KEY and PLANE_WORKSPACE_SLUG from your Plane workspace settings. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Design & Media ===
 
@@ -1407,7 +1407,7 @@ servers:
     env_var: "MUX_TOKEN_ID"
     further_vars:
       MUX_TOKEN_SECRET: optional
-    env_instructions: "Set MUX_TOKEN_ID and MUX_TOKEN_SECRET from https://dashboard.mux.com/settings/access-tokens. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set MUX_TOKEN_ID and MUX_TOKEN_SECRET from https://dashboard.mux.com/settings/access-tokens. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   elevenlabs:
     description: "ElevenLabs text-to-speech (local server, no longer maintained by ElevenLabs) - generate audio, clone voices, sound effects"
@@ -1458,7 +1458,7 @@ servers:
     env_var: "GRAFANA_URL"
     further_vars:
       GRAFANA_SERVICE_ACCOUNT_TOKEN: optional
-    env_instructions: "Set GRAFANA_URL (e.g. http://localhost:3000) and GRAFANA_SERVICE_ACCOUNT_TOKEN. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set GRAFANA_URL (e.g. http://localhost:3000) and GRAFANA_SERVICE_ACCOUNT_TOKEN. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   dynatrace:
     description: "Dynatrace AIOps (deprecated local server) - metrics, logs, problems, synthetic tests, topology data"
@@ -1655,7 +1655,7 @@ servers:
     further_vars:
       DBT_TOKEN: optional
       DBT_PROD_ENV_ID: optional
-    env_instructions: "Set DBT_HOST, DBT_TOKEN and DBT_PROD_ENV_ID, the ID of your production environment, for the dbt platform. The server does not read DBT_ENVIRONMENT_ID. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set DBT_HOST, DBT_TOKEN and DBT_PROD_ENV_ID, the ID of your production environment, for the dbt platform. The server does not read DBT_ENVIRONMENT_ID. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Networking & Infrastructure ===
 
@@ -1674,7 +1674,7 @@ servers:
     env_var: "TAILSCALE_API_KEY"
     further_vars:
       TAILSCALE_TAILNET: optional
-    env_instructions: "Set TAILSCALE_API_KEY from https://login.tailscale.com/admin/settings/keys. TAILSCALE_TAILNET is optional; without it the server uses the key's default tailnet. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set TAILSCALE_API_KEY from https://login.tailscale.com/admin/settings/keys. TAILSCALE_TAILNET is optional; without it the server uses the key's default tailnet. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Smart Home ===
 
@@ -1693,7 +1693,7 @@ servers:
     env_var: "HA_TOKEN"
     further_vars:
       HA_URL: optional
-    env_instructions: "Set HA_TOKEN from your Home Assistant profile, and HA_URL (http://homeassistant.local:8123); without HA_URL the server uses http://localhost:8123. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "Set HA_TOKEN from your Home Assistant profile, and HA_URL (http://homeassistant.local:8123); without HA_URL the server uses http://localhost:8123. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
 
   # === Productivity & Office ===
 
@@ -1717,7 +1717,7 @@ servers:
     requires_api_key: false
     further_vars:
       EXCEL_FILES_PATH: optional
-    env_instructions: "No key. As listed, the server can read and change workbooks in every folder that the user who runs pmcp can write to. To limit it, set EXCEL_FILES_PATH to the folders it may use, with : between them on macOS and Linux and ; on Windows: store it with `pmcp secrets set EXCEL_FILES_PATH`, or export it where the gateway starts"
+    env_instructions: "No key. As listed, the server can read and change workbooks in every folder that the user who runs pmcp can write to. To limit it, set EXCEL_FILES_PATH to the folders it may use, with : between them on macOS and Linux and ; on Windows: store it with `pmcp secrets set EXCEL_FILES_PATH --scope user`, or export it where the gateway starts"
     package: "excel-mcp-server"
 
   airbnb:
@@ -1811,7 +1811,7 @@ servers:
       SNOWFLAKE_USER: optional
       SNOWFLAKE_PASSWORD: optional
       SERVICE_CONFIG_FILE: optional
-    env_instructions: "Snowflake no longer maintains this local server. It needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PASSWORD, which also takes a programmatic access token, and SERVICE_CONFIG_FILE, the path of its configuration file. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. SNOWFLAKE_PAT, which pmcp asks for, is a deprecated name for the password. Better use the server that Snowflake hosts in your account: create it there, then add an entry with another name, such as my-snowflake, to your ~/.mcp.json with type http, url https://<account_url>/api/v2/databases/<database>/schemas/<schema>/mcp-servers/<name> and the header Authorization: Bearer ${SNOWFLAKE_PAT}. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
+    env_instructions: "Snowflake no longer maintains this local server. It needs SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER, SNOWFLAKE_PASSWORD, which also takes a programmatic access token, and SERVICE_CONFIG_FILE, the path of its configuration file. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. SNOWFLAKE_PAT, which pmcp asks for, is a deprecated name for the password. Better use the server that Snowflake hosts in your account: create it there, then add an entry with another name, such as my-snowflake, to your ~/.mcp.json with type http, url https://<account_url>/api/v2/databases/<database>/schemas/<schema>/mcp-servers/<name> and the header Authorization: Bearer ${SNOWFLAKE_PAT}. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp"
     package: "snowflake-labs-mcp"
 
   pinecone:
@@ -1884,7 +1884,7 @@ servers:
     env_var: "ES_API_KEY"
     further_vars:
       ES_URL: required
-    env_instructions: "Set ES_URL and ES_API_KEY; see github.com/elastic/mcp-server-elasticsearch. Store each with `pmcp secrets set NAME`, or export it where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.2 and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
+    env_instructions: "Set ES_URL and ES_API_KEY; see github.com/elastic/mcp-server-elasticsearch. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts. Elastic no longer maintains this package. Its replacement is part of Kibana, from Elastic Stack 9.2 and in Serverless: add an entry with another name, such as my-elastic, to your ~/.mcp.json with type http, url https://<your-kibana>/api/agent_builder/mcp and the header Authorization: ApiKey ${ELASTIC_AGENT_API_KEY}, and store a key that has the Agent Builder privileges under that name"
     package: "@elastic/mcp-server-elasticsearch"
 
   chroma:
@@ -1906,7 +1906,7 @@ servers:
       CHROMA_API_KEY: optional
       CHROMA_TENANT: optional
       CHROMA_DATABASE: optional
-    env_instructions: "No key. As listed, the server keeps its data in memory and loses it when it stops. To keep it, set CHROMA_CLIENT_TYPE to persistent and CHROMA_DATA_DIR to a folder. For Chroma Cloud set CHROMA_CLIENT_TYPE to cloud, CHROMA_API_KEY, CHROMA_TENANT and CHROMA_DATABASE. Store each with `pmcp secrets set NAME`, or export it where the gateway starts"
+    env_instructions: "No key. As listed, the server keeps its data in memory and loses it when it stops. To keep it, set CHROMA_CLIENT_TYPE to persistent and CHROMA_DATA_DIR to a folder. For Chroma Cloud set CHROMA_CLIENT_TYPE to cloud, CHROMA_API_KEY, CHROMA_TENANT and CHROMA_DATABASE. Store each with `pmcp secrets set NAME --scope user`, or export it where the gateway starts"
     package: "chroma-mcp"
 
   redis:

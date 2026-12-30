@@ -100,6 +100,9 @@ def test_the_shipped_lists() -> None:
             assert re.fullmatch(r"[A-Z][A-Z0-9_]+", variable)
             assert env_store.repository_may_supply(variable), variable
             assert variable in (server.env_instructions or ""), (name, variable)
+        # Without the scope the command writes the project's file, which does not count.
+        commands = re.findall(r"pmcp secrets set[^`]*", server.env_instructions or "")
+        assert commands and all(c.endswith(" --scope user") for c in commands), name
 
 
 @pytest.mark.parametrize("where", ["servers", "whole"])
@@ -307,6 +310,8 @@ def test_a_missing_required_one_is_named_in_the_refusal(
     assert refused.ok is False
     assert "SLACK_TEAM_ID" in str(refused)
     assert "SLACK_TEAM_ID" in refused.missing_env_vars
+    if call[0] != "provision":  # that one gives the entry's instructions
+        assert "pmcp secrets set SLACK_TEAM_ID --scope user" in refused.next_step
     # The refusal started nothing, and with the value it starts.
     assert box.child()["SLACK_TEAM_ID"] == "team"
 
@@ -378,7 +383,7 @@ def test_doctor_says_where_each_comes_from_and_what_is_missing(box: Box) -> None
     box.store(SLACK_BOT_TOKEN="token", SENTRY_AUTH_TOKEN="token", SENTRY_HOST="h")
     [(_ok, main), (level, missing)] = lines("slack")
     assert "SLACK_BOT_TOKEN from " in main
-    assert level == "warn" and "pmcp secrets set SLACK_TEAM_ID" in missing
+    assert level == "warn" and "pmcp secrets set SLACK_TEAM_ID --scope user" in missing
     assert [text.split(": ")[1].split()[0] for _l, text in lines("sentry")] == [
         "SENTRY_AUTH_TOKEN",
         "SENTRY_HOST",
@@ -424,24 +429,36 @@ def test_auth_connect_stores_a_further_key(box: Box) -> None:
 
 
 @pytest.mark.parametrize(
-    ("server", "env_var", "scope", "stored"),
+    ("server", "env_var", "scope", "stored", "by_user"),
     [
-        ("sentry", "SENTRY_HOST", "user", {}),  # an address
-        ("slack", "SLACK_TEAM_ID", "user", {}),
-        ("grafana", "GRAFANA_SERVICE_ACCOUNT_TOKEN", "project", {}),
+        ("sentry", "SENTRY_HOST", "user", {}, True),  # an address
+        ("slack", "SLACK_TEAM_ID", "user", {}, True),
+        ("grafana", "GRAFANA_SERVICE_ACCOUNT_TOKEN", "project", {}, False),
         # The main address, when a key would go there.
-        ("grafana", "GRAFANA_URL", "user", {"GRAFANA_SERVICE_ACCOUNT_TOKEN": "t"}),
-        ("mysql", "MYSQL_HOST", "user", {"MYSQL_PASS": "t"}),
-        ("slack", "SENTRY_HOST", "user", {}),  # another server's
+        (
+            "grafana",
+            "GRAFANA_URL",
+            "user",
+            {"GRAFANA_SERVICE_ACCOUNT_TOKEN": "t"},
+            True,
+        ),
+        ("mysql", "MYSQL_HOST", "user", {"MYSQL_PASS": "t"}, True),
+        ("slack", "SENTRY_HOST", "user", {}, False),  # another server's
     ],
 )
 def test_auth_connect_leaves_the_rest_to_the_user(
-    box: Box, server: str, env_var: str, scope: str, stored: dict[str, str]
+    box: Box,
+    server: str,
+    env_var: str,
+    scope: str,
+    stored: dict[str, str],
+    by_user: bool,
 ) -> None:
     box.store(PMCP_TEST_VALUE="x", **stored)
     before = env_store.read_store("user")
     answer = _connect(box, server, env_var, scope)
     assert not answer.ok
+    assert (f"pmcp secrets set {env_var} --scope user" in answer.message) is by_user
     assert env_store.read_store("user") == before
     assert not (box.project / ".env.pmcp").exists()
 

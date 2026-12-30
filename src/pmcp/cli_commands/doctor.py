@@ -1037,8 +1037,8 @@ def collect_credential_sources(
                     "credential-source",
                     "warn",
                     f"{_manifest_name(name)}: {plain_name(key)} is not set, and the "
-                    f"server does not start without it. Run `pmcp secrets set {key}`; "
-                    "a project's file does not count.",
+                    f"server does not start without it. Run `pmcp secrets set {key} "
+                    "--scope user`; a project's file does not count.",
                 )
             )
     return checks
