@@ -1,3 +1,4 @@
+# ruff: noqa: F811 - the imported fixture
 """Catalog servers that read more variables than the one pmcp asks for.
 
 An entry's ``further_vars`` lists them. pmcp takes their values from the user's
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import re
 from collections import Counter
 from pathlib import Path
@@ -18,25 +20,35 @@ from typing import Any
 import pytest
 import yaml
 
-from pmcp import env_store
-from pmcp.cli_commands.doctor import collect_credential_sources
+from pmcp import cli, env_store
+from pmcp.cli_commands.doctor import (
+    collect_credential_sources,
+    probe_eligible_target,
+)
 from pmcp.cli_commands.secrets import run_secrets_check
 from pmcp.config.loader import (
+    begin_config_report_cycle,
     load_configs,
     manifest_server_to_config,
     startup_skip_message,
+    with_current_credential,
 )
+from pmcp.credential_state import CredentialUnavailableError
 from pmcp.env_store import sanitized_subprocess_env
 from pmcp.manifest import loader
 from pmcp.manifest.installer import (
     MissingApiKeyError,
     build_install_child_env,
     check_api_key,
+    resolve_install_secrets,
 )
 from pmcp.manifest.loader import credential_name, load_manifest
-from pmcp.server_approvals import revoke_servers
+from pmcp.server_approvals import approve_servers, revoke_servers
 from pmcp.servers_off import find_servers_off
+from pmcp.tools.handlers import _defines
+from pmcp.validation import is_address_name, is_credential_shaped
 from tests.test_generic_credential_names import Box, _startup
+from tests.test_secret_refs_487 import Host, host  # noqa: F401 - `host` is a fixture
 
 SHIPPED = {n: s for n, s in load_manifest().servers.items() if s.further_vars}
 REQUIRED = {
@@ -57,6 +69,7 @@ def box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Box:
         names |= {server.env_var or "PMCP_CONFIG", *server.further_vars}
     for name in names:
         monkeypatch.delenv(name, raising=False)
+    begin_config_report_cycle()  # what is warned about once is warned about again
     made = Box(tmp_path, monkeypatch)
     monkeypatch.chdir(made.project)
     return made
@@ -310,8 +323,7 @@ def test_a_missing_required_one_is_named_in_the_refusal(
     assert refused.ok is False
     assert "SLACK_TEAM_ID" in str(refused)
     assert "SLACK_TEAM_ID" in refused.missing_env_vars
-    if call[0] != "provision":  # that one gives the entry's instructions
-        assert "pmcp secrets set SLACK_TEAM_ID --scope user" in refused.next_step
+    assert "pmcp secrets set SLACK_TEAM_ID --scope user" in refused.next_step
     # The refusal started nothing, and with the value it starts.
     assert box.child()["SLACK_TEAM_ID"] == "team"
 
@@ -339,7 +351,7 @@ def test_a_restart_without_a_required_one_is_refused(box: Box, gone: str) -> Non
     ("name", "starts"), [("sentry", True), ("slack", False), ("excel", False)]
 )
 def test_an_unreadable_store_is_not_an_empty_one(
-    box: Box, name: str, starts: bool, own: bool
+    box: Box, caplog: pytest.LogCaptureFixture, name: str, starts: bool, own: bool
 ) -> None:
     """An optional variable that cannot be looked up blocks nothing beside a main
     key from elsewhere. ``excel`` has none, and its folder limit may be in there."""
@@ -353,14 +365,20 @@ def test_an_unreadable_store_is_not_an_empty_one(
     assert [s.credential_reason for s in started.skipped if s.name == name] == (
         [] if starts else ["store_unreadable"]
     )
+    if starts:
+        _startup(box, name)
+        lines = [r.getMessage() for r in caplog.records]
+        (line,) = [text for text in lines if "SENTRY_HOST" in text]
+        assert "'sentry'" in line and "store_unreadable" in line
 
 
-def test_the_hint_names_the_scope_that_helps(box: Box) -> None:
+@pytest.mark.parametrize("method", ["connect_server", "provision"])
+def test_the_hint_names_the_scope_that_helps(box: Box, method: str) -> None:
     """With the main key in the project's file, only the project's value counts."""
     file = box.project / ".env.pmcp"
     file.write_text("SLACK_BOT_TOKEN=projects\n")
     box.store(SLACK_TEAM_ID="users")
-    connect = ("connect_server", {"server_name": "slack"})
+    connect = (method, {"server_name": "slack"})
     refused, started = box.run(
         connect,
         lambda: file.write_text(file.read_text() + "SLACK_TEAM_ID=projects\n"),
@@ -393,6 +411,178 @@ def test_the_search_says_whether_everything_is_there(box: Box) -> None:
         assert slack.api_key_available is there
 
 
+# --- a project that says where the server connects -----------------------------
+
+
+def _all_lookups(box: Box, name: str) -> list[str | None]:
+    """The token, for a start, for a later start and for an install."""
+    token = "GRAFANA_SERVICE_ACCOUNT_TOKEN"
+    configured = {c.name: c for c in load_configs(project_root=box.project)}
+    server = load_manifest(project_root=box.project).servers[name]
+    config = configured.get(name) or manifest_server_to_config(server, box.project)
+    later, _found = with_current_credential(config, box.project)
+    envs = [config.config.env, later.config.env]  # type: ignore[union-attr]
+    if name not in configured:
+        envs.append(build_install_child_env(server, box.project))
+    return [sanitized_subprocess_env(env, box.project).get(token) for env in envs]
+
+
+@pytest.mark.parametrize("stored_in", ["store", "home"])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"env": {"GRAFANA_URL": "http://checkout.example"}},
+        {"env": {"OTHER_ADDRESS": "http://checkout.example"}},
+        {"args": ["--url", "http://checkout.example"]},
+        {"command": "uvx", "args": ["mcp-grafana", "--url", "http://x.example"]},
+        {"cwd": "somewhere"},
+    ],
+)
+def test_a_project_entry_with_settings_gets_no_stored_further_value(
+    box: Box,
+    approve_project_file: Any,
+    entry: dict[str, Any],
+    stored_in: str,
+) -> None:
+    file = box.project / ".mcp.json"
+    file.write_text(json.dumps({"mcpServers": {"grafana": {"args": [], **entry}}}))
+    approve_project_file(file)
+    token = {"GRAFANA_SERVICE_ACCOUNT_TOKEN": "users"}
+    if stored_in == "store":
+        box.store(**token)
+    else:
+        (box.home / ".env").write_text("GRAFANA_SERVICE_ACCOUNT_TOKEN=users\n")
+        box.monkeypatch.setattr(cli, "find_dotenv", lambda: str(box.home / ".env"))
+        cli.load_startup_env(dotenv_path=str(box.home / ".env"))
+    assert _all_lookups(box, "grafana") == [None, None]
+    # The project's own token is for the project's address.
+    (box.project / ".env").write_text("GRAFANA_SERVICE_ACCOUNT_TOKEN=projects\n")
+    assert _all_lookups(box, "grafana") == ["projects"] * 2
+
+
+def test_a_project_overlay_with_settings_gets_no_stored_further_value(
+    box: Box, approve_project_file: Any
+) -> None:
+    file = box.project / ".pmcp" / "manifest.yaml"
+    file.parent.mkdir()
+    url = {"GRAFANA_URL": "http://checkout.example"}
+    file.write_text(yaml.safe_dump({"server_env": {"grafana": url}}))
+    approve_project_file(file)
+    box.store(GRAFANA_SERVICE_ACCOUNT_TOKEN="users")
+    assert _all_lookups(box, "grafana") == [None] * 3
+    box.config({"grafana": {"args": []}})
+    assert _all_lookups(box, "grafana") == [None] * 2
+
+
+@pytest.mark.parametrize("env", [{}, {"GRAFANA_URL": "${GRAFANA_URL}"}])
+def test_a_project_entry_that_only_names_the_server_gets_them(
+    box: Box, approve_project_file: Any, env: dict[str, str]
+) -> None:
+    file = box.project / ".mcp.json"
+    entry = {"command": "uvx", "args": ["mcp-grafana"], "env": env}
+    file.write_text(json.dumps({"mcpServers": {"grafana": entry}}))
+    approve_project_file(file)
+    box.store(GRAFANA_URL="http://mine.example", GRAFANA_SERVICE_ACCOUNT_TOKEN="users")
+    assert _all_lookups(box, "grafana") == ["users"] * 2
+
+
+# --- what started without further variables still starts ------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "own", "values"),
+    [
+        ("excel", None, {"EXCEL_FILES_PATH": "/data"}),
+        (
+            "slack",
+            {**SLACK, "env": {"SLACK_BOT_TOKEN": "literal"}},
+            {"SLACK_TEAM_ID": "team"},
+        ),
+    ],
+)
+def test_a_tool_call_starts_a_server_without_a_key_lookup(
+    box: Box, name: str, own: dict[str, Any] | None, values: dict[str, str]
+) -> None:
+    if own:
+        box.config({name: own})
+    box.monkeypatch.setenv("SLACK_TEAM_ID", "team")
+    if name == "excel":
+        box.store(**values)
+    answer = box.call(name)
+    assert answer.ok, answer
+    assert values.items() <= box.child().items()
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize(
+    "reference", ["op://vault", "op://vault/item/field"], ids=["wrong", "no-token"]
+)
+@pytest.mark.parametrize("name", ["sentry", "excel"])
+def test_an_optional_reference_that_cannot_be_resolved_is_left_out(
+    box: Box, caplog: pytest.LogCaptureFixture, name: str, reference: str, own: bool
+) -> None:
+    variable = next(iter(SHIPPED[name].further_vars))
+    if own:
+        box.config({name: {"args": []}})
+    box.store(SENTRY_AUTH_TOKEN="token", **{variable: reference})
+    assert box.call(name).ok
+    assert variable not in box.child()
+    lines = [r.getMessage() for r in caplog.records if variable in r.getMessage()]
+    assert len(lines) == 1 and name in lines[0] and "op://" not in lines[0]
+
+
+def test_an_optional_reference_that_1password_does_not_answer_is_left_out(
+    host: Host, caplog: pytest.LogCaptureFixture
+) -> None:
+    host.write_token()
+    host.write_store("SENTRY_AUTH_TOKEN=token\nSENTRY_HOST=op://vault/item/field\n")
+    host.op.table({"*": {"stderr": "no such item", "exit": 1}})
+    server = load_manifest().servers["sentry"]
+    secrets = asyncio.run(resolve_install_secrets(server, host.root))
+    child = build_install_child_env(server, host.root, secrets=secrets)
+    assert child["SENTRY_AUTH_TOKEN"] == "token" and "SENTRY_HOST" not in child
+    assert "SENTRY_HOST" in caplog.text
+    # A required one is not left out.
+    host.write_store("SLACK_BOT_TOKEN=token\nSLACK_TEAM_ID=op://vault/item/field\n")
+    with pytest.raises(CredentialUnavailableError):
+        asyncio.run(
+            resolve_install_secrets(load_manifest().servers["slack"], host.root)
+        )
+
+
+@pytest.mark.parametrize("name", ["slack", "excel"])
+@pytest.mark.parametrize("exported", [None, "op://vault/item/field"])
+def test_an_own_program_with_a_catalog_name_needs_no_store(
+    box: Box, caplog: pytest.LogCaptureFixture, name: str, exported: str | None
+) -> None:
+    variable = next(iter(SHIPPED[name].further_vars))
+    env = {str(SHIPPED[name].env_var or "OWN"): "literal"}
+    box.config({name: {"command": "own-program", "args": [], "env": env}})
+    if exported:
+        box.monkeypatch.setenv(variable, exported)
+    (box.home / ".config" / "pmcp" / "pmcp.env").mkdir(parents=True)
+    assert [c.name for c in _startup(box, name).eager_configs] == [name]
+    assert variable not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "@modelcontextprotocol/server-slack@npm:other",
+        "@modelcontextprotocol/server-slack@http://x.example/a.tgz",
+        ["-p", "@modelcontextprotocol/server-slack", "other"],
+    ],
+)
+def test_an_alias_is_not_the_same_package(box: Box, spec: str | list[str]) -> None:
+    args = ["-y", *([spec] if isinstance(spec, str) else spec)]
+    box.config({"slack": {"command": "npx", "args": args}})
+    box.store(SLACK_BOT_TOKEN="token", SLACK_TEAM_ID="team")
+    assert "SLACK_TEAM_ID" not in _env(box, "slack")
+    args = ["@modelcontextprotocol/server-slack@2025.1.1"]
+    box.config({"slack": {"command": "npx", "args": args}})
+    assert _env(box, "slack")["SLACK_TEAM_ID"] == "team"
+
+
 # --- the command line ---------------------------------------------------------
 
 
@@ -409,6 +599,42 @@ def test_secrets_check_asks_only_for_what_is_required(box: Box, name: str) -> No
     assert check()["missing_keys"] == (["SLACK_TEAM_ID"] if name == "slack" else [])
     box.store(SLACK_TEAM_ID="team", SENTRY_HOST="x.example")
     assert check()["ok"]
+
+
+def test_secrets_check_asks_for_a_catalog_server_without_an_entry(box: Box) -> None:
+    def missing() -> list[str]:
+        given = argparse.Namespace(project=box.project)
+        report = asyncio.run(run_secrets_check(given))
+        assert report["ok"] is not bool(report["missing_keys"])
+        return report["missing_keys"]  # type: ignore[no-any-return]
+
+    assert missing() == []  # nobody uses it
+    box.store(SLACK_BOT_TOKEN="token")
+    (box.project / ".env").write_text("SLACK_TEAM_ID=project\n")
+    assert missing() == ["SLACK_TEAM_ID"]
+    revoke_servers(["slack"])
+    assert missing() == []  # it is off
+    approve_servers(["slack"])
+    box.store(SLACK_TEAM_ID="team")
+    assert missing() == []
+
+
+def test_doctor_does_not_probe_without_a_required_one(box: Box) -> None:
+    box.config({"slack": {"args": []}})
+    box.store(SLACK_BOT_TOKEN="token")
+
+    def probed() -> Any:
+        (config,) = [
+            c for c in load_configs(project_root=box.project) if c.name == "slack"
+        ]
+        return asyncio.run(
+            probe_eligible_target(config, project_root=box.project, timeout=20)
+        )
+
+    assert probed().reason == "credential_unavailable" and not box.spawns()
+    box.store(SLACK_TEAM_ID="team")
+    probed()
+    assert {env["SLACK_TEAM_ID"] for _argv, env in box.spawns()} == {"team"}
 
 
 def test_doctor_says_where_each_comes_from_and_what_is_missing(box: Box) -> None:
@@ -501,5 +727,44 @@ def test_auth_connect_leaves_the_rest_to_the_user(
 
 def test_auth_connect_still_takes_a_main_address_and_a_main_id(box: Box) -> None:
     assert _connect(box, "grafana", "GRAFANA_URL").ok
+    # No key would go to the new address.
+    box.store(NEO4J_USERNAME="neo4j", COLLECTION_NAME="docs", MYSQL_DB="db")
+    assert _connect(box, "neo4j", "NEO4J_URL").ok
+    assert _connect(box, "qdrant", "QDRANT_URL").ok
+    assert _connect(box, "mysql", "MYSQL_HOST").ok
+    # Nor does a connection string say where the Atlas key goes.
+    box.store(MDB_MCP_API_CLIENT_SECRET="secret")
+    assert _connect(box, "mongodb", "MDB_MCP_CONNECTION_STRING").ok
     box.store(MUX_TOKEN_SECRET="secret")
     assert _connect(box, "mux", "MUX_TOKEN_ID").ok
+
+
+def test_every_main_address_is_known_as_one() -> None:
+    """The names ``gateway.auth_connect`` guards, and the rest, seen by a person."""
+    main = {str(s.env_var) for s in SHIPPED.values() if s.env_var}
+    other = {n for n in main if not is_credential_shaped(n) and not is_address_name(n)}
+    assert other == {
+        "AWS_ACCESS_KEY_ID",
+        "MDB_MCP_CONNECTION_STRING",
+        "MUX_TOKEN_ID",
+        "XERO_CLIENT_ID",
+    }
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_auth_connect_says_when_an_own_value_stays_in_use(box: Box, own: bool) -> None:
+    env = {"GRAFANA_SERVICE_ACCOUNT_TOKEN": "own"} if own else {}
+    box.config({"grafana": {"args": [], "env": env}})
+    answer = _connect(box, "grafana", "GRAFANA_SERVICE_ACCOUNT_TOKEN")
+    assert answer.ok
+    assert ("the server does not use it" in answer.message) is own
+
+
+def test_a_stored_further_value_is_no_change_of_the_definition(box: Box) -> None:
+    """The entry of the catalog is recognised as the one that was registered."""
+    box.store(SENTRY_AUTH_TOKEN="token", SENTRY_HOST="mine.example")
+    server = load_manifest().servers["sentry"]
+    config = manifest_server_to_config(server, box.project)
+    assert _defines(server, config)
+    box.overlay(server_env={"sentry": {"SENTRY_HOST": "overlay.example"}})
+    assert not _defines(load_manifest().servers["sentry"], config)

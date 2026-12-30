@@ -216,6 +216,11 @@ def is_credential_shaped(name: str) -> bool:
     return bool(_CREDENTIAL_NAME_RE.fullmatch(name))
 
 
+def is_address_name(name: str) -> bool:
+    """True when *name* says where a server connects (``_URL``, ``_HOST``, ``_ADDR``)."""
+    return name.endswith(("_URL", "_HOST", "_ADDR"))
+
+
 def is_dangerous_env_var(name: str) -> bool:
     """Return True if storing *name* could influence subprocess code loading."""
     upper = name.upper()

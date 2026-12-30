@@ -1015,6 +1015,8 @@ def collect_credential_sources(
                         "an op:// reference (name-based: about three 1Password "
                         "reads per lookup; prefer vault and item ids)"
                     )
+            if level == "fail" and server.further_vars.get(key) is False:
+                level = "warn"  # the server starts without it
             checks.append(
                 (
                     "credential-source",

@@ -33,6 +33,7 @@ from pmcp.credential_state import (
     ENTRY_UNUSABLE,
     HELD_NAME_REASONS,
     OVERLAY_REFERENCE_UNUSED,
+    STORE_UNREADABLE,
     URL_NOT_SET,
     CredentialUnavailableError,
     with_next_step,
@@ -1554,20 +1555,45 @@ def _further_vars_of(
     """
     if listed is None or not isinstance(run, LocalMcpServerConfig):
         return {}
-    ours = _args_without_pin(listed.command, listed.args)
-    theirs = _args_without_pin(run.command, run.args)
-    same = run.command == listed.command
-    if same and run.command == "npx":
-        package = _run_package(listed.args)
-        same = package is not None and _run_package(run.args) == package
-    elif same:
-        same = theirs[:1] == ours[:1]
-    if not same:
+
+    def package(command: str, args: Sequence[str]) -> list[str]:
+        # The first word after ``-y``: with ``-p`` any program may follow.
+        unpinned = _args_without_pin(command, args)
+        return [command, *unpinned[unpinned[:1] in (["-y"], ["--yes"]) :][:1]]
+
+    if package(run.command, run.args) != package(listed.command, listed.args):
         return dict.fromkeys(listed.further_vars)
-    return {
-        name: required and theirs == ours
-        for name, required in listed.further_vars.items()
-    }
+    whole = _runs_as_listed(listed, run)
+    return {name: need and whole for name, need in listed.further_vars.items()}
+
+
+def _runs_as_listed(listed: "ManifestServerConfig", run: LocalMcpServerConfig) -> bool:
+    """The catalog's command line, apart from a version pin?"""
+    ours = [listed.command, *_args_without_pin(listed.command, listed.args)]
+    return ours == [run.command, *_args_without_pin(run.command, run.args)]
+
+
+def _project_decides(
+    listed: "ManifestServerConfig | None",
+    own: LocalMcpServerConfig,
+    run: McpServerConfig,
+    source: str,
+    merge_sources: Mapping[str, str],
+) -> bool:
+    """``ResolvedServerConfig.project_decides`` of a configured entry: a variable
+    from a project's overlay, or an entry in a project's file that sets more than
+    the name of the server. Any such setting may be an address."""
+    from pmcp.manifest.loader import is_usable_config_value
+
+    if "project_overlay" in merge_sources.values():
+        return True
+    return source == "project" and (
+        listed is None
+        or not isinstance(run, LocalMcpServerConfig)
+        or not _runs_as_listed(listed, run)
+        or bool(own.cwd)
+        or any(is_usable_config_value(value) for value in (own.env or {}).values())
+    )
 
 
 def fill_further_vars(
@@ -1577,13 +1603,15 @@ def fill_further_vars(
 
     What the entry or an overlay sets wins, also a blank; a placeholder is none.
     Then the environment, the user's store and ``~/.env``. Never a project's
-    file: one could name the host that gets the user's key. If the server's main
-    key itself (``key``, by default the one its lookup fills) is from a project's
-    file, it is the other way round: the user's stored values are not for that
-    server, and only that project's files are asked. What the user exported counts
-    in any case, since the child inherits it.
-    Raises :class:`CredentialUnavailableError` when a store cannot be read and the
-    variable is required, or the server has no main key whose lookup would say so.
+    file: one could name the host that gets the user's key. If a project's file
+    decides about the server, or its main key (``key``, by default the one its
+    lookup fills) is from one, it is the other way round: the user's stored values
+    are not for that server, and only that project's files are asked. What the user
+    exported counts in any case, since the child inherits it.
+
+    An optional value that cannot be had is left out, with a warning. Raises
+    :class:`CredentialUnavailableError` for a required one, and if the store cannot
+    be read and the server has no main key whose lookup would say so.
     """
     run = config.config
     if not config.further_vars or not isinstance(run, LocalMcpServerConfig):
@@ -1592,7 +1620,7 @@ def fill_further_vars(
     from pmcp.manifest.loader import _shipped_manifest_entries, is_usable_config_value
 
     env, sources = {**(run.env or {})}, {**config.credential_sources}
-    projects = _key_from_project(config, key)
+    projects = _from_project(config, key)
     has_key = "env_var" in _shipped_manifest_entries().get(config.name, {})
     for name, required in config.further_vars.items():
         if was_looked_up(config, name):
@@ -1607,23 +1635,34 @@ def fill_further_vars(
             if projects and not exported:
                 root = resolve_project_root(project_root)
                 value = credential_value_sourced(name, environ=False, root=root)
-        except CredentialUnavailableError:
-            if required or not has_key:
+            if value is None or not (exported or required is not None):
+                continue
+            only = LocalMcpServerConfig(command=run.command, env={name: str(value)})
+            found = {"config": only, "credential_sources": {name: value.source}}
+            reason = _static_reference_failure(config.model_copy(update=found))
+            if reason is not None and not required:
+                raise CredentialUnavailableError(reason)
+        except CredentialUnavailableError as exc:
+            unknown = exc.reason == STORE_UNREADABLE and not has_key
+            if required or (required is False and unknown):
                 raise
+            if required is False:
+                text = f"Server '{config.name}' does not get {name}: {exc}"
+                _report_unusable(text, text)
             continue
-        if value is not None and (exported or required is not None):
-            env[name], sources[name] = str(value), value.source
+        env[name], sources[name] = str(value), value.source
     config.config = run.model_copy()
     config.config.env = env or None
     config.credential_sources = sources
 
 
-def _key_from_project(config: ResolvedServerConfig, key: str | None = None) -> bool:
-    """Is the main key from a project's file? Then its further ones are, too."""
+def _from_project(config: ResolvedServerConfig, key: str | None = None) -> bool:
+    """Does a project's file decide about the server, or is its main key from one?
+    Then its further values are, too."""
     if key is None and config.credential_lookup is not None:
         key = config.credential_lookup.fills[0]
     kind = config.credential_sources.get(key or "")
-    return kind in ("project_files", "auth_connect_project")
+    return config.project_decides or kind in ("project_files", "auth_connect_project")
 
 
 def was_looked_up(config: ResolvedServerConfig, name: str) -> bool:
@@ -1645,9 +1684,12 @@ def missing_vars(config: ResolvedServerConfig) -> list[str]:
     ]
 
 
-def store_var_command(config: ResolvedServerConfig, name: str) -> str:
-    """What the user runs so that ``config`` gets its further variable ``name``."""
-    scope = "project" if _key_from_project(config) else "user"
+def store_var_command(
+    config: ResolvedServerConfig, name: str, key: str | None = None
+) -> str:
+    """What the user runs so that ``config`` gets its further variable ``name``.
+    ``key``: as for :func:`fill_further_vars`."""
+    scope = "project" if _from_project(config, key) else "user"
     return f"pmcp secrets set {name} --scope {scope}"
 
 
@@ -2022,6 +2064,9 @@ def load_configs(
                     listed, normalized, entry, merge_sources, fills
                 )
                 entry.further_vars = _further_vars_of(listed, local_merged)
+                entry.project_decides = _project_decides(
+                    listed, config, local_merged, source, merge_sources
+                )
                 if entry.credential_unavailable is None:
                     try:
                         fill_further_vars(entry, project_root)
@@ -2701,6 +2746,7 @@ def _manifest_server_to_config(
         withheld_env=withheld_env_vars(server, server.command, server.args),
         found=found_keys is not None,
         further_vars={**server.further_vars},
+        project_decides="project_overlay" in server.extra_env_sources.values(),
         key_argument=_key_argument(server, server.args),
     )
     fill_further_vars(resolved, project_root)

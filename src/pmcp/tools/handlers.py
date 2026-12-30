@@ -165,6 +165,7 @@ from pmcp.validation import (
     discovered_env_var_allowed,
     discovered_env_var_refusal_reason,
     env_var_allowed,
+    is_address_name,
     is_credential_shaped,
     is_valid_package_name,
     is_valid_package_version,
@@ -633,7 +634,8 @@ def _looked_up_differently(
     lookup = config.credential_lookup
     if lookup is None:
         # Given a credential, but not under which keys it was looked up.
-        return bool(config.credential_sources) and not config.resolve_secret_refs
+        given = config.credential_sources.keys() - config.further_vars.keys()
+        return bool(given) and not config.resolve_secret_refs
     if entry is None or entry.env_var is None:
         return False
     if tuple(credential_lookup_keys(entry)) != lookup.keys:
@@ -7757,7 +7759,8 @@ class GatewayTools:
                 auth_mode="api_key",
                 auth_methods=self._auth_methods_for_server(server_name),
                 auth_state="missing_auth",
-                next_step=f"gateway.auth_connect(server_name='{server_name}')",
+                next_step=e.next_step
+                or f"gateway.auth_connect(server_name='{server_name}')",
                 auth_metadata=self._auth_metadata_for_server(server_config),
             )
 
@@ -8293,12 +8296,16 @@ class GatewayTools:
         decide who gets the user's keys, so only the user sets it.
         """
         further = server.further_vars if server is not None else {}
+
+        def is_key(name: str) -> bool:
+            return is_credential_shaped(name) or name.endswith("_PASS")
+
         by_hand = (
             f"Ask the user to run `pmcp secrets set {env_var} --scope user` in their "
             "own terminal."
         )
         if env_var in further:
-            if not is_credential_shaped(env_var):
+            if not is_key(env_var):
                 return (
                     f"{env_var} is not a key, so pmcp does not take it here. {by_hand}"
                 )
@@ -8307,10 +8314,8 @@ class GatewayTools:
                     f"{env_var} is read from the user's own store only: call "
                     "gateway.auth_connect again with scope='user'."
                 )
-        elif env_var == storage_key and not (
-            is_credential_shaped(env_var) or env_var.endswith("_ID")
-        ):
-            for name in further:
+        elif env_var == storage_key and is_address_name(env_var):
+            for name in filter(is_key, further):
                 if self._check_api_key_available(name):
                     return (
                         f"{env_var} decides where {name} is sent, which is already "

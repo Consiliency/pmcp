@@ -37,11 +37,13 @@ from pmcp.config.loader import (
     fill_further_vars,
     manifest_auth_check,
     missing_vars,
+    store_var_command,
 )
 from pmcp.credential_state import CredentialUnavailableError
 from pmcp.manifest.environment import Platform
 from pmcp.secret_refs import (
     SpawnSecrets,
+    apply_overlay,
     require_resolved,
     resolve_spawn_env,
     static_failure,
@@ -253,8 +255,15 @@ class InstallError(Exception):
 class MissingApiKeyError(Exception):
     """API key required but not set."""
 
-    def __init__(self, env_var: str, env_instructions: str, env_path: Path):
+    def __init__(
+        self,
+        env_var: str,
+        env_instructions: str,
+        env_path: Path,
+        next_step: str | None = None,
+    ):
         self.env_var = env_var
+        self.next_step = next_step
         self.env_instructions = env_instructions
         self.env_path = env_path
         super().__init__(
@@ -998,19 +1007,15 @@ def build_install_child_env(
     call omits it.
     """
     spawn = _install_spawn_config(server_config, project_root)
-    own_env = (
-        dict(spawn.config.env or {})
-        if isinstance(spawn.config, LocalMcpServerConfig)
-        else {}
-    )
     # ``secrets``: the values its references resolved to
     # (:func:`resolve_install_secrets`, awaited before the spawn). A reference
     # due for resolution with no resolved value fails CLOSED
     # (``resolution_required``): the child never gets the literal reference.
-    own_env.update(
+    own_env = apply_overlay(
+        getattr(spawn.config, "env", None),
         require_resolved(
             spawn, None if secrets is None else SpawnSecrets(dict(secrets))
-        )
+        ),
     )
     # Inherit the gateway env minus PMCP-managed secrets (no cross-server bleed),
     # then apply this server's own resolved credential.
@@ -1083,6 +1088,7 @@ def _install_spawn_config(
         ),
         found=found_keys is not None,
         further_vars={**server_config.further_vars},
+        project_decides="project_overlay" in server_config.extra_env_sources.values(),
     )
     fill_further_vars(spawn, project_root, env_var)
     if looked_up:
@@ -1121,11 +1127,14 @@ async def check_api_key(
     _check_main_key(server_config, project_root)
     if not any(server_config.further_vars.values()):
         return
-    if missing := missing_vars(_install_spawn_config(server_config, project_root)):
+    spawn = _install_spawn_config(server_config, project_root)
+    if missing := missing_vars(spawn):
+        command = store_var_command(spawn, missing[0], server_config.env_var)
         raise MissingApiKeyError(
             env_var=missing[0],
             env_instructions=server_config.env_instructions or f"Set {missing[0]}",
             env_path=resolve_scope_path("user"),
+            next_step=f"Ask the user to run: {command}",
         )
 
 

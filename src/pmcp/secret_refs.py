@@ -992,7 +992,9 @@ async def resolve_spawn_env(
     """Resolve ``config``'s plan into a fresh ``key -> value`` overlay.
 
     Total time is bounded (``timeout``, 20 s by default, semaphore waits
-    included). Typed failures propagate; nothing partial is returned.
+    included). Typed failures propagate; nothing partial is returned. Only an
+    optional further variable of the catalog's is ``""`` then, which no
+    reference resolves to: :func:`apply_overlay` leaves it out.
     """
     plan = spawn_plan(config)
     if plan.empty:
@@ -1011,6 +1013,13 @@ async def resolve_spawn_env(
     results = await asyncio.gather(*(one(key) for key in keys))
     overlay: dict[str, str] = {}
     for key, (value, reason) in zip(keys, results):
+        if reason is not None and config.further_vars.get(key) is False:
+            logger.warning(
+                f"Server '{config.name}' does not get {key}: "
+                f"credential_unavailable ({reason})"
+            )
+            overlay[key] = ""
+            continue
         if reason is not None:
             overlay.clear()
             raise CredentialUnavailableError(reason)
@@ -1021,10 +1030,10 @@ async def resolve_spawn_env(
 def apply_overlay(
     env: Mapping[str, str] | None, overlay: Mapping[str, str]
 ) -> dict[str, str]:
-    """A fresh dict: ``env`` with each resolved key replaced by its value."""
-    merged = dict(env or {})
-    merged.update(overlay)
-    return merged
+    """A fresh dict: ``env`` with each resolved key replaced by its value, and
+    without a key that has none."""
+    merged = {**(env or {}), **overlay}
+    return {key: value for key, value in merged.items() if overlay.get(key) != ""}
 
 
 def require_resolved(

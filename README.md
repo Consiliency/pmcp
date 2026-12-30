@@ -2626,19 +2626,21 @@ pmcp secrets set SLACK_TEAM_ID --scope user
 - PMCP takes the value from its environment, the user store or `~/.env`, and gives it to that
   server only. A value in the `env` of your own entry wins.
 - It does not take one from a project's `.env` or `.env.pmcp`, which could otherwise name the
-  address that gets your key. If the server's main variable (its `env_var`) itself comes from the
-  project's files, it is the other way round: the server gets the project's values, and not the
-  ones in your store.
+  address that gets your key. It is the other way round if the project says where the server
+  connects: its main variable (its `env_var`) comes from the project's files, or a project's
+  `.mcp.json` or overlay sets a variable, other arguments or a `cwd` for it. The server then gets
+  the project's values, and not the ones in your store.
 - Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
   `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
   does not start, and the answer, `pmcp secrets check` and `pmcp doctor` name it. A missing
-  optional one never stops a server.
+  optional one never stops a server. One whose `op://` reference cannot be resolved is left out,
+  with a warning in the log.
 - An entry of your own with the name of a catalog server gets the stored values if it runs the
   same package. If it runs another program, it gets only what you export.
 - `gateway.auth_connect` stores a further variable only if it is a key, such as
   `GRAFANA_SERVICE_ACCOUNT_TOKEN`, and only in the user scope. Set an address, a name or an ID with
-  the command above. While such a variable is set, `gateway.auth_connect` does not change the
-  address in the server's main variable either.
+  the command above. While a further key or password is set, `gateway.auth_connect` does not change
+  the address in the server's main variable either.
 
 For service users, `~/.config/pmcp/pmcp.env` is ideal for shared tokens used by all sessions.
 
