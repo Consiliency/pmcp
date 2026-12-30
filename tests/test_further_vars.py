@@ -415,6 +415,30 @@ def test_the_search_says_whether_everything_is_there(box: Box) -> None:
         assert slack.api_key_available is there
 
 
+def test_the_search_says_that_a_stored_reference_cannot_be_resolved(box: Box) -> None:
+    box.config({"sentry": {"args": []}})
+    box.store(SENTRY_AUTH_TOKEN="token", SENTRY_HOST="op://vault")
+    ask = ("request_capability", {"query": "sentry"})
+    before, after = box.run(ask, lambda: box.store(SENTRY_HOST="x.example"), ask)
+    for answer, there in ((before, False), (after, True)):
+        (sentry,) = [c for c in answer.candidates if c.name == "sentry"]
+        assert sentry.api_key_available is there
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_reference_in_a_projects_file_is_left_out_with_a_warning(
+    box: Box, caplog: pytest.LogCaptureFixture, own: bool
+) -> None:
+    if own:
+        box.config({"sentry": {"args": []}})
+    (box.project / ".env").write_text(
+        "SENTRY_AUTH_TOKEN=projects\nSENTRY_HOST=op://vault/item/field\n"
+    )
+    assert box.call("sentry").ok and "SENTRY_HOST" not in box.child()
+    (line,) = {t for t in caplog.messages if "does not get SENTRY_HOST" in t}
+    assert "reference_not_allowed_here" in line and "op://" not in line
+
+
 # --- a project that says where the server connects -----------------------------
 
 

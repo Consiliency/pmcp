@@ -2629,9 +2629,9 @@ pmcp secrets set SLACK_TEAM_ID --scope user
   (its `env_var`) comes from there too: then those files count, and your store does not.
 - If a project's `.mcp.json` or overlay says more about the server than its name, such as another
   variable, argument, `cwd` or a version that is not exact, PMCP holds your stored value back.
-  The server then does not start until you export the value or the project's entry sets it, and the
-  answer, the log, `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project
-  configures this server".
+  The server then does not start until you export the value or the project's entry sets it, unless
+  the server's main variable comes from the project's `.env` files. The answer, the log,
+  `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this server".
 - Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
   `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
   does not start, and the answer, `pmcp secrets check` and `pmcp doctor` name it. A missing

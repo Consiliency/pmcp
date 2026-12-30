@@ -5058,10 +5058,10 @@ class GatewayTools:
         if server is None or not has_further_vars(server_name):
             return True
         try:
-            return not missing_vars(
-                configured.get(server_name)
-                or manifest_server_to_config(server, self._project_root)
+            config = configured.get(server_name) or manifest_server_to_config(
+                server, self._project_root
             )
+            return config.credential_unavailable is None and not missing_vars(config)
         except CredentialUnavailableError:
             return False
 

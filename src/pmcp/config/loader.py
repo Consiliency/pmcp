@@ -1640,8 +1640,8 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
 
     Raises :class:`CredentialUnavailableError` for a value that cannot be had. Only
     left out, with a warning, is an optional one that is a reference where none is
-    resolved (exported, ``~/.env``), or that may be in an unreadable store beside a
-    main key from elsewhere.
+    resolved (exported, ``~/.env``, a project's file), or that may be in an
+    unreadable store beside a main key from elsewhere.
     """
     run = config.config
     if not config.further_vars or not isinstance(run, LocalMcpServerConfig):
@@ -1677,7 +1677,7 @@ def fill_further_vars(config: ResolvedServerConfig, project_root: Path | None) -
             value = credential_value_sourced(
                 name, environ=not projects, startup_files=projects, root=project_root
             )
-            if exported and is_reference_shaped(value):
+            if (exported or projects) and is_reference_shaped(value):
                 raise CredentialUnavailableError(REFERENCE_NOT_ALLOWED_HERE)
         except CredentialUnavailableError as exc:
             unread = exc.reason == STORE_UNREADABLE
