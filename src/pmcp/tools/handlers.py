@@ -106,6 +106,7 @@ from pmcp.config.loader import (
     resolve_startup_configs,
     set_startup_policy,
     has_further_vars,
+    lacking_var,
     missing_vars,
     summarize_startup_resolution,
     var_hint,
@@ -2609,6 +2610,9 @@ class GatewayTools:
                 requires_api_key, env_var, env_instructions = (
                     self._get_server_env_metadata(name, manifest, configured_servers)
                 )
+                lacks = self._lacking_var(name, configured_servers)
+                if lacks is not None:
+                    env_var, env_instructions = lacks
                 off = self._server_off(name, configured_servers)
                 held = self._held_entry(name, configured_servers) is not None
                 startable = off is None and not held
@@ -2617,7 +2621,8 @@ class GatewayTools:
                     candidate_type="server",
                     relevance_score=min(1.0, score),
                     requires_api_key=requires_api_key,
-                    api_key_available=self._has_keys(name, env_var, configured_servers),
+                    api_key_available=lacks is None
+                    and self._has_keys(name, env_var, configured_servers),
                     env_var=env_var,
                     env_instructions=env_instructions,
                     is_running=name in running_servers,
@@ -2625,7 +2630,9 @@ class GatewayTools:
                     provisionable=startable,
                     provision_tool="gateway.provision" if startable else None,
                     request_capability_tool="gateway.request_capability",
-                    auth_tool="gateway.auth_connect" if startable else None,
+                    auth_tool="gateway.auth_connect"
+                    if startable and lacks is None
+                    else None,
                     needs_user_approval=off is not None,
                     approve_command=off and off.approve_command,
                     **manifest_candidate_fields(server),
@@ -4321,9 +4328,7 @@ class GatewayTools:
                         == StartupSkipReason.MISSING_AUTH.value
                     ):
                         info.auth_methods = self._auth_methods_for_server(status.name)
-                        info.next_step = (
-                            f"gateway.auth_connect(server_name='{status.name}')"
-                        )
+                        info.next_step = self._missing_auth_step(status.name)
             observed, observed_step = info.auth_state, info.next_step
             if status.last_error:
                 auth_challenge = self._auth_challenge_from_message(status.last_error)
@@ -4373,9 +4378,7 @@ class GatewayTools:
                         == StartupSkipReason.MISSING_AUTH.value
                     ):
                         info.auth_methods = self._auth_methods_for_server(prov_name)
-                        info.next_step = (
-                            f"gateway.auth_connect(server_name='{prov_name}')"
-                        )
+                        info.next_step = self._missing_auth_step(prov_name)
             servers.append(info)
             known_names.add(prov_name)
 
@@ -4419,7 +4422,7 @@ class GatewayTools:
                         else "none",
                     ),
                     next_step=(
-                        f"gateway.auth_connect(server_name='{name}')"
+                        self._missing_auth_step(name)
                         if observation.startup_skip_reason
                         == StartupSkipReason.MISSING_AUTH.value
                         else None
@@ -4548,7 +4551,8 @@ class GatewayTools:
         )
         observations = build_startup_observation_snapshot(resolution)
         # The first of a name wins, as at startup.
-        configured_sources = {c.name: c.source for c in reversed(configured)}
+        by_name = {c.name: c for c in reversed(configured)}
+        configured_sources = {name: c.source for name, c in by_name.items()}
         source_paths = self._config_source_paths_by_server()
         health_by_name = {
             server.name: server for server in (await self.health()).servers
@@ -4612,6 +4616,10 @@ class GatewayTools:
                 diagnostics.append(skip_reason)
             if observation and isinstance(observation.remedy, ServerOff):
                 diagnostics.append(observation.remedy)
+            if skip_reason == StartupSkipReason.MISSING_AUTH.value and (
+                lacks := self._lacking_var(name, by_name)
+            ):
+                diagnostics.append(lacks[1])
             if credential_reason in HELD_NAME_REASONS:
                 diagnostics.append(next_step_for(credential_reason) or "")
             refused = refused_auth_checks.get(name)
@@ -5069,6 +5077,64 @@ class GatewayTools:
             return config.credential_unavailable is None and not missing_vars(config)
         except CredentialUnavailableError:
             return False
+
+    def _lacking_var(
+        self, server_name: str, configured: Mapping[str, ResolvedServerConfig]
+    ) -> tuple[str, str] | None:
+        """The further variable a server lacks although its own key is there, and
+        what the user does about it. Its key is not what to ask for then."""
+        server = self._read_manifest().get_server(server_name)
+        if server is None or not has_further_vars(server_name):
+            return None
+        config, reason = configured.get(server_name), None
+        try:
+            config = config or manifest_server_to_config(server, self._project_root)
+            reason = config.credential_unavailable
+        except CredentialUnavailableError as exc:
+            reason = exc.reason
+        if not self._main_key_there(server, config):
+            return None
+        return lacking_var(config, reason)
+
+    def _main_key_there(
+        self, server: ServerConfig, config: ResolvedServerConfig | None
+    ) -> bool:
+        """Is the server's own key in its entry or stored, or does it have none?"""
+        env = getattr(config and config.config, "env", None) or {}
+        return (
+            server.env_var is None
+            or is_usable_config_value(env.get(server.env_var))
+            or self._check_any_api_key_available(
+                self._auth_env_options(server.name, server.env_var)
+            )
+        )
+
+    def _missing_auth_step(self, server_name: str) -> str:
+        """What to do now about a start that was skipped for ``missing_auth``. A
+        value may have been stored since then."""
+        ask = f"gateway.auth_connect(server_name='{server_name}')"
+        server = self._read_manifest().get_server(server_name)
+        if server is None or not has_further_vars(server_name):
+            return ask
+        configured = self._load_all_configured_servers()
+        lacks = self._lacking_var(server_name, configured)
+        if lacks is not None:
+            return lacks[1]
+        try:
+            config = configured.get(server_name) or manifest_server_to_config(
+                server, self._project_root
+            )
+        except CredentialUnavailableError:
+            return ask
+        # Such a server is not asked for a main key that is there.
+        if (
+            any(server.further_vars.values())
+            and isinstance(config.config, LocalMcpServerConfig)
+            and config.credential_unavailable is None
+            and self._main_key_there(server, config)
+        ):
+            return "Nothing is missing now. Run gateway.refresh."
+        return ask
 
     def _credential_unavailable_reason(self, env_vars: list[str]) -> str | None:
         """The typed reason ``env_vars``' lookup fails with, or ``None``."""
@@ -6965,6 +7031,10 @@ class GatewayTools:
                 name_match, manifest, configured_servers
             )
             api_key_available = self._has_keys(name_match, env_var, configured_servers)
+            lacks = self._lacking_var(name_match, configured_servers)
+            if lacks is not None:
+                api_key_available = False
+                env_var, env_instructions = lacks
             candidate = CapabilityCandidate(
                 name=name_match,
                 candidate_type="server",
@@ -6994,7 +7064,9 @@ class GatewayTools:
                     f"have, call gateway.provision(server_name='{name_match}')"
                 ),
             )
-        if requires_api_key:
+        if lacks is not None:
+            msg += f" Does not start without {env_var}. {lacks[1]}"
+        elif requires_api_key:
             if api_key_available:
                 msg += f" API key ({env_var}) is already set — ready to provision."
             else:
@@ -7043,6 +7115,7 @@ class GatewayTools:
         cat_name, cat_servers = category_result
         all_candidates: list[CapabilityCandidate] = []
         held: dict[str, str] = {}
+        lacking: dict[str, str] = {}
         # Build enriched candidates for every server in the category
         for scfg in cat_servers:
             if not self._policy_manager.is_server_allowed(scfg.name):
@@ -7061,6 +7134,11 @@ class GatewayTools:
                 api_key_available = self._has_keys(
                     scfg.name, env_var, configured_servers
                 )
+                lacks = self._lacking_var(scfg.name, configured_servers)
+                if lacks is not None:
+                    api_key_available = False
+                    env_var, env_instructions = lacks
+                    lacking[scfg.name] = lacks[1]
                 category_candidate = CapabilityCandidate(
                     name=scfg.name,
                     candidate_type="server",
@@ -7100,6 +7178,8 @@ class GatewayTools:
         # Build a human-readable message grouping the three tiers
         off_names = [c.name for c in all_candidates if c.needs_user_approval]
         startable = [c for c in all_candidates if not c.needs_user_approval]
+        lacking_one = [c for c in startable if c.name in lacking]
+        startable = [c for c in startable if c.name not in lacking]
         free = [c for c in startable if not c.requires_api_key]
         key_ready = [c for c in startable if c.requires_api_key and c.api_key_available]
         key_missing = [
@@ -7107,7 +7187,7 @@ class GatewayTools:
         ]
 
         parts: list[str] = [f"{len(all_candidates)} options in '{cat_name}' category."]
-        if startable:
+        if startable or lacking_one:
             parts.append(
                 "Review and call gateway.provision(server_name='...') with your choice."
             )
@@ -7123,6 +7203,9 @@ class GatewayTools:
                 f"Requires API key (not set): {names}. "
                 "Provide the key or call gateway.auth_connect first."
             )
+        for c in lacking_one:
+            hint = lacking[c.name].removesuffix(".")
+            parts.append(f"{c.name} needs {c.env_var}. {hint}.")
         if off_names:
             parts.append(
                 f"Off until the user turns them on: {', '.join(off_names)}. For one "
@@ -7144,7 +7227,7 @@ class GatewayTools:
             recommendation=(
                 "Ask the user which of these to turn on. When they have, call "
                 "gateway.provision(server_name='<chosen>')."
-                if not startable
+                if not (startable or lacking_one)
                 else "Choose based on your needs and API key availability. "
                 "Call gateway.provision(server_name='<chosen>') to install"
                 + (" one that is on." if off_names else ".")
@@ -7202,6 +7285,10 @@ class GatewayTools:
             server_name, manifest, configured_servers
         )
         api_key_available = self._has_keys(server_name, env_var, configured_servers)
+        lacks = self._lacking_var(server_name, configured_servers)
+        if lacks is not None:
+            api_key_available = False
+            env_var, env_instructions = lacks
         return CapabilityResolution(
             status="candidates",
             message=(
@@ -8246,6 +8333,9 @@ class GatewayTools:
         )
         # Storing starts nothing, so it is allowed for a server that is off.
         off = self._server_off(server_name, configured)
+        lacks = further and self._lacking_var(
+            server_name, self._load_all_configured_servers()
+        )
         message = f"Stored credential for '{server_name}' in {parsed.scope} scope"
         next_step = f"{start_tool}(server_name='{server_name}')"
         if unused:
@@ -8263,6 +8353,9 @@ class GatewayTools:
             )
         elif off is not None:
             message += "."
+        elif lacks:
+            message += f". The server does not start without {lacks[0]}. {lacks[1]}"
+            next_step = lacks[1]
         elif env_var in (
             header_vars
             if entry and isinstance(entry.config, RemoteMcpServerConfig)

@@ -55,6 +55,7 @@ from pmcp.cli_commands.secrets import (
 )
 from pmcp.config.loader import (
     get_startup_policy,
+    is_store_hint,
     load_configs,
     set_startup_policy,
 )
@@ -1491,6 +1492,17 @@ def _is_off(answer: dict[str, object]) -> bool:
     return answer.get("refusal_reason") == ServerOff.refusal_reason
 
 
+def _lacks_further_var(server_name: str, answer: dict[str, object]) -> bool:
+    """Did the gateway refuse a server for a variable other than its own key?"""
+    from pmcp.manifest.loader import shipped_servers
+
+    names = answer.get("missing_env_vars")
+    shipped = shipped_servers().get(server_name)
+    if shipped is None or not isinstance(names, list) or not names:
+        return False
+    return names[0] in shipped.further_vars
+
+
 def _for_operator(answer: dict[str, object]) -> str:
     """A gateway answer's message, in words for the person at the terminal when
     it says that a server is off."""
@@ -1535,7 +1547,8 @@ def _redact_url_credentials(url: str) -> str:
 def _sanitize_cli_payload(value: Any) -> Any:
     """Recursively sanitize strings in CLI-visible payloads."""
     if isinstance(value, str):
-        return sanitize_auth_diagnostic(value)
+        # The redaction takes "secrets set" in pmcp's own command for a secret.
+        return value if is_store_hint(value) else sanitize_auth_diagnostic(value)
     if isinstance(value, dict):
         return {str(k): _sanitize_cli_payload(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -1609,7 +1622,7 @@ def _format_auth_evidence(
     # An entry that must be edited says so without --verbose: no other command
     # or key helps it.
     if next_step and (verbose or credential_reason in HELD_NAME_REASONS):
-        parts.append(f"next={sanitize_auth_diagnostic(str(next_step))}")
+        parts.append(f"next={_sanitize_cli_payload(str(next_step))}")
 
     return " ".join(parts)
 
@@ -4278,7 +4291,12 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
                 # The gateway did not get as far as asking for a key.
                 report["provision"] = first
                 raise RuntimeError(f"No credential was stored. {_for_operator(first)}")
-            if not (first.get("needs_api_key") or first.get("auth_required")):
+            lacks = _lacks_further_var(server_name, first)
+            if lacks and not args.env_var:
+                # Its key is there: what is typed now would replace that one.
+                report["provision"] = first
+                raise RuntimeError(f"No credential was stored. {first.get('message')}")
+            if not (lacks or first.get("needs_api_key") or first.get("auth_required")):
                 if args.json:
                     print(json.dumps(first, indent=2))
                 else:
