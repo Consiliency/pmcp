@@ -1647,7 +1647,8 @@ def fill_further_vars(
             if required or (required is False and unknown):
                 raise
             if required is False:
-                text = f"Server '{config.name}' does not get {name}: {exc}"
+                why = f"credential_unavailable ({exc.reason})"
+                text = f"Server '{config.name}' does not get {name}: {why}"
                 _report_unusable(text, text)
             continue
         env[name], sources[name] = str(value), value.source
