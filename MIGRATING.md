@@ -202,6 +202,7 @@ asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant`
 - For the four servers with a required variable, store it after the install, such as with
   `pmcp secrets set SLACK_TEAM_ID --scope user`. A value in a project's `.env` or `.env.pmcp`
   counts only if the server's main variable is in there too, and then your stored one does not.
+  While it is missing, `pmcp auth connect slack` names it and ends with exit status 1.
 - If a project's `.mcp.json` or overlay sets a variable, argument, `cwd` or inexact version for one
   of these servers, pmcp does not give it your stored value, and does not start it without, unless
   the server's main variable comes from the project's `.env` files. Export the value, or set it in
@@ -254,7 +255,7 @@ systemctl --user edit pmcp    # Environment=PMCP_SKILLS_FIRST_PARTY_SHA256=<prin
 systemctl --user restart pmcp
 ```
 
-For 6.0.0 it prints `dd03daced94b0eddb568b854052577abb187ab0f6aee2ea6c7e837b5b06f4fa1`.
+For 6.0.0 it prints `1b1d6bf2441e00d647b1c19a45769cbe0249b3772b520fd8f64c97f56804c136`.
 
 **How to verify.** On the modern streamable HTTP route, `skills/list` lists the packaged
 `gateway-health` skill. An empty list usually means that the pin does not match the installed

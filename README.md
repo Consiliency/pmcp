@@ -2669,7 +2669,7 @@ pmcp secrets set SLACK_TEAM_ID --scope user
   `pmcp secrets check` and `pmcp doctor` say "stored, not used: a project configures this server".
 - Four are required: `SLACK_TEAM_ID` (`slack`), `AWS_SECRET_ACCESS_KEY` (`aws-kb-retrieval`),
   `PLANE_WORKSPACE_SLUG` (`plane`) and `ES_URL` (`elasticsearch`). Without its variable the server
-  does not start, and the answer, `pmcp secrets check` and `pmcp doctor` name it. A missing
+  does not start, and the answer, `pmcp secrets check`, `pmcp doctor` and `pmcp auth connect` name it. A missing
   optional one never stops a server, but one you stored as an `op://` reference that cannot be
   resolved does, and the answer names it. PMCP does not resolve one that is exported or in
   `~/.env`: if the variable is optional, the server starts and the log has a warning.

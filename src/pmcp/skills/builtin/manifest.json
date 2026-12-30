@@ -24,8 +24,8 @@
         },
         {
           "uri": "skill://pmcp/gateway-health/references/health-fields.md",
-          "size": 3157,
-          "digest": "sha256:4fe06efc3b0daee65d80b69fb221a3cde96efead4cd86e6b822fd8f56932d7d3",
+          "size": 3386,
+          "digest": "sha256:482f4648550aa2c23d6a47b79a4a1b022d67c739a2b149cce02f4a435bed1fbd",
           "mimeType": "text/markdown",
           "representation": "text"
         }
