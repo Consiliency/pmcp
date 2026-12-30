@@ -652,9 +652,10 @@ keeps its command. A `linear` entry without a `command` or `url`
   ```
 
   You can also export them in the environment pmcp starts from, or set them in the
-  `env` of the server's entry in your MCP config. They do not reach the server from
-  pmcp's secret store, `~/.env` or a project's `.env` files. Do not put them in the
-  secret store: a name in there is held back even when it is also exported.
+  `env` of the server's entry in your MCP config. In 5.0.0 they do not reach the server
+  from pmcp's secret store, `~/.env` or a project's `.env` files. Do not put them in the
+  secret store: 5.0.0 holds a name in there back even when it is also exported. (A
+  [later version](#catalog-servers-get-more-of-your-stored-values) passes them on.)
 - **Policy:** if your policy denies one of the old packages, add its new name from
   the table to `packages.denylist` in your [policy file](#which-policy-file-pmcp-uses). A pattern such as `@modelcontextprotocol/*` no
   longer covers `sentry` or `linear`. `linear` runs no package now, so deny it by
@@ -2433,6 +2434,66 @@ A program that checks both `ok` and `result.isError` works with both versions.
 
 **How to verify.** Call a tool in a way that makes it fail, for example to read a file that does
 not exist. The answer has `ok: false`, the tool's message in `result`, and `isError: true` around it.
+
+### Catalog servers get more of your stored values
+
+**Am I affected?** You are if you use one of the servers in the table, or have an entry of your own
+with its name in an MCP config, and one of the variables is in pmcp's user store or in `~/.env`. For
+`slack`, `aws-kb-retrieval`, `plane` and `elasticsearch`, you are also if you never set the second
+variable.
+
+**What changed.** 5.0.0 passed one variable to each server and held back the others that were in the
+store, even when you had exported them too. Now the server gets each variable that its entry lists,
+from pmcp's environment, its user store or `~/.env`.
+
+| Server | Variables it now gets as well |
+|---|---|
+| `argocd` | `ARGOCD_API_TOKEN` |
+| `aws-kb-retrieval` | `AWS_SECRET_ACCESS_KEY` (required), `AWS_REGION` |
+| `brightdata` | `BROWSER_ZONE`, `SERP_ZONE`, `RATE_LIMIT` |
+| `browserbase` | `BROWSERBASE_PROJECT_ID`, `GEMINI_API_KEY` |
+| `chroma` | `CHROMA_CLIENT_TYPE`, `CHROMA_DATA_DIR`, `CHROMA_API_KEY`, `CHROMA_TENANT`, `CHROMA_DATABASE` |
+| `clickhouse` | `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`, `CLICKHOUSE_PORT` |
+| `clickup` | `CLICKUP_TEAM_ID`, `CLICKUP_MCP_LICENSE_KEY` |
+| `confluence` | `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL` |
+| `dbt` | `DBT_TOKEN`, `DBT_PROD_ENV_ID` |
+| `elasticsearch` | `ES_URL` (required) |
+| `excel` | `EXCEL_FILES_PATH` |
+| `grafana` | `GRAFANA_SERVICE_ACCOUNT_TOKEN` |
+| `home-assistant` | `HA_URL` |
+| `jira` | `ATLASSIAN_SITE_NAME`, `ATLASSIAN_USER_EMAIL` |
+| `meilisearch` | `MEILI_MASTER_KEY` |
+| `mongodb` | `MDB_MCP_API_CLIENT_ID`, `MDB_MCP_API_CLIENT_SECRET` |
+| `mux` | `MUX_TOKEN_SECRET` |
+| `mysql` | `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASS`, `MYSQL_DB` |
+| `neo4j` | `NEO4J_USERNAME`, `NEO4J_PASSWORD` |
+| `plane` | `PLANE_WORKSPACE_SLUG` (required) |
+| `qdrant` | `QDRANT_API_KEY`, `COLLECTION_NAME` |
+| `sentry` | `SENTRY_HOST` |
+| `slack` | `SLACK_TEAM_ID` (required) |
+| `snowflake` | `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PASSWORD`, `SERVICE_CONFIG_FILE` |
+| `tailscale` | `TAILSCALE_TAILNET` |
+| `telnyx` | `TELNYX_PUBLIC_KEY`, `TELNYX_CLIENT_ID`, `TELNYX_CLIENT_SECRET` |
+| `xero` | `XERO_CLIENT_SECRET` |
+
+The ones marked "required" stop the start when they are missing. A server that is off until you
+allow it stays off. These need no approval, so an agent can start them with the new values without
+asking you: `aws-kb-retrieval`, `clickhouse`, `elasticsearch`, `mysql`, `qdrant` and `tailscale`.
+
+**What to do.**
+
+- Look which of these names you have, with `pmcp doctor`, and remove a value that is not meant for
+  the server. A value in the `env` of your own entry wins over the stored one, also an empty one.
+- For the four servers with a required variable, store it, such as with
+  `pmcp secrets set SLACK_TEAM_ID --scope user`. A value in a project's `.env` or `.env.pmcp`
+  counts only if the server's main variable is in there too.
+- If you exported a variable because the store did not work, you can now store it instead.
+- If an agent of yours sets addresses such as `GRAFANA_URL` or `MYSQL_HOST` with
+  `gateway.auth_connect`, set them yourself: it refuses them once the server's token or password is
+  set.
+
+**How to verify.** `pmcp doctor` lists where each of these values comes from, and warns about a
+required one that is missing.
 
 ## Rolling back to 4.0.1
 

@@ -116,6 +116,10 @@ my-server:
   # up or asks for the generic name, and the server does not inherit it: another
   # service's key may be stored or exported under it.
   # env_var_generic: true
+  # Optional: other variables that the package reads. pmcp looks them up in the
+  # user's store and passes them to this server only. "required" only if the
+  # server cannot work without it and has no other way to get it:
+  # further_vars: {MY_SERVER_URL: required, MY_SERVER_REGION: optional}
   env_instructions: "Get your API key from https://..."
   # Optional: names of extra_env variables whose presence (e.g. a self-hosted
   # base URL) makes the credential above unnecessary. Both parties must act —
