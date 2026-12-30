@@ -1676,8 +1676,13 @@ def test_a_failed_invoke_reports_the_rejection(
     tools._ensure_server_for_tool = connected  # type: ignore[method-assign]
     out = _run(tools.invoke({"tool_id": "svc::t", "arguments": {}}))
     assert not out.ok
-    assert out.auth_state == ("credential_rejected" if rejected else "none")
-    assert ("restart_server" in (out.next_step or "")) is rejected
+    # An answer of the tool itself says nothing about the key: "file not found"
+    # must not ask the user to replace it.
+    reported = rejected and error is not None
+    assert out.auth_state == ("credential_rejected" if reported else "none")
+    assert ("restart_server" in (out.next_step or "")) is reported
+    event = tools._audit_events[-1]
+    assert event.auth_event == ("credential_rejected" if reported else None)
 
 
 def test_config_status_lists_the_typed_refusal(

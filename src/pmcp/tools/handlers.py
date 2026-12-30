@@ -1769,9 +1769,10 @@ class GatewayTools:
             # it any more: there is nothing left to be rejected.
             self._client_manager.forget_credential(name)
             return
-        if (invoked and output.ok) or not self._rejection_outranks(
-            name, output.auth_state
-        ):
+        # The tool answered. If it failed, that need not be about the key, and the
+        # rejection is from an earlier start: it does not explain this answer.
+        answered = invoked and (output.ok or output.result is not None)
+        if answered or not self._rejection_outranks(name, output.auth_state):
             return
         output.auth_state = "credential_rejected"
         output.next_step = self._credential_rejected_next_step(name)

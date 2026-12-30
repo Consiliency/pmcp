@@ -151,14 +151,14 @@ class TestCallTool:
     ) -> None:
         """No schema to validate against for an unknown tool; the original
         body's `Unknown tool` ValueError still surfaces as a caught error
-        result (preserving 1.x behaviour: call_tool itself never raises)."""
+        result, flagged isError (call_tool itself never raises)."""
         assert server._server is not None
         entry = server._server.get_request_handler("tools/call")
         assert entry is not None
         params = CallToolRequestParams(name="gateway.does_not_exist", arguments={})
         result = await entry.handler(_make_ctx(), params)
         assert isinstance(result, CallToolResult)
-        assert result.is_error is False  # unchanged 1.x behaviour: not flagged isError
+        assert result.is_error is True  # a failed call, though not a schema error
         assert "Unknown tool" in result.content[0].text  # type: ignore[union-attr]
 
 
