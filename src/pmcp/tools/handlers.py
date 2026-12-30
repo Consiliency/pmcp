@@ -138,6 +138,7 @@ from pmcp.env_store import (
     credential_layers,
     credential_unavailable_reason,
     credential_value,
+    download_env,
     package_key_values,
     env_origin,
     publish_auth_connect_value,
@@ -148,7 +149,6 @@ from pmcp.env_store import (
     scope_store_name,
     set_env_value,
     store_refusal,
-    update_check_env,
     validate_env_entry,
 )
 from pmcp.feedback_egress import (
@@ -250,7 +250,7 @@ from pmcp.remote_auth import (
     collect_remote_header_env_vars,
     resolve_remote_headers,
 )
-from pmcp.uv_command import is_version, uvx_run_args
+from pmcp.uv_command import is_version, uvx_download_args, uvx_run_args
 from pmcp.types import (
     ArgInfo,
     AuthState,
@@ -334,6 +334,7 @@ from pmcp.manifest.loader import (
     Manifest,
     ServerConfig,
     child_credential_names,
+    named_variables,
     credential_lookup_keys,
     credential_name,
     credential_storage_key,
@@ -8575,12 +8576,10 @@ class GatewayTools:
     async def update_server(self, input_data: dict[str, Any]) -> UpdateServerOutput:
         """gateway.update_server - Update a subordinate MCP package and restart it.
 
-        The probe tries out the newest version with made-up values in place of
-        the server's own keys (``env_store.update_check_env``); only the restart
-        gives it the real ones. The probe can tell that the package was fetched
-        and that its program loads. A program that stops may do so only because
-        its key is made up: then a second command, which runs nothing of the
-        package, tells whether the download worked, and the restart decides.
+        A server that has variables of its own, such as a key, is not run by the
+        probe: that only downloads the newest version, without those variables
+        (``env_store.download_env``), and the restart is its first start. Any
+        other server's program is run once with ``--help``.
 
         The probe below is a 60-second await, and the config is re-resolved
         after it before anything restarts. Two DIFFERENT things happen to the
@@ -8788,18 +8787,29 @@ class GatewayTools:
                 ),
             )
 
-        #: Fetches what `update_cmd` does, and runs only `node` or `python`.
-        fetch_cmd: list[str] | None = None
-        #: The new version was fetched, and whether it works could not be told.
-        unclear = False
+        # A server with variables of its own is not tried out: its program might
+        # stop, or wait, only because they are missing, and is restarted whether
+        # it does or not. Its package is downloaded, and only `node` or `python`
+        # runs with it.
+        own_env = getattr(resolved_config.config, "env", None)
+        listed = self._read_manifest().get_server(server_name)
+        named = named_variables(listed) if listed is not None else set()
+        env_file = is_uvx and (
+            "UV_ENV_FILE" in os.environ
+            or any(arg.split("=")[0] == "--env-file" for arg in uvx_args)
+        )
+        only_download = bool(
+            own_env or named or resolved_config.credential_lookup or env_file
+        )
         if package_type == "npm":
             latest = f"{package_name}@latest"
-            fetch_cmd = ["npx", "-y", "-p", latest, "node", "--version"]
             # `npx -p <package> <command>`: keep both. npx cannot choose for
             # itself when the package has several executables, or one that is
             # not named after it.
             run = npx_selected_command(args) if command == "npx" else None
-            if run is None:
+            if only_download:
+                update_cmd = ["npx", "-y", "-p", latest, "node", "--version"]
+            elif run is None:
                 update_cmd = ["npx", "-y", latest, "--help"]
             else:
                 update_cmd = ["npx", "-y", "-p", latest, run, "--help"]
@@ -8811,27 +8821,22 @@ class GatewayTools:
             # As the entry starts it: `--with`, `--python` or `--from` decide
             # whether it runs at all. uvx refuses a second `--refresh`.
             refresh = ["--refresh"] if "--refresh" not in uvx_args else []
-            update_cmd = ["uvx", *refresh, *uvx_args, "--help"]
-            options = [arg for arg in uvx_args[:-1] if arg != "--"]
-            if not any(arg.split("=")[0] == "--from" for arg in options):
-                options += ["--from", uvx_args[-1]]
-            fetch_cmd = ["uvx", *refresh, *options, "python", "--version"]
+            update_cmd = (
+                ["uvx", *refresh, *uvx_download_args(uvx_args)]
+                if only_download
+                else ["uvx", *refresh, *uvx_args, "--help"]
+            )
+        elif only_download:
+            update_cmd = ["uvx", "--refresh", *uvx_download_args([package_name])]
         else:
             update_cmd = ["uvx", "--refresh", package_name, "--help"]
-            fetch_cmd = ["uvx", "--refresh", "--from", package_name]
-            fetch_cmd += ["python", "--version"]
 
         try:
-            # The probe runs the newest version, which nobody has seen, so it gets
-            # made-up values in place of this server's keys
-            # (`env_store.update_check_env`). Made up, not left out:
-            # ``@brightdata/mcp`` throws at load without its key.
-            #
-            # References are resolved all the same (Consiliency/pmcp#487 plan
-            # 3.5), to be replaced: one that cannot be would stop the restart
-            # below, so nothing is fetched for it. resolved_config.config.env is
-            # never mutated, so the post-probe check below still compares
-            # reference strings.
+            # References are resolved for the package managers' settings, and to
+            # leave out copies (Consiliency/pmcp#487 plan 3.5). One that cannot be
+            # would stop the restart below, so nothing is fetched for it.
+            # resolved_config.config.env is never mutated, so the post-probe check
+            # below still compares reference strings.
             try:
                 resolved_secrets = await resolve_spawn_env(resolved_config)
             except CredentialUnavailableError as exc:
@@ -8863,8 +8868,12 @@ class GatewayTools:
                     refusal_reason=refusal.refusal_reason,
                     approve_command=refusal.approve_command,
                 )
-            probe_env, made_up = update_check_env(
-                resolved_config, resolved_secrets, self._project_root
+            probe_env = (
+                download_env(
+                    resolved_config, resolved_secrets, named, self._project_root
+                )
+                if only_download
+                else sanitized_subprocess_env(None, self._project_root)
             )
             del resolved_secrets
             run_probe = self._run_update_probe_command
@@ -8872,17 +8881,6 @@ class GatewayTools:
                 # As a start does: an option may name a file or folder there.
                 run_probe = functools.partial(run_probe, cwd=server_cwd)
             ok, output = await run_probe(update_cmd, env=probe_env)
-            if not ok and made_up and fetch_cmd is not None:
-                # Did the download fail, or did the program stop, perhaps because
-                # its key is made up? This fetches the same and runs none of it.
-                ok, _version = await run_probe(fetch_cmd, env=probe_env)
-                unclear = ok
-                if unclear:
-                    logger.warning(
-                        f"The new version of '{operator_safe(server_name)}' stopped "
-                        "when it was tried out with made-up keys. It was fetched, so "
-                        "the update goes on to the restart with the real ones"
-                    )
         except (asyncio.TimeoutError, TimeoutError):
             # Both classes, though the helper normalises to the builtin: on the
             # 3.10 floor they are unrelated types, and this `except` must not
@@ -9215,12 +9213,6 @@ class GatewayTools:
                 f"({package_type}:{package_name}), but could not restart the server: "
                 f"{restart_errors.rstrip('.')}. "
             )
-            if unclear:
-                message += (
-                    "The new version had already stopped when pmcp tried it out, "
-                    "which is done without the server's real key. So pmcp could not "
-                    "tell whether the key or the version was the reason. "
-                )
             if self._client_manager.is_server_online(server_name):
                 message += (
                     "The server is still running as before the update. Retry "

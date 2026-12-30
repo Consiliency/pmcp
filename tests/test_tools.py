@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-from pmcp.env_store import MADE_UP_KEY
 from pmcp.env_store import read_env_file
 from pmcp.client.sse_limits import SseEventLimitExceeded
 from pmcp.manifest.environment import CLIInfo
@@ -5567,11 +5566,7 @@ class TestUpdateServerVersionRepair:
 
         async def _probe_that_changes_the_credential(command, env=None):
             assert env is not None
-            expected = MADE_UP_KEY if direction == "drop" else None
-            assert env.get("SECRET_TOKEN") == expected, (
-                f"probe env should start {direction!r}-side: "
-                f"expected {expected!r}, got {env.get('SECRET_TOKEN')!r}"
-            )
+            assert "SECRET_TOKEN" not in env
             monkeypatch.setattr("pmcp.tools.handlers.load_configs", lambda **_: after)
             return (True, "ok")
 
@@ -7218,7 +7213,7 @@ class TestUpdateServerAmbientEnvironment:
         ) -> tuple[bool, str]:
             # The probe runs without the credential, old or new.
             assert env is not None
-            assert env.get(self._CREDENTIAL_KEY) == MADE_UP_KEY
+            assert self._CREDENTIAL_KEY not in env
             monkeypatch.setenv(self._CREDENTIAL_KEY, "ROTATED-TOKEN")
             return (True, "ok")
 

@@ -930,27 +930,25 @@ URL-mode gateway calls.
 - After an update, the message names the newest published version and the one pmcp had on record before, or says that it is unchanged or not known.
 - **npm package identity comes from npm's own parser, or not at all.** For an `npx`/`npm` server the gateway asks the host npm's own `nopt`, config definitions and `npm-package-arg` which package that command line would run, and **refuses** rather than guess when anything could redirect resolution — a `cwd` inside a node project, `NODE_OPTIONS` or an `npm_config_*` variable in the server's env or the gateway's own, `PATH`, `HOME`, `NODE_PATH`, `PREFIX` or an `nvm_*` variable in the server's env, or any flag beyond `--yes`/`--package`. A refused server keeps working; it just loses auto-update and version reporting, and refreshes its cached descriptions every cycle. Where node is not installed the gateway falls back to its own flag tables, which is the pre-2.5.2 behaviour (Consiliency/pmcp#195).
 
-**The update check runs without the server's real keys.** Before the restart,
-`gateway.update_server` downloads the newest version and, for an npm or Python
-package, runs it once with `--help`. The policy is asked again right before that.
+**What runs before the restart.** `gateway.update_server` fetches the newest
+version first, and asks the policy again right before that.
 
-- In place of the server's own keys the check gets made-up values: for the key
-  that pmcp looked up, from its store, a `.env` file or an exported variable, for
-  what an `op://` reference stands for, and for what the server's entry or your
-  overlay sets under the name of a key or as a URL with a login. The restart then
-  uses the real ones.
-- Other variables that you exported for the gateway reach the check unchanged, as
-  they reach every server you start. pmcp cannot tell which of them the download
-  needs, for example the login of a private registry. For the same reason,
-  variables that start with `UV_`, `PIP_`, `NPM_`, `CARGO_` or `DOCKER_`, and
-  `NODE_AUTH_TOKEN`, keep their value.
-- The check can tell whether the package was downloaded and whether its program
-  loads. It cannot tell whether the real key works. If the program stops, the
-  made-up key may be the reason, so pmcp then checks only the download (it runs
-  `node --version` or `python --version` with the package installed). If that
-  works, the update goes on, and the restart shows whether the new version starts.
-- A server that has no key gets no made-up value: if its program stops in the
-  check, the update ends there and the server keeps running as before.
+- **A server with variables of its own** is only downloaded. It is one if its
+  entry or your overlay sets a variable, if its catalog entry names one, such as a
+  key, or if `uvx` starts it with an env file. For an npm or Python package pmcp
+  runs `node --version` or `python --version` with the new package installed, not
+  the server. A new version that does not start is noticed at the restart.
+- **Any other npm or Python server** is run once with `--help`. If that fails, the update ends
+  and the server keeps running as before.
+
+The download gets none of these: what the entry or overlay sets, the key pmcp
+looked up, what an `op://` reference stands for, the variables that the server's
+catalog entry names, and an exported variable with the same value as one of
+them. What the download may need stays, also from the entry: `PATH`, `HOME`,
+proxies, certificates, and the settings of the package managers (`UV_*`, `PIP_*`,
+`NPM_*`, `CARGO_*`, `DOCKER_*`, `NODE_AUTH_TOKEN`). Install scripts of the package
+and its dependencies can read those, and any other variable that you exported for
+the gateway.
 
 **The environment across the update's probe window.** `gateway.update_server`
 probes for a new package version and then re-resolves the server config before

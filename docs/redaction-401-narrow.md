@@ -5,13 +5,12 @@ section describes, not the current `main` branch. For the residuals pinned by
 tests it is the frozen copy in `tests/_main_redactor.py`, from before the
 additive rules.
 
-These rules run on a tool result only when redaction is on. `gateway.invoke`
-redacts when `options.redact_secrets` is true, or when no `options` are given
-and the call returned a task. `gateway.tasks_result` redacts unless `options`
-are given without `redact_secrets: true`. Resource text gets the exact-value step,
-the output budget and the patterns a policy file configures, and none of the
-built-in rules. Auth diagnostics are always redacted, by
-`sanitize_auth_diagnostic`.
+These rules run on a tool result only when redaction is on.
+`options.redact_secrets` decides that. When it is left out, `gateway.tasks_result`
+redacts, and `gateway.invoke` redacts when the call returned a task. Resource text
+gets the exact-value step, the output budget and the patterns a policy file
+configures, and none of the built-in rules. Auth diagnostics are always redacted,
+by `sanitize_auth_diagnostic`.
 
 ## Order of the steps
 

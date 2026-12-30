@@ -604,6 +604,14 @@ def child_credential_names(server: Any) -> list[str]:
     return [*names, generic] if generic else names
 
 
+def named_variables(server: Any) -> set[str]:
+    """Every variable that *server*'s entry names as its own: its key, and those
+    in the instructions for the user."""
+    text = server.env_instructions or ""
+    named = re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", text)
+    return {*child_credential_names(server), *named}
+
+
 def _runs_package_of(line: list[str], command: str, args: list[str]) -> bool:
     """Does the command line ``line`` run the package ``command args`` runs?
 

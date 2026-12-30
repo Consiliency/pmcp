@@ -981,7 +981,7 @@ def test_an_update_notices_a_key_deleted_during_its_probe(box: Box) -> None:
     box.store(SQUARE_ACCESS_TOKEN=STORED)
     box.monkeypatch.setenv("ACCESS_TOKEN", STORED)
     answer, probed = _update(box, "square", box.forget_store)
-    assert probed["ACCESS_TOKEN"] == env_store.MADE_UP_KEY
+    assert "ACCESS_TOKEN" not in probed
     assert not answer.ok and "changed while the update" in answer.message
     assert box.spawns() == []
 
@@ -998,7 +998,7 @@ def test_the_update_probe_does_not_inherit_the_other_key(box: Box, name: str) ->
     box.store(**{stored: STORED})
     box.monkeypatch.setenv(generic, OTHER)
     _answer, probed = _update(box, name, lambda: None)
-    assert probed[stored] == env_store.MADE_UP_KEY
+    assert stored not in probed
     assert generic not in probed
 
 

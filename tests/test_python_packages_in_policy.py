@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from pmcp.config.loader import manifest_server_to_config
 from pmcp.manifest import refresher
-from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest
+from pmcp.manifest.loader import Manifest, ServerConfig, load_manifest, named_variables
 from pmcp.manifest import version_checker
 from pmcp.manifest.npm_resolver import NpmResolution
 from pmcp.manifest.version_checker import (
@@ -43,6 +43,7 @@ from pmcp.uv_command import (
     _split_requirements,
     requirement_name,
     uv_tool_requirements,
+    uvx_download_args,
     uvx_run_args,
 )
 from tests.test_lifecycle_supersession import _HANG_GUARD_S, _patched, _World
@@ -318,9 +319,10 @@ async def test_an_update_runs_a_catalog_server_as_its_entry_does(
     allow_servers(name)
     answer, ran = await _updated(monkeypatch, policy, server)
     run = server.args[: _RUN_ARGS.get(name, 1)]
-    assert ran[0] == ["uvx", "--refresh", *run, "--help"]
-    # A second one only where the first had a made-up key.
-    assert len(ran) == (2 if server.env_var else 1), ran
+    if named_variables(server) or server.extra_env:  # only downloaded
+        assert ran == [["uvx", "--refresh", *uvx_download_args(run)]]
+    else:
+        assert ran == [["uvx", "--refresh", *run, "--help"]]
     assert "Update command failed" in answer.message
     assert "sentinel-login" not in answer.message
     # Every package it would fetch counts for the policy.

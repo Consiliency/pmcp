@@ -2917,10 +2917,8 @@ def test_the_update_probe_gets_neither_the_resolved_value_nor_the_reference(
 ) -> None:
     host.write_token()
     out, probe_envs, _gate = _update_brightdata(host, monkeypatch)
-    assert len(probe_envs) == 2  # also the one that only downloads
-    for env in probe_envs:
-        assert env[LEGACY] == env_store.MADE_UP_KEY
-        assert not {VALUE, REF, TOKEN} & set(env.values())
+    (env,) = probe_envs
+    assert LEGACY not in env and not {VALUE, REF, TOKEN} & set(env.values())
     assert not out.ok
     assert VALUE not in out.message and "op://" not in out.message
 
