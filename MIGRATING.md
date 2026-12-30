@@ -35,8 +35,8 @@ You can install 6.0.0 in one step, but both guides apply:
 
 To go back to 4.0.1 later, use the [rollback section of that guide](#rolling-back-to-401). It
 names 5.0.0, and holds for 6.0.0 too. First do what the
-[table for 5.0.0](#undo-what-you-changed-for-60) says, except for the Skills pin: 4.0.1 does the
-same there as 5.0.0.
+[table for 5.0.0](#undo-what-you-changed-for-60) says, because 4.0.1 behaves in the same way. Only
+the Skills pin of 4.0.1 is another one: that section gives it.
 
 ## Upgrade checklist for 6.0
 
@@ -60,7 +60,8 @@ same there as 5.0.0.
 3. **Look through the values you have stored.** If you use one of the servers in
    [the table](#catalog-servers-get-more-of-your-stored-values), compare its variables with the
    names in `~/.config/pmcp/pmcp.env` and `~/.env`. Take out a value that is not meant for the
-   server.
+   server. If you need it there for something else, set the variable to an empty value in the
+   `env` of your own entry for the server.
 
 ### Install 6.0.0
 

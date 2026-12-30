@@ -3896,7 +3896,8 @@ maintenance trigger are in 1.9.2. PyPI has 1.9.0 since 2026-04-05, the day of th
 - Supports both npm (npx) and Python (uvx) MCP servers
 - Environment variable support for API keys via `.env` files
 
-[Unreleased]: https://github.com/Consiliency/pmcp/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/Consiliency/pmcp/compare/v6.0.0...HEAD
+[6.0.0]: https://github.com/Consiliency/pmcp/compare/v5.0.0...v6.0.0
 [5.0.0]: https://github.com/Consiliency/pmcp/compare/v4.0.1...v5.0.0
 [4.0.1]: https://github.com/Consiliency/pmcp/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/Consiliency/pmcp/compare/v3.1.0...v4.0.0
