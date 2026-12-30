@@ -17,6 +17,7 @@ import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -1012,6 +1013,144 @@ def test_doctor_warns_about_an_exported_optional_reference(box: Box) -> None:
     box.store(SENTRY_AUTH_TOKEN="token")
     ((level, text),) = _doctor(box, "sentry", "SENTRY_HOST")
     assert level == "warn" and "refused" not in text
+
+
+# --- advice when only a further variable is missing ------------------------------
+
+
+def _named(text: object, name: str) -> bool:
+    """Does ``text`` say how to set the further variable, and not the main key?"""
+    hint = f"pmcp secrets set {REQUIRED[name]} --scope user"
+    return hint in str(text) and "auth_connect" not in str(text)
+
+
+def _stored(box: Box) -> dict[str, str]:
+    lines = (box.home / ".config" / "pmcp" / "pmcp.env").read_text().splitlines()
+    return dict(line.replace("'", "").split("=", 1) for line in lines if "=" in line)
+
+
+ONLY_A_FURTHER_ONE = pytest.mark.parametrize("name", ["elasticsearch", "slack"])
+
+
+@ONLY_A_FURTHER_ONE
+@pytest.mark.parametrize("own", [False, True])
+def test_the_gateway_does_not_ask_for_the_main_key_that_is_there(
+    box: Box, name: str, own: bool
+) -> None:
+    entry = {name: {"args": []}} if own else {}
+    box.config(entry, autoStart=[name])
+    main, variable = str(SHIPPED[name].env_var), REQUIRED[name]
+    query = {"query": name}
+
+    def answers() -> tuple[Any, Any, Any, Any]:
+        health, config, asked, found = box.run(
+            ("health", None),
+            ("config_status", None),
+            ("request_capability", query),
+            ("catalog_search", {**query, "include_offline": True}),
+        )
+        (server,) = [s for s in health.servers if s.name == name]
+        (entry,) = [e for e in config.entries if e.name == name]
+        (candidate,) = [c for c in asked.candidates if c.name == name]
+        others = [c for c in found.manifest_candidates if c.name == name]
+        return server, entry, (asked, candidate), others
+
+    # Without the main key, that one is asked for first.
+    server, listed, (asked, candidate), _others = answers()
+    assert server.next_step == f"gateway.auth_connect(server_name='{name}')"
+    assert candidate.env_var == main and f"Requires API key ({main})" in asked.message
+    assert not listed.diagnostics[1:]
+
+    box.store(**{main: "token"})
+    server, listed, (asked, candidate), others = answers()
+    assert server.missing_env_vars == [variable] and _named(server.next_step, name)
+    assert _named(listed.diagnostics, name)
+    assert _named(asked.message, name) and variable in asked.message
+    assert main not in asked.message
+    for each in (candidate, *others):
+        assert each.env_var == variable and not each.api_key_available
+        assert _named(each.env_instructions, name) and each.auth_tool is None
+
+    (skip,) = [s for s in _startup(box, name).skipped if s.name == name]
+    assert _named(startup_skip_message("startup", skip), name)
+
+
+def test_a_category_names_the_further_variable(box: Box) -> None:
+    ask = ("request_capability", {"query": "team chat"})
+    before, after = box.run(ask, lambda: box.store(SLACK_BOT_TOKEN="token"), ask)
+    assert "slack (needs SLACK_BOT_TOKEN)" in before.message
+    (told,) = re.findall(r"slack needs .*?\.", after.message)
+    assert told == "slack needs SLACK_TEAM_ID."
+    assert "pmcp secrets set SLACK_TEAM_ID --scope user" in after.message
+    assert "SLACK_BOT_TOKEN" not in after.message
+
+
+@ONLY_A_FURTHER_ONE
+def test_auth_connect_says_what_is_still_missing(box: Box, name: str) -> None:
+    given = {"server_name": name, "credential": "token"}
+    first, second = box.run(
+        ("auth_connect", given),
+        lambda: box.store(**{REQUIRED[name]: "value"}),
+        ("auth_connect", given),
+    )
+    assert first.ok and _named(first.next_step, name) and _named(first.message, name)
+    assert "You can now call gateway.provision" in second.message
+
+
+@ONLY_A_FURTHER_ONE
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_the_command_line_does_not_take_the_further_variable_for_the_key(
+    box: Box, capsys: pytest.CaptureFixture[str], name: str, own: bool, as_json: bool
+) -> None:
+    """``pmcp auth connect`` against the real answers of a gateway."""
+    if own:
+        box.config({name: {"args": []}})
+    main = str(SHIPPED[name].env_var)
+    box.store(**{main: "token"})
+
+    async def gateway(_client: object, tool: str, arguments: Any) -> dict[str, Any]:
+        method = tool.removeprefix("gateway.")
+        (answer,) = await asyncio.to_thread(box.run, (method, arguments))
+        return answer.model_dump()  # type: ignore[no-any-return]
+
+    # Both calls are replaced. Were one not, it must not reach a running gateway.
+    box.monkeypatch.setenv("PMCP_GATEWAY_URL", "http://127.0.0.1:9/mcp")
+    typed: list[str] = []
+    client = AsyncMock(connect_all=AsyncMock(return_value=[]))
+    box.monkeypatch.setattr(
+        cli, "_build_gateway_auth_client", lambda _a: (client, None)
+    )
+    box.monkeypatch.setattr(cli, "_call_gateway_tool", gateway)
+    box.monkeypatch.setattr(
+        "getpass.getpass", lambda text: typed.append(text) or "http://x.example"
+    )
+
+    def connect(**more: Any) -> int:
+        given = {"credential": None, "env_var": None, "no_provision": False, **more}
+        args = argparse.Namespace(server_name=name, scope="user", json=as_json, **given)
+        try:
+            asyncio.run(cli.run_auth_connect(args))
+        except SystemExit as stop:
+            return int(stop.code or 0)
+        return 0
+
+    before = _stored(box)
+    assert connect() == 1
+    out, err = capsys.readouterr()
+    assert _named(err, name) and "No credential was stored" in err and not typed
+    assert _stored(box) == before and before[main] == "token" and not box.spawns()
+    if as_json:
+        assert json.loads(out)["stored"] is False
+
+    # A key that is given replaces the main key, as before, and nothing else.
+    assert connect(credential="new") == 0
+    assert _stored(box) == {**before, main: "new"}
+    assert _named(capsys.readouterr().err, name)
+    # Without the main key it is asked for.
+    box.store(**{main: ""})
+    assert connect() == 0 and len(typed) == 1
+    assert _stored(box)[main] == "http://x.example"
 
 
 # --- gateway.auth_connect -----------------------------------------------------

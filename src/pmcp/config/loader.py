@@ -38,6 +38,7 @@ from pmcp.credential_state import (
     URL_NOT_SET,
     VariableReason,
     CredentialUnavailableError,
+    next_step_for,
     with_next_step,
 )
 from pmcp.display import display_safe
@@ -159,8 +160,8 @@ class StartupSkip:
     #: logged only when ``remedy_loggable``: the entry is pmcp's own.
     remedy: str | None = None
     remedy_loggable: bool = False
-    #: What the user does about a stored value that is held back (``var_hint``).
-    held_back: str | None = None
+    #: What the user does if only a further variable is missing (``var_hint``).
+    advice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -184,6 +185,7 @@ class StartupObservation:
     missing_env_vars: list[str] | None = None
     credential_reason: str | None = None
     remedy: str | None = None
+    advice: str | None = None
 
 
 StartupObservationSnapshot = dict[str, StartupObservation]
@@ -236,6 +238,7 @@ def build_startup_observation_snapshot(
             missing_env_vars=skipped.missing_env_vars or [],
             credential_reason=skipped.credential_reason,
             remedy=skipped.remedy,
+            advice=skipped.advice,
         )
     return snapshot
 
@@ -1761,6 +1764,21 @@ def var_hint(config: ResolvedServerConfig, name: str) -> str:
     return f"Ask the user to run: pmcp secrets set {name} --scope {scope}"
 
 
+def lacking_var(
+    config: ResolvedServerConfig | None, unavailable: str | None
+) -> tuple[str, str] | None:
+    """The further variable for which a server does not start, and what the user
+    does about it. ``unavailable``: the typed reason, if a value cannot be had."""
+    if isinstance(unavailable, VariableReason):
+        step = next_step_for(unavailable) or (
+            "Make ~/.config/pmcp/pmcp.env a readable regular file."
+        )
+        return unavailable.variable, step
+    if config is None or unavailable is not None:
+        return None
+    return next(((name, var_hint(config, name)) for name in missing_vars(config)), None)
+
+
 def _merge_manifest_defaults(
     name: str,
     config: LocalMcpServerConfig,
@@ -2598,8 +2616,8 @@ def startup_skip_message(phase: str, skipped: StartupSkip) -> str:
             shown: str | None = skipped.env_var
         else:
             shown = shipped_env_var(skipped.name, skipped.env_var)
-        if skipped.held_back is not None:
-            return f"{head}missing_auth; {skipped.held_back}"
+        if skipped.advice is not None:
+            return f"{head}missing_auth; {skipped.advice}"
         target = shown or "its credential variable"
         return f"{head}missing_auth; set {target} to enable eager startup"
     if skipped.reason == StartupSkipReason.UNKNOWN_AUTO_START:
@@ -3635,9 +3653,7 @@ def resolve_startup_configs(
                     source=source,
                     env_var=missing[0],
                     missing_env_vars=missing,
-                    held_back=var_hint(config, missing[0])
-                    if is_held_back(config, missing[0])
-                    else None,
+                    advice=var_hint(config, missing[0]),
                 )
             )
             classified_names.add(config.name)

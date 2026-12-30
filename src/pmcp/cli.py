@@ -1491,6 +1491,17 @@ def _is_off(answer: dict[str, object]) -> bool:
     return answer.get("refusal_reason") == ServerOff.refusal_reason
 
 
+def _lacks_further_var(server_name: str, answer: dict[str, object]) -> bool:
+    """Did the gateway refuse a server for a variable other than its own key?"""
+    from pmcp.manifest.loader import shipped_servers
+
+    names = answer.get("missing_env_vars")
+    shipped = shipped_servers().get(server_name)
+    if shipped is None or not isinstance(names, list) or not names:
+        return False
+    return names[0] in shipped.further_vars
+
+
 def _for_operator(answer: dict[str, object]) -> str:
     """A gateway answer's message, in words for the person at the terminal when
     it says that a server is off."""
@@ -4278,6 +4289,10 @@ async def _store_key(args: argparse.Namespace, report: dict[str, Any]) -> bool:
                 # The gateway did not get as far as asking for a key.
                 report["provision"] = first
                 raise RuntimeError(f"No credential was stored. {_for_operator(first)}")
+            if not args.env_var and _lacks_further_var(server_name, first):
+                # Its key is there: what is typed now would replace that one.
+                report["provision"] = first
+                raise RuntimeError(f"No credential was stored. {first.get('message')}")
             if not (first.get("needs_api_key") or first.get("auth_required")):
                 if args.json:
                     print(json.dumps(first, indent=2))
